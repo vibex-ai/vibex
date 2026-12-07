@@ -1693,6 +1693,7 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
         #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
         phone_control: None,
         voice: None,
+        bot: vibex_mobile_ui::screens::session::BotSessionHost::inert(),
         session_actions,
         session_rename,
         session_busy,
@@ -4720,4 +4721,149 @@ fn a_folded_thought_has_no_connector() {
             .shows("Looking at the parser before changing it."),
         "the fixture's thought is folded, so its body is not drawn"
     );
+}
+
+#[component]
+fn BotShell() -> impl IntoElement {
+    use vibex_mobile_ui::screens::{
+        bot_activity::{BotItemRowView, BotWorkerRowView},
+        bot_chat::{BotChatBannerView, BotOfferCardView, BotSidebarRowView},
+        needs_you_inbox::{NeedsYouCardView, SnoozePresetView},
+        session::BotSessionHost,
+    };
+
+    let mut host = host_with(None, None);
+    let mut bot = BotSessionHost::inert();
+    bot.sidebar_bots.set(vec![BotSidebarRowView {
+        bot_id: "bot-nova".to_owned(),
+        name: "Nova".to_owned(),
+        avatar_svg: None,
+        expression_label: "Working".to_owned(),
+        active_workers: 1,
+        needs_you_count: 1,
+        is_paused: false,
+        active: true,
+    }]);
+    bot.needs_you_count.set(1);
+    bot.chat.banner.set(Some(BotChatBannerView {
+        bot_id: "bot-nova".to_owned(),
+        bot_name: "Nova".to_owned(),
+        expression_label: "Working".to_owned(),
+        is_paused: false,
+        authority_host_label: "mac-mini".to_owned(),
+        is_headless_server: true,
+        avatar_svg: None,
+        active_worker_count: 1,
+        needs_you_count: 1,
+        first_look_summary: Some("First Look checklist · 2/3".to_owned()),
+        quota_resume_caption: None,
+        offers: vec![BotOfferCardView {
+            offer_id: "authorize_project:proj_1".to_owned(),
+            title: "Authorize access to vibex".to_owned(),
+            description: "Allow this Bot to delegate worktree workers inside vibex.".to_owned(),
+            action_label: "Authorize project".to_owned(),
+            accepted: false,
+        }],
+    }));
+
+    let activity_open = bot.activity.open;
+    let activity_name = bot.activity.bot_name;
+    let activity_workers = bot.activity.workers;
+    let activity_items = bot.activity.items;
+    let open_activity: Rc<dyn Fn(&str)> = Rc::new(move |_| {
+        activity_name.set(SharedString::from("Nova"));
+        activity_workers.set(vec![BotWorkerRowView {
+            delegation_id: "del-1".to_owned(),
+            title: "Fix mobile Bot banner".to_owned(),
+            status: "running".to_owned(),
+            child_session_id: Some("one".to_owned()),
+            human_controlled: false,
+        }]);
+        activity_items.set(vec![BotItemRowView {
+            id: "item-1".to_owned(),
+            number: 7,
+            title: "Ship mobile Bot integration".to_owned(),
+            status: "Working".to_owned(),
+        }]);
+        activity_open.set(true);
+    });
+    bot.chat.on_open_activity = open_activity;
+
+    let inbox_open = bot.needs_you_inbox.open;
+    let inbox_items = bot.needs_you_inbox.items;
+    let open_inbox: Rc<dyn Fn()> = Rc::new(move || {
+        inbox_items.set(vec![NeedsYouCardView {
+            id: "ny-1".to_owned(),
+            bot_id: "bot-nova".to_owned(),
+            bot_name: "Nova".to_owned(),
+            avatar_svg: None,
+            title: "Approve release push".to_owned(),
+            detail: "Worker wants to push tag v0.1.15".to_owned(),
+            target_session_id: "one".to_owned(),
+            can_approve: true,
+            can_snooze: true,
+            can_dismiss: true,
+            snooze_presets: vec![SnoozePresetView {
+                key: "today_18".to_owned(),
+                label: "Today 18:00".to_owned(),
+                until_ms: 1_900_000_000_000,
+            }],
+        }]);
+        inbox_open.set(true);
+    });
+    bot.on_open_needs_you = open_inbox.clone();
+    bot.chat.on_open_needs_you = open_inbox;
+
+    let banner_sig = bot.chat.banner;
+    bot.chat.on_accept_offer = Rc::new(move |_, offer_id| {
+        banner_sig.update(|banner| {
+            if let Some(b) = banner.as_mut() {
+                for offer in &mut b.offers {
+                    if offer.offer_id == offer_id {
+                        offer.accepted = true;
+                        offer.action_label = "Authorized".to_owned();
+                    }
+                }
+            }
+        });
+    });
+
+    on_back_press(session::handle_back);
+    host.bot = bot;
+    session::session(host)
+}
+
+#[test]
+fn bot_sidebar_chat_banner_activity_and_needs_you_wire_end_to_end() {
+    let mut config = EngineConfig::new(Root::of::<BotShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1600.0));
+    let mut app = Headless::start(config).unwrap();
+
+    // 1. Active Bot chat banner + inline offer card render above the conversation.
+    app.wait_for("Nova").unwrap();
+    app.wait_for("Authorize access to vibex").unwrap();
+    app.press("role:button[Authorize project]").unwrap();
+    app.wait_for("Authorized").unwrap();
+
+    // 2. Tapping Activity opens the Bot activity bottom sheet with worker + item rows.
+    app.press("role:button[Activity]").unwrap();
+    app.wait_for("Bot activity").unwrap();
+    app.wait_for("Fix mobile Bot banner").unwrap();
+    app.wait_for("#7 Ship mobile Bot integration").unwrap();
+    app.back().unwrap();
+    app.wait_for_gone("Bot activity", std::time::Duration::from_secs(3))
+        .unwrap();
+
+    // 3. Tapping Needs you opens the global Needs you inbox with smart snooze preset.
+    app.press("role:button[Needs you] >> nth=0").unwrap();
+    app.wait_for("Approve release push").unwrap();
+    app.wait_for("Today 18:00").unwrap();
+    app.back().unwrap();
+    app.wait_for_gone("Approve release push", std::time::Duration::from_secs(3))
+        .unwrap();
+
+    // 4. Opening the sessions drawer reveals the compact Bots section above Projects.
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("Bots").unwrap();
+    app.wait_for("Needs you · 1").unwrap();
 }

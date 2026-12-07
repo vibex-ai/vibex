@@ -26,15 +26,15 @@ use tokio::{
 };
 use vibex_backend::{
     AgentBackend, BackendError, BackendErrorKind, BackendEvent, BackendProjection, BackendResult,
-    FileBackend, GitBackend, MutationRequest, SidebarBackend, TerminalBackend, TerminalFrameBatch,
-    TerminalFrameSubscription, WorkspaceBackend, WorkspaceSummary,
+    BotBackend, FileBackend, GitBackend, MutationRequest, SidebarBackend, TerminalBackend,
+    TerminalFrameBatch, TerminalFrameSubscription, WorkspaceBackend, WorkspaceSummary,
 };
 use vibex_core::{
     AgentCommandDiscoverRequest, AgentCommandEntry, AgentCommandExecuteRequest,
     AgentCommandExecuteStatus, AgentCommandExecutionBehavior, AgentCommandSourceKind,
     AgentCommandTrigger, AgentGoalControlRequest, AgentId, AgentNotificationKind, AgentSession,
     AgentSessionRuntimeSelectionState, AgentSessionState, AgentTokenUsage, ApprovalResponder,
-    ContinueAgentTurnRequest, CreateAgentSessionRequest, DelegationTaskPhase,
+    BotId, ContinueAgentTurnRequest, CreateAgentSessionRequest, DelegationTaskPhase,
     ElicitationAnswerValue, ElicitationField, ElicitationFieldKind, ElicitationRequest,
     ElicitationRequestStatus, ElicitationResolution, ElicitationResolutionAction,
     FetchTimelineItemRequest, FetchTimelineRequest, FilePreviewKind, FileReadRequest,
@@ -52,9 +52,9 @@ use vibex_core::{
     RemoteSidebarOrganizationSnapshot, RenameAgentSessionRequest, RequestId,
     ResolveElicitationRequest, ResolvePermissionRequest, RuntimeModelSelection,
     RuntimeOptionAvailability, RuntimeSelectionInteraction, SendAgentMessageRequest,
-    SessionRuntimeFeatureKind, SessionRuntimeOption, SessionRuntimeOptionCatalog,
-    SessionRuntimeSelection, SetDesiredAgentSessionRuntimeRequest, TeamSnapshotRequest,
-    TeamTaskAction, TeamTaskControlRequest, TerminalCreateRequest, TerminalId,
+    SendBotMessageRequest, SessionRuntimeFeatureKind, SessionRuntimeOption,
+    SessionRuntimeOptionCatalog, SessionRuntimeSelection, SetDesiredAgentSessionRuntimeRequest,
+    TeamSnapshotRequest, TeamTaskAction, TeamTaskControlRequest, TerminalCreateRequest, TerminalId,
     TerminalResizeRequest, TerminalSession, TerminalStatus, TerminalWriteRequest, TimelinePage,
     TimelinePayload, UserMessageDelivery, VibexSessionId, VibexUseMention, VibexUseRef,
     WorkspaceId, unix_timestamp_ms,
@@ -298,6 +298,7 @@ pub struct SessionService {
     git_backend: Arc<dyn GitBackend>,
     workspace_backend: Arc<dyn WorkspaceBackend>,
     sidebar_backend: Arc<dyn SidebarBackend>,
+    bots: crate::bot::BotController,
     sidebar_sync: Rc<futures_util::lock::Mutex<()>>,
     sidebar_snapshot: Rc<RefCell<RemoteSidebarOrganizationSnapshot>>,
     sidebar_collapsed: Rc<RefCell<sidebar::LocalSidebarCollapseState>>,
@@ -686,12 +687,21 @@ impl SessionService {
         let git_backend: Arc<dyn GitBackend> = web.clone();
         let workspace_backend: Arc<dyn WorkspaceBackend> = web.clone();
         let sidebar_backend: Arc<dyn SidebarBackend> = web.clone();
+        let bot_backend: Arc<dyn BotBackend> = web.clone();
         let backend: Arc<dyn AgentBackend> = web.clone();
         let runtime = bundle.host_label();
         let host_id = bundle.host_id().to_owned();
         let runtime_prefs = RuntimePreferences::load_for_host(&host_id);
         let sidebar_collapsed = sidebar::LocalSidebarCollapseState::load_for_host(&host_id);
         let sidebar_session_sort = sidebar::load_sidebar_session_sort_for_host(&host_id);
+        let workspace_records = signal(Vec::new());
+        let alive = Rc::new(Cell::new(true));
+        let bots = crate::bot::BotController::new(
+            bot_backend,
+            backend.clone(),
+            alive.clone(),
+            workspace_records,
+        );
         let service = Self {
             bundle_host_id: Rc::new(host_id),
             web,
@@ -701,6 +711,7 @@ impl SessionService {
             git_backend,
             workspace_backend,
             sidebar_backend,
+            bots,
             sidebar_sync: Rc::new(futures_util::lock::Mutex::new(())),
             sidebar_snapshot: Rc::new(RefCell::new(Default::default())),
             sidebar_collapsed: Rc::new(RefCell::new(sidebar_collapsed)),
@@ -860,14 +871,14 @@ impl SessionService {
             new_choices_busy: Rc::new(Cell::new(false)),
             new_choices_gen: Rc::new(Cell::new(0)),
             new_error: signal(None),
-            workspace_records: signal(Vec::new()),
+            workspace_records,
             resolving: signal(false),
             model: Rc::new(RefCell::new(TimelineModel::default())),
             connection: signal(ConnectionState::Connecting),
             connection_error: signal(None),
             has_older: signal(false),
             loading_older: signal(false),
-            alive: Rc::new(Cell::new(true)),
+            alive,
             retry_now: Rc::new(Cell::new(false)),
             probe_now: Rc::new(Cell::new(false)),
             connection_wake: Arc::new(Notify::new()),
@@ -964,6 +975,7 @@ impl SessionService {
     /// Stops the service's tasks when its runtime is replaced.
     pub fn shutdown(&self) {
         self.alive.set(false);
+        self.bots.reset();
         self.connection_wake.notify_one();
         self.notification_generation
             .set(self.notification_generation.get().wrapping_add(1));
@@ -1946,6 +1958,31 @@ impl SessionService {
                     Rc::new(move || service.cancel_voice_input())
                 },
             }),
+            bot: self.bots.host(crate::bot::BotNavigationCallbacks {
+                on_open_session: {
+                    let service = self.clone();
+                    Rc::new(move |id: &str| service.open(id))
+                },
+                on_open_session_diff: {
+                    let service = self.clone();
+                    Rc::new(move |id: &str| {
+                        service.open(id);
+                        service.open_git();
+                    })
+                },
+                on_reload_and_open_session: {
+                    let service = self.clone();
+                    Rc::new(move |id: String| {
+                        let service = service.clone();
+                        detach(async move {
+                            let _ = service.reload_sessions_with_options(false).await;
+                            if service.alive.get() {
+                                service.open(&id);
+                            }
+                        });
+                    })
+                },
+            }),
         }
     }
 
@@ -2494,6 +2531,7 @@ impl SessionService {
                         self.refresh_runtime(&session_id);
                     }
                 }
+                self.bots.refresh_overview(self.active.get_untracked());
                 self.connection.set(ConnectionState::Online);
                 self.connection_error.set(None);
                 true
@@ -2971,6 +3009,7 @@ impl SessionService {
 
         self.reset_session_terminal();
         self.active.set(Some(session_id.as_str().to_owned()));
+        self.bots.sync_active_session(Some(session_id.as_str()));
         self.clear_active_session_chrome();
         if self.is_terminal_session(session_id.as_str()) {
             self.conversation.set(ConversationState::Ready);
@@ -3020,6 +3059,7 @@ impl SessionService {
     fn clear_active_session(&self) {
         self.reset_session_terminal();
         self.active.set(None);
+        self.bots.sync_active_session(None);
         self.draft.set(String::new());
         self.attachments.set(Vec::new());
         self.conversation.set(ConversationState::Ready);
@@ -4941,6 +4981,8 @@ impl SessionService {
         };
         let service = self.clone();
         let backend = self.backend.clone();
+        let active_bot_id = self.bots.bot_for_session(session_id.as_str());
+        let bot_backend = self.bots.bot_backend();
         // A prompt is sent from the composer, and from the new-session sheet
         // that closes the moment it hands its draft over: the message must
         // outlive both.
@@ -4954,17 +4996,33 @@ impl SessionService {
                     inline_text_offset: None,
                 })
                 .collect::<Vec<_>>();
-            let result = crate::runtime::handle()
-                .spawn(send_and_refetch(
-                    backend,
-                    session_id.clone(),
-                    text,
-                    sends,
-                    mentions,
-                    cached_selection,
-                    after_sequence,
-                ))
-                .await;
+            let is_bot_session = active_bot_id.is_some();
+            let result = if let Some(bot_id) = active_bot_id {
+                crate::runtime::handle()
+                    .spawn(send_bot_and_refetch(
+                        bot_backend,
+                        backend,
+                        bot_id,
+                        session_id.clone(),
+                        text,
+                        sends,
+                        cached_selection,
+                        after_sequence,
+                    ))
+                    .await
+            } else {
+                crate::runtime::handle()
+                    .spawn(send_and_refetch(
+                        backend,
+                        session_id.clone(),
+                        text,
+                        sends,
+                        mentions,
+                        cached_selection,
+                        after_sequence,
+                    ))
+                    .await
+            };
             if !service.alive.get() {
                 return;
             }
@@ -4982,6 +5040,11 @@ impl SessionService {
                     {
                         service.finish_pending_turn(pending_token);
                         service.publish();
+                    }
+                    if is_bot_session {
+                        service
+                            .bots
+                            .refresh_overview(Some(session_id.as_str().to_owned()));
                     }
                     crate::settings::haptic(nsh_core::Haptic::Notification(
                         nsh_core::HapticNotification::Success,
@@ -13249,6 +13312,36 @@ async fn send_and_refetch(
     fetch_timeline_incremental_or_full(backend, session_id, resume).await
 }
 
+async fn send_bot_and_refetch(
+    bot_backend: Arc<dyn BotBackend>,
+    backend: Arc<dyn AgentBackend>,
+    bot_id: BotId,
+    session_id: VibexSessionId,
+    text: String,
+    attachments: Vec<MessageAttachment>,
+    cached_selection: Option<SessionRuntimeSelection>,
+    after_sequence: Option<i64>,
+) -> BackendResult<TimelineFetchOutcome> {
+    bot_backend
+        .send_bot_message(SendBotMessageRequest {
+            bot_id,
+            session_id: Some(session_id.clone()),
+            text,
+            attachments,
+            desired_runtime: cached_selection,
+            sender_label: Some("Owner (Mobile)".to_owned()),
+        })
+        .await?;
+    let resume = after_sequence
+        .filter(|seq| *seq > 0)
+        .map(|after_sequence| MobileTimelineResume {
+            after_sequence,
+            verify_first: None,
+            max_items: MOBILE_TIMELINE_DELTA_MAX_ITEMS,
+        });
+    fetch_timeline_incremental_or_full(backend, session_id, resume).await
+}
+
 fn build_send_agent_message_request(
     session_id: VibexSessionId,
     selection: SessionRuntimeSelection,
@@ -13590,7 +13683,7 @@ enum TerminalCommand {
 ///
 /// What these tasks do belongs to the session, not to the surface that asked
 /// for it, so they outlive it.
-fn detach(task: impl std::future::Future<Output = ()> + 'static) {
+pub(crate) fn detach(task: impl std::future::Future<Output = ()> + 'static) {
     Owner::detached().run(move || {
         spawn(task);
     });

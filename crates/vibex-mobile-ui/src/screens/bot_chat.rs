@@ -4,12 +4,28 @@
 
 use std::rc::Rc;
 
+use nsh_base::button;
 use nsh_core::{element::ImageSrc, prelude::*};
 
 use crate::{
-    copy, theme,
+    copy,
+    screens::needs_you_inbox::needs_you_pill,
+    theme,
     ui::{action, surface},
 };
+
+/// One compact Bot row rendered inside the mobile sidebar drawer's `Bots` section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BotSidebarRowView {
+    pub bot_id: String,
+    pub name: String,
+    pub avatar_svg: Option<String>,
+    pub expression_label: String,
+    pub active_workers: usize,
+    pub needs_you_count: usize,
+    pub is_paused: bool,
+    pub active: bool,
+}
 
 /// Idempotent inline interactive offer card shown inside mobile Bot chat (`P2-T03`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -338,6 +354,213 @@ pub fn bot_chat_banner(host: BotChatBannerHost) -> impl IntoElement {
                         }
                     },
                 ))
+        },
+    )
+}
+
+/// Compact `Bots` section rendered above `Projects` inside the mobile sidebar
+/// drawer. Hidden completely when the user has not created any Bots yet.
+pub fn bot_sidebar_section(
+    bots: Signal<Vec<BotSidebarRowView>>,
+    needs_you_count: Signal<usize>,
+    on_select_bot: Rc<dyn Fn(&str)>,
+    on_open_activity: Rc<dyn Fn(&str)>,
+    on_open_needs_you: Rc<dyn Fn()>,
+) -> impl IntoElement {
+    when(
+        move || bots.with(|items| !items.is_empty()),
+        move || {
+            let on_select_bot = on_select_bot.clone();
+            let on_open_activity = on_open_activity.clone();
+            let on_open_needs_you = on_open_needs_you.clone();
+            view()
+                .w_full()
+                .flex_shrink_0()
+                .flex_col()
+                .pb(px(theme::SPACING_XS))
+                .child(
+                    view()
+                        .w_full()
+                        .pl(px(theme::SPACING_XL + theme::SPACING_XS))
+                        .pr(px(theme::SIDEBAR_LIST_PADDING))
+                        .pt(px(theme::SPACING_XS))
+                        .pb(px(2.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(theme::SPACING_SM))
+                        .child(
+                            text(copy::text("Bots", "机器人", "機器人"))
+                                .truncate()
+                                .text_size(px(theme::font_caption()))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::sidebar_text_muted),
+                        )
+                        .child(needs_you_pill(needs_you_count, on_open_needs_you)),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .px(px(theme::SIDEBAR_LIST_PADDING))
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(each(
+                            move || bots.get(),
+                            |row| row.bot_id.clone(),
+                            move |row, _| {
+                                let bot_id = row.with_untracked(|r| r.bot_id.clone());
+                                let select_id = bot_id.clone();
+                                let activity_id = bot_id.clone();
+                                let on_select = on_select_bot.clone();
+                                let on_activity = on_open_activity.clone();
+
+                                view()
+                                    .w_full()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(theme::SPACING_XS))
+                                    .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                    .bg(move || {
+                                        if row.with(|r| r.active) {
+                                            theme::sidebar_selected_bg()
+                                        } else {
+                                            theme::primary().opacity(0.0)
+                                        }
+                                    })
+                                    .child(
+                                        button()
+                                            .test_id(&format!("mobile-sidebar-bot-{bot_id}"))
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .min_h(px(40.0))
+                                            .px(px(theme::SPACING_SM))
+                                            .py(px(6.0))
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(theme::SPACING_SM))
+                                            .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                            .active(|style| style.bg(theme::row_pressed_bg()))
+                                            .on_press(move || on_select(&select_id))
+                                            .child(dynamic(move || {
+                                                let svg_markup =
+                                                    row.with(|r| r.avatar_svg.clone());
+                                                if let Some(markup) = svg_markup {
+                                                    image(ImageSrc::svg_markup(&markup))
+                                                        .w(px(24.0))
+                                                        .h(px(24.0))
+                                                        .rounded(px(6.0))
+                                                        .flex_shrink_0()
+                                                        .into_element()
+                                                } else {
+                                                    svg(include_str!(
+                                                        "../../assets/icons/bot.svg"
+                                                    ))
+                                                    .w(px(18.0))
+                                                    .h(px(18.0))
+                                                    .flex_shrink_0()
+                                                    .text_color(theme::sidebar_text_secondary)
+                                                    .into_element()
+                                                }
+                                            }))
+                                            .child(
+                                                view()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .flex_col()
+                                                    .gap(px(1.0))
+                                                    .child(
+                                                        text(move || row.with(|r| r.name.clone()))
+                                                            .truncate()
+                                                            .text_size(px(theme::font_detail()))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme::foreground),
+                                                    )
+                                                    .child(
+                                                        text(move || {
+                                                            row.with(|r| {
+                                                                if r.needs_you_count > 0 {
+                                                                    copy::fill(
+                                                                        "Needs you · {count}",
+                                                                        "待你处理 · {count}",
+                                                                        "待你處理 · {count}",
+                                                                        &[(
+                                                                            "count",
+                                                                            r.needs_you_count
+                                                                                .to_string(),
+                                                                        )],
+                                                                    )
+                                                                } else if r.is_paused {
+                                                                    copy::text(
+                                                                        "Paused",
+                                                                        "已暂停",
+                                                                        "已暫停",
+                                                                    )
+                                                                    .to_owned()
+                                                                } else if r.active_workers == 1 {
+                                                                    copy::fill(
+                                                                        "Working · {count} worker",
+                                                                        "工作中 · {count} 个工作代理",
+                                                                        "工作中 · {count} 個工作代理",
+                                                                        &[(
+                                                                            "count",
+                                                                            "1".to_owned(),
+                                                                        )],
+                                                                    )
+                                                                } else if r.active_workers > 1 {
+                                                                    copy::fill(
+                                                                        "Working · {count} workers",
+                                                                        "工作中 · {count} 个工作代理",
+                                                                        "工作中 · {count} 個工作代理",
+                                                                        &[(
+                                                                            "count",
+                                                                            r.active_workers
+                                                                                .to_string(),
+                                                                        )],
+                                                                    )
+                                                                } else {
+                                                                    r.expression_label.clone()
+                                                                }
+                                                            })
+                                                        })
+                                                        .truncate()
+                                                        .text_size(px(theme::font_caption()))
+                                                        .text_color(move || {
+                                                            if row.with(|r| r.needs_you_count > 0) {
+                                                                theme::accent_yellow()
+                                                            } else {
+                                                                theme::sidebar_text_muted()
+                                                            }
+                                                        }),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        button()
+                                            .accessibility_label(copy::text(
+                                                "Bot activity",
+                                                "Bot 动态",
+                                                "Bot 動態",
+                                            ))
+                                            .w(px(32.0))
+                                            .h(px(32.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                            .items_center()
+                                            .justify_center()
+                                            .active(|style| style.bg(theme::row_pressed_bg()))
+                                            .on_press(move || on_activity(&activity_id))
+                                            .child(
+                                                svg(include_str!(
+                                                    "../../assets/icons/activity.svg"
+                                                ))
+                                                .w(px(14.0))
+                                                .h(px(14.0))
+                                                .text_color(theme::sidebar_text_muted),
+                                            ),
+                                    )
+                            },
+                        )),
+                )
         },
     )
 }

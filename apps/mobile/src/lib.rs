@@ -17,6 +17,7 @@
 //! camera and local-network discovery are platform seams the host fills in
 //! next.
 
+mod bot;
 mod discovery;
 mod host;
 mod migration;

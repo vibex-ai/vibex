@@ -973,6 +973,8 @@ pub struct SessionHost {
     pub phone_control: Option<PhoneControlBannerHost>,
     /// Optional hold-to-talk voice input host state & actions.
     pub voice: Option<VoiceComposerHost>,
+    /// Persistent Vibex Bot host bindings (sidebar list, chat banner, activity, and Needs you inbox).
+    pub bot: BotSessionHost,
 }
 
 /// Active Android virtual-screen banner controls rendered below the session top bar.
@@ -998,6 +1000,81 @@ pub struct VoiceComposerHost {
     /// Stops recognition; when `true`, submits the transcript immediately.
     pub on_stop: Rc<dyn Fn(bool)>,
     pub on_cancel: Action,
+}
+
+/// Host bindings for persistent Vibex Bot surfaces inside the mobile session shell:
+/// sidebar `Bots` section, active Bot chat banner, `Bot activity` sheet,
+/// and global `Needs you` inbox sheet.
+#[derive(Clone)]
+pub struct BotSessionHost {
+    pub sidebar_bots: Signal<Vec<crate::screens::bot_chat::BotSidebarRowView>>,
+    pub needs_you_count: Signal<usize>,
+    pub on_select_bot: Rc<dyn Fn(&str)>,
+    pub on_open_needs_you: Action,
+    pub chat: crate::screens::bot_chat::BotChatBannerHost,
+    pub activity: crate::screens::bot_activity::BotActivityHost,
+    pub needs_you_inbox: crate::screens::needs_you_inbox::NeedsYouInboxHost,
+}
+
+impl BotSessionHost {
+    /// Inert placeholder host used in headless tests or before Bot state connects.
+    pub fn inert() -> Self {
+        let noop: Action = Rc::new(|| {});
+        let noop_str: Rc<dyn Fn(&str)> = Rc::new(|_| {});
+        let noop_bool: Rc<dyn Fn(bool)> = Rc::new(|_| {});
+        let noop_str_bool: Rc<dyn Fn(&str, bool)> = Rc::new(|_, _| {});
+        let noop_str_str: Rc<dyn Fn(&str, &str)> = Rc::new(|_, _| {});
+        Self {
+            sidebar_bots: signal(Vec::new()),
+            needs_you_count: signal(0),
+            on_select_bot: noop_str.clone(),
+            on_open_needs_you: noop.clone(),
+            chat: crate::screens::bot_chat::BotChatBannerHost {
+                banner: signal(None),
+                busy: signal(false),
+                on_start_fresh: noop_str.clone(),
+                on_toggle_pause: noop_str_bool,
+                on_open_activity: noop_str.clone(),
+                on_open_needs_you: noop.clone(),
+                on_accept_offer: noop_str_str,
+            },
+            activity: crate::screens::bot_activity::BotActivityHost {
+                open: signal(false),
+                bot_name: signal(SharedString::from("")),
+                today: signal(Default::default()),
+                today_collapsed: signal(false),
+                workers: signal(Vec::new()),
+                items: signal(Vec::new()),
+                suggestions: signal(Vec::new()),
+                rooms: signal(Vec::new()),
+                dream: signal(Default::default()),
+                memory: signal(Default::default()),
+                busy: signal(false),
+                error: signal(None),
+                on_refresh: noop.clone(),
+                on_open_worker_session: noop_str.clone(),
+                on_open_worker_diff: noop_str.clone(),
+                on_dismiss_item: noop_str.clone(),
+                on_start_suggestion: noop_str.clone(),
+                on_dismiss_suggestion: noop_str.clone(),
+                on_toggle_look_around: noop_bool,
+                on_close: noop.clone(),
+            },
+            needs_you_inbox: crate::screens::needs_you_inbox::NeedsYouInboxHost {
+                open: signal(false),
+                items: signal(Vec::new()),
+                busy: signal(false),
+                error: signal(None),
+                on_refresh: noop.clone(),
+                on_open: noop_str.clone(),
+                on_approve: noop_str.clone(),
+                on_snooze: noop_str.clone(),
+                on_snooze_until: None,
+                on_dismiss: noop_str,
+                on_close: noop,
+            },
+        }
+    }
 }
 
 /// Release action determined by how far the finger slid upward while holding
@@ -1091,8 +1168,27 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
     }
     let rail_host = host.clone();
     let creating = host.new_session_open;
-    // A raised menu is the first thing the back key puts away.
-    pager.on_pre_back(move || menu::dismiss(overlays.menu));
+    // A raised menu is the first thing the back key puts away, followed by Bot sheets.
+    let bot_activity_open = host.bot.activity.open;
+    let bot_activity_close = host.bot.activity.on_close.clone();
+    let bot_inbox_open = host.bot.needs_you_inbox.open;
+    let bot_inbox_close = host.bot.needs_you_inbox.on_close.clone();
+    pager.on_pre_back(move || {
+        if menu::dismiss(overlays.menu) {
+            return true;
+        }
+        if bot_inbox_open.get_untracked() {
+            bot_inbox_open.set(false);
+            bot_inbox_close();
+            return true;
+        }
+        if bot_activity_open.get_untracked() {
+            bot_activity_open.set(false);
+            bot_activity_close();
+            return true;
+        }
+        false
+    });
     pager.on_back({
         let host = host.clone();
         move || match pager.page_untracked() {
@@ -1203,6 +1299,12 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
             on_interrupt: host.on_interrupt_team.clone(),
             on_close: host.on_close_team.clone(),
         }))
+        .child(crate::screens::bot_activity::bot_activity(
+            host.bot.activity.clone(),
+        ))
+        .child(crate::screens::needs_you_inbox::needs_you_inbox(
+            host.bot.needs_you_inbox.clone(),
+        ))
         .child(project_browser(host.project_browser.clone()))
         .child(menu::menu_layer(overlays.menu))
 }
@@ -1364,6 +1466,19 @@ fn shell(
     let sibling_strip_above = computed(move || {
         tabs_above_for_banner.get() || connection.get() != ConnectionState::Online
     });
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+    let phone_control_above = {
+        let state = host.phone_control.as_ref().map(|pc| pc.state);
+        computed(move || state.is_some_and(|s| s.with(|s| s.display_active)))
+    };
+    #[cfg(not(all(feature = "phone-control", not(target_os = "ios"))))]
+    let phone_control_above = computed(|| false);
+    let strip_above_bot_banner =
+        computed(move || sibling_strip_above.get() || phone_control_above.get());
+    let bot_chat_host = host.bot.chat.clone();
+    let bot_banner_signal = bot_chat_host.banner;
+    let terminal_strip_above =
+        computed(move || strip_above_bot_banner.get() || bot_banner_signal.with(Option::is_some));
     let create_host = NewSessionHost {
         workspaces: host.new_workspaces,
         workspace: host.new_workspace,
@@ -1455,6 +1570,25 @@ fn shell(
                 host.phone_control.clone(),
                 sibling_strip_above,
             ));
+            let column = column.child(when(
+                move || bot_banner_signal.with(Option::is_some),
+                move || {
+                    view()
+                        .z_index(2)
+                        .w_full()
+                        .flex_shrink_0()
+                        .pt(move || {
+                            if strip_above_bot_banner.get() {
+                                px(0.0)
+                            } else {
+                                px(top_bar_inset())
+                            }
+                        })
+                        .child(crate::screens::bot_chat::bot_chat_banner(
+                            bot_chat_host.clone(),
+                        ))
+                },
+            ));
             column
                 .child(
                     view()
@@ -1490,7 +1624,7 @@ fn shell(
                                         .min_h(px(0.0))
                                         .flex_col()
                                         .pt(move || {
-                                            if sibling_strip_above.get() {
+                                            if terminal_strip_above.get() {
                                                 px(0.0)
                                             } else {
                                                 px(top_bar_inset())
@@ -1728,6 +1862,27 @@ fn header(
                     move || history(),
                 ));
             }
+            if let Some(bot_id) = host
+                .bot
+                .chat
+                .banner
+                .with_untracked(|banner| banner.as_ref().map(|view| view.bot_id.clone()))
+            {
+                let open_activity = host.bot.chat.on_open_activity.clone();
+                lead.push(MenuEntry::new(
+                    icon!("activity"),
+                    copy::text("Bot activity", "Bot 动态", "Bot 動態"),
+                    move || open_activity(&bot_id),
+                ));
+            }
+            if host.bot.needs_you_count.get_untracked() > 0 {
+                let open_needs_you = host.bot.on_open_needs_you.clone();
+                lead.push(MenuEntry::new(
+                    icon!("circle-question-mark"),
+                    copy::text("Needs you", "待你确认", "待你確認"),
+                    move || open_needs_you(),
+                ));
+            }
             let team = host.on_open_team.clone();
             lead.push(MenuEntry::new(
                 icon!("bot"),
@@ -1898,37 +2053,62 @@ fn header(
                             )
                         },
                     )
-                    .otherwise(move || {
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(theme::SPACING_SM))
-                            // The drawer owns "new session": its own control is the
-                            // one place to start one, so the header does not offer a
-                            // second way to the same page.
-                            .child(
-                                surface::round_button(
-                                    icon!("panel-right"),
-                                    copy::text(
-                                        "Files, Git, and terminal",
-                                        "文件、Git 与终端",
-                                        "檔案、Git 與終端機",
-                                    ),
-                                    move || pager.open(ShellPage::Workbench),
-                                )
-                                .bg(theme::header_pane)
-                                .shadow(theme::floating_pane_shadow())
-                                .relative()
+                    .otherwise({
+                        let bot_needs_you_count = host.bot.needs_you_count;
+                        let on_open_needs_you = host.bot.on_open_needs_you.clone();
+                        move || {
+                            let on_open_needs_you = on_open_needs_you.clone();
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(theme::SPACING_SM))
                                 .child(when(
-                                    terminal_running,
-                                    || {
-                                        surface::status_dot(theme::accent_success)
-                                            .absolute()
-                                            .top(px(3.0))
-                                            .right(px(3.0))
+                                    move || bot_needs_you_count.get() > 0,
+                                    move || {
+                                        let on_open = on_open_needs_you.clone();
+                                        surface::round_button(
+                                            icon!("bot"),
+                                            copy::text("Needs you", "待你确认", "待你確認"),
+                                            move || on_open(),
+                                        )
+                                        .bg(theme::header_pane)
+                                        .shadow(theme::floating_pane_shadow())
+                                        .relative()
+                                        .child(
+                                            surface::status_dot(theme::accent_yellow)
+                                                .absolute()
+                                                .top(px(3.0))
+                                                .right(px(3.0)),
+                                        )
                                     },
-                                )),
-                            )
+                                ))
+                                // The drawer owns "new session": its own control is the
+                                // one place to start one, so the header does not offer a
+                                // second way to the same page.
+                                .child(
+                                    surface::round_button(
+                                        icon!("panel-right"),
+                                        copy::text(
+                                            "Files, Git, and terminal",
+                                            "文件、Git 与终端",
+                                            "檔案、Git 與終端機",
+                                        ),
+                                        move || pager.open(ShellPage::Workbench),
+                                    )
+                                    .bg(theme::header_pane)
+                                    .shadow(theme::floating_pane_shadow())
+                                    .relative()
+                                    .child(when(
+                                        terminal_running,
+                                        || {
+                                            surface::status_dot(theme::accent_success)
+                                                .absolute()
+                                                .top(px(3.0))
+                                                .right(px(3.0))
+                                        },
+                                    )),
+                                )
+                        }
                     }),
                 ),
         )
@@ -2282,7 +2462,10 @@ fn timeline_view(
     let tabs_above = group_tabs_visible(&host);
     let connection = host.connection;
     let find_open = host.find_open;
-    let banner_above = computed(move || connection.get() != ConnectionState::Online);
+    let bot_banner = host.bot.chat.banner;
+    let banner_above = computed(move || {
+        connection.get() != ConnectionState::Online || bot_banner.with(Option::is_some)
+    });
     // The tabs and the connection strip are siblings of the list, so when
     // either is up it has already cleared the bar and the list starts under it.
     let sibling_strip_above = computed(move || tabs_above.get() || banner_above.get());
@@ -9040,6 +9223,21 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                     )
                 }),
         )
+        // Persistent Vibex Bots above the project tree (hidden when none exist).
+        .child({
+            let on_select_bot = host.bot.on_select_bot.clone();
+            let select_and_close: Rc<dyn Fn(&str)> = Rc::new(move |bot_id: &str| {
+                on_select_bot(bot_id);
+                pager.close();
+            });
+            crate::screens::bot_chat::bot_sidebar_section(
+                host.bot.sidebar_bots,
+                host.bot.needs_you_count,
+                select_and_close,
+                host.bot.chat.on_open_activity.clone(),
+                host.bot.on_open_needs_you.clone(),
+            )
+        })
         // The tree's name, and the way to add to its top level.
         .child(
             view()

@@ -1,0 +1,1516 @@
+//! Mobile Vibex Bot controller bridging `BotBackend` (over `WebRemoteBackend`)
+//! to the native mobile UI surfaces: sidebar `Bots` section, active Bot chat
+//! banner, `Bot activity` bottom sheet, and global `Needs you` inbox sheet.
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, HashSet},
+    rc::Rc,
+    sync::Arc,
+};
+
+use chrono::{
+    DateTime, Datelike as _, Duration, FixedOffset, Local, NaiveTime, TimeZone as _, Timelike as _,
+    Utc, Weekday,
+};
+use nsh_core::prelude::*;
+use vibex_backend::{
+    AgentBackend, BackendError, BackendErrorKind, BotBackend, MutationRequest, WorkspaceSummary,
+};
+use vibex_core::{
+    ApprovalResponder, BotAvatar, BotAvatarKind, BotExpressionState, BotId, BotInboxMarkState,
+    BotItemId, BotMascotSpecies, BotMemorySnapshot, BotNeedsYouEntry, BotRecord, BotRoomRecord,
+    BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest, BotUpNextSuggestion,
+    FirstLookStepStatus, PermissionResolution, PermissionResponseKind, ProjectId, RequestId,
+    ResolvePermissionRequest, UpdateBotRequest, WorkspaceId,
+};
+
+use crate::session::detach;
+use vibex_mobile_ui::{
+    copy,
+    screens::{
+        bot_activity::{
+            BotActivityHost, BotDreamSummaryView, BotItemRowView, BotMemorySummaryView,
+            BotRoomRowView, BotTodaySummaryView, BotUpNextRowView, BotWorkerRowView,
+        },
+        bot_chat::{BotChatBannerHost, BotChatBannerView, BotOfferCardView, BotSidebarRowView},
+        needs_you_inbox::{NeedsYouCardView, NeedsYouInboxHost, SnoozePresetView},
+        session::BotSessionHost,
+    },
+};
+use vibex_ui::{
+    bot_composite_svg_markup, bot_expression_label_for_locale, bot_item_status_label_for_locale,
+    bot_snooze_preset_label_for_locale,
+};
+
+/// Default snooze window (1 hour) when a user taps the generic `Snooze` button.
+const DEFAULT_SNOOZE_MS: i64 = 60 * 60 * 1000;
+
+/// Callbacks supplied by [`crate::session::SessionService`] so Bot actions can
+/// navigate sessions, reload session listings, and open the Git diff surface.
+#[derive(Clone)]
+pub(crate) struct BotNavigationCallbacks {
+    /// Opens an existing session by id.
+    pub on_open_session: Rc<dyn Fn(&str)>,
+    /// Opens an existing session and switches straight to its Git changes tab.
+    pub on_open_session_diff: Rc<dyn Fn(&str)>,
+    /// Reloads the session list from the host and then opens `session_id`.
+    pub on_reload_and_open_session: Rc<dyn Fn(String)>,
+}
+
+#[derive(Default)]
+struct BotCache {
+    statuses: Vec<BotStatusSnapshot>,
+    needs_you: Vec<BotNeedsYouEntry>,
+    rooms: Vec<BotRoomRecord>,
+    /// Maps every known Bot session id (home + thread + routine runs) to its owning `BotId`.
+    session_to_bot: BTreeMap<String, BotId>,
+    /// Maps `BotNeedsYouEntry.id` to the backing entry so approve/snooze/dismiss can dispatch RPCs.
+    needs_you_by_id: BTreeMap<String, BotNeedsYouEntry>,
+}
+
+/// Reactive state + `BotBackend` RPC controller owned by `SessionService`.
+#[derive(Clone)]
+pub(crate) struct BotController {
+    bot_backend: Arc<dyn BotBackend>,
+    agent_backend: Arc<dyn AgentBackend>,
+    alive: Rc<Cell<bool>>,
+    generation: Rc<Cell<u64>>,
+    workspaces: Signal<Vec<WorkspaceSummary>>,
+    active_session: Rc<RefCell<Option<String>>>,
+    activity_bot_id: Rc<RefCell<Option<BotId>>>,
+    cache: Rc<RefCell<BotCache>>,
+    // Sidebar + header signals
+    sidebar_bots: Signal<Vec<BotSidebarRowView>>,
+    needs_you_count: Signal<usize>,
+    // Active Bot chat banner signals
+    chat_banner: Signal<Option<BotChatBannerView>>,
+    chat_busy: Signal<bool>,
+    // Bot activity sheet signals
+    activity_open: Signal<bool>,
+    activity_bot_name: Signal<SharedString>,
+    activity_today: Signal<BotTodaySummaryView>,
+    activity_today_collapsed: Signal<bool>,
+    activity_workers: Signal<Vec<BotWorkerRowView>>,
+    activity_items: Signal<Vec<BotItemRowView>>,
+    activity_suggestions: Signal<Vec<BotUpNextRowView>>,
+    activity_rooms: Signal<Vec<BotRoomRowView>>,
+    activity_dream: Signal<BotDreamSummaryView>,
+    activity_memory: Signal<BotMemorySummaryView>,
+    activity_busy: Signal<bool>,
+    activity_error: Signal<Option<SharedString>>,
+    // Global Needs you inbox sheet signals
+    inbox_open: Signal<bool>,
+    inbox_items: Signal<Vec<NeedsYouCardView>>,
+    inbox_busy: Signal<bool>,
+    inbox_error: Signal<Option<SharedString>>,
+}
+
+impl BotController {
+    pub(crate) fn new(
+        bot_backend: Arc<dyn BotBackend>,
+        agent_backend: Arc<dyn AgentBackend>,
+        alive: Rc<Cell<bool>>,
+        workspaces: Signal<Vec<WorkspaceSummary>>,
+    ) -> Self {
+        Self {
+            bot_backend,
+            agent_backend,
+            alive,
+            generation: Rc::new(Cell::new(0)),
+            workspaces,
+            active_session: Rc::new(RefCell::new(None)),
+            activity_bot_id: Rc::new(RefCell::new(None)),
+            cache: Rc::new(RefCell::new(BotCache::default())),
+            sidebar_bots: signal(Vec::new()),
+            needs_you_count: signal(0),
+            chat_banner: signal(None),
+            chat_busy: signal(false),
+            activity_open: signal(false),
+            activity_bot_name: signal(SharedString::from("")),
+            activity_today: signal(BotTodaySummaryView::default()),
+            activity_today_collapsed: signal(false),
+            activity_workers: signal(Vec::new()),
+            activity_items: signal(Vec::new()),
+            activity_suggestions: signal(Vec::new()),
+            activity_rooms: signal(Vec::new()),
+            activity_dream: signal(BotDreamSummaryView::default()),
+            activity_memory: signal(BotMemorySummaryView::default()),
+            activity_busy: signal(false),
+            activity_error: signal(None),
+            inbox_open: signal(false),
+            inbox_items: signal(Vec::new()),
+            inbox_busy: signal(false),
+            inbox_error: signal(None),
+        }
+    }
+
+    pub(crate) fn bot_backend(&self) -> Arc<dyn BotBackend> {
+        self.bot_backend.clone()
+    }
+
+    /// Returns the owning `BotId` when `session_id` belongs to a persistent Vibex Bot.
+    pub(crate) fn bot_for_session(&self, session_id: &str) -> Option<BotId> {
+        self.cache.borrow().session_to_bot.get(session_id).cloned()
+    }
+
+    /// Returns the home conversation session id for a Bot, if known.
+    pub(crate) fn home_session_for_bot(&self, bot_id: &str) -> Option<String> {
+        self.cache
+            .borrow()
+            .statuses
+            .iter()
+            .find(|status| status.bot.id.as_str() == bot_id)
+            .and_then(|status| {
+                status
+                    .bot
+                    .home_session_id
+                    .as_ref()
+                    .map(|id| id.as_str().to_owned())
+            })
+    }
+
+    /// Resets all cached Bot projections and closes transient Bot sheets on disconnect/reset.
+    pub(crate) fn reset(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
+        *self.active_session.borrow_mut() = None;
+        *self.activity_bot_id.borrow_mut() = None;
+        *self.cache.borrow_mut() = BotCache::default();
+        self.sidebar_bots.set(Vec::new());
+        self.needs_you_count.set(0);
+        self.chat_banner.set(None);
+        self.chat_busy.set(false);
+        self.activity_open.set(false);
+        self.activity_bot_name.set(SharedString::from(""));
+        self.activity_today.set(BotTodaySummaryView::default());
+        self.activity_workers.set(Vec::new());
+        self.activity_items.set(Vec::new());
+        self.activity_suggestions.set(Vec::new());
+        self.activity_rooms.set(Vec::new());
+        self.activity_dream.set(BotDreamSummaryView::default());
+        self.activity_memory.set(BotMemorySummaryView::default());
+        self.activity_busy.set(false);
+        self.activity_error.set(None);
+        self.inbox_open.set(false);
+        self.inbox_items.set(Vec::new());
+        self.inbox_busy.set(false);
+        self.inbox_error.set(None);
+    }
+
+    /// Updates active-session highlights in the sidebar and refreshes the active Bot chat banner.
+    pub(crate) fn sync_active_session(&self, active_session_id: Option<&str>) {
+        *self.active_session.borrow_mut() = active_session_id.map(str::to_owned);
+        self.reproject_overview();
+    }
+
+    /// Fetches all Bot statuses, global `Needs you` items, Bot rooms, and Bot session links
+    /// from the paired host. Silently degrades to empty state when the host does not expose Bots.
+    pub(crate) fn refresh_overview(&self, active_session_id: Option<String>) {
+        if let Some(active) = active_session_id {
+            *self.active_session.borrow_mut() = Some(active);
+        }
+        let generation = self.generation.get().wrapping_add(1);
+        self.generation.set(generation);
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        detach(async move {
+            let fetched = crate::runtime::handle()
+                .spawn(async move {
+                    let statuses = match backend.list_bot_statuses().await {
+                        Ok(statuses) => statuses,
+                        Err(err) if is_bot_unsupported(&err) => {
+                            return Ok(OverviewFetch::Unsupported);
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    let needs_you = backend.list_needs_you(None).await.unwrap_or_default();
+                    let rooms = backend.list_bot_rooms().await.unwrap_or_default();
+
+                    let mut session_to_bot = BTreeMap::new();
+                    for status in &statuses {
+                        if let Some(home) = status.bot.home_session_id.as_ref() {
+                            session_to_bot.insert(home.as_str().to_owned(), status.bot.id.clone());
+                        }
+                        if let Ok(links) = backend.list_bot_sessions(status.bot.id.clone()).await {
+                            for link in links {
+                                session_to_bot
+                                    .insert(link.session_id.as_str().to_owned(), link.bot_id);
+                            }
+                        }
+                    }
+
+                    Ok(OverviewFetch::Loaded {
+                        statuses,
+                        needs_you,
+                        rooms,
+                        session_to_bot,
+                    })
+                })
+                .await;
+
+            if !controller.alive.get() || controller.generation.get() != generation {
+                return;
+            }
+            match fetched {
+                Ok(Ok(OverviewFetch::Unsupported)) => {
+                    *controller.cache.borrow_mut() = BotCache::default();
+                    controller.reproject_overview();
+                }
+                Ok(Ok(OverviewFetch::Loaded {
+                    statuses,
+                    needs_you,
+                    rooms,
+                    session_to_bot,
+                })) => {
+                    {
+                        let mut cache = controller.cache.borrow_mut();
+                        cache.statuses = statuses;
+                        cache.needs_you_by_id = needs_you
+                            .iter()
+                            .map(|entry| (entry.id.clone(), entry.clone()))
+                            .collect();
+                        cache.needs_you = needs_you;
+                        cache.rooms = rooms;
+                        cache.session_to_bot = session_to_bot;
+                    }
+                    controller.reproject_overview();
+                    if controller.inbox_open.get_untracked() {
+                        controller.reproject_inbox();
+                    }
+                }
+                Ok(Err(_)) | Err(_) => {
+                    // Keep last known good snapshot on transient network hiccups.
+                }
+            }
+        });
+    }
+
+    fn reproject_overview(&self) {
+        let active_session = self.active_session.borrow().clone();
+        let spaces = self.workspaces.get_untracked();
+        let cache = self.cache.borrow();
+        let active_bot_id = active_session
+            .as_deref()
+            .and_then(|sid| cache.session_to_bot.get(sid))
+            .cloned();
+        let locale = copy::language().locale();
+        let sidebar_rows = project_sidebar_rows(&cache.statuses, active_bot_id.as_ref(), locale);
+        let banner = active_bot_id.as_ref().and_then(|bot_id| {
+            cache
+                .statuses
+                .iter()
+                .find(|status| &status.bot.id == bot_id)
+                .map(|status| project_chat_banner(status, &cache.statuses, &spaces, locale))
+        });
+        let total_needs_you = cache.needs_you.len();
+        drop(cache);
+
+        self.sidebar_bots.set(sidebar_rows);
+        self.needs_you_count.set(total_needs_you);
+        self.chat_banner.set(banner);
+    }
+
+    fn reproject_inbox(&self) {
+        let cache = self.cache.borrow();
+        let locale = copy::language().locale();
+        let presets = current_local_snooze_presets(now_utc_ms(), locale);
+        let cards = project_needs_you_cards(&cache.needs_you, &cache.statuses, &presets);
+        drop(cache);
+        self.inbox_items.set(cards);
+    }
+
+    /// Opens the `Bot activity` bottom sheet for `bot_id` and refreshes live details.
+    pub(crate) fn open_activity(&self, bot_id: &str) {
+        let Ok(parsed) = BotId::parse(bot_id) else {
+            return;
+        };
+        *self.activity_bot_id.borrow_mut() = Some(parsed.clone());
+        // Seed immediately from cached status so the sheet opens with zero flash.
+        if let Some(status) = self
+            .cache
+            .borrow()
+            .statuses
+            .iter()
+            .find(|s| s.bot.id == parsed)
+            .cloned()
+        {
+            let rooms = self.cache.borrow().rooms.clone();
+            let all_statuses = self.cache.borrow().statuses.clone();
+            self.apply_activity_status(&status, &rooms, &all_statuses);
+        }
+        self.activity_error.set(None);
+        self.activity_open.set(true);
+        self.refresh_activity();
+    }
+
+    /// Refreshes the currently open `Bot activity` sheet from the paired host.
+    pub(crate) fn refresh_activity(&self) {
+        let Some(bot_id) = self.activity_bot_id.borrow().clone() else {
+            return;
+        };
+        self.activity_busy.set(true);
+        self.activity_error.set(None);
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move {
+                    let status = backend.get_bot_status(bot_id.clone()).await?;
+                    let today = backend
+                        .get_today_digest(Some(bot_id.clone()), Some(24))
+                        .await
+                        .ok();
+                    let suggestions = backend
+                        .list_suggestions(bot_id.clone())
+                        .await
+                        .unwrap_or_default();
+                    let memory = backend.memory_snapshot(bot_id.clone()).await.ok();
+                    let rooms = backend.list_bot_rooms().await.unwrap_or_default();
+                    Ok::<ActivityFetch, BackendError>(ActivityFetch {
+                        status,
+                        today,
+                        suggestions,
+                        memory,
+                        rooms,
+                    })
+                })
+                .await;
+
+            if !controller.alive.get() {
+                return;
+            }
+            controller.activity_busy.set(false);
+            match result {
+                Ok(Ok(fetched)) => {
+                    let all_statuses = {
+                        let mut cache = controller.cache.borrow_mut();
+                        if let Some(existing) = cache
+                            .statuses
+                            .iter_mut()
+                            .find(|s| s.bot.id == fetched.status.bot.id)
+                        {
+                            *existing = fetched.status.clone();
+                        } else {
+                            cache.statuses.push(fetched.status.clone());
+                        }
+                        cache.rooms = fetched.rooms.clone();
+                        cache.statuses.clone()
+                    };
+                    controller.apply_activity_status(
+                        &fetched.status,
+                        &fetched.rooms,
+                        &all_statuses,
+                    );
+                    if let Some(today) = fetched.today {
+                        controller.activity_today.set(project_today_summary(&today));
+                    }
+                    controller
+                        .activity_suggestions
+                        .set(project_suggestions(&fetched.suggestions));
+                    if let Some(memory) = fetched.memory {
+                        controller
+                            .activity_memory
+                            .set(project_memory_summary(&memory, &fetched.status.bot));
+                    }
+                    controller.reproject_overview();
+                }
+                Ok(Err(err)) => {
+                    controller.activity_error.set(Some(err.message.into()));
+                }
+                Err(err) => {
+                    controller.activity_error.set(Some(err.to_string().into()));
+                }
+            }
+        });
+    }
+
+    fn apply_activity_status(
+        &self,
+        status: &BotStatusSnapshot,
+        rooms: &[BotRoomRecord],
+        all_statuses: &[BotStatusSnapshot],
+    ) {
+        let locale = copy::language().locale();
+        self.activity_bot_name
+            .set(SharedString::from(status.bot.name.clone()));
+        self.activity_workers.set(
+            status
+                .active_workers
+                .iter()
+                .map(|worker| BotWorkerRowView {
+                    delegation_id: worker.delegation_id.as_str().to_owned(),
+                    title: worker.title.clone(),
+                    status: worker.status.clone(),
+                    child_session_id: worker
+                        .child_session_id
+                        .as_ref()
+                        .map(|id| id.as_str().to_owned()),
+                    human_controlled: worker.human_controlled,
+                })
+                .collect(),
+        );
+        self.activity_items.set(
+            status
+                .open_items
+                .iter()
+                .map(|item| BotItemRowView {
+                    id: item.id.as_str().to_owned(),
+                    number: item.number,
+                    title: item.title.clone(),
+                    status: bot_item_status_label_for_locale(item.status, locale).to_owned(),
+                })
+                .collect(),
+        );
+        self.activity_rooms
+            .set(project_rooms_for_bot(&status.bot.id, rooms, all_statuses));
+        self.activity_memory.update(|mem| {
+            mem.look_around_enabled = status.bot.look_around.enabled;
+            mem.look_around_interval_minutes = status.bot.look_around.interval_minutes;
+        });
+    }
+
+    /// Opens the global `Needs you` inbox sheet and refreshes pending items.
+    pub(crate) fn open_inbox(&self) {
+        self.inbox_error.set(None);
+        self.reproject_inbox();
+        self.inbox_open.set(true);
+        self.refresh_inbox();
+    }
+
+    pub(crate) fn refresh_inbox(&self) {
+        self.inbox_busy.set(true);
+        self.inbox_error.set(None);
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move { backend.list_needs_you(None).await })
+                .await;
+            if !controller.alive.get() {
+                return;
+            }
+            controller.inbox_busy.set(false);
+            match result {
+                Ok(Ok(entries)) => {
+                    {
+                        let mut cache = controller.cache.borrow_mut();
+                        cache.needs_you_by_id = entries
+                            .iter()
+                            .map(|entry| (entry.id.clone(), entry.clone()))
+                            .collect();
+                        cache.needs_you = entries;
+                    }
+                    controller.reproject_inbox();
+                    controller.reproject_overview();
+                }
+                Ok(Err(err)) => {
+                    controller.inbox_error.set(Some(err.message.into()));
+                }
+                Err(err) => {
+                    controller.inbox_error.set(Some(err.to_string().into()));
+                }
+            }
+        });
+    }
+
+    /// Starts a fresh home chat for `bot_id` (while retaining its long-term memory)
+    /// and navigates to the newly created session.
+    pub(crate) fn start_fresh(&self, bot_id: &str, nav: BotNavigationCallbacks) {
+        let Ok(parsed) = BotId::parse(bot_id) else {
+            return;
+        };
+        self.chat_busy.set(true);
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move { backend.start_fresh_home_chat(parsed).await })
+                .await;
+            if !controller.alive.get() {
+                return;
+            }
+            controller.chat_busy.set(false);
+            if let Ok(Ok(session)) = result {
+                let new_id = session.id.as_str().to_owned();
+                (nav.on_reload_and_open_session)(new_id.clone());
+                controller.refresh_overview(Some(new_id));
+            }
+        });
+    }
+
+    /// Toggles pause/resume for `bot_id`.
+    pub(crate) fn toggle_pause(&self, bot_id: &str, currently_paused: bool) {
+        let Ok(parsed) = BotId::parse(bot_id) else {
+            return;
+        };
+        self.chat_busy.set(true);
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move {
+                    if currently_paused {
+                        backend.resume_bot(parsed).await
+                    } else {
+                        backend.pause_bot(parsed).await
+                    }
+                })
+                .await;
+            if !controller.alive.get() {
+                return;
+            }
+            controller.chat_busy.set(false);
+            if let Ok(Ok(_)) = result {
+                controller.refresh_overview(None);
+                if controller.activity_open.get_untracked() {
+                    controller.refresh_activity();
+                }
+            }
+        });
+    }
+
+    /// Accepts an idempotent inline offer card (`authorize_project:<project_id>`, etc.).
+    pub(crate) fn accept_offer(&self, bot_id: &str, offer_id: &str) {
+        let Ok(parsed_bot) = BotId::parse(bot_id) else {
+            return;
+        };
+        let grant_project = parse_offer_grant_project_id(offer_id);
+        let offer_key = offer_id.to_owned();
+        self.chat_busy.set(true);
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move {
+                    backend
+                        .accept_offer(parsed_bot, offer_key, grant_project)
+                        .await
+                })
+                .await;
+            if !controller.alive.get() {
+                return;
+            }
+            controller.chat_busy.set(false);
+            if let Ok(Ok(_)) = result {
+                controller.refresh_overview(None);
+            }
+        });
+    }
+
+    fn dismiss_activity_item(&self, item_id: &str) {
+        let Ok(parsed) = BotItemId::parse(item_id) else {
+            return;
+        };
+        self.activity_busy.set(true);
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move { backend.dismiss_item(parsed).await })
+                .await;
+            if !controller.alive.get() {
+                return;
+            }
+            controller.activity_busy.set(false);
+            match result {
+                Ok(Ok(_)) => {
+                    controller.refresh_activity();
+                    controller.refresh_overview(None);
+                }
+                Ok(Err(err)) => controller.activity_error.set(Some(err.message.into())),
+                Err(err) => controller.activity_error.set(Some(err.to_string().into())),
+            }
+        });
+    }
+
+    fn update_suggestion(&self, suggestion_id: &str, status: BotSuggestionStatus) {
+        let Some(bot_id) = self.activity_bot_id.borrow().clone() else {
+            return;
+        };
+        let suggestion_id = suggestion_id.to_owned();
+        self.activity_busy.set(true);
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move {
+                    backend
+                        .update_suggestion(bot_id, suggestion_id, status)
+                        .await
+                })
+                .await;
+            if !controller.alive.get() {
+                return;
+            }
+            controller.activity_busy.set(false);
+            match result {
+                Ok(Ok(_)) => controller.refresh_activity(),
+                Ok(Err(err)) => controller.activity_error.set(Some(err.message.into())),
+                Err(err) => controller.activity_error.set(Some(err.to_string().into())),
+            }
+        });
+    }
+
+    fn toggle_look_around(&self, enabled: bool) {
+        let Some(bot_id) = self.activity_bot_id.borrow().clone() else {
+            return;
+        };
+        let mut look_around = self
+            .cache
+            .borrow()
+            .statuses
+            .iter()
+            .find(|s| s.bot.id == bot_id)
+            .map(|s| s.bot.look_around.clone())
+            .unwrap_or_default();
+        look_around.enabled = enabled;
+        self.activity_busy.set(true);
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        detach(async move {
+            let request = UpdateBotRequest {
+                bot_id: bot_id.clone(),
+                name: None,
+                description: None,
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: None,
+                skill_project_ids: None,
+                memory_config: None,
+                look_around: Some(look_around),
+            };
+            let result = crate::runtime::handle()
+                .spawn(async move { backend.update_bot(bot_id, request).await })
+                .await;
+            if !controller.alive.get() {
+                return;
+            }
+            controller.activity_busy.set(false);
+            match result {
+                Ok(Ok(_)) => {
+                    controller.refresh_activity();
+                    controller.refresh_overview(None);
+                }
+                Ok(Err(err)) => controller.activity_error.set(Some(err.message.into())),
+                Err(err) => controller.activity_error.set(Some(err.to_string().into())),
+            }
+        });
+    }
+
+    fn approve_needs_you(&self, entry_id: &str) {
+        let Some(entry) = self.cache.borrow().needs_you_by_id.get(entry_id).cloned() else {
+            return;
+        };
+        self.inbox_busy.set(true);
+        self.inbox_error.set(None);
+        let controller = self.clone();
+        let bot_backend = self.bot_backend.clone();
+        let agent_backend = self.agent_backend.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move {
+                    if let Some(request_id) = entry
+                        .approval_request_id
+                        .as_deref()
+                        .and_then(|raw| RequestId::parse(raw).ok())
+                    {
+                        let target_session = entry
+                            .worker_session_id
+                            .clone()
+                            .unwrap_or_else(|| entry.session_id.clone());
+                        agent_backend
+                            .resolve_permission(MutationRequest::new(ResolvePermissionRequest {
+                                session_id: target_session.clone(),
+                                request_id: request_id.clone(),
+                                resolution: PermissionResolution {
+                                    request_id,
+                                    session_id: target_session,
+                                    response: PermissionResponseKind::Approve,
+                                    responder_device_id: None,
+                                    provider_resolution_id: None,
+                                    note: None,
+                                    resolved_at_ms: now_utc_ms(),
+                                    responder: Some(ApprovalResponder::Human),
+                                },
+                            }))
+                            .await?;
+                    } else {
+                        bot_backend
+                            .mark_inbox_state(
+                                entry.bot_id.clone(),
+                                entry.id.clone(),
+                                BotInboxMarkState::Cleared,
+                            )
+                            .await?;
+                    }
+                    Ok::<(), BackendError>(())
+                })
+                .await;
+            if !controller.alive.get() {
+                return;
+            }
+            controller.inbox_busy.set(false);
+            match result {
+                Ok(Ok(())) => {
+                    controller.refresh_inbox();
+                    controller.refresh_overview(None);
+                }
+                Ok(Err(err)) => controller.inbox_error.set(Some(err.message.into())),
+                Err(err) => controller.inbox_error.set(Some(err.to_string().into())),
+            }
+        });
+    }
+
+    fn snooze_needs_you(&self, entry_id: &str, until_ms: Option<i64>) {
+        let Some(entry) = self.cache.borrow().needs_you_by_id.get(entry_id).cloned() else {
+            return;
+        };
+        let target_ms = until_ms.unwrap_or_else(|| now_utc_ms() + DEFAULT_SNOOZE_MS);
+        self.inbox_busy.set(true);
+        self.inbox_error.set(None);
+        let controller = self.clone();
+        let bot_backend = self.bot_backend.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move {
+                    if let Some(item_id) = entry.item_id.clone() {
+                        bot_backend.snooze_item(item_id, target_ms).await?;
+                    } else {
+                        bot_backend
+                            .mark_inbox_state(
+                                entry.bot_id.clone(),
+                                entry.id.clone(),
+                                BotInboxMarkState::Read,
+                            )
+                            .await?;
+                    }
+                    Ok::<(), BackendError>(())
+                })
+                .await;
+            if !controller.alive.get() {
+                return;
+            }
+            controller.inbox_busy.set(false);
+            match result {
+                Ok(Ok(())) => {
+                    controller.refresh_inbox();
+                    controller.refresh_overview(None);
+                }
+                Ok(Err(err)) => controller.inbox_error.set(Some(err.message.into())),
+                Err(err) => controller.inbox_error.set(Some(err.to_string().into())),
+            }
+        });
+    }
+
+    fn dismiss_needs_you(&self, entry_id: &str) {
+        let Some(entry) = self.cache.borrow().needs_you_by_id.get(entry_id).cloned() else {
+            return;
+        };
+        self.inbox_busy.set(true);
+        self.inbox_error.set(None);
+        let controller = self.clone();
+        let bot_backend = self.bot_backend.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move {
+                    if let Some(item_id) = entry.item_id.clone() {
+                        bot_backend.dismiss_item(item_id).await?;
+                    } else {
+                        bot_backend
+                            .mark_inbox_state(
+                                entry.bot_id.clone(),
+                                entry.id.clone(),
+                                BotInboxMarkState::Cleared,
+                            )
+                            .await?;
+                    }
+                    Ok::<(), BackendError>(())
+                })
+                .await;
+            if !controller.alive.get() {
+                return;
+            }
+            controller.inbox_busy.set(false);
+            match result {
+                Ok(Ok(())) => {
+                    controller.refresh_inbox();
+                    controller.refresh_overview(None);
+                }
+                Ok(Err(err)) => controller.inbox_error.set(Some(err.message.into())),
+                Err(err) => controller.inbox_error.set(Some(err.to_string().into())),
+            }
+        });
+    }
+
+    /// Builds the `BotSessionHost` consumed by `vibex_mobile_ui::screens::session`.
+    pub(crate) fn host(&self, nav: BotNavigationCallbacks) -> BotSessionHost {
+        BotSessionHost {
+            sidebar_bots: self.sidebar_bots,
+            needs_you_count: self.needs_you_count,
+            on_select_bot: {
+                let controller = self.clone();
+                let nav = nav.clone();
+                Rc::new(move |bot_id: &str| {
+                    if let Some(session_id) = controller.home_session_for_bot(bot_id) {
+                        (nav.on_open_session)(&session_id);
+                    } else {
+                        controller.start_fresh(bot_id, nav.clone());
+                    }
+                })
+            },
+            on_open_needs_you: {
+                let controller = self.clone();
+                Rc::new(move || controller.open_inbox())
+            },
+            chat: BotChatBannerHost {
+                banner: self.chat_banner,
+                busy: self.chat_busy,
+                on_start_fresh: {
+                    let controller = self.clone();
+                    let nav = nav.clone();
+                    Rc::new(move |bot_id: &str| controller.start_fresh(bot_id, nav.clone()))
+                },
+                on_toggle_pause: {
+                    let controller = self.clone();
+                    Rc::new(move |bot_id: &str, paused: bool| {
+                        controller.toggle_pause(bot_id, paused)
+                    })
+                },
+                on_open_activity: {
+                    let controller = self.clone();
+                    Rc::new(move |bot_id: &str| controller.open_activity(bot_id))
+                },
+                on_open_needs_you: {
+                    let controller = self.clone();
+                    Rc::new(move || controller.open_inbox())
+                },
+                on_accept_offer: {
+                    let controller = self.clone();
+                    Rc::new(move |bot_id: &str, offer_id: &str| {
+                        controller.accept_offer(bot_id, offer_id)
+                    })
+                },
+            },
+            activity: BotActivityHost {
+                open: self.activity_open,
+                bot_name: self.activity_bot_name,
+                today: self.activity_today,
+                today_collapsed: self.activity_today_collapsed,
+                workers: self.activity_workers,
+                items: self.activity_items,
+                suggestions: self.activity_suggestions,
+                rooms: self.activity_rooms,
+                dream: self.activity_dream,
+                memory: self.activity_memory,
+                busy: self.activity_busy,
+                error: self.activity_error,
+                on_refresh: {
+                    let controller = self.clone();
+                    Rc::new(move || controller.refresh_activity())
+                },
+                on_open_worker_session: {
+                    let controller = self.clone();
+                    let on_open = nav.on_open_session.clone();
+                    Rc::new(move |session_id: &str| {
+                        controller.activity_open.set(false);
+                        on_open(session_id);
+                    })
+                },
+                on_open_worker_diff: {
+                    let controller = self.clone();
+                    let on_open_diff = nav.on_open_session_diff.clone();
+                    Rc::new(move |session_id: &str| {
+                        controller.activity_open.set(false);
+                        on_open_diff(session_id);
+                    })
+                },
+                on_dismiss_item: {
+                    let controller = self.clone();
+                    Rc::new(move |item_id: &str| controller.dismiss_activity_item(item_id))
+                },
+                on_start_suggestion: {
+                    let controller = self.clone();
+                    Rc::new(move |suggestion_id: &str| {
+                        controller.update_suggestion(suggestion_id, BotSuggestionStatus::Started)
+                    })
+                },
+                on_dismiss_suggestion: {
+                    let controller = self.clone();
+                    Rc::new(move |suggestion_id: &str| {
+                        controller.update_suggestion(suggestion_id, BotSuggestionStatus::Dismissed)
+                    })
+                },
+                on_toggle_look_around: {
+                    let controller = self.clone();
+                    Rc::new(move |enabled: bool| controller.toggle_look_around(enabled))
+                },
+                on_close: {
+                    let controller = self.clone();
+                    Rc::new(move || controller.activity_open.set(false))
+                },
+            },
+            needs_you_inbox: NeedsYouInboxHost {
+                open: self.inbox_open,
+                items: self.inbox_items,
+                busy: self.inbox_busy,
+                error: self.inbox_error,
+                on_refresh: {
+                    let controller = self.clone();
+                    Rc::new(move || controller.refresh_inbox())
+                },
+                on_open: {
+                    let controller = self.clone();
+                    let on_open = nav.on_open_session.clone();
+                    Rc::new(move |session_id: &str| {
+                        controller.inbox_open.set(false);
+                        on_open(session_id);
+                    })
+                },
+                on_approve: {
+                    let controller = self.clone();
+                    Rc::new(move |entry_id: &str| controller.approve_needs_you(entry_id))
+                },
+                on_snooze: {
+                    let controller = self.clone();
+                    Rc::new(move |entry_id: &str| controller.snooze_needs_you(entry_id, None))
+                },
+                on_snooze_until: Some({
+                    let controller = self.clone();
+                    Rc::new(move |entry_id: &str, until_ms: i64| {
+                        controller.snooze_needs_you(entry_id, Some(until_ms))
+                    })
+                }),
+                on_dismiss: {
+                    let controller = self.clone();
+                    Rc::new(move |entry_id: &str| controller.dismiss_needs_you(entry_id))
+                },
+                on_close: {
+                    let controller = self.clone();
+                    Rc::new(move || controller.inbox_open.set(false))
+                },
+            },
+        }
+    }
+}
+
+enum OverviewFetch {
+    Unsupported,
+    Loaded {
+        statuses: Vec<BotStatusSnapshot>,
+        needs_you: Vec<BotNeedsYouEntry>,
+        rooms: Vec<BotRoomRecord>,
+        session_to_bot: BTreeMap<String, BotId>,
+    },
+}
+
+struct ActivityFetch {
+    status: BotStatusSnapshot,
+    today: Option<BotTodayDigest>,
+    suggestions: Vec<BotUpNextSuggestion>,
+    memory: Option<BotMemorySnapshot>,
+    rooms: Vec<BotRoomRecord>,
+}
+
+fn is_bot_unsupported(err: &BackendError) -> bool {
+    err.kind == BackendErrorKind::Unsupported || err.code == "bot_service_unavailable"
+}
+
+fn now_utc_ms() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+/// Composes the Bot's layered mascot SVG markup for native mobile image rendering.
+pub(crate) fn bot_avatar_svg(avatar: &BotAvatar, expression: BotExpressionState) -> String {
+    let species = match &avatar.kind {
+        BotAvatarKind::Mascot { species } => *species,
+        BotAvatarKind::CustomImage { .. } | BotAvatarKind::Emoji { .. } => BotMascotSpecies::Fox,
+    };
+    bot_composite_svg_markup(species, avatar.outfit, expression, avatar.tile_color)
+}
+
+/// Extracts the `ProjectId` from an `authorize_project:<project_id>` offer key.
+pub(crate) fn parse_offer_grant_project_id(offer_id: &str) -> Option<ProjectId> {
+    let raw = offer_id.strip_prefix("authorize_project:")?;
+    ProjectId::parse(raw).ok()
+}
+
+fn format_quota_resume_caption(resume_at_ms: i64, locale: vibex_ui::locale::Locale) -> String {
+    if let Some(utc) = DateTime::from_timestamp_millis(resume_at_ms) {
+        let local = utc.with_timezone(&Local);
+        return locale.text_filled(
+            "Quota paused · Resumes at {time}",
+            "配额已暂停 · {time} 恢复",
+            "配額已暫停 · {time} 恢復",
+            &[("time", local.format("%H:%M").to_string())],
+        );
+    }
+    locale
+        .text(
+            "Quota paused · Auto-resume scheduled",
+            "配额已暂停 · 已安排自动恢复",
+            "配額已暫停 · 已排程自動恢復",
+        )
+        .to_owned()
+}
+
+/// Computes the 3 smart local-timezone Snooze presets for mobile (`Today 18:00` or
+/// `In 3 hours`, `Tomorrow 09:00`, `Next Monday 09:00`) localized to `locale`.
+pub(crate) fn build_local_snooze_presets(
+    now_utc_ms: i64,
+    tz_offset_minutes: i32,
+    locale: vibex_ui::locale::Locale,
+) -> Vec<SnoozePresetView> {
+    let clamped_offset_secs = tz_offset_minutes.clamp(-14 * 60, 14 * 60) * 60;
+    let offset = FixedOffset::east_opt(clamped_offset_secs)
+        .unwrap_or_else(|| FixedOffset::east_opt(0).expect("UTC offset valid"));
+    let now_utc = Utc
+        .timestamp_millis_opt(now_utc_ms)
+        .single()
+        .unwrap_or_else(Utc::now);
+    let local_now = now_utc.with_timezone(&offset);
+
+    let mut presets = Vec::with_capacity(3);
+    if local_now.hour() < 17 {
+        let target_naive = local_now
+            .date_naive()
+            .and_time(NaiveTime::from_hms_opt(18, 0, 0).expect("18:00 valid"));
+        if let Some(local_target) = offset.from_local_datetime(&target_naive).single() {
+            presets.push(SnoozePresetView {
+                key: "today_18".to_owned(),
+                label: bot_snooze_preset_label_for_locale("today_18", "Today 18:00", locale),
+                until_ms: local_target.with_timezone(&Utc).timestamp_millis(),
+            });
+        }
+    } else {
+        let three_hours_later = now_utc + Duration::hours(3);
+        presets.push(SnoozePresetView {
+            key: "in_3h".to_owned(),
+            label: bot_snooze_preset_label_for_locale("in_3h", "In 3 hours", locale),
+            until_ms: three_hours_later.timestamp_millis(),
+        });
+    }
+
+    let tomorrow_date = local_now.date_naive() + Duration::days(1);
+    let tomorrow_naive =
+        tomorrow_date.and_time(NaiveTime::from_hms_opt(9, 0, 0).expect("09:00 valid"));
+    if let Some(tomorrow_local) = offset.from_local_datetime(&tomorrow_naive).single() {
+        presets.push(SnoozePresetView {
+            key: "tomorrow_9".to_owned(),
+            label: bot_snooze_preset_label_for_locale("tomorrow_9", "Tomorrow 09:00", locale),
+            until_ms: tomorrow_local.with_timezone(&Utc).timestamp_millis(),
+        });
+    }
+
+    let days_until_monday = match local_now.weekday() {
+        Weekday::Mon => 7,
+        Weekday::Tue => 6,
+        Weekday::Wed => 5,
+        Weekday::Thu => 4,
+        Weekday::Fri => 3,
+        Weekday::Sat => 2,
+        Weekday::Sun => 1,
+    };
+    let next_monday_date = local_now.date_naive() + Duration::days(days_until_monday);
+    let next_monday_naive =
+        next_monday_date.and_time(NaiveTime::from_hms_opt(9, 0, 0).expect("09:00 valid"));
+    if let Some(monday_local) = offset.from_local_datetime(&next_monday_naive).single() {
+        presets.push(SnoozePresetView {
+            key: "next_monday_9".to_owned(),
+            label: bot_snooze_preset_label_for_locale("next_monday_9", "Next Monday 09:00", locale),
+            until_ms: monday_local.with_timezone(&Utc).timestamp_millis(),
+        });
+    }
+
+    presets
+}
+
+fn current_local_snooze_presets(
+    now_utc_ms: i64,
+    locale: vibex_ui::locale::Locale,
+) -> Vec<SnoozePresetView> {
+    let offset_minutes = Local::now().offset().local_minus_utc() / 60;
+    build_local_snooze_presets(now_utc_ms, offset_minutes, locale)
+}
+
+fn project_sidebar_rows(
+    statuses: &[BotStatusSnapshot],
+    active_bot_id: Option<&BotId>,
+    locale: vibex_ui::locale::Locale,
+) -> Vec<BotSidebarRowView> {
+    statuses
+        .iter()
+        .map(|status| BotSidebarRowView {
+            bot_id: status.bot.id.as_str().to_owned(),
+            name: status.bot.name.clone(),
+            avatar_svg: Some(bot_avatar_svg(&status.bot.avatar, status.expression)),
+            expression_label: bot_expression_label_for_locale(status.expression, locale).to_owned(),
+            active_workers: status.active_workers.len(),
+            needs_you_count: status.needs_you.len(),
+            is_paused: status.bot.paused,
+            active: active_bot_id.is_some_and(|id| id == &status.bot.id),
+        })
+        .collect()
+}
+
+fn project_inline_offers(
+    bot: &BotRecord,
+    all_statuses: &[BotStatusSnapshot],
+    workspaces: &[WorkspaceSummary],
+    locale: vibex_ui::locale::Locale,
+) -> Vec<BotOfferCardView> {
+    if !bot.allowed_project_ids.is_empty() {
+        return Vec::new();
+    }
+    let bot_home_workspaces: HashSet<&WorkspaceId> = all_statuses
+        .iter()
+        .map(|status| &status.bot.home_workspace_id)
+        .collect();
+    for space in workspaces {
+        if bot_home_workspaces.contains(&space.workspace.id) {
+            continue;
+        }
+        let offer_id = format!("authorize_project:{}", space.project.id.as_str());
+        if bot
+            .accepted_offers
+            .iter()
+            .any(|accepted| accepted == &offer_id)
+        {
+            continue;
+        }
+        return vec![BotOfferCardView {
+            offer_id,
+            title: locale.text_filled(
+                "Authorize access to {project}",
+                "授权访问 {project}",
+                "授權存取 {project}",
+                &[("project", space.project.name.clone())],
+            ),
+            description: locale.text_filled(
+                "Allow this Bot to delegate worktree workers inside {project}.",
+                "允许此 Bot 在 {project} 中委派工作树工作代理。",
+                "允許此 Bot 在 {project} 中委派工作樹工作代理。",
+                &[("project", space.project.name.clone())],
+            ),
+            action_label: locale
+                .text("Authorize project", "授权项目", "授權專案")
+                .to_owned(),
+            accepted: false,
+        }];
+    }
+    Vec::new()
+}
+
+fn project_chat_banner(
+    status: &BotStatusSnapshot,
+    all_statuses: &[BotStatusSnapshot],
+    workspaces: &[WorkspaceSummary],
+    locale: vibex_ui::locale::Locale,
+) -> BotChatBannerView {
+    let first_look_summary = status
+        .first_look
+        .as_ref()
+        .filter(|fl| !fl.completed && !fl.steps.is_empty())
+        .map(|fl| {
+            let done = fl
+                .steps
+                .iter()
+                .filter(|step| step.status == FirstLookStepStatus::Done)
+                .count();
+            format!(
+                "{} · {}/{}",
+                locale.text("First Look checklist", "首次巡检清单", "首次巡檢清單"),
+                done,
+                fl.steps.len()
+            )
+        });
+    let quota_resume_caption = status
+        .quota_resume_at_ms
+        .map(|ts| format_quota_resume_caption(ts, locale));
+    BotChatBannerView {
+        bot_id: status.bot.id.as_str().to_owned(),
+        bot_name: status.bot.name.clone(),
+        expression_label: bot_expression_label_for_locale(status.expression, locale).to_owned(),
+        is_paused: status.bot.paused,
+        authority_host_label: status.authority_host_label.clone(),
+        is_headless_server: status.is_headless_server,
+        avatar_svg: Some(bot_avatar_svg(&status.bot.avatar, status.expression)),
+        active_worker_count: status.active_workers.len(),
+        needs_you_count: status.needs_you.len(),
+        first_look_summary,
+        quota_resume_caption,
+        offers: project_inline_offers(&status.bot, all_statuses, workspaces, locale),
+    }
+}
+
+fn project_today_summary(digest: &BotTodayDigest) -> BotTodaySummaryView {
+    BotTodaySummaryView {
+        delivered: digest
+            .delivered
+            .iter()
+            .take(6)
+            .map(|entry| entry.title.clone())
+            .collect(),
+        blockers: digest
+            .blockers
+            .iter()
+            .take(6)
+            .map(|entry| entry.title.clone())
+            .collect(),
+    }
+}
+
+fn project_suggestions(suggestions: &[BotUpNextSuggestion]) -> Vec<BotUpNextRowView> {
+    suggestions
+        .iter()
+        .filter(|suggestion| suggestion.status == BotSuggestionStatus::Listed)
+        .map(|suggestion| BotUpNextRowView {
+            id: suggestion.id.clone(),
+            title: suggestion.title.clone(),
+            detail: suggestion.detail.clone(),
+        })
+        .collect()
+}
+
+fn project_memory_summary(memory: &BotMemorySnapshot, bot: &BotRecord) -> BotMemorySummaryView {
+    let excerpt = memory
+        .global_markdown
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .take(4)
+        .collect::<Vec<_>>()
+        .join("\n");
+    BotMemorySummaryView {
+        global_lines: memory.global_lines,
+        global_max_lines: memory.global_max_lines,
+        global_kib: memory.global_bytes / 1024,
+        global_max_kib: memory.global_max_bytes / 1024,
+        has_soul_drift: memory.soul_drift.is_some(),
+        excerpt,
+        look_around_enabled: bot.look_around.enabled,
+        look_around_interval_minutes: bot.look_around.interval_minutes,
+    }
+}
+
+fn project_rooms_for_bot(
+    bot_id: &BotId,
+    rooms: &[BotRoomRecord],
+    statuses: &[BotStatusSnapshot],
+) -> Vec<BotRoomRowView> {
+    let name_for = |id: &BotId| -> String {
+        statuses
+            .iter()
+            .find(|status| &status.bot.id == id)
+            .map(|status| status.bot.name.clone())
+            .unwrap_or_else(|| id.as_str().to_owned())
+    };
+    rooms
+        .iter()
+        .filter(|room| room.member_bot_ids.iter().any(|member| member == bot_id))
+        .map(|room| BotRoomRowView {
+            id: room.id.clone(),
+            title: room.title.clone(),
+            member_count: room.member_bot_ids.len(),
+            lead_name: name_for(&room.lead_bot_id),
+            last_addressed_name: room.last_addressed_bot_id.as_ref().map(name_for),
+        })
+        .collect()
+}
+
+fn project_needs_you_cards(
+    entries: &[BotNeedsYouEntry],
+    statuses: &[BotStatusSnapshot],
+    presets: &[SnoozePresetView],
+) -> Vec<NeedsYouCardView> {
+    entries
+        .iter()
+        .map(|entry| {
+            let avatar_svg = statuses
+                .iter()
+                .find(|status| status.bot.id == entry.bot_id)
+                .map(|status| bot_avatar_svg(&status.bot.avatar, status.expression));
+            let target_session_id = entry
+                .worker_session_id
+                .as_ref()
+                .unwrap_or(&entry.session_id)
+                .as_str()
+                .to_owned();
+            NeedsYouCardView {
+                id: entry.id.clone(),
+                bot_id: entry.bot_id.as_str().to_owned(),
+                bot_name: entry.bot_name.clone(),
+                avatar_svg,
+                title: entry.title.clone(),
+                detail: entry.detail.clone(),
+                target_session_id,
+                can_approve: entry.approval_request_id.is_some(),
+                can_snooze: entry.item_id.is_some(),
+                can_dismiss: true,
+                snooze_presets: if entry.item_id.is_some() {
+                    presets.to_vec()
+                } else {
+                    Vec::new()
+                },
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vibex_core::{
+        AgentSessionSafety, BotAutonomyPreset, BotAvatarColor, BotExecutionPolicy,
+        BotLookAroundConfig, BotMemoryConfig, BotOutfitId, BotReplyStyle, ProjectRecord,
+        SessionToolSettings, VibexSessionId, WorkspaceMode, WorkspaceRecord,
+    };
+
+    fn sample_bot_record(
+        id: &str,
+        home_ws: &WorkspaceId,
+        home_session: &VibexSessionId,
+    ) -> BotRecord {
+        BotRecord {
+            id: BotId::parse(id).expect("valid bot id"),
+            slug: "nova".to_owned(),
+            name: "Nova".to_owned(),
+            description: "Release coordinator".to_owned(),
+            template_id: None,
+            avatar: BotAvatar {
+                kind: BotAvatarKind::Mascot {
+                    species: BotMascotSpecies::Fox,
+                },
+                tile_color: BotAvatarColor::Indigo,
+                outfit: Some(BotOutfitId::Release),
+                revision: 1,
+            },
+            reply_style: BotReplyStyle::default(),
+            soul: String::new(),
+            soul_sha256: String::new(),
+            paused: false,
+            first_look_completed: true,
+            default_runtime: None,
+            autonomy_preset: BotAutonomyPreset::default(),
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: SessionToolSettings::default(),
+            execution_policy: BotExecutionPolicy::default(),
+            allowed_project_ids: Vec::new(),
+            skill_project_ids: Vec::new(),
+            home_workspace_id: home_ws.clone(),
+            home_session_id: Some(home_session.clone()),
+            accepted_offers: Vec::new(),
+            memory_config: BotMemoryConfig::default(),
+            look_around: BotLookAroundConfig::default(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            archived_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn bot_avatar_svg_composes_mascot_layers() {
+        let avatar = BotAvatar {
+            kind: BotAvatarKind::Mascot {
+                species: BotMascotSpecies::Owl,
+            },
+            tile_color: BotAvatarColor::Teal,
+            outfit: Some(BotOutfitId::Reviewer),
+            revision: 1,
+        };
+        let svg = bot_avatar_svg(&avatar, BotExpressionState::Working);
+        assert!(svg.starts_with("<svg "));
+        assert!(svg.ends_with("</svg>"));
+    }
+
+    #[test]
+    fn local_snooze_presets_switch_between_today_18_and_in_3h() {
+        // 10:00 UTC + 08:00 = 18:00 local -> >= 17:00 => "in_3h"
+        let evening = Utc.with_ymd_and_hms(2026, 5, 11, 10, 0, 0).unwrap();
+        let evening_presets = build_local_snooze_presets(
+            evening.timestamp_millis(),
+            8 * 60,
+            vibex_ui::locale::Locale::En,
+        );
+        assert_eq!(evening_presets.len(), 3);
+        assert_eq!(evening_presets[0].key, "in_3h");
+        assert_eq!(evening_presets[1].key, "tomorrow_9");
+        assert_eq!(evening_presets[2].key, "next_monday_9");
+
+        // 06:00 UTC + 08:00 = 14:00 local -> < 17:00 => "today_18"
+        let afternoon = Utc.with_ymd_and_hms(2026, 5, 11, 6, 0, 0).unwrap();
+        let afternoon_presets = build_local_snooze_presets(
+            afternoon.timestamp_millis(),
+            8 * 60,
+            vibex_ui::locale::Locale::ZhCn,
+        );
+        assert_eq!(afternoon_presets[0].key, "today_18");
+        assert_ne!(afternoon_presets[0].label, "Today 18:00");
+    }
+
+    #[test]
+    fn parse_offer_grant_project_id_extracts_valid_project_id() {
+        let pid = ProjectId::new();
+        let key = format!("authorize_project:{}", pid.as_str());
+        assert_eq!(parse_offer_grant_project_id(&key), Some(pid));
+        assert_eq!(
+            parse_offer_grant_project_id("bind_im_channel:telegram"),
+            None
+        );
+    }
+
+    #[test]
+    fn project_chat_banner_surfaces_authorize_project_offer_for_non_home_workspace() {
+        let home_ws = WorkspaceId::new();
+        let project_ws = WorkspaceId::new();
+        let home_session = VibexSessionId::new();
+        let bot = sample_bot_record("bot_01J0000000000000000000001", &home_ws, &home_session);
+        let status = BotStatusSnapshot {
+            bot,
+            expression: BotExpressionState::Working,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "mac-mini".to_owned(),
+            is_headless_server: true,
+            quota_resume_at_ms: None,
+        };
+        let proj_id = ProjectId::new();
+        let workspaces = vec![WorkspaceSummary {
+            project: ProjectRecord {
+                id: proj_id.clone(),
+                name: "vibex".to_owned(),
+                root_path: "/repo/vibex".to_owned(),
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            },
+            workspace: WorkspaceRecord {
+                id: project_ws,
+                project_id: proj_id.clone(),
+                root_path: "/repo/vibex".to_owned(),
+                mode: WorkspaceMode::CurrentCheckout,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            },
+            git_branch: Some("main".to_owned()),
+        }];
+        let banner = project_chat_banner(
+            &status,
+            std::slice::from_ref(&status),
+            &workspaces,
+            vibex_ui::locale::Locale::En,
+        );
+        assert_eq!(banner.bot_name, "Nova");
+        assert!(banner.is_headless_server);
+        assert_eq!(banner.offers.len(), 1);
+        assert_eq!(
+            banner.offers[0].offer_id,
+            format!("authorize_project:{}", proj_id.as_str())
+        );
+    }
+}
