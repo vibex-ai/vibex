@@ -3901,7 +3901,7 @@ impl App {
                     .map(|(name, value)| vibex_core::McpServerEnvEntry { name, value })
                     .collect::<Vec<_>>();
                 let headers =
-                    parse_pairs(form.value("headers").as_deref().unwrap_or_default(), ':')
+                    parse_header_pairs(form.value("headers").as_deref().unwrap_or_default())
                         .into_iter()
                         .map(|(name, value)| vibex_core::McpServerHeaderEntry { name, value })
                         .collect::<Vec<_>>();
@@ -4423,8 +4423,21 @@ impl App {
                         })
                     })
                     .collect::<Vec<_>>();
+                let headers = form
+                    .fields
+                    .iter()
+                    .filter_map(|field| {
+                        let name = field.key.strip_prefix("header:")?;
+                        let value = field.optional()?;
+                        Some(vibex_core::McpServerHeaderEntry {
+                            name: name.to_string(),
+                            value,
+                        })
+                    })
+                    .collect::<Vec<_>>();
                 let mut candidate = (**candidate).clone();
                 candidate.env = env.clone();
+                candidate.headers = headers;
                 let agent_ids = form
                     .enabled_agents()
                     .iter()
@@ -9184,6 +9197,33 @@ fn parse_pairs(text: &str, separator: char) -> Vec<(String, String)> {
                 return None;
             }
             Some((name.to_string(), value.trim().to_string()))
+        })
+        .collect()
+}
+
+/// `Name: value` (or `Name=value`) per line for HTTP/SSE MCP headers.
+///
+/// Accepts both standard HTTP header syntax (`:`) and `=` so pasted headers
+/// and legacy `Name=value` drafts are preserved without mis-splitting base64
+/// or query values that contain `=` after `:`.
+fn parse_header_pairs(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let split_at = match (line.find(':'), line.find('=')) {
+                (Some(colon), Some(equals)) => colon.min(equals),
+                (Some(colon), None) => colon,
+                (None, Some(equals)) => equals,
+                (None, None) => return None,
+            };
+            let name = line[..split_at].trim();
+            if name.is_empty() {
+                return None;
+            }
+            Some((name.to_string(), line[split_at + 1..].trim().to_string()))
         })
         .collect()
 }

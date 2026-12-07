@@ -3629,8 +3629,13 @@ pub fn mcp_market_install_form(
     let candidate = mcp_market_candidate(entry);
     let mut fields = Vec::new();
     for requirement in &entry.env {
+        let prefix = if requirement.target == Some(vibex_core::MarketEnvTarget::Header) {
+            "header"
+        } else {
+            "env"
+        };
         let mut field = FormField::text(
-            format!("env:{}", requirement.name),
+            format!("{prefix}:{}", requirement.name),
             requirement.name.clone(),
             requirement.default_value.clone().unwrap_or_default(),
         );

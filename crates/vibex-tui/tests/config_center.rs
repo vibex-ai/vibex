@@ -1507,6 +1507,65 @@ fn a_registry_entry_is_installed_through_a_form() {
     }
 }
 
+/// A remote registry entry whose credential targets a header saves that value
+/// into `candidate.headers`, not `candidate.env`.
+#[test]
+fn remote_market_install_writes_header_requirements_into_candidate_headers() {
+    let mut app = loaded(140, 40);
+    let entry: vibex_core::McpMarketEntry = serde_json::from_value(serde_json::json!({
+        "id": "registry_remote_auth",
+        "name": "Remote Auth",
+        "description": "Authenticated remote MCP",
+        "transport": "http",
+        "url": "https://mcp.example.test/mcp",
+        "env": [{
+            "name": "Authorization",
+            "target": "header",
+            "required": true,
+            "secret": true
+        }],
+        "version": "1.0.0",
+        "author": "example",
+        "status": "active"
+    }))
+    .expect("remote market fixture");
+    app.management_data.mcp_market = vec![entry];
+    app.show_config_module(ConfigModule::Mcp, Some(ConfigSection::Catalog));
+    app.run_config_action_by_key("registry_remote_auth", ConfigAction::Install);
+
+    if let Some(Overlay::Form { form }) = app.overlay.as_mut() {
+        form.field_mut("header:Authorization")
+            .expect("header field")
+            .value = "Bearer remote-secret".to_string();
+    } else {
+        panic!("install opened no form");
+    }
+
+    let outcome = app.perform(vibex_tui::action::Intent::ConfigFormSave);
+    match outcome.effects.as_slice() {
+        [vibex_tui::app::Effect::ConfigMutation { mutation, .. }] => {
+            let vibex_tui::app::ConfigMutation::InstallMcpMarketEntry {
+                candidate,
+                env_values,
+                ..
+            } = mutation
+            else {
+                panic!("the save was not an install: {mutation:?}");
+            };
+            assert_eq!(
+                candidate.headers,
+                vec![vibex_core::McpServerHeaderEntry {
+                    name: "Authorization".to_string(),
+                    value: "Bearer remote-secret".to_string(),
+                }]
+            );
+            assert!(candidate.env.is_empty());
+            assert!(env_values.is_empty());
+        }
+        other => panic!("the save produced {other:?}"),
+    }
+}
+
 /// The command the form is about to save can be taken away.
 #[test]
 fn a_form_hands_over_the_command_it_is_about_to_save() {

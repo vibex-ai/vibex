@@ -2499,9 +2499,9 @@ impl ManagementCenter {
         });
         let mcp_headers_draft = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder(management_locale_text(
-                "Headers: Name=value, one per line (optional)",
-                "请求头：Name=value，每行一个（选填）",
-                "請求標頭：Name=value，每行一個（選填）",
+                "Headers: Name: value, one per line (optional)",
+                "请求头：Name: value，每行一个（选填）",
+                "請求標頭：Name: value，每行一個（選填）",
             ))
         });
         let mcp_description_draft = cx.new(|cx| {
@@ -11760,7 +11760,7 @@ impl ManagementCenter {
                 server
                     .headers
                     .iter()
-                    .map(|entry| format!("{}={}", entry.name, entry.value))
+                    .map(|entry| format!("{}: {}", entry.name, entry.value))
                     .collect::<Vec<_>>()
                     .join("\n")
             })
@@ -11802,7 +11802,25 @@ impl ManagementCenter {
         let url = self.mcp_url_draft.read(cx).value().trim().to_string();
         let args = management_lines(self.mcp_args_draft.read(cx).value().as_ref());
         let env = management_key_value_lines(self.mcp_env_draft.read(cx).value().as_ref());
-        let headers = management_key_value_lines(self.mcp_headers_draft.read(cx).value().as_ref());
+        let headers = if transport_kind == vibex_core::McpServerTransportKind::Stdio {
+            Vec::new()
+        } else {
+            match management_header_lines(self.mcp_headers_draft.read(cx).value().as_ref()) {
+                Ok(headers) => headers,
+                Err(_) => {
+                    self.error = Some(
+                        management_error_text(
+                            "Each header line must use Name: value format",
+                            "每行请求头需使用 Name: value 格式",
+                            "每行請求標頭需使用 Name: value 格式",
+                        )
+                        .into(),
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+        };
         let description = self
             .mcp_description_draft
             .read(cx)
@@ -37179,6 +37197,35 @@ fn management_key_value_lines(value: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Splits `Name: value` (or `Name=value`) header lines into pairs.
+///
+/// Blank and `#` comment lines are skipped. Both `:` and `=` are accepted,
+/// choosing whichever separator appears first so base64 or query values with
+/// `=` after `:` are preserved intact. Returns the 1-based line number of the
+/// first malformed line instead of silently dropping headers.
+fn management_header_lines(value: &str) -> Result<Vec<(String, String)>, usize> {
+    let mut headers = Vec::new();
+    for (index, raw_line) in value.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let split_at = match (line.find(':'), line.find('=')) {
+            (Some(colon), Some(equals)) => colon.min(equals),
+            (Some(colon), None) => colon,
+            (None, Some(equals)) => equals,
+            (None, None) => return Err(index + 1),
+        };
+        let name = line[..split_at].trim();
+        if name.is_empty() {
+            return Err(index + 1);
+        }
+        let header_value = line[split_at + 1..].trim();
+        headers.push((name.to_string(), header_value.to_string()));
+    }
+    Ok(headers)
+}
+
 fn management_error_text(
     en: &'static str,
     _zh_cn: &'static str,
@@ -40287,6 +40334,7 @@ fn market_entry_to_candidate(
     // may need a variable the publisher did not annotate.
     for value in env_values {
         if !env.iter().any(|existing| existing.name == value.name)
+            && !headers.iter().any(|existing| existing.name == value.name)
             && !value.name.trim().is_empty()
             && !value.value.trim().is_empty()
         {
@@ -50495,6 +50543,73 @@ fn save(cx: &mut Context<Self>) {
                 ("TOKEN".to_string(), "abc=def".to_string()),
                 ("SPACED".to_string(), "1".to_string()),
             ]
+        );
+    }
+
+    #[test]
+    fn mcp_editor_parses_header_lines_with_colon_or_equals() {
+        assert_eq!(
+            management_header_lines(
+                "Authorization: Bearer tok_123\n\
+                 # comment\n\
+                 X-Basic: Basic dXNlcjpwYXNz==\n\
+                 X-Legacy = legacy-value\n\
+                 X-Url: https://a.test?x=1&y=2\n"
+            ),
+            Ok(vec![
+                ("Authorization".to_string(), "Bearer tok_123".to_string()),
+                ("X-Basic".to_string(), "Basic dXNlcjpwYXNz==".to_string()),
+                ("X-Legacy".to_string(), "legacy-value".to_string()),
+                ("X-Url".to_string(), "https://a.test?x=1&y=2".to_string()),
+            ])
+        );
+        assert_eq!(management_header_lines("X-Ok: 1\nBAD\n"), Err(2));
+        assert_eq!(management_header_lines(": missing-name"), Err(1));
+        assert_eq!(management_header_lines("= missing-name"), Err(1));
+    }
+
+    #[test]
+    fn market_entry_header_requirement_is_not_duplicated_into_env() {
+        let mut entry = market_entry_for_display();
+        entry.transport = vibex_core::McpServerTransportKind::Http;
+        entry.command = None;
+        entry.args.clear();
+        entry.url = Some("https://mcp.example.test/mcp".to_string());
+        entry.env = vec![vibex_core::MarketEnvRequirement {
+            name: "Authorization".to_string(),
+            target: Some(vibex_core::MarketEnvTarget::Header),
+            description: None,
+            required: true,
+            secret: true,
+            default_value: None,
+            placeholder: None,
+        }];
+        let candidate = market_entry_to_candidate(
+            &entry,
+            &[
+                vibex_core::McpServerEnvEntry {
+                    name: "Authorization".to_string(),
+                    value: "Bearer secret-token".to_string(),
+                },
+                vibex_core::McpServerEnvEntry {
+                    name: "EXTRA_FLAG".to_string(),
+                    value: "1".to_string(),
+                },
+            ],
+        );
+        assert_eq!(
+            candidate.headers,
+            vec![vibex_core::McpServerHeaderEntry {
+                name: "Authorization".to_string(),
+                value: "Bearer secret-token".to_string(),
+            }]
+        );
+        assert_eq!(
+            candidate.env,
+            vec![vibex_core::McpServerEnvEntry {
+                name: "EXTRA_FLAG".to_string(),
+                value: "1".to_string(),
+            }]
         );
     }
 
