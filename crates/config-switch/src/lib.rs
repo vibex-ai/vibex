@@ -2849,7 +2849,15 @@ impl ProviderConfigService {
         validate_mcp_server_record(&server)?;
         server.updated_at_ms = unix_timestamp_ms();
         McpServerRepository::update(&conn, &server)?;
-        McpServerRepository::get(&conn, &server.id)?.ok_or_else(|| {
+        let server_id = server.id;
+        // An Agent that reads its own MCP file has to receive updated headers,
+        // URLs, and launcher settings immediately rather than waiting for a
+        // matrix toggle or explicit native export.
+        self.refresh_agent_native_mcp(
+            &conn,
+            server.agent_matrix.into_iter().map(|entry| entry.agent_id),
+        );
+        McpServerRepository::get(&conn, &server_id)?.ok_or_else(|| {
             VibexError::storage(
                 "mcp_server_update_readback_failed",
                 "failed to read MCP server after update",
@@ -12878,6 +12886,99 @@ mod tests {
         assert_eq!(renamed.display_name, "Renamed trace tools");
         assert_eq!(renamed.env, updated.env);
         assert_eq!(renamed.headers, updated.headers);
+    }
+
+    #[test]
+    fn update_mcp_server_refreshes_native_mcp_file_headers() {
+        let dir = tempdir().unwrap();
+        let cursor_home = dir.path().join("cursor-home");
+        fs::create_dir_all(&cursor_home).unwrap();
+        let service = ProviderConfigService::new(dir.path().join("vibex.db"));
+        let cursor_agent = AgentId::parse("cursor").unwrap();
+        service
+            .update_agent_config(AgentUpdateConfigRequest {
+                agent_id: cursor_agent.clone(),
+                added: Some(true),
+                enabled: Some(true),
+                label_override: None,
+                description_override: None,
+                order_index: None,
+                command: None,
+                env: None,
+                params: Some(serde_json::json!({ "configDir": cursor_home })),
+            })
+            .unwrap();
+
+        let server = service
+            .create_mcp_server(McpServerCreateRequest {
+                display_name: "Remote Auth".to_string(),
+                transport_kind: McpServerTransportKind::Http,
+                status: McpServerStatus::Enabled,
+                scope_kind: McpServerScopeKind::User,
+                project_id: None,
+                workspace_id: None,
+                command: None,
+                args: Vec::new(),
+                env: Vec::new(),
+                url: Some("https://mcp.example.test/mcp".to_string()),
+                headers: vec![McpServerHeaderEntry {
+                    name: "Authorization".to_string(),
+                    value: "Bearer initial-token".to_string(),
+                }],
+                description: None,
+                tags: Vec::new(),
+                secret_references: Vec::new(),
+                provider_matrix: Vec::new(),
+            })
+            .unwrap();
+        service
+            .set_mcp_server_agent_matrix(McpServerSetAgentMatrixRequest {
+                mcp_server_id: server.id.clone(),
+                agent_matrix: vec![McpServerAgentMatrix {
+                    agent_id: cursor_agent,
+                    enabled: true,
+                    source_kind: ResourceAgentMatrixSourceKind::Manual,
+                    updated_at_ms: unix_timestamp_ms(),
+                }],
+            })
+            .unwrap();
+
+        let mcp_json = cursor_home.join("mcp.json");
+        let initial: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&mcp_json).unwrap()).unwrap();
+        assert_eq!(
+            initial["mcpServers"]["Remote Auth"]["headers"]["Authorization"],
+            "Bearer initial-token"
+        );
+
+        service
+            .update_mcp_server(McpServerUpdateRequest {
+                mcp_server_id: server.id,
+                display_name: None,
+                transport_kind: None,
+                status: None,
+                scope_kind: None,
+                project_id: None,
+                workspace_id: None,
+                command: None,
+                args: None,
+                env: None,
+                url: None,
+                headers: Some(vec![McpServerHeaderEntry {
+                    name: "Authorization".to_string(),
+                    value: "Bearer updated-token".to_string(),
+                }]),
+                description: None,
+                tags: None,
+            })
+            .unwrap();
+
+        let refreshed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&mcp_json).unwrap()).unwrap();
+        assert_eq!(
+            refreshed["mcpServers"]["Remote Auth"]["headers"]["Authorization"],
+            "Bearer updated-token"
+        );
     }
 
     #[test]
