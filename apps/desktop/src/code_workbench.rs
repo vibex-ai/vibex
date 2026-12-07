@@ -451,7 +451,7 @@ pub(crate) enum CodeWorkbenchEvent {
     FocusWorkspaceSearchRequested,
 }
 
-const MAX_INLINE_UI_BROWSER_SURFACES: usize = 3;
+const MAX_INLINE_UI_BROWSER_SURFACES: usize = 6;
 
 struct InlineUiBrowserEntry {
     browser_tab_id: String,
@@ -1732,6 +1732,10 @@ pub struct CodeWorkbench {
     inline_ui_browser_surfaces: BTreeMap<String, InlineUiBrowserEntry>,
     /// Inline UI surface IDs whose headless browser tab creation is currently in flight.
     inline_ui_browser_pending: BTreeSet<String>,
+    /// Inline UI surface IDs whose headless browser tab creation failed, so cards can fall back cleanly.
+    inline_ui_browser_failed: BTreeSet<String>,
+    /// Currently visible Agent session for inline UI browser activation/pausing.
+    active_inline_ui_session_id: Option<vibex_core::VibexSessionId>,
     /// TabOpened events deferred while an inline UI browser tab is being created.
     deferred_adopted_tabs: Vec<(BrowserSessionId, BrowserTabId)>,
     /// Monotonic counter used for LRU eviction of inline UI browser surfaces.
@@ -2049,6 +2053,8 @@ impl CodeWorkbench {
             ui_surface_previews: BTreeMap::new(),
             inline_ui_browser_surfaces: BTreeMap::new(),
             inline_ui_browser_pending: BTreeSet::new(),
+            inline_ui_browser_failed: BTreeSet::new(),
+            active_inline_ui_session_id: None,
             deferred_adopted_tabs: Vec::new(),
             inline_ui_browser_seq: 0,
             workspace: None,
@@ -3953,9 +3959,7 @@ impl CodeWorkbench {
             self.browser_surface_subscriptions.clear();
             self.browser_restores.clear();
             self.browser_events_task = None;
-            self.inline_ui_browser_surfaces.clear();
-            self.inline_ui_browser_pending.clear();
-            self.deferred_adopted_tabs.clear();
+            self.clear_inline_ui_surface_browsers(cx);
             self.local_previews.clear();
         }
         self.browser_transport = transport;
@@ -4072,6 +4076,7 @@ impl CodeWorkbench {
     pub(crate) fn detach_workspace(&mut self, cx: &mut Context<Self>) {
         self.detach_workspace_inner(false, cx);
         self.retire_browser_surfaces(cx);
+        self.clear_inline_ui_surface_browsers(cx);
         self.active_browser_surface_ids.clear();
         self.browser_restores.clear();
         self.local_previews.clear();
@@ -4300,6 +4305,7 @@ impl CodeWorkbench {
         self.terminal_surfaces.clear();
         self.active_terminal_surface_ids.clear();
         self.retire_browser_surfaces(cx);
+        self.clear_inline_ui_surface_browsers(cx);
         self.active_browser_surface_ids.clear();
         // An attempt to reopen a tab belongs to the workspace that asked for it.
         self.browser_restores.clear();
@@ -6784,6 +6790,23 @@ impl CodeWorkbench {
         self.open_local_page(path_str, None, window, cx);
     }
 
+    pub(crate) fn can_host_inline_ui_surface_browser(&self, surface_id: &str) -> bool {
+        self.browser_transport.is_some()
+            && self.workspace.is_some()
+            && !self.inline_ui_browser_failed.contains(surface_id)
+    }
+
+    pub(crate) fn mark_inline_ui_surface_browser_failed(
+        &mut self,
+        surface_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inline_ui_browser_failed.insert(surface_id) {
+            cx.emit(CodeWorkbenchEvent::InlineUiSurfaceReady);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn inline_ui_surface_browser(
         &self,
         surface_id: &str,
@@ -6798,10 +6821,36 @@ impl CodeWorkbench {
         surface_id: &str,
         revision: u32,
         is_dark: bool,
+        cx: &App,
     ) -> bool {
         self.inline_ui_browser_surfaces
             .get(surface_id)
-            .is_some_and(|entry| entry.revision == revision && entry.is_dark == is_dark)
+            .is_some_and(|entry| {
+                entry.revision == revision
+                    && entry.is_dark == is_dark
+                    && entry.surface.read(cx).is_active()
+            })
+    }
+
+    /// Pauses inline UI browser screencasts for inactive sessions while keeping
+    /// their targets and last rendered frames warm, and immediately resumes any
+    /// cached canvases belonging to `session_id`.
+    pub(crate) fn sync_inline_ui_surface_browsers_for_session(
+        &mut self,
+        session_id: &vibex_core::VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_inline_ui_session_id = Some(session_id.clone());
+        for entry in self.inline_ui_browser_surfaces.values_mut() {
+            let active = &entry.meta.session_id == session_id;
+            if active {
+                self.inline_ui_browser_seq = self.inline_ui_browser_seq.saturating_add(1);
+                entry.last_used_seq = self.inline_ui_browser_seq;
+            }
+            entry
+                .surface
+                .update(cx, |surface, cx| surface.set_active(active, cx));
+        }
     }
 
     pub(crate) fn ensure_inline_ui_surface_browser(
@@ -6828,13 +6877,18 @@ impl CodeWorkbench {
             entry.revision = revision;
             entry.is_dark = is_dark;
             entry.preview_path = path_str;
-            if needs_reload {
-                let surface = entry.surface.clone();
+            let surface = entry.surface.clone();
+            let was_active = surface.read(cx).is_active();
+            if needs_reload || !was_active {
                 surface.update(cx, |surface, cx| {
                     surface.set_active(true, cx);
-                    surface.refresh_tab(cx);
+                    if needs_reload {
+                        surface.refresh_tab(cx);
+                    }
                 });
-                cx.emit(CodeWorkbenchEvent::InlineUiSurfaceReady);
+                if needs_reload {
+                    cx.emit(CodeWorkbenchEvent::InlineUiSurfaceReady);
+                }
                 cx.notify();
             }
             return;
@@ -6854,9 +6908,14 @@ impl CodeWorkbench {
             return;
         };
         let Ok(url) = self.local_page_url(&path_str, cx) else {
+            self.inline_ui_browser_failed.insert(surface_id);
+            cx.emit(CodeWorkbenchEvent::InlineUiSurfaceReady);
+            cx.notify();
             return;
         };
 
+        let workspace_generation = self.workspace_generation;
+        self.inline_ui_browser_failed.remove(&surface_id);
         self.ensure_browser_event_stream(window, cx);
         self.inline_ui_browser_pending.insert(surface_id.clone());
 
@@ -6866,7 +6925,12 @@ impl CodeWorkbench {
                 Err(_) => {
                     let _ = this.update_in(cx, |workbench, window, cx| {
                         workbench.inline_ui_browser_pending.remove(&surface_id);
+                        workbench
+                            .inline_ui_browser_failed
+                            .insert(surface_id.clone());
                         workbench.flush_deferred_adopted_tabs(window, cx);
+                        cx.emit(CodeWorkbenchEvent::InlineUiSurfaceReady);
+                        cx.notify();
                     });
                     return;
                 }
@@ -6876,7 +6940,12 @@ impl CodeWorkbench {
                 Err(_) => {
                     let _ = this.update_in(cx, |workbench, window, cx| {
                         workbench.inline_ui_browser_pending.remove(&surface_id);
+                        workbench
+                            .inline_ui_browser_failed
+                            .insert(surface_id.clone());
                         workbench.flush_deferred_adopted_tabs(window, cx);
+                        cx.emit(CodeWorkbenchEvent::InlineUiSurfaceReady);
+                        cx.notify();
                     });
                     return;
                 }
@@ -6885,6 +6954,22 @@ impl CodeWorkbench {
             let tab_id = tab.tab_id;
             let _ = this.update_in(cx, |workbench, window, cx| {
                 workbench.inline_ui_browser_pending.remove(&surface_id);
+                if workbench.workspace_generation != workspace_generation {
+                    let close_transport = transport.clone();
+                    let close_tab_id = tab_id.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = close_transport.close_tab(&close_tab_id).await;
+                        })
+                        .detach();
+                    workbench.flush_deferred_adopted_tabs(window, cx);
+                    return;
+                }
+                workbench.inline_ui_browser_failed.remove(&surface_id);
+                let should_activate = workbench
+                    .active_inline_ui_session_id
+                    .as_ref()
+                    .is_none_or(|active| active == &meta.session_id);
                 let entity = cx.new(|cx| BrowserSurface::new(tab_string.clone(), window, cx));
                 let search_template = workbench
                     .browser_preferences
@@ -6898,7 +6983,7 @@ impl CodeWorkbench {
                     surface.set_orphan_textures(orphans);
                     surface.set_capture_quality(capture_quality, cx);
                     surface.attach(transport.clone(), session_id.clone(), tab_id.clone(), cx);
-                    surface.set_active(true, cx);
+                    surface.set_active(should_activate, cx);
                     surface.refresh_tab(cx);
                 });
                 workbench.inline_ui_browser_seq = workbench.inline_ui_browser_seq.saturating_add(1);
@@ -6927,9 +7012,10 @@ impl CodeWorkbench {
                         break;
                     };
                     if let Some(evicted) = workbench.inline_ui_browser_surfaces.remove(&evict_key) {
-                        evicted
-                            .surface
-                            .update(cx, |surface, cx| surface.set_active(false, cx));
+                        evicted.surface.update(cx, |surface, cx| {
+                            surface.set_active(false, cx);
+                            surface.retire_textures();
+                        });
                         let close_transport = transport.clone();
                         let close_tab_id = evicted.tab_id;
                         cx.background_executor()
@@ -6960,6 +7046,7 @@ impl CodeWorkbench {
 
     pub(crate) fn clear_inline_ui_surface_browsers(&mut self, cx: &mut Context<Self>) {
         self.inline_ui_browser_pending.clear();
+        self.inline_ui_browser_failed.clear();
         self.deferred_adopted_tabs.clear();
         if self.inline_ui_browser_surfaces.is_empty() {
             return;
@@ -6967,9 +7054,10 @@ impl CodeWorkbench {
         let entries = std::mem::take(&mut self.inline_ui_browser_surfaces);
         let transport = self.browser_transport.clone();
         for (_, entry) in entries {
-            entry
-                .surface
-                .update(cx, |surface, cx| surface.set_active(false, cx));
+            entry.surface.update(cx, |surface, cx| {
+                surface.set_active(false, cx);
+                surface.retire_textures();
+            });
             if let Some(transport) = transport.clone() {
                 let tab_id = entry.tab_id;
                 cx.background_executor()
@@ -7678,10 +7766,21 @@ impl CodeWorkbench {
                 });
             }
             vibex_browser::BrowserServiceEvent::TabClosed(tab_id) => {
-                let before = self.inline_ui_browser_surfaces.len();
-                self.inline_ui_browser_surfaces
-                    .retain(|_, entry| entry.browser_tab_id != tab_id.as_str());
-                if self.inline_ui_browser_surfaces.len() != before {
+                let removed_keys = self
+                    .inline_ui_browser_surfaces
+                    .iter()
+                    .filter(|(_, entry)| entry.browser_tab_id == tab_id.as_str())
+                    .map(|(key, _)| key.clone())
+                    .collect::<Vec<_>>();
+                for key in &removed_keys {
+                    if let Some(removed) = self.inline_ui_browser_surfaces.remove(key) {
+                        removed.surface.update(cx, |surface, cx| {
+                            surface.set_active(false, cx);
+                            surface.retire_textures();
+                        });
+                    }
+                }
+                if !removed_keys.is_empty() {
                     self.prune_local_previews();
                     cx.emit(CodeWorkbenchEvent::InlineUiSurfaceReady);
                     cx.notify();

@@ -2026,26 +2026,42 @@ impl BrowserSurface {
                 )
             })
             .when(!has_frame || stalled, |this| {
-                this.child(
-                    v_flex()
-                        .size_full()
-                        .items_center()
-                        .justify_center()
-                        .gap_2()
-                        .when(stalled, |this| this.bg(cx.theme().background.opacity(0.85)))
-                        .child(
-                            Icon::new(IconName::Globe)
-                                .size(px(28.0))
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .child(
-                            div()
-                                .max_w(px(420.0))
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(phase_message),
-                        ),
-                )
+                if self.embedded_chrome_hidden && !stalled {
+                    this.child(
+                        v_flex()
+                            .size_full()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(locale::text(
+                                "Loading live canvas…",
+                                "正在加载交互画布…",
+                                "正在載入互動畫布…",
+                            )),
+                    )
+                } else {
+                    this.child(
+                        v_flex()
+                            .size_full()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .when(stalled, |this| this.bg(cx.theme().background.opacity(0.85)))
+                            .child(
+                                Icon::new(IconName::Globe)
+                                    .size(px(28.0))
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(420.0))
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(phase_message),
+                            ),
+                    )
+                }
             })
             .on_mouse_down(
                 MouseButton::Left,

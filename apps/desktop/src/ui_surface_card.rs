@@ -923,10 +923,13 @@ impl VibexWorkbench {
     ) {
         let is_dark = cx.theme().is_dark();
         let surface_id_str = surface.surface_id.to_string();
-        if self
-            .code_workbench
-            .read(cx)
-            .inline_ui_surface_browser_matches(&surface_id_str, surface.revision, is_dark)
+        let workbench = self.code_workbench.read(cx);
+        if workbench.inline_ui_surface_browser_matches(
+            &surface_id_str,
+            surface.revision,
+            is_dark,
+            cx,
+        ) || !workbench.can_host_inline_ui_surface_browser(&surface_id_str)
         {
             return;
         }
@@ -949,18 +952,25 @@ impl VibexWorkbench {
             if is_dark { "dark" } else { "light" }
         );
         if let Some(html) = self.ui_surface_html_cache.get(&cache_key).cloned() {
-            if let Ok(path) = self.write_ui_surface_preview_html(&surface_id_str, &html) {
-                let revision = surface.revision;
-                self.code_workbench.update(cx, |workbench, cx| {
-                    workbench.ensure_inline_ui_surface_browser(
-                        path,
-                        preview_meta,
-                        revision,
-                        is_dark,
-                        window,
-                        cx,
-                    );
-                });
+            match self.write_ui_surface_preview_html(&surface_id_str, &html) {
+                Ok(path) => {
+                    let revision = surface.revision;
+                    self.code_workbench.update(cx, |workbench, cx| {
+                        workbench.ensure_inline_ui_surface_browser(
+                            path,
+                            preview_meta,
+                            revision,
+                            is_dark,
+                            window,
+                            cx,
+                        );
+                    });
+                }
+                Err(_) => {
+                    self.code_workbench.update(cx, |workbench, cx| {
+                        workbench.mark_inline_ui_surface_browser_failed(surface_id_str, cx);
+                    });
+                }
             }
             return;
         }
@@ -1005,8 +1015,12 @@ impl VibexWorkbench {
                                 cx,
                             );
                         });
+                        return;
                     }
                 }
+                this.code_workbench.update(cx, |workbench, cx| {
+                    workbench.mark_inline_ui_surface_browser_failed(surface_id_str, cx);
+                });
             });
         })
         .detach();
@@ -1030,7 +1044,12 @@ impl VibexWorkbench {
             .code_workbench
             .read(cx)
             .inline_ui_surface_browser(&surface_id);
+        let inline_browser_capable = self
+            .code_workbench
+            .read(cx)
+            .can_host_inline_ui_surface_browser(&surface_id);
         let has_inline_browser = inline_browser.is_some();
+        let expect_inline_canvas = has_inline_browser || inline_browser_capable;
         let canvas_height = surface
             .html_meta
             .as_ref()
@@ -1076,7 +1095,7 @@ impl VibexWorkbench {
             let button = Button::new(format!("ui-html-open-preview:{surface_id}"))
                 .xsmall()
                 .icon(IconName::ExternalLink)
-                .label(if has_inline_browser {
+                .label(if expect_inline_canvas {
                     locale::text("Side Preview", "右侧预览", "右側預覽")
                 } else {
                     locale::text("Open in Preview", "在预览中打开", "在預覽中開啟")
@@ -1084,7 +1103,7 @@ impl VibexWorkbench {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_ui_surface_in_preview(preview_surface.clone(), window, cx);
                 }));
-            if has_inline_browser {
+            if expect_inline_canvas {
                 button.ghost()
             } else {
                 button.primary()
@@ -1192,6 +1211,28 @@ impl VibexWorkbench {
                     .border_color(cx.theme().border)
                     .bg(cx.theme().background)
                     .child(browser)
+                    .into_any_element(),
+            )
+        } else if inline_browser_capable {
+            Some(
+                v_flex()
+                    .id(format!("ui-html-live-canvas-loading:{surface_id}"))
+                    .w_full()
+                    .h(px(canvas_height))
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().background)
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(locale::text(
+                        "Loading live canvas…",
+                        "正在加载交互画布…",
+                        "正在載入互動畫布…",
+                    ))
                     .into_any_element(),
             )
         } else {
@@ -1317,17 +1358,20 @@ impl VibexWorkbench {
             .gap_2p5()
             .child(header)
             .when_some(canvas_block, |this, block| this.child(block))
-            .when(!has_inline_browser && !summary_excerpt.is_empty(), |this| {
-                this.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .text_xs()
-                        .line_height(relative(1.45))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(summary_excerpt),
-                )
-            })
+            .when(
+                !expect_inline_canvas && !summary_excerpt.is_empty(),
+                |this| {
+                    this.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_xs()
+                            .line_height(relative(1.45))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(summary_excerpt),
+                    )
+                },
+            )
             .child(footer)
             .into_any_element()
     }

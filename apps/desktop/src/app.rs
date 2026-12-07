@@ -35754,7 +35754,7 @@ impl VibexWorkbench {
             self.clear_child_agent_context();
             self.ui_surface_inline_loading.clear();
             self.code_workbench.update(cx, |workbench, cx| {
-                workbench.clear_inline_ui_surface_browsers(cx);
+                workbench.sync_inline_ui_surface_browsers_for_session(&session_id, cx);
             });
         }
         self.session_generation = self.session_generation.saturating_add(1);
