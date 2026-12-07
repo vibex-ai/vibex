@@ -11,6 +11,7 @@ pub mod assets;
 pub mod bot_avatar;
 pub mod bot_chat;
 pub mod bot_create_dialog;
+pub mod bot_memory_doc;
 pub mod bot_right_panel;
 pub mod bot_sidebar;
 pub mod bot_today;

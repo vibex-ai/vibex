@@ -13,7 +13,7 @@ use gpui::{
     prelude::FluentBuilder as _, px, rgba,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState},
@@ -30,10 +30,10 @@ use vibex_ui::{
     bot_template_label_for_locale,
 };
 
-use crate::bot_avatar::{bot_tile_color, render_bot_avatar};
+use crate::bot_avatar::{bot_accent_color, bot_tile_color, render_bot_avatar};
 use crate::locale::{shared_locale, text, text_filled};
 
-/// Editable draft state for the New Bot dialog.
+/// Editable draft state for the New Bot flow.
 pub struct BotCreateDraft {
     pub template_id: BotTemplateId,
     pub name_input: Entity<InputState>,
@@ -202,7 +202,7 @@ fn template_defaults(
     }
 }
 
-/// Actions emitted by the New Bot creation dialog.
+/// Actions emitted by the New Bot creation flow.
 #[derive(Clone)]
 pub struct BotCreateDialogActions {
     pub on_select_template: Rc<dyn Fn(BotTemplateId, &mut Window, &mut App)>,
@@ -217,6 +217,521 @@ pub struct BotCreateDialogActions {
     pub on_cancel: Rc<dyn Fn(&mut Window, &mut App)>,
 }
 
+/// Renders the dedicated full-stage New Bot creation page mounted inside the
+/// desktop main center column (`center_content`).
+pub fn render_bot_create_page(
+    draft: &BotCreateDraft,
+    projects: &[ProjectRecord],
+    actions: BotCreateDialogActions,
+    cx: &App,
+) -> AnyElement {
+    let locale = shared_locale();
+    let bg = cx.theme().background;
+    let secondary = cx.theme().secondary;
+    let border = cx.theme().border;
+    let fg = cx.theme().foreground;
+    let muted = cx.theme().muted_foreground;
+    let danger = cx.theme().danger;
+
+    let cancel_top = actions.on_cancel.clone();
+    let cancel_footer = actions.on_cancel.clone();
+    let submit_footer = actions.on_submit.clone();
+
+    let preview_avatar = draft.avatar();
+    let bot_accent = bot_accent_color(draft.tile_color);
+    let preview_name = {
+        let raw = draft.name_input.read(cx).value();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            text("Untitled Bot", "未命名 Bot", "未命名 Bot").to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let policy_label = draft_policy_label(draft, locale);
+    let controls = build_create_controls(draft, projects, &actions, fg, muted, locale);
+
+    v_flex()
+        .id("bot-create-page")
+        .size_full()
+        .min_w_0()
+        .min_h_0()
+        .bg(bg)
+        // Top navigation bar
+        .child(
+            h_flex()
+                .id("bot-create-page-header")
+                .w_full()
+                .h(px(44.0))
+                .px_5()
+                .border_b_1()
+                .border_color(border)
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("bot-create-page-back")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::ArrowLeft)
+                                .label(text("Back", "返回", "返回"))
+                                .on_click(move |_, window, cx| (cancel_top)(window, cx)),
+                        )
+                        .child(div().text_sm().font_semibold().text_color(fg).child(text(
+                            "Create Bot",
+                            "创建 Bot",
+                            "建立 Bot",
+                        ))),
+                )
+                .child(div().text_xs().text_color(muted).child(text(
+                    "Persistent home, memory, and worktree workers",
+                    "常驻主机、长期记忆与工作树工作代理",
+                    "常駐主機、長期記憶與工作樹工作代理",
+                ))),
+        )
+        // Spacious centered scrollable body
+        .child(
+            div()
+                .id("bot-create-page-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px_6()
+                .py_6()
+                .child(
+                    v_flex()
+                        .w_full()
+                        .max_w(px(760.0))
+                        .mx_auto()
+                        .gap_5()
+                        // Hero identity preview + template selector
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_4()
+                                .items_stretch()
+                                .child(
+                                    v_flex()
+                                        .w(px(230.0))
+                                        .flex_none()
+                                        .p_4()
+                                        .rounded(px(10.0))
+                                        .bg(secondary.opacity(0.45))
+                                        .border_1()
+                                        .border_color(border)
+                                        .items_center()
+                                        .justify_center()
+                                        .gap_2p5()
+                                        .child(render_bot_avatar(
+                                            &preview_avatar,
+                                            BotExpressionState::Idle,
+                                            64.0,
+                                            cx,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_semibold()
+                                                .text_color(fg)
+                                                .truncate()
+                                                .child(preview_name),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_full()
+                                                .bg(bot_accent.opacity(0.14))
+                                                .text_color(bot_accent)
+                                                .text_xs()
+                                                .font_medium()
+                                                .child(bot_template_label_for_locale(
+                                                    draft.template_id,
+                                                    locale,
+                                                )),
+                                        )
+                                        .child(div().text_xs().text_color(muted).child(
+                                            text_filled(
+                                                "Policy: {policy}",
+                                                "策略：{policy}",
+                                                "策略：{policy}",
+                                                &[("policy", policy_label.to_string())],
+                                            ),
+                                        )),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .p_4()
+                                        .rounded(px(10.0))
+                                        .bg(secondary.opacity(0.32))
+                                        .border_1()
+                                        .border_color(border)
+                                        .gap_3()
+                                        .child(section_block(
+                                            text("Template", "模板", "範本"),
+                                            controls.template_row,
+                                            muted,
+                                        ))
+                                        .child(section_block(
+                                            text("Name", "名称", "名稱"),
+                                            Input::new(&draft.name_input).small(),
+                                            muted,
+                                        )),
+                                ),
+                        )
+                        // Appearance card
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .p_4()
+                                .rounded(px(10.0))
+                                .bg(secondary.opacity(0.32))
+                                .border_1()
+                                .border_color(border)
+                                .gap_3()
+                                .child(div().text_xs().font_semibold().text_color(fg).child(text(
+                                    "Appearance",
+                                    "外观",
+                                    "外觀",
+                                )))
+                                .child(section_block(
+                                    text("Mascot", "形象", "形象"),
+                                    controls.species_row,
+                                    muted,
+                                ))
+                                .child(section_block(
+                                    text("Outfit", "装扮", "裝扮"),
+                                    controls.outfit_row,
+                                    muted,
+                                ))
+                                .child(section_block(
+                                    text("Tile color", "底色", "底色"),
+                                    controls.swatch_row,
+                                    muted,
+                                )),
+                        )
+                        // Behavior & autonomy card
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .p_4()
+                                .rounded(px(10.0))
+                                .bg(secondary.opacity(0.32))
+                                .border_1()
+                                .border_color(border)
+                                .gap_3()
+                                .child(div().text_xs().font_semibold().text_color(fg).child(text(
+                                    "Behavior & execution",
+                                    "行为与执行策略",
+                                    "行為與執行策略",
+                                )))
+                                .child(section_block(
+                                    text("Reply style", "回复风格", "回覆風格"),
+                                    controls.style_row,
+                                    muted,
+                                ))
+                                .child(section_block(
+                                    text("Execution policy", "执行策略", "執行策略"),
+                                    controls.policy_row,
+                                    muted,
+                                ))
+                                .child(section_block(
+                                    text("Autonomy preset", "自主度预设", "自主度預設"),
+                                    controls.autonomy_col,
+                                    muted,
+                                )),
+                        )
+                        // Project permissions card
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .p_4()
+                                .rounded(px(10.0))
+                                .bg(secondary.opacity(0.32))
+                                .border_1()
+                                .border_color(border)
+                                .gap_2()
+                                .child(section_block(
+                                    text("Allowed projects", "授权项目", "授權專案"),
+                                    controls.projects_row,
+                                    muted,
+                                )),
+                        )
+                        .when_some(draft.error.clone(), |col, err| {
+                            col.child(
+                                div()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(8.0))
+                                    .bg(danger.opacity(0.12))
+                                    .border_1()
+                                    .border_color(danger.opacity(0.3))
+                                    .text_xs()
+                                    .text_color(danger)
+                                    .child(err),
+                            )
+                        }),
+                ),
+        )
+        // Sticky bottom action bar
+        .child(
+            h_flex()
+                .w_full()
+                .px_6()
+                .py_3()
+                .border_t_1()
+                .border_color(border)
+                .bg(bg)
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new("bot-create-page-cancel")
+                        .small()
+                        .ghost()
+                        .label(text("Cancel", "取消", "取消"))
+                        .on_click(move |_, window, cx| (cancel_footer)(window, cx)),
+                )
+                .child(
+                    Button::new("bot-create-page-submit")
+                        .small()
+                        .primary()
+                        .disabled(draft.submitting)
+                        .label(if draft.submitting {
+                            text("Creating", "创建中", "建立中")
+                        } else {
+                            text("Create Bot", "创建 Bot", "建立 Bot")
+                        })
+                        .on_click(move |_, window, cx| (submit_footer)(window, cx)),
+                ),
+        )
+        .into_any_element()
+}
+
+struct BotCreateControls {
+    template_row: AnyElement,
+    species_row: AnyElement,
+    outfit_row: AnyElement,
+    swatch_row: AnyElement,
+    style_row: AnyElement,
+    autonomy_col: AnyElement,
+    policy_row: AnyElement,
+    projects_row: AnyElement,
+}
+
+fn draft_policy_label(draft: &BotCreateDraft, locale: vibex_ui::locale::Locale) -> &'static str {
+    if draft.delegate_code_work {
+        bot_execution_policy_label_for_locale(BotExecutionPolicy::DelegateCodeWork, locale)
+    } else {
+        bot_execution_policy_label_for_locale(
+            BotExecutionPolicy::DirectInWorkspace {
+                project_id: draft
+                    .allowed_project_ids
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(ProjectId::new),
+            },
+            locale,
+        )
+    }
+}
+
+fn build_create_controls(
+    draft: &BotCreateDraft,
+    projects: &[ProjectRecord],
+    actions: &BotCreateDialogActions,
+    fg: gpui::Hsla,
+    muted: gpui::Hsla,
+    locale: vibex_ui::locale::Locale,
+) -> BotCreateControls {
+    let mut template_row = h_flex().flex_wrap().gap_1p5();
+    for template in BotTemplateId::ALL {
+        let selected = draft.template_id == template;
+        let on_pick = actions.on_select_template.clone();
+        template_row = template_row.child(
+            Button::new(SharedString::from(format!("bot-tpl-{template:?}")))
+                .xsmall()
+                .when(selected, |b| b.primary())
+                .when(!selected, |b| b.outline())
+                .label(bot_template_label_for_locale(template, locale))
+                .on_click(move |_, window, cx| (on_pick)(template, window, cx)),
+        );
+    }
+
+    let mut species_row = h_flex().flex_wrap().gap_1();
+    for species in BotMascotSpecies::ALL {
+        let selected = draft.species == species;
+        let on_pick = actions.on_select_species.clone();
+        species_row = species_row.child(
+            Button::new(SharedString::from(format!("bot-species-{species:?}")))
+                .xsmall()
+                .when(selected, |b| b.primary())
+                .when(!selected, |b| b.ghost())
+                .label(bot_species_label_for_locale(species, locale))
+                .on_click(move |_, window, cx| (on_pick)(species, window, cx)),
+        );
+    }
+
+    let mut outfit_row = h_flex().flex_wrap().gap_1();
+    let none_selected = draft.outfit.is_none();
+    let on_pick_none = actions.on_select_outfit.clone();
+    outfit_row = outfit_row.child(
+        Button::new("bot-outfit-none")
+            .xsmall()
+            .when(none_selected, |b| b.primary())
+            .when(!none_selected, |b| b.ghost())
+            .label(text("None", "无", "無"))
+            .on_click(move |_, window, cx| (on_pick_none)(None, window, cx)),
+    );
+    for outfit in BotOutfitId::ALL {
+        let selected = draft.outfit == Some(outfit);
+        let on_pick = actions.on_select_outfit.clone();
+        outfit_row = outfit_row.child(
+            Button::new(SharedString::from(format!("bot-outfit-{outfit:?}")))
+                .xsmall()
+                .when(selected, |b| b.primary())
+                .when(!selected, |b| b.ghost())
+                .label(bot_outfit_label_for_locale(outfit, locale))
+                .on_click(move |_, window, cx| (on_pick)(Some(outfit), window, cx)),
+        );
+    }
+
+    let mut swatch_row = h_flex().flex_wrap().gap_1p5().items_center();
+    for palette in BOT_COLOR_PALETTES {
+        let selected = draft.tile_color == palette.color;
+        let on_pick = actions.on_select_color.clone();
+        let color = palette.color;
+        swatch_row = swatch_row.child(
+            div()
+                .id(SharedString::from(format!("bot-color-{color:?}")))
+                .size(px(22.0))
+                .rounded_full()
+                .bg(bot_tile_color(color))
+                .cursor_pointer()
+                .border_2()
+                .border_color(if selected {
+                    fg
+                } else {
+                    rgba(0x00000000).into()
+                })
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    (on_pick)(color, window, cx);
+                }),
+        );
+    }
+
+    let mut style_row = h_flex().flex_wrap().gap_1();
+    for style in [
+        BotReplyStyle::Concise,
+        BotReplyStyle::WarmDetailed,
+        BotReplyStyle::BulletPoints,
+    ] {
+        let selected = draft.reply_style == style;
+        let on_pick = actions.on_select_reply_style.clone();
+        style_row = style_row.child(
+            Button::new(SharedString::from(format!("bot-style-{style:?}")))
+                .xsmall()
+                .when(selected, |b| b.primary())
+                .when(!selected, |b| b.outline())
+                .label(bot_reply_style_label_for_locale(style, locale))
+                .on_click(move |_, window, cx| (on_pick)(style, window, cx)),
+        );
+    }
+
+    let mut autonomy_col = v_flex().gap_1();
+    for preset in [
+        BotAutonomyPreset::Cautious,
+        BotAutonomyPreset::StandardEngineering,
+        BotAutonomyPreset::HighAutonomy,
+    ] {
+        let selected = draft.autonomy_preset == preset;
+        let on_pick = actions.on_select_autonomy.clone();
+        autonomy_col = autonomy_col.child(
+            Button::new(SharedString::from(format!("bot-autonomy-{preset:?}")))
+                .xsmall()
+                .w_full()
+                .justify_start()
+                .when(selected, |b| b.primary())
+                .when(!selected, |b| b.outline())
+                .label(bot_autonomy_label_for_locale(preset, locale))
+                .on_click(move |_, window, cx| (on_pick)(preset, window, cx)),
+        );
+    }
+
+    let on_delegate = actions.on_set_delegate_code_work.clone();
+    let on_direct = actions.on_set_delegate_code_work.clone();
+    let policy_row = h_flex()
+        .gap_1p5()
+        .child(
+            Button::new("bot-policy-delegate")
+                .xsmall()
+                .when(draft.delegate_code_work, |b| b.primary())
+                .when(!draft.delegate_code_work, |b| b.outline())
+                .label(text(
+                    "Manager + Worktree Workers",
+                    "协调者 + 工作树代理",
+                    "協調者 + 工作樹代理",
+                ))
+                .on_click(move |_, window, cx| (on_delegate)(true, window, cx)),
+        )
+        .child(
+            Button::new("bot-policy-direct")
+                .xsmall()
+                .when(!draft.delegate_code_work, |b| b.primary())
+                .when(draft.delegate_code_work, |b| b.outline())
+                .label(text(
+                    "Direct in Workspace",
+                    "工作区直接执行",
+                    "工作區直接執行",
+                ))
+                .on_click(move |_, window, cx| (on_direct)(false, window, cx)),
+        );
+
+    let mut projects_row = h_flex().flex_wrap().gap_1();
+    if projects.is_empty() {
+        projects_row = projects_row.child(div().text_xs().text_color(muted).child(text(
+            "No projects yet. You can grant project access later.",
+            "暂无项目。你可以稍后再授予项目权限。",
+            "暫無專案。你可以稍後再授予專案權限。",
+        )));
+    } else {
+        for project in projects.iter().take(12) {
+            let selected = draft.allowed_project_ids.contains(&project.id);
+            let on_toggle = actions.on_toggle_project.clone();
+            let pid = project.id.clone();
+            projects_row = projects_row.child(
+                Button::new(SharedString::from(format!(
+                    "bot-proj-{}",
+                    project.id.as_str()
+                )))
+                .xsmall()
+                .when(selected, |b| b.primary())
+                .when(!selected, |b| b.outline())
+                .label(project.name.clone())
+                .on_click(move |_, window, cx| (on_toggle)(pid.clone(), window, cx)),
+            );
+        }
+    }
+
+    BotCreateControls {
+        template_row: template_row.into_any_element(),
+        species_row: species_row.into_any_element(),
+        outfit_row: outfit_row.into_any_element(),
+        swatch_row: swatch_row.into_any_element(),
+        style_row: style_row.into_any_element(),
+        autonomy_col: autonomy_col.into_any_element(),
+        policy_row: policy_row.into_any_element(),
+        projects_row: projects_row.into_any_element(),
+    }
+}
+
+#[allow(dead_code)]
 pub fn render_bot_create_dialog(
     draft: &BotCreateDraft,
     projects: &[ProjectRecord],

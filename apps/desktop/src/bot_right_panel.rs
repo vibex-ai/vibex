@@ -11,14 +11,16 @@
 //!    persona/autonomy/policy summary, IM `/bots` channel commands, always-on
 //!    `vibex-server` Home guidance, and `.vibex-bot.tar.gz` bundle export.
 
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
 };
@@ -32,12 +34,12 @@ use vibex_desktop_model::{
     BotItemsPanelProjection, BotTidyUpBannerProjection, BotUpNextProjection,
 };
 use vibex_ui::{
-    BOT_CARD_ACCENT_STRIPE_PX, bot_autonomy_label_for_locale,
-    bot_execution_policy_label_for_locale, bot_item_filter_label_for_locale,
-    bot_item_status_label_for_locale, bot_reply_style_label_for_locale,
+    bot_autonomy_label_for_locale, bot_execution_policy_label_for_locale,
+    bot_item_filter_label_for_locale, bot_item_status_label_for_locale,
+    bot_reply_style_label_for_locale,
 };
 
-use crate::bot_avatar::bot_accent_color;
+use crate::bot_avatar::{bot_accent_color, render_bot_avatar};
 use crate::bot_today::{
     format_quota_resume_caption, render_bot_today_card, render_smart_snooze_bar,
 };
@@ -48,10 +50,137 @@ pub enum BotInspectorTab {
     #[default]
     Activity,
     Memory,
+    Workspace,
     Automation,
 }
 
-/// Phase 2 & Phase 3 state passed into the Bot Inspector right panel.
+/// One file inside a Bot's isolated Home directory shown in the `Workspace` tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotWorkspaceFileEntry {
+    pub relative_path: String,
+    pub bytes: u64,
+    pub modified_ms: i64,
+}
+
+/// Inline preview of a selected file inside a Bot's Home workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotWorkspacePreview {
+    pub relative_path: String,
+    pub content: String,
+    pub truncated: bool,
+    pub is_binary: bool,
+}
+
+/// Maximum number of files collected when scanning a Bot's Home workspace.
+const MAX_BOT_WORKSPACE_FILES: usize = 120;
+/// Maximum UTF-8 bytes displayed inline in the Workspace file preview.
+const MAX_BOT_WORKSPACE_PREVIEW_BYTES: usize = 48 * 1024;
+
+/// Scans a Bot's `home_dir` (up to 3 levels deep) into sorted relative paths.
+pub fn scan_bot_workspace_files(home_dir: &str) -> Vec<BotWorkspaceFileEntry> {
+    let root = Path::new(home_dir);
+    if home_dir.trim().is_empty() || !root.is_dir() {
+        return Vec::new();
+    }
+    let mut entries = Vec::new();
+    collect_workspace_files(root, root, 0, &mut entries);
+    entries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    entries
+}
+
+fn collect_workspace_files(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<BotWorkspaceFileEntry>,
+) {
+    if depth > 3 || out.len() >= MAX_BOT_WORKSPACE_FILES {
+        return;
+    }
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = read_dir
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .collect();
+    paths.sort();
+    for path in paths {
+        if out.len() >= MAX_BOT_WORKSPACE_FILES {
+            break;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            collect_workspace_files(root, &path, depth + 1, out);
+        } else if path.is_file() {
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            let meta = std::fs::metadata(&path).ok();
+            let bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let modified_ms = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            out.push(BotWorkspaceFileEntry {
+                relative_path: rel.to_string_lossy().replace('\\', "/"),
+                bytes,
+                modified_ms,
+            });
+        }
+    }
+}
+
+/// Safely reads a UTF-8 preview for a file inside `home_dir`.
+pub fn read_bot_workspace_preview(
+    home_dir: &str,
+    relative_path: &str,
+) -> Option<BotWorkspacePreview> {
+    if home_dir.trim().is_empty()
+        || relative_path.trim().is_empty()
+        || relative_path.contains("..")
+        || Path::new(relative_path).is_absolute()
+    {
+        return None;
+    }
+    let full_path = Path::new(home_dir).join(relative_path);
+    let raw = std::fs::read(&full_path).ok()?;
+    let truncated = raw.len() > MAX_BOT_WORKSPACE_PREVIEW_BYTES;
+    let slice = if truncated {
+        &raw[..MAX_BOT_WORKSPACE_PREVIEW_BYTES]
+    } else {
+        raw.as_slice()
+    };
+    if slice.contains(&0) {
+        return Some(BotWorkspacePreview {
+            relative_path: relative_path.to_string(),
+            content: String::new(),
+            truncated,
+            is_binary: true,
+        });
+    }
+    match std::str::from_utf8(slice) {
+        Ok(text_body) => Some(BotWorkspacePreview {
+            relative_path: relative_path.to_string(),
+            content: text_body.to_string(),
+            truncated,
+            is_binary: false,
+        }),
+        Err(_) => Some(BotWorkspacePreview {
+            relative_path: relative_path.to_string(),
+            content: String::new(),
+            truncated,
+            is_binary: true,
+        }),
+    }
+}
+
+/// Phase 2, Phase 3 & Workspace state passed into the Bot right panel.
 pub struct BotInspectorExtras<'a> {
     pub today_digest: Option<&'a BotTodayDigest>,
     pub today_collapsed: bool,
@@ -63,6 +192,8 @@ pub struct BotInspectorExtras<'a> {
     pub export_notice: Option<&'a str>,
     pub rooms: &'a [BotRoomRecord],
     pub dream_report: Option<&'a BotDreamReport>,
+    pub workspace_files: &'a [BotWorkspaceFileEntry],
+    pub workspace_preview: Option<&'a BotWorkspacePreview>,
 }
 
 impl Default for BotInspectorExtras<'_> {
@@ -78,6 +209,8 @@ impl Default for BotInspectorExtras<'_> {
             export_notice: None,
             rooms: &[],
             dream_report: None,
+            workspace_files: &[],
+            workspace_preview: None,
         }
     }
 }
@@ -95,6 +228,12 @@ pub struct BotInspectorActions {
     pub on_resolve_soul_drift: Rc<dyn Fn(BotId, BotSoulDriftResolution, &mut Window, &mut App)>,
     pub on_toggle_look_around: Rc<dyn Fn(BotId, bool, &mut Window, &mut App)>,
     pub on_refresh_memory: Rc<dyn Fn(BotId, &mut Window, &mut App)>,
+    pub on_open_global_memory_doc: Rc<dyn Fn(BotId, &mut Window, &mut App)>,
+    pub on_open_topic_memory_doc: Rc<dyn Fn(BotId, String, String, &mut Window, &mut App)>,
+    pub on_new_memory_note: Rc<dyn Fn(BotId, &mut Window, &mut App)>,
+    pub on_refresh_workspace: Rc<dyn Fn(BotId, &mut Window, &mut App)>,
+    pub on_select_workspace_file: Rc<dyn Fn(Option<String>, &mut Window, &mut App)>,
+    pub on_copy_workspace_path: Rc<dyn Fn(String, &mut Window, &mut App)>,
     pub on_toggle_today: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_select_items_filter: Rc<dyn Fn(BotItemFilter, &mut Window, &mut App)>,
     pub on_toggle_stale_items: Rc<dyn Fn(&mut Window, &mut App)>,
@@ -120,15 +259,20 @@ pub fn render_bot_right_panel(
 ) -> AnyElement {
     let bg = cx.theme().background;
     let border = cx.theme().border;
-    let fg = cx.theme().foreground;
-    let muted = cx.theme().muted_foreground;
-    let bot_accent = bot_accent_color(status.bot.avatar.tile_color);
+    let warning = cx.theme().warning;
+    let accent = cx.theme().accent;
 
-    let on_close = actions.on_close_inspector.clone();
+    let has_needs_you = !status.needs_you.is_empty();
+    let has_memory_alert = memory.is_some_and(|m| m.soul_drift.is_some());
+    let bot_id_refresh = status.bot.id.clone();
+    let on_refresh_mem = actions.on_refresh_memory.clone();
+    let on_refresh_ws = actions.on_refresh_workspace.clone();
+
     let tab_bar = h_flex()
+        .id("bot-right-rail-tabs")
         .w_full()
-        .px_2p5()
-        .py_2()
+        .h(px(36.0))
+        .px_2()
         .border_b_1()
         .border_color(border)
         .items_center()
@@ -136,33 +280,58 @@ pub fn render_bot_right_panel(
         .gap_1()
         .child(
             h_flex()
+                .flex_1()
+                .min_w_0()
                 .items_center()
-                .gap_1()
+                .gap(px(2.0))
+                .child(render_bot_avatar(
+                    &status.bot.avatar,
+                    status.expression,
+                    18.0,
+                    cx,
+                ))
                 .child(tab_button(
                     text("Activity", "动态", "動態"),
                     BotInspectorTab::Activity,
                     active_tab,
+                    has_needs_you.then_some(warning),
                     actions.on_select_tab.clone(),
                 ))
                 .child(tab_button(
                     text("Memory", "记忆", "記憶"),
                     BotInspectorTab::Memory,
                     active_tab,
+                    has_memory_alert.then_some(accent),
                     actions.on_select_tab.clone(),
                 ))
                 .child(tab_button(
-                    text("Automation", "自动化", "自動化"),
+                    text("Workspace", "工作区", "工作區"),
+                    BotInspectorTab::Workspace,
+                    active_tab,
+                    None,
+                    actions.on_select_tab.clone(),
+                ))
+                .child(tab_button(
+                    text("Settings", "设置", "設定"),
                     BotInspectorTab::Automation,
                     active_tab,
+                    None,
                     actions.on_select_tab.clone(),
                 )),
         )
         .child(
-            Button::new("bot-inspector-close")
+            Button::new("bot-inspector-refresh")
                 .xsmall()
                 .ghost()
-                .label(text("Close", "关闭", "關閉"))
-                .on_click(move |_, window, cx| (on_close)(window, cx)),
+                .icon(IconName::RefreshCw)
+                .tooltip(text("Refresh", "刷新", "重新整理"))
+                .on_click(move |_, window, cx| {
+                    if active_tab == BotInspectorTab::Workspace {
+                        (on_refresh_ws)(bot_id_refresh.clone(), window, cx);
+                    } else {
+                        (on_refresh_mem)(bot_id_refresh.clone(), window, cx);
+                    }
+                }),
         );
 
     let body: AnyElement = match active_tab {
@@ -170,6 +339,7 @@ pub fn render_bot_right_panel(
             render_activity_tab(status, items, waits, &extras, &actions, cx)
         }
         BotInspectorTab::Memory => render_memory_tab(status, memory, &extras, &actions, cx),
+        BotInspectorTab::Workspace => render_workspace_tab(status, memory, &extras, &actions, cx),
         BotInspectorTab::Automation => render_automation_tab(status, &extras, &actions, cx),
     };
 
@@ -177,48 +347,6 @@ pub fn render_bot_right_panel(
         .id("bot-right-inspector-panel")
         .size_full()
         .bg(bg)
-        .border_l_1()
-        .border_color(border)
-        .child(
-            h_flex()
-                .w_full()
-                .px_3()
-                .py_2()
-                .border_b_1()
-                .border_color(border)
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .w(px(BOT_CARD_ACCENT_STRIPE_PX))
-                        .h(px(14.0))
-                        .rounded_full()
-                        .bg(bot_accent),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .truncate()
-                        .text_color(fg)
-                        .child(text_filled(
-                            "{name} Inspector",
-                            "{name} 检查器",
-                            "{name} 檢查器",
-                            &[("name", status.bot.name.clone())],
-                        )),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(if status.is_headless_server {
-                            text("Remote Home", "远程主机", "遠端主機")
-                        } else {
-                            text("Local Home", "本地主机", "本機主機")
-                        }),
-                ),
-        )
         .child(tab_bar)
         .child(
             v_flex()
@@ -237,15 +365,31 @@ fn tab_button(
     label: &'static str,
     tab: BotInspectorTab,
     active: BotInspectorTab,
+    dot_color: Option<gpui::Hsla>,
     on_select: Rc<dyn Fn(BotInspectorTab, &mut Window, &mut App)>,
 ) -> AnyElement {
     let selected = tab == active;
-    Button::new(SharedString::from(format!("bot-inspector-tab-{tab:?}")))
-        .xsmall()
-        .when(selected, |b| b.primary())
-        .when(!selected, |b| b.ghost())
-        .label(label)
-        .on_click(move |_, window, cx| (on_select)(tab, window, cx))
+    div()
+        .relative()
+        .child(
+            Button::new(SharedString::from(format!("bot-inspector-tab-{tab:?}")))
+                .xsmall()
+                .when(selected, |b| b.primary())
+                .when(!selected, |b| b.ghost())
+                .label(label)
+                .on_click(move |_, window, cx| (on_select)(tab, window, cx)),
+        )
+        .when_some(dot_color, |wrap, color| {
+            wrap.child(
+                div()
+                    .absolute()
+                    .top(px(2.0))
+                    .right(px(2.0))
+                    .size(px(6.0))
+                    .rounded_full()
+                    .bg(color),
+            )
+        })
         .into_any_element()
 }
 
@@ -1147,7 +1291,7 @@ fn render_memory_tab(
             ),
     );
 
-    // Global MEMORY.md excerpt
+    // Global MEMORY.md excerpt + direct full-width editor triggers
     let excerpt = if mem.global_markdown.trim().is_empty() {
         text(
             "No durable memories recorded yet.",
@@ -1162,32 +1306,102 @@ fn render_memory_tab(
             .collect::<Vec<_>>()
             .join("\n")
     };
-    col = col.child(inspector_section(
-        "MEMORY.md",
-        div()
-            .p_2()
-            .rounded(px(6.0))
-            .bg(secondary.opacity(0.35))
-            .border_1()
-            .border_color(border)
-            .text_xs()
-            .text_color(fg)
-            .child(excerpt),
-        muted,
-    ));
+    let on_edit_global = actions.on_open_global_memory_doc.clone();
+    let on_new_note = actions.on_new_memory_note.clone();
+    let bid_global = bot_id.clone();
+    let bid_note = bot_id.clone();
+    col = col.child(
+        v_flex()
+            .gap_1p5()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(muted)
+                            .child("MEMORY.md"),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("bot-memory-new-note")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Plus)
+                                    .label(text("New note", "新建笔记", "新增筆記"))
+                                    .on_click(move |_, window, cx| {
+                                        (on_new_note)(bid_note.clone(), window, cx);
+                                    }),
+                            )
+                            .child(
+                                Button::new("bot-memory-edit-global")
+                                    .xsmall()
+                                    .outline()
+                                    .label(text("Edit", "编辑", "編輯"))
+                                    .on_click(move |_, window, cx| {
+                                        (on_edit_global)(bid_global.clone(), window, cx);
+                                    }),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("bot-memory-global-preview")
+                    .p_2()
+                    .rounded(px(6.0))
+                    .bg(secondary.opacity(0.35))
+                    .border_1()
+                    .border_color(border)
+                    .text_xs()
+                    .text_color(fg)
+                    .child(excerpt),
+            ),
+    );
 
-    // Topic files
+    // Topic files (clickable to open in full-width memory editor)
     if !mem.topic_files.is_empty() {
         let mut topics = v_flex().gap_1();
         for topic in &mem.topic_files {
+            let on_open_topic = actions.on_open_topic_memory_doc.clone();
+            let bid_t = bot_id.clone();
+            let slug_t = topic.slug.clone();
+            let title_t = topic.title.clone();
             topics = topics.child(
                 h_flex()
+                    .id(SharedString::from(format!("bot-topic-{}", topic.slug)))
                     .justify_between()
+                    .items_center()
                     .px_2()
-                    .py_1()
+                    .py_1p5()
                     .rounded(px(5.0))
                     .bg(secondary.opacity(0.35))
-                    .child(div().text_xs().text_color(fg).child(topic.title.clone()))
+                    .hover(|s| s.bg(secondary.opacity(0.65)))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        (on_open_topic)(bid_t.clone(), slug_t.clone(), title_t.clone(), window, cx);
+                    })
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1p5()
+                            .child(Icon::new(IconName::FileText).xsmall().text_color(muted))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(fg)
+                                    .child(topic.title.clone()),
+                            ),
+                    )
                     .child(div().text_xs().text_color(muted).child(text_filled(
                         "{lines} lines",
                         "{lines} 行",
@@ -1617,6 +1831,306 @@ fn render_automation_tab(
     .into_any_element()
 }
 
+fn render_workspace_tab(
+    status: &BotStatusSnapshot,
+    memory: Option<&BotMemorySnapshot>,
+    extras: &BotInspectorExtras<'_>,
+    actions: &BotInspectorActions,
+    cx: &App,
+) -> AnyElement {
+    let fg = cx.theme().foreground;
+    let muted = cx.theme().muted_foreground;
+    let border = cx.theme().border;
+    let secondary = cx.theme().secondary;
+    let accent = cx.theme().accent;
+
+    let bot_id = status.bot.id.clone();
+    let home_dir = memory.map(|m| m.home_dir.clone()).unwrap_or_default();
+
+    let mut root = v_flex().gap_3();
+
+    // Header summary bar: Home path + Copy + Refresh
+    let on_copy = actions.on_copy_workspace_path.clone();
+    let on_refresh = actions.on_refresh_workspace.clone();
+    let home_for_copy = home_dir.clone();
+    let bid_refresh = bot_id.clone();
+    root = root.child(
+        v_flex()
+            .p_2p5()
+            .rounded(px(6.0))
+            .bg(secondary.opacity(0.45))
+            .border_1()
+            .border_color(border)
+            .gap_1p5()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(fg)
+                            .child(text_filled(
+                                "Home files · {count}",
+                                "主目录文件 · {count}",
+                                "主目錄檔案 · {count}",
+                                &[("count", extras.workspace_files.len().to_string())],
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .when(!home_dir.is_empty(), |row| {
+                                row.child(
+                                    Button::new("bot-ws-copy-path")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Copy)
+                                        .tooltip(text("Copy path", "复制路径", "複製路徑"))
+                                        .on_click(move |_, window, cx| {
+                                            (on_copy)(home_for_copy.clone(), window, cx);
+                                        }),
+                                )
+                            })
+                            .child(
+                                Button::new("bot-ws-refresh")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::RefreshCw)
+                                    .tooltip(text("Refresh", "刷新", "重新整理"))
+                                    .on_click(move |_, window, cx| {
+                                        (on_refresh)(bid_refresh.clone(), window, cx);
+                                    }),
+                            ),
+                    ),
+            )
+            .when(!home_dir.is_empty(), |card| {
+                card.child(
+                    div()
+                        .text_xs()
+                        .truncate()
+                        .text_color(muted)
+                        .child(home_dir.clone()),
+                )
+            }),
+    );
+
+    // Inline file preview when a file is selected
+    if let Some(preview) = extras.workspace_preview {
+        let on_close = actions.on_select_workspace_file.clone();
+        let mut preview_actions = h_flex().items_center().gap_1();
+        if preview.relative_path == "memory/MEMORY.md" {
+            let on_edit_global = actions.on_open_global_memory_doc.clone();
+            let bid_e = bot_id.clone();
+            preview_actions = preview_actions.child(
+                Button::new("bot-ws-edit-memory")
+                    .xsmall()
+                    .outline()
+                    .label(text("Edit", "编辑", "編輯"))
+                    .on_click(move |_, window, cx| {
+                        (on_edit_global)(bid_e.clone(), window, cx);
+                    }),
+            );
+        } else if let Some(rest) = preview.relative_path.strip_prefix("memory/")
+            && let Some(slug) = rest.strip_suffix(".md")
+            && !slug.contains('/')
+            && slug != "archive"
+        {
+            let on_edit_topic = actions.on_open_topic_memory_doc.clone();
+            let bid_t = bot_id.clone();
+            let slug_owned = slug.to_string();
+            let title_owned = slug.to_string();
+            preview_actions = preview_actions.child(
+                Button::new("bot-ws-edit-topic")
+                    .xsmall()
+                    .outline()
+                    .label(text("Edit", "编辑", "編輯"))
+                    .on_click(move |_, window, cx| {
+                        (on_edit_topic)(
+                            bid_t.clone(),
+                            slug_owned.clone(),
+                            title_owned.clone(),
+                            window,
+                            cx,
+                        );
+                    }),
+            );
+        }
+        preview_actions = preview_actions.child(
+            Button::new("bot-ws-close-preview")
+                .xsmall()
+                .ghost()
+                .icon(IconName::Close)
+                .tooltip(text("Close", "关闭", "關閉"))
+                .on_click(move |_, window, cx| {
+                    (on_close)(None, window, cx);
+                }),
+        );
+
+        let body_text = if preview.is_binary {
+            text(
+                "Binary file preview is not supported.",
+                "暂不支持预览二进制文件。",
+                "暫不支援預覽二進位檔案。",
+            )
+            .to_string()
+        } else if preview.content.trim().is_empty() {
+            text("Empty file.", "空文件。", "空檔案。").to_string()
+        } else {
+            preview
+                .content
+                .lines()
+                .take(80)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        root = root.child(
+            v_flex()
+                .p_2p5()
+                .rounded(px(6.0))
+                .bg(secondary.opacity(0.35))
+                .border_1()
+                .border_color(accent.opacity(0.35))
+                .gap_1p5()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .truncate()
+                                .text_color(fg)
+                                .child(preview.relative_path.clone()),
+                        )
+                        .child(preview_actions),
+                )
+                .child(
+                    div()
+                        .id("bot-workspace-preview-scroll")
+                        .max_h(px(280.0))
+                        .overflow_y_scroll()
+                        .p_2()
+                        .rounded(px(4.0))
+                        .bg(cx.theme().background)
+                        .border_1()
+                        .border_color(border)
+                        .text_xs()
+                        .text_color(fg)
+                        .child(body_text),
+                )
+                .when(preview.truncated, |card| {
+                    card.child(div().text_xs().text_color(muted).child(text(
+                        "Preview truncated to first 48 KiB.",
+                        "预览已截断至前 48 KiB。",
+                        "預覽已截斷至前 48 KiB。",
+                    )))
+                }),
+        );
+    }
+
+    // File list
+    if extras.workspace_files.is_empty() {
+        root = root.child(div().text_xs().text_color(muted).child(text(
+            "No files in this Bot's Home workspace yet.",
+            "此 Bot 的主目录工作区中暂无文件。",
+            "此 Bot 的主目錄工作區中暫無檔案。",
+        )));
+    } else {
+        let selected_rel = extras.workspace_preview.map(|p| p.relative_path.as_str());
+        let mut list = v_flex().gap_1();
+        for entry in extras.workspace_files {
+            let is_selected = selected_rel == Some(entry.relative_path.as_str());
+            let on_select = actions.on_select_workspace_file.clone();
+            let rel_for_click = entry.relative_path.clone();
+            let icon = if entry.relative_path.ends_with(".md") {
+                IconName::FileText
+            } else {
+                IconName::File
+            };
+            list = list.child(
+                h_flex()
+                    .id(SharedString::from(format!(
+                        "bot-ws-file-{}",
+                        entry.relative_path
+                    )))
+                    .w_full()
+                    .px_2()
+                    .py_1p5()
+                    .rounded(px(5.0))
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .cursor_pointer()
+                    .when(is_selected, |row| {
+                        row.bg(accent.opacity(0.14))
+                            .border_1()
+                            .border_color(accent.opacity(0.35))
+                    })
+                    .when(!is_selected, |row| {
+                        row.bg(secondary.opacity(0.3))
+                            .hover(|s| s.bg(secondary.opacity(0.6)))
+                    })
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        let next = if is_selected {
+                            None
+                        } else {
+                            Some(rel_for_click.clone())
+                        };
+                        (on_select)(next, window, cx);
+                    })
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1p5()
+                            .child(Icon::new(icon).xsmall().text_color(muted))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(fg)
+                                    .child(entry.relative_path.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format_file_bytes(entry.bytes)),
+                    ),
+            );
+        }
+        root = root.child(inspector_section(
+            text("Workspace files", "工作区文件", "工作區檔案"),
+            list,
+            muted,
+        ));
+    }
+
+    root.into_any_element()
+}
+
+fn format_file_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
 fn inspector_section(title: &str, body: impl IntoElement, muted: gpui::Hsla) -> AnyElement {
     v_flex()
         .gap_1p5()
@@ -1645,4 +2159,31 @@ fn kv_row(key: &str, value: &str, fg: gpui::Hsla, muted: gpui::Hsla) -> AnyEleme
                 .child(value.to_string()),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_scanner_and_preview_reject_traversal_and_read_files() {
+        let dir = std::env::temp_dir().join(format!("vibex-bot-ws-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("memory")).unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "# Rules\n").unwrap();
+        std::fs::write(dir.join("memory/MEMORY.md"), "- Always run tests\n").unwrap();
+
+        let home = dir.to_string_lossy().to_string();
+        let files = scan_bot_workspace_files(&home);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].relative_path, "AGENTS.md");
+        assert_eq!(files[1].relative_path, "memory/MEMORY.md");
+
+        let preview = read_bot_workspace_preview(&home, "memory/MEMORY.md").unwrap();
+        assert!(!preview.is_binary);
+        assert!(preview.content.contains("Always run tests"));
+
+        assert!(read_bot_workspace_preview(&home, "../escape.txt").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

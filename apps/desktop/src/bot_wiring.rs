@@ -2,33 +2,48 @@
 //!
 //! Included as a private submodule of `crate::app` so `VibexWorkbench` stays
 //! concise and conflict-free while owning full Bot lifecycle, sidebar
-//! projection, chat header, `/btw` ephemeral overlay, idempotent offer cards,
-//! 3-tab right inspector (`Today`, filterable `Items` + detail drawer,
-//! `Up next`, overnight `Tidy-up` undo, bundle export), and New Bot modal.
+//! projection, idle Bot cleanup, chat header & locked composer, `/btw`
+//! ephemeral overlay, idempotent offer cards, 4-tab native Right Rail
+//! inspector (`Activity`, `Memory`, `Workspace`, `Automation`), full-width
+//! Memory Document editor, and main-stage New Bot page.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use base64::Engine as _;
-use gpui::{AnyElement, Context, Task, Window};
+use gpui::{AnyElement, ClipboardItem, Context, Task, Window};
 use vibex_bot::BotOfferSpec;
 use vibex_core::{
     BotBtwForkRequest, BotBtwRequest, BotBtwResponse, BotDreamReport, BotId, BotItem,
-    BotItemFilter, BotItemId, BotItemStatus, BotMemorySnapshot, BotNeedsYouEntry, BotOfferCard,
-    BotRecord, BotRoomRecord, BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus,
-    BotTodayDigest, BotUpNextSuggestion, BotWait, BotWaitId, CreateBotRoomRequest, HandOverTarget,
-    HandOverWorkspaceRequest, ProjectId, ProjectRecord, SendBotMessageRequest, UpdateBotRequest,
-    VibexSessionId, WorkspaceId,
+    BotItemFilter, BotItemId, BotItemStatus, BotMemoryScope, BotMemorySnapshot, BotNeedsYouEntry,
+    BotOfferCard, BotRecord, BotRoomRecord, BotSessionLink, BotSoulDriftResolution,
+    BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest, BotUpNextSuggestion, BotWait,
+    BotWaitId, CreateBotRoomRequest, HandOverTarget, HandOverWorkspaceRequest, ProjectId,
+    ProjectRecord, SaveBotMemoryRequest, SendBotMessageRequest, UpdateBotRequest, VibexSessionId,
+    WorkspaceId,
 };
 use vibex_desktop_model::{BotSidebarProjection, should_hide_bot_worktree};
+use vibex_remote_client::RemoteConnectionState;
 
-use crate::bot_chat::{BotChatActions, BotChatExtras, render_bot_chat_chrome};
-use crate::bot_create_dialog::{BotCreateDialogActions, BotCreateDraft, render_bot_create_dialog};
-use crate::bot_right_panel::{
-    BotInspectorActions, BotInspectorExtras, BotInspectorTab, render_bot_right_panel,
+use crate::bot_chat::{
+    BotChatActions, BotChatExtras, evaluate_bot_composer_lock, render_bot_chat_chrome,
+    render_bot_locked_composer,
 };
-use crate::bot_sidebar::{BotSidebarActions, render_bot_sidebar_section};
+use crate::bot_create_dialog::{BotCreateDialogActions, BotCreateDraft, render_bot_create_page};
+use crate::bot_memory_doc::{
+    BotMemoryDocActions, BotMemoryDocDraft, BotMemoryDocTarget, render_bot_memory_doc_page,
+    resolve_bot_memory_doc_path, write_bot_memory_doc_file,
+};
+use crate::bot_right_panel::{
+    BotInspectorActions, BotInspectorExtras, BotInspectorTab, BotWorkspaceFileEntry,
+    BotWorkspacePreview, read_bot_workspace_preview, render_bot_right_panel,
+    scan_bot_workspace_files,
+};
+use crate::bot_sidebar::{
+    BotSidebarActions, IdleBotEntry, IdleBotsReviewActions, IdleBotsReviewState, collect_idle_bots,
+    render_bot_sidebar_section, render_idle_bots_review_dialog,
+};
 use crate::bot_today::current_local_snooze_presets;
 use crate::locale::{text, text_filled};
 
@@ -47,6 +62,7 @@ pub(super) struct BotShellState {
     pub selected_items: Vec<BotItem>,
     pub selected_waits: Vec<BotWait>,
     pub selected_today: Option<BotTodayDigest>,
+    pub linked_sessions: Vec<BotSessionLink>,
     pub today_collapsed: bool,
     pub items_filter: BotItemFilter,
     pub show_stale_items: bool,
@@ -58,6 +74,13 @@ pub(super) struct BotShellState {
     pub inspector_open: bool,
     pub inspector_tab: BotInspectorTab,
     pub create_draft: Option<BotCreateDraft>,
+    pub memory_doc: Option<BotMemoryDocDraft>,
+    pub workspace_files: Vec<BotWorkspaceFileEntry>,
+    pub workspace_preview: Option<BotWorkspacePreview>,
+    pub dismissed_idle_bot_ids: HashSet<BotId>,
+    pub idle_review_open: bool,
+    pub idle_review_unchecked: HashSet<BotId>,
+    pub idle_review_busy: bool,
     pub bot_owned_workspace_ids: HashSet<WorkspaceId>,
     pub bot_home_workspace_ids: HashSet<WorkspaceId>,
     pub sync_task: Option<Task<()>>,
@@ -163,19 +186,105 @@ impl VibexWorkbench {
     /// Returns the Bot owning `session_id` if it is a Bot home/thread/routine
     /// session.
     pub(super) fn bot_for_session(&self, session_id: &VibexSessionId) -> Option<&BotRecord> {
-        self.bot_shell
+        if let Some(bot) = self
+            .bot_shell
             .bots
             .iter()
             .find(|bot| bot.home_session_id.as_ref() == Some(session_id))
+        {
+            return Some(bot);
+        }
+        let linked_bot_id = self
+            .bot_shell
+            .linked_sessions
+            .iter()
+            .find(|link| &link.session_id == session_id)
+            .map(|link| &link.bot_id)?;
+        self.bot_shell
+            .bots
+            .iter()
+            .find(|bot| &bot.id == linked_bot_id)
     }
 
-    fn active_bot_status(&self) -> Option<&BotStatusSnapshot> {
+    pub(super) fn active_bot_status(&self) -> Option<&BotStatusSnapshot> {
         let active_session_id = self.view_session_id.as_ref()?;
         let bot = self.bot_for_session(active_session_id)?;
         self.bot_shell
             .statuses
             .iter()
             .find(|status| status.bot.id == bot.id)
+    }
+
+    /// Whether the Bot Inspector panel is currently the active panel inside the
+    /// desktop Right Rail.
+    pub(super) fn bot_inspector_panel_active(&self) -> bool {
+        self.bot_shell.inspector_open && self.active_bot_status().is_some()
+    }
+
+    /// Opens the Bot Inspector on `tab` as a native Right Rail panel, yielding
+    /// cleanly from Files/Git/ChildAgents while preserving Right Rail docking.
+    pub(super) fn open_bot_inspector_tab(&mut self, tab: BotInspectorTab, cx: &mut Context<Self>) {
+        if self.active_bot_status().is_none() {
+            return;
+        }
+        self.child_agent_panel_active = false;
+        self.bot_shell.inspector_open = true;
+        self.bot_shell.inspector_tab = tab;
+        let visibility_changed = !self.ui_state.workbench.right_rail_visible;
+        self.ui_state.workbench.right_rail_visible = true;
+        if !self.right_rail_docks_when_open(cx) {
+            self.right_rail_overlay_open = true;
+            self.preview_overlay_open = false;
+        } else {
+            self.right_rail_overlay_open = false;
+        }
+        if visibility_changed {
+            self.queue_ui_state();
+        }
+        if let Some(bot_id) = self.bot_shell.selected_bot_id.clone() {
+            self.refresh_bot_detail(bot_id, cx);
+        }
+        if tab == BotInspectorTab::Workspace {
+            self.refresh_bot_workspace_files();
+        }
+        cx.notify();
+    }
+
+    /// Toggles a specific Bot Inspector tab from the Right Rail activity bar or
+    /// Bot chat header.
+    pub(super) fn toggle_bot_inspector_tab(
+        &mut self,
+        tab: BotInspectorTab,
+        cx: &mut Context<Self>,
+    ) {
+        if self.right_rail_panel_open()
+            && self.bot_inspector_panel_active()
+            && self.bot_shell.inspector_tab == tab
+        {
+            self.close_right_rail(cx);
+        } else {
+            self.open_bot_inspector_tab(tab, cx);
+        }
+    }
+
+    /// Toggles the Bot Inspector inside the native Right Rail.
+    pub(super) fn toggle_bot_right_rail(&mut self, cx: &mut Context<Self>) {
+        if self.right_rail_panel_open() && self.bot_inspector_panel_active() {
+            self.close_right_rail(cx);
+        } else {
+            self.open_bot_inspector_tab(self.bot_shell.inspector_tab, cx);
+        }
+    }
+
+    fn bot_host_is_offline(&self) -> bool {
+        self.remote_client.as_ref().is_some_and(|client| {
+            matches!(
+                client.backend.connection_state().state,
+                RemoteConnectionState::Offline
+                    | RemoteConnectionState::Revoked
+                    | RemoteConnectionState::Incompatible
+            )
+        })
     }
 
     pub(super) fn sync_selected_bot_from_active_session(&mut self, cx: &mut Context<Self>) {
@@ -190,6 +299,16 @@ impl VibexWorkbench {
             self.bot_shell.selected_dream_report = None;
             self.bot_shell.active_btw = None;
             self.bot_shell.export_notice = None;
+            self.bot_shell.workspace_files.clear();
+            self.bot_shell.workspace_preview = None;
+            if self
+                .bot_shell
+                .memory_doc
+                .as_ref()
+                .is_some_and(|doc| Some(&doc.bot_id) != matched.as_ref())
+            {
+                self.bot_shell.memory_doc = None;
+            }
             if let Some(bot_id) = matched {
                 self.refresh_bot_detail(bot_id, cx);
             } else {
@@ -198,6 +317,8 @@ impl VibexWorkbench {
                 self.bot_shell.selected_waits.clear();
                 self.bot_shell.selected_today = None;
                 self.bot_shell.selected_suggestions.clear();
+                self.bot_shell.linked_sessions.clear();
+                self.bot_shell.inspector_open = false;
             }
         }
     }
@@ -226,13 +347,18 @@ impl VibexWorkbench {
                 .ok();
             let suggestions = backend
                 .bot()
-                .list_suggestions(bot_id)
+                .list_suggestions(bot_id.clone())
                 .await
                 .unwrap_or_default();
-            (memory, items, waits, today, suggestions)
+            let sessions = backend
+                .bot()
+                .list_bot_sessions(bot_id)
+                .await
+                .unwrap_or_default();
+            (memory, items, waits, today, suggestions, sessions)
         });
         self.bot_shell.detail_task = Some(cx.spawn(async move |this, cx| {
-            let Ok((memory, items, waits, today, suggestions)) = runner.await else {
+            let Ok((memory, items, waits, today, suggestions, sessions)) = runner.await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
@@ -242,10 +368,58 @@ impl VibexWorkbench {
                     this.bot_shell.selected_waits = waits;
                     this.bot_shell.selected_today = today;
                     this.bot_shell.selected_suggestions = suggestions;
+                    this.bot_shell.linked_sessions = sessions;
+                    this.refresh_bot_workspace_files();
                     cx.notify();
                 }
             });
         }));
+    }
+
+    fn refresh_bot_workspace_files(&mut self) {
+        let Some(home_dir) = self
+            .bot_shell
+            .selected_memory
+            .as_ref()
+            .map(|m| m.home_dir.as_str())
+        else {
+            self.bot_shell.workspace_files.clear();
+            self.bot_shell.workspace_preview = None;
+            return;
+        };
+        let files = scan_bot_workspace_files(home_dir);
+        let selected_rel = self
+            .bot_shell
+            .workspace_preview
+            .as_ref()
+            .map(|p| p.relative_path.clone());
+        self.bot_shell.workspace_preview = selected_rel.and_then(|rel| {
+            if files.iter().any(|entry| entry.relative_path == rel) {
+                read_bot_workspace_preview(home_dir, &rel)
+            } else {
+                None
+            }
+        });
+        self.bot_shell.workspace_files = files;
+    }
+
+    fn select_bot_workspace_file(&mut self, relative_path: Option<String>, cx: &mut Context<Self>) {
+        let Some(relative_path) = relative_path else {
+            self.bot_shell.workspace_preview = None;
+            cx.notify();
+            return;
+        };
+        if let Some(home_dir) = self
+            .bot_shell
+            .selected_memory
+            .as_ref()
+            .map(|m| m.home_dir.as_str())
+        {
+            self.bot_shell.workspace_preview = read_bot_workspace_preview(home_dir, &relative_path);
+        } else {
+            self.bot_shell.workspace_preview = None;
+        }
+        cx.notify();
     }
 
     /// Whether a sidebar workspace should be hidden because it is a Bot home
@@ -347,13 +521,51 @@ impl VibexWorkbench {
         true
     }
 
-    /// Opens the collapsible `Bots` section rendered above `Projects`.
+    /// Returns a dimmed read-only locked composer bar when the active Bot is
+    /// paused, quota-paused, or offline and no turn or permission prompt is in
+    /// flight.
+    pub(super) fn render_locked_bot_composer(
+        &self,
+        session_running: bool,
+        pending_permission: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let status = self.active_bot_status()?;
+        let lock = evaluate_bot_composer_lock(
+            status,
+            self.bot_host_is_offline(),
+            session_running,
+            pending_permission,
+        )?;
+        let weak = cx.weak_entity();
+        Some(render_bot_locked_composer(
+            &lock,
+            Rc::new(move |bot_id, _, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.set_bot_paused_from_ui(bot_id, false, cx);
+                });
+            }),
+            cx,
+        ))
+    }
+
+    fn collect_active_idle_bots(&self) -> Vec<IdleBotEntry> {
+        collect_idle_bots(
+            &self.bot_shell.bots,
+            &self.bot_shell.statuses,
+            &self.bot_shell.dismissed_idle_bot_ids,
+            unix_timestamp_ms(),
+        )
+    }
+
+    /// Renders the collapsible `Bots` section above `Projects` in the sidebar.
     pub(super) fn render_bot_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let projection = BotSidebarProjection::build(
             &self.bot_shell.bots,
             &self.bot_shell.statuses,
             self.bot_shell.selected_bot_id.as_ref(),
         );
+        let idle_bots = self.collect_active_idle_bots();
         let collapsed = self.bot_shell.sidebar_collapsed;
         let hide_worktrees = self
             .ui_state
@@ -367,7 +579,9 @@ impl VibexWorkbench {
         let w_select = weak.clone();
         let w_pause = weak.clone();
         let w_filter = weak.clone();
-        let w_needs_you = weak;
+        let w_needs_you = weak.clone();
+        let w_idle_review = weak.clone();
+        let w_idle_dismiss = weak;
 
         let actions = BotSidebarActions {
             on_toggle_collapsed: Rc::new(move |_, cx| {
@@ -410,33 +624,60 @@ impl VibexWorkbench {
                 let _ = w_needs_you.update(cx, |this, cx| {
                     if let Some(first) = this.bot_shell.needs_you.first().cloned() {
                         this.select_bot_by_id(first.bot_id, cx);
-                        this.bot_shell.inspector_open = true;
-                        this.bot_shell.inspector_tab = BotInspectorTab::Activity;
-                        cx.notify();
+                        this.open_bot_inspector_tab(BotInspectorTab::Activity, cx);
                     }
+                });
+            }),
+            on_open_idle_review: Rc::new(move |_, cx| {
+                let _ = w_idle_review.update(cx, |this, cx| {
+                    this.bot_shell.idle_review_unchecked.clear();
+                    this.bot_shell.idle_review_open = true;
+                    cx.notify();
+                });
+            }),
+            on_dismiss_idle_bots: Rc::new(move |_, cx| {
+                let _ = w_idle_dismiss.update(cx, |this, cx| {
+                    for entry in this.collect_active_idle_bots() {
+                        this.bot_shell.dismissed_idle_bot_ids.insert(entry.bot_id);
+                    }
+                    cx.notify();
                 });
             }),
         };
 
-        render_bot_sidebar_section(&projection, collapsed, hide_worktrees, actions, cx)
+        render_bot_sidebar_section(
+            &projection,
+            &idle_bots,
+            collapsed,
+            hide_worktrees,
+            actions,
+            cx,
+        )
     }
 
-    /// Renders the Bot chat header, `First Look` checklist, active worker
-    /// strip, `Needs you` cards (with smart Snooze presets), idempotent inline
-    /// offer cards, and ephemeral `/btw` floating overlay.
+    /// Renders the streamlined single-row Bot chat header, conditional state
+    /// banner, optional multi-chat strip, `First Look` checklist, active worker
+    /// strip, `Needs you` cards, idempotent inline offer cards, and `/btw`.
     pub(super) fn render_active_bot_chat_chrome(
         &self,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let status = self.active_bot_status()?.clone();
-        let inspector_open = self.bot_shell.inspector_open;
+        let inspector_open = self.right_rail_panel_open() && self.bot_inspector_panel_active();
         let snooze_presets = current_local_snooze_presets(unix_timestamp_ms());
         let offers = self.build_inline_offer_cards(&status.bot);
+        let has_soul_drift = self
+            .bot_shell
+            .selected_memory
+            .as_ref()
+            .is_some_and(|m| m.soul_drift.is_some());
 
         let weak = cx.weak_entity();
         let w_fresh = weak.clone();
         let w_pause = weak.clone();
         let w_insp = weak.clone();
+        let w_tab = weak.clone();
+        let w_session = weak.clone();
         let w_worker = weak.clone();
         let w_dismiss = weak.clone();
         let w_snooze = weak.clone();
@@ -458,13 +699,19 @@ impl VibexWorkbench {
             }),
             on_toggle_inspector: Rc::new(move |_, cx| {
                 let _ = w_insp.update(cx, |this, cx| {
-                    this.bot_shell.inspector_open = !this.bot_shell.inspector_open;
-                    if this.bot_shell.inspector_open
-                        && let Some(bot_id) = this.bot_shell.selected_bot_id.clone()
-                    {
-                        this.refresh_bot_detail(bot_id, cx);
-                    }
-                    cx.notify();
+                    this.toggle_bot_right_rail(cx);
+                });
+            }),
+            on_open_inspector_tab: Rc::new(move |tab, _, cx| {
+                let _ = w_tab.update(cx, |this, cx| {
+                    this.toggle_bot_inspector_tab(tab, cx);
+                });
+            }),
+            on_select_session: Rc::new(move |session_id, _, cx| {
+                let _ = w_session.update(cx, |this, cx| {
+                    this.bot_shell.memory_doc = None;
+                    this.bot_shell.create_draft = None;
+                    this.select_session(session_id, cx);
                 });
             }),
             on_open_worker_session: Rc::new(move |session_id, _workspace_id, _, cx| {
@@ -512,6 +759,15 @@ impl VibexWorkbench {
             offers: &offers,
             active_btw: self.bot_shell.active_btw.as_ref(),
             suggested_reply: None,
+            active_inspector_tab: if inspector_open {
+                Some(self.bot_shell.inspector_tab)
+            } else {
+                None
+            },
+            has_soul_drift,
+            linked_sessions: &self.bot_shell.linked_sessions,
+            active_session_id: self.view_session_id.as_ref(),
+            host_offline: self.bot_host_is_offline(),
         };
 
         Some(render_bot_chat_chrome(
@@ -548,13 +804,13 @@ impl VibexWorkbench {
         cards
     }
 
-    /// Renders the 3-tab Bot Inspector in the right rail when a Bot session is
-    /// open and the inspector toggle is enabled.
+    /// Renders the 4-tab Bot Inspector in the native Right Rail when a Bot
+    /// session is active and the Bot inspector is selected.
     pub(super) fn render_active_bot_right_panel(
         &self,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if !self.bot_shell.inspector_open {
+        if !self.bot_inspector_panel_active() {
             return None;
         }
         let status = self.active_bot_status()?.clone();
@@ -569,6 +825,12 @@ impl VibexWorkbench {
         let w_soul = weak.clone();
         let w_look = weak.clone();
         let w_refresh = weak.clone();
+        let w_mem_global = weak.clone();
+        let w_mem_topic = weak.clone();
+        let w_mem_new = weak.clone();
+        let w_ws_refresh = weak.clone();
+        let w_ws_select = weak.clone();
+        let w_ws_copy = weak.clone();
         let w_today = weak.clone();
         let w_filter = weak.clone();
         let w_stale = weak.clone();
@@ -583,17 +845,12 @@ impl VibexWorkbench {
         let actions = BotInspectorActions {
             on_select_tab: Rc::new(move |tab, _, cx| {
                 let _ = w_tab.update(cx, |this, cx| {
-                    this.bot_shell.inspector_tab = tab;
-                    if let Some(bot_id) = this.bot_shell.selected_bot_id.clone() {
-                        this.refresh_bot_detail(bot_id, cx);
-                    }
-                    cx.notify();
+                    this.open_bot_inspector_tab(tab, cx);
                 });
             }),
             on_close_inspector: Rc::new(move |_, cx| {
                 let _ = w_close.update(cx, |this, cx| {
-                    this.bot_shell.inspector_open = false;
-                    cx.notify();
+                    this.close_right_rail(cx);
                 });
             }),
             on_open_worker_session: Rc::new(move |session_id, _workspace_id, _, cx| {
@@ -629,6 +886,47 @@ impl VibexWorkbench {
             on_refresh_memory: Rc::new(move |bot_id, _, cx| {
                 let _ = w_refresh.update(cx, |this, cx| {
                     this.refresh_bot_detail(bot_id, cx);
+                });
+            }),
+            on_open_global_memory_doc: Rc::new(move |bot_id, window, cx| {
+                let _ = w_mem_global.update(cx, |this, cx| {
+                    this.open_bot_global_memory_doc(bot_id, window, cx);
+                });
+            }),
+            on_open_topic_memory_doc: Rc::new(move |bot_id, slug, title, window, cx| {
+                let _ = w_mem_topic.update(cx, |this, cx| {
+                    this.open_bot_topic_memory_doc(bot_id, slug, title, window, cx);
+                });
+            }),
+            on_new_memory_note: Rc::new(move |bot_id, window, cx| {
+                let _ = w_mem_new.update(cx, |this, cx| {
+                    this.open_bot_new_memory_note(bot_id, window, cx);
+                });
+            }),
+            on_refresh_workspace: Rc::new(move |bot_id, _, cx| {
+                let _ = w_ws_refresh.update(cx, |this, cx| {
+                    this.refresh_bot_detail(bot_id, cx);
+                    this.refresh_bot_workspace_files();
+                    cx.notify();
+                });
+            }),
+            on_select_workspace_file: Rc::new(move |relative_path, _, cx| {
+                let _ = w_ws_select.update(cx, |this, cx| {
+                    this.select_bot_workspace_file(relative_path, cx);
+                });
+            }),
+            on_copy_workspace_path: Rc::new(move |path, _, cx| {
+                let _ = w_ws_copy.update(cx, |this, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(path));
+                    this.bot_shell.export_notice = Some(
+                        text(
+                            "Copied workspace path.",
+                            "已复制工作区路径。",
+                            "已複製工作區路徑。",
+                        )
+                        .to_string(),
+                    );
+                    cx.notify();
                 });
             }),
             on_toggle_today: Rc::new(move |_, cx| {
@@ -698,6 +996,8 @@ impl VibexWorkbench {
             export_notice: self.bot_shell.export_notice.as_deref(),
             rooms: &self.bot_shell.bot_rooms,
             dream_report: self.bot_shell.selected_dream_report.as_ref(),
+            workspace_files: &self.bot_shell.workspace_files,
+            workspace_preview: self.bot_shell.workspace_preview.as_ref(),
         };
 
         Some(render_bot_right_panel(
@@ -712,11 +1012,8 @@ impl VibexWorkbench {
         ))
     }
 
-    /// Renders the modal New Bot dialog overlay when open.
-    pub(super) fn render_bot_create_dialog_overlay(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    /// Renders the dedicated full-stage New Bot creation page in `center_content`.
+    pub(super) fn render_bot_create_stage(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let draft = self.bot_shell.create_draft.as_ref()?;
         let mut projects: Vec<ProjectRecord> = Vec::new();
         for (project, _) in &self.workspaces {
@@ -822,7 +1119,329 @@ impl VibexWorkbench {
             }),
         };
 
-        Some(render_bot_create_dialog(draft, &projects, actions, cx))
+        Some(render_bot_create_page(draft, &projects, actions, cx))
+    }
+
+    /// Renders the full-width Bot Memory Document editor page in `center_content`.
+    pub(super) fn render_bot_memory_doc_stage(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let draft = self.bot_shell.memory_doc.as_ref()?;
+        let status = self
+            .bot_shell
+            .statuses
+            .iter()
+            .find(|s| s.bot.id == draft.bot_id)
+            .or_else(|| self.active_bot_status())?;
+
+        let weak = cx.weak_entity();
+        let w_back = weak.clone();
+        let w_revert = weak.clone();
+        let w_save = weak;
+
+        let actions = BotMemoryDocActions {
+            on_back: Rc::new(move |_, cx| {
+                let _ = w_back.update(cx, |this, cx| {
+                    this.bot_shell.memory_doc = None;
+                    cx.notify();
+                });
+            }),
+            on_revert: Rc::new(move |window, cx| {
+                let _ = w_revert.update(cx, |this, cx| {
+                    this.revert_bot_memory_doc(window, cx);
+                });
+            }),
+            on_save: Rc::new(move |window, cx| {
+                let _ = w_save.update(cx, |this, cx| {
+                    this.save_bot_memory_doc(window, cx);
+                });
+            }),
+        };
+
+        Some(render_bot_memory_doc_page(status, draft, actions, cx))
+    }
+
+    /// Renders the batch Idle Bots review modal overlay when opened from the
+    /// sidebar's `Idle Bots` cleanup card.
+    pub(super) fn render_bot_idle_review_overlay(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.bot_shell.idle_review_open {
+            return None;
+        }
+        let entries = self.collect_active_idle_bots();
+        if entries.is_empty() {
+            return None;
+        }
+        let weak = cx.weak_entity();
+        let w_toggle = weak.clone();
+        let w_keep = weak.clone();
+        let w_delete = weak.clone();
+        let w_close = weak;
+
+        let actions = IdleBotsReviewActions {
+            on_toggle_select: Rc::new(move |bot_id, _, cx| {
+                let _ = w_toggle.update(cx, |this, cx| {
+                    if !this.bot_shell.idle_review_unchecked.remove(&bot_id) {
+                        this.bot_shell.idle_review_unchecked.insert(bot_id);
+                    }
+                    cx.notify();
+                });
+            }),
+            on_keep_all: Rc::new(move |_, cx| {
+                let _ = w_keep.update(cx, |this, cx| {
+                    for entry in this.collect_active_idle_bots() {
+                        this.bot_shell.dismissed_idle_bot_ids.insert(entry.bot_id);
+                    }
+                    this.bot_shell.idle_review_open = false;
+                    this.bot_shell.idle_review_unchecked.clear();
+                    cx.notify();
+                });
+            }),
+            on_delete_selected: Rc::new(move |bot_ids, _, cx| {
+                let _ = w_delete.update(cx, |this, cx| {
+                    this.delete_idle_bots_from_ui(bot_ids, cx);
+                });
+            }),
+            on_close: Rc::new(move |_, cx| {
+                let _ = w_close.update(cx, |this, cx| {
+                    this.bot_shell.idle_review_open = false;
+                    cx.notify();
+                });
+            }),
+        };
+
+        let state = IdleBotsReviewState {
+            entries: &entries,
+            unchecked_ids: &self.bot_shell.idle_review_unchecked,
+            busy: self.bot_shell.idle_review_busy,
+        };
+        Some(render_idle_bots_review_dialog(state, actions, cx))
+    }
+
+    fn open_bot_global_memory_doc(
+        &mut self,
+        bot_id: BotId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(snapshot) = self.bot_shell.selected_memory.clone() else {
+            return;
+        };
+        self.bot_shell.create_draft = None;
+        self.bot_shell.memory_doc = Some(BotMemoryDocDraft::open_global(
+            bot_id, &snapshot, window, cx,
+        ));
+        cx.notify();
+    }
+
+    fn open_bot_topic_memory_doc(
+        &mut self,
+        bot_id: BotId,
+        slug: String,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(snapshot) = self.bot_shell.selected_memory.clone() else {
+            return;
+        };
+        let target = BotMemoryDocTarget::Topic {
+            slug: slug.clone(),
+            title: title.clone(),
+        };
+        let initial = resolve_bot_memory_doc_path(&snapshot.home_dir, &target)
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .unwrap_or_default();
+        self.bot_shell.create_draft = None;
+        self.bot_shell.memory_doc = Some(BotMemoryDocDraft::open_topic(
+            bot_id, &snapshot, slug, title, initial, window, cx,
+        ));
+        cx.notify();
+    }
+
+    fn open_bot_new_memory_note(
+        &mut self,
+        bot_id: BotId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = self.bot_shell.selected_memory.clone();
+        self.bot_shell.create_draft = None;
+        self.bot_shell.memory_doc = Some(BotMemoryDocDraft::open_new_note(
+            bot_id,
+            snapshot.as_ref(),
+            window,
+            cx,
+        ));
+        cx.notify();
+    }
+
+    fn revert_bot_memory_doc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.bot_shell.memory_doc.as_mut() else {
+            return;
+        };
+        let original = draft.original_content.clone();
+        draft.content_input.update(cx, |input, cx| {
+            input.set_value(original, window, cx);
+        });
+        draft.error = None;
+        draft.notice = None;
+        cx.notify();
+    }
+
+    fn save_bot_memory_doc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.bot_shell.memory_doc.as_mut() else {
+            return;
+        };
+        let raw_content = draft.content_input.read(cx).value().to_string();
+        let bot_id = draft.bot_id.clone();
+
+        match draft.target.clone() {
+            BotMemoryDocTarget::GlobalMemory | BotMemoryDocTarget::Topic { .. } => {
+                let Some(path) = resolve_bot_memory_doc_path(&draft.home_dir, &draft.target) else {
+                    draft.error = Some(
+                        text(
+                            "Unable to resolve local memory file path.",
+                            "无法解析本地记忆文件路径。",
+                            "無法解析本機記憶檔案路徑。",
+                        )
+                        .to_string(),
+                    );
+                    cx.notify();
+                    return;
+                };
+                match write_bot_memory_doc_file(&path, &raw_content) {
+                    Ok(redacted_count) => {
+                        let written = std::fs::read_to_string(&path).unwrap_or(raw_content);
+                        draft.original_content = written.clone();
+                        draft.content_input.update(cx, |input, cx| {
+                            input.set_value(written, window, cx);
+                        });
+                        draft.error = None;
+                        draft.notice = Some(if redacted_count > 0 {
+                            text_filled(
+                                "Saved ({count} secret(s) scrubbed).",
+                                "已保存（已脱敏 {count} 处密钥）。",
+                                "已儲存（已脫敏 {count} 處金鑰）。",
+                                &[("count", redacted_count.to_string())],
+                            )
+                        } else {
+                            text("Saved.", "已保存。", "已儲存。").to_string()
+                        });
+                        self.refresh_bot_detail(bot_id, cx);
+                        self.refresh_bot_workspace_files();
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        draft.error = Some(err);
+                        cx.notify();
+                    }
+                }
+            }
+            BotMemoryDocTarget::NewNote => {
+                let trimmed = raw_content.trim().to_string();
+                if trimmed.is_empty() {
+                    draft.error = Some(
+                        text(
+                            "Memory note cannot be empty.",
+                            "记忆内容不能为空。",
+                            "記憶內容不能為空。",
+                        )
+                        .to_string(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                let topic = draft
+                    .topic_input
+                    .as_ref()
+                    .map(|input| input.read(cx).value().trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let scope = if topic.is_some() {
+                    BotMemoryScope::Topic
+                } else {
+                    BotMemoryScope::Global
+                };
+                let Some(backend) = self.backend.clone() else {
+                    draft.error = Some(
+                        text(
+                            "Runtime backend is not ready.",
+                            "运行时后端尚未就绪。",
+                            "執行階段後端尚未就緒。",
+                        )
+                        .to_string(),
+                    );
+                    cx.notify();
+                    return;
+                };
+                draft.saving = true;
+                draft.error = None;
+                draft.notice = None;
+                cx.notify();
+
+                let request = SaveBotMemoryRequest {
+                    bot_id: bot_id.clone(),
+                    scope,
+                    topic,
+                    note: trimmed,
+                };
+                let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                    backend.bot().save_memory(request).await
+                });
+                self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
+                    let result = runner.await;
+                    let _ = this.update(cx, |this, cx| match result {
+                        Ok(Ok(_)) => {
+                            this.bot_shell.memory_doc = None;
+                            this.refresh_bot_detail(bot_id, cx);
+                            cx.notify();
+                        }
+                        Ok(Err(err)) => {
+                            if let Some(d) = this.bot_shell.memory_doc.as_mut() {
+                                d.saving = false;
+                                d.error = Some(err.message);
+                            }
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            if let Some(d) = this.bot_shell.memory_doc.as_mut() {
+                                d.saving = false;
+                                d.error = Some(err.to_string());
+                            }
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
+        }
+    }
+
+    fn delete_idle_bots_from_ui(&mut self, bot_ids: Vec<BotId>, cx: &mut Context<Self>) {
+        if bot_ids.is_empty() {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bot_shell.idle_review_busy = true;
+        cx.notify();
+
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            for bot_id in bot_ids {
+                let _ = backend.bot().delete_bot(bot_id).await;
+            }
+        });
+        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
+            let _ = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                this.bot_shell.idle_review_busy = false;
+                this.bot_shell.idle_review_open = false;
+                this.bot_shell.idle_review_unchecked.clear();
+                this.refresh_bots_snapshot(cx);
+                this.load_agent_overview(cx);
+                cx.notify();
+            });
+        }));
     }
 
     pub(super) fn open_bot_create_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -830,6 +1449,12 @@ impl VibexWorkbench {
             .workspaces
             .first()
             .map(|(project, _)| project.id.clone());
+        self.bot_shell.memory_doc = None;
+        self.new_session_open = false;
+        self.new_session_error = None;
+        if self.ui_state.workbench.active_tab != "agent" {
+            self.ui_state.workbench.active_tab = "agent".to_string();
+        }
         self.bot_shell.create_draft = Some(BotCreateDraft::new(default_project_id, window, cx));
         cx.notify();
     }
@@ -869,13 +1494,14 @@ impl VibexWorkbench {
             let _ = this.update(cx, |this, cx| match result {
                 Ok(Ok(bot)) => {
                     this.bot_shell.create_draft = None;
+                    this.bot_shell.memory_doc = None;
                     this.bot_shell.selected_bot_id = Some(bot.id.clone());
-                    this.bot_shell.inspector_open = true;
                     this.refresh_bots_snapshot(cx);
                     this.load_agent_overview(cx);
                     if let Some(session_id) = bot.home_session_id.clone() {
                         this.select_session(session_id, cx);
                     }
+                    this.open_bot_inspector_tab(BotInspectorTab::Activity, cx);
                     this.refresh_bot_detail(bot.id, cx);
                     cx.notify();
                 }
@@ -898,6 +1524,8 @@ impl VibexWorkbench {
     }
 
     fn select_bot_by_id(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
+        self.bot_shell.create_draft = None;
+        self.bot_shell.memory_doc = None;
         self.bot_shell.selected_bot_id = Some(bot_id.clone());
         self.refresh_bot_detail(bot_id.clone(), cx);
         if let Some(session_id) = self

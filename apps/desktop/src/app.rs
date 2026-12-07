@@ -35620,6 +35620,8 @@ impl VibexWorkbench {
         {
             self.session_terminal_focus_request = Some(session_id.as_str().to_string());
         }
+        self.bot_shell.create_draft = None;
+        self.bot_shell.memory_doc = None;
         self.sync_selected_bot_from_active_session(cx);
         cx.notify();
     }
@@ -56421,6 +56423,7 @@ impl VibexWorkbench {
         self.ui_state.workbench.right_rail_visible = false;
         self.right_rail_overlay_open = false;
         self.child_agent_panel_active = false;
+        self.bot_shell.inspector_open = false;
         if visibility_changed {
             self.queue_ui_state();
         }
@@ -56449,6 +56452,7 @@ impl VibexWorkbench {
             self.child_agent_active_tab = Some(child_session_id.clone());
             self.ensure_child_agent_timeline(child_session_id, false, cx);
         }
+        self.bot_shell.inspector_open = false;
         self.child_agent_panel_active = true;
         let visibility_changed = !self.ui_state.workbench.right_rail_visible;
         self.ui_state.workbench.right_rail_visible = true;
@@ -56517,6 +56521,7 @@ impl VibexWorkbench {
         if mode == RightRailMode::Git && !self.selected_session_supports_git() {
             return;
         }
+        self.bot_shell.inspector_open = false;
         self.child_agent_panel_active = false;
         let activity_id = right_rail_activity_id(mode).to_string();
         let mode_changed =
@@ -56550,7 +56555,11 @@ impl VibexWorkbench {
         } else {
             self.right_rail_overlay_open
         };
-        if panel_open && current_mode == mode {
+        if panel_open
+            && !self.child_agent_panel_active
+            && !self.bot_inspector_panel_active()
+            && current_mode == mode
+        {
             self.close_right_rail(cx);
         } else {
             self.open_right_rail_mode(mode, cx);
@@ -56567,6 +56576,10 @@ impl VibexWorkbench {
             self.close_right_rail(cx);
             return;
         }
+        if self.bot_inspector_panel_active() {
+            self.open_bot_inspector_tab(self.bot_shell.inspector_tab, cx);
+            return;
+        }
         if self.child_agent_panel_active {
             self.open_child_agent_panel(cx);
             return;
@@ -56576,7 +56589,7 @@ impl VibexWorkbench {
     }
 
     fn right_rail_panel_open(&self) -> bool {
-        if self.child_agent_panel_active {
+        if self.child_agent_panel_active || self.bot_inspector_panel_active() {
             return if self.last_visibility.right_rail_docked {
                 self.ui_state.workbench.right_rail_visible
             } else {
@@ -56734,7 +56747,12 @@ impl VibexWorkbench {
                     right_rail_mode_icon(RightRailMode::Files),
                 )
                 .tooltip(locale::text("Files", "文件", "檔案"))
-                .selected(panel_open && active_mode == RightRailMode::Files)
+                .selected(
+                    panel_open
+                        && !self.child_agent_panel_active
+                        && !self.bot_inspector_panel_active()
+                        && active_mode == RightRailMode::Files,
+                )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_right_rail_mode(RightRailMode::Files, cx)
                 }))
@@ -56745,7 +56763,12 @@ impl VibexWorkbench {
                         right_rail_mode_icon(RightRailMode::Git),
                     )
                     .tooltip("Git")
-                    .selected(panel_open && active_mode == RightRailMode::Git)
+                    .selected(
+                        panel_open
+                            && !self.child_agent_panel_active
+                            && !self.bot_inspector_panel_active()
+                            && active_mode == RightRailMode::Git,
+                    )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_right_rail_mode(RightRailMode::Git, cx)
                     }));
@@ -56816,6 +56839,56 @@ impl VibexWorkbench {
             );
         }
 
+        let mut bot_activities: Vec<AnyElement> = Vec::new();
+        if self.active_bot_status().is_some() {
+            let bot_active = panel_open && self.bot_inspector_panel_active();
+            let active_bot_tab = self.bot_shell.inspector_tab;
+            bot_activities.push(
+                div()
+                    .w(px(18.0))
+                    .h(px(1.0))
+                    .my_1()
+                    .bg(cx.theme().border)
+                    .into_any_element(),
+            );
+            for (id, icon, tooltip, tab) in [
+                (
+                    "activity-bot-activity",
+                    IconName::Inbox,
+                    locale::text("Activity", "动态", "動態"),
+                    crate::bot_right_panel::BotInspectorTab::Activity,
+                ),
+                (
+                    "activity-bot-memory",
+                    IconName::BookOpen,
+                    locale::text("Memory", "记忆", "記憶"),
+                    crate::bot_right_panel::BotInspectorTab::Memory,
+                ),
+                (
+                    "activity-bot-workspace",
+                    IconName::Folder,
+                    locale::text("Workspace", "工作区", "工作區"),
+                    crate::bot_right_panel::BotInspectorTab::Workspace,
+                ),
+                (
+                    "activity-bot-automation",
+                    IconName::Settings2,
+                    locale::text("Automation", "自动化", "自動化"),
+                    crate::bot_right_panel::BotInspectorTab::Automation,
+                ),
+            ] {
+                bot_activities.push(
+                    right_rail_activity_button(id, Icon::new(icon))
+                        .tooltip(tooltip)
+                        .selected(bot_active && active_bot_tab == tab)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_bot_inspector_tab(tab, cx);
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+
         // The bar starts below the floating chrome rather than painting behind
         // it. Its column reaches the window's top edge, and a surface there
         // would be a second layer under the title bar's own right-hand cluster:
@@ -56844,6 +56917,7 @@ impl VibexWorkbench {
                     .pt(px(RIGHT_ACTIVITY_BAR_VERTICAL_PADDING))
                     .pb(px(RIGHT_ACTIVITY_BAR_VERTICAL_PADDING))
                     .children(activities)
+                    .children(bot_activities)
                     .child(div().flex_1()),
             )
             .into_any_element()
@@ -88179,6 +88253,12 @@ impl VibexWorkbench {
         );
         let auto_continue_toggle_session_id = self.view_session_id.clone();
         let session_running = agent_turn_is_active(self.agent_turn_pending, session_state);
+        let bot_pending_permission = !self.timeline.pending_permission_ids().is_empty();
+        if let Some(locked_composer) =
+            self.render_locked_bot_composer(session_running, bot_pending_permission, cx)
+        {
+            return locked_composer;
+        }
         let generation_status = self.render_agent_generation_status(session_running, cx);
         let failover_prompt = self.render_failover_prompt(cx);
         let failover_notices = self.render_failover_notices(cx);
@@ -91341,6 +91421,10 @@ impl VibexWorkbench {
                 .into_any_element()
         } else if new_session_open {
             self.render_new_session_panel(strings, window, cx)
+        } else if let Some(bot_create_page) = self.render_bot_create_stage(cx) {
+            bot_create_page
+        } else if let Some(bot_memory_page) = self.render_bot_memory_doc_stage(cx) {
+            bot_memory_page
         } else if preview_fullscreen && !preview_docked {
             // A shell that docks no panels has no slot to widen — the compact
             // sheet draws its panel over the column — so the column hosts the
@@ -118171,10 +118255,9 @@ impl Render for VibexWorkbench {
                 this.child(preview)
             })
             .when_some(command_palette_overlay, |this, overlay| this.child(overlay))
-            .when_some(
-                self.render_bot_create_dialog_overlay(cx),
-                |this, overlay| this.child(overlay),
-            )
+            .when_some(self.render_bot_idle_review_overlay(cx), |this, overlay| {
+                this.child(overlay)
+            })
             .when_some(onboarding_overlay, |this, overlay| this.child(overlay))
             .when_some(startup_loading, |this, overlay| this.child(overlay))
     }
