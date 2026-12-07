@@ -66,7 +66,7 @@ const HISTORY_PREVIEW_FOLDER_LIMIT: usize = 3;
 const PALETTE_COLLAPSED_ROWS: usize = 2;
 
 pub(crate) const WELCOME_CAROUSEL_INTERVAL: Duration = Duration::from_secs(4);
-const WELCOME_SHOWCASE_HEIGHT: f32 = 268.0;
+const WELCOME_SHOWCASE_HEIGHT: f32 = 256.0;
 const WELCOME_MARQUEE_SLOT_WIDTH: f32 = 34.0;
 const WELCOME_MARQUEE_MAX_FPS: f32 = 30.0;
 
@@ -119,6 +119,42 @@ impl WelcomeShowcaseSurface {
             Self::Desktop => locale::text("Desktop", "桌面端", "桌面端"),
             Self::Mobile => locale::text("Mobile", "移动端", "行動端"),
             Self::Tui => locale::text("TUI", "TUI 端", "TUI 端"),
+        }
+    }
+
+    pub fn headline(self) -> &'static str {
+        match self {
+            Self::Desktop => locale::text("Vibex Desktop", "Vibex 桌面端", "Vibex 桌面端"),
+            Self::Mobile => locale::text("Vibex Mobile", "Vibex 移动端", "Vibex 行動端"),
+            Self::Tui => locale::text("Vibex TUI", "Vibex TUI 端", "Vibex TUI 端"),
+        }
+    }
+
+    pub const fn platform_badge(self) -> &'static str {
+        match self {
+            Self::Desktop => "macOS · Win · Linux",
+            Self::Mobile => "iOS · Android",
+            Self::Tui => "CLI · SSH",
+        }
+    }
+
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::Desktop => locale::text(
+                "Native GPU-accelerated workbench with multi-agent sessions, inline diffs, and built-in terminal.",
+                "原生 GPU 加速工作台，多 Agent 并行协作、内置文件变更与终端，一屏掌控全流程。",
+                "原生 GPU 加速工作台，支援多 Agent 並行協作、內建檔案變更與終端機，一屏掌控全流程。",
+            ),
+            Self::Mobile => locale::text(
+                "Pair with your desktop over E2E encryption to follow turns, approve actions, and browse files anywhere.",
+                "扫码直连电脑端，端到端加密同步会话，随时查看进展、审批操作、浏览文件与终端。",
+                "掃碼直連電腦端，端對端加密同步工作階段，隨時查看進展、核准操作、瀏覽檔案與終端機。",
+            ),
+            Self::Tui => locale::text(
+                "Keyboard-first terminal interface with borderless transcript and instant shortcuts, locally or over SSH.",
+                "全键盘驱动的终端界面，无边界对话流与快捷键导航，本地或 SSH 远程皆可秒开。",
+                "全鍵盤驅動的終端介面，無邊界對話流與快捷鍵導覽，本機或 SSH 遠端皆可秒開。",
+            ),
         }
     }
 }
@@ -2751,7 +2787,8 @@ fn render_showcase_pane(
 }
 
 /// Step 1 showcase: rotating Desktop / Mobile / TUI surface preview +
-/// icon-only switcher bar + borderless scrolling marquee of all 16 Agents.
+/// icon-only switcher bar + synced surface caption + borderless scrolling
+/// marquee of all 16 Agents.
 fn render_welcome_showcase(
     workbench: &VibexWorkbench,
     pane_bg: Hsla,
@@ -2767,6 +2804,7 @@ fn render_welcome_showcase(
     };
 
     let surface_switcher = render_welcome_surface_switcher(active_surface, cx);
+    let surface_caption = render_welcome_surface_caption(active_surface, cx);
 
     let ecosystem_strip = v_flex()
         .w_full()
@@ -2786,13 +2824,13 @@ fn render_welcome_showcase(
 
     v_flex()
         .size_full()
-        .gap(px(16.0))
+        .gap(px(14.0))
         .child(
             v_flex()
                 .w_full()
                 .flex_1()
                 .justify_center()
-                .gap(px(14.0))
+                .gap(px(10.0))
                 .child(
                     div()
                         .w_full()
@@ -2802,7 +2840,8 @@ fn render_welcome_showcase(
                         .justify_center()
                         .child(preview),
                 )
-                .child(surface_switcher),
+                .child(surface_switcher)
+                .child(surface_caption),
         )
         .child(ecosystem_strip)
         .into_any_element()
@@ -2849,7 +2888,7 @@ fn render_welcome_surface_switcher(
                     surface.id()
                 )))
                 .flex_1()
-                .h(px(34.0))
+                .h(px(32.0))
                 .rounded(px(8.0))
                 .flex()
                 .items_center()
@@ -2874,11 +2913,79 @@ fn render_welcome_surface_switcher(
                 .child(
                     Icon::default()
                         .path(surface.icon_path())
-                        .size(px(16.0))
+                        .size(px(15.5))
                         .text_color(icon_color),
                 )
                 .into_any_element()
         }))
+        .into_any_element()
+}
+
+fn render_welcome_surface_caption(active_surface: WelcomeShowcaseSurface, cx: &App) -> AnyElement {
+    let is_dark = cx.theme().is_dark();
+    let active_mode = if is_dark {
+        GpuiThemeMode::Dark
+    } else {
+        GpuiThemeMode::Light
+    };
+    let palette = theme::active_theme(active_mode);
+    let card = theme::semantic_color_for(palette, "card");
+    let border = theme::semantic_color_for(palette, "border");
+    let primary = cx.theme().primary;
+    let fg = cx.theme().foreground;
+    let muted_fg = cx.theme().muted_foreground;
+
+    v_flex()
+        .id("onboarding-welcome-surface-caption")
+        .w_full()
+        .min_h(px(66.0))
+        .justify_center()
+        .gap(px(4.0))
+        .px(px(12.0))
+        .py(px(8.5))
+        .rounded(px(10.0))
+        .bg(card.opacity(if is_dark { 0.56 } else { 0.72 }))
+        .border_1()
+        .border_color(border.opacity(if is_dark { 0.44 } else { 0.66 }))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().size(px(6.0)).flex_none().rounded_full().bg(primary))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .font_semibold()
+                                .text_color(fg)
+                                .child(active_surface.headline()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(9.5))
+                        .font_family(assets::BUNDLED_CODE_FAMILY)
+                        .text_color(muted_fg.opacity(0.85))
+                        .child(active_surface.platform_badge()),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .text_size(px(11.0))
+                .line_height(px(15.5))
+                .text_color(muted_fg)
+                .child(active_surface.summary()),
+        )
         .into_any_element()
 }
 
@@ -2894,7 +3001,6 @@ fn render_welcome_desktop_preview(cx: &App) -> AnyElement {
     let sidebar = theme::semantic_color_for(palette, "sidebar");
     let sidebar_accent = theme::semantic_color_for(palette, "sidebar-accent");
     let card = theme::semantic_color_for(palette, "card");
-    let muted = theme::semantic_color_for(palette, "muted");
     let border = theme::semantic_color_for(palette, "border");
     let primary = cx.theme().primary;
     let primary_fg = cx.theme().primary_foreground;
@@ -2911,339 +3017,766 @@ fn render_welcome_desktop_preview(cx: &App) -> AnyElement {
             .bg(color)
     };
 
-    v_flex()
+    let worked_label = format!("{} 12s", locale::text("Worked for", "工作了", "工作了"));
+
+    // Mirrors real Vibex Desktop: full-height left sidebar reaching the top
+    // chrome with no horizontal seam, workbench title bar with search/pair/
+    // settings actions, unboxed timeline with "Worked for" process fold +
+    // activity rail, composer + footer caption, and right Files/Git/Terminal
+    // code workbench panel.
+    h_flex()
         .w_full()
         .h_full()
-        .rounded(px(14.0))
+        .rounded(px(12.0))
         .bg(bg)
         .border_1()
         .border_color(border.opacity(if is_dark { 0.72 } else { 0.90 }))
         .shadow_md()
         .overflow_hidden()
         .child(
-            // Mini native title bar.
-            h_flex()
-                .w_full()
-                .h(px(28.0))
+            // Left full-height sidebar (seamless under window chrome).
+            v_flex()
+                .w(px(86.0))
+                .h_full()
                 .flex_none()
-                .px(px(10.0))
-                .items_center()
-                .justify_between()
                 .bg(sidebar)
-                .border_b_1()
+                .border_r_1()
                 .border_color(border.opacity(0.65))
                 .child(
+                    // Sidebar window chrome: traffic dots + sidebar toggle + nav arrows.
                     h_flex()
-                        .items_center()
-                        .gap(px(4.5))
-                        .child(
-                            div()
-                                .size(px(6.5))
-                                .rounded_full()
-                                .bg(muted_fg.opacity(0.32)),
-                        )
-                        .child(
-                            div()
-                                .size(px(6.5))
-                                .rounded_full()
-                                .bg(muted_fg.opacity(0.24)),
-                        )
-                        .child(
-                            div()
-                                .size(px(6.5))
-                                .rounded_full()
-                                .bg(muted_fg.opacity(0.18)),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(
-                            Icon::default()
-                                .path("icons/vibex/vibex-mark.svg")
-                                .w(px(10.0))
-                                .h(px(9.5))
-                                .text_color(fg.opacity(0.8)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .font_medium()
-                                .text_color(muted_fg)
-                                .child("vibex"),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(div().size(px(5.5)).rounded_full().bg(success))
-                        .child(
-                            div()
-                                .text_size(px(9.5))
-                                .font_medium()
-                                .text_color(muted_fg)
-                                .child(locale::text("Local", "本地", "本機")),
-                        ),
-                ),
-        )
-        .child(
-            // Mini split body: sidebar + multi-agent timeline + composer.
-            h_flex()
-                .w_full()
-                .flex_1()
-                .min_h_0()
-                .child(
-                    v_flex()
-                        .w(px(86.0))
-                        .h_full()
+                        .w_full()
+                        .h(px(24.0))
                         .flex_none()
+                        .px(px(7.0))
+                        .items_center()
                         .justify_between()
-                        .p(px(8.0))
-                        .bg(sidebar)
-                        .border_r_1()
-                        .border_color(border.opacity(0.65))
                         .child(
-                            v_flex()
-                                .w_full()
-                                .gap(px(5.0))
+                            h_flex()
+                                .items_center()
+                                .gap(px(3.5))
                                 .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .px(px(6.0))
-                                        .py(px(5.0))
-                                        .rounded(px(6.0))
-                                        .bg(sidebar_accent)
-                                        .child(assets::agent_brand_icon(
-                                            "claude",
-                                            px(10.0),
-                                            Some(fg),
-                                        ))
-                                        .child(div().flex_1().child(skeleton_bar(
-                                            0.85,
-                                            3.5,
-                                            fg.opacity(0.65),
-                                        ))),
+                                    div()
+                                        .size(px(5.5))
+                                        .rounded_full()
+                                        .bg(muted_fg.opacity(0.36)),
                                 )
                                 .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .px(px(6.0))
-                                        .py(px(4.5))
-                                        .child(assets::agent_brand_icon(
-                                            "codex",
-                                            px(10.0),
-                                            Some(muted_fg),
-                                        ))
-                                        .child(div().flex_1().child(skeleton_bar(
-                                            0.70,
-                                            3.0,
-                                            muted_fg.opacity(0.38),
-                                        ))),
+                                    div()
+                                        .size(px(5.5))
+                                        .rounded_full()
+                                        .bg(muted_fg.opacity(0.26)),
                                 )
                                 .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .px(px(6.0))
-                                        .py(px(4.5))
-                                        .child(assets::agent_brand_icon(
-                                            "gemini",
-                                            px(10.0),
-                                            Some(muted_fg),
-                                        ))
-                                        .child(div().flex_1().child(skeleton_bar(
-                                            0.58,
-                                            3.0,
-                                            muted_fg.opacity(0.30),
-                                        ))),
+                                    div()
+                                        .size(px(5.5))
+                                        .rounded_full()
+                                        .bg(muted_fg.opacity(0.20)),
                                 ),
                         )
                         .child(
                             h_flex()
                                 .items_center()
-                                .gap(px(4.0))
-                                .px(px(4.0))
+                                .gap(px(3.0))
                                 .child(
                                     Icon::default()
-                                        .path("icons/vibex/git-branch.svg")
-                                        .size(px(10.0))
-                                        .text_color(muted_fg.opacity(0.75)),
+                                        .path("icons/vibex/sidebar-left.svg")
+                                        .size(px(8.5))
+                                        .text_color(muted_fg.opacity(0.8)),
                                 )
                                 .child(
-                                    div()
-                                        .text_size(px(9.5))
-                                        .text_color(muted_fg.opacity(0.8))
-                                        .child("main"),
+                                    Icon::new(IconName::ArrowLeft)
+                                        .size(px(7.5))
+                                        .text_color(muted_fg.opacity(0.45)),
+                                )
+                                .child(
+                                    Icon::new(IconName::ArrowRight)
+                                        .size(px(7.5))
+                                        .text_color(muted_fg.opacity(0.35)),
                                 ),
                         ),
                 )
                 .child(
+                    // Top sidebar navigation actions (New session, Providers, Usage).
                     v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .justify_between()
-                        .p(px(10.0))
-                        .gap(px(8.0))
+                        .w_full()
+                        .px(px(6.0))
+                        .pt(px(2.0))
+                        .gap(px(2.0))
                         .child(
-                            v_flex()
+                            h_flex()
                                 .w_full()
-                                .gap(px(7.0))
+                                .items_center()
+                                .gap(px(4.5))
+                                .px(px(4.0))
+                                .py(px(2.5))
                                 .child(
-                                    // User prompt pill on the right.
-                                    h_flex().w_full().justify_end().child(
-                                        v_flex()
-                                            .w(relative(0.68))
-                                            .gap(px(4.0))
-                                            .px(px(8.0))
-                                            .py(px(6.5))
-                                            .rounded(px(8.0))
-                                            .bg(sidebar_accent)
-                                            .child(skeleton_bar(0.88, 3.5, fg.opacity(0.55)))
-                                            .child(skeleton_bar(0.54, 3.0, muted_fg.opacity(0.45))),
-                                    ),
+                                    Icon::new(IconName::Plus)
+                                        .size(px(8.0))
+                                        .flex_none()
+                                        .text_color(muted_fg),
                                 )
                                 .child(
-                                    // Multi-agent response card with diff + test chip.
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(7.5))
+                                        .text_color(fg.opacity(0.85))
+                                        .child(locale::text(
+                                            "New session",
+                                            "新建会话",
+                                            "新增工作階段",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap(px(4.5))
+                                .px(px(4.0))
+                                .py(px(2.5))
+                                .child(
+                                    Icon::new(IconName::Settings)
+                                        .size(px(8.0))
+                                        .flex_none()
+                                        .text_color(muted_fg),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(7.5))
+                                        .text_color(muted_fg)
+                                        .child(locale::text("Providers", "供应商", "供應商")),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap(px(4.5))
+                                .px(px(4.0))
+                                .py(px(2.5))
+                                .child(
+                                    Icon::default()
+                                        .path("icons/vibex/activity.svg")
+                                        .size(px(8.0))
+                                        .flex_none()
+                                        .text_color(muted_fg),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(7.5))
+                                        .text_color(muted_fg)
+                                        .child(locale::text(
+                                            "Usage Statistics",
+                                            "用量统计",
+                                            "用量統計",
+                                        )),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .mx(px(7.0))
+                        .my(px(4.5))
+                        .h(px(1.0))
+                        .flex_none()
+                        .bg(border.opacity(0.55)),
+                )
+                .child(
+                    // Projects section header + tree.
+                    v_flex()
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        .px(px(6.0))
+                        .gap(px(3.0))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .px(px(3.0))
+                                .child(
+                                    div()
+                                        .text_size(px(7.0))
+                                        .font_medium()
+                                        .text_color(muted_fg.opacity(0.70))
+                                        .child(locale::text("Projects", "项目", "專案")),
+                                )
+                                .child(
+                                    Icon::new(IconName::Plus)
+                                        .size(px(7.5))
+                                        .text_color(muted_fg.opacity(0.65)),
+                                ),
+                        )
+                        .child(
+                            // Project folder row.
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .px(px(3.0))
+                                .py(px(2.0))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            Icon::default()
+                                                .path("icons/vibex/folder.svg")
+                                                .size(px(8.5))
+                                                .text_color(muted_fg),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(8.0))
+                                                .font_medium()
+                                                .text_color(fg.opacity(0.88))
+                                                .child("vibex"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(7.0))
+                                        .text_color(muted_fg.opacity(0.65))
+                                        .child("main"),
+                                ),
+                        )
+                        .child(
+                            // Nested session rows under the project.
+                            v_flex()
+                                .w_full()
+                                .pl(px(4.0))
+                                .gap(px(2.5))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .gap(px(4.5))
+                                        .px(px(4.5))
+                                        .py(px(4.0))
+                                        .rounded(px(5.0))
+                                        .bg(sidebar_accent)
+                                        .child(assets::agent_brand_icon(
+                                            "claude",
+                                            px(8.5),
+                                            Some(fg),
+                                        ))
+                                        .child(div().flex_1().child(skeleton_bar(
+                                            0.84,
+                                            2.8,
+                                            fg.opacity(0.68),
+                                        )))
+                                        .child(
+                                            div()
+                                                .size(px(4.0))
+                                                .flex_none()
+                                                .rounded_full()
+                                                .bg(primary),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .gap(px(4.5))
+                                        .px(px(4.5))
+                                        .py(px(3.5))
+                                        .child(assets::agent_brand_icon(
+                                            "codex",
+                                            px(8.5),
+                                            Some(muted_fg),
+                                        ))
+                                        .child(div().flex_1().child(skeleton_bar(
+                                            0.72,
+                                            2.5,
+                                            muted_fg.opacity(0.40),
+                                        ))),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .gap(px(4.5))
+                                        .px(px(4.5))
+                                        .py(px(3.5))
+                                        .child(assets::agent_brand_icon(
+                                            "gemini",
+                                            px(8.5),
+                                            Some(muted_fg),
+                                        ))
+                                        .child(div().flex_1().child(skeleton_bar(
+                                            0.56,
+                                            2.5,
+                                            muted_fg.opacity(0.30),
+                                        ))),
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            // Workbench main column: title bar + (timeline | right code panel).
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(
+                    // Workbench title bar (hairline starts past the sidebar).
+                    h_flex()
+                        .w_full()
+                        .h(px(24.0))
+                        .flex_none()
+                        .px(px(8.0))
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .bg(bg)
+                        .border_b_1()
+                        .border_color(border.opacity(0.65))
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(3.5))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(8.5))
+                                        .font_medium()
+                                        .text_color(fg)
+                                        .child("Fix auth guard"),
+                                )
+                                .child(
+                                    Icon::new(IconName::Ellipsis)
+                                        .size(px(8.0))
+                                        .flex_none()
+                                        .text_color(muted_fg.opacity(0.75)),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    Icon::new(IconName::Search)
+                                        .size(px(8.5))
+                                        .text_color(muted_fg),
+                                )
+                                .child(
+                                    Icon::default()
+                                        .path("icons/vibex/smartphone.svg")
+                                        .size(px(8.5))
+                                        .text_color(muted_fg),
+                                )
+                                .child(
+                                    Icon::new(IconName::Settings)
+                                        .size(px(8.5))
+                                        .text_color(muted_fg),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        .child(
+                            // Center conversation timeline + composer.
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .justify_between()
+                                .px(px(8.0))
+                                .py(px(7.0))
+                                .gap(px(5.0))
+                                .child(
                                     v_flex()
                                         .w_full()
-                                        .gap(px(7.0))
-                                        .p(px(9.0))
-                                        .rounded(px(10.0))
-                                        .bg(card)
-                                        .border_1()
-                                        .border_color(border.opacity(0.72))
+                                        .gap(px(6.0))
                                         .child(
+                                            // Right-aligned user message bubble.
+                                            h_flex().w_full().justify_end().child(
+                                                v_flex()
+                                                    .w(relative(0.78))
+                                                    .gap(px(3.0))
+                                                    .px(px(6.5))
+                                                    .py(px(4.5))
+                                                    .rounded(px(7.0))
+                                                    .rounded_br(px(2.5))
+                                                    .bg(sidebar_accent)
+                                                    .child(skeleton_bar(
+                                                        0.88,
+                                                        2.8,
+                                                        fg.opacity(0.58),
+                                                    ))
+                                                    .child(skeleton_bar(
+                                                        0.52,
+                                                        2.5,
+                                                        muted_fg.opacity(0.45),
+                                                    )),
+                                            ),
+                                        )
+                                        .child(
+                                            // Real Vibex turn working fold + activity rail + unboxed prose.
+                                            v_flex()
+                                                .w_full()
+                                                .gap(px(4.0))
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap(px(4.0))
+                                                        .child(assets::agent_brand_icon(
+                                                            "claude",
+                                                            px(9.0),
+                                                            Some(muted_fg),
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(8.0))
+                                                                .font_medium()
+                                                                .text_color(muted_fg)
+                                                                .child(worked_label),
+                                                        )
+                                                        .child(
+                                                            Icon::new(IconName::ChevronDown)
+                                                                .size(px(8.0))
+                                                                .text_color(muted_fg.opacity(0.7)),
+                                                        ),
+                                                )
+                                                .child(
+                                                    v_flex()
+                                                        .w_full()
+                                                        .ml(px(4.0))
+                                                        .pl(px(5.5))
+                                                        .border_l_1()
+                                                        .border_color(border.opacity(0.75))
+                                                        .gap(px(2.5))
+                                                        .font_family(assets::BUNDLED_CODE_FAMILY)
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(7.5))
+                                                                .text_color(muted_fg)
+                                                                .truncate()
+                                                                .child("read src/auth.rs"),
+                                                        )
+                                                        .child(
+                                                            h_flex()
+                                                                .items_center()
+                                                                .gap(px(3.5))
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(7.5))
+                                                                        .text_color(muted_fg)
+                                                                        .child("edit auth.rs"),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(7.5))
+                                                                        .font_semibold()
+                                                                        .text_color(success)
+                                                                        .child("+48"),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(7.5))
+                                                                        .font_semibold()
+                                                                        .text_color(danger)
+                                                                        .child("-12"),
+                                                                ),
+                                                        ),
+                                                )
+                                                .child(
+                                                    // Unboxed assistant prose directly on background.
+                                                    v_flex()
+                                                        .w_full()
+                                                        .pt(px(2.0))
+                                                        .gap(px(3.5))
+                                                        .child(skeleton_bar(
+                                                            0.94,
+                                                            2.8,
+                                                            fg.opacity(0.42),
+                                                        ))
+                                                        .child(skeleton_bar(
+                                                            0.70,
+                                                            2.8,
+                                                            muted_fg.opacity(0.38),
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    // Real Desktop composer card + footer caption.
+                                    v_flex()
+                                        .w_full()
+                                        .gap(px(3.5))
+                                        .child(
+                                            v_flex()
+                                                .w_full()
+                                                .gap(px(4.5))
+                                                .px(px(6.5))
+                                                .py(px(5.0))
+                                                .rounded(px(8.0))
+                                                .bg(card)
+                                                .border_1()
+                                                .border_color(border.opacity(0.8))
+                                                .child(skeleton_bar(
+                                                    0.60,
+                                                    2.5,
+                                                    muted_fg.opacity(0.30),
+                                                ))
+                                                .child(
+                                                    h_flex()
+                                                        .w_full()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .child(
+                                                            h_flex()
+                                                                .items_center()
+                                                                .gap(px(3.5))
+                                                                .child(assets::agent_brand_icon(
+                                                                    "claude",
+                                                                    px(8.0),
+                                                                    Some(fg.opacity(0.85)),
+                                                                ))
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(7.5))
+                                                                        .text_color(muted_fg)
+                                                                        .child("Sonnet"),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .size(px(14.0))
+                                                                .rounded(px(4.5))
+                                                                .bg(primary)
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .child(
+                                                                    Icon::default()
+                                                                        .path("icons/vibex/send.svg")
+                                                                        .size(px(7.5))
+                                                                        .text_color(primary_fg),
+                                                                ),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            // Composer footer: agent + project left, terminal + usage ring right.
                                             h_flex()
                                                 .w_full()
                                                 .items_center()
                                                 .justify_between()
+                                                .px(px(2.0))
                                                 .child(
                                                     h_flex()
                                                         .items_center()
-                                                        .gap(px(5.0))
+                                                        .gap(px(3.5))
                                                         .child(assets::agent_brand_icon(
                                                             "claude",
-                                                            px(11.0),
-                                                            Some(fg),
+                                                            px(7.5),
+                                                            Some(muted_fg.opacity(0.8)),
                                                         ))
                                                         .child(
                                                             div()
-                                                                .text_size(px(10.5))
-                                                                .font_semibold()
-                                                                .text_color(fg)
-                                                                .child("Claude"),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .px(px(5.5))
-                                                        .py(px(1.5))
-                                                        .rounded_full()
-                                                        .bg(muted)
-                                                        .text_size(px(9.0))
-                                                        .text_color(muted_fg)
-                                                        .child("2 files"),
-                                                ),
-                                        )
-                                        .child(
-                                            v_flex()
-                                                .w_full()
-                                                .gap(px(4.0))
-                                                .child(skeleton_bar(0.92, 3.0, fg.opacity(0.38)))
-                                                .child(skeleton_bar(
-                                                    0.76,
-                                                    3.0,
-                                                    muted_fg.opacity(0.38),
-                                                )),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .w_full()
-                                                .items_center()
-                                                .gap(px(5.0))
-                                                .child(
-                                                    h_flex()
-                                                        .items_center()
-                                                        .gap(px(4.0))
-                                                        .px(px(6.0))
-                                                        .py(px(3.0))
-                                                        .rounded(px(5.5))
-                                                        .bg(success.opacity(0.11))
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(9.5))
-                                                                .font_semibold()
-                                                                .text_color(success)
-                                                                .child("+48"),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(9.5))
-                                                                .font_semibold()
-                                                                .text_color(danger)
-                                                                .child("-12"),
+                                                                .text_size(px(7.0))
+                                                                .text_color(muted_fg.opacity(0.8))
+                                                                .child("vibex"),
                                                         ),
                                                 )
                                                 .child(
                                                     h_flex()
                                                         .items_center()
-                                                        .gap(px(4.0))
-                                                        .px(px(6.0))
-                                                        .py(px(3.0))
-                                                        .rounded(px(5.5))
-                                                        .bg(muted)
+                                                        .gap(px(4.5))
                                                         .child(
                                                             Icon::default()
                                                                 .path(
-                                                                    "icons/vibex/file-terminal.svg",
+                                                                    "icons/vibex/square-terminal.svg",
                                                                 )
-                                                                .size(px(9.5))
-                                                                .text_color(muted_fg),
+                                                                .size(px(8.0))
+                                                                .text_color(muted_fg.opacity(0.75)),
                                                         )
                                                         .child(
                                                             div()
-                                                                .text_size(px(9.5))
-                                                                .text_color(muted_fg)
-                                                                .child("tests ok"),
+                                                                .size(px(8.0))
+                                                                .rounded_full()
+                                                                .border_1()
+                                                                .border_color(primary.opacity(0.75)),
                                                         ),
                                                 ),
                                         ),
                                 ),
                         )
                         .child(
-                            // Docked mini composer.
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .px(px(8.0))
-                                .py(px(6.0))
-                                .rounded(px(8.0))
-                                .bg(card)
-                                .border_1()
-                                .border_color(border.opacity(0.8))
-                                .child(skeleton_bar(0.55, 3.5, muted_fg.opacity(0.34)))
+                            // Right Code Workbench panel (Files / Changes / Terminal).
+                            v_flex()
+                                .w(px(74.0))
+                                .h_full()
+                                .flex_none()
+                                .border_l_1()
+                                .border_color(border.opacity(0.60))
+                                .bg(sidebar.opacity(0.45))
                                 .child(
-                                    div()
-                                        .size(px(18.0))
-                                        .rounded(px(5.5))
-                                        .bg(primary)
-                                        .flex()
+                                    h_flex()
+                                        .w_full()
+                                        .h(px(20.0))
+                                        .flex_none()
+                                        .px(px(5.0))
                                         .items_center()
-                                        .justify_center()
+                                        .gap(px(5.0))
+                                        .border_b_1()
+                                        .border_color(border.opacity(0.55))
                                         .child(
                                             Icon::default()
-                                                .path("icons/vibex/send.svg")
-                                                .size(px(10.0))
-                                                .text_color(primary_fg),
+                                                .path("icons/vibex/files.svg")
+                                                .size(px(8.0))
+                                                .text_color(muted_fg.opacity(0.7)),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(3.5))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(primary.opacity(if is_dark {
+                                                    0.18
+                                                } else {
+                                                    0.12
+                                                }))
+                                                .child(
+                                                    Icon::default()
+                                                        .path("icons/vibex/git-branch.svg")
+                                                        .size(px(8.0))
+                                                        .text_color(primary),
+                                                ),
+                                        )
+                                        .child(
+                                            Icon::default()
+                                                .path("icons/vibex/square-terminal.svg")
+                                                .size(px(8.0))
+                                                .text_color(muted_fg.opacity(0.7)),
+                                        ),
+                                )
+                                .child(
+                                    v_flex()
+                                        .w_full()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .p(px(5.5))
+                                        .gap(px(4.0))
+                                        .font_family(assets::BUNDLED_CODE_FAMILY)
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(7.0))
+                                                        .font_medium()
+                                                        .text_color(fg)
+                                                        .truncate()
+                                                        .child("auth.rs"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(6.5))
+                                                        .font_semibold()
+                                                        .text_color(success)
+                                                        .child("+48"),
+                                                ),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .w_full()
+                                                .p(px(4.0))
+                                                .rounded(px(4.5))
+                                                .bg(bg.opacity(0.85))
+                                                .border_1()
+                                                .border_color(border.opacity(0.45))
+                                                .gap(px(2.5))
+                                                .child(skeleton_bar(0.76, 2.0, muted_fg.opacity(0.3)))
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .px(px(2.5))
+                                                        .py(px(1.5))
+                                                        .rounded(px(2.0))
+                                                        .bg(success.opacity(0.18))
+                                                        .child(skeleton_bar(
+                                                            0.85,
+                                                            2.0,
+                                                            success.opacity(0.75),
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .px(px(2.5))
+                                                        .py(px(1.5))
+                                                        .rounded(px(2.0))
+                                                        .bg(success.opacity(0.18))
+                                                        .child(skeleton_bar(
+                                                            0.64,
+                                                            2.0,
+                                                            success.opacity(0.75),
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .px(px(2.5))
+                                                        .py(px(1.5))
+                                                        .rounded(px(2.0))
+                                                        .bg(danger.opacity(0.16))
+                                                        .child(skeleton_bar(
+                                                            0.70,
+                                                            2.0,
+                                                            danger.opacity(0.75),
+                                                        )),
+                                                )
+                                                .child(skeleton_bar(0.55, 2.0, muted_fg.opacity(0.28))),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(7.0))
+                                                .text_color(muted_fg)
+                                                .truncate()
+                                                .child("mod.rs"),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .flex_none()
+                                        .px(px(5.5))
+                                        .py(px(4.0))
+                                        .border_t_1()
+                                        .border_color(border.opacity(0.55))
+                                        .bg(bg.opacity(0.72))
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .font_family(assets::BUNDLED_CODE_FAMILY)
+                                        .child(
+                                            div()
+                                                .text_size(px(7.0))
+                                                .text_color(muted_fg)
+                                                .child("$"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(7.0))
+                                                .text_color(success)
+                                                .truncate()
+                                                .child("test ✓"),
                                         ),
                                 ),
                         ),
@@ -3261,7 +3794,6 @@ fn render_welcome_mobile_preview(cx: &App) -> AnyElement {
     };
     let palette = theme::active_theme(active_mode);
     let bg = theme::semantic_color_for(palette, "background");
-    let sidebar = theme::semantic_color_for(palette, "sidebar");
     let sidebar_accent = theme::semantic_color_for(palette, "sidebar-accent");
     let card = theme::semantic_color_for(palette, "card");
     let muted = theme::semantic_color_for(palette, "muted");
@@ -3281,8 +3813,14 @@ fn render_welcome_mobile_preview(cx: &App) -> AnyElement {
             .bg(color)
     };
 
+    let worked_label = format!("{} 12s", locale::text("Worked for", "工作了", "工作了"));
+
+    // Mirrors real Vibex Mobile (`crates/vibex-mobile-ui`):
+    // floating 3-control header (round sessions button + floating title pill +
+    // round workbench button with green terminal dot), unboxed timeline with
+    // "Worked for" process rail, approval card, and 2-row prompt card.
     v_flex()
-        .w(px(174.0))
+        .w(px(168.0))
         .h_full()
         .rounded(px(24.0))
         .bg(bg)
@@ -3296,161 +3834,260 @@ fn render_welcome_mobile_preview(cx: &App) -> AnyElement {
                 .w_full()
                 .flex_none()
                 .px(px(12.0))
-                .pt(px(7.0))
-                .pb(px(5.0))
+                .pt(px(6.0))
+                .pb(px(3.0))
                 .items_center()
                 .justify_between()
-                .bg(sidebar)
                 .child(
                     div()
-                        .text_size(px(8.5))
+                        .text_size(px(8.0))
                         .font_semibold()
-                        .text_color(muted_fg)
+                        .text_color(fg.opacity(0.8))
                         .child("9:41"),
                 )
                 .child(
                     div()
-                        .w(px(40.0))
-                        .h(px(10.0))
+                        .w(px(36.0))
+                        .h(px(9.0))
                         .rounded_full()
                         .bg(fg.opacity(if is_dark { 0.16 } else { 0.18 })),
                 )
                 .child(
                     h_flex()
-                        .items_center()
-                        .gap(px(3.0))
-                        .child(div().size(px(4.5)).rounded_full().bg(success))
+                        .items_end()
+                        .gap(px(1.5))
                         .child(
                             div()
-                                .text_size(px(8.0))
-                                .font_semibold()
-                                .text_color(success)
-                                .child("E2E"),
+                                .w(px(2.0))
+                                .h(px(3.5))
+                                .rounded_full()
+                                .bg(muted_fg.opacity(0.65)),
+                        )
+                        .child(
+                            div()
+                                .w(px(2.0))
+                                .h(px(5.0))
+                                .rounded_full()
+                                .bg(muted_fg.opacity(0.75)),
+                        )
+                        .child(
+                            div()
+                                .w(px(2.0))
+                                .h(px(6.5))
+                                .rounded_full()
+                                .bg(fg.opacity(0.75)),
                         ),
                 ),
         )
         .child(
-            // Compact mobile session top bar.
+            // Floating 3-control mobile header.
             h_flex()
                 .w_full()
                 .flex_none()
-                .px(px(10.0))
-                .py(px(6.0))
+                .px(px(8.0))
+                .py(px(3.5))
                 .items_center()
-                .justify_between()
-                .bg(sidebar)
-                .border_b_1()
-                .border_color(border.opacity(0.65))
+                .gap(px(5.0))
                 .child(
-                    h_flex()
+                    // Left floating round sessions drawer button (hamburger glyph).
+                    v_flex()
+                        .size(px(20.0))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(card)
+                        .border_1()
+                        .border_color(border.opacity(0.75))
+                        .shadow_xs()
                         .items_center()
-                        .gap(px(5.0))
-                        .child(assets::agent_brand_icon("claude", px(10.5), Some(fg)))
+                        .justify_center()
+                        .gap(px(2.0))
                         .child(
                             div()
-                                .text_size(px(10.0))
-                                .font_semibold()
-                                .text_color(fg)
-                                .child("Claude"),
+                                .w(px(8.0))
+                                .h(px(1.2))
+                                .rounded_full()
+                                .bg(fg.opacity(0.8)),
+                        )
+                        .child(
+                            div()
+                                .w(px(8.0))
+                                .h(px(1.2))
+                                .rounded_full()
+                                .bg(fg.opacity(0.8)),
+                        )
+                        .child(
+                            div()
+                                .w(px(8.0))
+                                .h(px(1.2))
+                                .rounded_full()
+                                .bg(fg.opacity(0.8)),
                         ),
                 )
                 .child(
+                    // Center floating session title capsule pill.
                     h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(20.0))
+                        .px(px(7.0))
+                        .rounded_full()
+                        .bg(card)
+                        .border_1()
+                        .border_color(border.opacity(0.75))
+                        .shadow_xs()
                         .items_center()
-                        .gap(px(3.0))
+                        .justify_center()
+                        .gap(px(3.5))
+                        .child(div().size(px(4.5)).flex_none().rounded_full().bg(primary))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(8.5))
+                                .font_semibold()
+                                .text_color(fg)
+                                .child("Fix auth"),
+                        )
+                        .child(
+                            Icon::new(IconName::ChevronDown)
+                                .size(px(8.0))
+                                .flex_none()
+                                .text_color(muted_fg),
+                        ),
+                )
+                .child(
+                    // Right floating round workbench button with active terminal dot.
+                    div()
+                        .relative()
+                        .size(px(20.0))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(card)
+                        .border_1()
+                        .border_color(border.opacity(0.75))
+                        .shadow_xs()
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .child(
                             Icon::default()
-                                .path("icons/vibex/git-branch.svg")
-                                .size(px(8.5))
-                                .text_color(muted_fg),
+                                .path("icons/vibex/sidebar-right.svg")
+                                .size(px(9.5))
+                                .text_color(fg.opacity(0.85)),
                         )
-                        .child(div().text_size(px(8.5)).text_color(muted_fg).child("main")),
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(1.5))
+                                .right(px(1.5))
+                                .size(px(4.5))
+                                .rounded_full()
+                                .bg(success),
+                        ),
                 ),
         )
         .child(
-            // Compact mobile session stream + approval card.
+            // Conversation transcript + 2-row prompt card.
             v_flex()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .justify_between()
-                .p(px(9.0))
-                .gap(px(6.0))
+                .px(px(8.5))
+                .pt(px(5.0))
+                .pb(px(5.0))
+                .gap(px(5.0))
                 .child(
                     v_flex()
                         .w_full()
-                        .gap(px(6.0))
+                        .gap(px(5.5))
                         .child(
-                            // User prompt bubble.
+                            // User message bubble with lower-right corner tail.
                             h_flex().w_full().justify_end().child(
                                 v_flex()
                                     .w(relative(0.76))
-                                    .gap(px(3.5))
+                                    .gap(px(3.0))
                                     .px(px(7.0))
-                                    .py(px(5.5))
-                                    .rounded(px(8.0))
+                                    .py(px(4.5))
+                                    .rounded(px(9.5))
+                                    .rounded_br(px(3.0))
                                     .bg(sidebar_accent)
-                                    .child(bar(0.90, 3.0, fg.opacity(0.55)))
-                                    .child(bar(0.58, 2.5, muted_fg.opacity(0.45))),
+                                    .child(bar(0.88, 2.8, fg.opacity(0.58)))
+                                    .child(bar(0.56, 2.4, muted_fg.opacity(0.45))),
                             ),
                         )
                         .child(
-                            // Agent summary + diff badge.
+                            // Process fold + vertical step rail + unboxed prose.
                             v_flex()
                                 .w_full()
-                                .gap(px(5.0))
-                                .p(px(7.5))
-                                .rounded(px(9.0))
-                                .bg(card)
-                                .border_1()
-                                .border_color(border.opacity(0.72))
-                                .child(bar(0.92, 3.0, fg.opacity(0.42)))
-                                .child(bar(0.68, 2.5, muted_fg.opacity(0.38)))
+                                .gap(px(3.5))
                                 .child(
                                     h_flex()
                                         .items_center()
-                                        .gap(px(4.0))
+                                        .gap(px(3.5))
+                                        .child(assets::agent_brand_icon(
+                                            "claude",
+                                            px(9.0),
+                                            Some(muted_fg),
+                                        ))
                                         .child(
-                                            h_flex()
-                                                .items_center()
-                                                .gap(px(3.0))
-                                                .px(px(5.0))
-                                                .py(px(2.0))
-                                                .rounded(px(4.5))
-                                                .bg(success.opacity(0.12))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(8.5))
-                                                        .font_semibold()
-                                                        .text_color(success)
-                                                        .child("+48"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(8.5))
-                                                        .font_semibold()
-                                                        .text_color(danger)
-                                                        .child("-12"),
-                                                ),
+                                            div()
+                                                .text_size(px(8.0))
+                                                .font_medium()
+                                                .text_color(muted_fg)
+                                                .child(worked_label),
+                                        )
+                                        .child(
+                                            Icon::new(IconName::ChevronDown)
+                                                .size(px(7.5))
+                                                .text_color(muted_fg.opacity(0.7)),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .ml(px(4.0))
+                                        .pl(px(5.5))
+                                        .border_l_1()
+                                        .border_color(border.opacity(0.7))
+                                        .items_center()
+                                        .gap(px(3.5))
+                                        .font_family(assets::BUNDLED_CODE_FAMILY)
+                                        .child(
+                                            div()
+                                                .text_size(px(7.5))
+                                                .text_color(muted_fg)
+                                                .child("edit auth.rs"),
                                         )
                                         .child(
                                             div()
-                                                .px(px(5.0))
-                                                .py(px(2.0))
-                                                .rounded(px(4.5))
-                                                .bg(muted)
-                                                .text_size(px(8.0))
-                                                .text_color(muted_fg)
-                                                .child("2 files"),
+                                                .text_size(px(7.5))
+                                                .font_semibold()
+                                                .text_color(success)
+                                                .child("+48"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(7.5))
+                                                .font_semibold()
+                                                .text_color(danger)
+                                                .child("-12"),
                                         ),
+                                )
+                                .child(
+                                    v_flex()
+                                        .w_full()
+                                        .pt(px(1.5))
+                                        .gap(px(3.0))
+                                        .child(bar(0.92, 2.6, fg.opacity(0.42)))
+                                        .child(bar(0.66, 2.4, muted_fg.opacity(0.38))),
                                 ),
                         )
                         .child(
-                            // Mobile tool-approval card.
+                            // Mobile permission approval card.
                             v_flex()
                                 .w_full()
-                                .gap(px(5.0))
-                                .p(px(7.5))
+                                .gap(px(4.5))
+                                .p(px(6.5))
                                 .rounded(px(9.0))
                                 .bg(card)
                                 .border_1()
@@ -3463,12 +4100,12 @@ fn render_welcome_mobile_preview(cx: &App) -> AnyElement {
                                         .child(
                                             Icon::default()
                                                 .path("icons/vibex/square-terminal.svg")
-                                                .size(px(9.5))
+                                                .size(px(8.5))
                                                 .text_color(primary),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(8.5))
+                                                .text_size(px(8.0))
                                                 .font_medium()
                                                 .font_family(assets::BUNDLED_CODE_FAMILY)
                                                 .text_color(fg)
@@ -3487,7 +4124,7 @@ fn render_welcome_mobile_preview(cx: &App) -> AnyElement {
                                                 .rounded(px(5.0))
                                                 .bg(primary)
                                                 .text_center()
-                                                .text_size(px(8.5))
+                                                .text_size(px(8.0))
                                                 .font_semibold()
                                                 .text_color(primary_fg)
                                                 .child(locale::text("Allow", "允许", "允許")),
@@ -3499,7 +4136,7 @@ fn render_welcome_mobile_preview(cx: &App) -> AnyElement {
                                                 .rounded(px(5.0))
                                                 .bg(muted)
                                                 .text_center()
-                                                .text_size(px(8.5))
+                                                .text_size(px(8.0))
                                                 .font_medium()
                                                 .text_color(muted_fg)
                                                 .child(locale::text("Deny", "拒绝", "拒絕")),
@@ -3508,42 +4145,94 @@ fn render_welcome_mobile_preview(cx: &App) -> AnyElement {
                         ),
                 )
                 .child(
+                    // Two-row mobile prompt card + home indicator.
                     v_flex()
                         .w_full()
                         .items_center()
-                        .gap(px(5.0))
+                        .gap(px(4.5))
                         .child(
-                            h_flex()
+                            v_flex()
                                 .w_full()
-                                .items_center()
-                                .justify_between()
+                                .gap(px(4.5))
                                 .px(px(7.0))
-                                .py(px(4.5))
-                                .rounded_full()
+                                .py(px(5.0))
+                                .rounded(px(12.0))
                                 .bg(card)
                                 .border_1()
                                 .border_color(border.opacity(0.8))
-                                .child(bar(0.58, 3.0, muted_fg.opacity(0.35)))
+                                .child(bar(0.62, 2.5, muted_fg.opacity(0.32)))
                                 .child(
-                                    div()
-                                        .size(px(15.0))
-                                        .rounded_full()
-                                        .bg(primary)
-                                        .flex()
+                                    h_flex()
+                                        .w_full()
                                         .items_center()
-                                        .justify_center()
+                                        .justify_between()
                                         .child(
-                                            Icon::default()
-                                                .path("icons/vibex/send.svg")
-                                                .size(px(8.0))
-                                                .text_color(primary_fg),
+                                            h_flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .child(
+                                                    div()
+                                                        .size(px(14.0))
+                                                        .rounded_full()
+                                                        .bg(muted)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(
+                                                            Icon::new(IconName::Plus)
+                                                                .size(px(8.0))
+                                                                .text_color(muted_fg),
+                                                        ),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap(px(3.0))
+                                                        .child(assets::agent_brand_icon(
+                                                            "claude",
+                                                            px(8.0),
+                                                            Some(fg.opacity(0.85)),
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(7.5))
+                                                                .text_color(muted_fg)
+                                                                .child("Sonnet"),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap(px(3.5))
+                                                .child(
+                                                    Icon::default()
+                                                        .path("icons/vibex/audio-lines.svg")
+                                                        .size(px(8.5))
+                                                        .text_color(muted_fg),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .size(px(15.0))
+                                                        .rounded_full()
+                                                        .bg(primary)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(
+                                                            Icon::default()
+                                                                .path("icons/vibex/send.svg")
+                                                                .size(px(7.5))
+                                                                .text_color(primary_fg),
+                                                        ),
+                                                ),
                                         ),
                                 ),
                         )
                         .child(
                             div()
-                                .w(px(46.0))
-                                .h(px(3.0))
+                                .w(px(44.0))
+                                .h(px(2.5))
                                 .rounded_full()
                                 .bg(muted_fg.opacity(0.32)),
                         ),
@@ -3562,7 +4251,6 @@ fn render_welcome_tui_preview(cx: &App) -> AnyElement {
     let palette = theme::active_theme(active_mode);
     let bg = theme::semantic_color_for(palette, "background");
     let sidebar = theme::semantic_color_for(palette, "sidebar");
-    let sidebar_accent = theme::semantic_color_for(palette, "sidebar-accent");
     let card = theme::semantic_color_for(palette, "card");
     let border = theme::semantic_color_for(palette, "border");
     let primary = cx.theme().primary;
@@ -3571,10 +4259,31 @@ fn render_welcome_tui_preview(cx: &App) -> AnyElement {
     let success = cx.theme().success;
     let danger = cx.theme().danger;
 
+    let worked_label = format!("{} 12s", locale::text("Worked for", "工作了", "工作了"));
+
+    let key_hint = |chord: &'static str, label: &'static str| {
+        h_flex()
+            .items_center()
+            .gap(px(3.0))
+            .child(
+                div()
+                    .text_size(px(7.5))
+                    .font_semibold()
+                    .text_color(fg.opacity(0.86))
+                    .child(chord),
+            )
+            .child(div().text_size(px(7.5)).text_color(muted_fg).child(label))
+    };
+
+    // Mirrors real Vibex TUI (`crates/vibex-tui`):
+    // full-width vertical stack of borderless bands (no permanent sidebar),
+    // top path + seat/Sessions status band, left-edge user prompt & composer
+    // surfaces (`┃ ❯`), turn fold divider, right turn gutter, runtime context
+    // line, and live bottom keybinding bar.
     v_flex()
         .w_full()
         .h_full()
-        .rounded(px(14.0))
+        .rounded(px(12.0))
         .bg(bg)
         .border_1()
         .border_color(border.opacity(if is_dark { 0.72 } else { 0.90 }))
@@ -3582,192 +4291,177 @@ fn render_welcome_tui_preview(cx: &App) -> AnyElement {
         .overflow_hidden()
         .font_family(assets::BUNDLED_CODE_FAMILY)
         .child(
-            // Terminal title bar.
+            // Minimal terminal window chrome.
             h_flex()
                 .w_full()
-                .h(px(26.0))
+                .h(px(20.0))
                 .flex_none()
-                .px(px(10.0))
+                .px(px(9.0))
                 .items_center()
                 .justify_between()
                 .bg(sidebar)
                 .border_b_1()
-                .border_color(border.opacity(0.65))
+                .border_color(border.opacity(0.55))
                 .child(
                     h_flex()
                         .items_center()
-                        .gap(px(4.5))
+                        .gap(px(4.0))
                         .child(
                             div()
-                                .size(px(6.5))
+                                .size(px(5.5))
                                 .rounded_full()
-                                .bg(muted_fg.opacity(0.32)),
+                                .bg(muted_fg.opacity(0.34)),
                         )
                         .child(
                             div()
-                                .size(px(6.5))
+                                .size(px(5.5))
                                 .rounded_full()
                                 .bg(muted_fg.opacity(0.24)),
                         )
                         .child(
                             div()
-                                .size(px(6.5))
+                                .size(px(5.5))
                                 .rounded_full()
                                 .bg(muted_fg.opacity(0.18)),
                         ),
                 )
                 .child(
                     div()
-                        .text_size(px(9.5))
+                        .text_size(px(8.5))
                         .font_medium()
                         .text_color(muted_fg)
-                        .child("vibex-tui — main"),
+                        .child("vibex"),
                 )
-                .child(
-                    div()
-                        .text_size(px(8.5))
-                        .font_semibold()
-                        .text_color(success)
-                        .child("[ACP]"),
-                ),
+                .child(div().w(px(24.0))),
         )
         .child(
-            // Split terminal grid: left session rail + right transcript & prompt.
-            h_flex()
-                .w_full()
+            // Single-column stack of full-width TUI bands with outer padding.
+            v_flex()
                 .flex_1()
                 .min_h_0()
+                .w_full()
+                .justify_between()
+                .px(px(11.0))
+                .py(px(8.0))
+                .gap(px(6.0))
                 .child(
-                    v_flex()
-                        .w(px(86.0))
-                        .h_full()
+                    // Band 1: Status band (<cwd> left, <seat> │ Sessions ^S right).
+                    h_flex()
+                        .w_full()
                         .flex_none()
+                        .items_center()
                         .justify_between()
-                        .p(px(7.0))
-                        .bg(sidebar.opacity(0.65))
-                        .border_r_1()
-                        .border_color(border.opacity(0.65))
+                        .gap(px(6.0))
                         .child(
-                            v_flex()
-                                .w_full()
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(8.5))
+                                .text_color(primary.opacity(0.9))
+                                .child("~/code/vibex"),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .items_center()
                                 .gap(px(4.0))
                                 .child(
                                     div()
                                         .text_size(px(8.0))
-                                        .font_semibold()
                                         .text_color(muted_fg.opacity(0.75))
-                                        .child("SESSIONS"),
+                                        .child(locale::text("Local mode", "本地模式", "本機模式")),
                                 )
                                 .child(
                                     div()
-                                        .w_full()
-                                        .px(px(5.0))
-                                        .py(px(3.0))
-                                        .rounded(px(4.0))
-                                        .bg(sidebar_accent)
-                                        .text_size(px(8.5))
+                                        .text_size(px(8.0))
+                                        .text_color(muted_fg.opacity(0.4))
+                                        .child("│"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(8.0))
                                         .font_semibold()
-                                        .text_color(primary)
-                                        .truncate()
-                                        .child("▸ claude"),
+                                        .text_color(success)
+                                        .child(locale::text("Sessions", "会话", "工作階段")),
                                 )
                                 .child(
                                     div()
-                                        .w_full()
-                                        .px(px(5.0))
-                                        .py(px(2.5))
-                                        .text_size(px(8.5))
-                                        .text_color(muted_fg)
-                                        .truncate()
-                                        .child("  codex"),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .px(px(5.0))
-                                        .py(px(2.5))
-                                        .text_size(px(8.5))
-                                        .text_color(muted_fg)
-                                        .truncate()
-                                        .child("  gemini"),
+                                        .text_size(px(7.5))
+                                        .text_color(muted_fg.opacity(0.55))
+                                        .child("^S"),
                                 ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(8.0))
-                                .text_color(muted_fg.opacity(0.8))
-                                .truncate()
-                                .child("⎇ main"),
                         ),
                 )
                 .child(
-                    v_flex()
+                    // Band 2: Full-width borderless transcript + right turn gutter.
+                    h_flex()
+                        .w_full()
                         .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .justify_between()
-                        .p(px(9.0))
+                        .min_h_0()
                         .gap(px(6.0))
                         .child(
                             v_flex()
-                                .w_full()
-                                .gap(px(6.0))
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(5.5))
                                 .child(
-                                    // User prompt block with left accent rail.
+                                    // User prompt block with signature left edge (`┃`).
+                                    div()
+                                        .w_full()
+                                        .px(px(7.0))
+                                        .py(px(4.5))
+                                        .bg(card)
+                                        .border_l_2()
+                                        .border_color(success)
+                                        .text_size(px(8.5))
+                                        .text_color(fg)
+                                        .truncate()
+                                        .child("> fix auth middleware"),
+                                )
+                                .child(
+                                    // Folded/expanded turn divider (`▾ <mark> Worked for 12s ───`).
                                     h_flex()
                                         .w_full()
                                         .items_center()
-                                        .gap(px(5.0))
-                                        .px(px(6.0))
-                                        .py(px(4.0))
-                                        .bg(card)
-                                        .border_l_2()
-                                        .border_color(primary)
+                                        .gap(px(4.5))
                                         .child(
                                             div()
-                                                .text_size(px(9.0))
-                                                .text_color(fg)
-                                                .truncate()
-                                                .child("> fix auth middleware"),
-                                        ),
+                                                .text_size(px(8.5))
+                                                .text_color(muted_fg)
+                                                .child("▾"),
+                                        )
+                                        .child(assets::agent_brand_icon(
+                                            "claude",
+                                            px(9.0),
+                                            Some(fg.opacity(0.85)),
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(8.0))
+                                                .text_color(muted_fg)
+                                                .child(worked_label),
+                                        )
+                                        .child(div().flex_1().h(px(1.0)).bg(border.opacity(0.55))),
                                 )
                                 .child(
-                                    // Agent turn + structured tool output lines.
+                                    // Borderless tool work rows.
                                     v_flex()
                                         .w_full()
-                                        .gap(px(3.5))
-                                        .child(
-                                            h_flex()
-                                                .items_center()
-                                                .gap(px(5.0))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(9.0))
-                                                        .font_semibold()
-                                                        .text_color(primary)
-                                                        .child("◆ Claude"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(8.5))
-                                                        .text_color(muted_fg)
-                                                        .child("3 tools · 1.8s"),
-                                                ),
-                                        )
+                                        .pl(px(6.0))
+                                        .gap(px(2.5))
                                         .child(
                                             h_flex()
                                                 .items_center()
                                                 .gap(px(4.5))
-                                                .pl(px(4.0))
                                                 .child(
                                                     div()
-                                                        .text_size(px(8.5))
+                                                        .text_size(px(8.0))
                                                         .text_color(success)
                                                         .child("✓"),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(8.5))
+                                                        .text_size(px(8.0))
                                                         .text_color(muted_fg)
                                                         .truncate()
                                                         .child("read src/auth.rs"),
@@ -3777,29 +4471,28 @@ fn render_welcome_tui_preview(cx: &App) -> AnyElement {
                                             h_flex()
                                                 .items_center()
                                                 .gap(px(4.5))
-                                                .pl(px(4.0))
                                                 .child(
                                                     div()
-                                                        .text_size(px(8.5))
+                                                        .text_size(px(8.0))
                                                         .text_color(success)
                                                         .child("✓"),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(8.5))
+                                                        .text_size(px(8.0))
                                                         .text_color(muted_fg)
-                                                        .child("edit"),
+                                                        .child("edit src/auth.rs"),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(8.5))
+                                                        .text_size(px(8.0))
                                                         .font_semibold()
                                                         .text_color(success)
                                                         .child("+48"),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(8.5))
+                                                        .text_size(px(8.0))
                                                         .font_semibold()
                                                         .text_color(danger)
                                                         .child("-12"),
@@ -3809,70 +4502,118 @@ fn render_welcome_tui_preview(cx: &App) -> AnyElement {
                                             h_flex()
                                                 .items_center()
                                                 .gap(px(4.5))
-                                                .pl(px(4.0))
                                                 .child(
                                                     div()
-                                                        .text_size(px(8.5))
+                                                        .text_size(px(8.0))
                                                         .text_color(success)
                                                         .child("✓"),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(8.5))
+                                                        .text_size(px(8.0))
                                                         .text_color(fg.opacity(0.85))
                                                         .truncate()
-                                                        .child("cargo test ok"),
+                                                        .child("cargo test · 14 passed"),
                                                 ),
                                         ),
                                 ),
                         )
                         .child(
-                            // Bordered TUI composer box.
+                            // Right transcript turn-rail gutter.
+                            v_flex()
+                                .w(px(3.0))
+                                .h_full()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .w(px(2.0))
+                                        .h(px(10.0))
+                                        .rounded_full()
+                                        .bg(muted_fg.opacity(0.24)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(2.0))
+                                        .h(px(16.0))
+                                        .rounded_full()
+                                        .bg(primary.opacity(0.68)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(2.0))
+                                        .h(px(8.0))
+                                        .rounded_full()
+                                        .bg(muted_fg.opacity(0.20)),
+                                ),
+                        ),
+                )
+                .child(
+                    // Band 3 & 4: Composer writing surface (`┃ ❯`) + context row + key bar.
+                    v_flex()
+                        .w_full()
+                        .flex_none()
+                        .gap(px(3.5))
+                        .child(
                             h_flex()
                                 .w_full()
                                 .items_center()
-                                .gap(px(5.0))
+                                .gap(px(4.5))
                                 .px(px(7.0))
                                 .py(px(5.0))
-                                .rounded(px(5.0))
                                 .bg(card)
-                                .border_1()
-                                .border_color(border.opacity(0.8))
+                                .border_l_2()
+                                .border_color(success)
                                 .child(
                                     div()
-                                        .text_size(px(9.5))
+                                        .text_size(px(9.0))
                                         .font_semibold()
-                                        .text_color(primary)
+                                        .text_color(success)
                                         .child("❯"),
                                 )
-                                .child(div().w(px(5.0)).h(px(10.0)).bg(fg.opacity(0.7))),
+                                .child(div().w(px(4.5)).h(px(9.5)).bg(fg.opacity(0.75)))
+                                .child(
+                                    div()
+                                        .text_size(px(8.0))
+                                        .text_color(muted_fg.opacity(0.55))
+                                        .truncate()
+                                        .child("@file  /cmd  $skill"),
+                                ),
+                        )
+                        .child(
+                            // Runtime context row beneath composer.
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap(px(4.0))
+                                .pl(px(2.0))
+                                .child(assets::agent_brand_icon("claude", px(8.5), Some(muted_fg)))
+                                .child(
+                                    div()
+                                        .text_size(px(7.5))
+                                        .text_color(muted_fg)
+                                        .truncate()
+                                        .child("· claude-sonnet-4 · Code"),
+                                ),
+                        )
+                        .child(
+                            // Borderless keybinding bar matching real TUI chords.
+                            h_flex()
+                                .w_full()
+                                .pt(px(2.0))
+                                .items_center()
+                                .gap(px(8.0))
+                                .overflow_hidden()
+                                .child(key_hint("Enter", locale::text("Send", "发送", "傳送")))
+                                .child(key_hint(
+                                    "^G",
+                                    locale::text("Runtime", "运行时", "執行環境"),
+                                ))
+                                .child(key_hint("Tab", locale::text("Browse", "浏览", "瀏覽")))
+                                .child(key_hint("^K", locale::text("Palette", "命令", "命令"))),
                         ),
-                ),
-        )
-        .child(
-            // Always-visible TUI keybinding footer bar.
-            h_flex()
-                .w_full()
-                .h(px(22.0))
-                .flex_none()
-                .px(px(9.0))
-                .items_center()
-                .justify_between()
-                .bg(sidebar)
-                .border_t_1()
-                .border_color(border.opacity(0.65))
-                .child(
-                    div()
-                        .text_size(px(8.0))
-                        .text_color(muted_fg)
-                        .truncate()
-                        .child("^P Sessions  ^T Tools  ^K Cmds"),
-                )
-                .child(
-                    div()
-                        .text_size(px(8.0))
-                        .text_color(muted_fg.opacity(0.85))
-                        .child("? Help"),
                 ),
         )
         .into_any_element()
@@ -5686,6 +6427,24 @@ mod tests {
     }
 
     #[test]
+    fn welcome_showcase_surfaces_provide_distinct_caption_copy() {
+        let mut headlines = BTreeSet::new();
+        let mut badges = BTreeSet::new();
+        let mut summaries = BTreeSet::new();
+        for surface in WelcomeShowcaseSurface::ALL {
+            assert!(!surface.headline().trim().is_empty());
+            assert!(!surface.platform_badge().trim().is_empty());
+            assert!(!surface.summary().trim().is_empty());
+            assert!(headlines.insert(surface.headline()));
+            assert!(badges.insert(surface.platform_badge()));
+            assert!(summaries.insert(surface.summary()));
+        }
+        assert_eq!(headlines.len(), 3);
+        assert_eq!(badges.len(), 3);
+        assert_eq!(summaries.len(), 3);
+    }
+
+    #[test]
     fn welcome_agent_marquee_rows_include_all_sixteen_visible_agents_with_brand_icons() {
         assert_eq!(USER_VISIBLE_AGENT_IDS.len(), 16);
         let expected: BTreeSet<&str> = USER_VISIBLE_AGENT_IDS.iter().copied().collect();
@@ -5716,10 +6475,19 @@ mod tests {
             vibex_ui::locale::Locale::PtBr,
             vibex_ui::locale::Locale::Ru,
         ];
+        for key in ["Vibex Desktop", "Vibex Mobile", "Vibex TUI"] {
+            assert!(
+                vibex_ui::locale_copy::row_for(key).is_some(),
+                "missing locale_copy row for onboarding surface title `{key}`"
+            );
+        }
         for key in [
             "Welcome to Vibex",
             "Multi-Agent Collaboration",
             "Build a Bot Team",
+            "Native GPU-accelerated workbench with multi-agent sessions, inline diffs, and built-in terminal.",
+            "Pair with your desktop over E2E encryption to follow turns, approve actions, and browse files anywhere.",
+            "Keyboard-first terminal interface with borderless transcript and instant shortcuts, locally or over SSH.",
             "16+ Agents Supported",
             "Get started",
             "Make Vibex yours",
