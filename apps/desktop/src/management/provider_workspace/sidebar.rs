@@ -129,16 +129,22 @@ impl ManagementCenter {
                     .ghost()
                     .icon(Icon::default().path("icons/vibex/sparkles.svg"))
                     .label(suggestions.to_string())
-                    .tooltip(management_locale_text(
-                        "Show suggested groups",
-                        "显示推荐路由组",
-                        "顯示推薦路由組",
-                    ))
+                    .tooltip(if self.route_group_recommendations_open {
+                        management_locale_text(
+                            "Hide suggested groups",
+                            "隐藏推荐路由组",
+                            "隱藏推薦路由組",
+                        )
+                    } else {
+                        management_locale_text(
+                            "Show suggested groups",
+                            "显示推荐路由组",
+                            "顯示推薦路由組",
+                        )
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
-                        this.route_group_recommendations_open =
-                            !this.route_group_recommendations_open;
-                        cx.notify();
+                        this.toggle_route_group_recommendations(cx);
                     }))
                     .into_any_element()
             }),

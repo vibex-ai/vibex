@@ -15177,6 +15177,12 @@ impl VibexWorkbench {
                     this.queue_ui_state();
                     cx.notify();
                 }
+                ManagementEvent::RouteGroupRecommendationsDismissed => {
+                    if !this.ui_state.route_group_recommendations_dismissed {
+                        this.ui_state.route_group_recommendations_dismissed = true;
+                        this.queue_ui_state();
+                    }
+                }
             },
         ));
         // The cards render the persisted answers from the first frame; the
@@ -15185,6 +15191,10 @@ impl VibexWorkbench {
         management_view.update(cx, |management, cx| {
             management.set_agent_tools(ui_state.agent_tools.clone(), false, cx);
             management.set_route_group_order(ui_state.composer.route_group_order.clone(), cx);
+            management.set_route_group_recommendations_dismissed(
+                ui_state.route_group_recommendations_dismissed,
+                cx,
+            );
         });
         agent_subscriptions.push(cx.observe_in(&usage_view, window, |this, usage, _, cx| {
             let next_in_flight = usage.read(cx).is_loading();
@@ -55377,6 +55387,7 @@ impl VibexWorkbench {
         let selected_file_path = route.selected_file_path.clone();
         let selected_git_path = route.selected_git_path.clone();
         let selected_terminal_id = route.selected_terminal_id.clone();
+        let was_management = self.ui_state.workbench.active_tab == "management";
         self.ui_state.workbench.active_tab = match route.primary_tab.as_str() {
             "management" => "management".to_string(),
             "usage" => "usage".to_string(),
@@ -55430,6 +55441,11 @@ impl VibexWorkbench {
         });
 
         if self.ui_state.workbench.active_tab == "management" {
+            if !was_management {
+                self.management_view.update(cx, |management, cx| {
+                    management.collapse_dismissed_route_group_recommendations(cx);
+                });
+            }
             if let Some(runtime) = self.local_authority() {
                 self.management_view.update(cx, |management, cx| {
                     management.set_runtime(runtime.clone(), cx)
@@ -56851,6 +56867,9 @@ impl VibexWorkbench {
         self.ui_state.workbench.active_tab = "management".to_string();
         self.sync_agent_streaming_surface_visibility();
         self.queue_ui_state();
+        self.management_view.update(cx, |management, cx| {
+            management.collapse_dismissed_route_group_recommendations(cx);
+        });
         if let Some(runtime) = self.local_authority() {
             self.management_view.update(cx, |management, cx| {
                 management.set_runtime(runtime.clone(), cx)

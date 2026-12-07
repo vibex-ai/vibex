@@ -2172,6 +2172,11 @@ pub struct DesktopUiStateV1 {
     pub agent_tools: AgentToolPreferences,
     #[serde(default)]
     pub plugin_order_migrated: bool,
+    /// Whether the user has dismissed the Provider sidebar's suggested route
+    /// groups drawer. Once dismissed, it stays hidden by default until
+    /// explicitly opened again.
+    #[serde(default)]
+    pub route_group_recommendations_dismissed: bool,
     pub migration: UiStateMigration,
 }
 
@@ -2205,6 +2210,7 @@ impl Default for DesktopUiStateV1 {
             agent_sort_strategy: AgentSortStrategy::default(),
             agent_tools: AgentToolPreferences::default(),
             plugin_order_migrated: false,
+            route_group_recommendations_dismissed: false,
             migration: UiStateMigration::default(),
         }
     }
@@ -5655,5 +5661,32 @@ mod tests {
         let recovered = store.load_read_only().unwrap();
         assert!(recovered.existed_on_disk);
         assert!(recovered.recovered_corrupt_state);
+    }
+
+    #[test]
+    fn route_group_recommendations_dismissed_defaults_false_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-ui-state.json");
+        let store = UiStateStore::new(&path);
+
+        let default_state = DesktopUiStateV1::default();
+        assert!(!default_state.route_group_recommendations_dismissed);
+
+        let mut legacy_json: serde_json::Value = serde_json::to_value(&default_state).unwrap();
+        legacy_json
+            .as_object_mut()
+            .unwrap()
+            .remove("routeGroupRecommendationsDismissed");
+        fs::write(&path, serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
+
+        let loaded_legacy = store.load_or_default(1_000).unwrap();
+        assert!(!loaded_legacy.state.route_group_recommendations_dismissed);
+
+        let mut dismissed = loaded_legacy.state;
+        dismissed.route_group_recommendations_dismissed = true;
+        store.save(&dismissed).unwrap();
+
+        let reloaded = store.load_or_default(2_000).unwrap();
+        assert!(reloaded.state.route_group_recommendations_dismissed);
     }
 }

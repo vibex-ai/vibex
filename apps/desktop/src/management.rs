@@ -432,6 +432,12 @@ pub(crate) enum ManagementEvent {
         agent_id: String,
         ordered_route_ids: Vec<String>,
     },
+    /// The user dismissed the Provider sidebar's suggested route groups drawer.
+    ///
+    /// The workbench persists this preference in UI state so subsequent visits
+    /// to the Provider page keep the drawer closed by default until the user
+    /// explicitly opens it again.
+    RouteGroupRecommendationsDismissed,
 }
 
 /// Which control inside the open Model editor produced a message.
@@ -1852,11 +1858,13 @@ pub struct ManagementCenter {
     route_group_name_error: Option<String>,
     /// The model group's members, in attempt order.
     route_group_model_members: Vec<vibex_core::ModelRouteMember>,
-    /// Whether the sidebar's suggested-group panel is open.
+    /// Whether the sidebar's suggested-group panel is currently open.
     ///
-    /// It is a suggestion, not a record: closing it hides the panel for this
-    /// run without touching any group the reader saved.
+    /// Shown on the first visit before dismissal; once closed, it stays hidden
+    /// by default on future visits until the reader explicitly opens it again.
     route_group_recommendations_open: bool,
+    /// Whether the reader has previously closed the suggested-group panel.
+    route_group_recommendations_dismissed: bool,
     /// Whether the Provider workspace's left column folds its Provider list.
     workspace_providers_folded: bool,
     /// Whether the Provider workspace's left column folds its route groups.
@@ -3357,6 +3365,7 @@ impl ManagementCenter {
             route_group_name_error: None,
             route_group_model_members: Vec::new(),
             route_group_recommendations_open: true,
+            route_group_recommendations_dismissed: false,
             workspace_providers_folded: false,
             workspace_routes_folded: false,
             workspace_selecting: false,
@@ -5929,6 +5938,7 @@ impl ManagementCenter {
             self.hide_route_group_page_draft(cx);
             self.provider_create_page_open = false;
             self.route_group_page_open = false;
+            self.collapse_dismissed_route_group_recommendations(cx);
         }
         if section != previous {
             match section {
@@ -29677,10 +29687,54 @@ impl ManagementCenter {
             .collect()
     }
 
+    pub(crate) fn set_route_group_recommendations_dismissed(
+        &mut self,
+        dismissed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.route_group_recommendations_dismissed = dismissed;
+        self.route_group_recommendations_open = !dismissed;
+        self.route_group_recommendations_resize = None;
+        self.route_group_recommendations_height = MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_DEFAULT_HEIGHT;
+        cx.notify();
+    }
+
+    /// Collapses a manually reopened recommendations drawer once the user has
+    /// dismissed it, so subsequent visits to the Provider page do not
+    /// proactively show it again.
+    pub(crate) fn collapse_dismissed_route_group_recommendations(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.route_group_recommendations_dismissed || !self.route_group_recommendations_open {
+            return;
+        }
+        self.route_group_recommendations_open = false;
+        self.route_group_recommendations_resize = None;
+        self.route_group_recommendations_height = MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_DEFAULT_HEIGHT;
+        cx.notify();
+    }
+
+    pub(in crate::management) fn toggle_route_group_recommendations(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
+        if self.route_group_recommendations_open {
+            self.close_route_group_recommendations(cx);
+        } else {
+            self.route_group_recommendations_open = true;
+            cx.notify();
+        }
+    }
+
     fn close_route_group_recommendations(&mut self, cx: &mut Context<Self>) {
         self.route_group_recommendations_open = false;
         self.route_group_recommendations_resize = None;
         self.route_group_recommendations_height = MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_DEFAULT_HEIGHT;
+        if !self.route_group_recommendations_dismissed {
+            self.route_group_recommendations_dismissed = true;
+            cx.emit(ManagementEvent::RouteGroupRecommendationsDismissed);
+        }
         cx.notify();
     }
 
@@ -29714,9 +29768,8 @@ impl ManagementCenter {
         }
         if management_route_group_suggestions_should_close(self.route_group_recommendations_height)
         {
-            self.route_group_recommendations_open = false;
-            self.route_group_recommendations_height =
-                MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_DEFAULT_HEIGHT;
+            self.close_route_group_recommendations(cx);
+            return;
         }
         cx.notify();
     }
@@ -56032,6 +56085,143 @@ mod gateway_surface_tests {
             painted >= 3,
             "the table paints its records once scrolled into view"
         );
+    }
+
+    #[gpui::test]
+    fn route_group_recommendations_dismissal_persists_and_stays_collapsed_on_revisit(
+        app_cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        app_cx.update(gpui_component::init);
+        let (center, cx) = app_cx.add_window_view(ManagementCenter::new);
+        let dismissed_events = Arc::new(AtomicUsize::new(0));
+        let dismissed_events_sub = Arc::clone(&dismissed_events);
+        let _subscription = cx.update(|_, cx| {
+            cx.subscribe(&center, move |_, event: &ManagementEvent, _| {
+                if matches!(event, ManagementEvent::RouteGroupRecommendationsDismissed) {
+                    dismissed_events_sub.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        });
+
+        // Fresh state shows the recommendations drawer until dismissed, even
+        // across section switches.
+        center.read_with(cx, |center, _| {
+            assert!(center.route_group_recommendations_open);
+            assert!(!center.route_group_recommendations_dismissed);
+        });
+        cx.update(|_, cx| {
+            center.update(cx, |center, cx| {
+                center.select_section(ManagementSection::Agents, false, cx);
+                center.select_section(ManagementSection::Providers, false, cx);
+            });
+        });
+        center.read_with(cx, |center, _| {
+            assert!(
+                center.route_group_recommendations_open,
+                "switching sections before dismissal keeps recommendations open"
+            );
+            assert!(!center.route_group_recommendations_dismissed);
+        });
+
+        // Closing records dismissal once and emits the persistence event.
+        cx.update(|_, cx| {
+            center.update(cx, |center, cx| {
+                center.close_route_group_recommendations(cx);
+            });
+        });
+        assert_eq!(dismissed_events.load(Ordering::SeqCst), 1);
+        center.read_with(cx, |center, _| {
+            assert!(!center.route_group_recommendations_open);
+            assert!(center.route_group_recommendations_dismissed);
+        });
+
+        // Manual reopen still works, keeps dismissal sticky, and does not
+        // double-emit when toggled closed again.
+        cx.update(|_, cx| {
+            center.update(cx, |center, cx| {
+                center.toggle_route_group_recommendations(cx);
+            });
+        });
+        center.read_with(cx, |center, _| {
+            assert!(center.route_group_recommendations_open);
+            assert!(center.route_group_recommendations_dismissed);
+        });
+
+        // Switching away and back to Providers collapses a manually reopened
+        // drawer once dismissed.
+        cx.update(|_, cx| {
+            center.update(cx, |center, cx| {
+                center.select_section(ManagementSection::Agents, false, cx);
+                center.select_section(ManagementSection::Providers, false, cx);
+            });
+        });
+        center.read_with(cx, |center, _| {
+            assert!(
+                !center.route_group_recommendations_open,
+                "returning to Providers must not proactively reopen dismissed suggestions"
+            );
+            assert!(center.route_group_recommendations_dismissed);
+        });
+
+        // Re-entering management also collapses a manually reopened drawer.
+        cx.update(|_, cx| {
+            center.update(cx, |center, cx| {
+                center.toggle_route_group_recommendations(cx);
+                assert!(center.route_group_recommendations_open);
+                center.collapse_dismissed_route_group_recommendations(cx);
+            });
+        });
+        center.read_with(cx, |center, _| {
+            assert!(!center.route_group_recommendations_open);
+            assert!(center.route_group_recommendations_dismissed);
+        });
+        assert_eq!(dismissed_events.load(Ordering::SeqCst), 1);
+
+        // Restoring persisted dismissal starts the drawer closed.
+        let (restored, cx_restored) = app_cx.add_window_view(ManagementCenter::new);
+        cx_restored.update(|_, cx| {
+            restored.update(cx, |center, cx| {
+                center.set_route_group_recommendations_dismissed(true, cx);
+            });
+        });
+        restored.read_with(cx_restored, |center, _| {
+            assert!(!center.route_group_recommendations_open);
+            assert!(center.route_group_recommendations_dismissed);
+        });
+
+        // Dragging the drawer below the close threshold also counts as dismissal.
+        let (dragged, cx_dragged) = app_cx.add_window_view(ManagementCenter::new);
+        let drag_dismissed = Arc::new(AtomicUsize::new(0));
+        let drag_dismissed_sub = Arc::clone(&drag_dismissed);
+        let _drag_sub = cx_dragged.update(|_, cx| {
+            cx.subscribe(&dragged, move |_, event: &ManagementEvent, _| {
+                if matches!(event, ManagementEvent::RouteGroupRecommendationsDismissed) {
+                    drag_dismissed_sub.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        });
+        cx_dragged.update(|_, cx| {
+            dragged.update(cx, |center, cx| {
+                center.route_group_recommendations_resize =
+                    Some(ManagementRouteGroupSuggestionsResizeState {
+                        start_window_y: 0.0,
+                        start_height: MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_DEFAULT_HEIGHT,
+                    });
+                center.route_group_recommendations_height =
+                    MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_CLOSE_THRESHOLD;
+                center.finish_route_group_recommendations_resize(cx);
+            });
+        });
+        assert_eq!(drag_dismissed.load(Ordering::SeqCst), 1);
+        dragged.read_with(cx_dragged, |center, _| {
+            assert!(!center.route_group_recommendations_open);
+            assert!(center.route_group_recommendations_dismissed);
+        });
     }
 }
 
