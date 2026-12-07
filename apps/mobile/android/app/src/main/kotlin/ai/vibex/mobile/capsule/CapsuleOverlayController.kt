@@ -9,13 +9,16 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
+import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -25,6 +28,7 @@ import android.provider.Settings
 import android.text.TextUtils
 import android.util.Log
 import android.util.TypedValue
+import android.view.Display
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -59,15 +63,19 @@ object CapsuleOverlayController {
     private const val IDLE_DOCK_DELAY_MS = 3_000L
     private const val COMPLETED_RESET_DELAY_MS = 6_000L
     private const val FULLSCREEN_POLL_MS = 600L
+    private const val FULLSCREEN_RECHECK_SHORT_MS = 250L
+    private const val FULLSCREEN_RECHECK_LONG_MS = 700L
     private const val STAGING_DIR = "shared_intake"
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var appContext: Context? = null
+    private var overlayWindowContext: Context? = null
     private var activeWindowManager: WindowManager? = null
     private var usingAccessibilityOverlay = false
 
     private var pillRoot: FrameLayout? = null
+    private var pillContent: FrameLayout? = null
     private var pillParams: WindowManager.LayoutParams? = null
     private var expandedPillView: LinearLayout? = null
     private var pillDot: View? = null
@@ -93,9 +101,18 @@ object CapsuleOverlayController {
     private var dockedHalfPill = false
     private var hiddenForFullscreen = false
     private var hiddenForCapture = false
+    private var pillHiddenApplied = false
+    private var pillAttachedConfirmed = false
+
+    private var lastScreenW = 0
+    private var lastScreenH = 0
+    private var displayListenerRegistered = false
+    private var componentCallbacksRegistered = false
+    private val fullscreenTracker = CapsuleFullscreenTracker()
 
     private val autoDockRunnable = Runnable {
         val ctx = appContext ?: return@Runnable
+        if (isPillHidden()) return@Runnable
         if (!CapsulePrefs.isAutoDockEdge(ctx)) return@Runnable
         if (arcMenuView != null || quickAskView != null) return@Runnable
         if (CapsuleStatus.snapshot().state.isUrgent) return@Runnable
@@ -112,17 +129,78 @@ object CapsuleOverlayController {
         }
     }
 
+    private val fullscreenRecheckShortRunnable = Runnable {
+        val ctx = appContext ?: return@Runnable
+        if (pillRoot == null) return@Runnable
+        handleDisplayMetricsChanged(ctx)
+        pillRoot?.requestApplyInsets()
+        evaluateFullscreenState(ctx)
+    }
+
+    private val fullscreenRecheckLongRunnable = Runnable {
+        val ctx = appContext ?: return@Runnable
+        if (pillRoot == null) return@Runnable
+        handleDisplayMetricsChanged(ctx)
+        pillRoot?.requestApplyInsets()
+        evaluateFullscreenState(ctx)
+    }
+
     private val fullscreenPollRunnable = object : Runnable {
         override fun run() {
             val ctx = appContext ?: return
-            if (pillRoot == null || !CapsulePrefs.isHideInFullscreen(ctx)) return
-            val fullscreen = isSystemInImmersiveFullscreen(ctx)
-            if (fullscreen != hiddenForFullscreen) {
-                hiddenForFullscreen = fullscreen
-                applyPillVisibility()
+            if (pillRoot == null) return
+            var keepPolling = false
+            try {
+                if (pillAttachedConfirmed && pillRoot?.isAttachedToWindow == false) {
+                    Log.w(TAG, "capsule pill detached unexpectedly; re-attaching")
+                    detachAllWindows()
+                    if (CapsulePrefs.isEnabled(ctx) && canRenderOverlay(ctx)) {
+                        attachPill(ctx)
+                    }
+                    return
+                }
+                handleDisplayMetricsChanged(ctx)
+                if (!CapsulePrefs.isHideInFullscreen(ctx)) return
+                evaluateFullscreenState(ctx)
+                keepPolling = true
+            } catch (err: Throwable) {
+                Log.w(TAG, "fullscreen watcher poll failed: ${err.message}")
+                keepPolling = pillRoot != null && CapsulePrefs.isHideInFullscreen(ctx)
+            } finally {
+                if (keepPolling && pillRoot != null) {
+                    mainHandler.postDelayed(this, FULLSCREEN_POLL_MS)
+                }
             }
-            mainHandler.postDelayed(this, FULLSCREEN_POLL_MS)
         }
+    }
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+
+        override fun onDisplayRemoved(displayId: Int) = Unit
+
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId != Display.DEFAULT_DISPLAY) return
+            val ctx = appContext ?: return
+            mainHandler.post {
+                if (pillRoot != null) {
+                    onDefaultDisplayChanged(ctx)
+                }
+            }
+        }
+    }
+
+    private val componentCallbacks = object : ComponentCallbacks {
+        override fun onConfigurationChanged(newConfig: Configuration) {
+            val ctx = appContext ?: return
+            mainHandler.post {
+                if (pillRoot != null) {
+                    onDefaultDisplayChanged(ctx)
+                }
+            }
+        }
+
+        override fun onLowMemory() = Unit
     }
 
     @JvmStatic
@@ -170,9 +248,13 @@ object CapsuleOverlayController {
                 CapsuleTileService.requestTileUpdate(app)
                 return@post
             }
-            if (pillRoot == null) {
+            if (pillRoot == null || (pillAttachedConfirmed && pillRoot?.isAttachedToWindow == false)) {
+                if (pillRoot != null) {
+                    detachAllWindows()
+                }
                 attachPill(app)
             } else {
+                handleDisplayMetricsChanged(app)
                 refreshPillVisuals()
                 restartFullscreenWatcherIfNeeded(app)
                 scheduleAutoDock()
@@ -244,18 +326,41 @@ object CapsuleOverlayController {
         if (a11y != null) {
             val wm = a11y.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
             if (wm != null) {
+                overlayWindowContext = null
                 usingAccessibilityOverlay = true
                 return wm to WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
             }
         }
         if (Settings.canDrawOverlays(app)) {
-            val wm = app.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+            val hostCtx = createOverlayWindowContext(app)
+            val wm = (hostCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
+                ?: (app.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
             if (wm != null) {
+                overlayWindowContext = if (hostCtx !== app) hostCtx else null
                 usingAccessibilityOverlay = false
                 return wm to WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
             }
         }
         return null
+    }
+
+    private fun createOverlayWindowContext(app: Context): Context {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val dm = app.getSystemService(DisplayManager::class.java)
+                val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+                if (display != null) {
+                    val displayCtx = app.createDisplayContext(display)
+                    return displayCtx.createWindowContext(
+                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                        null,
+                    )
+                }
+            } catch (err: Throwable) {
+                Log.w(TAG, "failed to create overlay WindowContext: ${err.message}")
+            }
+        }
+        return app
     }
 
     private fun screenSize(app: Context): Pair<Int, Int> {
@@ -271,6 +376,16 @@ object CapsuleOverlayController {
         }
         val m = app.resources.displayMetrics
         return m.widthPixels to m.heightPixels
+    }
+
+    private fun targetYForCurrentScreen(app: Context): Int {
+        val (_, screenH) = screenSize(app)
+        return computeCapsuleY(
+            screenH = screenH,
+            yFraction = CapsulePrefs.getYFraction(app),
+            minTopPx = dp(app, 64),
+            bottomMarginPx = dp(app, 96),
+        )
     }
 
     private fun buildFullscreenOverlayParams(
@@ -305,10 +420,10 @@ object CapsuleOverlayController {
         activeWindowManager = wm
 
         val (screenW, screenH) = screenSize(app)
+        lastScreenW = screenW
+        lastScreenH = screenH
         val dockedRight = CapsulePrefs.isDockedRight(app)
-        val yPx = (screenH * CapsulePrefs.getYFraction(app))
-            .toInt()
-            .coerceIn(dp(app, 64), (screenH - dp(app, 96)).coerceAtLeast(dp(app, 64)))
+        val yPx = targetYForCurrentScreen(app)
 
         val layoutParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -320,7 +435,13 @@ object CapsuleOverlayController {
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = if (dockedRight) screenW - dp(app, 86) else dp(app, 6)
+            x = computeCapsuleEdgeX(
+                screenW = screenW,
+                pillW = dp(app, 82),
+                dockedRight = dockedRight,
+                dockedHalfPill = false,
+                edgeMarginPx = dp(app, 6),
+            )
             y = yPx
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 layoutInDisplayCutoutMode =
@@ -332,7 +453,13 @@ object CapsuleOverlayController {
             }
         }
 
+        // Keep root always View.VISIBLE so WindowManager continues dispatching live
+        // WindowInsets / display changes and never drops overlay priority while hidden.
         val root = FrameLayout(app).apply {
+            clipChildren = false
+            clipToPadding = false
+        }
+        val content = FrameLayout(app).apply {
             clipChildren = false
             clipToPadding = false
         }
@@ -396,23 +523,72 @@ object CapsuleOverlayController {
             ),
         )
 
-        root.addView(
+        content.addView(
             expanded,
             FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 dp(app, 32),
             ),
         )
-        root.addView(
+        content.addView(
             handleHitBox,
             FrameLayout.LayoutParams(dp(app, 22), dp(app, 52)),
         )
+        root.addView(
+            content,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            if (pillRoot === v && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val ctx = appContext ?: app
+                if (CapsulePrefs.isHideInFullscreen(ctx)) {
+                    val rootFs = isInsetsImmersiveFullscreen(insets)
+                    if (fullscreenTracker.onRootInsets(rootFs) ||
+                        hiddenForFullscreen != fullscreenTracker.isFullscreen
+                    ) {
+                        hiddenForFullscreen = fullscreenTracker.isFullscreen
+                        applyPillVisibility()
+                    }
+                }
+            }
+            insets
+        }
+
+        root.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                if (pillRoot === v) {
+                    pillAttachedConfirmed = true
+                    v.requestApplyInsets()
+                }
+            }
+
+            override fun onViewDetachedFromWindow(v: View) {
+                if (pillRoot === v) {
+                    pillAttachedConfirmed = false
+                    val ctx = appContext ?: app
+                    mainHandler.post {
+                        if (pillRoot === v && !v.isAttachedToWindow) {
+                            Log.w(TAG, "capsule pill detached by system; re-attaching")
+                            detachAllWindows()
+                            if (CapsulePrefs.isEnabled(ctx) && canRenderOverlay(ctx)) {
+                                attachPill(ctx)
+                            }
+                        }
+                    }
+                }
+            }
+        })
 
         attachPillTouchHandlers(app, root, layoutParams)
 
         try {
             wm.addView(root, layoutParams)
             pillRoot = root
+            pillContent = content
             pillParams = layoutParams
             expandedPillView = expanded
             pillDot = dot
@@ -422,14 +598,19 @@ object CapsuleOverlayController {
             dockedHalfPill = false
             hiddenForFullscreen = false
             hiddenForCapture = false
+            pillHiddenApplied = false
+            pillAttachedConfirmed = false
+            fullscreenTracker.reset()
+            registerDisplayObservers(app)
             refreshPillVisuals()
             root.alpha = 0f
             root.scaleX = 0.85f
             root.scaleY = 0.85f
             root.post {
-                snapPillToEdge(app, dockedRight, animated = false)
+                if (pillRoot !== root || isPillHidden()) return@post
+                snapPillToEdge(app, CapsulePrefs.isDockedRight(app), animated = false)
                 root.animate()
-                    .alpha(1f)
+                    .alpha(if (dockedHalfPill) 0.9f else 1f)
                     .scaleX(1f)
                     .scaleY(1f)
                     .setDuration(200L)
@@ -441,7 +622,9 @@ object CapsuleOverlayController {
         } catch (err: Throwable) {
             Log.w(TAG, "failed to attach capsule pill: ${err.message}")
             pillRoot = null
+            pillContent = null
             pillParams = null
+            overlayWindowContext = null
         }
     }
 
@@ -479,7 +662,7 @@ object CapsuleOverlayController {
         var longPressed = false
 
         val longPressRunnable = Runnable {
-            if (!dragging) {
+            if (!dragging && !isPillHidden()) {
                 longPressed = true
                 pill.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                 pill.animate().scaleX(1f).scaleY(1f).setDuration(100L).start()
@@ -489,6 +672,7 @@ object CapsuleOverlayController {
         }
 
         pill.setOnTouchListener { _, event ->
+            if (isPillHidden()) return@setOnTouchListener false
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     snapAnimator?.cancel()
@@ -567,31 +751,42 @@ object CapsuleOverlayController {
     private fun targetEdgeX(app: Context, right: Boolean, widthOverride: Int? = null): Int {
         val (screenW, _) = screenSize(app)
         val w = widthOverride
-            ?: pillRoot?.width?.takeIf { it > 0 }
+            ?: pillRoot?.width?.takeIf { it > 1 }
             ?: dp(app, if (dockedHalfPill) 22 else 82)
-        return if (right) {
-            if (dockedHalfPill) screenW - w else screenW - w - dp(app, 6)
-        } else {
-            if (dockedHalfPill) 0 else dp(app, 6)
-        }
+        return computeCapsuleEdgeX(
+            screenW = screenW,
+            pillW = w,
+            dockedRight = right,
+            dockedHalfPill = dockedHalfPill,
+            edgeMarginPx = dp(app, 6),
+        )
     }
 
     private fun snapPillToEdge(app: Context, right: Boolean, animated: Boolean) {
+        if (isPillHidden()) return
         val pill = pillRoot ?: return
         val params = pillParams ?: return
+        val (_, screenH) = screenSize(app)
+        val clampedY = params.y.coerceIn(dp(app, 48), (screenH - dp(app, 88)).coerceAtLeast(dp(app, 48)))
         val targetX = targetEdgeX(app, right)
         snapAnimator?.cancel()
 
         if (!animated || abs(params.x - targetX) <= 2) {
             params.x = targetX
+            params.y = clampedY
             updateViewLayoutSafe(pill, params)
             return
         }
 
+        params.y = clampedY
         snapAnimator = ValueAnimator.ofInt(params.x, targetX).apply {
             duration = 210L
             interpolator = DecelerateInterpolator(1.6f)
             addUpdateListener { anim ->
+                if (isPillHidden()) {
+                    anim.cancel()
+                    return@addUpdateListener
+                }
                 val curPill = pillRoot ?: return@addUpdateListener
                 val curParams = pillParams ?: return@addUpdateListener
                 curParams.x = anim.animatedValue as Int
@@ -612,6 +807,27 @@ object CapsuleOverlayController {
         dockedHalfPill = docked
         root.animate().cancel()
 
+        if (isPillHidden()) {
+            if (docked) {
+                expanded.visibility = View.GONE
+                val visual = handle.getChildAt(0)
+                visual?.background = buildDockedHandleBackground(
+                    app,
+                    dockedRight,
+                    0xCC16161A.toInt(),
+                    0x29FFFFFF,
+                )
+                (visual?.layoutParams as? FrameLayout.LayoutParams)?.gravity =
+                    Gravity.CENTER_VERTICAL or (if (dockedRight) Gravity.END else Gravity.START)
+                handle.visibility = View.VISIBLE
+            } else {
+                handle.visibility = View.GONE
+                expanded.visibility = View.VISIBLE
+            }
+            root.requestLayout()
+            return
+        }
+
         if (docked) {
             val swapToHandle = {
                 if (dockedHalfPill && pillRoot === root) {
@@ -628,6 +844,7 @@ object CapsuleOverlayController {
                     handle.visibility = View.VISIBLE
                     root.requestLayout()
                     root.post {
+                        if (pillRoot !== root || isPillHidden()) return@post
                         snapPillToEdge(app, dockedRight, animated = false)
                         if (animated) {
                             val slideFrom = (if (dockedRight) 1 else -1) * dp(app, 10).toFloat()
@@ -666,6 +883,7 @@ object CapsuleOverlayController {
             expanded.visibility = View.VISIBLE
             root.requestLayout()
             root.post {
+                if (pillRoot !== root || isPillHidden()) return@post
                 snapPillToEdge(app, dockedRight, animated = false)
                 if (animated) {
                     val slideFrom = (if (dockedRight) 1 else -1) * dp(app, 18).toFloat()
@@ -759,7 +977,11 @@ object CapsuleOverlayController {
 
         updateDotPulse(dot, shouldPulse)
         applyPillVisibility()
-        pillRoot?.post { snapPillToEdge(app, CapsulePrefs.isDockedRight(app), animated = false) }
+        pillRoot?.post {
+            if (!isPillHidden()) {
+                snapPillToEdge(app, CapsulePrefs.isDockedRight(app), animated = false)
+            }
+        }
     }
 
     private fun updateDotPulse(dot: View, pulse: Boolean) {
@@ -780,14 +1002,77 @@ object CapsuleOverlayController {
         }
     }
 
-    private fun applyPillVisibility() {
+    private fun isPillHidden(): Boolean = hiddenForFullscreen || hiddenForCapture
+
+    private fun applyPillVisibility(force: Boolean = false) {
         val pill = pillRoot ?: return
-        pill.visibility = if (hiddenForFullscreen || hiddenForCapture) View.INVISIBLE else View.VISIBLE
+        val content = pillContent ?: return
+        val params = pillParams ?: return
+        val app = appContext ?: return
+        val shouldHide = isPillHidden()
+
+        // Always keep the WindowManager root view View.VISIBLE so Surface & InsetsState
+        // dispatch remain active and Android does not freeze the background process.
+        if (pill.visibility != View.VISIBLE) {
+            pill.visibility = View.VISIBLE
+        }
+        if (!force && shouldHide == pillHiddenApplied) return
+        pillHiddenApplied = shouldHide
+
+        if (shouldHide) {
+            pill.animate().cancel()
+            snapAnimator?.cancel()
+            mainHandler.removeCallbacks(autoDockRunnable)
+            if (hiddenForFullscreen) {
+                dismissArcMenu(animated = false)
+            }
+            content.visibility = View.GONE
+            params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            params.alpha = 0f
+            params.width = 1
+            params.height = 1
+            params.x = 0
+            params.y = 0
+            updateViewLayoutSafe(pill, params)
+        } else {
+            pill.animate().cancel()
+            content.visibility = View.VISIBLE
+            pill.translationX = 0f
+            pill.scaleX = 1f
+            pill.scaleY = 1f
+            pill.alpha = if (arcMenuView != null) 0f else if (dockedHalfPill) 0.9f else 1f
+
+            params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+            params.alpha = 1f
+            params.width = WindowManager.LayoutParams.WRAP_CONTENT
+            params.height = WindowManager.LayoutParams.WRAP_CONTENT
+
+            val (screenW, screenH) = screenSize(app)
+            lastScreenW = screenW
+            lastScreenH = screenH
+            val dockedRight = CapsulePrefs.isDockedRight(app)
+            val unspecified = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+            pill.measure(unspecified, unspecified)
+            val measuredW = pill.measuredWidth.takeIf { it > 1 }
+            params.x = targetEdgeX(app, dockedRight, widthOverride = measuredW)
+            params.y = targetYForCurrentScreen(app)
+
+            updateViewLayoutSafe(pill, params)
+            pill.requestLayout()
+            pill.invalidate()
+            pill.post {
+                if (pillRoot === pill && !isPillHidden()) {
+                    snapPillToEdge(app, CapsulePrefs.isDockedRight(app), animated = false)
+                }
+            }
+            scheduleAutoDock()
+        }
     }
 
     private fun scheduleAutoDock() {
         mainHandler.removeCallbacks(autoDockRunnable)
         val app = appContext ?: return
+        if (isPillHidden()) return
         if (CapsulePrefs.isAutoDockEdge(app) && !CapsuleStatus.snapshot().state.isUrgent) {
             mainHandler.postDelayed(autoDockRunnable, IDLE_DOCK_DELAY_MS)
         }
@@ -795,24 +1080,130 @@ object CapsuleOverlayController {
 
     private fun restartFullscreenWatcherIfNeeded(app: Context) {
         mainHandler.removeCallbacks(fullscreenPollRunnable)
-        hiddenForFullscreen = false
-        applyPillVisibility()
-        if (CapsulePrefs.isHideInFullscreen(app) && pillRoot != null) {
-            mainHandler.postDelayed(fullscreenPollRunnable, FULLSCREEN_POLL_MS)
+        mainHandler.removeCallbacks(fullscreenRecheckShortRunnable)
+        mainHandler.removeCallbacks(fullscreenRecheckLongRunnable)
+        fullscreenTracker.reset()
+        if (!CapsulePrefs.isHideInFullscreen(app) || pillRoot == null) {
+            hiddenForFullscreen = false
+            applyPillVisibility()
+            return
+        }
+        pillRoot?.requestApplyInsets()
+        evaluateFullscreenState(app)
+        mainHandler.postDelayed(fullscreenPollRunnable, FULLSCREEN_POLL_MS)
+    }
+
+    private fun evaluateFullscreenState(app: Context) {
+        if (pillRoot == null || !CapsulePrefs.isHideInFullscreen(app)) return
+        val rootFs = queryRootWindowInsetsFullscreen()
+        val metricsFs = queryWindowMetricsFullscreen(app)
+        fullscreenTracker.onSample(rootFs, metricsFs)
+        if (hiddenForFullscreen != fullscreenTracker.isFullscreen) {
+            hiddenForFullscreen = fullscreenTracker.isFullscreen
+            applyPillVisibility()
         }
     }
 
-    private fun isSystemInImmersiveFullscreen(app: Context): Boolean {
+    private fun isInsetsImmersiveFullscreen(insets: WindowInsets): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
-        val wm = activeWindowManager ?: (app.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
-            ?: return false
+        val statusVisible = insets.isVisible(WindowInsets.Type.statusBars())
+        val navVisible = insets.isVisible(WindowInsets.Type.navigationBars())
+        return !statusVisible && !navVisible
+    }
+
+    private fun queryRootWindowInsetsFullscreen(): Boolean? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val insets = pillRoot?.rootWindowInsets ?: return null
         return try {
-            val insets = wm.currentWindowMetrics.windowInsets
-            val statusVisible = insets.isVisible(WindowInsets.Type.statusBars())
-            val navVisible = insets.isVisible(WindowInsets.Type.navigationBars())
-            !statusVisible && !navVisible
+            isInsetsImmersiveFullscreen(insets)
         } catch (_: Throwable) {
-            false
+            null
+        }
+    }
+
+    private fun queryWindowMetricsFullscreen(app: Context): Boolean? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val wm = activeWindowManager ?: (app.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
+            ?: return null
+        return try {
+            isInsetsImmersiveFullscreen(wm.currentWindowMetrics.windowInsets)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun registerDisplayObservers(app: Context) {
+        if (!displayListenerRegistered) {
+            try {
+                val dm = app.getSystemService(DisplayManager::class.java)
+                dm?.registerDisplayListener(displayListener, mainHandler)
+                displayListenerRegistered = dm != null
+            } catch (err: Throwable) {
+                Log.w(TAG, "failed to register DisplayListener: ${err.message}")
+            }
+        }
+        if (!componentCallbacksRegistered) {
+            try {
+                app.registerComponentCallbacks(componentCallbacks)
+                componentCallbacksRegistered = true
+            } catch (err: Throwable) {
+                Log.w(TAG, "failed to register ComponentCallbacks: ${err.message}")
+            }
+        }
+    }
+
+    private fun unregisterDisplayObservers() {
+        val ctx = appContext
+        if (displayListenerRegistered && ctx != null) {
+            try {
+                val dm = ctx.getSystemService(DisplayManager::class.java)
+                dm?.unregisterDisplayListener(displayListener)
+            } catch (_: Throwable) {
+            }
+        }
+        displayListenerRegistered = false
+
+        if (componentCallbacksRegistered && ctx != null) {
+            try {
+                ctx.unregisterComponentCallbacks(componentCallbacks)
+            } catch (_: Throwable) {
+            }
+        }
+        componentCallbacksRegistered = false
+    }
+
+    private fun onDefaultDisplayChanged(app: Context) {
+        handleDisplayMetricsChanged(app)
+        pillRoot?.requestApplyInsets()
+        if (CapsulePrefs.isHideInFullscreen(app)) {
+            evaluateFullscreenState(app)
+            mainHandler.removeCallbacks(fullscreenRecheckShortRunnable)
+            mainHandler.removeCallbacks(fullscreenRecheckLongRunnable)
+            mainHandler.postDelayed(fullscreenRecheckShortRunnable, FULLSCREEN_RECHECK_SHORT_MS)
+            mainHandler.postDelayed(fullscreenRecheckLongRunnable, FULLSCREEN_RECHECK_LONG_MS)
+        }
+    }
+
+    private fun handleDisplayMetricsChanged(app: Context) {
+        val pill = pillRoot ?: return
+        val params = pillParams ?: return
+        val (w, h) = screenSize(app)
+        if (w <= 0 || h <= 0) return
+        if (w == lastScreenW && h == lastScreenH) return
+        lastScreenW = w
+        lastScreenH = h
+
+        if (arcMenuView != null) {
+            dismissArcMenu(animated = false)
+        }
+        if (!isPillHidden()) {
+            params.y = targetYForCurrentScreen(app)
+            snapPillToEdge(app, CapsulePrefs.isDockedRight(app), animated = false)
+            pill.post {
+                if (pillRoot === pill && !isPillHidden()) {
+                    snapPillToEdge(app, CapsulePrefs.isDockedRight(app), animated = false)
+                }
+            }
         }
     }
 
@@ -1542,6 +1933,9 @@ object CapsuleOverlayController {
     private fun detachAllWindows() {
         mainHandler.removeCallbacks(autoDockRunnable)
         mainHandler.removeCallbacks(fullscreenPollRunnable)
+        mainHandler.removeCallbacks(fullscreenRecheckShortRunnable)
+        mainHandler.removeCallbacks(fullscreenRecheckLongRunnable)
+        unregisterDisplayObservers()
         dotPulseAnimator?.cancel()
         dotPulseAnimator = null
         snapAnimator?.cancel()
@@ -1550,16 +1944,25 @@ object CapsuleOverlayController {
         dismissQuickAskOverlay()
         val pill = pillRoot
         pillRoot = null
+        pillContent = null
         pillParams = null
         expandedPillView = null
         pillDot = null
         pillLabel = null
         dockedHandleView = null
         dockedBar = null
+        hiddenForFullscreen = false
+        hiddenForCapture = false
+        pillHiddenApplied = false
+        pillAttachedConfirmed = false
+        lastScreenW = 0
+        lastScreenH = 0
+        fullscreenTracker.reset()
         if (pill != null) {
             removeViewSafe(pill)
         }
         activeWindowManager = null
+        overlayWindowContext = null
     }
 
     private fun updateViewLayoutSafe(view: View, params: WindowManager.LayoutParams) {
