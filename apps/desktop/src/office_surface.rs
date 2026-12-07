@@ -218,13 +218,11 @@ impl OfficeSurface {
             OfficeDocumentModel::Unsupported(document) => v_flex()
                 .gap_2()
                 .p_4()
-                .child(
-                    div().font_semibold().child(locale::text(
-                        "Legacy Office format is not previewable",
-                        "旧版 Office 格式暂不支持预览",
-                        "舊版 Office 格式暫不支援預覽",
-                    )),
-                )
+                .child(div().font_semibold().child(locale::text(
+                    "Legacy Office format is not previewable",
+                    "旧版 Office 格式暂不支持预览",
+                    "舊版 Office 格式暫不支援預覽",
+                )))
                 .child(div().text_sm().child(document.reason_code.clone()))
                 .child(div().text_sm().child(locale::text(
                     "Use the explicit system-open action if needed.",
@@ -293,6 +291,8 @@ impl OfficeSurface {
                     .gap_2()
                     .child(
                         h_flex()
+                            .flex_1()
+                            .min_w_0()
                             .items_center()
                             .gap_1()
                             .overflow_x_scrollbar()
@@ -451,13 +451,11 @@ impl Render for OfficeSurface {
                     .px_3()
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .child(
-                        div().font_semibold().child(locale::text(
-                            "Office preview (read-only)",
-                            "Office 只读预览",
-                            "Office 唯讀預覽",
-                        )),
-                    )
+                    .child(div().font_semibold().child(locale::text(
+                        "Office preview (read-only)",
+                        "Office 只读预览",
+                        "Office 唯讀預覽",
+                    )))
                     .child(
                         h_flex()
                             .gap_2()
@@ -471,11 +469,7 @@ impl Render for OfficeSurface {
                             )
                             .child(
                                 Button::new("office-system-open")
-                                    .label(locale::text(
-                                        "Open in system",
-                                        "系统打开",
-                                        "系統開啟",
-                                    ))
+                                    .label(locale::text("Open in system", "系统打开", "系統開啟"))
                                     .secondary()
                                     .small()
                                     .disabled(!can_open)

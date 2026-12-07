@@ -22,14 +22,15 @@ use crate::terminal_transport::{
 };
 use crate::typography::code_font_weight;
 use gpui::{
-    AccessibleAction, Anchor, AnyElement, AnyWindowHandle, App, ClipboardItem, Context,
+    AccessibleAction, Anchor, AnyElement, AnyWindowHandle, App, Bounds, ClipboardItem, Context,
     DismissEvent, DragMoveEvent, Entity, EntityId, ExternalPaths, FocusHandle, Focusable as _,
     HighlightStyle, Hsla, Image, ImageFormat, ImageSource, InteractiveElement as _, IntoElement,
     KeyDownEvent, ListAlignment, ListHorizontalSizingBehavior, ListOffset, ListState, MouseButton,
-    MouseDownEvent, Orientation, ParentElement as _, PathBuilder, Render, RenderImage, Resource,
-    Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, StyleRefinement,
-    Styled as _, StyledText, Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
-    canvas, deferred, div, img, list, point, prelude::*, px, relative, uniform_list,
+    MouseDownEvent, Orientation, ParentElement as _, PathBuilder, Pixels, Point, Render,
+    RenderImage, Resource, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    StyleRefinement, Styled as _, StyledText, Subscription, Task, UniformListScrollHandle,
+    WeakEntity, Window, canvas, deferred, div, img, list, point, prelude::*, px, relative,
+    uniform_list,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, ElementExt as _, Icon, IconName, IndexPath, Rope,
@@ -86,10 +87,10 @@ use vibex_core::{
 use vibex_desktop_model::{
     BoundedImageCache, BrowserUiState, ContentPreviewKind, DEFAULT_EDITOR_AUTOSAVE_DELAY_MS,
     EditorAutosaveMode, EditorBufferAvailability, EditorBufferRegistry, EditorExternalState,
-    EditorRecoverySnapshot, FILE_TREE_POLL_MS, FileExplorerRow, FileIconKind,
-    FileMutationKind, FileTreeLoadState, FileTreeProjection, FileTreeSortMode, GitCommitPatchRow,
-    GitMutationKind, GitPathSelectionState, GitQueryKind, GitSelectionKey, GitTreeRow,
-    GitTreeRowKind, GitWorkbenchMode, GitWorkbenchPresentation, GitWorkbenchState, ImageCacheKey,
+    EditorRecoverySnapshot, FILE_TREE_POLL_MS, FileExplorerRow, FileIconKind, FileMutationKind,
+    FileTreeLoadState, FileTreeProjection, FileTreeSortMode, GitCommitPatchRow, GitMutationKind,
+    GitPathSelectionState, GitQueryKind, GitSelectionKey, GitTreeRow, GitTreeRowKind,
+    GitWorkbenchMode, GitWorkbenchPresentation, GitWorkbenchState, ImageCacheKey,
     PendingFileMutation, PreviewCloseDisposition, PreviewPane, PreviewSplitNode,
     PreviewSplitPosition, PreviewState, PreviewTab, PreviewTarget, UnifiedDiffLineKind,
     WordDiffKind, WorktreeLifecycleDisplayState, WorktreeLifecycleView,
@@ -947,6 +948,7 @@ struct ImageViewerState {
     edit_tool: ImageAnnotationTool,
     edit_drag_start: Option<(f32, f32)>,
     edit_drag_base: Option<image::RgbaImage>,
+    edit_canvas_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
 }
 
 impl Default for ImageViewerState {
@@ -963,6 +965,7 @@ impl Default for ImageViewerState {
             edit_tool: ImageAnnotationTool::Brush,
             edit_drag_start: None,
             edit_drag_base: None,
+            edit_canvas_bounds: Rc::new(std::cell::Cell::new(None)),
         }
     }
 }
@@ -1092,6 +1095,11 @@ impl Render for FileRowDrag {
             }))
             .child(self.name.clone())
             .when(count > 1, |this| {
+                let badge: SharedString = match locale::current_locale() {
+                    locale::ResolvedLocale::ZhCn => format!("{count} 项").into(),
+                    locale::ResolvedLocale::ZhTw => format!("{count} 項").into(),
+                    _ => format!("{count} items").into(),
+                };
                 this.child(
                     div()
                         .px_1p5()
@@ -1100,7 +1108,7 @@ impl Render for FileRowDrag {
                         .text_xs()
                         .font_semibold()
                         .text_color(cx.theme().primary)
-                        .child(format!("+{count}")),
+                        .child(badge),
                 )
             })
     }
@@ -2744,9 +2752,9 @@ impl CodeWorkbench {
         if !same_file {
             let (query_events, replace_events) =
                 subscribe_editor_find_inputs(cx, window, &path, &query_input, &replace_input);
-            let initial_selection_scope =
-                (is_multiline_selection && raw_selected_range.start < raw_selected_range.end)
-                    .then_some(raw_selected_range.clone());
+            let initial_selection_scope = (is_multiline_selection
+                && raw_selected_range.start < raw_selected_range.end)
+                .then_some(raw_selected_range.clone());
             self.editor_find = Some(EditorFindState {
                 path: path.clone(),
                 input: input.clone(),
@@ -2982,7 +2990,8 @@ impl CodeWorkbench {
                 };
                 text_decos.push(TextDecoration::new(range.clone(), style));
                 ruler_decos.push(
-                    OverviewRulerDecoration::new(range.clone()).with_lane(OverviewRulerLane::Center),
+                    OverviewRulerDecoration::new(range.clone())
+                        .with_lane(OverviewRulerLane::Center),
                 );
             }
             adv_decorations.set(text_decos, cx);
@@ -3036,7 +3045,10 @@ impl CodeWorkbench {
                 return;
             };
             let current_text = input.read(cx).value().to_string();
-            if range.end > current_text.len() || !current_text.is_char_boundary(range.start) || !current_text.is_char_boundary(range.end) {
+            if range.end > current_text.len()
+                || !current_text.is_char_boundary(range.start)
+                || !current_text.is_char_boundary(range.end)
+            {
                 return;
             }
             let mut next_text = String::with_capacity(current_text.len() + replacement.len());
@@ -5110,11 +5122,7 @@ impl CodeWorkbench {
         }
     }
 
-    fn apply_directory_watch_batch(
-        &mut self,
-        batch: BTreeSet<PathBuf>,
-        cx: &mut Context<Self>,
-    ) {
+    fn apply_directory_watch_batch(&mut self, batch: BTreeSet<PathBuf>, cx: &mut Context<Self>) {
         if self.workspace.is_none() || self.file_mutation_pending {
             return;
         }
@@ -5150,7 +5158,10 @@ impl CodeWorkbench {
                 }
             }
         }
-        if self.git_repository_available && !self.status_loading && self.git.pending_mutation.is_none() {
+        if self.git_repository_available
+            && !self.status_loading
+            && self.git.pending_mutation.is_none()
+        {
             self.load_git_status(cx);
         }
     }
@@ -5352,6 +5363,25 @@ impl CodeWorkbench {
             .or_else(|| Some(path));
         self.persist(cx);
         cx.notify();
+    }
+
+    pub(crate) fn select_all_visible_file_tree_rows(&mut self, cx: &mut Context<Self>) {
+        self.file_tree.select_all_visible();
+        self.selected_file_path = self
+            .file_tree
+            .primary_selected_path()
+            .map(ToString::to_string);
+        cx.notify();
+    }
+
+    pub(crate) fn collapse_file_tree_multi_selection(&mut self, cx: &mut Context<Self>) {
+        if self.file_tree.collapse_selection_to_primary() {
+            self.selected_file_path = self
+                .file_tree
+                .primary_selected_path()
+                .map(ToString::to_string);
+            cx.notify();
+        }
     }
 
     pub(crate) fn move_file_tree_selection(
@@ -9053,7 +9083,13 @@ impl CodeWorkbench {
                                 }
                                 input.update(cx, |input, cx| {
                                     input.set_highlighter(language_for_path(&task_path), cx);
-                                    input.set_tab_size(TabSize { tab_size, hard_tabs }, cx);
+                                    input.set_tab_size(
+                                        TabSize {
+                                            tab_size,
+                                            hard_tabs,
+                                        },
+                                        cx,
+                                    );
                                     input.set_value(content.clone(), window, cx);
                                 });
                                 this.sync_editor_git_gutter(&task_path, cx);
@@ -10612,10 +10648,7 @@ impl CodeWorkbench {
             self.delete_paths(paths, cx);
             return;
         };
-        let normalized = paths
-            .into_iter()
-            .filter_map(|p| normalized_relative_path(&p))
-            .collect::<Vec<_>>();
+        let normalized = prune_descendant_paths(paths);
         if normalized.is_empty() {
             return;
         }
@@ -10631,9 +10664,8 @@ impl CodeWorkbench {
             None,
             move || async move {
                 for abs in full_paths {
-                    trash::move_path_to_trash(&abs).map_err(|error| {
-                        BackendError::failed("trash_failed", error)
-                    })?;
+                    trash::move_path_to_trash(&abs)
+                        .map_err(|error| BackendError::failed("trash_failed", error))?;
                 }
                 Ok(())
             },
@@ -10671,10 +10703,7 @@ impl CodeWorkbench {
     }
 
     pub(crate) fn delete_paths(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
-        let normalized = paths
-            .into_iter()
-            .filter_map(|p| normalized_relative_path(&p))
-            .collect::<Vec<_>>();
+        let normalized = prune_descendant_paths(paths);
         if normalized.is_empty() {
             return;
         }
@@ -10758,8 +10787,17 @@ impl CodeWorkbench {
         else {
             return;
         };
+        let kind_by_path: BTreeMap<String, FileEntryKind> = sources
+            .iter()
+            .filter_map(|(path, kind)| normalized_relative_path(path).map(|norm| (norm, *kind)))
+            .collect();
+        let pruned = prune_descendant_paths(sources.into_iter().map(|(p, _)| p).collect());
         let mut pairs = Vec::new();
-        for (source, kind) in sources {
+        for source in pruned {
+            let kind = kind_by_path
+                .get(&source)
+                .copied()
+                .unwrap_or(FileEntryKind::File);
             let Some(name) = source.rsplit('/').next().filter(|n| !n.is_empty()) else {
                 continue;
             };
@@ -10775,7 +10813,8 @@ impl CodeWorkbench {
         let first_src = pairs[0].0.clone();
         let first_dst = pairs[0].1.clone();
         let workspace_id = workspace.id.clone();
-        self.start_file_mutation(
+        let expand_target = target_dir;
+        self.start_file_mutation_with_apply(
             FileMutationKind::Copy,
             first_src,
             Some(first_dst),
@@ -10799,6 +10838,11 @@ impl CodeWorkbench {
                     Ok(())
                 }
             },
+            move |this, _cx| {
+                if !expand_target.is_empty() {
+                    this.file_tree.expand_directory(&expand_target);
+                }
+            },
             cx,
         );
     }
@@ -10813,8 +10857,9 @@ impl CodeWorkbench {
         else {
             return;
         };
+        let pruned = prune_descendant_paths(sources);
         let mut pairs = Vec::new();
-        for source in sources {
+        for source in pruned {
             let Some(name) = source.rsplit('/').next().filter(|n| !n.is_empty()) else {
                 continue;
             };
@@ -10830,6 +10875,7 @@ impl CodeWorkbench {
         let first_src = pairs[0].0.clone();
         let first_dst = pairs[0].1.clone();
         let apply_pairs = pairs.clone();
+        let expand_target = target_dir;
         let workspace_id = workspace.id.clone();
         self.start_file_mutation_with_apply(
             FileMutationKind::Rename,
@@ -10866,14 +10912,18 @@ impl CodeWorkbench {
                     this.git.move_path(source, destination);
                     this.remap_editor_bindings(source, destination);
                 }
+                if !expand_target.is_empty() {
+                    this.file_tree.expand_directory(&expand_target);
+                }
             },
             cx,
         );
     }
 
     pub(crate) fn duplicate_paths(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        let pruned = prune_descendant_paths(paths);
         let mut sources = Vec::new();
-        for path in paths {
+        for path in pruned {
             let kind = self
                 .file_tree
                 .entry(&path)
@@ -10988,9 +11038,14 @@ impl CodeWorkbench {
             root.join(&target_dir)
         };
         let count = sources.len();
-        self.start_file_mutation(
+        let expand_target = target_dir.clone();
+        self.pending_note = Some(format!(
+            "{} ({count})",
+            locale::text("Importing files", "正在导入文件", "正在匯入檔案")
+        ));
+        self.start_file_mutation_with_apply(
             FileMutationKind::Copy,
-            target_dir.clone(),
+            target_dir,
             None,
             move || async move {
                 for src in sources {
@@ -11024,15 +11079,21 @@ impl CodeWorkbench {
                 }
                 Ok(())
             },
+            move |this, _cx| {
+                if !expand_target.is_empty() {
+                    this.file_tree.expand_directory(&expand_target);
+                }
+            },
             cx,
         );
-        self.pending_note = Some(format!(
-            "{} ({count})",
-            locale::text("Importing files", "正在导入文件", "正在匯入檔案")
-        ));
     }
 
-    pub(crate) fn emit_composer_reference(&self, text: String, focus: bool, cx: &mut Context<Self>) {
+    pub(crate) fn emit_composer_reference(
+        &self,
+        text: String,
+        focus: bool,
+        cx: &mut Context<Self>,
+    ) {
         cx.emit(CodeWorkbenchEvent::InsertComposerReference { text, focus });
     }
 
@@ -11091,7 +11152,8 @@ impl CodeWorkbench {
         let Some(buffer) = self.editors.buffers.get(path) else {
             return;
         };
-        let hunks = editor_commands::compute_git_gutter_hunks(&buffer.saved_content, &buffer.content);
+        let hunks =
+            editor_commands::compute_git_gutter_hunks(&buffer.saved_content, &buffer.content);
         let content = buffer.content.clone();
         let Some(binding) = self.editor_bindings.get_mut(path) else {
             return;
@@ -11240,7 +11302,11 @@ impl CodeWorkbench {
         Some(path)
     }
 
-    pub(crate) fn toggle_line_comment_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_line_comment_active(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(path) = self.active_editable_editor_path() else {
             return;
         };
@@ -11274,7 +11340,13 @@ impl CodeWorkbench {
         let text = binding.input.read(cx).value().to_string();
         let selection = binding.input.read(cx).selected_range();
         if let Some(result) = editor_commands::move_lines(&text, selection, up) {
-            self.apply_editor_text_mutation(&path, result.content, Some(result.selection), window, cx);
+            self.apply_editor_text_mutation(
+                &path,
+                result.content,
+                Some(result.selection),
+                window,
+                cx,
+            );
         }
     }
 
@@ -11296,7 +11368,11 @@ impl CodeWorkbench {
         self.apply_editor_text_mutation(&path, result.content, Some(result.selection), window, cx);
     }
 
-    pub(crate) fn delete_active_editor_lines(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn delete_active_editor_lines(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(path) = self.active_editable_editor_path() else {
             return;
         };
@@ -11397,7 +11473,13 @@ impl CodeWorkbench {
             binding.tab_size = tab_size;
             binding.hard_tabs = hard_tabs;
             binding.input.update(cx, |state, cx| {
-                state.set_tab_size(TabSize { tab_size, hard_tabs }, cx);
+                state.set_tab_size(
+                    TabSize {
+                        tab_size,
+                        hard_tabs,
+                    },
+                    cx,
+                );
             });
             cx.notify();
         }
@@ -11410,9 +11492,11 @@ impl CodeWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((tab_size, text)) = self.editor_bindings.get(&path).map(|b| {
-            (b.tab_size, b.input.read(cx).value().to_string())
-        }) else {
+        let Some((tab_size, text)) = self
+            .editor_bindings
+            .get(&path)
+            .map(|b| (b.tab_size, b.input.read(cx).value().to_string()))
+        else {
             return;
         };
         let converted = editor_commands::convert_indentation(&text, tab_size, to_spaces);
@@ -11501,7 +11585,9 @@ impl CodeWorkbench {
                             );
                             cx.notify();
                         } else {
-                            this.apply_editor_text_mutation(&task_path, formatted, None, window, cx);
+                            this.apply_editor_text_mutation(
+                                &task_path, formatted, None, window, cx,
+                            );
                             this.pending_note = Some(
                                 locale::text("Formatted document", "已格式化文档", "已格式化文件")
                                     .to_string(),
@@ -11540,8 +11626,16 @@ impl CodeWorkbench {
             if sel.is_empty() {
                 format!("@{path} ")
             } else {
-                let start_line = text[..sel.start.min(text.len())].bytes().filter(|&b| b == b'\n').count() + 1;
-                let end_line = text[..sel.end.min(text.len())].bytes().filter(|&b| b == b'\n').count() + 1;
+                let start_line = text[..sel.start.min(text.len())]
+                    .bytes()
+                    .filter(|&b| b == b'\n')
+                    .count()
+                    + 1;
+                let end_line = text[..sel.end.min(text.len())]
+                    .bytes()
+                    .filter(|&b| b == b'\n')
+                    .count()
+                    + 1;
                 let snippet = text.get(sel).unwrap_or_default();
                 let lang = self
                     .editors
@@ -11562,12 +11656,7 @@ impl CodeWorkbench {
     }
 
     pub(crate) fn open_conflict_diff_modal(&mut self, path: String, cx: &mut Context<Self>) {
-        let Some(local_content) = self
-            .editors
-            .buffers
-            .get(&path)
-            .map(|b| b.content.clone())
-        else {
+        let Some(local_content) = self.editors.buffers.get(&path).map(|b| b.content.clone()) else {
             return;
         };
         let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
@@ -11590,7 +11679,8 @@ impl CodeWorkbench {
         let task = cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let outcome = runner.await;
             let _ = entity.update(cx, |this, cx| {
-                this.file_tasks.remove(&format!("conflict-diff:{task_path}"));
+                this.file_tasks
+                    .remove(&format!("conflict-diff:{task_path}"));
                 match outcome {
                     Ok(Ok(file)) => {
                         let disk_content = file.content.unwrap_or_default();
@@ -11602,7 +11692,10 @@ impl CodeWorkbench {
                                 similar::ChangeTag::Insert => '+',
                                 similar::ChangeTag::Equal => ' ',
                             };
-                            let text = change.to_string_lossy().trim_end_matches(&['\r', '\n'][..]).to_string();
+                            let text = change
+                                .to_string_lossy()
+                                .trim_end_matches(&['\r', '\n'][..])
+                                .to_string();
                             diff_rows.push((
                                 tag,
                                 change.old_index().map(|i| i + 1),
@@ -11627,7 +11720,8 @@ impl CodeWorkbench {
                 }
             });
         });
-        self.file_tasks.insert(format!("conflict-diff:{path}"), task);
+        self.file_tasks
+            .insert(format!("conflict-diff:{path}"), task);
     }
 
     pub(crate) fn close_conflict_diff_modal(&mut self, cx: &mut Context<Self>) {
@@ -11649,8 +11743,10 @@ impl CodeWorkbench {
                 "快速開啟檔案（輸入路徑或 path:行號）...",
             ))
         });
-        let sub = cx.subscribe_in(&input, window, |this, input, event, window, cx| {
-            match event {
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, input, event, window, cx| match event {
                 InputEvent::Change => {
                     let query = input.read(cx).value().to_string();
                     this.filter_quick_open(&query, cx);
@@ -11659,8 +11755,8 @@ impl CodeWorkbench {
                     this.confirm_quick_open(window, cx);
                 }
                 _ => {}
-            }
-        });
+            },
+        );
         let mut seen = BTreeSet::new();
         let mut all_entries = Vec::new();
         for tab in self.preview.tabs.values() {
@@ -11695,25 +11791,27 @@ impl CodeWorkbench {
             _subscription: sub,
         });
         input.update(cx, |state, cx| state.focus(window, cx));
-        // Also query the backend for the full workspace file list (up to 600) so unloaded subtrees appear immediately.
+        // Also query the backend for the full workspace file list (up to 500) so unloaded subtrees appear immediately.
         if let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone()) {
             let request = FileSearchRequest {
                 workspace_id: workspace.id,
-                query: String::new(),
+                query: ".".to_string(),
                 include_content: false,
-                limit: Some(600),
+                limit: Some(500),
                 case_sensitive: false,
                 whole_word: false,
-                regex: false,
+                regex: true,
                 include_ignored: false,
                 path_prefix: None,
                 include_globs: Vec::new(),
                 exclude_globs: Vec::new(),
-                fuzzy: true,
+                fuzzy: false,
             };
-            let runner = gpui_tokio::Tokio::spawn(cx, async move {
-                backend.file().search_files(request).await
-            });
+            let runner =
+                gpui_tokio::Tokio::spawn(
+                    cx,
+                    async move { backend.file().search_files(request).await },
+                );
             let task = cx.spawn(async move |entity: WeakEntity<Self>, cx| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
@@ -11810,12 +11908,7 @@ impl CodeWorkbench {
         let Some(path) = self.active_preview_file_path() else {
             return;
         };
-        let Some(content) = self
-            .editors
-            .buffers
-            .get(&path)
-            .map(|b| b.content.clone())
-        else {
+        let Some(content) = self.editors.buffers.get(&path).map(|b| b.content.clone()) else {
             return;
         };
         let lang = self
@@ -11833,8 +11926,10 @@ impl CodeWorkbench {
                 "跳轉到檔案符號...",
             ))
         });
-        let sub = cx.subscribe_in(&input, window, |this, input, event, window, cx| {
-            match event {
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, input, event, window, cx| match event {
                 InputEvent::Change => {
                     let query = input.read(cx).value().to_string();
                     this.filter_document_outline(&query, cx);
@@ -11843,8 +11938,8 @@ impl CodeWorkbench {
                     this.confirm_document_outline(window, cx);
                 }
                 _ => {}
-            }
-        });
+            },
+        );
         let filtered = all_symbols.clone();
         self.outline_overlay = Some(OutlineOverlay {
             path,
@@ -11948,42 +12043,44 @@ impl CodeWorkbench {
                         })
                         .on_key_down({
                             let entity = entity.clone();
-                            move |event: &KeyDownEvent, window, cx| {
-                                match event.keystroke.key.as_str() {
-                                    "escape" => {
-                                        let _ = entity.update(cx, |this, cx| this.close_quick_open(cx));
-                                        cx.stop_propagation();
-                                    }
-                                    "up" => {
-                                        let _ = entity.update(cx, |this, cx| {
-                                            if let Some(o) = this.quick_open.as_mut() {
-                                                if o.selected_index > 0 {
-                                                    o.selected_index -= 1;
-                                                    cx.notify();
-                                                }
-                                            }
-                                        });
-                                        cx.stop_propagation();
-                                    }
-                                    "down" => {
-                                        let _ = entity.update(cx, |this, cx| {
-                                            if let Some(o) = this.quick_open.as_mut() {
-                                                if o.selected_index + 1 < o.filtered.len() {
-                                                    o.selected_index += 1;
-                                                    cx.notify();
-                                                }
-                                            }
-                                        });
-                                        cx.stop_propagation();
-                                    }
-                                    "enter" => {
-                                        let _ = entity.update(cx, |this, cx| {
-                                            this.confirm_quick_open(window, cx);
-                                        });
-                                        cx.stop_propagation();
-                                    }
-                                    _ => {}
+                            move |event: &KeyDownEvent, window, cx| match event
+                                .keystroke
+                                .key
+                                .as_str()
+                            {
+                                "escape" => {
+                                    let _ = entity.update(cx, |this, cx| this.close_quick_open(cx));
+                                    cx.stop_propagation();
                                 }
+                                "up" => {
+                                    let _ = entity.update(cx, |this, cx| {
+                                        if let Some(o) = this.quick_open.as_mut() {
+                                            if o.selected_index > 0 {
+                                                o.selected_index -= 1;
+                                                cx.notify();
+                                            }
+                                        }
+                                    });
+                                    cx.stop_propagation();
+                                }
+                                "down" => {
+                                    let _ = entity.update(cx, |this, cx| {
+                                        if let Some(o) = this.quick_open.as_mut() {
+                                            if o.selected_index + 1 < o.filtered.len() {
+                                                o.selected_index += 1;
+                                                cx.notify();
+                                            }
+                                        }
+                                    });
+                                    cx.stop_propagation();
+                                }
+                                "enter" => {
+                                    let _ = entity.update(cx, |this, cx| {
+                                        this.confirm_quick_open(window, cx);
+                                    });
+                                    cx.stop_propagation();
+                                }
+                                _ => {}
                             }
                         })
                         .child(
@@ -12010,9 +12107,17 @@ impl CodeWorkbench {
                                             .text_xs()
                                             .text_color(cx.theme().muted_foreground)
                                             .child(if loading {
-                                                locale::text("Indexing workspace files...", "正在索引工作区文件...", "正在索引工作區檔案...")
+                                                locale::text(
+                                                    "Indexing workspace files...",
+                                                    "正在索引工作区文件...",
+                                                    "正在索引工作區檔案...",
+                                                )
                                             } else {
-                                                locale::text("No matching files", "未找到匹配文件", "找不到相符檔案")
+                                                locale::text(
+                                                    "No matching files",
+                                                    "未找到匹配文件",
+                                                    "找不到相符檔案",
+                                                )
                                             }),
                                     )
                                 })
@@ -12025,7 +12130,6 @@ impl CodeWorkbench {
                                         .to_string();
                                     let parent = relative_parent_path(&path).to_string();
                                     let click_entity = entity.clone();
-                                    let click_path = path.clone();
                                     h_flex()
                                         .id(SharedString::from(format!("quick-open-row:{idx}")))
                                         .w_full()
@@ -12039,9 +12143,10 @@ impl CodeWorkbench {
                                         .hover(|style| style.bg(cx.theme().list_hover))
                                         .on_click(move |_, window, cx| {
                                             let _ = click_entity.update(cx, |this, cx| {
-                                                this.quick_open = None;
-                                                this.open_file(click_path.clone(), false, window, cx);
-                                                cx.notify();
+                                                if let Some(overlay) = this.quick_open.as_mut() {
+                                                    overlay.selected_index = idx;
+                                                }
+                                                this.confirm_quick_open(window, cx);
                                             });
                                         })
                                         .child(
@@ -12116,42 +12221,45 @@ impl CodeWorkbench {
                         })
                         .on_key_down({
                             let entity = entity.clone();
-                            move |event: &KeyDownEvent, window, cx| {
-                                match event.keystroke.key.as_str() {
-                                    "escape" => {
-                                        let _ = entity.update(cx, |this, cx| this.close_document_outline(cx));
-                                        cx.stop_propagation();
-                                    }
-                                    "up" => {
-                                        let _ = entity.update(cx, |this, cx| {
-                                            if let Some(o) = this.outline_overlay.as_mut() {
-                                                if o.selected_index > 0 {
-                                                    o.selected_index -= 1;
-                                                    cx.notify();
-                                                }
-                                            }
-                                        });
-                                        cx.stop_propagation();
-                                    }
-                                    "down" => {
-                                        let _ = entity.update(cx, |this, cx| {
-                                            if let Some(o) = this.outline_overlay.as_mut() {
-                                                if o.selected_index + 1 < o.filtered.len() {
-                                                    o.selected_index += 1;
-                                                    cx.notify();
-                                                }
-                                            }
-                                        });
-                                        cx.stop_propagation();
-                                    }
-                                    "enter" => {
-                                        let _ = entity.update(cx, |this, cx| {
-                                            this.confirm_document_outline(window, cx);
-                                        });
-                                        cx.stop_propagation();
-                                    }
-                                    _ => {}
+                            move |event: &KeyDownEvent, window, cx| match event
+                                .keystroke
+                                .key
+                                .as_str()
+                            {
+                                "escape" => {
+                                    let _ = entity
+                                        .update(cx, |this, cx| this.close_document_outline(cx));
+                                    cx.stop_propagation();
                                 }
+                                "up" => {
+                                    let _ = entity.update(cx, |this, cx| {
+                                        if let Some(o) = this.outline_overlay.as_mut() {
+                                            if o.selected_index > 0 {
+                                                o.selected_index -= 1;
+                                                cx.notify();
+                                            }
+                                        }
+                                    });
+                                    cx.stop_propagation();
+                                }
+                                "down" => {
+                                    let _ = entity.update(cx, |this, cx| {
+                                        if let Some(o) = this.outline_overlay.as_mut() {
+                                            if o.selected_index + 1 < o.filtered.len() {
+                                                o.selected_index += 1;
+                                                cx.notify();
+                                            }
+                                        }
+                                    });
+                                    cx.stop_propagation();
+                                }
+                                "enter" => {
+                                    let _ = entity.update(cx, |this, cx| {
+                                        this.confirm_document_outline(window, cx);
+                                    });
+                                    cx.stop_propagation();
+                                }
+                                _ => {}
                             }
                         })
                         .child(
@@ -12326,7 +12434,11 @@ impl CodeWorkbench {
                                             move |_, window, cx| {
                                                 let _ = entity.update(cx, |this, cx| {
                                                     this.close_conflict_diff_modal(cx);
-                                                    this.reload_editor_from_disk(path.clone(), window, cx);
+                                                    this.reload_editor_from_disk(
+                                                        path.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
                                                 });
                                             }
                                         }),
@@ -12375,50 +12487,60 @@ impl CodeWorkbench {
                                 .p_2()
                                 .font_family(self.code_font_family.clone())
                                 .text_size(px(f32::from(self.code_font_size)))
-                                .children(rows.into_iter().take(2000).map(|(tag, old_l, new_l, line)| {
-                                    let bg = match tag {
-                                        '-' => Some(cx.theme().danger.opacity(0.14)),
-                                        '+' => Some(cx.theme().success.opacity(0.14)),
-                                        _ => None,
-                                    };
-                                    let marker_color = match tag {
-                                        '-' => cx.theme().danger,
-                                        '+' => cx.theme().success,
-                                        _ => cx.theme().muted_foreground,
-                                    };
-                                    h_flex()
-                                        .w_full()
-                                        .px_2()
-                                        .gap_2()
-                                        .when_some(bg, |this, bg| this.bg(bg))
-                                        .child(
-                                            div()
-                                                .w(px(36.0))
-                                                .text_right()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(old_l.map(|n| n.to_string()).unwrap_or_default()),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(36.0))
-                                                .text_right()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(new_l.map(|n| n.to_string()).unwrap_or_default()),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(14.0))
-                                                .text_color(marker_color)
-                                                .child(tag.to_string()),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_color(cx.theme().foreground)
-                                                .child(line),
-                                        )
-                                })),
+                                .children(rows.into_iter().take(2000).map(
+                                    |(tag, old_l, new_l, line)| {
+                                        let bg = match tag {
+                                            '-' => Some(cx.theme().danger.opacity(0.14)),
+                                            '+' => Some(cx.theme().success.opacity(0.14)),
+                                            _ => None,
+                                        };
+                                        let marker_color = match tag {
+                                            '-' => cx.theme().danger,
+                                            '+' => cx.theme().success,
+                                            _ => cx.theme().muted_foreground,
+                                        };
+                                        h_flex()
+                                            .w_full()
+                                            .px_2()
+                                            .gap_2()
+                                            .when_some(bg, |this, bg| this.bg(bg))
+                                            .child(
+                                                div()
+                                                    .w(px(36.0))
+                                                    .text_right()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(
+                                                        old_l
+                                                            .map(|n| n.to_string())
+                                                            .unwrap_or_default(),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(36.0))
+                                                    .text_right()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(
+                                                        new_l
+                                                            .map(|n| n.to_string())
+                                                            .unwrap_or_default(),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(14.0))
+                                                    .text_color(marker_color)
+                                                    .child(tag.to_string()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(line),
+                                            )
+                                    },
+                                )),
                         ),
                 )
                 .into_any_element(),
@@ -15313,7 +15435,11 @@ impl CodeWorkbench {
                 )
             } else {
                 (
-                    format!("{} / {}", find.advanced_current + 1, find.advanced_matches.len()),
+                    format!(
+                        "{} / {}",
+                        find.advanced_current + 1,
+                        find.advanced_matches.len()
+                    ),
                     true,
                 )
             }
@@ -15717,11 +15843,7 @@ impl CodeWorkbench {
                                         .px_1()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(locale::text(
-                                            "No headings",
-                                            "无标题",
-                                            "無標題",
-                                        )),
+                                        .child(locale::text("No headings", "无标题", "無標題")),
                                 )
                             })
                             .children(headings.into_iter().enumerate().map(|(idx, heading)| {
@@ -15991,23 +16113,23 @@ impl CodeWorkbench {
                 .unwrap_or(path.as_str())
                 .to_string();
             let parent_path = relative_parent_path(&path).to_string();
-            let breadcrumb_segments: Vec<(String, String)> = if external_file || parent_path.is_empty()
-            {
-                Vec::new()
-            } else {
-                let mut acc = String::new();
-                parent_path
-                    .split('/')
-                    .filter(|s| !s.is_empty())
-                    .map(|seg| {
-                        if !acc.is_empty() {
-                            acc.push('/');
-                        }
-                        acc.push_str(seg);
-                        (seg.to_string(), acc.clone())
-                    })
-                    .collect()
-            };
+            let breadcrumb_segments: Vec<(String, String)> =
+                if external_file || parent_path.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut acc = String::new();
+                    parent_path
+                        .split('/')
+                        .filter(|s| !s.is_empty())
+                        .map(|seg| {
+                            if !acc.is_empty() {
+                                acc.push('/');
+                            }
+                            acc.push_str(seg);
+                            (seg.to_string(), acc.clone())
+                        })
+                        .collect()
+                };
             let input_state = binding.input.read(cx);
             let cursor = input_state.cursor_position();
             let line_count = input_state.text().lines_len().max(1);
@@ -16677,106 +16799,102 @@ impl CodeWorkbench {
             .gap_0p5()
             .items_center()
             .overflow_hidden()
-            .children(
-                breadcrumb_segments
-                    .into_iter()
-                    .enumerate()
-                    .map(move |(idx, (seg, dir_path))| {
-                        let ce = crumb_entity.clone();
-                        let dp = dir_path.clone();
-                        h_flex()
-                            .gap_0p5()
-                            .items_center()
-                            .when(idx > 0, |this| {
-                                this.child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("/"),
-                                )
-                            })
-                            .child(
-                                Button::new(format!("breadcrumb:{path}:{idx}"))
-                                    .xsmall()
-                                    .ghost()
-                                    .compact()
-                                    .text_size(px(11.0))
+            .children(breadcrumb_segments.into_iter().enumerate().map(
+                move |(idx, (seg, dir_path))| {
+                    let ce = crumb_entity.clone();
+                    let dp = dir_path.clone();
+                    h_flex()
+                        .gap_0p5()
+                        .items_center()
+                        .when(idx > 0, |this| {
+                            this.child(
+                                div()
+                                    .text_size(px(10.0))
                                     .text_color(cx.theme().muted_foreground)
-                                    .label(seg)
-                                    .dropdown_menu(move |mut menu, _, cx| {
-                                        let entries = ce
-                                            .read_with(cx, |this, _| {
-                                                let prefix = format!("{dp}/");
-                                                this.file_tree
-                                                    .all_entries()
-                                                    .filter(|e| {
-                                                        e.path.starts_with(&prefix)
-                                                            && !e.path[prefix.len()..]
-                                                                .contains('/')
-                                                    })
-                                                    .map(|e| (e.path.clone(), e.name.clone(), e.kind))
-                                                    .take(36)
-                                                    .collect::<Vec<_>>()
-                                            })
-                                            .unwrap_or_default();
-                                        if entries.is_empty() {
-                                            let ce2 = ce.clone();
-                                            let dp2 = dp.clone();
-                                            menu = menu.item(
-                                                PopupMenuItem::new(locale::text(
-                                                    "Reveal folder in Files",
-                                                    "在文件面板中定位目录",
-                                                    "在檔案面板中定位目錄",
-                                                ))
-                                                .on_click(move |_, _, cx| {
-                                                    let _ = ce2.update(cx, |this, cx| {
-                                                        this.reveal_file_search_directory(
-                                                            dp2.clone(),
-                                                            cx,
-                                                        );
-                                                    });
-                                                }),
-                                            );
-                                        } else {
-                                            for (epath, ename, ekind) in entries {
-                                                let ce2 = ce.clone();
-                                                let icon =
-                                                    if matches!(ekind, FileEntryKind::Directory) {
-                                                        IconName::Folder
-                                                    } else {
-                                                        IconName::File
-                                                    };
-                                                menu = menu.item(
-                                                    PopupMenuItem::new(ename).icon(icon).on_click(
-                                                        move |_, window, cx| {
-                                                            let _ = ce2.update(cx, |this, cx| {
-                                                                if matches!(
-                                                                    ekind,
-                                                                    FileEntryKind::Directory
-                                                                ) {
-                                                                    this.reveal_file_search_directory(
-                                                                        epath.clone(),
-                                                                        cx,
-                                                                    );
-                                                                } else {
-                                                                    this.open_file(
-                                                                        epath.clone(),
-                                                                        false,
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                }
-                                                            });
-                                                        },
-                                                    ),
-                                                );
-                                            }
-                                        }
-                                        menu
-                                    }),
+                                    .child("/"),
                             )
-                    }),
-            )
+                        })
+                        .child(
+                            Button::new(format!("breadcrumb:{path}:{idx}"))
+                                .xsmall()
+                                .ghost()
+                                .compact()
+                                .text_size(px(11.0))
+                                .text_color(cx.theme().muted_foreground)
+                                .label(seg)
+                                .dropdown_menu(move |mut menu, _, cx| {
+                                    let entries = ce
+                                        .read_with(cx, |this, _| {
+                                            let prefix = format!("{dp}/");
+                                            this.file_tree
+                                                .all_entries()
+                                                .filter(|e| {
+                                                    e.path.starts_with(&prefix)
+                                                        && !e.path[prefix.len()..].contains('/')
+                                                })
+                                                .map(|e| (e.path.clone(), e.name.clone(), e.kind))
+                                                .take(36)
+                                                .collect::<Vec<_>>()
+                                        })
+                                        .unwrap_or_default();
+                                    if entries.is_empty() {
+                                        let ce2 = ce.clone();
+                                        let dp2 = dp.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Reveal folder in Files",
+                                                "在文件面板中定位目录",
+                                                "在檔案面板中定位目錄",
+                                            ))
+                                            .on_click(move |_, _, cx| {
+                                                let _ = ce2.update(cx, |this, cx| {
+                                                    this.reveal_file_search_directory(
+                                                        dp2.clone(),
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        );
+                                    } else {
+                                        for (epath, ename, ekind) in entries {
+                                            let ce2 = ce.clone();
+                                            let icon = if matches!(ekind, FileEntryKind::Directory)
+                                            {
+                                                IconName::Folder
+                                            } else {
+                                                IconName::File
+                                            };
+                                            menu = menu.item(
+                                                PopupMenuItem::new(ename).icon(icon).on_click(
+                                                    move |_, window, cx| {
+                                                        let _ = ce2.update(cx, |this, cx| {
+                                                            if matches!(
+                                                                ekind,
+                                                                FileEntryKind::Directory
+                                                            ) {
+                                                                this.reveal_file_search_directory(
+                                                                    epath.clone(),
+                                                                    cx,
+                                                                );
+                                                            } else {
+                                                                this.open_file(
+                                                                    epath.clone(),
+                                                                    false,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        });
+                                                    },
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    menu
+                                }),
+                        )
+                },
+            ))
             .into_any_element()
     }
 
@@ -16797,8 +16915,8 @@ impl CodeWorkbench {
             .text_size(px(f32::from(self.code_font_size)))
             .font_weight(code_font_weight(cx))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let primary = event.keystroke.modifiers.platform
-                    || event.keystroke.modifiers.control;
+                let primary =
+                    event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
                 let alt = event.keystroke.modifiers.alt;
                 let shift = event.keystroke.modifiers.shift;
                 match event.keystroke.key.as_str() {
@@ -16869,31 +16987,23 @@ impl CodeWorkbench {
                     ))
                     .disabled(!editable)
                     .on_click(move |_, window, cx| {
-                        let _ = e1.update(cx, |this, cx| {
-                            this.toggle_line_comment_active(window, cx)
-                        });
+                        let _ =
+                            e1.update(cx, |this, cx| this.toggle_line_comment_active(window, cx));
                     }),
                 )
                 .item(
-                    PopupMenuItem::new(locale::text(
-                        "Format document",
-                        "格式化文档",
-                        "格式化文件",
-                    ))
-                    .disabled(!editable)
-                    .on_click(move |_, window, cx| {
-                        let _ = e2.update(cx, |this, cx| this.format_active_file(window, cx));
-                    }),
+                    PopupMenuItem::new(locale::text("Format document", "格式化文档", "格式化文件"))
+                        .disabled(!editable)
+                        .on_click(move |_, window, cx| {
+                            let _ = e2.update(cx, |this, cx| this.format_active_file(window, cx));
+                        }),
                 )
                 .item(
-                    PopupMenuItem::new(locale::text(
-                        "Document outline",
-                        "文档大纲",
-                        "文件大綱",
-                    ))
-                    .on_click(move |_, window, cx| {
-                        let _ = e3.update(cx, |this, cx| this.open_document_outline(window, cx));
-                    }),
+                    PopupMenuItem::new(locale::text("Document outline", "文档大纲", "文件大綱"))
+                        .on_click(move |_, window, cx| {
+                            let _ =
+                                e3.update(cx, |this, cx| this.open_document_outline(window, cx));
+                        }),
                 )
                 .separator()
                 .item(
@@ -16923,7 +17033,12 @@ impl CodeWorkbench {
                     }),
                 )
             })
-            .child(Editor::new(&input).appearance(false).h_full().disabled(!editable))
+            .child(
+                Editor::new(&input)
+                    .appearance(false)
+                    .h_full()
+                    .disabled(!editable),
+            )
             .into_any_element()
     }
 
@@ -16978,9 +17093,9 @@ impl CodeWorkbench {
                                 cursor.character.saturating_add(1)
                             ))
                             .tooltip(locale::text("Go to line", "跳转到行", "跳轉到行"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.begin_goto_line(window, cx)
-                            })),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.begin_goto_line(window, cx)),
+                            ),
                     )
                     .when_some(selection, |this, selection| {
                         this.child(div().child(selection))
@@ -17054,20 +17169,13 @@ impl CodeWorkbench {
                                             });
                                         }),
                                 )
-                                .item(
-                                    PopupMenuItem::new("Tabs: 4")
-                                        .checked(hard_tabs)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = se3.update(cx, |this, cx| {
-                                                this.set_editor_indentation(
-                                                    p3.clone(),
-                                                    4,
-                                                    true,
-                                                    cx,
-                                                )
-                                            });
-                                        }),
-                                )
+                                .item(PopupMenuItem::new("Tabs: 4").checked(hard_tabs).on_click(
+                                    move |_, _, cx| {
+                                        let _ = se3.update(cx, |this, cx| {
+                                            this.set_editor_indentation(p3.clone(), 4, true, cx)
+                                        });
+                                    },
+                                ))
                                 .separator()
                                 .item(
                                     PopupMenuItem::new(locale::text(
@@ -17076,16 +17184,18 @@ impl CodeWorkbench {
                                         "將縮排轉換為空格",
                                     ))
                                     .disabled(!editable)
-                                    .on_click(move |_, window, cx| {
-                                        let _ = se4.update(cx, |this, cx| {
-                                            this.convert_editor_indentation(
-                                                p4.clone(),
-                                                true,
-                                                window,
-                                                cx,
-                                            )
-                                        });
-                                    }),
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            let _ = se4.update(cx, |this, cx| {
+                                                this.convert_editor_indentation(
+                                                    p4.clone(),
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                        },
+                                    ),
                                 )
                                 .item(
                                     PopupMenuItem::new(locale::text(
@@ -17094,16 +17204,18 @@ impl CodeWorkbench {
                                         "將縮排轉換為定位字元",
                                     ))
                                     .disabled(!editable)
-                                    .on_click(move |_, window, cx| {
-                                        let _ = se5.update(cx, |this, cx| {
-                                            this.convert_editor_indentation(
-                                                p5.clone(),
-                                                false,
-                                                window,
-                                                cx,
-                                            )
-                                        });
-                                    }),
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            let _ = se5.update(cx, |this, cx| {
+                                                this.convert_editor_indentation(
+                                                    p5.clone(),
+                                                    false,
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                        },
+                                    ),
                                 )
                             })
                     })
@@ -17275,7 +17387,8 @@ impl CodeWorkbench {
             .as_ref()
             .is_some_and(ImageEditSession::can_redo);
         let is_svg = path.to_ascii_lowercase().ends_with(".svg");
-        let can_edit_raster = !is_svg && !is_local_external_path(&path) && self.local_workspace_root.is_some();
+        let can_edit_raster =
+            !is_svg && !is_local_external_path(&path) && self.local_workspace_root.is_some();
 
         let displayed_image = if editing {
             if let Some(session) = state.edit_session.as_ref() {
@@ -17328,6 +17441,7 @@ impl CodeWorkbench {
         let disp_size = displayed_image.size(0);
         let disp_w = (disp_size.width.0.max(1) as f32) * zoom;
         let disp_h = (disp_size.height.0.max(1) as f32) * zoom;
+        let edit_canvas_bounds = state.edit_canvas_bounds.clone();
 
         let z_out_path = path.clone();
         let z_in_path = path.clone();
@@ -17372,7 +17486,10 @@ impl CodeWorkbench {
                                     .icon(IconName::Minus)
                                     .tooltip(locale::text("Zoom out", "缩小", "縮小"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let st = this.image_viewer_states.entry(z_out_path.clone()).or_default();
+                                        let st = this
+                                            .image_viewer_states
+                                            .entry(z_out_path.clone())
+                                            .or_default();
                                         st.fit_to_view = false;
                                         st.zoom = (st.zoom / 1.25).clamp(0.1, 8.0);
                                         cx.notify();
@@ -17398,7 +17515,10 @@ impl CodeWorkbench {
                                     .icon(IconName::Plus)
                                     .tooltip(locale::text("Zoom in", "放大", "放大"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let st = this.image_viewer_states.entry(z_in_path.clone()).or_default();
+                                        let st = this
+                                            .image_viewer_states
+                                            .entry(z_in_path.clone())
+                                            .or_default();
                                         st.fit_to_view = false;
                                         st.zoom = (st.zoom * 1.25).clamp(0.1, 8.0);
                                         cx.notify();
@@ -17412,7 +17532,10 @@ impl CodeWorkbench {
                                     .selected(fit_to_view)
                                     .label(locale::text("Fit", "适应", "適應"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let st = this.image_viewer_states.entry(z_fit_path.clone()).or_default();
+                                        let st = this
+                                            .image_viewer_states
+                                            .entry(z_fit_path.clone())
+                                            .or_default();
                                         st.fit_to_view = true;
                                         st.zoom = 1.0;
                                         cx.notify();
@@ -17426,7 +17549,10 @@ impl CodeWorkbench {
                                     .selected(!fit_to_view && (zoom - 1.0).abs() < 0.01)
                                     .label("100%")
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let st = this.image_viewer_states.entry(z_100_path.clone()).or_default();
+                                        let st = this
+                                            .image_viewer_states
+                                            .entry(z_100_path.clone())
+                                            .or_default();
                                         st.fit_to_view = false;
                                         st.zoom = 1.0;
                                         cx.notify();
@@ -17441,8 +17567,12 @@ impl CodeWorkbench {
                                         .icon(Icon::default().path("icons/vibex/rotate-ccw.svg"))
                                         .tooltip(locale::text("Rotate 90°", "旋转 90°", "旋轉 90°"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            let st = this.image_viewer_states.entry(rot_path.clone()).or_default();
-                                            st.rotation_quarter_turns = (st.rotation_quarter_turns + 1) % 4;
+                                            let st = this
+                                                .image_viewer_states
+                                                .entry(rot_path.clone())
+                                                .or_default();
+                                            st.rotation_quarter_turns =
+                                                (st.rotation_quarter_turns + 1) % 4;
                                             cx.notify();
                                         })),
                                 )
@@ -17460,7 +17590,10 @@ impl CodeWorkbench {
                                         "切換透明棋盤格背景",
                                     ))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let st = this.image_viewer_states.entry(bg_path.clone()).or_default();
+                                        let st = this
+                                            .image_viewer_states
+                                            .entry(bg_path.clone())
+                                            .or_default();
                                         st.checkerboard = !st.checkerboard;
                                         cx.notify();
                                     })),
@@ -17480,7 +17613,9 @@ impl CodeWorkbench {
                                         .icon(Icon::default().path("icons/vibex/pencil.svg"))
                                         .tooltip(locale::text("Brush", "画笔", "畫筆"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(st) = this.image_viewer_states.get_mut(&tool_brush_path) {
+                                            if let Some(st) =
+                                                this.image_viewer_states.get_mut(&tool_brush_path)
+                                            {
                                                 st.edit_tool = ImageAnnotationTool::Brush;
                                             }
                                             cx.notify();
@@ -17492,10 +17627,15 @@ impl CodeWorkbench {
                                         .ghost()
                                         .compact()
                                         .selected(edit_tool == ImageAnnotationTool::Rectangle)
-                                        .icon(Icon::default().path("icons/vibex/rectangle-outline.svg"))
+                                        .icon(
+                                            Icon::default()
+                                                .path("icons/vibex/rectangle-outline.svg"),
+                                        )
                                         .tooltip(locale::text("Rectangle", "矩形框", "矩形框"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(st) = this.image_viewer_states.get_mut(&tool_rect_path) {
+                                            if let Some(st) =
+                                                this.image_viewer_states.get_mut(&tool_rect_path)
+                                            {
                                                 st.edit_tool = ImageAnnotationTool::Rectangle;
                                             }
                                             cx.notify();
@@ -17510,7 +17650,9 @@ impl CodeWorkbench {
                                         .icon(Icon::default().path("icons/vibex/mosaic.svg"))
                                         .tooltip(locale::text("Mosaic", "马赛克", "馬賽克"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(st) = this.image_viewer_states.get_mut(&tool_mosaic_path) {
+                                            if let Some(st) =
+                                                this.image_viewer_states.get_mut(&tool_mosaic_path)
+                                            {
                                                 st.edit_tool = ImageAnnotationTool::Mosaic;
                                             }
                                             cx.notify();
@@ -17524,7 +17666,8 @@ impl CodeWorkbench {
                                         .disabled(!can_undo)
                                         .icon(IconName::Undo)
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(st) = this.image_viewer_states.get_mut(&undo_path)
+                                            if let Some(st) =
+                                                this.image_viewer_states.get_mut(&undo_path)
                                                 && let Some(session) = st.edit_session.as_mut()
                                             {
                                                 session.undo();
@@ -17540,7 +17683,8 @@ impl CodeWorkbench {
                                         .disabled(!can_redo)
                                         .icon(IconName::Redo)
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(st) = this.image_viewer_states.get_mut(&redo_path)
+                                            if let Some(st) =
+                                                this.image_viewer_states.get_mut(&redo_path)
                                                 && let Some(session) = st.edit_session.as_mut()
                                             {
                                                 session.redo();
@@ -17554,7 +17698,11 @@ impl CodeWorkbench {
                                         .primary()
                                         .label(locale::text("Save", "保存", "儲存"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.save_edited_image(save_img_path.clone(), window, cx);
+                                            this.save_edited_image(
+                                                save_img_path.clone(),
+                                                window,
+                                                cx,
+                                            );
                                         })),
                                 )
                             })
@@ -17580,8 +17728,11 @@ impl CodeWorkbench {
                                                 st.editing = false;
                                                 st.edit_drag_start = None;
                                                 st.edit_drag_base = None;
-                                            } else if let Ok(dyn_img) = image::load_from_memory(&edit_raw) {
-                                                st.edit_session = Some(ImageEditSession::new(dyn_img.to_rgba8()));
+                                            } else if let Ok(dyn_img) =
+                                                image::load_from_memory(&edit_raw)
+                                            {
+                                                st.edit_session =
+                                                    Some(ImageEditSession::new(dyn_img.to_rgba8()));
                                                 st.edit_render = None;
                                                 st.editing = true;
                                                 st.fit_to_view = false;
@@ -17627,7 +17778,8 @@ impl CodeWorkbench {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                    if let Some(st) = this.image_viewer_states.get_mut(&draw_down_path)
+                                    if let Some(st) =
+                                        this.image_viewer_states.get_mut(&draw_down_path)
                                         && let Some(session) = st.edit_session.as_ref()
                                     {
                                         st.edit_drag_base = Some(session.current_clone());
@@ -17642,7 +17794,8 @@ impl CodeWorkbench {
                             .on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
-                                    if let Some(st) = this.image_viewer_states.get_mut(&draw_up_path)
+                                    if let Some(st) =
+                                        this.image_viewer_states.get_mut(&draw_up_path)
                                         && let (Some((sx, sy)), Some(base)) =
                                             (st.edit_drag_start.take(), st.edit_drag_base.take())
                                         && let Some(session) = st.edit_session.as_mut()
@@ -17651,29 +17804,62 @@ impl CodeWorkbench {
                                         let ey = f32::from(event.position.y);
                                         let img_w = base.width().max(1);
                                         let img_h = base.height().max(1);
-                                        let dx = ((ex - sx) / st.zoom.max(0.1)).round() as i32;
-                                        let dy = ((ey - sy) / st.zoom.max(0.1)).round() as i32;
-                                        let cx_px = (img_w / 2) as i32;
-                                        let cy_px = (img_h / 2) as i32;
-                                        let from = (
-                                            (cx_px - dx / 2).clamp(0, (img_w - 1) as i32) as u32,
-                                            (cy_px - dy / 2).clamp(0, (img_h - 1) as i32) as u32,
-                                        );
-                                        let to = (
-                                            (cx_px + dx / 2).clamp(0, (img_w - 1) as i32) as u32,
-                                            (cy_px + dy / 2).clamp(0, (img_h - 1) as i32) as u32,
-                                        );
+                                        let (from, to) = if let Some(bounds) =
+                                            st.edit_canvas_bounds.get()
+                                        {
+                                            let ox = f32::from(bounds.origin.x);
+                                            let oy = f32::from(bounds.origin.y);
+                                            let bw = f32::from(bounds.size.width).max(1.0);
+                                            let bh = f32::from(bounds.size.height).max(1.0);
+                                            let map_pt = |px_x: f32, px_y: f32| {
+                                                let ix = (((px_x - ox) / bw) * img_w as f32)
+                                                    .round()
+                                                    .clamp(0.0, (img_w - 1) as f32)
+                                                    as u32;
+                                                let iy = (((px_y - oy) / bh) * img_h as f32)
+                                                    .round()
+                                                    .clamp(0.0, (img_h - 1) as f32)
+                                                    as u32;
+                                                (ix, iy)
+                                            };
+                                            (map_pt(sx, sy), map_pt(ex, ey))
+                                        } else {
+                                            let dx = ((ex - sx) / st.zoom.max(0.1)).round() as i32;
+                                            let dy = ((ey - sy) / st.zoom.max(0.1)).round() as i32;
+                                            let cx_px = (img_w / 2) as i32;
+                                            let cy_px = (img_h / 2) as i32;
+                                            (
+                                                (
+                                                    (cx_px - dx / 2).clamp(0, (img_w - 1) as i32)
+                                                        as u32,
+                                                    (cy_px - dy / 2).clamp(0, (img_h - 1) as i32)
+                                                        as u32,
+                                                ),
+                                                (
+                                                    (cx_px + dx / 2).clamp(0, (img_w - 1) as i32)
+                                                        as u32,
+                                                    (cy_px + dy / 2).clamp(0, (img_h - 1) as i32)
+                                                        as u32,
+                                                ),
+                                            )
+                                        };
                                         let tool = st.edit_tool;
                                         let mut next = base;
                                         match tool {
                                             ImageAnnotationTool::Brush => {
-                                                crate::image_editor::apply_brush(&mut next, from, to);
+                                                crate::image_editor::apply_brush(
+                                                    &mut next, from, to,
+                                                );
                                             }
                                             ImageAnnotationTool::Rectangle => {
-                                                crate::image_editor::apply_rectangle(&mut next, from, to);
+                                                crate::image_editor::apply_rectangle(
+                                                    &mut next, from, to,
+                                                );
                                             }
                                             ImageAnnotationTool::Mosaic => {
-                                                crate::image_editor::apply_mosaic(&mut next, from, to);
+                                                crate::image_editor::apply_mosaic(
+                                                    &mut next, from, to,
+                                                );
                                             }
                                         }
                                         session.commit(next);
@@ -17683,6 +17869,16 @@ impl CodeWorkbench {
                                 }),
                             )
                             .child(img(displayed_image).size_full())
+                            .child(
+                                gpui::canvas(
+                                    move |bounds, _, _| {
+                                        edit_canvas_bounds.set(Some(bounds));
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
                             .into_any_element()
                     } else if fit_to_view {
                         img(displayed_image)
@@ -17699,13 +17895,14 @@ impl CodeWorkbench {
             .into_any_element()
     }
 
-    fn save_edited_image(
-        &mut self,
-        path: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(root) = self.local_workspace_root.clone() else {
+    fn save_edited_image(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self
+            .workspace
+            .as_ref()
+            .filter(|w| self.is_local_authority && w.root.is_dir())
+            .map(|w| w.root.clone())
+            .or_else(|| self.local_workspace_root.clone())
+        else {
             return;
         };
         let Some(rgba) = self
@@ -17718,9 +17915,8 @@ impl CodeWorkbench {
         };
         let target = root.join(&path);
         let save_path = path.clone();
-        let runner = cx.background_spawn(async move {
-            rgba.save(&target).map_err(|err| err.to_string())
-        });
+        let runner =
+            cx.background_spawn(async move { rgba.save(&target).map_err(|err| err.to_string()) });
         let task = cx.spawn_in(window, async move |entity: WeakEntity<Self>, cx| {
             let result = runner.await;
             let _ = entity.update_in(cx, |this, window, cx| {
@@ -18057,11 +18253,7 @@ impl CodeWorkbench {
                                         .h(px(22.0))
                                         .p_0()
                                         .icon(IconName::Copy)
-                                        .tooltip(locale::text(
-                                            "Copy patch",
-                                            "复制补丁",
-                                            "複製補丁",
-                                        ))
+                                        .tooltip(locale::text("Copy patch", "复制补丁", "複製補丁"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 copy_patch_text.clone(),
@@ -19092,9 +19284,8 @@ impl Render for PreviewWindowHost {
                 });
             }))
             .on_action(cx.listener(|this, _: &FormatActiveFile, window, cx| {
-                this.workbench.update(cx, |workbench, cx| {
-                    workbench.format_active_file(window, cx)
-                });
+                this.workbench
+                    .update(cx, |workbench, cx| workbench.format_active_file(window, cx));
             }))
             .on_action(cx.listener(|this, _: &ZoomEditorIn, _, cx| {
                 this.workbench
@@ -19155,8 +19346,9 @@ pub struct CodeRightRail {
     file_clipboard: Option<FileClipboardEntry>,
     file_context_target: Option<(EntityId, String)>,
     file_context_pending_target: Option<FileContextMenuTarget>,
-    file_drag_path: Option<String>,
+    file_drag_paths: BTreeSet<String>,
     file_drop_target_path: Option<String>,
+    external_drop_target_path: Option<String>,
     file_drag_expand_task: Option<Task<()>>,
     file_drag_expand_path: Option<String>,
     selected_open_tool_id: Option<String>,
@@ -19444,8 +19636,9 @@ impl CodeRightRail {
             file_clipboard: None,
             file_context_target: None,
             file_context_pending_target: None,
-            file_drag_path: None,
+            file_drag_paths: BTreeSet::new(),
             file_drop_target_path: None,
+            external_drop_target_path: None,
             file_drag_expand_task: None,
             file_drag_expand_path: None,
             selected_open_tool_id: None,
@@ -19756,8 +19949,10 @@ impl CodeRightRail {
         };
         let mode = self.file_search_mode;
         let options = self.file_search_options;
-        let include_globs = parse_search_glob_list(&self.file_search_include_input.read(cx).value());
-        let exclude_globs = parse_search_glob_list(&self.file_search_exclude_input.read(cx).value());
+        let include_globs =
+            parse_search_glob_list(&self.file_search_include_input.read(cx).value());
+        let exclude_globs =
+            parse_search_glob_list(&self.file_search_exclude_input.read(cx).value());
         let request = FileSearchRequest {
             workspace_id: workspace.id,
             query,
@@ -19851,24 +20046,28 @@ impl CodeRightRail {
                         format!("将在 {file_count} 个文件中替换 {match_count} 处匹配项，是否继续？")
                     }
                     locale::ResolvedLocale::ZhTw => {
-                        format!("將在 {file_count} 個檔案中取代 {match_count} 處相符項目，是否繼續？")
+                        format!(
+                            "將在 {file_count} 個檔案中取代 {match_count} 處相符項目，是否繼續？"
+                        )
                     }
-                    _ => format!(
-                        "Replace {match_count} occurrences across {file_count} files?"
-                    ),
+                    _ => format!("Replace {match_count} occurrences across {file_count} files?"),
                 })
                 .footer(
                     DialogFooter::new()
-                        .child(DialogClose::new().child(
-                            Button::new("cancel-workspace-replace")
-                                .secondary()
-                                .label(locale::text("Cancel", "取消", "取消")),
-                        ))
-                        .child(DialogAction::new().child(
-                            Button::new("confirm-workspace-replace")
-                                .danger()
-                                .label(locale::text("Replace All", "全部替换", "全部取代")),
-                        )),
+                        .child(
+                            DialogClose::new().child(
+                                Button::new("cancel-workspace-replace")
+                                    .secondary()
+                                    .label(locale::text("Cancel", "取消", "取消")),
+                            ),
+                        )
+                        .child(
+                            DialogAction::new().child(
+                                Button::new("confirm-workspace-replace")
+                                    .danger()
+                                    .label(locale::text("Replace All", "全部替换", "全部取代")),
+                            ),
+                        ),
                 )
                 .on_ok(move |_, _, cx| {
                     let _ = view.update(cx, |this, cx| {
@@ -19957,7 +20156,9 @@ impl CodeRightRail {
                     Ok(Ok((updated_files, total))) => {
                         let file_count = updated_files.len();
                         this.update_workbench(cx, |workbench, cx| {
-                            if let Some(generation) = workbench.workspace.as_ref().map(|w| w.generation) {
+                            if let Some(generation) =
+                                workbench.workspace.as_ref().map(|w| w.generation)
+                            {
                                 for path in &updated_files {
                                     if workbench.editors.buffers.contains_key(path) {
                                         workbench.read_watched_file(path.clone(), generation, cx);
@@ -20269,6 +20470,13 @@ impl CodeRightRail {
                     }
                     return;
                 }
+                "a" => {
+                    self.update_workbench(cx, |workbench, cx| {
+                        workbench.select_all_visible_file_tree_rows(cx);
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
                 "d" => {
                     let paths = self.selected_file_tree_paths(cx);
                     if !paths.is_empty() {
@@ -20392,11 +20600,7 @@ impl CodeRightRail {
                         self.update_workbench(cx, |workbench, cx| {
                             workbench.toggle_directory_chain(chain, cx);
                         });
-                    } else if let Some(parent) = self
-                        .workbench
-                        .read(cx)
-                        .file_tree
-                        .parent_of(&path)
+                    } else if let Some(parent) = self.workbench.read(cx).file_tree.parent_of(&path)
                     {
                         self.update_workbench(cx, |workbench, cx| {
                             workbench.select_file_tree_row(parent.clone(), false, false, cx);
@@ -20475,15 +20679,23 @@ impl CodeRightRail {
                 }
                 return;
             }
-            "escape" if !self.file_typeahead.is_empty() => {
-                self.file_typeahead.clear();
-                self.file_typeahead_at = None;
+            "escape" => {
+                if !self.file_typeahead.is_empty() {
+                    self.file_typeahead.clear();
+                    self.file_typeahead_at = None;
+                } else if self.projection.files.selected_paths.len() > 1 {
+                    self.update_workbench(cx, |workbench, cx| {
+                        workbench.collapse_file_tree_multi_selection(cx);
+                    });
+                } else {
+                    return;
+                }
             }
             "backspace" => {
                 if !self.file_typeahead.is_empty() {
                     self.file_typeahead.pop();
-                    self.file_typeahead_at = (!self.file_typeahead.is_empty())
-                        .then_some(std::time::Instant::now());
+                    self.file_typeahead_at =
+                        (!self.file_typeahead.is_empty()).then_some(std::time::Instant::now());
                     if !self.file_typeahead.is_empty() {
                         let query = self.file_typeahead.clone();
                         self.update_workbench(cx, |workbench, cx| {
@@ -20507,10 +20719,9 @@ impl CodeRightRail {
                     return;
                 }
                 let now = std::time::Instant::now();
-                if self
-                    .file_typeahead_at
-                    .is_some_and(|at| now.saturating_duration_since(at) > Duration::from_millis(800))
-                {
+                if self.file_typeahead_at.is_some_and(|at| {
+                    now.saturating_duration_since(at) > Duration::from_millis(800)
+                }) {
                     self.file_typeahead.clear();
                 }
                 self.file_typeahead_at = Some(now);
@@ -20660,7 +20871,7 @@ impl CodeRightRail {
                                 .label(locale::text("Cancel", "取消", "取消")),
                         ))
                         .when(can_trash, |footer| {
-                            footer.child(DialogClose::new().child(
+                            footer.child(
                                 Button::new("confirm-file-delete-permanent")
                                     .outline()
                                     .label(locale::text(
@@ -20668,12 +20879,13 @@ impl CodeRightRail {
                                         "永久删除",
                                         "永久刪除",
                                     ))
-                                    .on_click(move |_, _, cx| {
+                                    .on_click(move |_, window, cx| {
                                         let _ = workbench_perm.update(cx, |workbench, cx| {
                                             workbench.delete_paths(paths_perm.clone(), cx);
                                         });
+                                        window.close_dialog(cx);
                                     }),
-                            ))
+                            )
                         })
                         .child(DialogAction::new().child(
                             Button::new("confirm-file-delete")
@@ -20852,44 +21064,20 @@ impl CodeRightRail {
         cx.notify();
     }
 
-    fn begin_file_drag(&mut self, path: String, cx: &mut Context<Self>) {
-        self.file_drag_path = Some(path);
+    fn begin_file_drag(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        self.file_drag_paths = paths.into_iter().filter(|p| !p.is_empty()).collect();
         self.file_drop_target_path = None;
+        self.external_drop_target_path = None;
         self.file_drag_expand_task = None;
         self.file_drag_expand_path = None;
         cx.notify();
     }
 
-    fn update_file_drop_target(
-        &mut self,
-        drag: &FileRowDrag,
-        target_directory: String,
-        cx: &mut Context<Self>,
-    ) {
-        let sources: Vec<&str> = if drag.paths.is_empty() {
-            vec![drag.path.as_str()]
-        } else {
-            drag.paths.iter().map(String::as_str).collect()
-        };
-        let valid = sources.iter().all(|src| {
-            let name = src.rsplit('/').next().unwrap_or(src);
-            let destination = join_relative_path(&target_directory, name);
-            *src != target_directory
-                && destination != *src
-                && !path_is_equal_or_descendant(&target_directory, src)
-        });
-        let next = valid.then_some(target_directory.clone());
-        if self.file_drop_target_path != next {
-            self.file_drop_target_path = next;
-            cx.notify();
-        }
-        if valid
-            && !target_directory.is_empty()
-            && !self.projection.files.is_expanded(&target_directory)
-        {
-            if self.file_drag_expand_path.as_deref() != Some(target_directory.as_str()) {
-                self.file_drag_expand_path = Some(target_directory.clone());
-                let expand_path = target_directory;
+    fn schedule_drag_expand_directory(&mut self, target_directory: &str, cx: &mut Context<Self>) {
+        if !target_directory.is_empty() && !self.projection.files.is_expanded(target_directory) {
+            if self.file_drag_expand_path.as_deref() != Some(target_directory) {
+                self.file_drag_expand_path = Some(target_directory.to_string());
+                let expand_path = target_directory.to_string();
                 self.file_drag_expand_task =
                     Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
                         cx.background_executor()
@@ -20915,29 +21103,90 @@ impl CodeRightRail {
         }
     }
 
+    fn update_file_drop_target(
+        &mut self,
+        drag: &FileRowDrag,
+        target_directory: String,
+        cx: &mut Context<Self>,
+    ) {
+        let sources: Vec<&str> = if drag.paths.is_empty() {
+            vec![drag.path.as_str()]
+        } else {
+            drag.paths.iter().map(String::as_str).collect()
+        };
+        let valid = sources.iter().any(|src| {
+            let name = src.rsplit('/').next().unwrap_or(src);
+            let destination = join_relative_path(&target_directory, name);
+            *src != target_directory
+                && destination != *src
+                && !path_is_equal_or_descendant(&target_directory, src)
+        });
+        let next = valid.then_some(target_directory.clone());
+        if self.file_drop_target_path != next || self.external_drop_target_path.is_some() {
+            self.file_drop_target_path = next;
+            self.external_drop_target_path = None;
+            cx.notify();
+        }
+        if valid {
+            self.schedule_drag_expand_directory(&target_directory, cx);
+        } else if self.file_drag_expand_path.is_some() {
+            self.file_drag_expand_path = None;
+            self.file_drag_expand_task = None;
+        }
+    }
+
+    fn update_external_drop_target(&mut self, target_directory: String, cx: &mut Context<Self>) {
+        let next = Some(target_directory.clone());
+        if self.external_drop_target_path != next || self.file_drop_target_path.is_some() {
+            self.external_drop_target_path = next;
+            self.file_drop_target_path = None;
+            cx.notify();
+        }
+        self.schedule_drag_expand_directory(&target_directory, cx);
+    }
+
+    fn clear_file_drop_target(&mut self, cx: &mut Context<Self>) {
+        self.file_drag_expand_task = None;
+        self.file_drag_expand_path = None;
+        if self.file_drop_target_path.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn clear_external_drop_target(&mut self, cx: &mut Context<Self>) {
+        self.file_drag_expand_task = None;
+        self.file_drag_expand_path = None;
+        if self.external_drop_target_path.take().is_some() {
+            cx.notify();
+        }
+    }
+
     fn finish_file_drag(&mut self, cx: &mut Context<Self>) {
         self.file_drag_expand_task = None;
         self.file_drag_expand_path = None;
-        let changed =
-            self.file_drag_path.take().is_some() || self.file_drop_target_path.take().is_some();
+        let had_drag = !self.file_drag_paths.is_empty();
+        self.file_drag_paths.clear();
+        let changed = had_drag
+            || self.file_drop_target_path.take().is_some()
+            || self.external_drop_target_path.take().is_some();
         if changed {
             cx.notify();
         }
     }
 
-    fn auto_scroll_file_tree(
+    fn auto_scroll_file_tree_at(
         &mut self,
-        event: &DragMoveEvent<FileRowDrag>,
-        _: &mut Window,
+        bounds: Bounds<Pixels>,
+        position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        if !event.bounds.contains(&event.event.position) {
+        if !bounds.contains(&position) {
             return;
         }
         let edge = px(40.0);
-        let delta = if event.event.position.y < event.bounds.top() + edge {
+        let delta = if position.y < bounds.top() + edge {
             px(12.0)
-        } else if event.event.position.y > event.bounds.bottom() - edge {
+        } else if position.y > bounds.bottom() - edge {
             px(-12.0)
         } else {
             return;
@@ -20983,20 +21232,18 @@ impl CodeRightRail {
             })
             .detach();
         let is_root = target.path.is_empty();
-        let effective_paths: Vec<String> = if !is_root
-            && selected_paths.contains(&target.path)
-            && selected_paths.len() > 1
-        {
-            selected_paths
-                .iter()
-                .filter(|p| !p.is_empty())
-                .cloned()
-                .collect()
-        } else if !is_root {
-            vec![target.path.clone()]
-        } else {
-            Vec::new()
-        };
+        let effective_paths: Vec<String> =
+            if !is_root && selected_paths.contains(&target.path) && selected_paths.len() > 1 {
+                selected_paths
+                    .iter()
+                    .filter(|p| !p.is_empty())
+                    .cloned()
+                    .collect()
+            } else if !is_root {
+                vec![target.path.clone()]
+            } else {
+                Vec::new()
+            };
         let multi_count = effective_paths.len();
         let editor_available = file_can_open_in_editor(&target.path, target.kind);
         let tools = available_external_tools();
@@ -21031,6 +21278,34 @@ impl CodeRightRail {
         let mention_paths = effective_paths;
         let relative_path = target.path.clone();
         let file_name = target.name.clone();
+        let cut_label: SharedString = if multi_count > 1 {
+            format!("{} ({multi_count})", locale::text("Cut", "剪切", "剪下")).into()
+        } else {
+            locale::text("Cut", "剪切", "剪下").into()
+        };
+        let copy_label: SharedString = if multi_count > 1 {
+            format!("{} ({multi_count})", locale::text("Copy", "复制", "複製")).into()
+        } else {
+            locale::text("Copy", "复制", "複製").into()
+        };
+        let duplicate_label: SharedString = if multi_count > 1 {
+            format!(
+                "{} ({multi_count})",
+                locale::text("Duplicate", "创建副本", "建立副本")
+            )
+            .into()
+        } else {
+            locale::text("Duplicate", "创建副本", "建立副本").into()
+        };
+        let mention_label: SharedString = if multi_count > 1 {
+            format!(
+                "{} ({multi_count})",
+                locale::text("Mention in Chat", "在对话中引用", "在對話中引用")
+            )
+            .into()
+        } else {
+            locale::text("Mention in Chat", "在对话中引用", "在對話中引用").into()
+        };
         let delete_label: SharedString = if multi_count > 1 {
             match locale::current_locale() {
                 locale::ResolvedLocale::ZhCn => format!("删除 ({multi_count})").into(),
@@ -21065,7 +21340,7 @@ impl CodeRightRail {
             )
             .separator()
             .item(
-                PopupMenuItem::new(locale::text("Cut", "剪切", "剪下"))
+                PopupMenuItem::new(cut_label)
                     .icon(Icon::default().path("icons/vibex/scissors.svg"))
                     .disabled(is_root || mutation_pending)
                     .on_click(move |_, _, cx| {
@@ -21081,7 +21356,7 @@ impl CodeRightRail {
                     }),
             )
             .item(
-                PopupMenuItem::new(locale::text("Copy", "复制", "複製"))
+                PopupMenuItem::new(copy_label)
                     .icon(IconName::Copy)
                     .disabled(is_root)
                     .on_click(move |_, _, cx| {
@@ -21139,7 +21414,7 @@ impl CodeRightRail {
             .separator()
             .item(
                 PopupMenuItem::new(locale::text("Rename", "重命名", "重新命名"))
-                    .disabled(is_root || mutation_pending)
+                    .disabled(is_root || mutation_pending || multi_count > 1)
                     .on_click(move |_, window, cx| {
                         let source = rename_source.clone();
                         let _ = rename_view.update(cx, |this, cx| {
@@ -21167,14 +21442,13 @@ impl CodeRightRail {
             )
             .separator()
             .item(
-                PopupMenuItem::new(locale::text("Duplicate", "创建副本", "建立副本"))
+                PopupMenuItem::new(duplicate_label)
                     .icon(Icon::default().path("icons/vibex/files.svg"))
                     .disabled(is_root || mutation_pending)
                     .on_click(move |_, _, cx| {
                         let paths = duplicate_paths.clone();
-                        let _ = duplicate_controller.update(cx, |workbench, cx| {
-                            workbench.duplicate_paths(paths, cx)
-                        });
+                        let _ = duplicate_controller
+                            .update(cx, |workbench, cx| workbench.duplicate_paths(paths, cx));
                     }),
             )
             .item(
@@ -21192,25 +21466,21 @@ impl CodeRightRail {
                 }),
             )
             .item(
-                PopupMenuItem::new(locale::text(
-                    "Mention in Chat",
-                    "在对话中引用",
-                    "在對話中引用",
-                ))
-                .icon(Icon::default().path("icons/vibex/message-square.svg"))
-                .disabled(is_root)
-                .on_click(move |_, _, cx| {
-                    let mention = mention_paths
-                        .iter()
-                        .map(|p| format!("@{p}"))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    if !mention.is_empty() {
-                        let _ = mention_controller.update(cx, |workbench, cx| {
-                            workbench.emit_composer_reference(mention, true, cx)
-                        });
-                    }
-                }),
+                PopupMenuItem::new(mention_label)
+                    .icon(Icon::default().path("icons/vibex/message-square.svg"))
+                    .disabled(is_root)
+                    .on_click(move |_, _, cx| {
+                        let mention = mention_paths
+                            .iter()
+                            .map(|p| format!("@{p}"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if !mention.is_empty() {
+                            let _ = mention_controller.update(cx, |workbench, cx| {
+                                workbench.emit_composer_reference(mention, true, cx)
+                            });
+                        }
+                    }),
             )
             .separator();
 
@@ -21386,8 +21656,18 @@ impl CodeRightRail {
         let query_present = !self.file_search_input.read(cx).value().is_empty();
         let mode = self.file_search_mode;
         let options = self.file_search_options;
-        let include_present = !self.file_search_include_input.read(cx).value().trim().is_empty();
-        let exclude_present = !self.file_search_exclude_input.read(cx).value().trim().is_empty();
+        let include_present = !self
+            .file_search_include_input
+            .read(cx)
+            .value()
+            .trim()
+            .is_empty();
+        let exclude_present = !self
+            .file_search_exclude_input
+            .read(cx)
+            .value()
+            .trim()
+            .is_empty();
         let has_filters = self.file_search_path_prefix.is_some()
             || include_present
             || exclude_present
@@ -21521,41 +21801,32 @@ impl CodeRightRail {
             )
             .when_some(self.file_search_path_prefix.clone(), |this, prefix| {
                 this.child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .min_w_0()
-                                .max_w_full()
-                                .items_center()
-                                .gap_1()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(cx.theme().primary.opacity(0.12))
-                                .text_xs()
-                                .text_color(cx.theme().primary)
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(format!("in: {prefix}")),
-                                )
-                                .child(
-                                    Button::new("clear-file-search-prefix")
-                                        .xsmall()
-                                        .ghost()
-                                        .compact()
-                                        .icon(IconName::Close)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.file_search_path_prefix = None;
-                                            this.schedule_file_search(cx);
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
+                    h_flex().w_full().items_center().gap_1().child(
+                        h_flex()
+                            .min_w_0()
+                            .max_w_full()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(cx.theme().primary.opacity(0.12))
+                            .text_xs()
+                            .text_color(cx.theme().primary)
+                            .child(div().min_w_0().truncate().child(format!("in: {prefix}")))
+                            .child(
+                                Button::new("clear-file-search-prefix")
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.file_search_path_prefix = None;
+                                        this.schedule_file_search(cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
                 )
             })
             .when(drawer_open, |this| {
@@ -21594,27 +21865,23 @@ impl CodeRightRail {
                         .child(Input::new(&self.file_search_include_input).small())
                         .child(Input::new(&self.file_search_exclude_input).small())
                         .child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    Button::new("file-search-include-ignored")
-                                        .xsmall()
-                                        .ghost()
-                                        .selected(options.include_ignored)
-                                        .label(locale::text(
-                                            "Include gitignored",
-                                            "包含忽略文件",
-                                            "包含忽略檔案",
-                                        ))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.toggle_file_search_option(
-                                                FileSearchOption::IncludeIgnored,
-                                                cx,
-                                            )
-                                        })),
-                                ),
+                            h_flex().w_full().items_center().justify_between().child(
+                                Button::new("file-search-include-ignored")
+                                    .xsmall()
+                                    .ghost()
+                                    .selected(options.include_ignored)
+                                    .label(locale::text(
+                                        "Include gitignored",
+                                        "包含忽略文件",
+                                        "包含忽略檔案",
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_file_search_option(
+                                            FileSearchOption::IncludeIgnored,
+                                            cx,
+                                        )
+                                    })),
+                            ),
                         ),
                 )
             })
@@ -22046,29 +22313,69 @@ impl CodeRightRail {
         let typeahead = self.file_typeahead.clone();
         let workspace_root = self.projection.files.workspace_root.clone();
         let selected_paths = self.projection.files.selected_paths.clone();
+        let selected_count = selected_paths.len();
         let is_local_authority = self.projection.files.is_local_authority;
         let root_name = self.projection.files.root_name.clone();
         let scroll = self.projection.files.scroll.clone();
         let file_scrollbar_handle = scroll.0.borrow().base_handle.clone();
-        let clipboard_available = self.file_clipboard.is_some();
         let root_controller = self.workbench.downgrade();
+        let clear_select_controller = self.workbench.downgrade();
+        let delete_selected_view = cx.weak_entity();
+        let delete_selected_paths: Vec<String> = selected_paths
+            .iter()
+            .filter(|p| !p.is_empty())
+            .cloned()
+            .collect();
+        let root_drop_view = cx.weak_entity();
+        let root_drop_controller = self.workbench.downgrade();
+        let external_drop_view = cx.weak_entity();
         let external_drop_controller = self.workbench.downgrade();
-        let external_drop_target = self
-            .projection
-            .files
-            .selected_directory_path
-            .clone()
-            .unwrap_or_default();
+        let has_active_drag = cx.has_active_drag();
+        let active_internal_drop = has_active_drag
+            .then(|| self.file_drop_target_path.clone())
+            .flatten();
+        let active_external_drop = has_active_drag
+            .then(|| self.external_drop_target_path.clone())
+            .flatten();
+        let root_drop_active = active_internal_drop.as_deref() == Some("")
+            || active_external_drop.as_deref() == Some("");
+        let drop_hint_pill: Option<SharedString> = if let Some(target) = active_external_drop {
+            let dest = if target.is_empty() {
+                locale::text("workspace root", "工作区根目录", "工作區根目錄").to_string()
+            } else {
+                target
+            };
+            Some(
+                match locale::current_locale() {
+                    locale::ResolvedLocale::ZhCn => format!("松开以导入到 {dest}"),
+                    locale::ResolvedLocale::ZhTw => format!("放開以匯入至 {dest}"),
+                    _ => format!("Drop to import into {dest}"),
+                }
+                .into(),
+            )
+        } else if let Some(target) = active_internal_drop {
+            let dest = if target.is_empty() {
+                locale::text("workspace root", "工作区根目录", "工作區根目錄").to_string()
+            } else {
+                target
+            };
+            Some(
+                match locale::current_locale() {
+                    locale::ResolvedLocale::ZhCn => format!("移动到 {dest}"),
+                    locale::ResolvedLocale::ZhTw => format!("移動至 {dest}"),
+                    _ => format!("Move to {dest}"),
+                }
+                .into(),
+            )
+        } else {
+            None
+        };
         let search_active = !self.file_search_input.read(cx).value().trim().is_empty();
         let file_list_body = if item_count == 0 && loading {
             skeleton_file_tree(cx)
         } else if item_count == 0 {
             rail_empty(
-                locale::text(
-                    "No workspace files",
-                    "工作区中没有文件",
-                    "工作區中沒有檔案",
-                ),
+                locale::text("No workspace files", "工作区中没有文件", "工作區中沒有檔案"),
                 cx,
             )
         } else {
@@ -22076,19 +22383,15 @@ impl CodeRightRail {
                 "code-workbench-file-rows",
                 item_count,
                 cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                    let range = bounded_uniform_range(
-                        range,
-                        item_count,
-                        CODE_WORKBENCH_MAX_EAGER_ROWS,
-                    );
+                    let range =
+                        bounded_uniform_range(range, item_count, CODE_WORKBENCH_MAX_EAGER_ROWS);
                     range
                         .filter_map(|index| {
                             if create_insertion
                                 .is_some_and(|(insert_index, _)| index == insert_index)
                             {
-                                let depth = create_insertion
-                                    .map(|(_, depth)| depth)
-                                    .unwrap_or_default();
+                                let depth =
+                                    create_insertion.map(|(_, depth)| depth).unwrap_or_default();
                                 return Some(this.render_inline_file_row(depth, None, cx));
                             }
                             let row_index = if create_insertion
@@ -22120,6 +22423,77 @@ impl CodeRightRail {
             .min_h_0()
             .bg(rail_surface(cx).opacity(0.75))
             .child(self.render_file_search_controls(cx))
+            .when(!search_active && selected_count > 1, |this| {
+                let summary: SharedString = match locale::current_locale() {
+                    locale::ResolvedLocale::ZhCn => format!("已选 {selected_count} 项").into(),
+                    locale::ResolvedLocale::ZhTw => format!("已選 {selected_count} 項").into(),
+                    _ => format!("{selected_count} selected").into(),
+                };
+                this.child(
+                    h_flex()
+                        .id("file-tree-multi-select-bar")
+                        .flex_none()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .px_2p5()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(cx.theme().border.opacity(0.55))
+                        .bg(cx.theme().primary.opacity(0.08))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().primary)
+                                .child(summary),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("file-tree-multi-delete")
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .icon(
+                                            Icon::empty()
+                                                .path("icons/vibex/trash-2.svg")
+                                                .size(px(13.0)),
+                                        )
+                                        .tooltip(locale::text(
+                                            "Delete selected",
+                                            "删除选中项",
+                                            "刪除選取項目",
+                                        ))
+                                        .disabled(mutation_pending)
+                                        .on_click(move |_, window, cx| {
+                                            let paths = delete_selected_paths.clone();
+                                            let _ = delete_selected_view.update(cx, |this, cx| {
+                                                this.confirm_delete_paths(paths, false, window, cx);
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("file-tree-multi-clear")
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .label(locale::text("Clear", "取消选择", "取消選取"))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = clear_select_controller.update(
+                                                cx,
+                                                |workbench, cx| {
+                                                    workbench
+                                                        .collapse_file_tree_multi_selection(cx);
+                                                },
+                                            );
+                                        }),
+                                ),
+                        ),
+                )
+            })
             .child(if search_active {
                 self.render_file_search_results(cx)
             } else {
@@ -22132,6 +22506,15 @@ impl CodeRightRail {
                     .flex_1()
                     .min_h_0()
                     .py_1()
+                    .border_1()
+                    .border_color(if root_drop_active {
+                        cx.theme().primary.opacity(0.55)
+                    } else {
+                        cx.theme().transparent
+                    })
+                    .when(root_drop_active, |this| {
+                        this.bg(cx.theme().primary.opacity(0.04))
+                    })
                     .focusable()
                     .tab_index(0)
                     .track_focus(&self.file_tree_focus)
@@ -22142,23 +22525,128 @@ impl CodeRightRail {
                         cx.propagate();
                     }))
                     .on_key_down(cx.listener(Self::on_file_tree_key_down))
-                    .on_drag_move(cx.listener(Self::auto_scroll_file_tree))
+                    .on_drag_move(cx.listener(
+                        move |this, event: &DragMoveEvent<FileRowDrag>, _, cx| {
+                            if !event.bounds.contains(&event.event.position) {
+                                this.clear_file_drop_target(cx);
+                                return;
+                            }
+                            this.auto_scroll_file_tree_at(event.bounds, event.event.position, cx);
+                            let scroll_y = this
+                                .workbench
+                                .read(cx)
+                                .file_scroll
+                                .0
+                                .borrow()
+                                .base_handle
+                                .offset()
+                                .y;
+                            let rows_bottom = event.bounds.origin.y
+                                + px(4.0)
+                                + px(item_count as f32 * FILE_ROW_HEIGHT)
+                                + scroll_y;
+                            if item_count == 0 || event.event.position.y >= rows_bottom {
+                                let drag = event.drag(cx).clone();
+                                this.update_file_drop_target(&drag, String::new(), cx);
+                            }
+                        },
+                    ))
+                    .on_drop(move |drag: &FileRowDrag, _, cx| {
+                        let target_dir = root_drop_view
+                            .update(cx, |this, cx| {
+                                let target = this.file_drop_target_path.clone().unwrap_or_default();
+                                this.finish_file_drag(cx);
+                                target
+                            })
+                            .unwrap_or_default();
+                        let sources = if drag.paths.is_empty() {
+                            vec![drag.path.clone()]
+                        } else {
+                            drag.paths.clone()
+                        };
+                        let _ = root_drop_controller.update(cx, |workbench, cx| {
+                            workbench.move_paths_to_dir(sources, target_dir, cx);
+                        });
+                    })
                     .when(is_local_authority, |this| {
-                        this.on_drop(move |paths: &ExternalPaths, _, cx| {
+                        this.drag_over::<ExternalPaths>(|style, _, _, cx| {
+                            style.border_color(cx.theme().primary.opacity(0.55))
+                        })
+                        .on_drag_move(cx.listener(
+                            move |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                                if !event.bounds.contains(&event.event.position) {
+                                    this.clear_external_drop_target(cx);
+                                    return;
+                                }
+                                this.auto_scroll_file_tree_at(
+                                    event.bounds,
+                                    event.event.position,
+                                    cx,
+                                );
+                                let scroll_y = this
+                                    .workbench
+                                    .read(cx)
+                                    .file_scroll
+                                    .0
+                                    .borrow()
+                                    .base_handle
+                                    .offset()
+                                    .y;
+                                let rows_bottom = event.bounds.origin.y
+                                    + px(4.0)
+                                    + px(item_count as f32 * FILE_ROW_HEIGHT)
+                                    + scroll_y;
+                                if item_count == 0 || event.event.position.y >= rows_bottom {
+                                    this.update_external_drop_target(String::new(), cx);
+                                }
+                            },
+                        ))
+                        .on_drop(move |paths: &ExternalPaths, _, cx| {
+                            let target_dir = external_drop_view
+                                .update(cx, |this, cx| {
+                                    let target =
+                                        this.external_drop_target_path.clone().unwrap_or_default();
+                                    this.finish_file_drag(cx);
+                                    target
+                                })
+                                .unwrap_or_default();
                             let external: Vec<PathBuf> = paths.paths().to_vec();
                             if external.is_empty() {
                                 return;
                             }
                             let _ = external_drop_controller.update(cx, |workbench, cx| {
-                                workbench.import_external_paths(
-                                    external,
-                                    external_drop_target.clone(),
-                                    cx,
-                                );
+                                workbench.import_external_paths(external, target_dir, cx);
                             });
                         })
                     })
                     .child(file_list_body)
+                    .when_some(drop_hint_pill, |this, label| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .bottom_2()
+                                .left_2()
+                                .right_2()
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .max_w_full()
+                                        .truncate()
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(cx.theme().radius_lg)
+                                        .border_1()
+                                        .border_color(cx.theme().primary.opacity(0.55))
+                                        .bg(cx.theme().popover)
+                                        .shadow_sm()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(cx.theme().primary)
+                                        .child(label),
+                                ),
+                        )
+                    })
                     .when(!typeahead.is_empty(), |this| {
                         let label = match locale::current_locale() {
                             locale::ResolvedLocale::En => format!("Matching \"{typeahead}\""),
@@ -22194,25 +22682,34 @@ impl CodeRightRail {
                         )
                     })
                     .context_menu(move |menu, window, cx| {
-                        let target = blank_context_view
-                            .update(cx, |this, _| this.file_context_pending_target.take())
-                            .ok()
-                            .flatten()
-                            .unwrap_or_else(|| FileContextMenuTarget {
-                                path: String::new(),
-                                name: root_name.clone(),
-                                kind: FileEntryKind::Directory,
-                                target_directory: String::new(),
-                                directory_error: false,
-                            });
+                        let (target, live_selected_paths, live_clipboard, live_mutation_pending) =
+                            blank_context_view
+                                .update(cx, |this, _| {
+                                    (
+                                        this.file_context_pending_target.take(),
+                                        this.projection.files.selected_paths.clone(),
+                                        this.file_clipboard.is_some(),
+                                        this.projection.files.mutation_pending,
+                                    )
+                                })
+                                .unwrap_or_else(|_| {
+                                    (None, selected_paths.clone(), false, mutation_pending)
+                                });
+                        let target = target.unwrap_or_else(|| FileContextMenuTarget {
+                            path: String::new(),
+                            name: root_name.clone(),
+                            kind: FileEntryKind::Directory,
+                            target_directory: String::new(),
+                            directory_error: false,
+                        });
                         Self::build_file_context_menu(
                             menu,
                             target,
                             workspace_root.clone(),
-                            selected_paths.clone(),
+                            live_selected_paths,
                             is_local_authority,
-                            clipboard_available,
-                            mutation_pending,
+                            live_clipboard,
+                            live_mutation_pending,
                             blank_context_view.clone(),
                             root_controller.clone(),
                             window,
@@ -22341,20 +22838,27 @@ impl CodeRightRail {
                 _ => None,
             });
         let row_rename_active = rename_source.is_some();
-        let context_active = self
+        let context_target_path = self
             .file_context_target
             .as_ref()
-            .is_some_and(|(_, target)| path_chain.contains(target));
-        let multi_selected = !is_root
-            && self.projection.files.selected_paths.contains(&path);
+            .map(|(_, target)| target.as_str());
+        let context_active = context_target_path
+            .is_some_and(|target| path_chain.iter().any(|candidate| candidate == target));
+        let context_preserves_multi = context_target_path.is_some_and(|target| {
+            !target.is_empty()
+                && self.projection.files.selected_paths.len() > 1
+                && self.projection.files.selected_paths.contains(target)
+        });
+        let multi_selected = !is_root && self.projection.files.selected_paths.contains(&path);
         let selected = if self.file_context_target.is_some() {
-            context_active
+            context_active || (context_preserves_multi && multi_selected)
         } else {
             row.selected || multi_selected
         };
         if row_rename_active && !is_directory {
             return self.render_inline_file_row(row.depth, Some(row.icon.kind), cx);
         }
+        let is_local_authority = self.projection.files.is_local_authority;
         let directory_loading = row.load_state == FileTreeLoadState::Loading;
         let directory_error = matches!(row.load_state, FileTreeLoadState::Error { .. });
         let typeahead = self.file_typeahead.clone();
@@ -22369,8 +22873,7 @@ impl CodeRightRail {
             .map(|git| git.signal.short_label());
         let is_cut = !is_root
             && self.file_clipboard.as_ref().is_some_and(|clipboard| {
-                clipboard.operation == FileClipboardOperation::Cut
-                    && clipboard.contains_path(&path)
+                clipboard.operation == FileClipboardOperation::Cut && clipboard.contains_path(&path)
             });
         let tooltip_text = {
             let mut parts = Vec::new();
@@ -22379,9 +22882,7 @@ impl CodeRightRail {
             } else {
                 path.clone()
             });
-            if !is_directory
-                && let Some(size) = row.size_bytes
-            {
+            if !is_directory && let Some(size) = row.size_bytes {
                 parts.push(format_editor_bytes(size));
             }
             if let Some(modified_ms) = row.modified_at_ms
@@ -22396,6 +22897,7 @@ impl CodeRightRail {
         let click_controller = controller.clone();
         let keyboard_controller = controller.clone();
         let drop_controller = controller.clone();
+        let external_row_drop_controller = controller.clone();
         let focus = self.file_tree_focus.clone();
         let click_path = path.clone();
         let click_chain = path_chain.clone();
@@ -22411,10 +22913,11 @@ impl CodeRightRail {
         } else {
             path.clone()
         };
-        let drag_paths: Vec<String> = if !is_root
-            && self.projection.files.selected_paths.contains(&drag_path)
+        let drag_in_multi = !is_root
             && self.projection.files.selected_paths.len() > 1
-        {
+            && (self.projection.files.selected_paths.contains(&path)
+                || self.projection.files.selected_paths.contains(&drag_path));
+        let drag_paths: Vec<String> = if drag_in_multi {
             self.projection
                 .files
                 .selected_paths
@@ -22436,15 +22939,19 @@ impl CodeRightRail {
             name: drag_name.into(),
             kind: row_kind,
         };
-        let active_drag_path = cx
-            .has_active_drag()
-            .then(|| self.file_drag_path.clone())
+        let has_active_drag = cx.has_active_drag();
+        let active_drop_target = has_active_drag
+            .then(|| {
+                self.file_drop_target_path
+                    .clone()
+                    .or_else(|| self.external_drop_target_path.clone())
+            })
             .flatten();
-        let active_drop_target = cx
-            .has_active_drag()
-            .then(|| self.file_drop_target_path.clone())
-            .flatten();
-        let row_dragging = active_drag_path.as_deref() == Some(drag.path.as_str());
+        let row_dragging = has_active_drag
+            && (self.file_drag_paths.contains(&drag.path)
+                || path_chain
+                    .iter()
+                    .any(|candidate| self.file_drag_paths.contains(candidate)));
         let row_drop_active = is_directory && active_drop_target.as_deref() == Some(path.as_str());
         let row_drop_scope_active = active_drop_target.as_deref().is_some_and(|target| {
             !path_chain.iter().any(|candidate| candidate == target)
@@ -22476,15 +22983,33 @@ impl CodeRightRail {
                 let segment_controller = controller.clone();
                 let segment_keyboard_controller = controller.clone();
                 let segment_drop_controller = controller.clone();
+                let segment_ext_drop_controller = controller.clone();
                 let segment_drag_view = row_view.clone();
                 let segment_drop_view = row_view.clone();
+                let segment_ext_drop_view = row_view.clone();
+                let segment_focus = focus.clone();
                 let segment_keyboard_path = segment.path.clone();
                 let segment_keyboard_chain = path_chain.clone();
                 let segment_drop_path = segment.path.clone();
                 let segment_move_path = segment.path.clone();
+                let segment_ext_move_path = segment.path.clone();
+                let segment_ext_drop_path = segment.path.clone();
+                let segment_drag_paths = if self.projection.files.selected_paths.len() > 1
+                    && self.projection.files.selected_paths.contains(&segment.path)
+                {
+                    self.projection
+                        .files
+                        .selected_paths
+                        .iter()
+                        .filter(|candidate| !candidate.is_empty())
+                        .cloned()
+                        .collect()
+                } else {
+                    vec![segment.path.clone()]
+                };
                 let segment_drag = FileRowDrag {
                     path: segment.path.clone(),
-                    paths: vec![segment.path.clone()],
+                    paths: segment_drag_paths,
                     name: segment.name.clone().into(),
                     kind: FileEntryKind::Directory,
                 };
@@ -22492,7 +23017,8 @@ impl CodeRightRail {
                     || selected_directory.as_deref() == Some(&segment.path),
                     |(_, target)| target == &segment.path,
                 );
-                let segment_dragging = active_drag_path.as_deref() == Some(segment.path.as_str());
+                let segment_dragging =
+                    has_active_drag && self.file_drag_paths.contains(&segment.path);
                 let segment_drop_active =
                     active_drop_target.as_deref() == Some(segment.path.as_str());
                 let segment_id = format!("file-tree-segment:{}", segment.path);
@@ -22524,7 +23050,7 @@ impl CodeRightRail {
                         })
                         .when(segment_dragging, |this| this.opacity(0.55))
                         .when(segment_drop_active, |this| {
-                            this.bg(cx.theme().primary.opacity(0.12))
+                            this.bg(cx.theme().primary.opacity(0.14))
                         })
                         .hover(|style| {
                             style
@@ -22534,12 +23060,20 @@ impl CodeRightRail {
                         })
                         .on_drag(segment_drag, move |drag, _, _, cx| {
                             cx.stop_propagation();
+                            let drag_paths = if drag.paths.is_empty() {
+                                vec![drag.path.clone()]
+                            } else {
+                                drag.paths.clone()
+                            };
                             let _ = segment_drag_view
-                                .update(cx, |this, cx| this.begin_file_drag(drag.path.clone(), cx));
+                                .update(cx, |this, cx| this.begin_file_drag(drag_paths, cx));
                             cx.new(|_| drag.clone())
                         })
                         .on_drag_move(cx.listener(
                             move |this, event: &DragMoveEvent<FileRowDrag>, _, cx| {
+                                if !event.bounds.contains(&event.event.position) {
+                                    return;
+                                }
                                 let drag = event.drag(cx).clone();
                                 this.update_file_drop_target(&drag, segment_move_path.clone(), cx);
                                 cx.stop_propagation();
@@ -22558,13 +23092,60 @@ impl CodeRightRail {
                             });
                             cx.stop_propagation();
                         })
-                        .on_click(move |_, _, cx| {
+                        .when(is_local_authority, |this| {
+                            this.on_drag_move(cx.listener(
+                                move |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                                    if !event.bounds.contains(&event.event.position) {
+                                        return;
+                                    }
+                                    this.update_external_drop_target(
+                                        segment_ext_move_path.clone(),
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                },
+                            ))
+                            .on_drop(
+                                move |paths: &ExternalPaths, _, cx| {
+                                    let _ = segment_ext_drop_view
+                                        .update(cx, |this, cx| this.finish_file_drag(cx));
+                                    let external: Vec<PathBuf> = paths.paths().to_vec();
+                                    if !external.is_empty() {
+                                        let _ = segment_ext_drop_controller.update(
+                                            cx,
+                                            |workbench, cx| {
+                                                workbench.import_external_paths(
+                                                    external,
+                                                    segment_ext_drop_path.clone(),
+                                                    cx,
+                                                );
+                                            },
+                                        );
+                                    }
+                                    cx.stop_propagation();
+                                },
+                            )
+                        })
+                        .on_click(move |event, window, cx| {
+                            segment_focus.focus(window, cx);
+                            let modifiers = event.modifiers();
+                            let extend_range = modifiers.shift;
+                            let toggle_multi = modifiers.platform || modifiers.control;
                             let _ = segment_controller.update(cx, |workbench, cx| {
-                                workbench.select_directory_segment(
-                                    segment_path.clone(),
-                                    segment_chain.clone(),
-                                    cx,
-                                )
+                                if extend_range || toggle_multi {
+                                    workbench.select_file_tree_row(
+                                        segment_path.clone(),
+                                        extend_range,
+                                        toggle_multi,
+                                        cx,
+                                    );
+                                } else {
+                                    workbench.select_directory_segment(
+                                        segment_path.clone(),
+                                        segment_chain.clone(),
+                                        cx,
+                                    );
+                                }
                             });
                             cx.stop_propagation();
                         })
@@ -22618,7 +23199,10 @@ impl CodeRightRail {
         let context_target_directory = drop_directory.clone();
         let row_drag_view = row_view.clone();
         let row_drop_view = row_view.clone();
+        let row_ext_drop_view = row_view;
         let row_move_directory = drop_directory.clone();
+        let row_ext_move_directory = drop_directory.clone();
+        let row_ext_drop_directory = drop_directory.clone();
         let leading_icon = if is_directory && is_expanded {
             Icon::new(IconName::FolderOpen)
                 .small()
@@ -22642,18 +23226,18 @@ impl CodeRightRail {
             .px_2()
             .border_1()
             .border_color(if row_drop_active {
-                cx.theme().primary.opacity(0.40)
+                cx.theme().primary.opacity(0.50)
             } else if selected {
-                cx.theme().primary.opacity(0.25)
+                cx.theme().primary.opacity(0.28)
             } else if typeahead_active {
                 cx.theme().primary.opacity(0.30)
             } else {
                 cx.theme().transparent
             })
             .bg(if row_drop_active {
-                cx.theme().primary.opacity(0.12)
+                cx.theme().primary.opacity(0.14)
             } else if selected {
-                cx.theme().primary.opacity(0.07)
+                cx.theme().primary.opacity(0.08)
             } else if row_drop_scope_active {
                 cx.theme().primary.opacity(0.055)
             } else if typeahead_active {
@@ -22678,7 +23262,7 @@ impl CodeRightRail {
                 },
             )
             .when(is_cut, |this| this.opacity(0.45))
-            .when(!is_cut && row_dragging, |this| this.opacity(0.55))
+            .when(!is_cut && row_dragging, |this| this.opacity(0.50))
             .focusable()
             .tab_index(0)
             .aria_label(row.accessible_name.clone())
@@ -22687,18 +23271,27 @@ impl CodeRightRail {
             .children(file_tree_guides(row.depth, cx))
             .when(!is_root && !row_rename_active, |this| {
                 this.on_drag(drag, move |drag, _, _, cx| {
-                    let _ = row_drag_view
-                        .update(cx, |this, cx| this.begin_file_drag(drag.path.clone(), cx));
+                    let drag_paths = if drag.paths.is_empty() {
+                        vec![drag.path.clone()]
+                    } else {
+                        drag.paths.clone()
+                    };
+                    let _ =
+                        row_drag_view.update(cx, |this, cx| this.begin_file_drag(drag_paths, cx));
                     cx.new(|_| drag.clone())
                 })
             })
             .on_drag_move(
                 cx.listener(move |this, event: &DragMoveEvent<FileRowDrag>, _, cx| {
+                    if !event.bounds.contains(&event.event.position) {
+                        return;
+                    }
                     let drag = event.drag(cx).clone();
                     this.update_file_drop_target(&drag, row_move_directory.clone(), cx);
                 }),
             )
             .on_drop(move |drag: &FileRowDrag, _, cx| {
+                cx.stop_propagation();
                 let _ = row_drop_view.update(cx, |this, cx| this.finish_file_drag(cx));
                 let sources = if drag.paths.is_empty() {
                     vec![drag.path.clone()]
@@ -22708,6 +23301,31 @@ impl CodeRightRail {
                 let _ = drop_controller.update(cx, |workbench, cx| {
                     workbench.move_paths_to_dir(sources, drop_directory.clone(), cx);
                 });
+            })
+            .when(is_local_authority, |this| {
+                this.on_drag_move(cx.listener(
+                    move |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                        if !event.bounds.contains(&event.event.position) {
+                            return;
+                        }
+                        this.update_external_drop_target(row_ext_move_directory.clone(), cx);
+                    },
+                ))
+                .on_drop(move |paths: &ExternalPaths, _, cx| {
+                    cx.stop_propagation();
+                    let _ = row_ext_drop_view.update(cx, |this, cx| this.finish_file_drag(cx));
+                    let external: Vec<PathBuf> = paths.paths().to_vec();
+                    if external.is_empty() {
+                        return;
+                    }
+                    let _ = external_row_drop_controller.update(cx, |workbench, cx| {
+                        workbench.import_external_paths(
+                            external,
+                            row_ext_drop_directory.clone(),
+                            cx,
+                        );
+                    });
+                })
             })
             .child(
                 h_flex()
@@ -25428,12 +26046,6 @@ impl CodeRightRail {
         let is_local_authority = self.projection.files.is_local_authority;
         let mutation_pending = self.projection.files.mutation_pending;
         let has_active_file = self.projection.files.active_file_path.is_some();
-        let target_dir = self
-            .projection
-            .files
-            .selected_directory_path
-            .clone()
-            .unwrap_or_default();
         let sort_mode = self.projection.files.sort_mode;
         let show_hidden = self.projection.files.show_hidden;
         let show_ignored = self.projection.files.show_ignored;
@@ -25446,77 +26058,83 @@ impl CodeRightRail {
             ) || tools.iter().any(|tool| tool.id == *selected)
         });
         let primary_icon = selected_tool_id
-            .map(|tool_id| open_tool_element(tool_id, px(16.0), cx))
+            .map(|tool_id| open_tool_element(tool_id, px(15.0), cx))
             .unwrap_or_else(|| {
                 Icon::new(IconName::ExternalLink)
-                    .size(px(16.0))
+                    .size(px(15.0))
                     .into_any_element()
             });
         let primary_tool_id = selected_tool_id
             .unwrap_or(FILE_MANAGER_OPEN_TOOL_ID)
             .to_string();
         let new_file_view = cx.weak_entity();
-        let new_file_dir = target_dir.clone();
         let new_folder_view = cx.weak_entity();
-        let new_folder_dir = target_dir;
-        let collapse_controller = self.workbench.downgrade();
         let refresh_controller = self.workbench.downgrade();
-        let reveal_controller = self.workbench.downgrade();
         let view_menu_controller = self.workbench.downgrade();
         let primary_view = cx.weak_entity();
         let menu_view = cx.weak_entity();
+        let icon_color = cx.theme().muted_foreground;
         h_flex()
             .flex_none()
             .items_center()
             .gap_0p5()
             .child(
                 Button::new("file-tree-new-file")
-                    .xsmall()
+                    .small()
                     .ghost()
                     .compact()
-                    .icon(Icon::empty().path("icons/vibex/file-plus.svg"))
+                    .w_6()
+                    .px_0()
+                    .icon(
+                        Icon::empty()
+                            .path("icons/vibex/file-plus.svg")
+                            .size(px(15.0))
+                            .text_color(icon_color),
+                    )
                     .tooltip(locale::text("New File", "新建文件", "新增檔案"))
                     .disabled(!workspace_available || mutation_pending)
                     .on_click(move |_, window, cx| {
                         let _ = new_file_view.update(cx, |this, cx| {
-                            this.begin_inline_create(new_file_dir.clone(), false, window, cx);
+                            let target_dir = this.selected_target_directory(cx);
+                            this.begin_inline_create(target_dir, false, window, cx);
                         });
                     }),
             )
             .child(
                 Button::new("file-tree-new-folder")
-                    .xsmall()
+                    .small()
                     .ghost()
                     .compact()
-                    .icon(Icon::empty().path("icons/vibex/folder-plus.svg"))
+                    .w_6()
+                    .px_0()
+                    .icon(
+                        Icon::empty()
+                            .path("icons/vibex/folder-plus.svg")
+                            .size(px(15.0))
+                            .text_color(icon_color),
+                    )
                     .tooltip(locale::text("New Folder", "新建文件夹", "新增資料夾"))
                     .disabled(!workspace_available || mutation_pending)
                     .on_click(move |_, window, cx| {
                         let _ = new_folder_view.update(cx, |this, cx| {
-                            this.begin_inline_create(new_folder_dir.clone(), true, window, cx);
-                        });
-                    }),
-            )
-            .child(
-                Button::new("file-tree-collapse-all")
-                    .xsmall()
-                    .ghost()
-                    .compact()
-                    .icon(Icon::empty().path("icons/vibex/chevrons-down-up.svg"))
-                    .tooltip(locale::text("Collapse All", "折叠全部", "摺疊全部"))
-                    .disabled(!workspace_available)
-                    .on_click(move |_, _, cx| {
-                        let _ = collapse_controller.update(cx, |workbench, cx| {
-                            workbench.collapse_all_file_tree(cx);
+                            let target_dir = this.selected_target_directory(cx);
+                            this.begin_inline_create(target_dir, true, window, cx);
                         });
                     }),
             )
             .child(
                 Button::new("file-tree-refresh")
-                    .xsmall()
+                    .small()
                     .ghost()
                     .compact()
-                    .icon(Icon::empty().path("icons/vibex/rotate-ccw.svg"))
+                    .w_6()
+                    .px_0()
+                    .icon(
+                        Icon::empty()
+                            .path("icons/vibex/rotate-ccw.svg")
+                            .size(px(15.0))
+                            .text_color(icon_color),
+                    )
                     .tooltip(locale::text("Refresh Files", "刷新文件", "重新整理檔案"))
                     .disabled(!workspace_available)
                     .on_click(move |_, _, cx| {
@@ -25526,36 +26144,26 @@ impl CodeRightRail {
                     }),
             )
             .child(
-                Button::new("file-tree-reveal-active")
-                    .xsmall()
-                    .ghost()
-                    .compact()
-                    .icon(Icon::empty().path("icons/vibex/crosshair.svg"))
-                    .tooltip(locale::text(
-                        "Reveal Active File",
-                        "定位当前文件",
-                        "定位目前檔案",
-                    ))
-                    .disabled(!workspace_available || !has_active_file)
-                    .on_click(move |_, _, cx| {
-                        let _ = reveal_controller.update(cx, |workbench, cx| {
-                            workbench.reveal_active_file_in_tree(cx);
-                        });
-                    }),
-            )
-            .child(
                 Button::new("file-tree-view-options")
-                    .xsmall()
+                    .small()
                     .ghost()
                     .compact()
-                    .icon(IconName::Ellipsis)
+                    .w_6()
+                    .px_0()
+                    .icon(
+                        Icon::new(IconName::Ellipsis)
+                            .size(px(15.0))
+                            .text_color(icon_color),
+                    )
                     .tooltip(locale::text(
-                        "Sort & View Options",
-                        "排序与显示选项",
-                        "排序與顯示選項",
+                        "More & View Options",
+                        "更多与显示选项",
+                        "更多與顯示選項",
                     ))
                     .disabled(!workspace_available)
                     .dropdown_menu(move |menu, _, _| {
+                        let c_locate = view_menu_controller.clone();
+                        let c_collapse = view_menu_controller.clone();
                         let c_reveal = view_menu_controller.clone();
                         let c_hidden = view_menu_controller.clone();
                         let c_ignored = view_menu_controller.clone();
@@ -25564,7 +26172,35 @@ impl CodeRightRail {
                         let c_modified = view_menu_controller.clone();
                         let c_size = view_menu_controller.clone();
                         let c_type = view_menu_controller.clone();
-                        menu.min_w(px(216.0))
+                        menu.min_w(px(220.0))
+                            .item(
+                                PopupMenuItem::new(locale::text(
+                                    "Reveal Active File",
+                                    "定位当前文件",
+                                    "定位目前檔案",
+                                ))
+                                .icon(Icon::empty().path("icons/vibex/crosshair.svg"))
+                                .disabled(!has_active_file)
+                                .on_click(move |_, _, cx| {
+                                    let _ = c_locate.update(cx, |workbench, cx| {
+                                        workbench.reveal_active_file_in_tree(cx);
+                                    });
+                                }),
+                            )
+                            .item(
+                                PopupMenuItem::new(locale::text(
+                                    "Collapse All Folders",
+                                    "折叠全部文件夹",
+                                    "摺疊全部資料夾",
+                                ))
+                                .icon(Icon::empty().path("icons/vibex/chevrons-down-up.svg"))
+                                .on_click(move |_, _, cx| {
+                                    let _ = c_collapse.update(cx, |workbench, cx| {
+                                        workbench.collapse_all_file_tree(cx);
+                                    });
+                                }),
+                            )
+                            .separator()
                             .item(
                                 PopupMenuItem::new(locale::text(
                                     "Auto-Reveal Active File",
@@ -25606,7 +26242,9 @@ impl CodeRightRail {
                             )
                             .separator()
                             .item(open_tool_menu_section_label(locale::text(
-                                "Sort By", "排序方式", "排序方式",
+                                "Sort By",
+                                "排序方式",
+                                "排序方式",
                             )))
                             .item(
                                 PopupMenuItem::new(locale::text(
@@ -25617,10 +26255,8 @@ impl CodeRightRail {
                                 .checked(sort_mode == FileTreeSortMode::NameAsc)
                                 .on_click(move |_, _, cx| {
                                     let _ = c_name_asc.update(cx, |workbench, cx| {
-                                        workbench.set_file_tree_sort_mode(
-                                            FileTreeSortMode::NameAsc,
-                                            cx,
-                                        );
+                                        workbench
+                                            .set_file_tree_sort_mode(FileTreeSortMode::NameAsc, cx);
                                     });
                                 }),
                             )
@@ -25681,19 +26317,23 @@ impl CodeRightRail {
                                 .checked(sort_mode == FileTreeSortMode::TypeAsc)
                                 .on_click(move |_, _, cx| {
                                     let _ = c_type.update(cx, |workbench, cx| {
-                                        workbench.set_file_tree_sort_mode(
-                                            FileTreeSortMode::TypeAsc,
-                                            cx,
-                                        );
+                                        workbench
+                                            .set_file_tree_sort_mode(FileTreeSortMode::TypeAsc, cx);
                                     });
                                 }),
                             )
                     }),
             )
             .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(14.0))
+                    .mx_1()
+                    .bg(cx.theme().border.opacity(0.65)),
+            )
+            .child(
                 h_flex()
                     .flex_none()
-                    .ml_0p5()
                     .overflow_hidden()
                     .rounded(cx.theme().radius_lg)
                     .border_1()
@@ -25716,10 +26356,7 @@ impl CodeRightRail {
                             .disabled(!workspace_available || !is_local_authority)
                             .on_click(move |_, _, cx| {
                                 let _ = primary_view.update(cx, |this, cx| {
-                                    this.select_and_open_workspace_tool(
-                                        primary_tool_id.clone(),
-                                        cx,
-                                    )
+                                    this.select_and_open_workspace_tool(primary_tool_id.clone(), cx)
                                 });
                             }),
                     )
@@ -25742,66 +26379,68 @@ impl CodeRightRail {
                                 let file_manager_view = menu_view.clone();
                                 let integrated_terminal_view = menu_view.clone();
                                 let native_terminal_view = menu_view.clone();
-                                let mut menu = menu
-                                    .min_w(px(224.0))
-                                    .max_w(px(224.0))
-                                    .item(open_tool_menu_section_label(locale::text(
-                                        "System", "系统", "系統",
-                                    )))
-                                    .item(
-                                        PopupMenuItem::new(locale::text(
-                                            "File Manager",
-                                            "文件管理器",
-                                            "檔案管理器",
-                                        ))
-                                        .icon(IconName::FolderOpen)
-                                        .disabled(!is_local_authority)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = file_manager_view.update(cx, |this, cx| {
-                                                this.select_and_open_workspace_tool(
-                                                    FILE_MANAGER_OPEN_TOOL_ID.to_string(),
-                                                    cx,
-                                                )
-                                            });
-                                        }),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new(locale::text(
-                                            "Terminal", "终端", "終端",
-                                        ))
-                                        .icon(IconName::SquareTerminal)
-                                        .on_click(move |_, window, cx| {
-                                            let _ = integrated_terminal_view.update(
-                                                cx,
-                                                |this, cx| {
-                                                    this.open_workspace_integrated_terminal(
-                                                        window, cx,
+                                let mut menu =
+                                    menu.min_w(px(224.0))
+                                        .max_w(px(224.0))
+                                        .item(open_tool_menu_section_label(locale::text(
+                                            "System", "系统", "系統",
+                                        )))
+                                        .item(
+                                            PopupMenuItem::new(locale::text(
+                                                "File Manager",
+                                                "文件管理器",
+                                                "檔案管理器",
+                                            ))
+                                            .icon(IconName::FolderOpen)
+                                            .disabled(!is_local_authority)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = file_manager_view.update(cx, |this, cx| {
+                                                    this.select_and_open_workspace_tool(
+                                                        FILE_MANAGER_OPEN_TOOL_ID.to_string(),
+                                                        cx,
                                                     )
-                                                },
-                                            );
-                                        }),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new(locale::text(
-                                            "Native Terminal",
-                                            "本机终端",
-                                            "本機終端",
-                                        ))
-                                        .icon(IconName::SquareTerminal)
-                                        .disabled(!is_local_authority)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = native_terminal_view.update(cx, |this, cx| {
-                                                this.select_and_open_workspace_tool(
-                                                    NATIVE_TERMINAL_OPEN_TOOL_ID.to_string(),
+                                                });
+                                            }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Terminal", "终端", "終端",
+                                            ))
+                                            .icon(IconName::SquareTerminal)
+                                            .on_click(move |_, window, cx| {
+                                                let _ = integrated_terminal_view.update(
                                                     cx,
-                                                )
-                                            });
-                                        }),
-                                    )
-                                    .separator()
-                                    .item(open_tool_menu_section_label(locale::text(
-                                        "Tools", "工具", "工具",
-                                    )));
+                                                    |this, cx| {
+                                                        this.open_workspace_integrated_terminal(
+                                                            window, cx,
+                                                        )
+                                                    },
+                                                );
+                                            }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Native Terminal",
+                                                "本机终端",
+                                                "本機終端",
+                                            ))
+                                            .icon(IconName::SquareTerminal)
+                                            .disabled(!is_local_authority)
+                                            .on_click(move |_, _, cx| {
+                                                let _ =
+                                                    native_terminal_view.update(cx, |this, cx| {
+                                                        this.select_and_open_workspace_tool(
+                                                            NATIVE_TERMINAL_OPEN_TOOL_ID
+                                                                .to_string(),
+                                                            cx,
+                                                        )
+                                                    });
+                                            }),
+                                        )
+                                        .separator()
+                                        .item(open_tool_menu_section_label(locale::text(
+                                            "Tools", "工具", "工具",
+                                        )));
                                 for tool in tools {
                                     let tool_view = menu_view.clone();
                                     let tool_id = tool.id.to_string();
@@ -28546,8 +29185,29 @@ fn format_file_modified_time(modified_ms: i64) -> Option<String> {
 }
 
 fn copy_external_fs_entry(src: &Path, dst: &Path) -> Result<(), String> {
-    let meta = std::fs::metadata(src).map_err(|error| format!("inspect {}: {error}", src.display()))?;
+    let meta = std::fs::symlink_metadata(src)
+        .map_err(|error| format!("inspect {}: {error}", src.display()))?;
+    #[cfg(unix)]
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(src)
+            .map_err(|error| format!("read symlink {}: {error}", src.display()))?;
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("create dir {}: {error}", parent.display()))?;
+        }
+        return std::os::unix::fs::symlink(&target, dst)
+            .map_err(|error| format!("symlink {} to {}: {error}", src.display(), dst.display()));
+    }
     if meta.is_dir() {
+        if let (Ok(canon_src), Some(dst_parent)) = (std::fs::canonicalize(src), dst.parent())
+            && let Ok(canon_dst_parent) = std::fs::canonicalize(dst_parent)
+            && (canon_dst_parent == canon_src || canon_dst_parent.starts_with(&canon_src))
+        {
+            return Err(format!(
+                "Cannot copy directory {} into itself",
+                src.display()
+            ));
+        }
         std::fs::create_dir_all(dst)
             .map_err(|error| format!("create dir {}: {error}", dst.display()))?;
         let entries = std::fs::read_dir(src)
@@ -28568,6 +29228,28 @@ fn copy_external_fs_entry(src: &Path, dst: &Path) -> Result<(), String> {
             .map(|_| ())
             .map_err(|error| format!("copy {} to {}: {error}", src.display(), dst.display()))
     }
+}
+
+/// Remove paths that are descendants of another path already in the list,
+/// preventing duplicate or out-of-order batch move/copy/delete operations.
+fn prune_descendant_paths(paths: Vec<String>) -> Vec<String> {
+    let mut normalized: Vec<String> = paths
+        .into_iter()
+        .filter_map(|p| normalized_relative_path(&p))
+        .collect();
+    normalized.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    normalized.dedup();
+    let mut kept: Vec<String> = Vec::with_capacity(normalized.len());
+    for candidate in normalized {
+        if kept
+            .iter()
+            .any(|ancestor| path_is_equal_or_descendant(&candidate, ancestor))
+        {
+            continue;
+        }
+        kept.push(candidate);
+    }
+    kept
 }
 
 fn byte_offset_for_line(text: &str, target_line: usize) -> usize {

@@ -33,6 +33,24 @@ pub fn move_path_to_trash(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Resolve `path` to an absolute path without following a symlink at the final
+/// component, so trashing a symlink removes the link itself instead of its target.
+fn resolve_trash_target_path(path: &Path) -> std::path::PathBuf {
+    if path
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            let abs_parent = parent
+                .canonicalize()
+                .unwrap_or_else(|_| parent.to_path_buf());
+            return abs_parent.join(name);
+        }
+        return path.to_path_buf();
+    }
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
 #[cfg(target_os = "linux")]
 fn move_to_linux_xdg_trash(path: &Path) -> Result<(), String> {
     use std::fs;
@@ -64,7 +82,7 @@ fn move_to_linux_xdg_trash(path: &Path) -> Result<(), String> {
     fs::create_dir_all(&info_dir)
         .map_err(|error| format!("Failed to prepare Trash metadata: {error}"))?;
 
-    let abs_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let abs_path = resolve_trash_target_path(path);
     let base_name = abs_path
         .file_name()
         .and_then(|name| name.to_str())
@@ -73,7 +91,10 @@ fn move_to_linux_xdg_trash(path: &Path) -> Result<(), String> {
     let mut candidate_name = base_name.to_string();
     let mut counter = 1usize;
     while files_dir.join(&candidate_name).exists()
-        || info_dir.join(format!("{candidate_name}.trashinfo")).exists()
+        || files_dir.join(&candidate_name).symlink_metadata().is_ok()
+        || info_dir
+            .join(format!("{candidate_name}.trashinfo"))
+            .exists()
     {
         counter += 1;
         candidate_name = format!("{base_name}.{counter}");
@@ -81,9 +102,7 @@ fn move_to_linux_xdg_trash(path: &Path) -> Result<(), String> {
 
     let encoded_path = percent_encode_trash_path(&abs_path.to_string_lossy());
     let deletion_date = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
-    let trash_info = format!(
-        "[Trash Info]\nPath={encoded_path}\nDeletionDate={deletion_date}\n"
-    );
+    let trash_info = format!("[Trash Info]\nPath={encoded_path}\nDeletionDate={deletion_date}\n");
     let info_path = info_dir.join(format!("{candidate_name}.trashinfo"));
     fs::write(&info_path, trash_info)
         .map_err(|error| format!("Failed to write Trash metadata: {error}"))?;
@@ -97,7 +116,10 @@ fn move_to_linux_xdg_trash(path: &Path) -> Result<(), String> {
                 "Failed to move to Trash ({rename_error}; copy fallback: {copy_error})"
             ));
         }
-        let remove_result = if abs_path.is_dir() && !abs_path.is_symlink() {
+        let is_real_dir = fs::symlink_metadata(&abs_path)
+            .map(|meta| meta.file_type().is_dir())
+            .unwrap_or(false);
+        let remove_result = if is_real_dir {
             fs::remove_dir_all(&abs_path)
         } else {
             fs::remove_file(&abs_path)
@@ -131,7 +153,10 @@ fn percent_encode_trash_path(path: &str) -> String {
 fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     use std::fs;
     let meta = fs::symlink_metadata(src)?;
-    if meta.is_dir() {
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(src)?;
+        std::os::unix::fs::symlink(target, dst)?;
+    } else if meta.is_dir() {
         fs::create_dir_all(dst)?;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
@@ -147,7 +172,7 @@ fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
 fn move_to_macos_trash(path: &Path) -> Result<(), String> {
     use std::process::Command;
 
-    let abs_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let abs_path = resolve_trash_target_path(path);
     let escaped = abs_path
         .to_string_lossy()
         .replace('\\', "\\\\")
@@ -169,7 +194,7 @@ fn move_to_macos_trash(path: &Path) -> Result<(), String> {
         .unwrap_or("item");
     let mut candidate = trash_dir.join(base_name);
     let mut counter = 1usize;
-    while candidate.exists() {
+    while candidate.exists() || candidate.symlink_metadata().is_ok() {
         counter += 1;
         candidate = trash_dir.join(format!("{base_name}.{counter}"));
     }
@@ -182,7 +207,7 @@ fn move_to_windows_recycle_bin(path: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt as _;
     use std::process::Command;
 
-    let abs_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let abs_path = resolve_trash_target_path(path);
     let escaped = abs_path.to_string_lossy().replace('\'', "''");
     let script = if abs_path.is_dir() {
         format!(

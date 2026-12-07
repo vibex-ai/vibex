@@ -35,7 +35,10 @@ fn line_comment_delimiters(language: Option<&str>) -> (&'static str, &'static st
         .map(str::to_ascii_lowercase)
         .as_deref()
     {
-        Some("python" | "ruby" | "bash" | "sh" | "zsh" | "yaml" | "toml" | "dockerfile" | "makefile" | "perl" | "r" | "elixir") => ("# ", ""),
+        Some(
+            "python" | "ruby" | "bash" | "sh" | "zsh" | "yaml" | "toml" | "dockerfile" | "makefile"
+            | "perl" | "r" | "elixir",
+        ) => ("# ", ""),
         Some("sql" | "lua" | "haskell") => ("-- ", ""),
         Some("html" | "xml" | "svg" | "markdown" | "md") => ("<!-- ", " -->"),
         Some("css" | "scss" | "less") => ("/* ", " */"),
@@ -83,7 +86,8 @@ pub fn toggle_line_comment(
         })
         && lines.iter().any(|line| !line.trim().is_empty());
 
-    let mut replaced = String::with_capacity(block.len() + lines.len() * (prefix.len() + suffix.len()));
+    let mut replaced =
+        String::with_capacity(block.len() + lines.len() * (prefix.len() + suffix.len()));
     for (index, line) in lines.iter().enumerate() {
         if index > 0 {
             replaced.push('\n');

@@ -229,6 +229,8 @@ pub struct FileTreeProjection {
     selected_paths: BTreeSet<String>,
     selection_anchor: Option<String>,
     #[serde(default)]
+    selection_focus: Option<String>,
+    #[serde(default)]
     selected_directory_path: Option<String>,
     git_states: BTreeMap<String, FileGitState>,
     pending: BTreeMap<String, PendingFileMutation>,
@@ -259,6 +261,7 @@ impl Default for FileTreeProjection {
             expanded_paths: BTreeSet::new(),
             selected_paths: BTreeSet::new(),
             selection_anchor: None,
+            selection_focus: None,
             selected_directory_path: None,
             git_states: BTreeMap::new(),
             pending: BTreeMap::new(),
@@ -293,6 +296,7 @@ impl FileTreeProjection {
         self.expanded_paths.clear();
         self.selected_paths.clear();
         self.selection_anchor = None;
+        self.selection_focus = None;
         self.selected_directory_path = None;
         self.git_states.clear();
         self.pending.clear();
@@ -513,6 +517,13 @@ impl FileTreeProjection {
             .is_some_and(|path| !self.nodes.contains_key(path))
         {
             self.selection_anchor = None;
+        }
+        if self
+            .selection_focus
+            .as_ref()
+            .is_some_and(|path| !self.nodes.contains_key(path))
+        {
+            self.selection_focus = None;
         }
         if self
             .selected_directory_path
@@ -765,28 +776,88 @@ impl FileTreeProjection {
             return false;
         }
         if extend {
-            let anchor = self
+            let anchor_path = self
                 .selection_anchor
-                .as_ref()
-                .and_then(|anchor| self.visible_rows.iter().position(|row| &row.path == anchor));
-            let target = self.visible_rows.iter().position(|row| row.path == path);
+                .as_deref()
+                .or_else(|| self.primary_selected_path());
+            let anchor = anchor_path.and_then(|anchor| {
+                self.visible_rows.iter().position(|row| {
+                    row.path == anchor || row.path_chain.iter().any(|p| p == anchor)
+                })
+            });
+            let target = self
+                .visible_rows
+                .iter()
+                .position(|row| row.path == path || row.path_chain.iter().any(|p| p == &path));
             if let (Some(anchor), Some(target)) = (anchor, target) {
+                if self.selection_anchor.is_none() {
+                    self.selection_anchor = anchor_path.map(ToString::to_string);
+                }
                 if !toggle {
                     self.selected_paths.clear();
                 }
                 let range = anchor.min(target)..=anchor.max(target);
-                self.selected_paths
-                    .extend(self.visible_rows[range].iter().map(|row| row.path.clone()));
+                self.selected_paths.extend(
+                    self.visible_rows[range]
+                        .iter()
+                        .filter(|row| !row.path.is_empty())
+                        .map(|row| row.path.clone()),
+                );
+                self.selection_focus = Some(path);
+            } else {
+                if !toggle {
+                    self.selected_paths.clear();
+                }
+                self.selected_paths.insert(path.clone());
+                self.selection_anchor = Some(path.clone());
+                self.selection_focus = Some(path);
             }
         } else if toggle {
             if !self.selected_paths.remove(&path) {
                 self.selected_paths.insert(path.clone());
             }
-            self.selection_anchor = Some(path);
+            self.selection_anchor = Some(path.clone());
+            self.selection_focus = Some(path);
         } else {
             self.selected_paths.clear();
             self.selected_paths.insert(path.clone());
-            self.selection_anchor = Some(path);
+            self.selection_anchor = Some(path.clone());
+            self.selection_focus = Some(path);
+        }
+        self.rebuild_visible_rows();
+        true
+    }
+
+    pub fn select_all_visible(&mut self) {
+        self.selected_directory_path = None;
+        self.selected_paths = self
+            .visible_rows
+            .iter()
+            .filter(|row| !row.path.is_empty())
+            .map(|row| row.path.clone())
+            .collect();
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = self.selected_paths.iter().next().cloned();
+        }
+        if self.selection_focus.is_none() {
+            self.selection_focus = self.selected_paths.iter().next_back().cloned();
+        }
+        self.rebuild_visible_rows();
+    }
+
+    pub fn collapse_selection_to_primary(&mut self) -> bool {
+        if self.selected_paths.len() <= 1 {
+            return false;
+        }
+        let keep = self.primary_selected_path().map(ToString::to_string);
+        self.selected_paths.clear();
+        if let Some(path) = keep.filter(|p| !p.is_empty() && self.nodes.contains_key(p)) {
+            self.selected_paths.insert(path.clone());
+            self.selection_anchor = Some(path.clone());
+            self.selection_focus = Some(path);
+        } else {
+            self.selection_anchor = None;
+            self.selection_focus = None;
         }
         self.rebuild_visible_rows();
         true
@@ -853,6 +924,10 @@ impl FileTreeProjection {
             .selection_anchor
             .take()
             .map(|path| replace_path_prefix(&path, &source, &destination));
+        self.selection_focus = self
+            .selection_focus
+            .take()
+            .map(|path| replace_path_prefix(&path, &source, &destination));
         self.selected_directory_path = self
             .selected_directory_path
             .take()
@@ -886,6 +961,13 @@ impl FileTreeProjection {
             .is_some_and(|candidate| path_is_equal_or_descendant(candidate, &path))
         {
             self.selection_anchor = None;
+        }
+        if self
+            .selection_focus
+            .as_ref()
+            .is_some_and(|candidate| path_is_equal_or_descendant(candidate, &path))
+        {
+            self.selection_focus = None;
         }
         if self
             .selected_directory_path
@@ -1002,10 +1084,37 @@ impl FileTreeProjection {
         changed
     }
 
+    pub fn expand_directory(&mut self, path: &str) -> bool {
+        let path = normalize_relative_path(path);
+        let mut changed = false;
+        if self.root_collapsed {
+            self.root_collapsed = false;
+            changed = true;
+        }
+        if !path.is_empty() {
+            let mut current = Some(path);
+            while let Some(dir) = current {
+                if !dir.is_empty() && self.expanded_paths.insert(dir.clone()) {
+                    changed = true;
+                }
+                current = parent_path(&dir);
+            }
+        }
+        if changed {
+            self.rebuild_visible_rows();
+        }
+        changed
+    }
+
     pub fn primary_selected_path(&self) -> Option<&str> {
-        self.selection_anchor
+        self.selection_focus
             .as_deref()
             .filter(|path| self.selected_paths.contains(*path))
+            .or_else(|| {
+                self.selection_anchor
+                    .as_deref()
+                    .filter(|path| self.selected_paths.contains(*path))
+            })
             .or_else(|| self.selected_paths.iter().next().map(String::as_str))
             .or(self.selected_directory_path.as_deref())
     }
@@ -1045,6 +1154,7 @@ impl FileTreeProjection {
         if target_path.is_empty() {
             self.selected_paths.clear();
             self.selection_anchor = None;
+            self.selection_focus = None;
             self.selected_directory_path = Some(String::new());
             self.rebuild_visible_rows();
             return Some(String::new());

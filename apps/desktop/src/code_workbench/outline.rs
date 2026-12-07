@@ -51,47 +51,111 @@ pub fn extract_document_symbols(content: &str, language: Option<&str>) -> Vec<Do
 
     let patterns: Vec<(DocumentSymbolKind, Regex)> = match lang.as_str() {
         "rust" => compile_patterns(&[
-            (DocumentSymbolKind::Function, r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)"),
-            (DocumentSymbolKind::Type, r"^\s*(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)"),
-            (DocumentSymbolKind::Enum, r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+([A-Za-z_][A-Za-z0-9_]*)"),
-            (DocumentSymbolKind::Interface, r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?trait\s+([A-Za-z_][A-Za-z0-9_]*)"),
-            (DocumentSymbolKind::Type, r"^\s*impl(?:<[^>]*>)?\s+([A-Za-z_][A-Za-z0-9_:<>\s]+?)\s*\{"),
-            (DocumentSymbolKind::Module, r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)"),
-            (DocumentSymbolKind::Constant, r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const|static)\s+([A-Za-z_][A-Za-z0-9_]*)"),
+            (
+                DocumentSymbolKind::Function,
+                r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
+            (
+                DocumentSymbolKind::Type,
+                r"^\s*(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
+            (
+                DocumentSymbolKind::Enum,
+                r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
+            (
+                DocumentSymbolKind::Interface,
+                r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?trait\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
+            (
+                DocumentSymbolKind::Type,
+                r"^\s*impl(?:<[^>]*>)?\s+([A-Za-z_][A-Za-z0-9_:<>\s]+?)\s*\{",
+            ),
+            (
+                DocumentSymbolKind::Module,
+                r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
+            (
+                DocumentSymbolKind::Constant,
+                r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const|static)\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
         ]),
         "typescript" | "tsx" | "javascript" | "jsx" => compile_patterns(&[
-            (DocumentSymbolKind::Function, r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
-            (DocumentSymbolKind::Type, r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
-            (DocumentSymbolKind::Interface, r"^\s*(?:export\s+)?interface\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
-            (DocumentSymbolKind::Type, r"^\s*(?:export\s+)?type\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
-            (DocumentSymbolKind::Enum, r"^\s*(?:export\s+)?(?:const\s+)?enum\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
-            (DocumentSymbolKind::Constant, r"^\s*(?:export\s+)?const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?\("),
+            (
+                DocumentSymbolKind::Function,
+                r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+            ),
+            (
+                DocumentSymbolKind::Type,
+                r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+            ),
+            (
+                DocumentSymbolKind::Interface,
+                r"^\s*(?:export\s+)?interface\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+            ),
+            (
+                DocumentSymbolKind::Type,
+                r"^\s*(?:export\s+)?type\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+            ),
+            (
+                DocumentSymbolKind::Enum,
+                r"^\s*(?:export\s+)?(?:const\s+)?enum\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+            ),
+            (
+                DocumentSymbolKind::Constant,
+                r"^\s*(?:export\s+)?const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?\(",
+            ),
         ]),
         "python" => compile_patterns(&[
-            (DocumentSymbolKind::Type, r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)"),
-            (DocumentSymbolKind::Function, r"^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)"),
+            (
+                DocumentSymbolKind::Type,
+                r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
+            (
+                DocumentSymbolKind::Function,
+                r"^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
         ]),
         "go" => compile_patterns(&[
-            (DocumentSymbolKind::Function, r"^func\s+(?:\([^)]*\)\s+)?([A-Za-z_][A-Za-z0-9_]*)"),
-            (DocumentSymbolKind::Type, r"^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+struct\b"),
-            (DocumentSymbolKind::Interface, r"^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+interface\b"),
-            (DocumentSymbolKind::Type, r"^type\s+([A-Za-z_][A-Za-z0-9_]*)"),
+            (
+                DocumentSymbolKind::Function,
+                r"^func\s+(?:\([^)]*\)\s+)?([A-Za-z_][A-Za-z0-9_]*)",
+            ),
+            (
+                DocumentSymbolKind::Type,
+                r"^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+struct\b",
+            ),
+            (
+                DocumentSymbolKind::Interface,
+                r"^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+interface\b",
+            ),
+            (
+                DocumentSymbolKind::Type,
+                r"^type\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
         ]),
-        "json" => compile_patterns(&[
-            (DocumentSymbolKind::Property, r#"^\s{0,4}"([^"]+)"\s*:\s*[\{\[]"#),
-        ]),
-        "toml" => compile_patterns(&[
-            (DocumentSymbolKind::Module, r"^\s*\[+([^\]]+)\]+"),
-        ]),
-        "yaml" => compile_patterns(&[
-            (DocumentSymbolKind::Property, r"^([A-Za-z0-9_.-]+):\s*(?:#.*)?$"),
-        ]),
-        "css" | "scss" => compile_patterns(&[
-            (DocumentSymbolKind::Type, r"^([.#@][A-Za-z0-9_\-\s,>+~:()]+?)\s*\{"),
-        ]),
+        "json" => compile_patterns(&[(
+            DocumentSymbolKind::Property,
+            r#"^\s{0,4}"([^"]+)"\s*:\s*[\{\[]"#,
+        )]),
+        "toml" => compile_patterns(&[(DocumentSymbolKind::Module, r"^\s*\[+([^\]]+)\]+")]),
+        "yaml" => compile_patterns(&[(
+            DocumentSymbolKind::Property,
+            r"^([A-Za-z0-9_.-]+):\s*(?:#.*)?$",
+        )]),
+        "css" | "scss" => compile_patterns(&[(
+            DocumentSymbolKind::Type,
+            r"^([.#@][A-Za-z0-9_\-\s,>+~:()]+?)\s*\{",
+        )]),
         _ => compile_patterns(&[
-            (DocumentSymbolKind::Type, r"^\s*(?:public\s+|private\s+|protected\s+|export\s+|pub\s+)?(?:class|struct|record|interface|trait|enum)\s+([A-Za-z_][A-Za-z0-9_]*)"),
-            (DocumentSymbolKind::Function, r"^\s*(?:public\s+|private\s+|protected\s+|export\s+|pub\s+)?(?:static\s+|async\s+)?(?:fn|func|function|def|fun|sub)\s+([A-Za-z_][A-Za-z0-9_]*)"),
+            (
+                DocumentSymbolKind::Type,
+                r"^\s*(?:public\s+|private\s+|protected\s+|export\s+|pub\s+)?(?:class|struct|record|interface|trait|enum)\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
+            (
+                DocumentSymbolKind::Function,
+                r"^\s*(?:public\s+|private\s+|protected\s+|export\s+|pub\s+)?(?:static\s+|async\s+)?(?:fn|func|function|def|fun|sub)\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
         ]),
     };
 

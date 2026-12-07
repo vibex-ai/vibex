@@ -105,7 +105,10 @@ fn file_panel_cut_and_copy_are_available_on_the_first_menu(cx: &mut TestAppConte
                 .as_ref()
                 .expect("enabled clipboard command");
             assert_eq!(
-                clipboard.items.first().map(|(item_path, _, _)| item_path.as_str()),
+                clipboard
+                    .items
+                    .first()
+                    .map(|(item_path, _, _)| item_path.as_str()),
                 Some(path)
             );
             assert_eq!(clipboard.operation, operation);

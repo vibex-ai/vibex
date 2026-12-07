@@ -365,12 +365,11 @@ fn absorb_dir_event(event: notify::Result<Event>, batch: &mut BTreeSet<PathBuf>)
         return;
     };
     match event.kind {
-        EventKind::Access(_) => return,
         EventKind::Create(_)
         | EventKind::Remove(_)
-        | EventKind::Modify(_)
-        | EventKind::Any
-        | EventKind::Other => {}
+        | EventKind::Modify(notify::event::ModifyKind::Name(_))
+        | EventKind::Any => {}
+        EventKind::Access(_) | EventKind::Modify(_) | EventKind::Other => return,
     }
     for path in event.paths {
         if path.as_os_str().is_empty() {
