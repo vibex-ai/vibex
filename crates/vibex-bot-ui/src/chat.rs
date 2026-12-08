@@ -19,7 +19,7 @@ use crate::{
     bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot},
     controls::{badge_pill, format_time_hm, gradient_button, icon_btn, pill_button},
     icons,
-    theme::{SpaceTheme, bot_palette},
+    theme::{SpaceTheme, bot_palette, contrast_fg, with_alpha},
 };
 
 /// Renders the Direct Bot IM conversation stage.
@@ -468,9 +468,9 @@ pub fn render_direct_chat(
                             .px(px(12.0))
                             .py(px(6.0))
                             .rounded_full()
-                            .bg(rgba(0xEF444418))
+                            .bg(with_alpha(theme.danger, 0.10))
                             .border_1()
-                            .border_color(rgba(0xEF444444))
+                            .border_color(with_alpha(theme.danger, 0.28))
                             .child(
                                 svg(icons::alert_triangle())
                                     .size(px(13.0))
@@ -599,6 +599,7 @@ pub fn render_direct_chat(
                         None,
                         pal.grad_from,
                         pal.grad_to,
+                        pal.bubble_fg,
                         false,
                         move || {
                             b_accept.send(BotSpaceCommand::AcceptOffer {
@@ -881,7 +882,7 @@ pub fn render_direct_chat(
                         .child(
                             svg(icons::arrow_up())
                                 .size(px(16.0))
-                                .text_color(rgb(0xFFFFFF)),
+                                .text_color(pal.bubble_fg),
                         ),
                 ),
         );
@@ -1233,8 +1234,8 @@ pub fn render_room_chat(
                         .flex_shrink_0()
                         .rounded_full()
                         .bg_linear_to_br()
-                        .gradient_from(rgb(0x4F8EF7))
-                        .gradient_to(rgb(0x4F46E5))
+                        .gradient_from(theme.primary)
+                        .gradient_to(theme.primary_hover)
                         .shadow_xs()
                         .items_center()
                         .justify_center()
@@ -1245,7 +1246,7 @@ pub fn render_room_chat(
                         .child(
                             svg(icons::arrow_up())
                                 .size(px(16.0))
-                                .text_color(rgb(0xFFFFFF)),
+                                .text_color(theme.primary_fg),
                         ),
                 ),
         );
@@ -1280,14 +1281,14 @@ fn render_room_message_row(
                 .rounded(px(20.0))
                 .rounded_br(px(6.0))
                 .bg_linear_to_br()
-                .gradient_from(rgb(0x4F8EF7))
-                .gradient_to(rgb(0x4F46E5))
+                .gradient_from(theme.primary)
+                .gradient_to(theme.primary_hover)
                 .shadow_sm()
                 .child(
                     text(msg.text.clone())
                         .text_size(px(13.5))
                         .line_height(px(20.0))
-                        .text_color(rgb(0xFFFFFF)),
+                        .text_color(theme.primary_fg),
                 ),
         ),
         BotRoomSenderKind::System => view().w_full().flex_row().justify_center().child(
@@ -1548,7 +1549,11 @@ pub fn render_new_group_composer(
                         .justify_center()
                         .child(when(
                             move || is_sel,
-                            move || svg(icons::check()).size(px(12.0)).text_color(rgb(0xFFFFFF)),
+                            move || {
+                                svg(icons::check())
+                                    .size(px(12.0))
+                                    .text_color(contrast_fg(pal.accent))
+                            },
                         )),
                 ),
         );
@@ -1671,8 +1676,9 @@ pub fn render_new_group_composer(
                         gradient_button(
                             locale.tr("Create Group", "创建群聊", "建立群聊"),
                             Some(icons::users()),
-                            rgb(0x4F8EF7).into(),
-                            rgb(0x4F46E5).into(),
+                            theme.primary,
+                            theme.primary_hover,
+                            theme.primary_fg,
                             !can_create,
                             move || {
                                 let lead = selected_for_create.first().cloned();

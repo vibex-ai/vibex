@@ -13,7 +13,7 @@ use crate::{
     },
     controls::{icon_btn, pill_button, section_header},
     icons,
-    theme::{SpaceTheme, bot_palette},
+    theme::{SpaceTheme, bot_palette, contrast_fg},
 };
 
 enum SidebarEntry<'a> {
@@ -91,7 +91,7 @@ pub fn render_sidebar(
 
     let header = view()
         .w_full()
-        .px(px(12.0))
+        .px(px(16.0))
         .pt(px(8.0))
         .pb(px(10.0))
         .gap(px(10.0))
@@ -104,9 +104,9 @@ pub fn render_sidebar(
                 .gap(px(8.0))
                 .child(
                     text(locale.tr("Bots", "Bots", "Bots"))
-                        .text_size(px(18.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.fg),
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg_muted),
                 )
                 .child(
                     view()
@@ -312,7 +312,7 @@ pub fn render_sidebar(
                                 text(unread.to_string())
                                     .text_size(px(10.0))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0xFFFFFF)),
+                                    .text_color(contrast_fg(ring_col)),
                             ),
                     );
                 }
@@ -571,7 +571,7 @@ pub fn render_sidebar(
                             text(unread.to_string())
                                 .text_size(px(10.0))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(0xFFFFFF)),
+                                .text_color(contrast_fg(accent_col)),
                         ),
                 );
             }

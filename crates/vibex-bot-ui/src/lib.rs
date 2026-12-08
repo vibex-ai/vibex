@@ -22,7 +22,7 @@ use vibex_core::BotId;
 pub use crate::bridge::{
     BotDocEditorSnapshot, BotDocTarget, BotFilePreviewSnapshot, BotIdleCandidate, BotProjectChoice,
     BotRoutinePreset, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
-    BotSpaceViewTarget, BotWorkspaceFileItem,
+    BotSpaceThemePalette, BotSpaceViewTarget, BotWorkspaceFileItem, ThemeRgba,
 };
 
 use crate::{
@@ -32,7 +32,7 @@ use crate::{
         BotCreateSignals, BotDocEditorSignals, render_create_bot_studio, render_doc_editor,
         render_file_preview_modal, render_idle_cleanup_modal,
     },
-    theme::SpaceTheme,
+    theme::{SpaceTheme, with_alpha},
 };
 
 fn use_bridge_snapshot() -> (Arc<BotSpaceBridge>, Signal<BotSpaceSnapshot>) {
@@ -67,7 +67,7 @@ pub fn BotSidebarRoot() -> impl IntoElement {
 
     view().size_full().child(dynamic(move || {
         let snap = snapshot.get();
-        let theme = SpaceTheme::for_mode(snap.dark_mode);
+        let theme = SpaceTheme::from_snapshot(&snap);
         sidebar::render_sidebar(&snap, theme, bridge_render.clone(), search_query)
     }))
 }
@@ -92,7 +92,7 @@ pub fn BotMainRoot() -> impl IntoElement {
 
     view().size_full().relative().child(dynamic(move || {
         let snap = snapshot.get();
-        let theme = SpaceTheme::for_mode(snap.dark_mode);
+        let theme = SpaceTheme::from_snapshot(&snap);
         let b = bridge_render.clone();
         let show_inspector = inspector_open.get();
 
@@ -208,7 +208,7 @@ pub fn BotMainRoot() -> impl IntoElement {
                     .py(px(8.0))
                     .rounded(px(12.0))
                     .bg(if is_err {
-                        rgba(0xDC2626E8).into()
+                        with_alpha(theme.danger, 0.94)
                     } else {
                         theme.surface_elevated
                     })
@@ -224,18 +224,14 @@ pub fn BotMainRoot() -> impl IntoElement {
                             .min_w(px(0.0))
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(if is_err {
-                                rgb(0xFFFFFF).into()
-                            } else {
-                                theme.fg
-                            }),
+                            .text_color(if is_err { theme.danger_fg } else { theme.fg }),
                     )
                     .child(icon_btn(
                         icons::x_mark(),
                         22.0,
                         12.0,
                         if is_err {
-                            rgb(0xFFFFFF).into()
+                            theme.danger_fg
                         } else {
                             theme.fg_muted
                         },
@@ -292,15 +288,15 @@ fn render_empty_center(
                 .size(px(68.0))
                 .rounded_full()
                 .bg_linear_to_br()
-                .gradient_from(rgb(0x818CF8))
-                .gradient_to(rgb(0x4F46E5))
+                .gradient_from(theme.primary)
+                .gradient_to(theme.primary_hover)
                 .shadow_md()
                 .items_center()
                 .justify_center()
                 .child(
                     svg(icons::sparkles())
                         .size(px(30.0))
-                        .text_color(rgb(0xFFFFFF)),
+                        .text_color(theme.primary_fg),
                 ),
         )
         .child(
@@ -326,8 +322,9 @@ fn render_empty_center(
             view().pt(px(6.0)).child(gradient_button(
                 locale.tr("Create your first Bot", "创建第一个 Bot", "建立第一個 Bot"),
                 Some(icons::plus()),
-                rgb(0x4F8EF7).into(),
-                rgb(0x4F46E5).into(),
+                theme.primary,
+                theme.primary_hover,
+                theme.primary_fg,
                 false,
                 move || b_create.send(BotSpaceCommand::OpenCreateBot),
             )),

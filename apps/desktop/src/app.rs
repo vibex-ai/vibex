@@ -61239,10 +61239,74 @@ impl VibexWorkbench {
     }
 
     fn render_agent_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let strings = self.strings();
+        let management_selected =
+            !self.bot_shell.bot_mode && self.ui_state.workbench.active_tab == "management";
+        let usage_selected =
+            !self.bot_shell.bot_mode && self.ui_state.workbench.active_tab == "usage";
+        let top_nav = v_flex()
+            .flex_none()
+            .gap_1()
+            .px_4()
+            .pt_3()
+            .child(
+                Button::new("sidebar-new-session")
+                    .small()
+                    .ghost()
+                    .w_full()
+                    .h(px(32.0))
+                    .justify_start()
+                    .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                    .icon(Icon::new(IconName::Plus).mr_2())
+                    .label(strings.sidebar_new_session)
+                    .child(div().flex_1())
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_new_session(None, window, cx)),
+                    ),
+            )
+            .child(
+                Button::new("sidebar-config-center")
+                    .small()
+                    .ghost()
+                    .w_full()
+                    .h(px(32.0))
+                    .justify_start()
+                    .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                    .selected(management_selected)
+                    .icon(Icon::new(IconName::Settings).mr_2())
+                    .label(strings.sidebar_providers)
+                    .child(div().flex_1())
+                    .on_click(cx.listener(|this, _, _, cx| this.open_management(cx))),
+            )
+            .child(
+                Button::new("sidebar-usage-statistics")
+                    .small()
+                    .ghost()
+                    .w_full()
+                    .h(px(32.0))
+                    .justify_start()
+                    .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                    .selected(usage_selected)
+                    .icon(
+                        Icon::default()
+                            .path("icons/vibex/activity.svg")
+                            .size(px(16.0))
+                            .mr_2(),
+                    )
+                    .label(locale::text("Usage Statistics", "用量统计", "用量統計"))
+                    .child(div().flex_1())
+                    .on_click(cx.listener(|this, _, _, cx| this.open_usage(None, cx))),
+            );
+        let top_divider = div()
+            .mx_4()
+            .mt_3()
+            .h(px(1.0))
+            .flex_none()
+            .bg(cx.theme().sidebar_border.opacity(0.70));
         let mode_tabs = div()
             .flex_none()
-            .px_3()
-            .pt_2()
+            .px_4()
+            .pt_3()
             .pb_1()
             .child(self.render_sidebar_mode_tabs(cx));
         if self.bot_shell.bot_mode {
@@ -61253,6 +61317,8 @@ impl VibexWorkbench {
                 .overflow_hidden()
                 .bg(cx.theme().sidebar)
                 .text_color(cx.theme().sidebar_foreground)
+                .child(top_nav)
+                .child(top_divider)
                 .child(mode_tabs)
                 .child(self.render_bot_nsh_sidebar(window, cx))
                 .into_any_element();
@@ -61270,7 +61336,6 @@ impl VibexWorkbench {
         } else {
             BTreeMap::new()
         };
-        let strings = self.strings();
         let groups = self.sidebar_filtered_groups();
         let filter_narrowed = self.sidebar_session_filter.narrowed();
         let reorder_enabled = !self.sidebar_batch_mode;
@@ -61324,8 +61389,6 @@ impl VibexWorkbench {
         } else {
             strings.sidebar_collapse_all
         };
-        let management_selected = self.ui_state.workbench.active_tab == "management";
-        let usage_selected = self.ui_state.workbench.active_tab == "usage";
         let root_drop_active =
             self.sidebar_organization_root_drop_active(&SidebarOrganizationScope::Root);
         // Only a live drag may light the sidebar up: the flag outlives a drag
@@ -61354,70 +61417,9 @@ impl VibexWorkbench {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.finish_sidebar_rename_on_blur(cx)),
             )
+            .child(top_nav)
+            .child(top_divider)
             .child(mode_tabs)
-            .child(
-                v_flex()
-                    .flex_none()
-                    .gap_1()
-                    .px_4()
-                    .pt_1()
-                    .child(
-                        Button::new("sidebar-new-session")
-                            .small()
-                            .ghost()
-                            .w_full()
-                            .h(px(32.0))
-                            .justify_start()
-                            .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                            .icon(Icon::new(IconName::Plus).mr_2())
-                            .label(strings.sidebar_new_session)
-                            .child(div().flex_1())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_new_session(None, window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("sidebar-config-center")
-                            .small()
-                            .ghost()
-                            .w_full()
-                            .h(px(32.0))
-                            .justify_start()
-                            .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                            .selected(management_selected)
-                            .icon(Icon::new(IconName::Settings).mr_2())
-                            .label(strings.sidebar_providers)
-                            .child(div().flex_1())
-                            .on_click(cx.listener(|this, _, _, cx| this.open_management(cx))),
-                    )
-                    .child(
-                        Button::new("sidebar-usage-statistics")
-                            .small()
-                            .ghost()
-                            .w_full()
-                            .h(px(32.0))
-                            .justify_start()
-                            .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                            .selected(usage_selected)
-                            .icon(
-                                Icon::default()
-                                    .path("icons/vibex/activity.svg")
-                                    .size(px(16.0))
-                                    .mr_2(),
-                            )
-                            .label(locale::text("Usage Statistics", "用量统计", "用量統計"))
-                            .child(div().flex_1())
-                            .on_click(cx.listener(|this, _, _, cx| this.open_usage(None, cx))),
-                    ),
-            )
-            .child(
-                div()
-                    .mx_4()
-                    .mt_3()
-                    .h(px(1.0))
-                    .flex_none()
-                    .bg(cx.theme().sidebar_border.opacity(0.70)),
-            )
             .child(
                 h_flex()
                     .min_h(px(24.0))
@@ -61425,7 +61427,7 @@ impl VibexWorkbench {
                     .items_center()
                     .justify_between()
                     .px_4()
-                    .pt_3()
+                    .pt_2()
                     .child(
                         div()
                             .text_sm()
@@ -76160,8 +76162,7 @@ impl VibexWorkbench {
                 let chip_bg = inline_tokens::inline_token_opaque_chip_bg(chip_color, 0.14, cx);
                 let chip_hover_bg =
                     inline_tokens::inline_token_opaque_chip_bg(chip_color, 0.22, cx);
-                let chip_border =
-                    inline_tokens::inline_token_opaque_chip_bg(chip_color, 0.34, cx);
+                let chip_border = inline_tokens::inline_token_opaque_chip_bg(chip_color, 0.34, cx);
                 let chip_hover_border =
                     inline_tokens::inline_token_opaque_chip_bg(chip_color, 0.55, cx);
                 let preview_attachment = attachment.clone();

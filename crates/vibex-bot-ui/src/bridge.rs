@@ -162,12 +162,52 @@ pub struct BotIdleCandidate {
     pub idle_days: u64,
 }
 
-/// Immutable state snapshot pushed from GPUI (`VibexWorkbench`) to NSH (`BotSpaceRoot`).
+/// Packed 32-bit `0xRRGGBBAA` sRGB color token passed from the GPUI host's
+/// active Vibex theme to the embedded NSH Bot Space views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ThemeRgba(pub u32);
+
+/// Full semantic palette resolved from the user's currently selected Vibex
+/// theme so the embedded NSH Bot UI blends seamlessly with the desktop shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BotSpaceThemePalette {
+    pub dark: bool,
+    pub sidebar_bg: ThemeRgba,
+    pub canvas_bg: ThemeRgba,
+    pub inspector_bg: ThemeRgba,
+    pub glass_header_bg: ThemeRgba,
+    pub surface_card: ThemeRgba,
+    pub surface_elevated: ThemeRgba,
+    pub surface_subtle: ThemeRgba,
+    pub surface_hover: ThemeRgba,
+    pub surface_active: ThemeRgba,
+    pub pill_track: ThemeRgba,
+    pub input_bg: ThemeRgba,
+    pub border: ThemeRgba,
+    pub border_subtle: ThemeRgba,
+    pub border_strong: ThemeRgba,
+    pub fg: ThemeRgba,
+    pub fg_secondary: ThemeRgba,
+    pub fg_muted: ThemeRgba,
+    pub primary: ThemeRgba,
+    pub primary_hover: ThemeRgba,
+    pub primary_fg: ThemeRgba,
+    pub success: ThemeRgba,
+    pub warning: ThemeRgba,
+    pub danger: ThemeRgba,
+    pub danger_fg: ThemeRgba,
+    pub bot_bubble_bg: ThemeRgba,
+    pub bot_bubble_border: ThemeRgba,
+    pub scrim: ThemeRgba,
+}
+
+/// Immutable state snapshot pushed from GPUI (`VibexWorkbench`) to NSH Bot roots.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BotSpaceSnapshot {
     pub revision: u64,
     pub locale: BotSpaceLocale,
     pub dark_mode: bool,
+    pub theme_palette: Option<BotSpaceThemePalette>,
     pub host_label: String,
     pub host_offline: bool,
     pub all_paused: bool,

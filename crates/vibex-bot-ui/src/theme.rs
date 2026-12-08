@@ -4,9 +4,33 @@
 use nsh_core::prelude::*;
 use vibex_core::{BotAutonomyPreset, BotAvatarColor, BotMascotSpecies, BotReplyStyle};
 
-use crate::bridge::BotSpaceLocale;
+use crate::bridge::{BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, ThemeRgba};
 
-/// Complete semantic surface palette for a single appearance mode (Light/Dark).
+/// Adjust the opacity channel of an `Hsla` color.
+#[inline]
+pub fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
+    Hsla {
+        a: alpha.clamp(0.0, 1.0),
+        ..color
+    }
+}
+
+/// Pick a crisp light or dark foreground ink for an arbitrary fill color.
+#[inline]
+pub fn contrast_fg(bg: Hsla) -> Hsla {
+    if bg.l > 0.64 {
+        rgb(0x111318).into()
+    } else {
+        rgb(0xFFFFFF).into()
+    }
+}
+
+#[inline]
+fn to_hsla(c: ThemeRgba) -> Hsla {
+    rgba(c.0).into()
+}
+
+/// Complete semantic surface palette for the embedded NSH Bot Space.
 #[derive(Clone, Copy)]
 pub struct SpaceTheme {
     pub dark: bool,
@@ -28,16 +52,59 @@ pub struct SpaceTheme {
     pub fg_secondary: Hsla,
     pub fg_muted: Hsla,
     pub primary: Hsla,
+    pub primary_hover: Hsla,
     pub primary_fg: Hsla,
     pub success: Hsla,
     pub warning: Hsla,
     pub danger: Hsla,
+    pub danger_fg: Hsla,
     pub bot_bubble_bg: Hsla,
     pub bot_bubble_border: Hsla,
     pub scrim: Hsla,
 }
 
 impl SpaceTheme {
+    /// Resolve `SpaceTheme` from the desktop snapshot's active Vibex theme
+    /// palette, falling back to `for_mode(snap.dark_mode)` when unset.
+    pub fn from_snapshot(snap: &BotSpaceSnapshot) -> Self {
+        snap.theme_palette
+            .map(Self::from_palette)
+            .unwrap_or_else(|| Self::for_mode(snap.dark_mode))
+    }
+
+    pub fn from_palette(p: BotSpaceThemePalette) -> Self {
+        Self {
+            dark: p.dark,
+            sidebar_bg: to_hsla(p.sidebar_bg),
+            canvas_bg: to_hsla(p.canvas_bg),
+            inspector_bg: to_hsla(p.inspector_bg),
+            glass_header_bg: to_hsla(p.glass_header_bg),
+            surface_card: to_hsla(p.surface_card),
+            surface_elevated: to_hsla(p.surface_elevated),
+            surface_subtle: to_hsla(p.surface_subtle),
+            surface_hover: to_hsla(p.surface_hover),
+            surface_active: to_hsla(p.surface_active),
+            pill_track: to_hsla(p.pill_track),
+            input_bg: to_hsla(p.input_bg),
+            border: to_hsla(p.border),
+            border_subtle: to_hsla(p.border_subtle),
+            border_strong: to_hsla(p.border_strong),
+            fg: to_hsla(p.fg),
+            fg_secondary: to_hsla(p.fg_secondary),
+            fg_muted: to_hsla(p.fg_muted),
+            primary: to_hsla(p.primary),
+            primary_hover: to_hsla(p.primary_hover),
+            primary_fg: to_hsla(p.primary_fg),
+            success: to_hsla(p.success),
+            warning: to_hsla(p.warning),
+            danger: to_hsla(p.danger),
+            danger_fg: to_hsla(p.danger_fg),
+            bot_bubble_bg: to_hsla(p.bot_bubble_bg),
+            bot_bubble_border: to_hsla(p.bot_bubble_border),
+            scrim: to_hsla(p.scrim),
+        }
+    }
+
     pub fn for_mode(dark: bool) -> Self {
         if dark {
             Self {
@@ -59,11 +126,13 @@ impl SpaceTheme {
                 fg: rgb(0xF5F6F8).into(),
                 fg_secondary: rgb(0xC6CBD4).into(),
                 fg_muted: rgb(0x88909E).into(),
-                primary: rgb(0x4F8EF7).into(),
-                primary_fg: rgb(0xFFFFFF).into(),
+                primary: rgb(0xE4E4E7).into(),
+                primary_hover: rgb(0xD4D4D8).into(),
+                primary_fg: rgb(0x09090B).into(),
                 success: rgb(0x34D399).into(),
                 warning: rgb(0xFBBF24).into(),
                 danger: rgb(0xF87171).into(),
+                danger_fg: rgb(0xFFFFFF).into(),
                 bot_bubble_bg: rgb(0x181A20).into(),
                 bot_bubble_border: rgba(0xFFFFFF14).into(),
                 scrim: rgba(0x000000A8).into(),
@@ -88,11 +157,13 @@ impl SpaceTheme {
                 fg: rgb(0x111318).into(),
                 fg_secondary: rgb(0x3F4552).into(),
                 fg_muted: rgb(0x6E7685).into(),
-                primary: rgb(0x2563EB).into(),
-                primary_fg: rgb(0xFFFFFF).into(),
+                primary: rgb(0x232328).into(),
+                primary_hover: rgb(0x303036).into(),
+                primary_fg: rgb(0xFAFAFA).into(),
                 success: rgb(0x10B981).into(),
                 warning: rgb(0xD97706).into(),
                 danger: rgb(0xDC2626).into(),
+                danger_fg: rgb(0xFFFFFF).into(),
                 bot_bubble_bg: rgb(0xF3F4F7).into(),
                 bot_bubble_border: rgba(0x0F172A0F).into(),
                 scrim: rgba(0x0F172A66).into(),

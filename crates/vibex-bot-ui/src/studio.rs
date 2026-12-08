@@ -24,7 +24,7 @@ use crate::{
     inspector::styled_input,
     theme::{
         ALL_AVATAR_COLORS, ALL_MASCOT_SPECIES, SpaceTheme, autonomy_label, bot_palette,
-        reply_style_label, species_label,
+        reply_style_label, species_label, with_alpha,
     },
 };
 
@@ -492,6 +492,7 @@ pub fn render_create_bot_studio(
                                 Some(icons::sparkles()),
                                 pal.grad_from,
                                 pal.grad_to,
+                                pal.bubble_fg,
                                 !can_create,
                                 move || {
                                     b_create.send(BotSpaceCommand::CreateBot {
@@ -608,8 +609,9 @@ pub fn render_doc_editor(
                         locale.tr("Save", "保存", "儲存")
                     },
                     Some(icons::check()),
-                    rgb(0x4F8EF7).into(),
-                    rgb(0x4F46E5).into(),
+                    theme.primary,
+                    theme.primary_hover,
+                    theme.primary_fg,
                     !can_save,
                     move || {
                         b_save.send(BotSpaceCommand::SaveDocEditor {
@@ -814,7 +816,7 @@ pub fn render_idle_cleanup_modal(
                 .py(px(10.0))
                 .rounded(px(12.0))
                 .bg(if is_sel {
-                    rgba(0xEF444414).into()
+                    with_alpha(theme.danger, 0.08)
                 } else {
                     theme.surface_subtle
                 })
@@ -836,7 +838,7 @@ pub fn render_idle_cleanup_modal(
                 )
                 .child(badge_pill(
                     days_label,
-                    rgba(0xF59E0B22).into(),
+                    with_alpha(theme.warning, 0.14),
                     theme.warning,
                 )),
         );
@@ -918,8 +920,9 @@ pub fn render_idle_cleanup_modal(
                         .child(gradient_button(
                             locale.tr("Archive Selected", "归档所选", "封存所選"),
                             Some(icons::trash()),
-                            rgb(0xF87171).into(),
-                            rgb(0xDC2626).into(),
+                            theme.danger,
+                            theme.danger,
+                            theme.danger_fg,
                             to_archive.is_empty(),
                             move || {
                                 b_archive

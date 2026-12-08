@@ -21,7 +21,7 @@ use crate::{
     icons,
     theme::{
         ALL_AVATAR_COLORS, ALL_MASCOT_SPECIES, SpaceTheme, autonomy_label, bot_palette,
-        reply_style_label, species_label,
+        reply_style_label, species_label, with_alpha,
     },
 };
 
@@ -310,6 +310,7 @@ fn render_bot_details_tab(
                             None,
                             pal.grad_from,
                             pal.grad_to,
+                            pal.bubble_fg,
                             !can_add,
                             move || {
                                 b_create.send(BotSpaceCommand::CreateRoutine {
@@ -392,7 +393,7 @@ fn render_bot_details_tab(
                                 24.0,
                                 13.0,
                                 theme.fg_muted,
-                                rgba(0xEF444422).into(),
+                                with_alpha(theme.danger, 0.14),
                                 None,
                                 move || {
                                     b_del.send(BotSpaceCommand::DeleteRoutine {
@@ -624,6 +625,7 @@ fn render_bot_details_tab(
                     Some(icons::check()),
                     pal.grad_from,
                     pal.grad_to,
+                    pal.bubble_fg,
                     save_name.trim().is_empty(),
                     move || {
                         b_save.send(BotSpaceCommand::UpdateBotProfile {
@@ -703,9 +705,9 @@ fn render_bot_details_tab(
                 .w_full()
                 .p(px(10.0))
                 .rounded(px(11.0))
-                .bg(rgba(0xEF444416))
+                .bg(with_alpha(theme.danger, 0.09))
                 .border_1()
-                .border_color(rgba(0xEF444444))
+                .border_color(with_alpha(theme.danger, 0.28))
                 .gap(px(8.0))
                 .child(
                     text(locale.tr(
@@ -726,7 +728,7 @@ fn render_bot_details_tab(
                             Some(icons::trash()),
                             theme.danger,
                             theme.danger,
-                            rgb(0xFFFFFF).into(),
+                            theme.danger_fg,
                             None,
                             move || {
                                 sig.confirm_delete_bot.set(None);
@@ -747,10 +749,10 @@ fn render_bot_details_tab(
             view().child(pill_button(
                 locale.tr("Delete Bot", "删除 Bot", "刪除 Bot"),
                 Some(icons::trash()),
-                rgba(0xEF444412).into(),
-                rgba(0xEF444424).into(),
+                with_alpha(theme.danger, 0.08),
+                with_alpha(theme.danger, 0.16),
                 theme.danger,
-                Some(rgba(0xEF444433).into()),
+                Some(with_alpha(theme.danger, 0.22)),
                 move || sig.confirm_delete_bot.set(Some(bid_arm.clone())),
             ))
         });
@@ -872,7 +874,7 @@ fn render_bot_library_tab(
                         move || {
                             badge_pill(
                                 locale.tr("Drifted", "有差异", "有差異"),
-                                rgba(0xF59E0B22).into(),
+                                with_alpha(theme.warning, 0.14),
                                 theme.warning,
                             )
                         },
@@ -1108,7 +1110,7 @@ fn render_bot_computer_tab(
                 )
                 .child(badge_pill(
                     locale.tr("Local", "本机", "本機"),
-                    rgba(0x10B98120).into(),
+                    with_alpha(theme.success, 0.13),
                     theme.success,
                 )),
         )
@@ -1450,8 +1452,9 @@ pub fn render_room_inspector(
                                 gradient_button(
                                     locale.tr("Save name", "保存名称", "儲存名稱"),
                                     Some(icons::check()),
-                                    rgb(0x4F8EF7).into(),
-                                    rgb(0x4F46E5).into(),
+                                    theme.primary,
+                                    theme.primary_hover,
+                                    theme.primary_fg,
                                     save_title.trim().is_empty(),
                                     move || {
                                         b_save.send(BotSpaceCommand::UpdateRoom {
@@ -1504,7 +1507,7 @@ pub fn render_room_inspector(
                                         Some(icons::trash()),
                                         theme.danger,
                                         theme.danger,
-                                        rgb(0xFFFFFF).into(),
+                                        theme.danger_fg,
                                         None,
                                         move || {
                                             sig.confirm_delete_room.set(None);
@@ -1526,10 +1529,10 @@ pub fn render_room_inspector(
                         view().child(pill_button(
                             locale.tr("Delete Group", "删除群聊", "刪除群聊"),
                             Some(icons::trash()),
-                            rgba(0xEF444412).into(),
-                            rgba(0xEF444424).into(),
+                            with_alpha(theme.danger, 0.08),
+                            with_alpha(theme.danger, 0.16),
                             theme.danger,
-                            Some(rgba(0xEF444433).into()),
+                            Some(with_alpha(theme.danger, 0.22)),
                             move || sig.confirm_delete_room.set(Some(rid_arm.clone())),
                         ))
                     }))
@@ -1646,7 +1649,7 @@ pub fn render_room_inspector(
                                         .child(if is_lead {
                                             view().child(badge_pill(
                                                 locale.tr("Lead", "主责", "主責"),
-                                                rgba(0x4F8EF722).into(),
+                                                with_alpha(theme.primary, 0.14),
                                                 theme.primary,
                                             ))
                                         } else {
@@ -1679,7 +1682,7 @@ pub fn render_room_inspector(
                                                     22.0,
                                                     12.0,
                                                     theme.fg_muted,
-                                                    rgba(0xEF444422).into(),
+                                                    with_alpha(theme.danger, 0.14),
                                                     None,
                                                     move || {
                                                         b.send(BotSpaceCommand::UpdateRoom {

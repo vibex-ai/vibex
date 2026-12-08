@@ -4,7 +4,10 @@ use nsh_base::button;
 use nsh_core::{element::ImageSrc, prelude::*};
 use vibex_core::ScheduledTaskSchedule;
 
-use crate::{bridge::BotSpaceLocale, theme::SpaceTheme};
+use crate::{
+    bridge::BotSpaceLocale,
+    theme::{SpaceTheme, contrast_fg},
+};
 
 /// Spring-animated native-style toggle switch.
 pub fn toggle_switch(
@@ -14,6 +17,11 @@ pub fn toggle_switch(
     on_toggle: impl Fn() + 'static,
 ) -> impl IntoElement {
     let track_bg = if checked { accent } else { theme.pill_track };
+    let thumb_bg = if checked {
+        contrast_fg(accent)
+    } else {
+        theme.surface_elevated
+    };
     let thumb_x = if checked { 16.0 } else { 0.0 };
 
     button()
@@ -37,7 +45,7 @@ pub fn toggle_switch(
             view()
                 .size(px(16.0))
                 .rounded_full()
-                .bg(rgb(0xFFFFFF))
+                .bg(thumb_bg)
                 .shadow_xs()
                 .translate_x(px(thumb_x))
                 .transition_all()
@@ -122,17 +130,17 @@ pub fn pill_button(
     )
 }
 
-/// Luminous primary gradient button with soft shadow and tactile press feedback.
+/// Primary gradient button with soft shadow, tactile press feedback, and theme-safe foreground ink.
 pub fn gradient_button(
     label: impl Into<String>,
     icon: Option<ImageSrc>,
     from: Hsla,
     to: Hsla,
+    fg: Hsla,
     disabled: bool,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     let label_str = label.into();
-    let white: Hsla = rgb(0xFFFFFF).into();
     let mut btn = button()
         .disabled(disabled)
         .on_press(on_press)
@@ -156,14 +164,14 @@ pub fn gradient_button(
         .disabled_style(|s| s.opacity(0.42));
 
     if let Some(ic) = icon {
-        btn = btn.child(svg(ic).size(px(14.0)).text_color(white));
+        btn = btn.child(svg(ic).size(px(14.0)).text_color(fg));
     }
 
     btn.child(
         text(label_str)
             .text_size(px(12.5))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(white),
+            .text_color(fg),
     )
 }
 

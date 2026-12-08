@@ -20,7 +20,8 @@ use vibex_bot::redact_secrets;
 use vibex_bot_ui::{
     BotDocEditorSnapshot, BotDocTarget, BotFilePreviewSnapshot, BotIdleCandidate, BotMainRoot,
     BotProjectChoice, BotRoutinePreset, BotSidebarRoot, BotSpaceBridge, BotSpaceCommand,
-    BotSpaceLocale, BotSpaceSnapshot, BotSpaceViewTarget, BotWorkspaceFileItem,
+    BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
+    BotWorkspaceFileItem, ThemeRgba,
 };
 use vibex_core::{
     BotAvatar, BotAvatarKind, BotExecutionPolicy, BotExpressionState, BotId, BotMemoryScope,
@@ -252,7 +253,6 @@ impl VibexWorkbench {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(cx.theme().background)
             .child(main_view)
             .into_any_element()
     }
@@ -264,6 +264,7 @@ impl VibexWorkbench {
             _ => BotSpaceLocale::En,
         };
         let dark_mode = cx.theme().is_dark();
+        let theme_palette = Some(build_bot_theme_palette(cx));
         let host_label = self.bot_host_label();
         let host_offline = self.bot_host_is_offline();
         let all_paused = !self.bot_shell.bots.is_empty()
@@ -360,6 +361,7 @@ impl VibexWorkbench {
             revision: 0,
             locale,
             dark_mode,
+            theme_palette,
             host_label,
             host_offline,
             all_paused,
@@ -1656,4 +1658,59 @@ fn write_bot_doc_file(path: &Path, raw_content: &str) -> Result<usize, String> {
     std::fs::write(&tmp_path, normalized.as_bytes()).map_err(|err| err.to_string())?;
     std::fs::rename(&tmp_path, path).map_err(|err| err.to_string())?;
     Ok(redacted.redaction_count)
+}
+
+fn hsla_to_theme_rgba(color: gpui::Hsla) -> ThemeRgba {
+    let rgba: gpui::Rgba = color.into();
+    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let a = (rgba.a.clamp(0.0, 1.0) * 255.0).round() as u32;
+    ThemeRgba((r << 24) | (g << 16) | (b << 8) | a)
+}
+
+fn build_bot_theme_palette<T>(cx: &Context<T>) -> BotSpaceThemePalette {
+    let t = cx.theme();
+    let is_dark = t.is_dark();
+    // When a wallpaper backdrop makes `t.sidebar` translucent, the desktop's
+    // `render_agent_sidebar` already paints `.bg(cx.theme().sidebar)`; keep
+    // the nested NSH sidebar root transparent so alpha doesn't double-compound.
+    let sidebar_bg = if t.sidebar.a < 0.99 {
+        ThemeRgba(0x00000000)
+    } else {
+        hsla_to_theme_rgba(t.sidebar)
+    };
+    BotSpaceThemePalette {
+        dark: is_dark,
+        sidebar_bg,
+        canvas_bg: hsla_to_theme_rgba(t.background),
+        inspector_bg: hsla_to_theme_rgba(crate::theme::semantic_color(
+            "right-rail-surface",
+            is_dark,
+        )),
+        glass_header_bg: hsla_to_theme_rgba(t.background.opacity(0.92)),
+        surface_card: hsla_to_theme_rgba(crate::theme::semantic_color("card", is_dark)),
+        surface_elevated: hsla_to_theme_rgba(t.popover),
+        surface_subtle: hsla_to_theme_rgba(t.muted.opacity(if is_dark { 0.45 } else { 0.55 })),
+        surface_hover: hsla_to_theme_rgba(crate::theme::hover_wash(is_dark)),
+        surface_active: hsla_to_theme_rgba(crate::theme::active_wash(is_dark)),
+        pill_track: hsla_to_theme_rgba(crate::theme::tab_strip_plate(t)),
+        input_bg: hsla_to_theme_rgba(crate::theme::semantic_color("composer-surface", is_dark)),
+        border: hsla_to_theme_rgba(t.border),
+        border_subtle: hsla_to_theme_rgba(t.border.opacity(0.60)),
+        border_strong: hsla_to_theme_rgba(t.foreground.opacity(if is_dark { 0.24 } else { 0.22 })),
+        fg: hsla_to_theme_rgba(t.foreground),
+        fg_secondary: hsla_to_theme_rgba(t.secondary_foreground),
+        fg_muted: hsla_to_theme_rgba(t.muted_foreground),
+        primary: hsla_to_theme_rgba(t.primary),
+        primary_hover: hsla_to_theme_rgba(t.primary_hover),
+        primary_fg: hsla_to_theme_rgba(t.primary_foreground),
+        success: hsla_to_theme_rgba(t.success),
+        warning: hsla_to_theme_rgba(t.warning),
+        danger: hsla_to_theme_rgba(t.danger),
+        danger_fg: hsla_to_theme_rgba(t.danger_foreground),
+        bot_bubble_bg: hsla_to_theme_rgba(crate::theme::module_surface(is_dark)),
+        bot_bubble_border: hsla_to_theme_rgba(t.border.opacity(0.75)),
+        scrim: hsla_to_theme_rgba(t.overlay),
+    }
 }
