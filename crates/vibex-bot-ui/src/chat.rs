@@ -9,9 +9,9 @@ use nsh_base::{
 };
 use nsh_core::prelude::*;
 use vibex_core::{
-    BotAvatar, BotExpressionState, BotId, BotRoomMessage, BotRoomRecord, BotRoomSenderKind,
-    BotSoulDriftResolution, BotStatusSnapshot, BotTimelineEventKind, BotTimelineEventPayload,
-    ProjectId, TimelinePayload,
+    BotAvatar, BotAvatarKind, BotExpressionState, BotId, BotRoomMessage, BotRoomRecord,
+    BotRoomSenderKind, BotSoulDriftResolution, BotStatusSnapshot, BotTimelineEventKind,
+    BotTimelineEventPayload, ProjectId, TimelinePayload,
 };
 
 use crate::{
@@ -19,7 +19,7 @@ use crate::{
     bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot},
     controls::{badge_pill, format_time_hm, gradient_button, icon_btn, pill_button},
     icons,
-    theme::{SpaceTheme, bot_palette, contrast_fg, with_alpha},
+    theme::{SpaceTheme, avatar_color_label, bot_palette, contrast_fg, species_label, with_alpha},
 };
 
 /// Renders the Direct Bot IM conversation stage.
@@ -449,15 +449,30 @@ pub fn render_direct_chat(
                     &notice.message,
                 ) {
                     rendered_count += 1;
-                    stream = stream.child(render_inline_bot_event_pill(
-                        &event,
-                        &status_by_id,
-                        locale,
-                        theme,
-                        bridge.clone(),
-                        inspector_open,
-                        inspector_tab,
-                    ));
+                    if event.kind == BotTimelineEventKind::UpdatedAvatar {
+                        stream = stream.child(render_inline_avatar_updated_card(
+                            item.id.as_str(),
+                            &event,
+                            &bot.id,
+                            &status_by_id,
+                            locale,
+                            theme,
+                            bridge.clone(),
+                            inspector_open,
+                            inspector_tab,
+                            avatar_clock,
+                        ));
+                    } else {
+                        stream = stream.child(render_inline_bot_event_pill(
+                            &event,
+                            &status_by_id,
+                            locale,
+                            theme,
+                            bridge.clone(),
+                            inspector_open,
+                            inspector_tab,
+                        ));
+                    }
                 }
             }
             TimelinePayload::Error(err) => {
@@ -1786,6 +1801,15 @@ fn render_inline_bot_event_pill(
                 true,
             )
         }
+        BotTimelineEventKind::UpdatedAvatar => (
+            icons::sparkles(),
+            match locale {
+                BotSpaceLocale::En => format!("Updated {bot_name}'s avatar"),
+                BotSpaceLocale::ZhCn => format!("已更新 {bot_name} 的形象"),
+                BotSpaceLocale::ZhTw => format!("已更新 {bot_name} 的形象"),
+            },
+            true,
+        ),
     };
 
     let target_bot_id = event.bot_id.clone();
@@ -1839,4 +1863,182 @@ fn render_inline_bot_event_pill(
                     .text_color(theme.fg_muted),
             ),
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_inline_avatar_updated_card(
+    item_id: &str,
+    event: &BotTimelineEventPayload,
+    current_bot_id: &BotId,
+    status_by_id: &HashMap<&BotId, &BotStatusSnapshot>,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+    inspector_open: Signal<bool>,
+    inspector_tab: Signal<usize>,
+    avatar_clock: AvatarLiveClock,
+) -> impl IntoElement {
+    let target_status = event
+        .bot_id
+        .as_ref()
+        .and_then(|id| status_by_id.get(id))
+        .copied();
+    let is_self = event.bot_id.as_ref().is_none_or(|id| id == current_bot_id);
+    let bot_name = event
+        .bot_name
+        .as_deref()
+        .or_else(|| target_status.map(|s| s.bot.name.as_str()))
+        .unwrap_or("Bot");
+
+    let avatar = event
+        .avatar
+        .clone()
+        .or_else(|| target_status.map(|s| s.bot.avatar.clone()))
+        .unwrap_or_default();
+    let pal = bot_palette(avatar.tile_color, theme.dark);
+    let live_key = format!("timeline-avatar:{item_id}:v{}", avatar.revision);
+
+    let heading = if is_self {
+        locale
+            .tr("Updated avatar", "已更新形象", "已更新形象")
+            .to_string()
+    } else {
+        match locale {
+            BotSpaceLocale::En => format!("Updated {bot_name}'s avatar"),
+            BotSpaceLocale::ZhCn => format!("已更新 {bot_name} 的形象"),
+            BotSpaceLocale::ZhTw => format!("已更新 {bot_name} 的形象"),
+        }
+    };
+
+    let (shape_title, kind_badge) = match &avatar.kind {
+        BotAvatarKind::Silhouette { spec } => (
+            spec.name.clone(),
+            locale.tr("3D Silhouette", "3D 轮廓", "3D 輪廓"),
+        ),
+        BotAvatarKind::Mascot { species } => (
+            species_label(*species, locale).to_string(),
+            locale.tr("Mascot", "内置形象", "內建形象"),
+        ),
+        BotAvatarKind::Emoji { emoji } => (emoji.clone(), locale.tr("Emoji", "表情", "表情")),
+        BotAvatarKind::CustomImage { .. } => (
+            event.title.clone().unwrap_or_else(|| {
+                locale
+                    .tr("Custom image", "自定义图片", "自訂圖片")
+                    .to_string()
+            }),
+            locale.tr("Image", "图片", "圖片"),
+        ),
+    };
+
+    let color_label = avatar_color_label(avatar.tile_color, locale);
+    let rev_label = format!("v{}", avatar.revision);
+    let peer_bot_id = (!is_self).then(|| event.bot_id.clone()).flatten();
+    let b_click = bridge.clone();
+
+    view()
+        .w_full()
+        .flex_row()
+        .justify_center()
+        .py(px(2.0))
+        .child(
+            button()
+                .on_press(move || {
+                    avatar_clock.trigger_happy();
+                    if let Some(bid) = &peer_bot_id {
+                        b_click.send(BotSpaceCommand::SelectBot(bid.clone()));
+                    }
+                    inspector_open.set(true);
+                    inspector_tab.set(0);
+                })
+                .max_w(px(368.0))
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .px(px(12.0))
+                .py(px(9.0))
+                .rounded(px(16.0))
+                .bg(theme.surface_card)
+                .border_1()
+                .border_color(with_alpha(pal.accent, 0.28))
+                .shadow_2xs()
+                .cursor_pointer()
+                .transition_all()
+                .duration(140.0)
+                .ease_out()
+                .hover(move |s| s.bg(theme.surface_hover))
+                .child(
+                    view()
+                        .p(px(4.0))
+                        .rounded_full()
+                        .bg(pal.soft_tint)
+                        .flex_shrink_0()
+                        .child(bot_avatar_live(
+                            &live_key,
+                            &avatar,
+                            BotExpressionState::Idle,
+                            50.0,
+                            theme.dark,
+                            false,
+                            avatar_clock,
+                        )),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(3.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(svg(icons::sparkles()).size(px(12.0)).text_color(pal.accent))
+                                .child(
+                                    text(heading)
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.fg_muted),
+                                ),
+                        )
+                        .child(
+                            text(shape_title)
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg)
+                                .truncate(),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(view().size(px(8.0)).rounded_full().bg(pal.accent))
+                                        .child(
+                                            text(color_label)
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.fg_secondary),
+                                        ),
+                                )
+                                .child(badge_pill(kind_badge, pal.soft_tint, pal.accent))
+                                .child(
+                                    text(rev_label)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.fg_muted),
+                                ),
+                        ),
+                )
+                .child(
+                    svg(icons::chevron_right())
+                        .size(px(14.0))
+                        .text_color(theme.fg_muted),
+                ),
+        )
 }

@@ -1339,11 +1339,12 @@ pub enum BotTimelineEventKind {
     MessageFromBot,
     CreatedRoutine,
     RunningRoutine,
+    UpdatedAvatar,
 }
 
 /// Structured JSON payload carried by `SystemNoticePayload.message` when the
 /// timeline item's correlation starts with `BOT_TIMELINE_EVENT_CORRELATION_PREFIX`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotTimelineEventPayload {
     pub kind: BotTimelineEventKind,
@@ -1357,6 +1358,8 @@ pub struct BotTimelineEventPayload {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<BotAvatar>,
 }
 
 impl BotTimelineEventPayload {
@@ -1830,5 +1833,52 @@ mod tests {
             "/home/peatboy/.vibex/desktop-preview/worktrees/my-repo",
             None,
         ));
+    }
+
+    #[test]
+    fn updated_avatar_timeline_event_round_trips() {
+        let payload = BotTimelineEventPayload {
+            kind: BotTimelineEventKind::UpdatedAvatar,
+            bot_id: Some(BotId::new()),
+            bot_name: Some("Nova".to_string()),
+            task_id: None,
+            title: Some("Puffy Cloud".to_string()),
+            detail: Some("sky · v2".to_string()),
+            avatar: Some(BotAvatar {
+                kind: BotAvatarKind::Silhouette {
+                    spec: BotSilhouetteSpec {
+                        id: "puffy-cloud".to_string(),
+                        name: "Puffy Cloud".to_string(),
+                        body_path: "M 20 20 L 80 20 L 80 80 L 20 80 Z".to_string(),
+                        eyes: BotSilhouetteEyes {
+                            x: 50.0,
+                            y: 48.0,
+                            spacing: 16.0,
+                            scale: 1.0,
+                        },
+                    },
+                },
+                tile_color: BotAvatarColor::Sky,
+                outfit: None,
+                revision: 2,
+            }),
+        };
+        let encoded = serde_json::to_string(&payload).unwrap();
+        let parsed = BotTimelineEventPayload::try_parse_from_notice(
+            Some("vibex:bot_event:updated_avatar:test"),
+            &encoded,
+        )
+        .unwrap();
+        assert_eq!(parsed, payload);
+
+        // Legacy payload without avatar field still deserializes cleanly.
+        let legacy = r#"{"kind":"created_bot","botName":"Helper"}"#;
+        let parsed_legacy = BotTimelineEventPayload::try_parse_from_notice(
+            Some("vibex:bot_event:created_bot:old"),
+            legacy,
+        )
+        .unwrap();
+        assert_eq!(parsed_legacy.kind, BotTimelineEventKind::CreatedBot);
+        assert!(parsed_legacy.avatar.is_none());
     }
 }

@@ -1580,6 +1580,7 @@ impl BotService {
             BotTimelineEventKind::MessageFromBot => "message_from_bot",
             BotTimelineEventKind::CreatedRoutine => "created_routine",
             BotTimelineEventKind::RunningRoutine => "running_routine",
+            BotTimelineEventKind::UpdatedAvatar => "updated_avatar",
         };
         let correlation = format!(
             "{BOT_TIMELINE_EVENT_CORRELATION_PREFIX}{kind_slug}:{}",
@@ -4014,6 +4015,7 @@ impl BotService {
                     task_id: Some(task.id.clone()),
                     title: Some(task.title.clone()),
                     detail: Some(describe_routine_schedule(&task.schedule)),
+                    avatar: None,
                 },
             );
         }

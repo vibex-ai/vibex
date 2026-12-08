@@ -401,6 +401,21 @@ pub fn species_label(sp: BotMascotSpecies, locale: BotSpaceLocale) -> &'static s
     }
 }
 
+pub fn avatar_color_label(color: BotAvatarColor, locale: BotSpaceLocale) -> &'static str {
+    match color {
+        BotAvatarColor::Sky => locale.tr("Sky", "天蓝", "天藍"),
+        BotAvatarColor::Indigo => locale.tr("Indigo", "靛蓝", "靛藍"),
+        BotAvatarColor::Plum => locale.tr("Plum", "梅紫", "梅紫"),
+        BotAvatarColor::Rose => locale.tr("Rose", "玫红", "玫紅"),
+        BotAvatarColor::Coral => locale.tr("Coral", "珊瑚", "珊瑚"),
+        BotAvatarColor::Amber => locale.tr("Amber", "琥珀", "琥珀"),
+        BotAvatarColor::Emerald => locale.tr("Emerald", "翠绿", "翠綠"),
+        BotAvatarColor::Teal => locale.tr("Teal", "青碧", "青碧"),
+        BotAvatarColor::Slate => locale.tr("Slate", "石板灰", "石板灰"),
+        BotAvatarColor::Obsidian => locale.tr("Obsidian", "曜石黑", "曜石黑"),
+    }
+}
+
 pub fn reply_style_label(style: BotReplyStyle, locale: BotSpaceLocale) -> &'static str {
     match style {
         BotReplyStyle::Concise => locale.tr("Concise", "简明", "簡明"),

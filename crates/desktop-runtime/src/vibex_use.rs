@@ -5881,6 +5881,7 @@ impl VibexUseService {
                 task_id: None,
                 title: Some(created.name.clone()),
                 detail: (!created.description.is_empty()).then(|| created.description.clone()),
+                avatar: None,
             },
         );
 
@@ -5910,6 +5911,7 @@ impl VibexUseService {
                         task_id: None,
                         title: None,
                         detail: Some(preview.clone()),
+                        avatar: None,
                     },
                 );
                 if let Some(target_session_id) = &created.home_session_id {
@@ -5922,6 +5924,7 @@ impl VibexUseService {
                             task_id: None,
                             title: None,
                             detail: Some(preview),
+                            avatar: None,
                         },
                     );
                 }
@@ -5976,6 +5979,7 @@ impl VibexUseService {
                 task_id: None,
                 title: None,
                 detail: Some(preview.clone()),
+                avatar: None,
             },
         );
         if let Some(target_session_id) = outcome
@@ -5992,6 +5996,7 @@ impl VibexUseService {
                     task_id: None,
                     title: None,
                     detail: Some(preview),
+                    avatar: None,
                 },
             );
         }
@@ -6088,6 +6093,7 @@ impl VibexUseService {
                     task_id: Some(task.id.clone()),
                     title: Some(task.title.clone()),
                     detail: Some(crate::bot::describe_routine_schedule(&task.schedule)),
+                    avatar: None,
                 },
             );
         }
@@ -6352,10 +6358,12 @@ impl VibexUseService {
         arguments: &serde_json::Value,
     ) -> VibexResult<serde_json::Value> {
         let (bots, caller_bot) = self.require_bot_context(actor)?;
+        let caller_bot_id = caller_bot.id.clone();
         let target_bot = match optional_string(arguments, "targetBot", 128) {
             Some(target_ref) => Self::resolve_bot_by_ref(&bots, &target_ref)?,
             None => caller_bot,
         };
+        let is_self_update = target_bot.id == caller_bot_id;
 
         let tile_color = optional_string(arguments, "tileColor", 32)
             .or_else(|| optional_string(arguments, "color", 32))
@@ -6410,6 +6418,33 @@ impl VibexUseService {
             memory_config: None,
             look_around: None,
         })?;
+
+        let avatar_title = match &updated.avatar.kind {
+            vibex_core::BotAvatarKind::Silhouette { spec } => Some(spec.name.clone()),
+            vibex_core::BotAvatarKind::Mascot { species } => Some(format!("{species:?}")),
+            vibex_core::BotAvatarKind::Emoji { emoji } => Some(emoji.clone()),
+            vibex_core::BotAvatarKind::CustomImage { .. } => None,
+        };
+        let avatar_detail = Some(format!(
+            "{:?} · v{}",
+            updated.avatar.tile_color, updated.avatar.revision
+        ));
+        let event_payload = vibex_core::BotTimelineEventPayload {
+            kind: vibex_core::BotTimelineEventKind::UpdatedAvatar,
+            bot_id: Some(updated.id.clone()),
+            bot_name: Some(updated.name.clone()),
+            task_id: None,
+            title: avatar_title,
+            detail: avatar_detail,
+            avatar: Some(updated.avatar.clone()),
+        };
+        let _ = bots.append_bot_timeline_event(&actor.session_id, event_payload.clone());
+        if !is_self_update
+            && let Some(target_session_id) = &updated.home_session_id
+            && target_session_id != &actor.session_id
+        {
+            let _ = bots.append_bot_timeline_event(target_session_id, event_payload);
+        }
 
         let mut response = serde_json::json!({
             "botId": updated.id.as_str(),
