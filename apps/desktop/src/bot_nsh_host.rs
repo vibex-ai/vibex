@@ -696,13 +696,14 @@ impl VibexWorkbench {
                 this.bot_shell.is_sending = false;
                 match result {
                     Ok(Ok(items)) => {
+                        if let Some(sid) = items.first().map(|item| item.session_id.clone()) {
+                            this.register_bot_home_session(&bot_id, &sid);
+                            if this.view_session_id.as_ref() != Some(&sid) {
+                                this.select_session(sid, cx);
+                            }
+                        }
                         this.refresh_bots_snapshot(cx);
                         this.refresh_bot_detail(bot_id, cx);
-                        if let Some(sid) = items.first().map(|item| item.session_id.clone())
-                            && this.view_session_id.as_ref() != Some(&sid)
-                        {
-                            this.select_session(sid, cx);
-                        }
                     }
                     Ok(Err(err)) => {
                         this.bot_shell.action_error = Some(err.message);
@@ -853,11 +854,18 @@ impl VibexWorkbench {
                     this.bot_shell.nsh_file_preview = None;
                     this.bot_shell.selected_bot_id = Some(bot.id.clone());
                     this.bot_shell.space_target = Some(BotSpaceTarget::Bot(bot.id.clone()));
-                    this.refresh_bots_snapshot(cx);
-                    this.load_agent_overview(cx);
+                    this.bot_shell
+                        .bot_home_workspace_ids
+                        .insert(bot.home_workspace_id.clone());
+                    this.bot_shell
+                        .bot_owned_workspace_ids
+                        .insert(bot.home_workspace_id.clone());
                     if let Some(session_id) = bot.home_session_id.clone() {
+                        this.register_bot_home_session(&bot.id, &session_id);
                         this.select_session(session_id, cx);
                     }
+                    this.refresh_bots_snapshot(cx);
+                    this.load_agent_overview(cx);
                     this.refresh_bot_detail(bot.id, cx);
                     cx.notify();
                 }

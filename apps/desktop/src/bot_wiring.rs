@@ -250,10 +250,36 @@ impl VibexWorkbench {
             .find(|bot| &bot.id == linked_bot_id)
     }
 
+    /// Synchronously records a newly created or switched Bot home session so
+    /// an immediate `select_session` stays in Bot mode even before the async
+    /// `refresh_bots_snapshot` round-trip returns.
+    pub(super) fn register_bot_home_session(
+        &mut self,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+    ) {
+        self.bot_shell
+            .session_to_bot
+            .insert(session_id.clone(), bot_id.clone());
+        if let Some(bot) = self.bot_shell.bots.iter_mut().find(|b| &b.id == bot_id) {
+            bot.home_session_id = Some(session_id.clone());
+        }
+        if let Some(status) = self
+            .bot_shell
+            .statuses
+            .iter_mut()
+            .find(|s| &s.bot.id == bot_id)
+        {
+            status.bot.home_session_id = Some(session_id.clone());
+        }
+    }
+
     /// Returns `true` when `session_id` belongs to a Bot (directly or via a
     /// Bot home workspace).
     pub(super) fn is_bot_session(&self, session_id: &VibexSessionId) -> bool {
-        if self.bot_for_session(session_id).is_some() {
+        if self.bot_for_session(session_id).is_some()
+            || self.bot_shell.session_to_bot.contains_key(session_id)
+        {
             return true;
         }
         self.sessions
@@ -486,15 +512,27 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let target_bot_id = bot_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend.bot().start_fresh_home_chat(bot_id).await
         });
         self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
             if let Ok(Ok(session)) = runner.await {
                 let _ = this.update(cx, |this, cx| {
+                    this.bot_shell
+                        .bot_home_workspace_ids
+                        .insert(session.workspace_id.clone());
+                    this.bot_shell
+                        .bot_owned_workspace_ids
+                        .insert(session.workspace_id.clone());
+                    this.register_bot_home_session(&target_bot_id, &session.id);
+                    this.bot_shell.bot_previews.remove(&target_bot_id);
+                    if !this.sessions.iter().any(|s| s.id == session.id) {
+                        this.sessions.insert(0, session.clone());
+                    }
+                    this.select_session(session.id, cx);
                     this.refresh_bots_snapshot(cx);
                     this.load_agent_overview(cx);
-                    this.select_session(session.id, cx);
                 });
             }
         }));

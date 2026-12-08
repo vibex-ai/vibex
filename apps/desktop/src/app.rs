@@ -61297,16 +61297,10 @@ impl VibexWorkbench {
                     .child(div().flex_1())
                     .on_click(cx.listener(|this, _, _, cx| this.open_usage(None, cx))),
             );
-        let top_divider = div()
-            .mx_4()
-            .mt_3()
-            .h(px(1.0))
-            .flex_none()
-            .bg(cx.theme().sidebar_border.opacity(0.70));
         let mode_tabs = div()
             .flex_none()
             .px_4()
-            .pt_3()
+            .pt_2()
             .pb_1()
             .child(self.render_sidebar_mode_tabs(cx));
         if self.bot_shell.bot_mode {
@@ -61318,7 +61312,6 @@ impl VibexWorkbench {
                 .bg(cx.theme().sidebar)
                 .text_color(cx.theme().sidebar_foreground)
                 .child(top_nav)
-                .child(top_divider)
                 .child(mode_tabs)
                 .child(self.render_bot_nsh_sidebar(window, cx))
                 .into_any_element();
@@ -61418,7 +61411,6 @@ impl VibexWorkbench {
                 cx.listener(|this, _, _, cx| this.finish_sidebar_rename_on_blur(cx)),
             )
             .child(top_nav)
-            .child(top_divider)
             .child(mode_tabs)
             .child(
                 h_flex()
@@ -95608,8 +95600,7 @@ fn timeline_turn_ui_segments(
 
     if let Some(conclusion) = conclusion_row {
         let has_ui_surface_after_conclusion = process_rows.iter().any(|row| {
-            row.kind == TimelineRowKind::UiSurface
-                && row.first_sequence > conclusion.last_sequence
+            row.kind == TimelineRowKind::UiSurface && row.first_sequence > conclusion.last_sequence
         });
         if !has_ui_surface_after_conclusion {
             segments.push(TimelineTurnUiSegment::Conclusion);
