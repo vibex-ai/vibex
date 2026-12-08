@@ -64671,6 +64671,19 @@ impl VibexWorkbench {
             member_count,
         };
         let drag_entity = cx.weak_entity();
+        let group_hover_key = motion::hover_key("sidebar-group", &group_id);
+        let row_rest_background = if drop_active {
+            cx.theme().tokens.drop_target.into()
+        } else if context_menu_hovered {
+            theme::hover_wash(cx.theme().is_dark())
+        } else {
+            cx.theme().transparent
+        };
+        let row_hover_tone = if drop_active || renaming {
+            row_rest_background
+        } else {
+            theme::hover_wash(cx.theme().is_dark())
+        };
 
         let mut row = div()
             .id(format!("sidebar-group-row-{group_id}"))
@@ -64692,12 +64705,11 @@ impl VibexWorkbench {
             })
             .aria_expanded(!collapsed)
             .aria_label(group_name.clone())
-            .bg(if drop_active {
-                cx.theme().tokens.drop_target.into()
-            } else if context_menu_hovered {
-                theme::hover_wash(cx.theme().is_dark())
-            } else {
-                cx.theme().transparent
+            .bg(row_rest_background)
+            .on_hover(hover_listener(cx.entity_id(), group_hover_key.clone()))
+            .map(|row| {
+                let tone = hover_blend(&group_hover_key, row_rest_background, row_hover_tone);
+                row.hover(move |style| style.bg(tone))
             })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.clear_sidebar_context_menu_target(cx);
@@ -65265,6 +65277,20 @@ impl VibexWorkbench {
         let session_drop_folder_id = folder_id.clone();
         let folder_drop_folder_id = folder_id.clone();
         let group_drag_target_folder_id = folder_id.clone();
+        let folder_hover_key = motion::hover_key("sidebar-folder", &folder_id);
+        let folder_drop_into = drop_position == Some(SidebarOrganizationDropPosition::Into);
+        let row_rest_background = if folder_drop_into {
+            cx.theme().tokens.drop_target.into()
+        } else if context_menu_hovered {
+            theme::hover_wash(cx.theme().is_dark())
+        } else {
+            cx.theme().transparent
+        };
+        let row_hover_tone = if folder_drop_into || renaming {
+            row_rest_background
+        } else {
+            theme::hover_wash(cx.theme().is_dark())
+        };
 
         let row = div()
             .id(format!("sidebar-folder-row-{folder_id}"))
@@ -65289,15 +65315,12 @@ impl VibexWorkbench {
             .aria_expanded(!collapsed)
             .aria_label(folder_name.clone())
             .rounded(px(8.0))
-            .bg(
-                if drop_position == Some(SidebarOrganizationDropPosition::Into) {
-                    cx.theme().tokens.drop_target.into()
-                } else if context_menu_hovered {
-                    theme::hover_wash(cx.theme().is_dark())
-                } else {
-                    cx.theme().transparent
-                },
-            )
+            .bg(row_rest_background)
+            .on_hover(hover_listener(cx.entity_id(), folder_hover_key.clone()))
+            .map(|row| {
+                let tone = hover_blend(&folder_hover_key, row_rest_background, row_hover_tone);
+                row.hover(move |style| style.bg(tone))
+            })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.clear_sidebar_context_menu_target(cx);
                 if renaming {
@@ -66124,6 +66147,19 @@ impl VibexWorkbench {
         let folder_drag_target_project_id = project_id_string.clone();
         let session_root_target_project_id = project_id_string.clone();
         let project_root_target_project_id = project_id_string.clone();
+        let project_hover_key = motion::hover_key("sidebar-project", &project_id_string);
+        let row_rest_background = if project_scope_drop_active {
+            cx.theme().tokens.drop_target.into()
+        } else if context_menu_hovered {
+            theme::hover_wash(cx.theme().is_dark())
+        } else {
+            cx.theme().transparent
+        };
+        let row_hover_tone = if project_scope_drop_active || renaming {
+            row_rest_background
+        } else {
+            theme::hover_wash(cx.theme().is_dark())
+        };
         let project_row = div()
             .id(format!("sidebar-project-row-{project_id_string}"))
             .debug_selector({
@@ -66147,12 +66183,11 @@ impl VibexWorkbench {
                 this.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             })
             .rounded(px(8.0))
-            .bg(if project_scope_drop_active {
-                cx.theme().tokens.drop_target.into()
-            } else if context_menu_hovered {
-                theme::hover_wash(cx.theme().is_dark())
-            } else {
-                cx.theme().transparent
+            .bg(row_rest_background)
+            .on_hover(hover_listener(cx.entity_id(), project_hover_key.clone()))
+            .map(|row| {
+                let tone = hover_blend(&project_hover_key, row_rest_background, row_hover_tone);
+                row.hover(move |style| style.bg(tone))
             })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.clear_sidebar_context_menu_target(cx);
@@ -129772,6 +129807,53 @@ mod tests {
         assert!(folder.contains(".context_menu(move |menu, window, cx|"));
         assert!(folder.contains("== Some(SidebarContextMenuTarget::Folder(folder_id.clone()))"));
         assert!(folder.contains("theme::hover_wash(cx.theme().is_dark())"));
+    }
+
+    #[test]
+    fn sidebar_project_folder_and_group_rows_use_animated_hover_highlight() {
+        let source = include_str!("app.rs");
+        for (name, start, end, key_ns) in [
+            (
+                "render_sidebar_group",
+                "    fn render_sidebar_group(",
+                "\n    fn build_sidebar_group_menu(",
+                "motion::hover_key(\"sidebar-group\",",
+            ),
+            (
+                "render_sidebar_folder",
+                "    fn render_sidebar_folder(",
+                "\n    fn render_sidebar_project_appearance_popover(",
+                "motion::hover_key(\"sidebar-folder\",",
+            ),
+            (
+                "render_sidebar_project",
+                "    fn render_sidebar_project(",
+                "\n    fn render_sidebar_workspace(",
+                "motion::hover_key(\"sidebar-project\",",
+            ),
+        ] {
+            let body = source
+                .split_once(start)
+                .and_then(|(_, tail)| tail.split_once(end))
+                .map(|(body, _)| body)
+                .unwrap_or_else(|| panic!("{name} should remain inspectable"));
+            assert!(
+                body.contains(key_ns),
+                "{name} should allocate its own motion hover key"
+            );
+            assert!(
+                body.contains(".on_hover(hover_listener(cx.entity_id(),"),
+                "{name} should drive its hover fade via hover_listener"
+            );
+            assert!(
+                body.contains("hover_blend(") && body.contains("row.hover(move |style| style.bg(tone))"),
+                "{name} should blend and paint the hover background wash like session rows"
+            );
+            assert!(
+                body.contains("theme::hover_wash(cx.theme().is_dark())"),
+                "{name} should use theme::hover_wash for hover highlight"
+            );
+        }
     }
 
     /// Sidebar row highlight follows the open popup menu's lifetime rather than
