@@ -352,6 +352,7 @@ impl Seat {
                 .map_err(|error| SeatError::Environment {
                     detail: format!("could not start the runtime: {error}"),
                 })?;
+        runtime.start_headless_sidebar_organization_bridge();
         let facade = Arc::new(NativeBackend::new(runtime.clone())).facade();
         Ok(Self {
             kind: SeatKind::Authority,

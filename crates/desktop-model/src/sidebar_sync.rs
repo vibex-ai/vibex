@@ -646,24 +646,25 @@ impl SidebarOrganizationView {
     /// back empty.
     pub fn from_desktop_ui_state(state: &crate::DesktopUiStateV1) -> Self {
         let sidebar = &state.sidebar;
+        let arrangement = sidebar.arrangement_for(crate::SidebarUiState::LOCAL_AUTHORITY);
         let mut view = Self {
             revision: 0,
-            organization: sidebar.organization.clone(),
-            collapsed_project_ids: sidebar.collapsed_project_ids.clone(),
-            collapsed_workspace_ids: sidebar.collapsed_workspace_ids.clone(),
-            pinned_session_ids: sidebar.pinned_session_ids.clone(),
-            session_order: sidebar.session_order.clone(),
-            session_order_anchored_at_ms: sidebar.session_order_anchored_at_ms,
+            organization: arrangement.organization,
+            collapsed_project_ids: arrangement.collapsed_project_ids,
+            collapsed_workspace_ids: arrangement.collapsed_workspace_ids,
+            pinned_session_ids: arrangement.pinned_session_ids,
+            session_order: arrangement.session_order,
+            session_order_anchored_at_ms: arrangement.session_order_anchored_at_ms,
             hierarchy_mode: sidebar.hierarchy_mode,
-            project_order: sidebar.project_order.clone(),
-            workspace_order: sidebar.workspace_order.clone(),
-            project_appearances: sidebar.project_appearances.clone(),
-            worktree_titles: sidebar.worktree_titles.clone(),
+            project_order: arrangement.project_order,
+            workspace_order: arrangement.workspace_order,
+            project_appearances: arrangement.project_appearances,
+            worktree_titles: arrangement.worktree_titles,
             // Where a Worktree stands is live state, not an arrangement, so a
             // shell that reads a parked arrangement has none of it until its
             // own git layer answers.
             worktree_lifecycle: BTreeMap::new(),
-            project_location_preferences: sidebar.project_location_preferences.clone(),
+            project_location_preferences: arrangement.project_location_preferences,
             auto_continue_enabled_by_default: state.session.auto_continue_enabled_by_default,
             auto_continue_disabled_project_ids: state
                 .session
@@ -746,19 +747,24 @@ impl SidebarOrganizationView {
     /// are the Desktop's and are left alone: this call owns the tree, not the
     /// badges.
     pub fn apply_to_desktop_ui_state(&self, state: &mut crate::DesktopUiStateV1) {
-        let sidebar = &mut state.sidebar;
-        sidebar.organization = self.organization.clone();
-        sidebar.collapsed_project_ids = self.collapsed_project_ids.clone();
-        sidebar.collapsed_workspace_ids = self.collapsed_workspace_ids.clone();
-        sidebar.pinned_session_ids = self.pinned_session_ids.clone();
-        sidebar.session_order = self.session_order.clone();
-        sidebar.session_order_anchored_at_ms = self.session_order_anchored_at_ms;
-        sidebar.hierarchy_mode = self.hierarchy_mode;
-        sidebar.project_order = self.project_order.clone();
-        sidebar.workspace_order = self.workspace_order.clone();
-        sidebar.worktree_titles = self.worktree_titles.clone();
-        sidebar.project_location_preferences = self.project_location_preferences.clone();
-        sidebar.project_appearances = self.project_appearances.clone();
+        state.sidebar.hierarchy_mode = self.hierarchy_mode;
+        state.sidebar.mutate_arrangement_for(
+            crate::SidebarUiState::LOCAL_AUTHORITY,
+            |arrangement| {
+                arrangement.organization = self.organization.clone();
+                arrangement.collapsed_project_ids = self.collapsed_project_ids.clone();
+                arrangement.collapsed_workspace_ids = self.collapsed_workspace_ids.clone();
+                arrangement.pinned_session_ids = self.pinned_session_ids.clone();
+                arrangement.session_order = self.session_order.clone();
+                arrangement.session_order_anchored_at_ms = self.session_order_anchored_at_ms;
+                arrangement.project_order = self.project_order.clone();
+                arrangement.workspace_order = self.workspace_order.clone();
+                arrangement.worktree_titles = self.worktree_titles.clone();
+                arrangement.project_location_preferences =
+                    self.project_location_preferences.clone();
+                arrangement.project_appearances = self.project_appearances.clone();
+            },
+        );
         state.session.auto_continue_enabled_by_default = self.auto_continue_enabled_by_default;
         state.session.auto_continue_disabled_project_ids =
             self.auto_continue_disabled_project_ids.clone();
@@ -1129,6 +1135,54 @@ impl SidebarOrganizationView {
         self.revision = hasher.finish();
     }
 
+    /// Ensures every known project and session has an entry in
+    /// `organization.placements` without removing or reparenting existing items.
+    ///
+    /// Headless runtimes never run a Desktop shell's reconciliation pass, so
+    /// newly created projects or sessions can be absent from `placements`.
+    /// Seeding them at their scope root lets `MoveItems` reorder or file them
+    /// immediately rather than silently failing to find their placement.
+    pub fn seed_missing_placements(
+        &mut self,
+        ordered_project_ids: &[String],
+        ordered_session_ids: &[String],
+    ) {
+        let mut placed = self
+            .organization
+            .placements
+            .iter()
+            .map(|placement| placement.item.clone())
+            .collect::<BTreeSet<_>>();
+        for project_id in self.project_order.iter().chain(ordered_project_ids.iter()) {
+            if !ordered_project_ids.iter().any(|id| id == project_id) {
+                continue;
+            }
+            let item = SidebarOrganizationItem::Project(project_id.clone());
+            if placed.insert(item.clone()) {
+                self.organization
+                    .placements
+                    .push(crate::SidebarOrganizationPlacement {
+                        item,
+                        parent_folder_id: None,
+                    });
+            }
+        }
+        for session_id in self.session_order.iter().chain(ordered_session_ids.iter()) {
+            if !ordered_session_ids.iter().any(|id| id == session_id) {
+                continue;
+            }
+            let item = SidebarOrganizationItem::Session(session_id.clone());
+            if placed.insert(item.clone()) {
+                self.organization
+                    .placements
+                    .push(crate::SidebarOrganizationPlacement {
+                        item,
+                        parent_folder_id: None,
+                    });
+            }
+        }
+    }
+
     /// Applies a client-originated change. `new_folder_id` is supplied by the
     /// caller so id minting stays with the Desktop, which owns the tree.
     /// Returns the fields that changed so callers persist only what moved.
@@ -1205,7 +1259,50 @@ impl SidebarOrganizationView {
                         )
                     }
                 };
-                if moved {
+                let project_order_changed = match (anchor, position) {
+                    (
+                        Some(RemoteSidebarItemRef {
+                            kind: RemoteSidebarItemKind::Project,
+                            id: target_id,
+                        }),
+                        RemoteSidebarDropPosition::Before | RemoteSidebarDropPosition::After,
+                    ) if moving
+                        .iter()
+                        .all(|item| matches!(item, SidebarOrganizationItem::Project(_))) =>
+                    {
+                        let placement_project_ids = self
+                            .organization
+                            .placements
+                            .iter()
+                            .filter_map(|placement| match &placement.item {
+                                SidebarOrganizationItem::Project(id) => Some(id.clone()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        let original = self.project_order.clone();
+                        for id in placement_project_ids {
+                            if !self.project_order.iter().any(|existing| existing == &id) {
+                                self.project_order.push(id);
+                            }
+                        }
+                        let moving_ids = moving
+                            .iter()
+                            .filter_map(|item| match item {
+                                SidebarOrganizationItem::Project(id) => Some(id.clone()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        let _ = move_workspace_ids_relative(
+                            &mut self.project_order,
+                            &moving_ids,
+                            Some(target_id.as_str()),
+                            matches!(position, RemoteSidebarDropPosition::After),
+                        );
+                        self.project_order != original
+                    }
+                    _ => false,
+                };
+                if moved || project_order_changed {
                     SidebarMutationEffect::ORGANIZATION.into()
                 } else {
                     SidebarMutationOutcome::AlreadyApplied
@@ -3700,5 +3797,123 @@ mod tests {
             Some(1_800_000_000_000)
         ));
         assert_eq!(queue[0].scheduled_at_ms, Some(1_800_000_120_000));
+    }
+
+    #[test]
+    fn desktop_ui_state_round_trip_uses_local_authority_even_when_remote_is_active() {
+        let mut state = crate::DesktopUiStateV1::default();
+        let local_folder_id = "folder-local".to_string();
+        assert!(state.sidebar.organization.create_folder(
+            local_folder_id.clone(),
+            "Local Work",
+            None,
+            None,
+        ));
+        state.sidebar.project_order = vec!["proj-b".to_string(), "proj-a".to_string()];
+        state
+            .sidebar
+            .collapsed_project_ids
+            .insert("proj-a".to_string());
+
+        // Switch the Desktop UI state to a remote authority with a completely
+        // different (empty) arrangement.
+        state.sidebar.switch_authority("server:remote-1");
+        assert!(state.sidebar.organization.folders.is_empty());
+        assert!(state.sidebar.project_order.is_empty());
+
+        // Serving the host's own arrangement must read the parked local
+        // authority instead of the empty remote authority currently displayed.
+        let mut view = SidebarOrganizationView::from_desktop_ui_state(&state);
+        assert!(view.organization.folders.contains_key(&local_folder_id));
+        assert_eq!(view.project_order, vec!["proj-b", "proj-a"]);
+        assert!(view.collapsed_project_ids.contains("proj-a"));
+
+        // Writing a remote mutation back must update the parked local
+        // authority without clobbering the active remote authority.
+        view.organization
+            .rename_folder(&local_folder_id, "Renamed Local");
+        view.project_order = vec!["proj-a".to_string(), "proj-b".to_string()];
+        view.apply_to_desktop_ui_state(&mut state);
+
+        assert_eq!(state.sidebar.active_authority(), "server:remote-1");
+        assert!(state.sidebar.organization.folders.is_empty());
+        assert!(state.sidebar.project_order.is_empty());
+
+        let parked = state
+            .sidebar
+            .arrangement_for(crate::SidebarUiState::LOCAL_AUTHORITY);
+        assert_eq!(
+            parked
+                .organization
+                .folders
+                .get(&local_folder_id)
+                .map(|folder| folder.name.as_str()),
+            Some("Renamed Local")
+        );
+        assert_eq!(parked.project_order, vec!["proj-a", "proj-b"]);
+    }
+
+    #[test]
+    fn seed_missing_placements_allows_project_move_items_and_syncs_project_order() {
+        let mut view = SidebarOrganizationView::default();
+        view.project_order = vec!["proj-b".to_string(), "proj-a".to_string()];
+        view.seed_missing_placements(
+            &[
+                "proj-a".to_string(),
+                "proj-b".to_string(),
+                "proj-c".to_string(),
+            ],
+            &["session-1".to_string()],
+        );
+        assert_eq!(
+            view.organization
+                .placements
+                .iter()
+                .map(|placement| &placement.item)
+                .collect::<Vec<_>>(),
+            vec![
+                &SidebarOrganizationItem::Project("proj-b".to_string()),
+                &SidebarOrganizationItem::Project("proj-a".to_string()),
+                &SidebarOrganizationItem::Project("proj-c".to_string()),
+                &SidebarOrganizationItem::Session("session-1".to_string()),
+            ]
+        );
+
+        let outcome = view
+            .apply_remote(
+                &RemoteSidebarOrganizationMutation::MoveItems {
+                    items: vec![RemoteSidebarItemRef {
+                        kind: RemoteSidebarItemKind::Project,
+                        id: "proj-c".to_string(),
+                    }],
+                    anchor: Some(RemoteSidebarItemRef {
+                        kind: RemoteSidebarItemKind::Project,
+                        id: "proj-b".to_string(),
+                    }),
+                    position: RemoteSidebarDropPosition::Before,
+                    project_id: None,
+                },
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                "unused",
+                "unused",
+            )
+            .expect("seeded projects should be movable");
+        assert!(matches!(
+            outcome,
+            SidebarMutationOutcome::Applied(effect) if effect.organization
+        ));
+        assert_eq!(view.project_order, vec!["proj-c", "proj-b", "proj-a"]);
+        assert_eq!(
+            view.organization
+                .placements
+                .iter()
+                .filter_map(|placement| match &placement.item {
+                    SidebarOrganizationItem::Project(id) => Some(id.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            vec!["proj-c", "proj-b", "proj-a"]
+        );
     }
 }

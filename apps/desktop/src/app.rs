@@ -6673,6 +6673,178 @@ fn sidebar_mutation_error(rejection: SidebarMutationRejection) -> vibex_core::Vi
     vibex_core::VibexError::validation(rejection.stable_code(), rejection.message())
 }
 
+#[derive(Clone)]
+struct PendingRemoteSidebarMutation {
+    mutation: vibex_core::RemoteSidebarOrganizationMutation,
+    local_created_folder_id: Option<String>,
+    local_created_group_id: Option<String>,
+}
+
+fn remote_sidebar_item_ref(item: &SidebarOrganizationItem) -> vibex_core::RemoteSidebarItemRef {
+    match item {
+        SidebarOrganizationItem::Folder(id) => vibex_core::RemoteSidebarItemRef {
+            kind: vibex_core::RemoteSidebarItemKind::Folder,
+            id: id.clone(),
+        },
+        SidebarOrganizationItem::Project(id) => vibex_core::RemoteSidebarItemRef {
+            kind: vibex_core::RemoteSidebarItemKind::Project,
+            id: id.clone(),
+        },
+        SidebarOrganizationItem::Session(id) => vibex_core::RemoteSidebarItemRef {
+            kind: vibex_core::RemoteSidebarItemKind::Session,
+            id: id.clone(),
+        },
+        SidebarOrganizationItem::Group(id) => vibex_core::RemoteSidebarItemRef {
+            kind: vibex_core::RemoteSidebarItemKind::Group,
+            id: id.clone(),
+        },
+    }
+}
+
+fn remote_sidebar_drop_position(
+    position: SidebarOrganizationDropPosition,
+) -> vibex_core::RemoteSidebarDropPosition {
+    match position {
+        SidebarOrganizationDropPosition::Before => vibex_core::RemoteSidebarDropPosition::Before,
+        SidebarOrganizationDropPosition::After => vibex_core::RemoteSidebarDropPosition::After,
+        SidebarOrganizationDropPosition::Into => vibex_core::RemoteSidebarDropPosition::Into,
+    }
+}
+
+fn remote_sidebar_view_has_arrangement(view: &SidebarOrganizationView) -> bool {
+    !view.organization.folders.is_empty()
+        || !view.organization.placements.is_empty()
+        || !view.organization.groups.is_empty()
+        || !view.organization.collapsed_folder_ids.is_empty()
+        || !view.organization.collapsed_group_ids.is_empty()
+        || !view.project_order.is_empty()
+        || !view.workspace_order.is_empty()
+        || !view.collapsed_project_ids.is_empty()
+        || !view.collapsed_workspace_ids.is_empty()
+        || !view.pinned_session_ids.is_empty()
+        || !view.session_order.is_empty()
+        || !view.project_appearances.is_empty()
+        || !view.worktree_titles.is_empty()
+        || !view.project_location_preferences.is_empty()
+}
+
+fn local_sidebar_has_arrangement(sidebar: &SidebarUiState, sidebar_state: &SidebarState) -> bool {
+    !sidebar.organization.folders.is_empty()
+        || !sidebar.organization.placements.is_empty()
+        || !sidebar.organization.groups.is_empty()
+        || !sidebar.organization.collapsed_folder_ids.is_empty()
+        || !sidebar.organization.collapsed_group_ids.is_empty()
+        || !sidebar.project_order.is_empty()
+        || !sidebar.workspace_order.is_empty()
+        || !sidebar.collapsed_project_ids.is_empty()
+        || !sidebar_state.collapsed_ids.is_empty()
+        || !sidebar.collapsed_workspace_ids.is_empty()
+        || !sidebar.pinned_session_ids.is_empty()
+        || !sidebar_state.pinned_ids.is_empty()
+        || !sidebar.session_order.is_empty()
+        || !sidebar_state.row_order.is_empty()
+        || !sidebar.project_appearances.is_empty()
+        || !sidebar.worktree_titles.is_empty()
+        || !sidebar.project_location_preferences.is_empty()
+}
+
+fn merge_remote_sidebar_organization_state(
+    local: &SidebarOrganizationState,
+    remote: &SidebarOrganizationState,
+) -> SidebarOrganizationState {
+    let mut merged = remote.clone();
+    merged.archived_folders = local.archived_folders.clone();
+    merged.archived_groups = local.archived_groups.clone();
+    merged.show_bot_created_worktrees = local.show_bot_created_worktrees;
+    for (group_id, group) in &mut merged.groups {
+        if let Some(existing) = local.groups.get(group_id)
+            && existing.member_session_ids == group.member_session_ids
+        {
+            group.layout = existing.layout.clone();
+            group.focused_pane_id = existing.focused_pane_id.clone();
+            group.maximized_pane_id = existing.maximized_pane_id.clone();
+            group.automatic_layout = existing.automatic_layout.clone();
+        }
+    }
+    merged
+}
+
+fn remap_remote_sidebar_folder_id(
+    mutation: &mut vibex_core::RemoteSidebarOrganizationMutation,
+    from: &str,
+    to: &str,
+) {
+    match mutation {
+        vibex_core::RemoteSidebarOrganizationMutation::MoveItems { items, anchor, .. } => {
+            for item in items {
+                if matches!(item.kind, vibex_core::RemoteSidebarItemKind::Folder) && item.id == from
+                {
+                    item.id = to.to_string();
+                }
+            }
+            if let Some(anchor) = anchor
+                && matches!(anchor.kind, vibex_core::RemoteSidebarItemKind::Folder)
+                && anchor.id == from
+            {
+                anchor.id = to.to_string();
+            }
+        }
+        vibex_core::RemoteSidebarOrganizationMutation::CreateFolder {
+            parent_folder_id: Some(parent_id),
+            ..
+        }
+        | vibex_core::RemoteSidebarOrganizationMutation::CreateGroup {
+            parent_folder_id: Some(parent_id),
+            ..
+        } if parent_id == from => {
+            *parent_id = to.to_string();
+        }
+        vibex_core::RemoteSidebarOrganizationMutation::RenameFolder { folder_id, .. }
+        | vibex_core::RemoteSidebarOrganizationMutation::DeleteFolder { folder_id }
+        | vibex_core::RemoteSidebarOrganizationMutation::SetFolderCollapsed { folder_id, .. }
+        | vibex_core::RemoteSidebarOrganizationMutation::SetFolderAutoArchive {
+            folder_id, ..
+        } if folder_id == from => {
+            *folder_id = to.to_string();
+        }
+        _ => {}
+    }
+}
+
+fn remap_remote_sidebar_group_id(
+    mutation: &mut vibex_core::RemoteSidebarOrganizationMutation,
+    from: &str,
+    to: &str,
+) {
+    match mutation {
+        vibex_core::RemoteSidebarOrganizationMutation::MoveItems { items, anchor, .. } => {
+            for item in items {
+                if matches!(item.kind, vibex_core::RemoteSidebarItemKind::Group) && item.id == from
+                {
+                    item.id = to.to_string();
+                }
+            }
+            if let Some(anchor) = anchor
+                && matches!(anchor.kind, vibex_core::RemoteSidebarItemKind::Group)
+                && anchor.id == from
+            {
+                anchor.id = to.to_string();
+            }
+        }
+        vibex_core::RemoteSidebarOrganizationMutation::RenameGroup { group_id, .. }
+        | vibex_core::RemoteSidebarOrganizationMutation::DeleteGroup { group_id }
+        | vibex_core::RemoteSidebarOrganizationMutation::SetGroupMembers { group_id, .. }
+        | vibex_core::RemoteSidebarOrganizationMutation::SetGroupCollapsed { group_id, .. }
+        | vibex_core::RemoteSidebarOrganizationMutation::SetGroupPinned { group_id, .. }
+        | vibex_core::RemoteSidebarOrganizationMutation::SetGroupAutoContinue {
+            group_id, ..
+        } if group_id == from => {
+            *group_id = to.to_string();
+        }
+        _ => {}
+    }
+}
+
 fn sidebar_animation_id(scope: &'static str, state: SidebarAnimationState) -> ElementId {
     ElementId::Name(
         format!(
@@ -13098,6 +13270,10 @@ pub struct VibexWorkbench {
     open_settings_on_start: bool,
     settings_view: Entity<FoundationSettings>,
     remote_client: Option<DesktopRemoteClient>,
+    remote_sidebar_organization_revision: Option<u64>,
+    pending_remote_sidebar_mutations: VecDeque<PendingRemoteSidebarMutation>,
+    remote_sidebar_mutation_task: Option<Task<()>>,
+    remote_sidebar_sync_generation: u64,
     /// Monotonic counter incremented on every authority switch so detached
     /// background submission callbacks from a previous authority never mutate
     /// the newly installed authority's workbench state.
@@ -15433,6 +15609,10 @@ impl VibexWorkbench {
             open_settings_on_start: settings_open_on_start,
             settings_view,
             remote_client: None,
+            remote_sidebar_organization_revision: None,
+            pending_remote_sidebar_mutations: VecDeque::new(),
+            remote_sidebar_mutation_task: None,
+            remote_sidebar_sync_generation: 0,
             authority_generation: 0,
             ssh_provisioning: None,
             ssh_provisioning_start_task: None,
@@ -17575,6 +17755,302 @@ impl VibexWorkbench {
         }
     }
 
+    fn apply_remote_sidebar_organization_snapshot(
+        &mut self,
+        snapshot: &vibex_core::RemoteSidebarOrganizationSnapshot,
+    ) {
+        let view = SidebarOrganizationView::from_remote(snapshot);
+        if self.remote_sidebar_organization_revision.is_none()
+            && !remote_sidebar_view_has_arrangement(&view)
+            && local_sidebar_has_arrangement(&self.ui_state.sidebar, &self.sidebar_state)
+        {
+            self.remote_sidebar_organization_revision = Some(snapshot.revision);
+            return;
+        }
+        self.remote_sidebar_organization_revision = Some(snapshot.revision);
+        self.ui_state.sidebar.organization = merge_remote_sidebar_organization_state(
+            &self.ui_state.sidebar.organization,
+            &view.organization,
+        );
+        self.ui_state.sidebar.project_order = view.project_order;
+        self.ui_state.sidebar.workspace_order = view.workspace_order;
+        self.ui_state.sidebar.collapsed_project_ids = view.collapsed_project_ids.clone();
+        self.sidebar_state.collapsed_ids = view.collapsed_project_ids;
+        self.ui_state.sidebar.collapsed_workspace_ids = view.collapsed_workspace_ids;
+        self.ui_state.sidebar.pinned_session_ids = view.pinned_session_ids.clone();
+        self.sidebar_state.pinned_ids = view.pinned_session_ids;
+        self.ui_state.sidebar.session_order = view.session_order.clone();
+        self.sidebar_state.row_order = view.session_order;
+        self.ui_state.sidebar.session_order_anchored_at_ms = view.session_order_anchored_at_ms;
+        self.ui_state.sidebar.project_appearances = view.project_appearances;
+        self.ui_state.sidebar.worktree_titles = view.worktree_titles;
+        self.ui_state.sidebar.project_location_preferences = view.project_location_preferences;
+        // `hierarchy_mode` and `session_sort` are global shell preferences and
+        // stay controlled by this Desktop shell.
+        self.invalidate_sidebar_projection_cache();
+        self.queue_agent_ui_state();
+    }
+
+    fn enqueue_remote_sidebar_mutation(
+        &mut self,
+        mutation: vibex_core::RemoteSidebarOrganizationMutation,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_client.is_none() {
+            return;
+        }
+        self.pending_remote_sidebar_mutations
+            .push_back(PendingRemoteSidebarMutation {
+                mutation,
+                local_created_folder_id: None,
+                local_created_group_id: None,
+            });
+        self.drain_remote_sidebar_mutations(cx);
+    }
+
+    fn enqueue_remote_sidebar_mutation_with_created_folder(
+        &mut self,
+        mutation: vibex_core::RemoteSidebarOrganizationMutation,
+        local_folder_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_client.is_none() {
+            return;
+        }
+        self.pending_remote_sidebar_mutations
+            .push_back(PendingRemoteSidebarMutation {
+                mutation,
+                local_created_folder_id: Some(local_folder_id),
+                local_created_group_id: None,
+            });
+        self.drain_remote_sidebar_mutations(cx);
+    }
+
+    fn enqueue_remote_sidebar_mutation_with_created_group(
+        &mut self,
+        mutation: vibex_core::RemoteSidebarOrganizationMutation,
+        local_group_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_client.is_none() {
+            return;
+        }
+        self.pending_remote_sidebar_mutations
+            .push_back(PendingRemoteSidebarMutation {
+                mutation,
+                local_created_folder_id: None,
+                local_created_group_id: Some(local_group_id),
+            });
+        self.drain_remote_sidebar_mutations(cx);
+    }
+
+    fn sync_remote_group_membership(&mut self, group_id: &str, cx: &mut Context<Self>) {
+        if self.remote_client.is_none() {
+            return;
+        }
+        if let Some(members) = self
+            .ui_state
+            .sidebar
+            .organization
+            .group(group_id)
+            .map(|group| group.member_session_ids.clone())
+        {
+            self.enqueue_remote_sidebar_mutation(
+                vibex_core::RemoteSidebarOrganizationMutation::SetGroupMembers {
+                    group_id: group_id.to_string(),
+                    session_ids: members,
+                },
+                cx,
+            );
+        } else {
+            self.enqueue_remote_sidebar_mutation(
+                vibex_core::RemoteSidebarOrganizationMutation::DeleteGroup {
+                    group_id: group_id.to_string(),
+                },
+                cx,
+            );
+        }
+    }
+
+    fn drain_remote_sidebar_mutations(&mut self, cx: &mut Context<Self>) {
+        if self.remote_client.is_none() {
+            self.pending_remote_sidebar_mutations.clear();
+            self.remote_sidebar_mutation_task = None;
+            return;
+        }
+        if self.remote_sidebar_mutation_task.is_some() {
+            return;
+        }
+        let Some(pending) = self.pending_remote_sidebar_mutations.pop_front() else {
+            return;
+        };
+        let Some(backend) = self.backend.clone() else {
+            self.pending_remote_sidebar_mutations.clear();
+            return;
+        };
+        let generation = self.remote_sidebar_sync_generation;
+        let authority = self.ui_state.sidebar.active_authority().to_string();
+        let known_folder_ids = pending
+            .local_created_folder_id
+            .as_deref()
+            .map(|local_id| {
+                self.ui_state
+                    .sidebar
+                    .organization
+                    .folders
+                    .keys()
+                    .filter(|id| id.as_str() != local_id)
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+            })
+            .unwrap_or_default();
+        let known_group_ids = pending
+            .local_created_group_id
+            .as_deref()
+            .map(|local_id| {
+                self.ui_state
+                    .sidebar
+                    .organization
+                    .groups
+                    .keys()
+                    .filter(|id| id.as_str() != local_id)
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+            })
+            .unwrap_or_default();
+        let mutation = pending.mutation;
+        let local_created_folder_id = pending.local_created_folder_id;
+        let local_created_group_id = pending.local_created_group_id;
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .sidebar()
+                .mutate_sidebar_organization(mutation, None)
+                .await
+        });
+        self.remote_sidebar_mutation_task = Some(cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    if this.remote_sidebar_sync_generation != generation
+                        || this.ui_state.sidebar.active_authority() != authority
+                        || this.remote_client.is_none()
+                    {
+                        return;
+                    }
+                    this.remote_sidebar_mutation_task = None;
+                    match outcome {
+                        Ok(Ok(snapshot)) => {
+                            if let Some(local_id) = local_created_folder_id.as_deref()
+                                && let Some(server_id) = snapshot
+                                    .folders
+                                    .iter()
+                                    .find(|folder| !known_folder_ids.contains(&folder.id))
+                                    .map(|folder| folder.id.clone())
+                                && server_id != local_id
+                            {
+                                if matches!(
+                                    &this.sidebar_rename_target,
+                                    Some(SidebarRenameTarget::Folder(id)) if id == local_id
+                                ) {
+                                    this.sidebar_rename_target =
+                                        Some(SidebarRenameTarget::Folder(server_id.clone()));
+                                }
+                                if this.new_session_folder_id.as_deref() == Some(local_id) {
+                                    this.new_session_folder_id = Some(server_id.clone());
+                                }
+                                let local_item =
+                                    SidebarOrganizationItem::Folder(local_id.to_string());
+                                let server_item =
+                                    SidebarOrganizationItem::Folder(server_id.clone());
+                                if this.sidebar_move_selected_items.remove(&local_item) {
+                                    this.sidebar_move_selected_items.insert(server_item.clone());
+                                }
+                                if this.sidebar_move_selection_anchor.as_ref() == Some(&local_item)
+                                {
+                                    this.sidebar_move_selection_anchor = Some(server_item);
+                                }
+                                for queued in &mut this.pending_remote_sidebar_mutations {
+                                    remap_remote_sidebar_folder_id(
+                                        &mut queued.mutation,
+                                        local_id,
+                                        &server_id,
+                                    );
+                                }
+                            }
+                            if let Some(local_id) = local_created_group_id.as_deref()
+                                && let Some(server_id) = snapshot
+                                    .groups
+                                    .iter()
+                                    .find(|group| !known_group_ids.contains(&group.id))
+                                    .map(|group| group.id.clone())
+                                && server_id != local_id
+                            {
+                                if matches!(
+                                    &this.sidebar_rename_target,
+                                    Some(SidebarRenameTarget::Group(id)) if id == local_id
+                                ) {
+                                    this.sidebar_rename_target =
+                                        Some(SidebarRenameTarget::Group(server_id.clone()));
+                                }
+                                if this.new_session_group_id.as_deref() == Some(local_id) {
+                                    this.new_session_group_id = Some(server_id.clone());
+                                }
+                                let local_item =
+                                    SidebarOrganizationItem::Group(local_id.to_string());
+                                let server_item = SidebarOrganizationItem::Group(server_id.clone());
+                                if this.sidebar_move_selected_items.remove(&local_item) {
+                                    this.sidebar_move_selected_items.insert(server_item.clone());
+                                }
+                                if this.sidebar_move_selection_anchor.as_ref() == Some(&local_item)
+                                {
+                                    this.sidebar_move_selection_anchor = Some(server_item);
+                                }
+                                for queued in &mut this.pending_remote_sidebar_mutations {
+                                    remap_remote_sidebar_group_id(
+                                        &mut queued.mutation,
+                                        local_id,
+                                        &server_id,
+                                    );
+                                }
+                            }
+                            if this.pending_remote_sidebar_mutations.is_empty() {
+                                this.apply_remote_sidebar_organization_snapshot(&snapshot);
+                                this.reconcile_sidebar_state();
+                                cx.notify();
+                            } else {
+                                this.remote_sidebar_organization_revision = Some(snapshot.revision);
+                                this.drain_remote_sidebar_mutations(cx);
+                            }
+                        }
+                        Ok(Err(error)) => {
+                            tracing::warn!(
+                                target: "vibex_desktop",
+                                error_code = %error.code,
+                                error_message = %error.message,
+                                "Remote sidebar organization mutation failed"
+                            );
+                            if error.code == "remote_sidebar_organization_shell_unavailable" {
+                                this.pending_remote_sidebar_mutations.clear();
+                            } else if !this.pending_remote_sidebar_mutations.is_empty() {
+                                this.drain_remote_sidebar_mutations(cx);
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                target: "vibex_desktop",
+                                error = %error,
+                                "Remote sidebar organization mutation task failed"
+                            );
+                            if !this.pending_remote_sidebar_mutations.is_empty() {
+                                this.drain_remote_sidebar_mutations(cx);
+                            }
+                        }
+                    }
+                });
+            },
+        ));
+    }
+
     fn serve_sidebar_organization(
         &mut self,
         request: SidebarOrganizationRequest,
@@ -17631,6 +18107,7 @@ impl VibexWorkbench {
                     Ok(SidebarMutationOutcome::Applied(effect)) => {
                         if effect.organization {
                             self.ui_state.sidebar.organization = view.organization.clone();
+                            self.ui_state.sidebar.project_order = view.project_order.clone();
                             let changed: Vec<_> = view
                                 .organization
                                 .groups
@@ -23322,6 +23799,10 @@ impl VibexWorkbench {
         self.pending_new_session = None;
         self.pending_new_session_titles.clear();
         self.authority_generation = self.authority_generation.wrapping_add(1);
+        self.remote_sidebar_sync_generation = self.remote_sidebar_sync_generation.wrapping_add(1);
+        self.remote_sidebar_organization_revision = None;
+        self.pending_remote_sidebar_mutations.clear();
+        self.remote_sidebar_mutation_task = None;
         self.new_session_eligibility_error = None;
         self.new_session_workspace.clear(
             RequestId::new().to_string(),
@@ -25939,12 +26420,18 @@ impl VibexWorkbench {
                 .map(|response| new_session_agent_snapshots(response.agents))
                 .unwrap_or_default();
             let profiles = backend.management().list_profiles().await?;
+            let remote_sidebar_organization = if local_authority.is_none() {
+                backend.sidebar().sidebar_organization().await.ok()
+            } else {
+                None
+            };
             Ok::<_, vibex_backend::BackendError>((
                 sessions,
                 pending_submissions,
                 workspaces,
                 agents,
                 profiles,
+                remote_sidebar_organization,
             ))
         });
         self.agent_overview_task = Some(cx.spawn(
@@ -25957,7 +26444,14 @@ impl VibexWorkbench {
                         return;
                     }
                     match outcome {
-                        Ok(Ok((sessions, pending_submissions, workspaces, agents, profiles))) => {
+                        Ok(Ok((
+                            sessions,
+                            pending_submissions,
+                            workspaces,
+                            agents,
+                            profiles,
+                            remote_sidebar_organization,
+                        ))) => {
                             if reconciles_optimistic_session_deletions {
                                 // The runtime's answer decides the optimistic
                                 // removals: a failed deletion restores its rows
@@ -26195,6 +26689,13 @@ impl VibexWorkbench {
                                 );
                             } else {
                                 this.composer_queue_manual_session_ids.clear();
+                            }
+                            if let Some(snapshot) = remote_sidebar_organization.as_ref()
+                                && this.remote_client.is_some()
+                                && this.remote_sidebar_mutation_task.is_none()
+                                && this.pending_remote_sidebar_mutations.is_empty()
+                            {
+                                this.apply_remote_sidebar_organization_snapshot(snapshot);
                             }
                             this.reconcile_sidebar_state();
                             this.recover_session_group_presentations(cx);
@@ -30431,9 +30932,10 @@ impl VibexWorkbench {
                 .map(SidebarOrganizationItem::Session)
                 .collect::<Vec<_>>(),
         );
+        let parent_folder_id_for_remote = parent_folder_id.clone();
         if !self.ui_state.sidebar.organization.create_group(
             &group_id,
-            name,
+            name.clone(),
             project_id,
             workspace_id,
             session_ids,
@@ -30449,6 +30951,17 @@ impl VibexWorkbench {
         self.clear_sidebar_move_selection();
         self.queue_ui_state();
         self.publish_sidebar_invalidation();
+        self.enqueue_remote_sidebar_mutation_with_created_group(
+            vibex_core::RemoteSidebarOrganizationMutation::CreateGroup {
+                name,
+                project_id: project_id.to_string(),
+                workspace_id: workspace_id.to_string(),
+                member_session_ids: session_ids.to_vec(),
+                parent_folder_id: parent_folder_id_for_remote,
+            },
+            group_id.clone(),
+            cx,
+        );
         // Naming happens in place: the new group is the only row the user is
         // looking at, so the rename field is the natural next step.
         self.begin_sidebar_group_rename(group_id, window, cx);
@@ -31607,14 +32120,24 @@ impl VibexWorkbench {
     }
 
     fn toggle_sidebar_project(&mut self, project_id: &str, cx: &mut Context<Self>) {
-        if !self.sidebar_state.collapsed_ids.remove(project_id) {
+        let collapsed = if self.sidebar_state.collapsed_ids.remove(project_id) {
+            false
+        } else {
             self.sidebar_state
                 .collapsed_ids
                 .insert(project_id.to_string());
-        }
+            true
+        };
         self.collapsed_project_restore = None;
         self.queue_agent_ui_state();
         self.publish_sidebar_invalidation();
+        self.enqueue_remote_sidebar_mutation(
+            vibex_core::RemoteSidebarOrganizationMutation::SetProjectCollapsed {
+                project_id: project_id.to_string(),
+                collapsed,
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -31630,11 +32153,8 @@ impl VibexWorkbench {
     ) {
         let workspace_id = workspace.id.as_str().to_string();
         let project_id = workspace.project_id.clone();
-        let was_collapsed = self
-            .ui_state
-            .sidebar
-            .collapsed_workspace_ids
-            .contains(&workspace_id);
+        let previous = self.ui_state.sidebar.collapsed_workspace_ids.clone();
+        let was_collapsed = previous.contains(&workspace_id);
         if was_collapsed {
             for (_, candidate) in &self.workspaces {
                 if candidate.project_id == project_id {
@@ -31654,8 +32174,23 @@ impl VibexWorkbench {
                 .collapsed_workspace_ids
                 .insert(workspace_id);
         }
+        let next = self.ui_state.sidebar.collapsed_workspace_ids.clone();
+        let changed = previous
+            .symmetric_difference(&next)
+            .cloned()
+            .collect::<Vec<_>>();
         self.queue_ui_state();
         self.publish_sidebar_invalidation();
+        for changed_workspace_id in changed {
+            let collapsed = next.contains(&changed_workspace_id);
+            self.enqueue_remote_sidebar_mutation(
+                vibex_core::RemoteSidebarOrganizationMutation::SetWorkspaceCollapsed {
+                    workspace_id: changed_workspace_id,
+                    collapsed,
+                },
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -31769,9 +32304,22 @@ impl VibexWorkbench {
                 .organization
                 .move_many_to_scope_root_end(moving, &scope, &session_projects);
             if changed {
+                let project_id = match &scope {
+                    SidebarOrganizationScope::Root => None,
+                    SidebarOrganizationScope::Project(project_id) => Some(project_id.clone()),
+                };
                 self.queue_ui_state();
                 self.invalidate_sidebar_projection_cache();
                 self.publish_sidebar_invalidation();
+                self.enqueue_remote_sidebar_mutation(
+                    vibex_core::RemoteSidebarOrganizationMutation::MoveItems {
+                        items: moving.iter().map(remote_sidebar_item_ref).collect(),
+                        anchor: None,
+                        position: vibex_core::RemoteSidebarDropPosition::After,
+                        project_id,
+                    },
+                    cx,
+                );
             }
             cx.notify();
             return true;
@@ -31881,6 +32429,15 @@ impl VibexWorkbench {
             self.queue_ui_state();
             self.invalidate_sidebar_projection_cache();
             self.publish_sidebar_invalidation();
+            self.enqueue_remote_sidebar_mutation(
+                vibex_core::RemoteSidebarOrganizationMutation::MoveItems {
+                    items: moving.iter().map(remote_sidebar_item_ref).collect(),
+                    anchor: Some(remote_sidebar_item_ref(&target.target)),
+                    position: remote_sidebar_drop_position(target.position),
+                    project_id: None,
+                },
+                cx,
+            );
         }
         cx.notify();
         true
@@ -32059,6 +32616,19 @@ impl VibexWorkbench {
             self.queue_ui_state();
             self.invalidate_sidebar_projection_cache();
             self.publish_sidebar_invalidation();
+            self.enqueue_remote_sidebar_mutation(
+                vibex_core::RemoteSidebarOrganizationMutation::MoveWorkspaces {
+                    project_id: project_id.to_string(),
+                    workspace_ids: vec![moving_id.to_string()],
+                    anchor_workspace_id: Some(target_id.to_string()),
+                    position: if after {
+                        vibex_core::RemoteSidebarDropPosition::After
+                    } else {
+                        vibex_core::RemoteSidebarDropPosition::Before
+                    },
+                },
+                cx,
+            );
             cx.notify();
         }
     }
@@ -32655,6 +33225,7 @@ impl VibexWorkbench {
         self.sync_user_session_group(group_id);
         self.queue_ui_state();
         self.publish_sidebar_invalidation();
+        self.sync_remote_group_membership(group_id, cx);
         cx.notify();
     }
 
@@ -32725,7 +33296,7 @@ impl VibexWorkbench {
                 .or_default()
                 .push(session_id.clone());
         }
-        let mut changed = false;
+        let mut changed_groups = Vec::new();
         for (group_id, members) in leaving {
             if self
                 .ui_state
@@ -32735,12 +33306,15 @@ impl VibexWorkbench {
             {
                 self.release_group_session_views(&members);
                 self.sync_user_session_group(&group_id);
-                changed = true;
+                changed_groups.push(group_id);
             }
         }
-        if changed {
+        if !changed_groups.is_empty() {
             self.queue_ui_state();
             self.publish_sidebar_invalidation();
+            for group_id in changed_groups {
+                self.sync_remote_group_membership(&group_id, cx);
+            }
             cx.notify();
         }
     }
@@ -32808,6 +33382,7 @@ impl VibexWorkbench {
         self.sync_user_session_group(group_id);
         self.queue_ui_state();
         self.publish_sidebar_invalidation();
+        self.sync_remote_group_membership(group_id, cx);
         cx.notify();
     }
 
@@ -32980,6 +33555,9 @@ impl VibexWorkbench {
         self.sync_user_session_groups(&changed_groups);
         self.queue_ui_state();
         self.publish_sidebar_invalidation();
+        for changed_group_id in changed_groups {
+            self.sync_remote_group_membership(&changed_group_id, cx);
+        }
         cx.notify();
     }
 
@@ -33002,6 +33580,7 @@ impl VibexWorkbench {
         self.sync_user_session_group(group_id);
         self.queue_ui_state();
         self.publish_sidebar_invalidation();
+        self.sync_remote_group_membership(group_id, cx);
         cx.notify();
     }
 
@@ -33046,21 +33625,30 @@ impl VibexWorkbench {
         self.sync_user_session_groups(&changed_groups);
         self.queue_ui_state();
         self.publish_sidebar_invalidation();
+        for changed_group_id in changed_groups {
+            self.sync_remote_group_membership(&changed_group_id, cx);
+        }
         cx.notify();
     }
 
     fn toggle_sidebar_group(&mut self, group_id: &str, cx: &mut Context<Self>) {
-        if self
+        let Some(collapsed) = self
             .ui_state
             .sidebar
             .organization
             .toggle_group_collapsed(group_id)
-            .is_none()
-        {
+        else {
             return;
-        }
+        };
         self.queue_ui_state();
         self.publish_sidebar_invalidation();
+        self.enqueue_remote_sidebar_mutation(
+            vibex_core::RemoteSidebarOrganizationMutation::SetGroupCollapsed {
+                group_id: group_id.to_string(),
+                collapsed,
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -33091,17 +33679,24 @@ impl VibexWorkbench {
     }
 
     fn toggle_session_group_pin(&mut self, group_id: &str, cx: &mut Context<Self>) {
-        let pinned = self.ui_state.sidebar.organization.group_is_pinned(group_id);
+        let pinned = !self.ui_state.sidebar.organization.group_is_pinned(group_id);
         if !self
             .ui_state
             .sidebar
             .organization
-            .set_group_pinned(group_id, !pinned)
+            .set_group_pinned(group_id, pinned)
         {
             return;
         }
         self.queue_ui_state();
         self.publish_sidebar_invalidation();
+        self.enqueue_remote_sidebar_mutation(
+            vibex_core::RemoteSidebarOrganizationMutation::SetGroupPinned {
+                group_id: group_id.to_string(),
+                pinned,
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -33140,6 +33735,13 @@ impl VibexWorkbench {
         }
         self.queue_ui_state();
         self.publish_sidebar_invalidation();
+        self.enqueue_remote_sidebar_mutation(
+            vibex_core::RemoteSidebarOrganizationMutation::SetGroupAutoContinue {
+                group_id: group_id.to_string(),
+                enabled,
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -33161,6 +33763,12 @@ impl VibexWorkbench {
         self.clear_sidebar_context_menu_target(cx);
         self.queue_ui_state();
         self.publish_sidebar_invalidation();
+        self.enqueue_remote_sidebar_mutation(
+            vibex_core::RemoteSidebarOrganizationMutation::DeleteGroup {
+                group_id: group_id.to_string(),
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -33237,6 +33845,12 @@ impl VibexWorkbench {
             self.remove_user_session_group(group_id);
             self.queue_ui_state();
             self.publish_sidebar_invalidation();
+            self.enqueue_remote_sidebar_mutation(
+                vibex_core::RemoteSidebarOrganizationMutation::DeleteGroup {
+                    group_id: group_id.to_string(),
+                },
+                cx,
+            );
         }
         self.clear_sidebar_context_menu_target(cx);
         let session_ids = members
@@ -33308,6 +33922,28 @@ impl VibexWorkbench {
         if changed {
             self.queue_ui_state();
             self.publish_sidebar_invalidation();
+            self.enqueue_remote_sidebar_mutation(
+                vibex_core::RemoteSidebarOrganizationMutation::MoveItems {
+                    items: moving_ids
+                        .iter()
+                        .map(|id| vibex_core::RemoteSidebarItemRef {
+                            kind: vibex_core::RemoteSidebarItemKind::Project,
+                            id: id.clone(),
+                        })
+                        .collect(),
+                    anchor: Some(vibex_core::RemoteSidebarItemRef {
+                        kind: vibex_core::RemoteSidebarItemKind::Project,
+                        id: target_id.to_string(),
+                    }),
+                    position: if after {
+                        vibex_core::RemoteSidebarDropPosition::After
+                    } else {
+                        vibex_core::RemoteSidebarDropPosition::Before
+                    },
+                    project_id: None,
+                },
+                cx,
+            );
         }
         self.invalidate_sidebar_projection_cache();
         cx.notify();
@@ -33343,6 +33979,28 @@ impl VibexWorkbench {
             self.ui_state.sidebar.session_sort = SidebarSessionSort::Manual;
             self.queue_agent_ui_state();
             self.publish_sidebar_invalidation();
+            self.enqueue_remote_sidebar_mutation(
+                vibex_core::RemoteSidebarOrganizationMutation::MoveItems {
+                    items: moving_ids
+                        .iter()
+                        .map(|id| vibex_core::RemoteSidebarItemRef {
+                            kind: vibex_core::RemoteSidebarItemKind::Session,
+                            id: id.clone(),
+                        })
+                        .collect(),
+                    anchor: Some(vibex_core::RemoteSidebarItemRef {
+                        kind: vibex_core::RemoteSidebarItemKind::Session,
+                        id: target_id.to_string(),
+                    }),
+                    position: if after {
+                        vibex_core::RemoteSidebarDropPosition::After
+                    } else {
+                        vibex_core::RemoteSidebarDropPosition::Before
+                    },
+                    project_id: None,
+                },
+                cx,
+            );
         }
         self.invalidate_sidebar_projection_cache();
         cx.notify();
@@ -48592,6 +49250,7 @@ impl VibexWorkbench {
                 .insert(session_id.as_str().to_string());
         }
         self.file_new_session_in_folder(&session_id);
+        self.drain_remote_sidebar_mutations(cx);
         self.file_new_session_in_group(&session_id, cx);
         self.reconcile_sidebar_state();
         self.publish_sidebar_invalidation();
@@ -49273,6 +49932,34 @@ impl VibexWorkbench {
             .collapsed_folder_ids
             .remove(&folder_id);
         self.queue_ui_state();
+        if self.remote_client.is_some() {
+            self.pending_remote_sidebar_mutations
+                .push_back(PendingRemoteSidebarMutation {
+                    mutation: vibex_core::RemoteSidebarOrganizationMutation::MoveItems {
+                        items: vec![vibex_core::RemoteSidebarItemRef {
+                            kind: vibex_core::RemoteSidebarItemKind::Session,
+                            id: session_id.as_str().to_string(),
+                        }],
+                        anchor: Some(vibex_core::RemoteSidebarItemRef {
+                            kind: vibex_core::RemoteSidebarItemKind::Folder,
+                            id: folder_id.clone(),
+                        }),
+                        position: vibex_core::RemoteSidebarDropPosition::Into,
+                        project_id: None,
+                    },
+                    local_created_folder_id: None,
+                    local_created_group_id: None,
+                });
+            self.pending_remote_sidebar_mutations
+                .push_back(PendingRemoteSidebarMutation {
+                    mutation: vibex_core::RemoteSidebarOrganizationMutation::SetFolderCollapsed {
+                        folder_id,
+                        collapsed: false,
+                    },
+                    local_created_folder_id: None,
+                    local_created_group_id: None,
+                });
+        }
     }
 
     /// Files a session created from a group row's new-chat action — or from
@@ -49411,7 +50098,7 @@ impl VibexWorkbench {
     }
 
     fn set_new_session_default_worktree(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        let Some(project_id) = self.new_session_workspace.project_id.as_ref() else {
+        let Some(project_id) = self.new_session_workspace.project_id.clone() else {
             return;
         };
         if enabled {
@@ -49429,6 +50116,17 @@ impl VibexWorkbench {
         }
         self.queue_ui_state();
         self.publish_sidebar_invalidation();
+        self.enqueue_remote_sidebar_mutation(
+            vibex_core::RemoteSidebarOrganizationMutation::SetProjectNewSessionLocation {
+                project_id: project_id.as_str().to_string(),
+                location: if enabled {
+                    vibex_core::RemoteSidebarNewSessionLocation::NewWorktree
+                } else {
+                    vibex_core::RemoteSidebarNewSessionLocation::CurrentCheckout
+                },
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -49978,6 +50676,7 @@ impl VibexWorkbench {
                         this.delegated_sessions.remove(session_id.as_str());
                         this.upsert_session_snapshot(session);
                         this.file_new_session_in_folder(&session_id);
+                        this.drain_remote_sidebar_mutations(cx);
                         this.file_new_session_in_group(&session_id, cx);
                         this.reconcile_sidebar_state();
                         this.selected_session_id = Some(session_id.clone());
@@ -52252,13 +52951,16 @@ impl VibexWorkbench {
         else {
             return;
         };
+        let remote_project_id = project_id.clone();
+        let remote_workspace_id = workspace_id.clone();
+        let remote_parent_folder_id = parent_folder_id.clone();
         if !self
             .ui_state
             .sidebar
             .organization
             .create_folder_with_workspace(
                 folder_id.clone(),
-                default_name,
+                default_name.clone(),
                 project_id,
                 workspace_id,
                 parent_folder_id.clone(),
@@ -52266,20 +52968,52 @@ impl VibexWorkbench {
         {
             return;
         }
-        if let Some(parent_folder_id) = parent_folder_id {
+        let expanded_parent_folder_id = parent_folder_id.and_then(|parent_folder_id| {
             self.ui_state
                 .sidebar
                 .organization
                 .collapsed_folder_ids
-                .remove(&parent_folder_id);
-        }
-        if let Some(project_id) = project_id_to_reveal
-            && self.sidebar_state.collapsed_ids.remove(&project_id)
-        {
-            self.queue_agent_ui_state();
-        }
+                .remove(&parent_folder_id)
+                .then_some(parent_folder_id)
+        });
+        let expanded_project_id = project_id_to_reveal.and_then(|project_id| {
+            if self.sidebar_state.collapsed_ids.remove(&project_id) {
+                self.queue_agent_ui_state();
+                Some(project_id)
+            } else {
+                None
+            }
+        });
         self.queue_ui_state();
         self.publish_sidebar_invalidation();
+        self.enqueue_remote_sidebar_mutation_with_created_folder(
+            vibex_core::RemoteSidebarOrganizationMutation::CreateFolder {
+                name: default_name,
+                project_id: remote_project_id,
+                workspace_id: remote_workspace_id,
+                parent_folder_id: remote_parent_folder_id,
+            },
+            folder_id.clone(),
+            cx,
+        );
+        if let Some(parent_folder_id) = expanded_parent_folder_id {
+            self.enqueue_remote_sidebar_mutation(
+                vibex_core::RemoteSidebarOrganizationMutation::SetFolderCollapsed {
+                    folder_id: parent_folder_id,
+                    collapsed: false,
+                },
+                cx,
+            );
+        }
+        if let Some(project_id) = expanded_project_id {
+            self.enqueue_remote_sidebar_mutation(
+                vibex_core::RemoteSidebarOrganizationMutation::SetProjectCollapsed {
+                    project_id,
+                    collapsed: false,
+                },
+                cx,
+            );
+        }
         self.begin_sidebar_folder_rename(folder_id, window, cx);
     }
 
@@ -52314,6 +53048,12 @@ impl VibexWorkbench {
         self.clear_sidebar_context_menu_target(cx);
         self.queue_ui_state();
         self.publish_sidebar_invalidation();
+        self.enqueue_remote_sidebar_mutation(
+            vibex_core::RemoteSidebarOrganizationMutation::DeleteFolder {
+                folder_id: folder_id.to_string(),
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -52335,6 +53075,13 @@ impl VibexWorkbench {
         self.apply_sidebar_scheduled_archives(unix_timestamp_ms());
         self.invalidate_sidebar_projection_cache();
         self.publish_sidebar_invalidation();
+        self.enqueue_remote_sidebar_mutation(
+            vibex_core::RemoteSidebarOrganizationMutation::SetFolderAutoArchive {
+                folder_id: folder_id.to_string(),
+                days,
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -52407,15 +53154,21 @@ impl VibexWorkbench {
     }
 
     fn toggle_sidebar_folder(&mut self, folder_id: &str, cx: &mut Context<Self>) {
-        if self
+        if let Some(collapsed) = self
             .ui_state
             .sidebar
             .organization
             .toggle_collapsed(folder_id)
-            .is_some()
         {
             self.queue_ui_state();
             self.publish_sidebar_invalidation();
+            self.enqueue_remote_sidebar_mutation(
+                vibex_core::RemoteSidebarOrganizationMutation::SetFolderCollapsed {
+                    folder_id: folder_id.to_string(),
+                    collapsed,
+                },
+                cx,
+            );
             cx.notify();
         }
     }
@@ -52583,6 +53336,13 @@ impl VibexWorkbench {
                 if changed {
                     self.queue_ui_state();
                     self.publish_sidebar_invalidation();
+                    self.enqueue_remote_sidebar_mutation(
+                        vibex_core::RemoteSidebarOrganizationMutation::RenameFolder {
+                            folder_id,
+                            name: value,
+                        },
+                        cx,
+                    );
                 }
                 cx.notify();
             }
@@ -52631,6 +53391,13 @@ impl VibexWorkbench {
                     self.sync_user_session_group(&group_id);
                     self.queue_ui_state();
                     self.publish_sidebar_invalidation();
+                    self.enqueue_remote_sidebar_mutation(
+                        vibex_core::RemoteSidebarOrganizationMutation::RenameGroup {
+                            group_id,
+                            name: value,
+                        },
+                        cx,
+                    );
                 }
                 cx.notify();
             }
@@ -53347,9 +54114,16 @@ impl VibexWorkbench {
             self.ui_state
                 .sidebar
                 .worktree_titles
-                .insert(workspace_key, title);
+                .insert(workspace_key.clone(), title.clone());
             self.queue_ui_state();
             self.publish_sidebar_invalidation();
+            self.enqueue_remote_sidebar_mutation(
+                vibex_core::RemoteSidebarOrganizationMutation::SetWorktreeTitle {
+                    workspace_id: workspace_key,
+                    title,
+                },
+                cx,
+            );
             cx.notify();
             return;
         }
@@ -53394,12 +54168,20 @@ impl VibexWorkbench {
                         .remove(workspace_id.as_str());
                     match outcome {
                         Ok(Ok(())) => {
+                            let workspace_key = workspace_id.as_str().to_string();
                             this.ui_state
                                 .sidebar
                                 .worktree_titles
-                                .insert(workspace_id.as_str().to_string(), title);
+                                .insert(workspace_key.clone(), title.clone());
                             this.queue_ui_state();
                             this.publish_sidebar_invalidation();
+                            this.enqueue_remote_sidebar_mutation(
+                                vibex_core::RemoteSidebarOrganizationMutation::SetWorktreeTitle {
+                                    workspace_id: workspace_key,
+                                    title,
+                                },
+                                cx,
+                            );
                             this.refresh_workspace_contexts(cx);
                         }
                         Ok(Err(error)) => {
@@ -55609,20 +56391,32 @@ impl VibexWorkbench {
         pinned: bool,
         cx: &mut Context<Self>,
     ) {
-        let mut changed = false;
+        let mut changed_session_ids = Vec::new();
         for session_id in session_ids {
-            changed |= if pinned {
+            let changed = if pinned {
                 self.sidebar_state.pinned_ids.insert(session_id.clone())
             } else {
                 self.sidebar_state.pinned_ids.remove(session_id)
             };
+            if changed {
+                changed_session_ids.push(session_id.clone());
+            }
         }
-        if !changed {
+        if changed_session_ids.is_empty() {
             return;
         }
         self.invalidate_sidebar_projection_cache();
         self.queue_agent_ui_state();
         self.publish_sidebar_invalidation();
+        for session_id in changed_session_ids {
+            self.enqueue_remote_sidebar_mutation(
+                vibex_core::RemoteSidebarOrganizationMutation::SetSessionPinned {
+                    session_id,
+                    pinned,
+                },
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -55632,13 +56426,29 @@ impl VibexWorkbench {
             .iter()
             .map(|(project, _)| project.id.as_str().to_string())
             .collect::<BTreeSet<_>>();
+        let previous = self.sidebar_state.collapsed_ids.clone();
         toggle_sidebar_project_collapse_all(
             &mut self.sidebar_state.collapsed_ids,
             &mut self.collapsed_project_restore,
             &project_ids,
         );
+        let next = self.sidebar_state.collapsed_ids.clone();
+        let changed = previous
+            .symmetric_difference(&next)
+            .cloned()
+            .collect::<Vec<_>>();
         self.queue_agent_ui_state();
         self.publish_sidebar_invalidation();
+        for project_id in changed {
+            let collapsed = next.contains(&project_id);
+            self.enqueue_remote_sidebar_mutation(
+                vibex_core::RemoteSidebarOrganizationMutation::SetProjectCollapsed {
+                    project_id,
+                    collapsed,
+                },
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -160513,5 +161323,101 @@ mod route_picker_tests {
             cx.debug_bounds("title-session-title").is_some(),
             "canceling title rename should restore the title bar session title"
         );
+    }
+
+    #[test]
+    fn remote_sidebar_sync_fetches_and_applies_before_reconcile() {
+        let source = include_str!("app.rs");
+        let overview = source
+            .split_once("    fn load_agent_overview(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn load_agent_runtime_catalog("))
+            .map(|(body, _)| body)
+            .expect("load_agent_overview should remain inspectable");
+        assert!(
+            overview.contains("backend.sidebar().sidebar_organization().await.ok()"),
+            "remote overviews must fetch the authoritative sidebar organization"
+        );
+        let apply_idx = overview
+            .find("this.apply_remote_sidebar_organization_snapshot(snapshot);")
+            .expect("load_agent_overview must apply remote sidebar organization");
+        let reconcile_idx = overview
+            .find("this.reconcile_sidebar_state();")
+            .expect("load_agent_overview must reconcile sidebar state");
+        assert!(
+            apply_idx < reconcile_idx,
+            "remote sidebar organization must apply before reconcile_sidebar_state"
+        );
+
+        let reset = source
+            .split_once("    fn reset_authority_state(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn "))
+            .map(|(body, _)| body)
+            .expect("reset_authority_state should remain inspectable");
+        assert!(reset.contains("self.remote_sidebar_organization_revision = None;"));
+        assert!(reset.contains("self.pending_remote_sidebar_mutations.clear();"));
+    }
+
+    #[test]
+    fn remote_sidebar_merge_and_id_remapping_preserve_local_state() {
+        let mut local = SidebarOrganizationState::default();
+        local.show_bot_created_worktrees = true;
+
+        let mut remote = SidebarOrganizationState::default();
+        let folder_id = "folder-remote".to_string();
+        assert!(remote.create_folder(folder_id.clone(), "Work", None, None));
+        remote
+            .placements
+            .push(vibex_desktop_model::SidebarOrganizationPlacement {
+                item: SidebarOrganizationItem::Project("proj-1".to_string()),
+                parent_folder_id: Some(folder_id.clone()),
+            });
+
+        let merged = merge_remote_sidebar_organization_state(&local, &remote);
+        assert!(merged.show_bot_created_worktrees);
+        assert!(merged.folders.contains_key(&folder_id));
+        assert_eq!(merged.placements.len(), 2);
+
+        let mut rename = vibex_core::RemoteSidebarOrganizationMutation::RenameFolder {
+            folder_id: "local-folder".to_string(),
+            name: "Renamed".to_string(),
+        };
+        remap_remote_sidebar_folder_id(&mut rename, "local-folder", "server-folder");
+        assert!(matches!(
+            rename,
+            vibex_core::RemoteSidebarOrganizationMutation::RenameFolder { folder_id, .. }
+                if folder_id == "server-folder"
+        ));
+
+        let mut move_into = vibex_core::RemoteSidebarOrganizationMutation::MoveItems {
+            items: vec![vibex_core::RemoteSidebarItemRef {
+                kind: vibex_core::RemoteSidebarItemKind::Project,
+                id: "proj-1".to_string(),
+            }],
+            anchor: Some(vibex_core::RemoteSidebarItemRef {
+                kind: vibex_core::RemoteSidebarItemKind::Folder,
+                id: "local-folder".to_string(),
+            }),
+            position: vibex_core::RemoteSidebarDropPosition::Into,
+            project_id: None,
+        };
+        remap_remote_sidebar_folder_id(&mut move_into, "local-folder", "server-folder");
+        assert!(matches!(
+            move_into,
+            vibex_core::RemoteSidebarOrganizationMutation::MoveItems {
+                anchor: Some(vibex_core::RemoteSidebarItemRef { id, .. }),
+                ..
+            } if id == "server-folder"
+        ));
+
+        let mut rename_group = vibex_core::RemoteSidebarOrganizationMutation::RenameGroup {
+            group_id: "local-group".to_string(),
+            name: "Team".to_string(),
+        };
+        remap_remote_sidebar_group_id(&mut rename_group, "local-group", "server-group");
+        assert!(matches!(
+            rename_group,
+            vibex_core::RemoteSidebarOrganizationMutation::RenameGroup { group_id, .. }
+                if group_id == "server-group"
+        ));
     }
 }

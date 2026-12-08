@@ -7,17 +7,22 @@
 //! other, so requests are forwarded to the shell instead: it answers from the
 //! same state it renders, and applies changes exactly as a local drag would.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 use vibex_core::{
-    GroupPresentationCommand, GroupPresentationReply, RemoteSidebarOrganizationMutation,
-    RemoteSidebarOrganizationSnapshot, SessionGroupId, VibexError, VibexResult,
-    VibexUsePresentationCapability, VibexUseUnavailableReason,
+    GroupPresentationCommand, GroupPresentationReply, ProjectRecord,
+    RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationSnapshot, RequestId,
+    SessionGroupId, VibexError, VibexResult, VibexSessionId, VibexUsePresentationCapability,
+    VibexUseUnavailableReason, WorkspaceRecord,
 };
-use vibex_remote::RemoteSidebarOrganizationSource;
+use vibex_desktop_model::{SidebarMutationOutcome, SidebarOrganizationView, UiStateStore};
+use vibex_remote::{RemoteGateway, RemoteSidebarOrganizationSource};
 
 /// How long a compact client waits for the Desktop shell to answer before the
 /// request is reported as unavailable. The shell answers on its next frame, so
@@ -61,6 +66,313 @@ fn shell_unavailable() -> VibexError {
         "remote_sidebar_organization_shell_unavailable",
         "the desktop shell is not answering, so its sidebar layout is unavailable",
     )
+}
+
+fn sidebar_state_error(error: vibex_desktop_model::UiStateError) -> VibexError {
+    VibexError::storage("sidebar_organization_unreadable", error.to_string())
+}
+
+fn complete_workspace_order(
+    view: &mut SidebarOrganizationView,
+    workspaces: &[(ProjectRecord, WorkspaceRecord)],
+) {
+    for (project, workspace) in workspaces {
+        let order = view
+            .workspace_order
+            .entry(project.id.as_str().to_string())
+            .or_default();
+        if !order.iter().any(|id| id == workspace.id.as_str()) {
+            order.push(workspace.id.as_str().to_string());
+        }
+    }
+}
+
+fn load_headless_sidebar_view(
+    store: &UiStateStore,
+    workspaces: &[(ProjectRecord, WorkspaceRecord)],
+) -> VibexResult<(
+    vibex_desktop_model::DesktopUiStateV1,
+    SidebarOrganizationView,
+)> {
+    let loaded = store.load_read_only().map_err(sidebar_state_error)?;
+    let mut view = SidebarOrganizationView::from_desktop_ui_state(&loaded.state);
+    complete_workspace_order(&mut view, workspaces);
+    view.refresh_revision();
+    Ok((loaded.state, view))
+}
+
+async fn apply_headless_sidebar_mutation(
+    ui_state_path: &PathBuf,
+    agent: &crate::AgentHandle,
+    workspace: &crate::WorkspaceHandle,
+    gateway: &RemoteGateway,
+    mutation: RemoteSidebarOrganizationMutation,
+    expected_revision: Option<u64>,
+) -> VibexResult<RemoteSidebarOrganizationSnapshot> {
+    let store = UiStateStore::new(ui_state_path);
+    let workspaces = workspace.list().unwrap_or_default();
+    let (mut state, mut view) = load_headless_sidebar_view(&store, &workspaces)?;
+    if expected_revision.is_some_and(|revision| revision != view.revision) {
+        return Err(VibexError::validation(
+            "remote_sidebar_organization_stale_revision",
+            "the sidebar changed since this client rendered it",
+        ));
+    }
+    let sessions = match &mutation {
+        RemoteSidebarOrganizationMutation::SetFolderCollapsed { .. }
+        | RemoteSidebarOrganizationMutation::SetProjectCollapsed { .. }
+        | RemoteSidebarOrganizationMutation::SetWorkspaceCollapsed { .. }
+        | RemoteSidebarOrganizationMutation::SetGroupCollapsed { .. }
+        | RemoteSidebarOrganizationMutation::SetScheduledSend { .. }
+        | RemoteSidebarOrganizationMutation::SetQueuedSend { .. }
+        | RemoteSidebarOrganizationMutation::RemoveQueuedSend { .. }
+        | RemoteSidebarOrganizationMutation::SetQueuePaused { .. }
+        | RemoteSidebarOrganizationMutation::SetQueueManual { .. }
+        | RemoteSidebarOrganizationMutation::EnqueueQueuedSend { .. }
+        | RemoteSidebarOrganizationMutation::MoveQueuedSend { .. }
+        | RemoteSidebarOrganizationMutation::SendQueuedSendNow { .. } => Vec::new(),
+        _ => agent.list_sessions(false).await?,
+    };
+    if matches!(
+        mutation,
+        RemoteSidebarOrganizationMutation::MoveItems { .. }
+    ) {
+        let mut seen_projects = BTreeSet::new();
+        let ordered_project_ids = workspaces
+            .iter()
+            .filter_map(|(project, _)| {
+                let id = project.id.as_str().to_string();
+                seen_projects.insert(id.clone()).then_some(id)
+            })
+            .collect::<Vec<_>>();
+        let ordered_session_ids = sessions
+            .iter()
+            .map(|session| session.id.as_str().to_string())
+            .collect::<Vec<_>>();
+        view.seed_missing_placements(&ordered_project_ids, &ordered_session_ids);
+    }
+    let session_projects = sessions
+        .iter()
+        .map(|session| {
+            (
+                session.id.as_str().to_string(),
+                session.project_id.as_str().to_string(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let session_workspaces = sessions
+        .iter()
+        .map(|session| {
+            (
+                session.id.as_str().to_string(),
+                session.workspace_id.as_str().to_string(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let folder_id = RequestId::new().to_string();
+    let group_id = RequestId::new().to_string();
+    let changed = match view.apply_remote(
+        &mutation,
+        &session_projects,
+        &session_workspaces,
+        &folder_id,
+        &group_id,
+    ) {
+        Ok(SidebarMutationOutcome::Applied(effect)) => {
+            if effect.scheduled
+                && let RemoteSidebarOrganizationMutation::SetScheduledSend {
+                    session_id,
+                    message_id,
+                    scheduled_at_ms,
+                } = &mutation
+            {
+                vibex_desktop_model::set_queued_send_schedule(
+                    &mut state.composer.queue,
+                    session_id,
+                    *message_id,
+                    *scheduled_at_ms,
+                );
+            }
+            true
+        }
+        Ok(SidebarMutationOutcome::AlreadyApplied) => false,
+        Err(rejection) => {
+            return Err(VibexError::validation(
+                rejection.stable_code(),
+                rejection.message(),
+            ));
+        }
+    };
+    if !changed {
+        return Ok(view.to_remote());
+    }
+    match &mutation {
+        RemoteSidebarOrganizationMutation::RemoveQueuedSend {
+            session_id,
+            message_id,
+        } => {
+            state
+                .composer
+                .queue
+                .retain(|entry| !(entry.session_id == *session_id && entry.id == *message_id));
+        }
+        RemoteSidebarOrganizationMutation::EnqueueQueuedSend {
+            session_id,
+            text,
+            attachments,
+            mentions,
+            desired_runtime,
+        } => {
+            let desired_runtime = desired_runtime
+                .clone()
+                .or_else(|| {
+                    VibexSessionId::parse(session_id)
+                        .ok()
+                        .and_then(|id| agent.runtime_selection().get_selection_state(&id).ok())
+                        .map(|selection| selection.desired)
+                })
+                .or_else(|| state.composer.default_runtime_selection.clone());
+            let Some(desired_runtime) = desired_runtime else {
+                return Err(VibexError::validation(
+                    "composer_queue_runtime_unavailable",
+                    "the session's runtime selection is not ready to queue a message",
+                ));
+            };
+            let id = state
+                .composer
+                .queue
+                .iter()
+                .map(|entry| entry.id)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            state
+                .composer
+                .queue
+                .push(vibex_desktop_model::ComposerQueueEntry {
+                    id,
+                    session_id: session_id.clone(),
+                    desired_runtime,
+                    text: text.clone(),
+                    attachments: attachments.clone(),
+                    mentions: mentions.clone(),
+                    command: None,
+                    scheduled_at_ms: None,
+                    dispatch_key: Some(format!("queued:{}", RequestId::new().as_str())),
+                });
+        }
+        RemoteSidebarOrganizationMutation::EnqueueScheduledSend {
+            session_id,
+            text,
+            attachments,
+            mentions,
+            scheduled_at_ms,
+            desired_runtime,
+        } => {
+            let desired_runtime = desired_runtime
+                .clone()
+                .or_else(|| {
+                    VibexSessionId::parse(session_id)
+                        .ok()
+                        .and_then(|id| agent.runtime_selection().get_selection_state(&id).ok())
+                        .map(|selection| selection.desired)
+                })
+                .or_else(|| state.composer.default_runtime_selection.clone());
+            let Some(desired_runtime) = desired_runtime else {
+                return Err(VibexError::validation(
+                    "composer_queue_runtime_unavailable",
+                    "the session's runtime selection is not ready to schedule a message",
+                ));
+            };
+            let id = state
+                .composer
+                .queue
+                .iter()
+                .map(|entry| entry.id)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            state
+                .composer
+                .queue
+                .push(vibex_desktop_model::ComposerQueueEntry {
+                    id,
+                    session_id: session_id.clone(),
+                    desired_runtime,
+                    text: text.clone(),
+                    attachments: attachments.clone(),
+                    mentions: mentions.clone(),
+                    command: None,
+                    scheduled_at_ms: Some(*scheduled_at_ms),
+                    dispatch_key: Some(format!("queued:{}", RequestId::new().as_str())),
+                });
+        }
+        RemoteSidebarOrganizationMutation::MoveQueuedSend {
+            session_id,
+            message_id,
+            before_message_id,
+        } => {
+            vibex_desktop_model::move_queued_send_relative(
+                &mut state.composer.queue,
+                session_id,
+                *message_id,
+                *before_message_id,
+            );
+        }
+        _ => {}
+    }
+    view.apply_to_desktop_ui_state(&mut state);
+    store.save(&state).map_err(sidebar_state_error)?;
+    let _ = gateway.publish_sidebar_invalidation();
+    let (_, refreshed) = load_headless_sidebar_view(&store, &workspaces)?;
+    Ok(refreshed.to_remote())
+}
+
+/// Spawns a file-backed responder on [`SidebarOrganizationBridge`] for runtimes
+/// running without an attached Desktop shell (such as `vibex-server` over SSH
+/// or a TUI authority seat).
+///
+/// The process holds the runtime home lock, so `<home>/desktop-ui-state.json`
+/// has no competing Desktop writer. Serving and mutating that file directly
+/// keeps remote Desktop, mobile, and TUI clients aligned with the host's real
+/// folder tree and project ordering.
+pub(crate) fn spawn_headless_sidebar_organization_bridge(
+    bridge: Arc<SidebarOrganizationBridge>,
+    ui_state_path: PathBuf,
+    agent: crate::AgentHandle,
+    workspace: crate::WorkspaceHandle,
+    gateway: RemoteGateway,
+) -> JoinHandle<()> {
+    let mut requests = bridge.attach();
+    tokio::spawn(async move {
+        while let Some(request) = requests.recv().await {
+            match request {
+                SidebarOrganizationRequest::Snapshot { reply } => {
+                    let store = UiStateStore::new(&ui_state_path);
+                    let workspaces = workspace.list().unwrap_or_default();
+                    let outcome = load_headless_sidebar_view(&store, &workspaces)
+                        .map(|(_, view)| view.to_remote());
+                    let _ = reply.send(outcome);
+                }
+                SidebarOrganizationRequest::Mutate {
+                    mutation,
+                    expected_revision,
+                    reply,
+                } => {
+                    let outcome = apply_headless_sidebar_mutation(
+                        &ui_state_path,
+                        &agent,
+                        &workspace,
+                        &gateway,
+                        *mutation,
+                        expected_revision,
+                    )
+                    .await;
+                    let _ = reply.send(outcome);
+                }
+            }
+        }
+    })
 }
 
 impl SidebarOrganizationBridge {
@@ -122,6 +434,7 @@ impl RemoteSidebarOrganizationSource for SidebarOrganizationBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DesktopRuntimeFacade;
 
     #[tokio::test]
     async fn requests_fail_fast_while_no_shell_is_attached() {
@@ -165,6 +478,151 @@ mod tests {
             .expect_err("a dropped reply is not an answer");
         assert_eq!(error.code, "remote_sidebar_organization_shell_unavailable");
         shell.await.expect("the shell task finished");
+    }
+
+    #[tokio::test]
+    async fn headless_bridge_serves_parked_local_folders_and_persists_mutations() {
+        let temp_dir = tempfile::tempdir().expect("temp dir should create");
+        let repo_a = temp_dir.path().join("repo-a");
+        let repo_b = temp_dir.path().join("repo-b");
+        std::fs::create_dir_all(&repo_a).expect("repo-a dir");
+        std::fs::create_dir_all(&repo_b).expect("repo-b dir");
+
+        let mut config = crate::DesktopRuntimeConfig::isolated_test(temp_dir.path().join("home"));
+        config.remote_gateway.service.enabled = false;
+        let runtime = crate::DesktopRuntime::start(config)
+            .await
+            .expect("test runtime should start");
+
+        let (project_a, _) = runtime
+            .workspace()
+            .open(&vibex_core::OpenWorkspaceRequest {
+                root_path: repo_a.to_string_lossy().to_string(),
+                mode: None,
+            })
+            .expect("open repo-a");
+        let (project_b, _) = runtime
+            .workspace()
+            .open(&vibex_core::OpenWorkspaceRequest {
+                root_path: repo_b.to_string_lossy().to_string(),
+                mode: None,
+            })
+            .expect("open repo-b");
+
+        // Seed desktop-ui-state.json with a local folder and custom project
+        // order, then switch active_authority to a remote server so the local
+        // arrangement is parked inside authority_arrangements.
+        let mut ui_state = vibex_desktop_model::DesktopUiStateV1::default();
+        let folder_id = "folder-backend".to_string();
+        assert!(ui_state.sidebar.organization.create_folder(
+            folder_id.clone(),
+            "Backend",
+            None,
+            None,
+        ));
+        ui_state.sidebar.organization.placements.push(
+            vibex_desktop_model::SidebarOrganizationPlacement {
+                item: vibex_desktop_model::SidebarOrganizationItem::Project(
+                    project_b.id.as_str().to_string(),
+                ),
+                parent_folder_id: Some(folder_id.clone()),
+            },
+        );
+        ui_state.sidebar.project_order = vec![
+            project_b.id.as_str().to_string(),
+            project_a.id.as_str().to_string(),
+        ];
+        ui_state.sidebar.switch_authority("server:other-host");
+        UiStateStore::new(runtime.ui_state_path())
+            .save(&ui_state)
+            .expect("ui state saved");
+
+        runtime.start_headless_sidebar_organization_bridge();
+
+        let snapshot = runtime
+            .sidebar_organization_bridge()
+            .sidebar_organization()
+            .await
+            .expect("headless bridge should answer snapshot");
+        assert_eq!(snapshot.folders.len(), 1);
+        assert_eq!(snapshot.folders[0].id, folder_id);
+        assert_eq!(snapshot.folders[0].name, "Backend");
+        assert_eq!(
+            snapshot.project_order,
+            vec![
+                project_b.id.as_str().to_string(),
+                project_a.id.as_str().to_string(),
+            ]
+        );
+
+        // Move project_a before project_b (project_a was not yet in placements,
+        // so seed_missing_placements must make it movable).
+        let mutated = runtime
+            .sidebar_organization_bridge()
+            .mutate_sidebar_organization(
+                RemoteSidebarOrganizationMutation::MoveItems {
+                    items: vec![vibex_core::RemoteSidebarItemRef {
+                        kind: vibex_core::RemoteSidebarItemKind::Project,
+                        id: project_a.id.as_str().to_string(),
+                    }],
+                    anchor: Some(vibex_core::RemoteSidebarItemRef {
+                        kind: vibex_core::RemoteSidebarItemKind::Project,
+                        id: project_b.id.as_str().to_string(),
+                    }),
+                    position: vibex_core::RemoteSidebarDropPosition::Before,
+                    project_id: None,
+                },
+                Some(snapshot.revision),
+            )
+            .await
+            .expect("headless bridge should persist move");
+        assert_eq!(
+            mutated.project_order,
+            vec![
+                project_a.id.as_str().to_string(),
+                project_b.id.as_str().to_string(),
+            ]
+        );
+
+        // Rename the folder and verify persistence to disk.
+        let renamed = runtime
+            .sidebar_organization_bridge()
+            .mutate_sidebar_organization(
+                RemoteSidebarOrganizationMutation::RenameFolder {
+                    folder_id: folder_id.clone(),
+                    name: "Services".to_string(),
+                },
+                Some(mutated.revision),
+            )
+            .await
+            .expect("headless bridge should rename folder");
+        assert_eq!(renamed.folders[0].name, "Services");
+
+        let persisted = UiStateStore::new(runtime.ui_state_path())
+            .load_read_only()
+            .expect("persisted ui state should load")
+            .state;
+        assert_eq!(persisted.sidebar.active_authority(), "server:other-host");
+        let parked = persisted
+            .sidebar
+            .arrangement_for(vibex_desktop_model::SidebarUiState::LOCAL_AUTHORITY);
+        assert_eq!(
+            parked
+                .organization
+                .folders
+                .get(&folder_id)
+                .map(|folder| folder.name.as_str()),
+            Some("Services")
+        );
+        assert_eq!(
+            parked.project_order,
+            vec![
+                project_a.id.as_str().to_string(),
+                project_b.id.as_str().to_string(),
+            ]
+        );
+
+        let _ = runtime.shutdown().await;
     }
 }
 

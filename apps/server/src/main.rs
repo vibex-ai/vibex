@@ -396,6 +396,7 @@ async fn serve(print_pairing: bool) -> Result<(), Box<dyn Error>> {
     let config = headless_config()?;
     config_check(&config)?;
     let runtime = DesktopRuntime::start(config.clone()).await?;
+    runtime.start_headless_sidebar_organization_bridge();
     let status = runtime.remote().gateway().status();
     if config.remote_gateway.service.enabled && (!status.running || status.bound_addr.is_none()) {
         let _ = runtime.shutdown().await;

@@ -5063,6 +5063,23 @@ impl DesktopRuntime {
         self.sidebar_organization.clone()
     }
 
+    /// Attaches a file-backed responder to [`Self::sidebar_organization_bridge`]
+    /// for runtimes running without a Desktop shell (`vibex-server` over SSH or
+    /// a TUI authority seat).
+    pub fn start_headless_sidebar_organization_bridge(&self) {
+        let handle = sidebar_organization::spawn_headless_sidebar_organization_bridge(
+            self.sidebar_organization.clone(),
+            self.ui_state_path(),
+            self.agent.clone(),
+            self.workspace.clone(),
+            self.remote.gateway(),
+        );
+        self.tasks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(handle);
+    }
+
     /// The display bridge a shell attaches to.
     ///
     /// The shell is the single writer of the live layout, so it claims this
