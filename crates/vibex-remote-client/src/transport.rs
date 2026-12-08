@@ -64,6 +64,10 @@ const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 256;
 /// connection down and reconnected, which reads as the app spinning. Wait
 /// longer than an RPC may take instead of treating queueing as a dead peer.
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(45);
+/// Per-candidate timeout when probing Direct (LAN/VPN) gateways.
+const DIRECT_CANDIDATE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Head-start given to Direct candidates before Auto mode races Relay in parallel.
+const AUTO_DIRECT_HEAD_START: Duration = Duration::from_millis(350);
 const DEFAULT_BINARY_QUEUE_CAPACITY: usize = 128;
 const MAX_DIRECT_CANDIDATES: usize = 16;
 const MAX_EVENT_QUEUE_CAPACITY: usize = 8192;
@@ -1398,6 +1402,11 @@ pub trait RemoteTransport: BackendBound {
         self.next_binary_event()
     }
     fn heartbeat(&self) -> BackendFuture<'_, ()>;
+    /// Runs a liveness heartbeat with a caller-specified timeout (used for
+    /// fast foreground resume probes without shortening periodic idle budgets).
+    fn heartbeat_with_timeout(&self, _timeout: Duration) -> BackendFuture<'_, ()> {
+        self.heartbeat()
+    }
     fn apply_lifecycle_signal(&self, signal: RemoteLifecycleSignal);
     fn cursors(&self) -> Vec<RemoteStreamCursor>;
     fn seed_cursors(&self, _cursors: Vec<RemoteStreamCursor>) {}
@@ -1528,6 +1537,7 @@ struct TransportInner {
     sync: Shared<Mutex<DomainSyncEngine>>,
     server_info: Shared<Mutex<Option<RemoteServerInfoV2>>>,
     gateway_info: Shared<Mutex<Option<RemoteGatewayInfo>>>,
+    seeded_gateway_info: Shared<Mutex<Option<RemoteGatewayInfo>>>,
     lifecycle: Shared<AsyncMutex<()>>,
     pending_mutations: Shared<Mutex<BTreeMap<String, PendingMutation>>>,
     event_queue_capacity: usize,
@@ -1615,6 +1625,7 @@ impl TransportInner {
             sync: Shared::new(Mutex::new(sync)),
             server_info: Shared::new(Mutex::new(None)),
             gateway_info: Shared::new(Mutex::new(None)),
+            seeded_gateway_info: Shared::new(Mutex::new(None)),
             lifecycle: Shared::new(AsyncMutex::new(())),
             pending_mutations: Shared::new(Mutex::new(BTreeMap::new())),
             event_queue_capacity: config.event_queue_capacity.max(1),
@@ -1813,7 +1824,7 @@ impl DirectWebSocketTransport {
                     // latency with the host wall clock instead.
                     let started_ms = unix_timestamp_ms();
                     let transport = DirectWebSocketTransport::new(config)?;
-                    let info = match timeout_future(Duration::from_secs(5), async move {
+                    let info = match timeout_future(DIRECT_CANDIDATE_PROBE_TIMEOUT, async move {
                         transport.probe_inner().await
                     })
                     .await
@@ -1873,20 +1884,92 @@ impl DirectWebSocketTransport {
         })
     }
 
+    /// Probes all Direct candidates concurrently and returns the first one
+    /// that passes the secure `/api/v2/info` check without waiting for dead
+    /// or blackholed sibling candidates to time out.
     pub fn select_direct_candidate(
         &self,
-        candidates: Vec<DirectCandidate>,
+        mut candidates: Vec<DirectCandidate>,
     ) -> BackendFuture<'_, CandidateProbeResult> {
         Box::pin(async move {
-            choose_direct_candidate(self.probe_direct_candidates(candidates).await?).ok_or_else(
-                || {
-                    BackendError::offline(
-                        "remote_candidates_unreachable",
-                        "no Direct candidate passed the secure protocol probe",
-                    )
-                },
-            )
+            if candidates.is_empty() || candidates.len() > MAX_DIRECT_CANDIDATES {
+                return Err(BackendError::failed(
+                    "remote_candidate_count_invalid",
+                    "Auto mode requires a non-empty bounded Direct candidate list",
+                ));
+            }
+            set_state(&self.inner.state, RemoteConnectionState::Resolving, None);
+            candidates.sort_by_key(|candidate| candidate.priority);
+            let mut probes = futures_util::stream::FuturesUnordered::new();
+            for candidate in candidates {
+                let mut config = self.config.clone();
+                config.base_url = candidate.url.clone();
+                config.pinned_tls_certificate_der = candidate.tls_certificate_der.clone();
+                probes.push(async move {
+                    let started_ms = unix_timestamp_ms();
+                    let transport = DirectWebSocketTransport::new(config)?;
+                    let info = match timeout_future(DIRECT_CANDIDATE_PROBE_TIMEOUT, async move {
+                        transport.probe_inner().await
+                    })
+                    .await
+                    {
+                        Some(result) => result?,
+                        None => {
+                            return Err(BackendError::offline(
+                                "remote_candidate_probe_timeout",
+                                "Direct candidate probe timed out",
+                            ));
+                        }
+                    };
+                    Ok(CandidateProbeResult {
+                        candidate,
+                        latency_ms: u32::try_from((unix_timestamp_ms() - started_ms).max(0))
+                            .unwrap_or(u32::MAX),
+                        info,
+                    })
+                });
+            }
+            let mut explicit_error = None;
+            let mut last_error = None;
+            while let Some(outcome) = probes.next().await {
+                match outcome {
+                    Ok(result) => return Ok(result),
+                    Err(error) => {
+                        if matches!(
+                            error.code.as_str(),
+                            "remote_rate_limited"
+                                | "remote_device_revoked"
+                                | "remote_protocol_incompatible"
+                                | "remote_server_identity_mismatch"
+                        ) && explicit_error.is_none()
+                        {
+                            explicit_error = Some(error);
+                        } else {
+                            last_error = Some(error);
+                        }
+                    }
+                }
+            }
+            if let Some(error) = explicit_error {
+                return Err(error);
+            }
+            let detail = last_error
+                .map(|error| format!(" ({}: {})", error.code, error.message))
+                .unwrap_or_default();
+            Err(BackendError::offline(
+                "remote_candidates_unreachable",
+                format!("no Direct candidate passed the secure protocol probe{detail}"),
+            ))
         })
+    }
+
+    pub(crate) fn seed_gateway_info(&self, info: RemoteGatewayInfo) {
+        if let Ok(mut seeded) = self.inner.seeded_gateway_info.lock() {
+            *seeded = Some(info.clone());
+        }
+        if let Ok(mut stored) = self.inner.gateway_info.lock() {
+            *stored = Some(info);
+        }
     }
 
     pub fn mark_mutation_unknown(&self, request_id: &RequestId) {
@@ -1985,7 +2068,16 @@ impl DirectWebSocketTransport {
             // new session implicitly.
             invalidate_connection(&self.inner).await;
         }
-        let gateway = self.probe_inner().await?;
+        let seeded_gateway = self
+            .inner
+            .seeded_gateway_info
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let gateway = match seeded_gateway {
+            Some(info) => info,
+            None => self.probe_inner().await?,
+        };
         let identity = self.config.device_identity.clone().ok_or_else(|| {
             BackendError::permission(
                 "remote_client_identity_required",
@@ -3337,6 +3429,10 @@ impl RemoteTransport for DirectWebSocketTransport {
     }
 
     fn heartbeat(&self) -> BackendFuture<'_, ()> {
+        self.heartbeat_with_timeout(HEARTBEAT_TIMEOUT)
+    }
+
+    fn heartbeat_with_timeout(&self, timeout: Duration) -> BackendFuture<'_, ()> {
         Box::pin(async move {
             let nonce = RequestId::new();
             let ping = RemotePing {
@@ -3347,7 +3443,7 @@ impl RemoteTransport for DirectWebSocketTransport {
             };
             let ping_nonce = ping.nonce;
             let transport = self.clone();
-            match timeout_future(HEARTBEAT_TIMEOUT, async move {
+            match timeout_future(timeout, async move {
                 transport
                     .send_and_wait_control_unbounded(
                         ControlWaitKind::Heartbeat(ping_nonce),
@@ -3710,6 +3806,10 @@ impl RemoteTransport for RelayE2eeTransport {
     }
 
     fn heartbeat(&self) -> BackendFuture<'_, ()> {
+        self.heartbeat_with_timeout(HEARTBEAT_TIMEOUT)
+    }
+
+    fn heartbeat_with_timeout(&self, timeout: Duration) -> BackendFuture<'_, ()> {
         let direct = DirectWebSocketTransport {
             config: self.config.remote.clone(),
             inner: self.inner.clone(),
@@ -3718,7 +3818,7 @@ impl RemoteTransport for RelayE2eeTransport {
             let nonce = RequestId::new().as_str().bytes().fold(0u64, |value, byte| {
                 value.wrapping_mul(31).wrapping_add(u64::from(byte))
             });
-            match timeout_future(HEARTBEAT_TIMEOUT, async move {
+            match timeout_future(timeout, async move {
                 direct
                     .send_and_wait_control_unbounded(
                         ControlWaitKind::Heartbeat(nonce),
@@ -5879,6 +5979,35 @@ pub enum ActiveRemoteRoute {
     Relay,
 }
 
+/// Ensures a partially-connected transport created during a Happy Eyeballs
+/// route race is disconnected cleanly if its future is dropped after the
+/// sibling route wins or the caller cancels.
+struct PendingRouteDisconnectGuard {
+    transport: Option<Shared<dyn RemoteTransport>>,
+}
+
+impl PendingRouteDisconnectGuard {
+    fn new(transport: Shared<dyn RemoteTransport>) -> Self {
+        Self {
+            transport: Some(transport),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.transport = None;
+    }
+}
+
+impl Drop for PendingRouteDisconnectGuard {
+    fn drop(&mut self) {
+        if let Some(transport) = self.transport.take() {
+            spawn_background(async move {
+                let _ = transport.disconnect().await;
+            });
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AutoRemoteTransport {
     config: AutoRemoteTransportConfig,
@@ -6099,93 +6228,161 @@ impl AutoRemoteTransport {
         Ok(info)
     }
 
+    async fn connect_direct_route(
+        &self,
+        handoff_cursors: Vec<RemoteStreamCursor>,
+    ) -> BackendResult<(Shared<dyn RemoteTransport>, RemoteServerInfoV2)> {
+        let probe = DirectWebSocketTransport::new(self.config.remote.clone())?;
+        let candidate = probe
+            .select_direct_candidate(self.config.direct_candidates.clone())
+            .await?;
+        let mut config = self.config.remote.clone();
+        config.base_url = candidate.candidate.url;
+        config.pinned_tls_certificate_der = candidate.candidate.tls_certificate_der;
+        let direct = DirectWebSocketTransport::new(config)?;
+        direct.seed_gateway_info(candidate.info);
+        let transport = Shared::new(direct) as Shared<dyn RemoteTransport>;
+        transport.seed_cursors(handoff_cursors);
+        let mut cancel_guard = PendingRouteDisconnectGuard::new(transport.clone());
+        let info = transport.connect().await?;
+        cancel_guard.disarm();
+        Ok((transport, info))
+    }
+
+    async fn connect_relay_route(
+        &self,
+        relay: RelayClientConfig,
+        handoff_cursors: Vec<RemoteStreamCursor>,
+    ) -> BackendResult<(Shared<dyn RemoteTransport>, RemoteServerInfoV2)> {
+        let transport = Shared::new(RelayE2eeTransport::new(relay)?) as Shared<dyn RemoteTransport>;
+        transport.seed_cursors(handoff_cursors);
+        let mut cancel_guard = PendingRouteDisconnectGuard::new(transport.clone());
+        let info = transport.connect().await?;
+        cancel_guard.disarm();
+        Ok((transport, info))
+    }
+
+    fn is_fatal_direct_route_error(error: &BackendError) -> bool {
+        matches!(
+            error.code.as_str(),
+            "remote_device_revoked" | "remote_protocol_incompatible"
+        )
+    }
+
     async fn connect_route(&self) -> BackendResult<RemoteServerInfoV2> {
+        use futures_util::future::{Either, select};
+
         set_state(&self.state, RemoteConnectionState::Probing, None);
         let handoff_cursors = self
             .cursors
             .lock()
             .map(|cursors| cursors.clone())
             .unwrap_or_default();
-        let mut last_direct_error: Option<BackendError> = None;
-        if !self.config.direct_candidates.is_empty() {
-            let probe = DirectWebSocketTransport::new(self.config.remote.clone())?;
-            match probe
-                .select_direct_candidate(self.config.direct_candidates.clone())
-                .await
-            {
-                Ok(candidate) => {
-                    let mut config = self.config.remote.clone();
-                    config.base_url = candidate.candidate.url;
-                    config.pinned_tls_certificate_der = candidate.candidate.tls_certificate_der;
-                    let transport = Shared::new(DirectWebSocketTransport::new(config)?)
-                        as Shared<dyn RemoteTransport>;
-                    transport.seed_cursors(handoff_cursors.clone());
-                    match transport.connect().await {
-                        Ok(info) => {
+        let has_direct = !self.config.direct_candidates.is_empty();
+        let relay_config = self.config.relay.clone();
+
+        if has_direct && let Some(relay) = relay_config {
+            let direct_fut = std::pin::pin!(self.connect_direct_route(handoff_cursors.clone()));
+            let head_start = std::pin::pin!(sleep_for(AUTO_DIRECT_HEAD_START));
+            match select(direct_fut, head_start).await {
+                Either::Left((Ok((transport, info)), _)) => {
+                    return self
+                        .install_selected(ActiveRemoteRoute::Direct, transport, info)
+                        .await;
+                }
+                Either::Left((Err(error), _)) if Self::is_fatal_direct_route_error(&error) => {
+                    return Err(error);
+                }
+                Either::Left((Err(_), _)) => {
+                    let (transport, info) =
+                        self.connect_relay_route(relay, handoff_cursors).await?;
+                    return self
+                        .install_selected(ActiveRemoteRoute::Relay, transport, info)
+                        .await;
+                }
+                Either::Right(((), direct_fut)) => {
+                    let relay_fut =
+                        std::pin::pin!(self.connect_relay_route(relay, handoff_cursors));
+                    match select(direct_fut, relay_fut).await {
+                        Either::Left((Ok((transport, info)), _relay_fut)) => {
                             return self
                                 .install_selected(ActiveRemoteRoute::Direct, transport, info)
                                 .await;
                         }
-                        Err(error)
-                            if matches!(
-                                error.code.as_str(),
-                                "remote_device_revoked" | "remote_protocol_incompatible"
-                            ) =>
+                        Either::Left((Err(error), _relay_fut))
+                            if Self::is_fatal_direct_route_error(&error) =>
                         {
                             return Err(error);
                         }
-                        Err(error) => {
-                            last_direct_error = Some(error);
+                        Either::Left((Err(_), relay_fut)) => {
+                            let (transport, info) = relay_fut.await?;
+                            return self
+                                .install_selected(ActiveRemoteRoute::Relay, transport, info)
+                                .await;
                         }
+                        Either::Right((Ok((transport, info)), _direct_fut)) => {
+                            return self
+                                .install_selected(ActiveRemoteRoute::Relay, transport, info)
+                                .await;
+                        }
+                        Either::Right((Err(relay_error), direct_fut)) => match direct_fut.await {
+                            Ok((transport, info)) => {
+                                return self
+                                    .install_selected(ActiveRemoteRoute::Direct, transport, info)
+                                    .await;
+                            }
+                            Err(error) if Self::is_fatal_direct_route_error(&error) => {
+                                return Err(error);
+                            }
+                            Err(_) => return Err(relay_error),
+                        },
                     }
-                }
-                Err(error)
-                    if matches!(
-                        error.code.as_str(),
-                        "remote_device_revoked" | "remote_protocol_incompatible"
-                    ) =>
-                {
-                    return Err(error);
-                }
-                Err(error) => {
-                    last_direct_error = Some(error);
                 }
             }
         }
-        let Some(relay) = self.config.relay.clone() else {
-            if let Some(error) = last_direct_error {
-                if matches!(
-                    error.code.as_str(),
-                    "remote_rate_limited"
-                        | "remote_gateway_connection_limit"
-                        | "remote_device_revoked"
-                        | "remote_protocol_incompatible"
-                        | "remote_server_identity_mismatch"
-                        | "remote_client_identity_mismatch"
-                        | "remote_auth_invalid"
-                ) {
-                    return Err(error);
+
+        if has_direct {
+            match self.connect_direct_route(handoff_cursors).await {
+                Ok((transport, info)) => {
+                    return self
+                        .install_selected(ActiveRemoteRoute::Direct, transport, info)
+                        .await;
                 }
-                let detail = if error.code == "remote_candidates_unreachable" {
-                    format!(" ({})", error.message)
-                } else {
-                    format!(" ({}: {})", error.code, error.message)
-                };
-                return Err(BackendError::offline(
-                    "remote_candidates_unreachable",
-                    format!(
-                        "Direct candidates were unreachable and no self-hosted Relay was configured{detail}"
-                    ),
-                ));
+                Err(error) => {
+                    if matches!(
+                        error.code.as_str(),
+                        "remote_rate_limited"
+                            | "remote_gateway_connection_limit"
+                            | "remote_device_revoked"
+                            | "remote_protocol_incompatible"
+                            | "remote_server_identity_mismatch"
+                            | "remote_client_identity_mismatch"
+                            | "remote_auth_invalid"
+                    ) {
+                        return Err(error);
+                    }
+                    let detail = if error.code == "remote_candidates_unreachable" {
+                        format!(" ({})", error.message)
+                    } else {
+                        format!(" ({}: {})", error.code, error.message)
+                    };
+                    return Err(BackendError::offline(
+                        "remote_candidates_unreachable",
+                        format!(
+                            "Direct candidates were unreachable and no self-hosted Relay was configured{detail}"
+                        ),
+                    ));
+                }
             }
+        }
+
+        let Some(relay) = relay_config else {
             return Err(BackendError::offline(
                 "remote_candidates_unreachable",
                 "Direct candidates were unreachable and no self-hosted Relay was configured",
             ));
         };
-        let transport = Shared::new(RelayE2eeTransport::new(relay)?) as Shared<dyn RemoteTransport>;
-        transport.seed_cursors(handoff_cursors);
-        let info = transport.connect().await?;
+        let (transport, info) = self.connect_relay_route(relay, handoff_cursors).await?;
         self.install_selected(ActiveRemoteRoute::Relay, transport, info)
             .await
     }
@@ -6675,6 +6872,19 @@ impl RemoteTransport for AutoRemoteTransport {
         Box::pin(async move {
             let selected = self.selected_for_operation().await?;
             let result = selected.heartbeat().await;
+            if let Err(error) = &result
+                && error.kind == BackendErrorKind::Offline
+            {
+                self.schedule_reselection(true);
+            }
+            result
+        })
+    }
+
+    fn heartbeat_with_timeout(&self, timeout: Duration) -> BackendFuture<'_, ()> {
+        Box::pin(async move {
+            let selected = self.selected_for_operation().await?;
+            let result = selected.heartbeat_with_timeout(timeout).await;
             if let Err(error) = &result
                 && error.kind == BackendErrorKind::Offline
             {
@@ -7909,5 +8119,189 @@ mod tests {
         configure_tcp_keepalive(&client).expect("TCP keepalive should succeed on loopback socket");
         let enabled = socket2::SockRef::from(&client).keepalive().unwrap();
         assert!(enabled, "SO_KEEPALIVE should be enabled on socket");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn select_direct_candidate_returns_fast_without_waiting_for_blackholed_sibling() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let blackhole_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let blackhole_addr = blackhole_listener.local_addr().unwrap();
+        let blackhole_server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = blackhole_listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap();
+        let ok_server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = ok_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let info = RemoteGatewayInfo {
+                    server_id: "srv-fast".to_string(),
+                    server_identity_public_key: "pub-fast".to_string(),
+                    protocol_range: RemoteProtocolVersionRange::v2(),
+                    ws_path: "/ws/v2".to_string(),
+                    pairing_claim_path: "/api/v2/pairing/claim".to_string(),
+                    ws_ticket_path: "/api/v2/ws-ticket".to_string(),
+                    deployment_mode: "lan".to_string(),
+                    server_kind: vibex_core::RemoteServerKind::Desktop,
+                    server_display_name: "Fast LAN".to_string(),
+                    tls_policy: "trusted_https_proxy".to_string(),
+                    session_epoch: 1,
+                    enabled_features: vec![],
+                    proof_challenge: String::new(),
+                };
+                let body = serde_json::to_string(&info).unwrap();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let mut config = test_config(&format!("http://{ok_addr}"));
+        config.allow_insecure_local_dev = true;
+        let probe = DirectWebSocketTransport::new(config).unwrap();
+        let selected = tokio::time::timeout(
+            Duration::from_secs(1),
+            probe.select_direct_candidate(vec![
+                DirectCandidate {
+                    url: format!("http://{blackhole_addr}"),
+                    label: "blackholed-stale-lan".to_string(),
+                    priority: 0,
+                    tls_certificate_der: None,
+                },
+                DirectCandidate {
+                    url: format!("http://{ok_addr}"),
+                    label: "reachable-lan".to_string(),
+                    priority: 1,
+                    tls_certificate_der: None,
+                },
+            ]),
+        )
+        .await
+        .expect("select_direct_candidate must not wait for a blackholed sibling candidate")
+        .unwrap();
+
+        blackhole_server.abort();
+        let _ = ok_server.await;
+        assert_eq!(selected.candidate.label, "reachable-lan");
+        assert_eq!(selected.info.server_id, "srv-fast");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn heartbeat_with_timeout_invalidates_half_open_socket_within_custom_budget() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await
+                && let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await
+            {
+                let _ = ws.next().await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let mut config = test_config(&format!("http://{addr}"));
+        config.allow_insecure_local_dev = true;
+        let transport = DirectWebSocketTransport::new(config).unwrap();
+        let ws_url = Url::parse(&format!("ws://{addr}")).unwrap();
+        let (writer, reader) = open_socket(&ws_url, "", 32, None).await.unwrap();
+        install_socket(
+            &transport.inner,
+            TransportSocketWriter::Direct(writer),
+            reader,
+        )
+        .await;
+        set_state(&transport.inner.state, RemoteConnectionState::Online, None);
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(1),
+            transport.heartbeat_with_timeout(Duration::from_millis(80)),
+        )
+        .await
+        .expect(
+            "heartbeat_with_timeout must fail within custom timeout instead of HEARTBEAT_TIMEOUT",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, BackendErrorKind::Offline);
+        assert_eq!(err.code, "remote_heartbeat_timeout");
+        assert_eq!(transport.state().state, RemoteConnectionState::Offline);
+
+        server.abort();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn auto_connect_starts_relay_after_head_start_when_direct_blackholes() {
+        use tokio::net::TcpListener;
+
+        let blackhole_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let blackhole_addr = blackhole_listener.local_addr().unwrap();
+        let blackhole_server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = blackhole_listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_listener.local_addr().unwrap();
+        let (relay_hit_tx, relay_hit_rx) = oneshot::channel::<()>();
+        let relay_server = tokio::spawn(async move {
+            if let Ok((_stream, _)) = relay_listener.accept().await {
+                let _ = relay_hit_tx.send(());
+            }
+        });
+
+        let mut remote = test_config(&format!("http://{blackhole_addr}"));
+        remote.allow_insecure_local_dev = true;
+        remote.max_reconnect_attempts = 0;
+        let relay = RelayClientConfig {
+            relay_url: format!("http://{relay_addr}"),
+            room_id: RelayRoomId::new(),
+            local_peer_id: RelayPeerId::new(),
+            pc_peer_id: RelayPeerId::new(),
+            pc_public_key: Some(RelayKeypair::generate().public_key_base64()),
+            remote: remote.clone(),
+        };
+        let transport = AutoRemoteTransport::new(AutoRemoteTransportConfig {
+            remote,
+            direct_candidates: vec![DirectCandidate {
+                url: format!("http://{blackhole_addr}"),
+                label: "blackholed-lan".to_string(),
+                priority: 0,
+                tls_certificate_der: None,
+            }],
+            relay: Some(relay),
+        })
+        .unwrap();
+
+        let connect_handle = tokio::spawn({
+            let transport = transport.clone();
+            async move { transport.connect().await }
+        });
+
+        // Relay must be contacted shortly after AUTO_DIRECT_HEAD_START (350ms),
+        // well before DIRECT_CANDIDATE_PROBE_TIMEOUT (3s) expires.
+        tokio::time::timeout(Duration::from_millis(1200), relay_hit_rx)
+            .await
+            .expect("Auto mode must start Relay after head-start instead of waiting for blackholed Direct probe timeout")
+            .unwrap();
+
+        connect_handle.abort();
+        blackhole_server.abort();
+        let _ = relay_server.await;
     }
 }
