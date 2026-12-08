@@ -5,6 +5,7 @@
 
 pub mod avatar;
 pub mod bridge;
+pub mod carousel;
 pub mod chat;
 pub mod controls;
 pub mod icons;

@@ -102,46 +102,56 @@ impl AvatarRenderPalette {
         let (body_back, body_mid, body_front, body_crown, eye_ink, eye_catchlight) = match color {
             BotAvatarColor::Obsidian => {
                 let mid = if dark {
-                    AvatarRgba::rgb(51, 65, 85)
+                    AvatarRgba::rgb(52, 66, 88)
                 } else {
                     AvatarRgba::rgb(30, 41, 59)
                 };
+                let front = mid.mix(AvatarRgba::rgb(100, 116, 139), 0.28);
                 (
-                    mid.mix(black, 0.45),
+                    mid.mix(black, 0.34),
                     mid,
-                    mid.mix(AvatarRgba::rgb(100, 116, 139), 0.35),
-                    mid.mix(white, 0.28),
+                    front,
+                    front.mix(white, 0.14),
                     light_ink,
-                    white.with_alpha(0.35),
+                    white.with_alpha(0.42),
                 )
             }
-            BotAvatarColor::Slate => (
-                tile.mix(black, 0.42),
-                tile,
-                tile.mix(accent, 0.55),
-                accent.mix(white, 0.28),
-                light_ink,
-                white.with_alpha(0.35),
-            ),
-            BotAvatarColor::Amber => (
-                tile.mix(black, 0.34),
-                tile,
-                accent,
-                accent.mix(white, 0.34),
-                dark_ink,
-                white.with_alpha(0.75),
-            ),
+            BotAvatarColor::Slate => {
+                let mid = tile.mix(accent, 0.16);
+                let front = tile.mix(accent, 0.56);
+                (
+                    tile.mix(black, 0.30),
+                    mid,
+                    front,
+                    front.mix(white, 0.15),
+                    light_ink,
+                    white.with_alpha(0.42),
+                )
+            }
+            BotAvatarColor::Amber => {
+                let mid = tile.mix(accent, 0.26);
+                let front = accent;
+                (
+                    tile.mix(black, 0.26),
+                    mid,
+                    front,
+                    front.mix(white, 0.16),
+                    dark_ink,
+                    white.with_alpha(0.78),
+                )
+            }
             _ => {
-                let front = tile.mix(accent, 0.62);
-                let crown = accent.mix(white, 0.26);
+                let mid = tile.mix(accent, 0.22);
+                let front = tile.mix(accent, 0.68);
+                let crown = front.mix(white, 0.14);
                 let lum =
                     0.2126 * front.r as f32 + 0.7152 * front.g as f32 + 0.0722 * front.b as f32;
                 let (ink, catch) = if lum > 152.0 {
-                    (dark_ink, white.with_alpha(0.72))
+                    (dark_ink, white.with_alpha(0.76))
                 } else {
-                    (light_ink, white.with_alpha(0.32))
+                    (light_ink, white.with_alpha(0.38))
                 };
-                (tile.mix(black, 0.38), tile, front, crown, ink, catch)
+                (tile.mix(black, 0.28), mid, front, crown, ink, catch)
             }
         };
 
@@ -458,11 +468,11 @@ pub fn project_frame(
 
 /// Evaluates the 4-stop tactile volumetric shade ramp (`t = 0` back, `t = 1` front crown).
 fn shade_body(palette: AvatarRenderPalette, t: f32) -> AvatarRgba {
-    let u = t.clamp(0.0, 1.0);
-    if u < 0.38 {
-        palette.body_back.mix(palette.body_mid, u / 0.38)
+    let u = t.clamp(0.0, 1.0).powf(0.86);
+    if u < 0.36 {
+        palette.body_back.mix(palette.body_mid, u / 0.36)
     } else if u < 0.78 {
-        palette.body_mid.mix(palette.body_front, (u - 0.38) / 0.40)
+        palette.body_mid.mix(palette.body_front, (u - 0.36) / 0.42)
     } else {
         palette
             .body_front
@@ -488,7 +498,9 @@ fn project_eyes(
     let r_base = BASE_EYE_RADIUS * ep.scale;
     let look: EyeLook = pose.eyes;
     let ink = palette.eye_ink.with_alpha(alpha);
-    let catchlight_col = palette.eye_catchlight.with_alpha(alpha);
+    let catchlight_col = palette
+        .eye_catchlight
+        .with_alpha((alpha * (1.0 + look.perk * 0.45)).min(1.0));
 
     for side in [-1.0_f32, 1.0_f32] {
         let ex = ep.center[0] + side * half_sep + gaze_dx;
@@ -532,9 +544,10 @@ fn project_eyes(
             continue;
         }
 
-        // Open / blinking / slit pill eye
-        let rx = r_base * (0.94 + look.slit * 0.16);
-        let open_ry = r_base * 1.24 * (1.0 - look.slit * 0.58);
+        // Open / blinking / slit / eager-perked pill eye
+        let perk = look.perk.clamp(0.0, 1.0);
+        let rx = r_base * (0.94 + look.slit * 0.16) * (1.0 + perk * 0.12);
+        let open_ry = r_base * 1.24 * (1.0 - look.slit * 0.58) * (1.0 + perk * 0.16);
         let ry = (open_ry * (1.0 - look.blink * 0.88)).max(r_base * 0.18);
 
         let steps = 14_usize;
@@ -577,7 +590,11 @@ fn project_eyes(
                 pose.offset_y,
                 body_scale,
             );
-            Some((cp, (r_base * 0.28 * body_scale).max(0.85), catchlight_col))
+            Some((
+                cp,
+                (r_base * (0.28 + perk * 0.10) * body_scale).max(0.85),
+                catchlight_col,
+            ))
         } else {
             None
         };

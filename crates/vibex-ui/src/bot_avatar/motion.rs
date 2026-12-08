@@ -39,6 +39,10 @@ pub enum AvatarMood {
     #[default]
     Neutral,
     Happy,
+    /// Bright-eyed expectant anticipation (e.g. when hovered in the avatar picker).
+    Eager,
+    /// Joyful cheering bounce with arched eyes and celebratory ribbons (e.g. on selection).
+    Cheering,
 }
 
 /// External pointer/focus gaze override in normalized `-1.0..=1.0` coordinates.
@@ -59,6 +63,8 @@ pub struct EyeLook {
     pub slit: f32,
     /// `0.0` = awake, `1.0` = serene downward closed curve (`u u`).
     pub closed: f32,
+    /// `0.0` = normal, `1.0` = bright widened expectant sparkle.
+    pub perk: f32,
 }
 
 impl Default for EyeLook {
@@ -68,6 +74,7 @@ impl Default for EyeLook {
             arc: 0.0,
             slit: 0.0,
             closed: 0.0,
+            perk: 0.0,
         }
     }
 }
@@ -264,15 +271,49 @@ pub fn compute_pose(
         AvatarMotionState::Done => compute_done_pose(t, phase),
     };
 
-    if matches!(mood, AvatarMood::Happy)
-        && !matches!(
-            state,
-            AvatarMotionState::Blocked | AvatarMotionState::Thinking | AvatarMotionState::Paused
-        )
-    {
-        pose.eyes.arc = pose.eyes.arc.max(0.95);
-        pose.eyes.slit *= 0.2;
-        pose.offset_y -= 1.2 * (t * 5.2).sin().abs();
+    if !matches!(
+        state,
+        AvatarMotionState::Blocked | AvatarMotionState::Thinking | AvatarMotionState::Paused
+    ) {
+        match mood {
+            AvatarMood::Neutral => {}
+            AvatarMood::Happy => {
+                pose.eyes.arc = pose.eyes.arc.max(0.95);
+                pose.eyes.slit *= 0.2;
+                pose.offset_y -= 1.2 * (t * 5.2).sin().abs();
+            }
+            AvatarMood::Eager => {
+                // Perked-up expectant bounce, bright wide eyes, curious playful head wiggle
+                let pulse = (t * 6.2 + phase).sin();
+                let bounce = pulse.abs();
+                pose.offset_y = -2.2 - bounce * 2.4;
+                pose.pitch = -0.10 + (t * 3.1 + phase).sin() * 0.035;
+                pose.roll = (t * 4.6 + phase).sin() * 0.085;
+                pose.yaw *= 0.45;
+                pose.scale_x = 1.0 - bounce * 0.028;
+                pose.scale_y = 1.03 + bounce * 0.04;
+                pose.eyes.perk = 1.0;
+                pose.eyes.slit = 0.0;
+                pose.eyes.blink *= 0.2;
+            }
+            AvatarMood::Cheering => {
+                // Joyful rhythmic cheering hops, happy arched eyes, celebratory twist & sparkle ribbons
+                let hop = (t * 8.4 + phase * 0.35).sin().abs().powf(0.75);
+                pose.offset_y = -1.2 - hop * 8.4;
+                pose.yaw = (t * 5.4 + phase * 0.35).sin() * 0.44;
+                pose.pitch = -0.11 - hop * 0.05;
+                pose.roll = (t * 7.8 + phase * 0.35).cos() * 0.14;
+                pose.scale_x = 1.04 - hop * 0.085;
+                pose.scale_y = 0.94 + hop * 0.125;
+                pose.eyes.arc = 1.0;
+                pose.eyes.slit = 0.0;
+                pose.eyes.blink = 0.0;
+                pose.eyes.perk = 0.0;
+                if pose.ribbons.is_empty() {
+                    pose.ribbons = build_cheer_ribbons(t * 4.4 + phase * 0.3, 0.92);
+                }
+            }
+        }
     }
 
     if let Some(target) = gaze_override
@@ -280,10 +321,10 @@ pub fn compute_pose(
     {
         let gx = target.x.clamp(-1.0, 1.0);
         let gy = target.y.clamp(-1.0, 1.0);
-        pose.gaze[0] = lerp(pose.gaze[0], gx, 0.72);
-        pose.gaze[1] = lerp(pose.gaze[1], gy, 0.72);
-        pose.yaw += gx * 0.14;
-        pose.pitch += gy * 0.08;
+        pose.gaze[0] = lerp(pose.gaze[0], gx, 0.92);
+        pose.gaze[1] = lerp(pose.gaze[1], gy, 0.92);
+        pose.yaw = lerp(pose.yaw, gx * 0.28, 0.78);
+        pose.pitch = lerp(pose.pitch, gy * 0.18, 0.78);
     }
 
     pose
@@ -398,20 +439,43 @@ pub fn compute_static_pose(
         },
     };
 
-    if matches!(mood, AvatarMood::Happy)
-        && !matches!(
-            state,
-            AvatarMotionState::Blocked | AvatarMotionState::Thinking | AvatarMotionState::Paused
-        )
-    {
-        pose.eyes.arc = 1.0;
-        pose.eyes.slit = 0.0;
+    if !matches!(
+        state,
+        AvatarMotionState::Blocked | AvatarMotionState::Thinking | AvatarMotionState::Paused
+    ) {
+        match mood {
+            AvatarMood::Neutral => {}
+            AvatarMood::Happy => {
+                pose.eyes.arc = 1.0;
+                pose.eyes.slit = 0.0;
+            }
+            AvatarMood::Eager => {
+                pose.offset_y = -2.4;
+                pose.pitch = -0.08;
+                pose.eyes.perk = 1.0;
+                pose.eyes.slit = 0.0;
+            }
+            AvatarMood::Cheering => {
+                pose.offset_y = -4.2;
+                pose.pitch = -0.10;
+                pose.roll = 0.07;
+                pose.eyes.arc = 1.0;
+                pose.eyes.slit = 0.0;
+                if pose.ribbons.is_empty() {
+                    pose.ribbons = build_cheer_ribbons(0.45, 0.88);
+                }
+            }
+        }
     }
 
     if let Some(target) = gaze_override
         && pose.body_presence > 0.4
     {
-        pose.gaze = [target.x.clamp(-1.0, 1.0), target.y.clamp(-1.0, 1.0)];
+        let gx = target.x.clamp(-1.0, 1.0);
+        let gy = target.y.clamp(-1.0, 1.0);
+        pose.gaze = [gx, gy];
+        pose.yaw = gx * 0.24;
+        pose.pitch = gy * 0.14;
     }
 
     pose
@@ -688,6 +752,29 @@ fn build_celebration_cage(angle: f32, opacity: f32) -> Vec<OrbitRibbon> {
     ribbons
 }
 
+/// Builds a lightweight, festive 3-ribbon sparkle orbit for the `Cheering` mood.
+fn build_cheer_ribbons(angle: f32, opacity: f32) -> Vec<OrbitRibbon> {
+    let configs: [(f32, f32, f32, f32, f32, u8); 3] = [
+        (42.5, 0.52, -0.32, 0.0, 1.05, 0),
+        (44.5, -0.46, 0.38, TAU / 3.0, 0.95, 1),
+        (40.5, 0.24, 0.58, 2.0 * TAU / 3.0, 0.90, 2),
+    ];
+    let mut ribbons = Vec::with_capacity(3);
+    for &(radius, tilt_x, tilt_z, offset, sweep, band) in &configs {
+        ribbons.push(OrbitRibbon {
+            radius,
+            tilt_x,
+            tilt_z,
+            start_angle: angle + offset,
+            sweep_angle: sweep,
+            thickness: 2.7,
+            opacity,
+            color_band: band,
+        });
+    }
+    ribbons
+}
+
 /// Smoothly blends two poses during a state transition (`t` in `0.0..=1.0`).
 pub fn blend_poses(from: &AvatarPose, to: &AvatarPose, t: f32) -> AvatarPose {
     let u = t.clamp(0.0, 1.0);
@@ -792,6 +879,7 @@ pub fn blend_poses(from: &AvatarPose, to: &AvatarPose, t: f32) -> AvatarPose {
             arc: lerp(from.eyes.arc, to.eyes.arc, ease),
             slit: lerp(from.eyes.slit, to.eyes.slit, ease),
             closed: lerp(from.eyes.closed, to.eyes.closed, ease),
+            perk: lerp(from.eyes.perk, to.eyes.perk, ease),
         },
         ribbons,
         mark,

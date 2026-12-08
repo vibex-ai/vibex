@@ -166,7 +166,7 @@ pub fn build_volume(spec: &BotSilhouetteSpec, depth: f32) -> AvatarVolume {
     // Build symmetric Z cross-sections from back (-depth) to front (+depth).
     // Level 0 uses the exact original silhouette polygons with NonZero fill rule
     // so holes (e.g. Mug handle) and crisp tips stay razor-sharp.
-    let positive_levels: [f32; 5] = [0.22, 0.44, 0.64, 0.81, 0.93];
+    let positive_levels: [f32; 6] = [0.16, 0.34, 0.52, 0.69, 0.84, 0.94];
     let mut contour_levels: Vec<(f32, Vec<Vec<Pt>>)> = Vec::with_capacity(positive_levels.len());
     for &frac in &positive_levels {
         let level_z = depth * frac;

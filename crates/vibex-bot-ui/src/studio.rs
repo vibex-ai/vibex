@@ -10,7 +10,7 @@ use vibex_core::{
     BotMascotSpecies, BotReplyStyle, BotSilhouetteSpec, ProjectId,
 };
 use vibex_ui::bot_avatar::{
-    gallery_silhouettes, mascot_silhouette, parse_silhouette_json, to_silhouette_json,
+    gallery_presets, mascot_silhouette, parse_silhouette_json, to_silhouette_json,
 };
 
 use crate::{
@@ -19,6 +19,7 @@ use crate::{
         BotDocEditorSnapshot, BotDocTarget, BotFilePreviewSnapshot, BotSpaceBridge,
         BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
     },
+    carousel::{AvatarCarouselSignals, avatar_preset_carousel},
     controls::{
         badge_pill, choice_pill, format_bytes, gradient_button, icon_btn, pill_button,
         section_header, toggle_switch,
@@ -26,8 +27,7 @@ use crate::{
     icons,
     inspector::styled_input,
     theme::{
-        ALL_AVATAR_COLORS, ALL_MASCOT_SPECIES, SpaceTheme, autonomy_label, bot_palette,
-        reply_style_label, species_label, with_alpha,
+        ALL_AVATAR_COLORS, SpaceTheme, autonomy_label, bot_palette, reply_style_label, with_alpha,
     },
 };
 
@@ -46,41 +46,55 @@ pub struct BotCreateSignals {
     pub autonomy: Signal<BotAutonomyPreset>,
     pub delegate_code: Signal<bool>,
     pub allowed_projects: Signal<Vec<ProjectId>>,
+    pub carousel: AvatarCarouselSignals,
 }
 
 impl BotCreateSignals {
     pub fn new() -> Self {
+        let initial = gallery_presets().into_iter().next();
         Self {
             name: signal(String::new()),
             description: signal(String::new()),
             species: signal(BotMascotSpecies::Fox),
-            custom_silhouette: signal(None),
+            custom_silhouette: signal(initial.as_ref().map(|p| p.spec.clone())),
             custom_json_open: signal(false),
             custom_json_text: signal(String::new()),
             custom_json_error: signal(None),
             preview_expression: signal(BotExpressionState::Idle),
-            color: signal(BotAvatarColor::Indigo),
+            color: signal(
+                initial
+                    .map(|p| p.default_color)
+                    .unwrap_or(BotAvatarColor::Coral),
+            ),
             reply_style: signal(BotReplyStyle::WarmDetailed),
             autonomy: signal(BotAutonomyPreset::StandardEngineering),
             delegate_code: signal(true),
             allowed_projects: signal(Vec::new()),
+            carousel: AvatarCarouselSignals::new(),
         }
     }
 
     pub fn reset(&self) {
+        let initial = gallery_presets().into_iter().next();
         self.name.set(String::new());
         self.description.set(String::new());
         self.species.set(BotMascotSpecies::Fox);
-        self.custom_silhouette.set(None);
+        self.custom_silhouette
+            .set(initial.as_ref().map(|p| p.spec.clone()));
         self.custom_json_open.set(false);
         self.custom_json_text.set(String::new());
         self.custom_json_error.set(None);
         self.preview_expression.set(BotExpressionState::Idle);
-        self.color.set(BotAvatarColor::Indigo);
+        self.color.set(
+            initial
+                .map(|p| p.default_color)
+                .unwrap_or(BotAvatarColor::Coral),
+        );
         self.reply_style.set(BotReplyStyle::WarmDetailed);
         self.autonomy.set(BotAutonomyPreset::StandardEngineering);
         self.delegate_code.set(true);
         self.allowed_projects.set(Vec::new());
+        self.carousel.reset();
     }
 }
 
@@ -160,6 +174,7 @@ pub fn render_create_bot_studio(
                 "跟進 PR、委派專項修復並彙總程式碼庫變更。",
             ),
             BotMascotSpecies::Fox,
+            "preset-cube",
             BotAvatarColor::Indigo,
             BotReplyStyle::Concise,
             BotAutonomyPreset::StandardEngineering,
@@ -172,6 +187,7 @@ pub fn render_create_bot_studio(
                 "梳理技術方案、對比選型並沉澱主題筆記。",
             ),
             BotMascotSpecies::Owl,
+            "preset-gem",
             BotAvatarColor::Teal,
             BotReplyStyle::BulletPoints,
             BotAutonomyPreset::StandardEngineering,
@@ -184,6 +200,7 @@ pub fn render_create_bot_studio(
                 "執行每日早報、協調其他 Bot 並梳理事項優先級。",
             ),
             BotMascotSpecies::Cat,
+            "preset-kitty",
             BotAvatarColor::Coral,
             BotReplyStyle::WarmDetailed,
             BotAutonomyPreset::HighAutonomy,
@@ -191,19 +208,21 @@ pub fn render_create_bot_studio(
     ];
 
     let mut presets_row = view().w_full().flex_row().flex_wrap().gap(px(8.0));
-    for (p_name, p_desc, p_sp, p_col, p_rs, p_au) in presets {
+    for (p_name, p_desc, p_sp, p_preset_id, p_col, p_rs, p_au) in presets {
         let pp = bot_palette(p_col, theme.dark);
+        let p_spec = vibex_ui::bot_avatar::gallery_silhouette_by_id(p_preset_id);
         presets_row = presets_row.child(
             button()
                 .on_press(move || {
                     sig.name.set(p_name.to_string());
                     sig.description.set(p_desc.to_string());
                     sig.species.set(p_sp);
-                    sig.custom_silhouette.set(None);
+                    sig.custom_silhouette.set(p_spec.clone());
                     sig.custom_json_error.set(None);
                     sig.color.set(p_col);
                     sig.reply_style.set(p_rs);
                     sig.autonomy.set(p_au);
+                    avatar_clock.trigger_cheering();
                 })
                 .px(px(12.0))
                 .py(px(7.0))
@@ -254,40 +273,24 @@ pub fn render_create_bot_studio(
         );
     }
 
-    let mut species_pills = view().w_full().flex_row().flex_wrap().gap(px(6.0));
-    for sp in ALL_MASCOT_SPECIES {
-        let active = cur_custom.is_none() && cur_species == sp;
-        species_pills = species_pills.child(choice_pill(
-            species_label(sp, locale),
-            active,
-            pal.accent,
-            pal.soft_tint,
-            theme,
-            move || {
-                sig.species.set(sp);
-                sig.custom_silhouette.set(None);
-                sig.custom_json_error.set(None);
-            },
-        ));
-    }
-
-    let mut gallery_pills = view().w_full().flex_row().flex_wrap().gap(px(6.0));
-    for preset in gallery_silhouettes() {
-        let active = cur_custom.as_ref().is_some_and(|c| c.id == preset.id);
-        let preset_name = preset.name.clone();
-        let preset_clone = preset.clone();
-        gallery_pills = gallery_pills.child(choice_pill(
-            &preset_name,
-            active,
-            pal.accent,
-            pal.soft_tint,
-            theme,
-            move || {
-                sig.custom_silhouette.set(Some(preset_clone.clone()));
-                sig.custom_json_error.set(None);
-            },
-        ));
-    }
+    let selected_preset_id = cur_custom.as_ref().map(|c| c.id.clone());
+    let preset_carousel = avatar_preset_carousel(
+        selected_preset_id,
+        cur_color,
+        locale,
+        theme,
+        avatar_clock,
+        sig.carousel,
+        false,
+        move |preset| {
+            sig.custom_silhouette.set(Some(preset.spec.clone()));
+            sig.color.set(preset.default_color);
+            sig.custom_json_error.set(None);
+            if sig.custom_json_open.with_untracked(|v| *v) {
+                sig.custom_json_text.set(to_silhouette_json(&preset.spec));
+            }
+        },
+    );
 
     // Interactive state preview selector strip so users can watch every 3D animation live
     let mut state_strip = view()
@@ -343,14 +346,10 @@ pub fn render_create_bot_studio(
                 .items_center()
                 .justify_between()
                 .child(
-                    text(locale.tr(
-                        "Geometric Presets & Custom Silhouette",
-                        "几何剪影预设与自定义导入",
-                        "幾何剪影預設與自訂匯入",
-                    ))
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.fg_muted),
+                    text(locale.tr("Custom Silhouette JSON", "自定义剪影 JSON", "自訂剪影 JSON"))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg_muted),
                 )
                 .child(pill_button(
                     if cur_json_open {
@@ -372,7 +371,6 @@ pub fn render_create_bot_studio(
                     },
                 )),
         );
-        box_el = box_el.child(gallery_pills);
 
         if cur_json_open {
             let mut panel = view()
@@ -648,8 +646,8 @@ pub fn render_create_bot_studio(
                                     true,
                                     move |v| sig.description.set(v),
                                 ))
+                                .child(preset_carousel)
                                 .child(color_swatches)
-                                .child(species_pills)
                                 .child(custom_json_drawer),
                         )
                         // Behavior & permissions

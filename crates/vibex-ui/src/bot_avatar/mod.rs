@@ -27,8 +27,9 @@ pub use render::{
 };
 pub use spec::{
     AVATAR_VIEWBOX_SIZE, BASE_EYE_RADIUS, BotSilhouetteBodyJson, BotSilhouetteJson,
-    MIN_EYE_EDGE_CLEARANCE, ValidatedSilhouette, gallery_silhouette_by_id, gallery_silhouettes,
-    mascot_silhouette, parse_silhouette_json, to_silhouette_json, validate_silhouette,
+    MIN_EYE_EDGE_CLEARANCE, PresetAvatarSpec, ValidatedSilhouette, gallery_presets,
+    gallery_silhouette_by_id, gallery_silhouettes, mascot_silhouette, parse_silhouette_json,
+    to_silhouette_json, validate_silhouette,
 };
 pub use volume::{
     AvatarVolume, DEFAULT_AVATAR_DEPTH, EyePlane, SliceFillRule, VolumeSlice, build_volume,
@@ -152,14 +153,74 @@ mod tests {
 
     #[test]
     fn all_gallery_presets_pass_strict_validation() {
-        let presets = gallery_silhouettes();
-        assert!(presets.len() >= 6);
-        for spec in presets {
-            let validated = validate_silhouette(&spec).unwrap_or_else(|errs| {
-                panic!("gallery preset {} failed validation: {errs:?}", spec.id);
+        let presets = gallery_presets();
+        assert_eq!(presets.len(), 12, "expected 12 curated gallery presets");
+        let mut unique_ids = std::collections::HashSet::new();
+        let mut unique_colors = std::collections::HashSet::new();
+        for (idx, preset) in presets.iter().enumerate() {
+            assert!(
+                unique_ids.insert(preset.spec.id.clone()),
+                "duplicate preset id {}",
+                preset.spec.id
+            );
+            unique_colors.insert(preset.default_color);
+            let next = &presets[(idx + 1) % presets.len()];
+            assert_ne!(
+                preset.default_color, next.default_color,
+                "adjacent carousel presets {} and {} should not share a color",
+                preset.spec.id, next.spec.id
+            );
+            let validated = validate_silhouette(&preset.spec).unwrap_or_else(|errs| {
+                panic!(
+                    "gallery preset {} failed validation: {errs:?}",
+                    preset.spec.id
+                );
             });
-            assert!(validated.net_area > 500.0, "{} area too small", spec.id);
+            assert!(
+                validated.net_area > 500.0,
+                "{} area too small",
+                preset.spec.id
+            );
+            let vol = build_volume(&validated.spec, DEFAULT_AVATAR_DEPTH);
+            assert!(
+                vol.z_slices.len() >= 9,
+                "{} too few z-slices",
+                preset.spec.id
+            );
         }
+        assert!(
+            unique_colors.len() >= 9,
+            "carousel presets should span diverse colors"
+        );
+    }
+
+    #[test]
+    fn eager_and_cheering_moods_produce_distinct_expressive_poses() {
+        let seed = hash_seed("preset-kitty");
+        let eager = compute_pose(
+            AvatarMotionState::Idle,
+            0.42,
+            seed,
+            AvatarMood::Eager,
+            None,
+            false,
+        );
+        assert!(eager.eyes.perk > 0.9, "eager mood should brighten eyes");
+        assert!(eager.offset_y < -2.0, "eager mood should perk upward");
+
+        let cheering = compute_pose(
+            AvatarMotionState::Idle,
+            0.42,
+            seed,
+            AvatarMood::Cheering,
+            None,
+            false,
+        );
+        assert!(cheering.eyes.arc > 0.9, "cheering mood should arch eyes");
+        assert!(
+            !cheering.ribbons.is_empty(),
+            "cheering mood should emit celebratory sparkle ribbons"
+        );
     }
 
     #[test]

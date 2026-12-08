@@ -10,21 +10,19 @@ use vibex_core::{
     BotExpressionState, BotId, BotMascotSpecies, BotReplyStyle, BotRoomRecord, BotSilhouetteSpec,
     BotStatusSnapshot, ScheduledTaskStatus,
 };
-use vibex_ui::bot_avatar::{
-    gallery_silhouettes, mascot_silhouette, parse_silhouette_json, to_silhouette_json,
-};
+use vibex_ui::bot_avatar::{mascot_silhouette, parse_silhouette_json, to_silhouette_json};
 
 use crate::{
     avatar::{AvatarLiveClock, bot_avatar_circle, bot_avatar_live, bot_group_avatar},
     bridge::{BotRoutinePreset, BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot},
+    carousel::{AvatarCarouselSignals, avatar_preset_carousel},
     controls::{
         badge_pill, choice_pill, format_bytes, format_schedule_label, gradient_button, icon_btn,
         pill_button, section_header, segmented_tabs, toggle_switch,
     },
     icons,
     theme::{
-        ALL_AVATAR_COLORS, ALL_MASCOT_SPECIES, SpaceTheme, autonomy_label, bot_palette,
-        reply_style_label, species_label, with_alpha,
+        ALL_AVATAR_COLORS, SpaceTheme, autonomy_label, bot_palette, reply_style_label, with_alpha,
     },
 };
 
@@ -49,6 +47,7 @@ pub struct BotInspectorSignals {
     pub profile_reply: Signal<BotReplyStyle>,
     pub profile_autonomy: Signal<BotAutonomyPreset>,
     pub profile_delegate: Signal<bool>,
+    pub carousel: AvatarCarouselSignals,
     pub confirm_delete_bot: Signal<Option<BotId>>,
     pub room_synced_id: Signal<Option<String>>,
     pub room_title: Signal<String>,
@@ -76,6 +75,7 @@ impl BotInspectorSignals {
             profile_reply: signal(BotReplyStyle::WarmDetailed),
             profile_autonomy: signal(BotAutonomyPreset::StandardEngineering),
             profile_delegate: signal(true),
+            carousel: AvatarCarouselSignals::new(),
             confirm_delete_bot: signal(None),
             room_synced_id: signal(None),
             room_title: signal(String::new()),
@@ -119,6 +119,7 @@ impl BotInspectorSignals {
                 status.bot.execution_policy,
                 BotExecutionPolicy::DelegateCodeWork
             ));
+            self.carousel.reset();
             self.confirm_delete_bot.set(None);
             self.routine_form_open.set(false);
         } else if self.profile_synced_avatar_revision.get() != status.bot.avatar.revision {
@@ -240,6 +241,7 @@ pub fn render_bot_inspector(
             theme,
             bridge.clone(),
             sig,
+            avatar_clock,
         )),
         1 => view().child(render_bot_library_tab(snap, status, theme, bridge.clone())),
         _ => view().child(render_bot_computer_tab(snap, status, theme, bridge.clone())),
@@ -262,6 +264,7 @@ fn render_bot_details_tab(
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
     sig: BotInspectorSignals,
+    avatar_clock: AvatarLiveClock,
 ) -> impl IntoElement {
     let locale = snap.locale;
     let bot = &status.bot;
@@ -548,41 +551,24 @@ fn render_bot_details_tab(
         );
     }
 
-    let mut species_row = view().w_full().flex_row().flex_wrap().gap(px(5.0));
-    for sp in ALL_MASCOT_SPECIES {
-        let active = cur_custom.is_none() && cur_species == sp;
-        species_row = species_row.child(choice_pill(
-            species_label(sp, locale),
-            active,
-            pal.accent,
-            pal.soft_tint,
-            theme,
-            move || {
-                sig.profile_species.set(sp);
-                sig.profile_custom_silhouette.set(None);
-                sig.profile_json_error.set(None);
-            },
-        ));
-    }
-
-    let mut gallery_row = view().w_full().flex_row().flex_wrap().gap(px(5.0));
-    for preset in gallery_silhouettes() {
-        let active = cur_custom.as_ref().is_some_and(|c| c.id == preset.id);
-        let preset_name = preset.name.clone();
-        let preset_clone = preset.clone();
-        gallery_row = gallery_row.child(choice_pill(
-            &preset_name,
-            active,
-            pal.accent,
-            pal.soft_tint,
-            theme,
-            move || {
-                sig.profile_custom_silhouette
-                    .set(Some(preset_clone.clone()));
-                sig.profile_json_error.set(None);
-            },
-        ));
-    }
+    let selected_preset_id = cur_custom.as_ref().map(|c| c.id.clone());
+    let preset_carousel = avatar_preset_carousel(
+        selected_preset_id,
+        cur_color,
+        locale,
+        theme,
+        avatar_clock,
+        sig.carousel,
+        true,
+        move |preset| {
+            sig.profile_custom_silhouette.set(Some(preset.spec.clone()));
+            sig.profile_color.set(preset.default_color);
+            sig.profile_json_error.set(None);
+            if sig.profile_json_open.with_untracked(|v| *v) {
+                sig.profile_json_text.set(to_silhouette_json(&preset.spec));
+            }
+        },
+    );
 
     let template_source = cur_custom
         .clone()
@@ -597,7 +583,7 @@ fn render_bot_details_tab(
                 .items_center()
                 .justify_between()
                 .child(
-                    text(locale.tr("Geometric & Custom", "几何与自定义剪影", "幾何與自訂剪影"))
+                    text(locale.tr("Custom Silhouette", "自定义剪影", "自訂剪影"))
                         .text_size(px(11.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.fg_muted),
@@ -622,7 +608,6 @@ fn render_bot_details_tab(
                     },
                 )),
         );
-        wrap = wrap.child(gallery_row);
 
         if cur_json_open {
             let mut panel = view()
@@ -738,8 +723,8 @@ fn render_bot_details_tab(
             false,
             move |v| sig.profile_desc.set(v),
         ))
+        .child(preset_carousel)
         .child(color_row)
-        .child(species_row)
         .child(custom_silhouette_section)
         .child(
             view()

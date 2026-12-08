@@ -27,13 +27,30 @@ use crate::theme::bot_palette;
 pub struct AvatarLiveClock {
     time_secs: Signal<f32>,
     happy_until: Signal<f32>,
+    cheering_until: Signal<f32>,
 }
 
 impl AvatarLiveClock {
+    /// Current animation clock timestamp in seconds (subscribes caller to 30fps ticks).
+    pub fn time_secs(&self) -> f32 {
+        self.time_secs.get()
+    }
+
+    /// Reads current animation timestamp without subscribing the caller.
+    pub fn peek_time_secs(&self) -> f32 {
+        self.time_secs.with_untracked(|v| *v)
+    }
+
     /// Triggers a short joyful jump & arched-eye reaction on click/tap.
     pub fn trigger_happy(&self) {
-        let now = self.time_secs.get();
+        let now = self.peek_time_secs();
         self.happy_until.set(now + 1.15);
+    }
+
+    /// Triggers a celebratory cheering bounce (e.g. when selecting a new avatar preset).
+    pub fn trigger_cheering(&self) {
+        let now = self.peek_time_secs();
+        self.cheering_until.set(now + 2.2);
     }
 }
 
@@ -42,6 +59,7 @@ impl AvatarLiveClock {
 pub fn use_avatar_clock() -> AvatarLiveClock {
     let time_secs = signal(0.0_f32);
     let happy_until = signal(0.0_f32);
+    let cheering_until = signal(0.0_f32);
 
     spawn(async move {
         let mut elapsed = 0.0_f32;
@@ -57,6 +75,7 @@ pub fn use_avatar_clock() -> AvatarLiveClock {
     AvatarLiveClock {
         time_secs,
         happy_until,
+        cheering_until,
     }
 }
 
@@ -112,8 +131,21 @@ fn avatar_rgba_to_hsla(c: AvatarRgba) -> Hsla {
 /// Translates a projected [`AvatarFrame`] into direct NSH Canvas [`Painter`]
 /// commands with zero string allocations per frame.
 pub fn paint_avatar_frame(frame: &AvatarFrame, size_px: f32, include_badge: bool) -> Painter {
+    paint_avatar_frame_into(Painter::new(), frame, 0.0, 0.0, size_px, include_badge)
+}
+
+/// Paints a projected [`AvatarFrame`] into an existing [`Painter`] at `(x, y)`
+/// scaled to `size_px × size_px`.
+pub fn paint_avatar_frame_into(
+    p: Painter,
+    frame: &AvatarFrame,
+    x: f32,
+    y: f32,
+    size_px: f32,
+    include_badge: bool,
+) -> Painter {
     let scale = (size_px / 100.0).max(0.1);
-    let mut p = Painter::new().save().scale(scale, scale);
+    let mut p = p.save().translate(x, y).scale(scale, scale);
 
     if include_badge {
         p = p
@@ -305,7 +337,9 @@ pub fn bot_avatar_live(
                     canvas(move || {
                         let reduced = reduce_motion();
                         let t = clock.time_secs.get();
-                        let mood = if !reduced && t < clock.happy_until.get() {
+                        let mood = if !reduced && t < clock.cheering_until.get() {
+                            AvatarMood::Cheering
+                        } else if !reduced && t < clock.happy_until.get() {
                             AvatarMood::Happy
                         } else {
                             AvatarMood::Neutral
