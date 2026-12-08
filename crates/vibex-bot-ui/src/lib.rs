@@ -27,7 +27,7 @@ pub use crate::bridge::{
 };
 
 use crate::{
-    controls::{gradient_button, icon_btn},
+    controls::icon_btn,
     inspector::{BotInspectorSignals, render_bot_inspector, render_room_inspector},
     studio::{
         BotCreateSignals, BotDocEditorSignals, render_create_bot_studio, render_doc_editor,
@@ -100,6 +100,7 @@ pub fn BotMainRoot() -> impl IntoElement {
 
         // Main center + optional right inspector (sidebar lives in the desktop left sidebar)
         let mut workspace_row = view().size_full().flex_row().bg(theme.canvas_bg);
+        let has_existing_bots = !snap.statuses.is_empty() || !snap.rooms.is_empty();
 
         match &snap.target {
             BotSpaceViewTarget::Bot(bot_id) => {
@@ -125,8 +126,14 @@ pub fn BotMainRoot() -> impl IntoElement {
                         ));
                     }
                 } else {
-                    workspace_row =
-                        workspace_row.child(render_empty_center(&snap, theme, b.clone()));
+                    workspace_row = workspace_row.child(render_create_bot_studio(
+                        &snap,
+                        theme,
+                        b.clone(),
+                        create_signals,
+                        avatar_clock,
+                        false,
+                    ));
                 }
             }
             BotSpaceViewTarget::Room(room_id) => {
@@ -149,8 +156,14 @@ pub fn BotMainRoot() -> impl IntoElement {
                         ));
                     }
                 } else {
-                    workspace_row =
-                        workspace_row.child(render_empty_center(&snap, theme, b.clone()));
+                    workspace_row = workspace_row.child(render_create_bot_studio(
+                        &snap,
+                        theme,
+                        b.clone(),
+                        create_signals,
+                        avatar_clock,
+                        false,
+                    ));
                 }
             }
             BotSpaceViewTarget::NewGroup => {
@@ -170,6 +183,7 @@ pub fn BotMainRoot() -> impl IntoElement {
                     b.clone(),
                     create_signals,
                     avatar_clock,
+                    has_existing_bots,
                 ));
             }
             BotSpaceViewTarget::MemoryDoc => {
@@ -182,12 +196,25 @@ pub fn BotMainRoot() -> impl IntoElement {
                         doc_signals,
                     ));
                 } else {
-                    workspace_row =
-                        workspace_row.child(render_empty_center(&snap, theme, b.clone()));
+                    workspace_row = workspace_row.child(render_create_bot_studio(
+                        &snap,
+                        theme,
+                        b.clone(),
+                        create_signals,
+                        avatar_clock,
+                        false,
+                    ));
                 }
             }
             BotSpaceViewTarget::None => {
-                workspace_row = workspace_row.child(render_empty_center(&snap, theme, b.clone()));
+                workspace_row = workspace_row.child(render_create_bot_studio(
+                    &snap,
+                    theme,
+                    b.clone(),
+                    create_signals,
+                    avatar_clock,
+                    false,
+                ));
             }
         }
 
@@ -269,69 +296,4 @@ pub fn BotMainRoot() -> impl IntoElement {
 
         root
     }))
-}
-
-fn render_empty_center(
-    snap: &BotSpaceSnapshot,
-    theme: SpaceTheme,
-    bridge: Arc<BotSpaceBridge>,
-) -> impl IntoElement {
-    let locale = snap.locale;
-    let b_create = bridge.clone();
-
-    view()
-        .flex_1()
-        .min_w(px(0.0))
-        .h_full()
-        .bg(theme.canvas_bg)
-        .items_center()
-        .justify_center()
-        .p(px(32.0))
-        .gap(px(14.0))
-        .child(
-            view()
-                .size(px(68.0))
-                .rounded_full()
-                .bg_linear_to_br()
-                .gradient_from(theme.primary)
-                .gradient_to(theme.primary_hover)
-                .shadow_md()
-                .items_center()
-                .justify_center()
-                .child(
-                    svg(icons::sparkles())
-                        .size(px(30.0))
-                        .text_color(theme.primary_fg),
-                ),
-        )
-        .child(
-            text(locale.tr(
-                "Welcome to Vibex Bots",
-                "欢迎来到 Vibex Bots",
-                "歡迎來到 Vibex Bots",
-            ))
-            .text_size(px(21.0))
-            .font_weight(FontWeight::BOLD)
-            .text_color(theme.fg),
-        )
-        .child(
-            text(locale.tr(
-                "Persistent specialist AI teammates with memory, routines, and group collaboration.",
-                "拥有长期记忆、例行任务与多 Bot 群聊协作能力的专属 AI 队友。",
-                "擁有長期記憶、例行任務與多 Bot 群聊協作能力的專屬 AI 隊友。",
-            ))
-            .text_size(px(13.5))
-            .text_color(theme.fg_muted),
-        )
-        .child(
-            view().pt(px(6.0)).child(gradient_button(
-                locale.tr("Create your first Bot", "创建第一个 Bot", "建立第一個 Bot"),
-                Some(icons::plus()),
-                theme.primary,
-                theme.primary_hover,
-                theme.primary_fg,
-                false,
-                move || b_create.send(BotSpaceCommand::OpenCreateBot),
-            )),
-        )
 }

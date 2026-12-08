@@ -45,6 +45,44 @@ pub enum AvatarMood {
     Cheering,
 }
 
+/// Per-Bot idle personality giving each preset silhouette its own distinct,
+/// playful ambient behavior on the adoption stage and avatar carousel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BotIdlePersonality {
+    #[default]
+    Default,
+    /// Soft pendulum rolling with occasional warm arched smiles (Orb).
+    GentleRoll,
+    /// Tilted playful hops with jelly squash and happy arches (Capsule).
+    PillBounce,
+    /// Curious cat-like head tilts with attentive watchful glances (Kitty).
+    CuriousTilt,
+    /// Energetic tail-wagging wiggle and joyful little hops (Puppy).
+    PuppyWag,
+    /// Slow dreamy floating with relaxed sleepy eyes (Cloud).
+    SleepyFloat,
+    /// Bouncy springy hops with landing squash (Sprout).
+    BouncyHop,
+    /// Cheerful swaying with frequent arched smiles (Star).
+    HappySway,
+    /// Crisp stepped scanning tilts like a thoughtful companion robot (Cube).
+    StepScan,
+    /// Warm double-beat heartbeat pulse (Heart).
+    Heartbeat,
+    /// Weightless figure-8 drift with curious glances (Sprite).
+    Figure8,
+    /// Elastic jelly breathing squash-and-stretch (Drop).
+    Jelly,
+    /// Carefree rolling sway (Clover).
+    CloverRoll,
+    /// Poised gentle chin-up nod (Crown).
+    CalmNod,
+    /// Cozy rhythmic tilt (Mug).
+    CozyRock,
+    /// Cool, poised levitation (Crystal).
+    Levitate,
+}
+
 /// External pointer/focus gaze override in normalized `-1.0..=1.0` coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct GazeTarget {
@@ -254,6 +292,28 @@ pub fn compute_pose(
     gaze_override: Option<GazeTarget>,
     reduced_motion: bool,
 ) -> AvatarPose {
+    compute_pose_with_personality(
+        state,
+        time_secs,
+        seed,
+        mood,
+        gaze_override,
+        BotIdlePersonality::Default,
+        reduced_motion,
+    )
+}
+
+/// Computes the avatar pose at `time_secs` with an explicit [`BotIdlePersonality`]
+/// shaping its ambient `Idle` choreography.
+pub fn compute_pose_with_personality(
+    state: AvatarMotionState,
+    time_secs: f32,
+    seed: u32,
+    mood: AvatarMood,
+    gaze_override: Option<GazeTarget>,
+    personality: BotIdlePersonality,
+    reduced_motion: bool,
+) -> AvatarPose {
     if reduced_motion {
         return compute_static_pose(state, mood, gaze_override);
     }
@@ -262,7 +322,7 @@ pub fn compute_pose(
     let t = time_secs.max(0.0);
 
     let mut pose = match state {
-        AvatarMotionState::Idle => compute_idle_pose(t, phase, seed),
+        AvatarMotionState::Idle => compute_idle_pose_for_personality(personality, t, phase, seed),
         AvatarMotionState::Thinking => compute_thinking_pose(t),
         AvatarMotionState::Working => compute_working_pose(t, phase, seed),
         AvatarMotionState::Waiting => compute_waiting_pose(t, phase, seed),
@@ -479,6 +539,237 @@ pub fn compute_static_pose(
     }
 
     pose
+}
+
+fn periodic_window(t: f32, phase: f32, period: f32, duty: f32) -> f32 {
+    let u = ((t + phase) / period).rem_euclid(1.0);
+    if u < duty { (u / duty * PI).sin() } else { 0.0 }
+}
+
+fn compute_idle_pose_for_personality(
+    personality: BotIdlePersonality,
+    t: f32,
+    phase: f32,
+    seed: u32,
+) -> AvatarPose {
+    let mut pose = compute_idle_pose(t, phase, seed);
+    match personality {
+        BotIdlePersonality::Default => pose,
+        BotIdlePersonality::GentleRoll => {
+            // Orb: warm pendulum rolling + cozy bounce + occasional gentle smile
+            let roll_wave = (t * 1.15 + phase).sin();
+            let bob = (t * 2.1 + phase).cos();
+            let smile = periodic_window(t, phase * 1.7, 6.2, 0.28);
+            pose.roll = roll_wave * 0.14;
+            pose.yaw = roll_wave * 0.22 + pose.gaze[0] * 0.12;
+            pose.offset_x = roll_wave * 1.4;
+            pose.offset_y = bob * 1.9 - smile * 1.2;
+            pose.scale_x = 1.0 - bob * 0.018;
+            pose.scale_y = 1.0 + bob * 0.022;
+            pose.eyes.arc = pose.eyes.arc.max(smile * 0.92);
+            if smile > 0.25 {
+                pose.eyes.blink *= 0.2;
+            }
+            pose
+        }
+        BotIdlePersonality::PillBounce => {
+            // Capsule: jaunty diagonal tilt (-10° base) + buoyant jelly hops + happy arches
+            let hop_cycle = ((t * 0.92 + phase * 0.4) % 1.0 + 1.0) % 1.0;
+            let hop = if hop_cycle < 0.42 {
+                (hop_cycle / 0.42 * PI).sin()
+            } else {
+                0.0
+            };
+            let land = if (0.42..0.60).contains(&hop_cycle) {
+                ((hop_cycle - 0.42) / 0.18 * PI).sin()
+            } else {
+                0.0
+            };
+            let smile = periodic_window(t, phase * 0.9, 5.4, 0.30);
+            pose.roll = -0.17 + (t * 1.65 + phase).sin() * 0.085 + hop * 0.06;
+            pose.yaw = (t * 1.1 + phase).sin() * 0.18 + pose.gaze[0] * 0.12;
+            pose.offset_y = -hop * 4.2 + land * 1.1;
+            pose.scale_x = 1.0 - hop * 0.045 + land * 0.055;
+            pose.scale_y = 1.0 + hop * 0.065 - land * 0.055;
+            pose.eyes.arc = pose.eyes.arc.max(smile * 0.9);
+            if smile > 0.25 {
+                pose.eyes.blink *= 0.2;
+            }
+            pose
+        }
+        BotIdlePersonality::CuriousTilt => {
+            // Kitty: curious cat-like head tilts with attentive watchful pauses
+            let tilt_slot = (t / 2.9).floor() as u32;
+            let tilt_u = (t / 2.9).fract();
+            let prev_tilt = (hash_noise(seed ^ 0x621A, tilt_slot) * 2.0 - 1.0) * 0.16;
+            let next_tilt = (hash_noise(seed ^ 0x621A, tilt_slot + 1) * 2.0 - 1.0) * 0.16;
+            let tilt = lerp(prev_tilt, next_tilt, smoothstep(0.0, 0.28, tilt_u));
+            let purr = (t * 2.1 + phase).sin();
+            pose.roll = tilt + purr * 0.025;
+            pose.yaw = tilt * 1.2 + pose.gaze[0] * 0.14;
+            pose.pitch = -0.03 + (t * 1.2 + phase).sin() * 0.045;
+            pose.offset_y = purr * 1.35;
+            pose.scale_x = 1.0 - purr * 0.015;
+            pose.scale_y = 1.0 + purr * 0.018;
+            pose
+        }
+        BotIdlePersonality::PuppyWag => {
+            // Puppy: cheerful energetic wagging wiggle + excited little bounces + happy arches
+            let wag = (t * 5.2 + phase).sin();
+            let hop_env = periodic_window(t, phase * 1.1, 3.4, 0.45);
+            let bounce = (t * 4.2 + phase).sin().abs() * hop_env;
+            pose.yaw = wag * 0.16 + pose.gaze[0] * 0.12;
+            pose.roll = wag * 0.095;
+            pose.offset_x = wag * 0.9;
+            pose.offset_y = -bounce * 3.8 + (t * 2.0 + phase).sin() * 0.8;
+            pose.scale_x = 1.0 - bounce * 0.035;
+            pose.scale_y = 1.0 + bounce * 0.048;
+            pose.eyes.arc = pose.eyes.arc.max(hop_env * 0.88);
+            if hop_env > 0.3 {
+                pose.eyes.blink *= 0.2;
+            }
+            pose
+        }
+        BotIdlePersonality::SleepyFloat => {
+            // Cloud: slow dreamy drift + gentle drowsiness
+            let drift = (t * 0.72 + phase).sin();
+            let drowsy = 0.5 + 0.5 * (t * 0.48 + phase * 1.4).sin();
+            pose.yaw = drift * 0.11;
+            pose.pitch = 0.05 + drowsy * 0.04;
+            pose.roll = (t * 0.55 + phase).cos() * 0.055;
+            pose.offset_x = drift * 1.3;
+            pose.offset_y = (t * 0.95 + phase).sin() * 2.8;
+            pose.scale_x = 1.0 + (t * 0.95 + phase).cos() * 0.02;
+            pose.scale_y = 1.0 - (t * 0.95 + phase).cos() * 0.02;
+            pose.eyes.slit = pose.eyes.slit.max(0.35 + drowsy * 0.38);
+            pose
+        }
+        BotIdlePersonality::BouncyHop => {
+            // Sprout: lively spring hops with playful landing squash
+            let cycle = ((t * 0.78 + phase * 0.3) % 1.0 + 1.0) % 1.0;
+            let hop = if cycle < 0.38 {
+                (cycle / 0.38 * PI).sin()
+            } else {
+                0.0
+            };
+            let squash = if (0.38..0.56).contains(&cycle) {
+                ((cycle - 0.38) / 0.18 * PI).sin()
+            } else {
+                0.0
+            };
+            pose.offset_y = -hop * 5.2 + squash * 1.3;
+            pose.scale_x = 1.0 - hop * 0.055 + squash * 0.075;
+            pose.scale_y = 1.0 + hop * 0.08 - squash * 0.07;
+            pose.roll = (t * 1.9 + phase).sin() * 0.075;
+            pose.eyes.perk = pose.eyes.perk.max(hop * 0.65);
+            pose
+        }
+        BotIdlePersonality::HappySway => {
+            // Star: sunny rhythmic sway with frequent warm arched smiles
+            let sway = (t * 1.55 + phase).sin();
+            let smile = periodic_window(t, phase * 0.8, 4.4, 0.46);
+            pose.yaw = sway * 0.22;
+            pose.roll = sway * 0.11;
+            pose.offset_x = sway * 1.1;
+            pose.offset_y = -(t * 3.1 + phase).sin().abs() * 2.1;
+            pose.eyes.arc = pose.eyes.arc.max(smile * 0.96);
+            if smile > 0.25 {
+                pose.eyes.blink *= 0.15;
+            }
+            pose
+        }
+        BotIdlePersonality::StepScan => {
+            // Cube: crisp quantized robotic head turns + focused pauses
+            let slot = (t / 1.9).floor() as u32;
+            let u = (t / 1.9).fract();
+            let step_e = smoothstep(0.0, 0.16, u);
+            let prev_a = (hash_noise(seed ^ 0x7171, slot) * 2.0 - 1.0) * 0.32;
+            let next_a = (hash_noise(seed ^ 0x7171, slot + 1) * 2.0 - 1.0) * 0.32;
+            let yaw = lerp(prev_a, next_a, step_e);
+            pose.yaw = yaw;
+            pose.pitch = (t * 0.9 + phase).sin() * 0.04;
+            pose.roll = yaw * 0.12;
+            pose.offset_x = 0.0;
+            pose.offset_y = (t * 1.8 + phase).sin() * 0.9;
+            pose.gaze = [(yaw * 1.9).clamp(-0.85, 0.85), pose.gaze[1] * 0.5];
+            pose
+        }
+        BotIdlePersonality::Heartbeat => {
+            // Heart: warm double-beat lub-dub pulse
+            let u = ((t * 0.85 + phase * 0.25) % 1.0 + 1.0) % 1.0;
+            let beat1 = if u < 0.16 { (u / 0.16 * PI).sin() } else { 0.0 };
+            let beat2 = if (0.20..0.34).contains(&u) {
+                ((u - 0.20) / 0.14 * PI).sin() * 0.72
+            } else {
+                0.0
+            };
+            let pulse = beat1.max(beat2);
+            pose.scale_x = 1.0 + pulse * 0.068;
+            pose.scale_y = 1.0 + pulse * 0.068;
+            pose.offset_y = (t * 1.4 + phase).sin() * 1.5 - pulse * 1.4;
+            pose.roll = (t * 1.0 + phase).sin() * 0.06;
+            pose.eyes.arc = pose.eyes.arc.max(beat2 * 0.85);
+            pose
+        }
+        BotIdlePersonality::Figure8 => {
+            // Sprite: airy figure-8 Lissajous hover
+            let s1 = (t * 1.05 + phase).sin();
+            let s2 = (t * 2.1 + phase * 2.0).sin();
+            pose.offset_x = s1 * 2.6;
+            pose.offset_y = s2 * 2.4;
+            pose.yaw = s1 * 0.24;
+            pose.roll = -s1 * 0.095;
+            pose.pitch = s2 * 0.06;
+            pose
+        }
+        BotIdlePersonality::Jelly => {
+            // Drop: elastic jelly breathing squash & stretch
+            let wave = (t * 2.25 + phase).sin();
+            pose.scale_x = 1.0 - wave * 0.055;
+            pose.scale_y = 1.0 + wave * 0.065;
+            pose.offset_y = -wave * 1.9;
+            pose.roll = (t * 1.15 + phase).cos() * 0.06;
+            pose
+        }
+        BotIdlePersonality::CloverRoll => {
+            // Clover: lighthearted rolling sway
+            let sway = (t * 1.35 + phase).sin();
+            pose.roll = sway * 0.13;
+            pose.yaw = sway * 0.17;
+            pose.offset_x = sway * 1.1;
+            pose.offset_y = (t * 2.7 + phase).cos() * 1.4;
+            pose
+        }
+        BotIdlePersonality::CalmNod => {
+            // Crown: composed chin-up nod with regal steadiness
+            let nod = (t * 1.05 + phase).sin();
+            pose.yaw = (t * 0.62 + phase).sin() * 0.14;
+            pose.pitch = -0.05 + nod * 0.065;
+            pose.roll = (t * 0.62 + phase).cos() * 0.035;
+            pose.offset_y = nod * 1.3;
+            pose
+        }
+        BotIdlePersonality::CozyRock => {
+            // Mug: cozy gentle rocking tilt
+            let rock = (t * 1.25 + phase).sin();
+            pose.roll = rock * 0.095;
+            pose.yaw = rock * 0.12;
+            pose.offset_y = (t * 2.5 + phase).cos() * 1.05;
+            pose.scale_x = 1.0 + (t * 1.25 + phase).cos() * 0.014;
+            pose.scale_y = 1.0 - (t * 1.25 + phase).cos() * 0.014;
+            pose
+        }
+        BotIdlePersonality::Levitate => {
+            // Crystal: serene slow levitation with subtle 3D facet turn
+            let float_y = (t * 1.1 + phase).sin();
+            let turn = (t * 0.65 + phase).sin();
+            pose.offset_y = float_y * 3.1;
+            pose.yaw = turn * 0.30;
+            pose.pitch = -0.04 + (t * 0.85 + phase).cos() * 0.045;
+            pose.roll = turn * 0.04;
+            pose
+        }
+    }
 }
 
 fn compute_idle_pose(t: f32, phase: f32, seed: u32) -> AvatarPose {

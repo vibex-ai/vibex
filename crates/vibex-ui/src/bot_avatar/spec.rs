@@ -4,13 +4,15 @@
 use serde::{Deserialize, Serialize};
 use vibex_core::{BotAvatarColor, BotMascotSpecies, BotSilhouetteEyes, BotSilhouetteSpec};
 
+use super::motion::BotIdlePersonality;
+
 pub use vibex_core::bot::silhouette::{
     AVATAR_VIEWBOX_SIZE, BASE_EYE_RADIUS, MIN_EYE_EDGE_CLEARANCE, ValidatedSilhouette,
     validate_silhouette,
 };
 
-/// Curated preset avatar entry pairing a clean silhouette with a signature color
-/// and localized display labels.
+/// Curated preset avatar entry pairing a clean silhouette with a signature color,
+/// ambient personality, localized labels/traits, and starter nickname suggestions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PresetAvatarSpec {
     pub spec: BotSilhouetteSpec,
@@ -18,6 +20,16 @@ pub struct PresetAvatarSpec {
     pub label_en: &'static str,
     pub label_zh_cn: &'static str,
     pub label_zh_tw: &'static str,
+    pub trait_en: &'static str,
+    pub trait_zh_cn: &'static str,
+    pub trait_zh_tw: &'static str,
+    pub sample_names_en: &'static [&'static str],
+    pub sample_names_zh: &'static [&'static str],
+    pub personality: BotIdlePersonality,
+    /// Subtle vertical stagger (in logical pixels) on the adoption parade stage.
+    pub stage_y_bias: f32,
+    /// Subtle resting tilt bias (radians) on the adoption parade stage.
+    pub stage_tilt_bias: f32,
 }
 
 /// Interchange JSON format for importing/exporting a custom avatar silhouette.
@@ -185,30 +197,117 @@ pub fn mascot_silhouette(species: BotMascotSpecies) -> BotSilhouetteSpec {
     }
 }
 
-/// Curated lineup of 12 simple, expressive, color-varied preset avatars shown
-/// in the interactive Bot Studio & Inspector carousel picker.
+/// Curated lineup of 15 expressive, color-varied preset avatars shown in the
+/// interactive Bot Adoption Studio & Inspector carousel picker.
 ///
-/// Colors are spaced evenly across the circular lineup so adjacent items (and
-/// any 5-item viewport window, including across the wrap-around seam) stay
-/// visually distinct.
+/// Opens with the 4 classic flagship silhouettes (Orb, Capsule, sitting Kitty,
+/// sitting Puppy) followed by 11 expressive companions. Colors are arranged so
+/// adjacent items (including across the wrap-around seam) never share a color.
 pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
     vec![
         PresetAvatarSpec {
             spec: BotSilhouetteSpec {
-                id: "preset-kitty".to_string(),
-                name: "Kitty".to_string(),
-                body_path: "M 50 24 C 42 24 37 25 32 16 C 28 10 20 11 19 20 C 18 28 17 34 15 41 C 12 50 12 62 17 72 C 23 82 35 87 50 87 C 65 87 77 82 83 72 C 88 62 88 50 85 41 C 83 34 82 28 81 20 C 80 11 72 10 68 16 C 63 25 58 24 50 24 Z".to_string(),
+                id: "preset-orb".to_string(),
+                name: "Orb".to_string(),
+                // Clean pure circle silhouette
+                body_path: "M 50 14 C 70 14 86 30 86 50 C 86 70 70 86 50 86 C 30 86 14 70 14 50 C 14 30 30 14 50 14 Z".to_string(),
                 eyes: BotSilhouetteEyes {
                     x: 50.0,
-                    y: 55.0,
-                    spacing: 23.0,
-                    scale: 1.05,
+                    y: 50.0,
+                    spacing: 22.0,
+                    scale: 1.12,
                 },
             },
             default_color: BotAvatarColor::Coral,
+            label_en: "Orb",
+            label_zh_cn: "圆宝",
+            label_zh_tw: "圓寶",
+            trait_en: "Warm and steady, always right on time",
+            trait_zh_cn: "温润踏实 · 总能接住你的想法",
+            trait_zh_tw: "溫潤踏實 · 總能接住你的想法",
+            sample_names_en: &["Mochi", "Pebble", "Sora"],
+            sample_names_zh: &["圆宝", "团子", "糯米"],
+            personality: BotIdlePersonality::GentleRoll,
+            stage_y_bias: -5.0,
+            stage_tilt_bias: -0.02,
+        },
+        PresetAvatarSpec {
+            spec: BotSilhouetteSpec {
+                id: "preset-capsule".to_string(),
+                name: "Capsule".to_string(),
+                // Plump horizontal pill / capsule
+                body_path: "M 36 24 L 64 24 C 78 24 89 35 89 50 C 89 65 78 76 64 76 L 36 76 C 22 76 11 65 11 50 C 11 35 22 24 36 24 Z".to_string(),
+                eyes: BotSilhouetteEyes {
+                    x: 50.0,
+                    y: 50.0,
+                    spacing: 21.0,
+                    scale: 1.05,
+                },
+            },
+            default_color: BotAvatarColor::Emerald,
+            label_en: "Capsule",
+            label_zh_cn: "胶囊",
+            label_zh_tw: "膠囊",
+            trait_en: "Zippy, upbeat, and quick to jump in",
+            trait_zh_cn: "利落轻快 · 随时准备出发",
+            trait_zh_tw: "俐落輕快 · 隨時準備出發",
+            sample_names_en: &["Kip", "Bean", "Sprout"],
+            sample_names_zh: &["小胶囊", "青豆", "跳跳"],
+            personality: BotIdlePersonality::PillBounce,
+            stage_y_bias: 7.0,
+            stage_tilt_bias: -0.14,
+        },
+        PresetAvatarSpec {
+            spec: BotSilhouetteSpec {
+                id: "preset-kitty".to_string(),
+                name: "Kitty".to_string(),
+                // Sitting cat with pointed ears, plush round cheeks & curled right tail
+                body_path: "M 46 22 C 41 22 37 22 34 22 C 29 16 24 10 20 11 C 16 12 15 20 16 29 C 11 36 10 46 15 54 C 18 58 21 60 23 61 C 20 68 19 77 22 83 C 25 87 33 88 46 88 C 59 88 66 87 69 83 C 78 82 86 76 88 66 C 89 59 86 54 82 55 C 78 56 78 61 78 66 C 77 70 74 72 71 72 C 71 67 70 63 69 61 C 71 60 74 58 77 54 C 82 46 81 36 76 29 C 77 20 76 12 72 11 C 68 10 63 16 58 22 C 55 22 51 22 46 22 Z".to_string(),
+                eyes: BotSilhouetteEyes {
+                    x: 46.0,
+                    y: 46.0,
+                    spacing: 19.0,
+                    scale: 1.02,
+                },
+            },
+            default_color: BotAvatarColor::Amber,
             label_en: "Kitty",
             label_zh_cn: "小猫",
             label_zh_tw: "小貓",
+            trait_en: "Curious and sharp-eyed, catches every detail",
+            trait_zh_cn: "好奇敏锐 · 擅于发现细微之处",
+            trait_zh_tw: "好奇敏銳 · 擅於發現細微之處",
+            sample_names_en: &["Milo", "Neko", "Ginger"],
+            sample_names_zh: &["橘子", "咪噜", "小橘"],
+            personality: BotIdlePersonality::CuriousTilt,
+            stage_y_bias: -7.0,
+            stage_tilt_bias: 0.03,
+        },
+        PresetAvatarSpec {
+            spec: BotSilhouetteSpec {
+                id: "preset-puppy".to_string(),
+                name: "Puppy".to_string(),
+                // Sitting puppy with soft floppy ears & playful wagging right tail
+                body_path: "M 46 16 C 34 16 25 20 20 27 C 14 35 10 45 11 54 C 12 60 18 61 22 56 C 23 54 24 52 24 51 C 25 56 26 59 27 61 C 23 68 22 77 24 83 C 27 87 35 88 46 88 C 57 88 64 87 67 83 C 76 82 84 77 87 69 C 89 64 85 59 81 62 C 78 64 77 69 70 71 C 70 67 69 63 65 61 C 66 59 67 56 68 51 C 68 52 69 54 70 56 C 74 61 80 60 81 54 C 82 45 78 35 72 27 C 67 20 58 16 46 16 Z".to_string(),
+                eyes: BotSilhouetteEyes {
+                    x: 46.0,
+                    y: 44.0,
+                    spacing: 19.0,
+                    scale: 1.02,
+                },
+            },
+            default_color: BotAvatarColor::Coral,
+            label_en: "Puppy",
+            label_zh_cn: "小狗",
+            label_zh_tw: "小狗",
+            trait_en: "Loyal and cheerful, loves tackling tasks together",
+            trait_zh_cn: "热情靠谱 · 永远元气满满地回应你",
+            trait_zh_tw: "熱情靠譜 · 永遠元氣滿滿地回應你",
+            sample_names_en: &["Biscuit", "Sunny", "Poko"],
+            sample_names_zh: &["旺财", "饼干", "小柴"],
+            personality: BotIdlePersonality::PuppyWag,
+            stage_y_bias: 5.0,
+            stage_tilt_bias: 0.04,
         },
         PresetAvatarSpec {
             spec: BotSilhouetteSpec {
@@ -226,6 +325,14 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             label_en: "Cloud",
             label_zh_cn: "云朵",
             label_zh_tw: "雲朵",
+            trait_en: "Calm and unhurried, brings clarity to noise",
+            trait_zh_cn: "安静松弛 · 把复杂事情理出头绪",
+            trait_zh_tw: "安靜鬆弛 · 把複雜事情理出頭緒",
+            sample_names_en: &["Nimbus", "Cirrus", "Lumi"],
+            sample_names_zh: &["云宝", "软云", "悠悠"],
+            personality: BotIdlePersonality::SleepyFloat,
+            stage_y_bias: -8.0,
+            stage_tilt_bias: -0.04,
         },
         PresetAvatarSpec {
             spec: BotSilhouetteSpec {
@@ -239,10 +346,18 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
                     scale: 1.04,
                 },
             },
-            default_color: BotAvatarColor::Emerald,
+            default_color: BotAvatarColor::Teal,
             label_en: "Sprout",
             label_zh_cn: "嫩芽",
             label_zh_tw: "嫩芽",
+            trait_en: "Fresh energy for growing new ideas",
+            trait_zh_cn: "生机勃勃 · 陪你把点子种成作品",
+            trait_zh_tw: "生機勃勃 · 陪你把點子種成作品",
+            sample_names_en: &["Clove", "Leaf", "Pip"],
+            sample_names_zh: &["芽芽", "小绿", "春芽"],
+            personality: BotIdlePersonality::BouncyHop,
+            stage_y_bias: 6.0,
+            stage_tilt_bias: 0.03,
         },
         PresetAvatarSpec {
             spec: BotSilhouetteSpec {
@@ -260,6 +375,14 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             label_en: "Star",
             label_zh_cn: "星宝",
             label_zh_tw: "星寶",
+            trait_en: "Bright spark full of creative momentum",
+            trait_zh_cn: "灵感闪烁 · 总能点亮新思路",
+            trait_zh_tw: "靈感閃爍 · 總能點亮新思路",
+            sample_names_en: &["Nova", "Vega", "Luma"],
+            sample_names_zh: &["星宝", "小星", "闪闪"],
+            personality: BotIdlePersonality::HappySway,
+            stage_y_bias: -6.0,
+            stage_tilt_bias: 0.05,
         },
         PresetAvatarSpec {
             spec: BotSilhouetteSpec {
@@ -277,6 +400,14 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             label_en: "Cube",
             label_zh_cn: "方方",
             label_zh_tw: "方方",
+            trait_en: "Structured and methodical engineering partner",
+            trait_zh_cn: "条理清晰 · 严谨可靠的工程拍档",
+            trait_zh_tw: "條理清晰 · 嚴謹可靠的工程拍檔",
+            sample_names_en: &["Bit", "Koda", "Forge"],
+            sample_names_zh: &["方方", "铁蛋", "架构师"],
+            personality: BotIdlePersonality::StepScan,
+            stage_y_bias: 4.0,
+            stage_tilt_bias: -0.02,
         },
         PresetAvatarSpec {
             spec: BotSilhouetteSpec {
@@ -294,6 +425,14 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             label_en: "Heart",
             label_zh_cn: "甜心",
             label_zh_tw: "甜心",
+            trait_en: "Thoughtful companion with gentle reminders",
+            trait_zh_cn: "细心温暖 · 记得你的每件小事",
+            trait_zh_tw: "細心溫暖 · 記得你的每件小事",
+            sample_names_en: &["Coco", "Rosie", "Mina"],
+            sample_names_zh: &["甜心", "桃子", "暖暖"],
+            personality: BotIdlePersonality::Heartbeat,
+            stage_y_bias: -5.0,
+            stage_tilt_bias: -0.04,
         },
         PresetAvatarSpec {
             spec: BotSilhouetteSpec {
@@ -311,6 +450,14 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             label_en: "Sprite",
             label_zh_cn: "小灵",
             label_zh_tw: "小靈",
+            trait_en: "Playful night-owl for deep research dives",
+            trait_zh_cn: "灵动轻盈 · 陪你深夜探索与调研",
+            trait_zh_tw: "靈動輕盈 · 陪你深夜探索與調研",
+            sample_names_en: &["Wisp", "Echo", "Boo"],
+            sample_names_zh: &["小灵", "幽幽", "回声"],
+            personality: BotIdlePersonality::Figure8,
+            stage_y_bias: 6.0,
+            stage_tilt_bias: 0.04,
         },
         PresetAvatarSpec {
             spec: BotSilhouetteSpec {
@@ -328,6 +475,14 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             label_en: "Drop",
             label_zh_cn: "水滴",
             label_zh_tw: "水滴",
+            trait_en: "Fluid and adaptable across every workflow",
+            trait_zh_cn: "澄澈柔和 · 丝滑融入你的工作流",
+            trait_zh_tw: "澄澈柔和 · 絲滑融入你的工作流",
+            sample_names_en: &["Dew", "Ripple", "Kai"],
+            sample_names_zh: &["水滴", "露珠", "清波"],
+            personality: BotIdlePersonality::Jelly,
+            stage_y_bias: -4.0,
+            stage_tilt_bias: -0.03,
         },
         PresetAvatarSpec {
             spec: BotSilhouetteSpec {
@@ -345,6 +500,14 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             label_en: "Clover",
             label_zh_cn: "四叶",
             label_zh_tw: "四葉",
+            trait_en: "Lucky charm that keeps builds green",
+            trait_zh_cn: "好运加持 · 让每次构建一路绿灯",
+            trait_zh_tw: "好運加持 · 讓每次建置一路綠燈",
+            sample_names_en: &["Clover", "Lucky", "Sage"],
+            sample_names_zh: &["四叶", "小幸运", "三叶草"],
+            personality: BotIdlePersonality::CloverRoll,
+            stage_y_bias: 7.0,
+            stage_tilt_bias: 0.05,
         },
         PresetAvatarSpec {
             spec: BotSilhouetteSpec {
@@ -362,6 +525,14 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             label_en: "Crown",
             label_zh_cn: "皇冠",
             label_zh_tw: "皇冠",
+            trait_en: "Composed coordinator for multi-bot teams",
+            trait_zh_cn: "从容笃定 · 擅长统筹全局与协调",
+            trait_zh_tw: "從容篤定 · 擅長統籌全局與協調",
+            sample_names_en: &["Rex", "Aura", "Juno"],
+            sample_names_zh: &["小冠", "主理人", "星冕"],
+            personality: BotIdlePersonality::CalmNod,
+            stage_y_bias: -6.0,
+            stage_tilt_bias: -0.02,
         },
         PresetAvatarSpec {
             spec: BotSilhouetteSpec {
@@ -380,6 +551,14 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             label_en: "Mug",
             label_zh_cn: "咖啡杯",
             label_zh_tw: "咖啡杯",
+            trait_en: "Cozy deskmate for morning briefings",
+            trait_zh_cn: "提神解乏 · 晨间简报与日常好搭档",
+            trait_zh_tw: "提神解乏 · 晨間簡報與日常好搭檔",
+            sample_names_en: &["Mocha", "Latte", "Chai"],
+            sample_names_zh: &["拿铁", "摩卡", "小杯子"],
+            personality: BotIdlePersonality::CozyRock,
+            stage_y_bias: 5.0,
+            stage_tilt_bias: 0.03,
         },
         PresetAvatarSpec {
             spec: BotSilhouetteSpec {
@@ -397,6 +576,14 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             label_en: "Crystal",
             label_zh_cn: "晶石",
             label_zh_tw: "晶石",
+            trait_en: "Crisp precision with zero fluff",
+            trait_zh_cn: "冷峻通透 · 直击问题核心",
+            trait_zh_tw: "冷峻通透 · 直擊問題核心",
+            sample_names_en: &["Onyx", "Prism", "Shard"],
+            sample_names_zh: &["晶石", "黑曜", "棱镜"],
+            personality: BotIdlePersonality::Levitate,
+            stage_y_bias: -7.0,
+            stage_tilt_bias: -0.03,
         },
     ]
 }

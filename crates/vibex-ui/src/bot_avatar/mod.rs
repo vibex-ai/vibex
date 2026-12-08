@@ -13,9 +13,9 @@ pub mod spec;
 pub mod volume;
 
 pub use motion::{
-    AvatarAnimator, AvatarMood, AvatarMotionState, AvatarPose, EyeLook, GazeTarget, OrbitRibbon,
-    StateMarkPose, blend_poses, compute_blink, compute_pose, compute_static_pose, hash_noise,
-    hash_seed,
+    AvatarAnimator, AvatarMood, AvatarMotionState, AvatarPose, BotIdlePersonality, EyeLook,
+    GazeTarget, OrbitRibbon, StateMarkPose, blend_poses, compute_blink, compute_pose,
+    compute_pose_with_personality, compute_static_pose, hash_noise, hash_seed,
 };
 pub use path::{
     Bounds2D, Pt, edge_distance, extract_level_contours, inside_distance, is_inside_nonzero,
@@ -154,16 +154,34 @@ mod tests {
     #[test]
     fn all_gallery_presets_pass_strict_validation() {
         let presets = gallery_presets();
-        assert_eq!(presets.len(), 12, "expected 12 curated gallery presets");
+        assert_eq!(presets.len(), 15, "expected 15 curated gallery presets");
+        let flagship_ids: Vec<&str> = presets.iter().take(4).map(|p| p.spec.id.as_str()).collect();
+        assert_eq!(
+            flagship_ids,
+            vec![
+                "preset-orb",
+                "preset-capsule",
+                "preset-kitty",
+                "preset-puppy"
+            ],
+            "first 4 presets should be Orb, Capsule, Kitty, and Puppy"
+        );
         let mut unique_ids = std::collections::HashSet::new();
         let mut unique_colors = std::collections::HashSet::new();
+        let mut unique_personalities = std::collections::HashSet::new();
         for (idx, preset) in presets.iter().enumerate() {
             assert!(
                 unique_ids.insert(preset.spec.id.clone()),
                 "duplicate preset id {}",
                 preset.spec.id
             );
+            assert!(
+                !preset.sample_names_en.is_empty() && !preset.sample_names_zh.is_empty(),
+                "preset {} missing sample names",
+                preset.spec.id
+            );
             unique_colors.insert(preset.default_color);
+            unique_personalities.insert(preset.personality);
             let next = &presets[(idx + 1) % presets.len()];
             assert_ne!(
                 preset.default_color, next.default_color,
@@ -188,10 +206,64 @@ mod tests {
                 preset.spec.id
             );
         }
-        assert!(
-            unique_colors.len() >= 9,
-            "carousel presets should span diverse colors"
+        assert_eq!(
+            unique_colors.len(),
+            10,
+            "carousel presets should cover all 10 avatar colors"
         );
+        assert_eq!(
+            unique_personalities.len(),
+            15,
+            "every gallery preset should have its own distinct idle personality"
+        );
+    }
+
+    #[test]
+    fn idle_personalities_produce_distinct_poses_and_respect_reduced_motion() {
+        let seed = hash_seed("preset-capsule");
+        let capsule = compute_pose_with_personality(
+            AvatarMotionState::Idle,
+            1.25,
+            seed,
+            AvatarMood::Neutral,
+            None,
+            BotIdlePersonality::PillBounce,
+            false,
+        );
+        let cloud = compute_pose_with_personality(
+            AvatarMotionState::Idle,
+            1.25,
+            seed,
+            AvatarMood::Neutral,
+            None,
+            BotIdlePersonality::SleepyFloat,
+            false,
+        );
+        assert_ne!(capsule, cloud);
+        assert!(
+            cloud.eyes.slit > 0.3,
+            "SleepyFloat should soften eyes into sleepy slits"
+        );
+
+        let reduced_a = compute_pose_with_personality(
+            AvatarMotionState::Idle,
+            0.0,
+            seed,
+            AvatarMood::Neutral,
+            None,
+            BotIdlePersonality::PuppyWag,
+            true,
+        );
+        let reduced_b = compute_pose_with_personality(
+            AvatarMotionState::Idle,
+            18.5,
+            seed,
+            AvatarMood::Neutral,
+            None,
+            BotIdlePersonality::PuppyWag,
+            true,
+        );
+        assert_eq!(reduced_a, reduced_b);
     }
 
     #[test]

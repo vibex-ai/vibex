@@ -1,4 +1,4 @@
-//! Full-canvas Bot Creation Studio, MEMORY.md / SOUL.md / Topic Note Editor,
+//! Full-canvas Bot Adoption Studio, MEMORY.md / SOUL.md / Topic Note Editor,
 //! Workspace File Preview modal, and Idle Bots Cleanup modal in NSH.
 
 use std::sync::Arc;
@@ -6,24 +6,22 @@ use std::sync::Arc;
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_core::{
-    BotAutonomyPreset, BotAvatar, BotAvatarColor, BotAvatarKind, BotExpressionState, BotId,
-    BotMascotSpecies, BotReplyStyle, BotSilhouetteSpec, ProjectId,
+    BotAutonomyPreset, BotAvatarColor, BotId, BotMascotSpecies, BotReplyStyle, BotSilhouetteSpec,
+    ProjectId,
 };
 use vibex_ui::bot_avatar::{
-    gallery_presets, mascot_silhouette, parse_silhouette_json, to_silhouette_json,
+    AvatarMotionState, gallery_presets, mascot_silhouette, parse_silhouette_json,
+    to_silhouette_json,
 };
 
 use crate::{
-    avatar::{AvatarLiveClock, bot_avatar_live},
+    avatar::AvatarLiveClock,
     bridge::{
         BotDocEditorSnapshot, BotDocTarget, BotFilePreviewSnapshot, BotSpaceBridge,
         BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
     },
-    carousel::{AvatarCarouselSignals, avatar_preset_carousel},
-    controls::{
-        badge_pill, choice_pill, format_bytes, gradient_button, icon_btn, pill_button,
-        section_header, toggle_switch,
-    },
+    carousel::{AvatarCarouselSignals, bot_adoption_stage, preset_label},
+    controls::{badge_pill, format_bytes, gradient_button, icon_btn, pill_button, toggle_switch},
     icons,
     inspector::styled_input,
     theme::{
@@ -31,70 +29,97 @@ use crate::{
     },
 };
 
+/// Single shared progressive-disclosure tray below the quiet preference bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdoptionTray {
+    ReplyStyle,
+    Autonomy,
+    Projects,
+    CustomJson,
+}
+
 #[derive(Clone, Copy)]
 pub struct BotCreateSignals {
     pub name: Signal<String>,
     pub description: Signal<String>,
     pub species: Signal<BotMascotSpecies>,
+    /// `None` = Phase 0 browsing parade; `Some(idx)` = Phase 1 adoption sheet.
+    pub selected_preset_idx: Signal<Option<usize>>,
     pub custom_silhouette: Signal<Option<BotSilhouetteSpec>>,
-    pub custom_json_open: Signal<bool>,
     pub custom_json_text: Signal<String>,
     pub custom_json_error: Signal<Option<String>>,
-    pub preview_expression: Signal<BotExpressionState>,
+    pub preview_motion: Signal<AvatarMotionState>,
     pub color: Signal<BotAvatarColor>,
     pub reply_style: Signal<BotReplyStyle>,
     pub autonomy: Signal<BotAutonomyPreset>,
     pub delegate_code: Signal<bool>,
     pub allowed_projects: Signal<Vec<ProjectId>>,
+    pub open_tray: Signal<Option<AdoptionTray>>,
+    pub pet_whisper: Signal<Option<String>>,
+    pub name_shuffle_step: Signal<usize>,
+    pub pet_step: Signal<usize>,
     pub carousel: AvatarCarouselSignals,
 }
 
 impl BotCreateSignals {
     pub fn new() -> Self {
-        let initial = gallery_presets().into_iter().next();
+        let initial_color = gallery_presets()
+            .into_iter()
+            .next()
+            .map(|p| p.default_color)
+            .unwrap_or(BotAvatarColor::Coral);
         Self {
             name: signal(String::new()),
             description: signal(String::new()),
             species: signal(BotMascotSpecies::Fox),
-            custom_silhouette: signal(initial.as_ref().map(|p| p.spec.clone())),
-            custom_json_open: signal(false),
+            selected_preset_idx: signal(None),
+            custom_silhouette: signal(None),
             custom_json_text: signal(String::new()),
             custom_json_error: signal(None),
-            preview_expression: signal(BotExpressionState::Idle),
-            color: signal(
-                initial
-                    .map(|p| p.default_color)
-                    .unwrap_or(BotAvatarColor::Coral),
-            ),
+            preview_motion: signal(AvatarMotionState::Idle),
+            color: signal(initial_color),
             reply_style: signal(BotReplyStyle::WarmDetailed),
             autonomy: signal(BotAutonomyPreset::StandardEngineering),
             delegate_code: signal(true),
             allowed_projects: signal(Vec::new()),
+            open_tray: signal(None),
+            pet_whisper: signal(None),
+            name_shuffle_step: signal(0),
+            pet_step: signal(0),
             carousel: AvatarCarouselSignals::new(),
         }
     }
 
     pub fn reset(&self) {
-        let initial = gallery_presets().into_iter().next();
+        let initial_color = gallery_presets()
+            .into_iter()
+            .next()
+            .map(|p| p.default_color)
+            .unwrap_or(BotAvatarColor::Coral);
         self.name.set(String::new());
         self.description.set(String::new());
         self.species.set(BotMascotSpecies::Fox);
-        self.custom_silhouette
-            .set(initial.as_ref().map(|p| p.spec.clone()));
-        self.custom_json_open.set(false);
+        self.selected_preset_idx.set(None);
+        self.custom_silhouette.set(None);
         self.custom_json_text.set(String::new());
         self.custom_json_error.set(None);
-        self.preview_expression.set(BotExpressionState::Idle);
-        self.color.set(
-            initial
-                .map(|p| p.default_color)
-                .unwrap_or(BotAvatarColor::Coral),
-        );
+        self.preview_motion.set(AvatarMotionState::Idle);
+        self.color.set(initial_color);
         self.reply_style.set(BotReplyStyle::WarmDetailed);
         self.autonomy.set(BotAutonomyPreset::StandardEngineering);
         self.delegate_code.set(true);
         self.allowed_projects.set(Vec::new());
+        self.open_tray.set(None);
+        self.pet_whisper.set(None);
+        self.name_shuffle_step.set(0);
+        self.pet_step.set(0);
         self.carousel.reset();
+    }
+}
+
+impl Default for BotCreateSignals {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -124,597 +149,1057 @@ impl BotDocEditorSignals {
     }
 }
 
-/// Renders the full-canvas NSH Bot Creation Studio.
+impl Default for BotDocEditorSignals {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+const PREVIEW_MOTION_CYCLE: [AvatarMotionState; 5] = [
+    AvatarMotionState::Idle,
+    AvatarMotionState::Thinking,
+    AvatarMotionState::Working,
+    AvatarMotionState::Waiting,
+    AvatarMotionState::Done,
+];
+
+fn preview_motion_label(state: AvatarMotionState, locale: BotSpaceLocale) -> &'static str {
+    match state {
+        AvatarMotionState::Idle => locale.tr("Idle", "待机", "待機"),
+        AvatarMotionState::Thinking => locale.tr("Thinking", "思考中", "思考中"),
+        AvatarMotionState::Working => locale.tr("Working", "工作中", "工作中"),
+        AvatarMotionState::Waiting => locale.tr("Waiting", "等待中", "等待中"),
+        AvatarMotionState::Done => locale.tr("Done", "完成", "完成"),
+        AvatarMotionState::Blocked => locale.tr("Needs you", "待确认", "待確認"),
+        AvatarMotionState::Paused => locale.tr("Paused", "已暂停", "已暫停"),
+    }
+}
+
+fn next_preview_motion(cur: AvatarMotionState) -> AvatarMotionState {
+    let idx = PREVIEW_MOTION_CYCLE
+        .iter()
+        .position(|&s| s == cur)
+        .unwrap_or(0);
+    PREVIEW_MOTION_CYCLE[(idx + 1) % PREVIEW_MOTION_CYCLE.len()]
+}
+
+fn pet_reaction_text(step: usize, locale: BotSpaceLocale) -> &'static str {
+    match locale {
+        BotSpaceLocale::En => {
+            const LINES: [&str; 4] = [
+                "Happy to meet you!",
+                "Ready whenever you are.",
+                "Thanks for the pat!",
+                "Let's build something cool.",
+            ];
+            LINES[step % LINES.len()]
+        }
+        BotSpaceLocale::ZhCn => {
+            const LINES: [&str; 4] = [
+                "摸头收到，很开心认识你",
+                "随时准备出发",
+                "这个名字听起来不错",
+                "一起把事情做好吧",
+            ];
+            LINES[step % LINES.len()]
+        }
+        BotSpaceLocale::ZhTw => {
+            const LINES: [&str; 4] = [
+                "摸頭收到，很開心認識你",
+                "隨時準備出發",
+                "這個名字聽起來不錯",
+                "一起把事情做好吧",
+            ];
+            LINES[step % LINES.len()]
+        }
+    }
+}
+
+/// Minimal monochrome ghost chip used for topbar actions and inline preference triggers.
+fn quiet_chip(
+    label: impl Into<String>,
+    dot_color: Option<Hsla>,
+    icon: Option<nsh_core::element::ImageSrc>,
+    active: bool,
+    theme: SpaceTheme,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let label_str = label.into();
+    let bg = if active {
+        theme.surface_subtle
+    } else {
+        rgba(0x00000000).into()
+    };
+    let border_col = if active {
+        theme.border_strong
+    } else {
+        theme.border_subtle
+    };
+    let fg = if active { theme.fg } else { theme.fg_secondary };
+
+    let mut btn = button()
+        .on_press(on_press)
+        .h(px(28.0))
+        .px(px(11.0))
+        .rounded_full()
+        .bg(bg)
+        .border_1()
+        .border_color(border_col)
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .cursor_pointer()
+        .transition_all()
+        .duration(140.0)
+        .hover(move |s| s.bg(theme.surface_hover).border_color(theme.border_strong))
+        .active(|s| s.scale(0.96));
+
+    if let Some(col) = dot_color {
+        btn = btn.child(view().size(px(7.0)).rounded_full().bg(col));
+    }
+    if let Some(ic) = icon {
+        btn = btn.child(svg(ic).size(px(12.0)).text_color(theme.fg_muted));
+    }
+
+    btn.child(
+        text(label_str)
+            .text_size(px(12.0))
+            .font_weight(if active {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(fg),
+    )
+}
+
+/// Renders the full-canvas Grok Bot–inspired two-phase Bot Adoption Studio.
+///
+/// Serves both `BotSpaceViewTarget::CreateBot` (`can_close = has_existing_bots`)
+/// and the initial empty state when the user has not adopted any Bot yet
+/// (`can_close = false`).
 pub fn render_create_bot_studio(
     snap: &BotSpaceSnapshot,
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
     sig: BotCreateSignals,
     avatar_clock: AvatarLiveClock,
+    can_close: bool,
 ) -> impl IntoElement {
     let locale = snap.locale;
+    let presets = Arc::new(gallery_presets());
+    let preset_count = presets.len();
+
+    let cur_selected_idx = sig.selected_preset_idx.get();
     let cur_name = sig.name.get();
     let cur_desc = sig.description.get();
     let cur_species = sig.species.get();
     let cur_custom = sig.custom_silhouette.get();
-    let cur_json_open = sig.custom_json_open.get();
     let cur_json_text = sig.custom_json_text.get();
     let cur_json_err = sig.custom_json_error.get();
-    let cur_preview_expr = sig.preview_expression.get();
+    let cur_preview_motion = sig.preview_motion.get();
     let cur_color = sig.color.get();
     let cur_reply = sig.reply_style.get();
     let cur_autonomy = sig.autonomy.get();
     let cur_delegate = sig.delegate_code.get();
     let cur_projects = sig.allowed_projects.get();
+    let cur_tray = sig.open_tray.get();
+    let cur_pet_whisper = sig.pet_whisper.get();
 
+    let selected_preset = cur_selected_idx.and_then(|i| presets.get(i).cloned());
     let pal = bot_palette(cur_color, theme.dark);
-    let preview_avatar = BotAvatar {
-        kind: match &cur_custom {
-            Some(spec) => BotAvatarKind::Silhouette { spec: spec.clone() },
-            None => BotAvatarKind::Mascot {
-                species: cur_species,
-            },
-        },
-        tile_color: cur_color,
-        outfit: None,
-        revision: 1,
-    };
+
+    const TOPBAR_H: f32 = 52.0;
+    const STAGE_TOP_PAD: f32 = 24.0;
+    let stage_y_offset = TOPBAR_H + STAGE_TOP_PAD;
 
     let b_close = bridge.clone();
     let b_create = bridge.clone();
-    let can_create = !cur_name.trim().is_empty();
 
-    // Quick-start archetype presets
-    let presets = [
-        (
-            locale.tr("Engineering Partner", "工程搭档", "工程搭檔"),
-            locale.tr(
-                "Tracks PRs, delegates focused fixes, and summarizes codebase changes.",
-                "跟进 PR、委派专项修复并汇总代码库变更。",
-                "跟進 PR、委派專項修復並彙總程式碼庫變更。",
-            ),
-            BotMascotSpecies::Fox,
-            "preset-cube",
-            BotAvatarColor::Indigo,
-            BotReplyStyle::Concise,
-            BotAutonomyPreset::StandardEngineering,
-        ),
-        (
-            locale.tr("Research Analyst", "调研专家", "調研專家"),
-            locale.tr(
-                "Synthesizes technical docs, benchmarks alternatives, and maintains topic notes.",
-                "梳理技术方案、对比选型并沉淀主题笔记。",
-                "梳理技術方案、對比選型並沉澱主題筆記。",
-            ),
-            BotMascotSpecies::Owl,
-            "preset-gem",
-            BotAvatarColor::Teal,
-            BotReplyStyle::BulletPoints,
-            BotAutonomyPreset::StandardEngineering,
-        ),
-        (
-            locale.tr("Daily Chief of Staff", "日常助理", "日常助理"),
-            locale.tr(
-                "Runs morning briefings, coordinates fellow Bots, and keeps priorities clear.",
-                "运行每日早报、协调其他 Bot 并梳理事项优先级。",
-                "執行每日早報、協調其他 Bot 並梳理事項優先級。",
-            ),
-            BotMascotSpecies::Cat,
-            "preset-kitty",
-            BotAvatarColor::Coral,
-            BotReplyStyle::WarmDetailed,
-            BotAutonomyPreset::HighAutonomy,
-        ),
-    ];
+    // Topbar: ultra-quiet monochrome header, zero card chrome.
+    let mut topbar_right = view().flex_row().items_center().gap(px(8.0));
+    if cur_selected_idx.is_some() {
+        let motion_label = format!(
+            "{} · {}",
+            locale.tr("Preview", "试看状态", "試看狀態"),
+            preview_motion_label(cur_preview_motion, locale)
+        );
+        topbar_right = topbar_right.child(quiet_chip(
+            motion_label,
+            None,
+            Some(icons::eye()),
+            cur_preview_motion != AvatarMotionState::Idle,
+            theme,
+            move || {
+                let next = next_preview_motion(sig.preview_motion.with_untracked(|v| *v));
+                sig.preview_motion.set(next);
+            },
+        ));
+    }
+    if can_close {
+        topbar_right = topbar_right.child(icon_btn(
+            icons::x_mark(),
+            28.0,
+            14.0,
+            theme.fg_muted,
+            theme.surface_hover,
+            None,
+            move || b_close.send(BotSpaceCommand::CloseSubView),
+        ));
+    }
 
-    let mut presets_row = view().w_full().flex_row().flex_wrap().gap(px(8.0));
-    for (p_name, p_desc, p_sp, p_preset_id, p_col, p_rs, p_au) in presets {
-        let pp = bot_palette(p_col, theme.dark);
-        let p_spec = vibex_ui::bot_avatar::gallery_silhouette_by_id(p_preset_id);
-        presets_row = presets_row.child(
-            button()
-                .on_press(move || {
-                    sig.name.set(p_name.to_string());
-                    sig.description.set(p_desc.to_string());
-                    sig.species.set(p_sp);
-                    sig.custom_silhouette.set(p_spec.clone());
-                    sig.custom_json_error.set(None);
-                    sig.color.set(p_col);
-                    sig.reply_style.set(p_rs);
-                    sig.autonomy.set(p_au);
-                    avatar_clock.trigger_cheering();
-                })
-                .px(px(12.0))
-                .py(px(7.0))
-                .rounded_full()
-                .bg(pp.soft_tint)
-                .border_1()
-                .border_color(theme.border_subtle)
+    let topbar_title = if can_close {
+        locale.tr("New Bot", "新建 Bot", "新建 Bot")
+    } else {
+        locale.tr("Vibex Bots", "领养你的第一个 Bot", "領養你的第一個 Bot")
+    };
+    let count_badge = match locale {
+        BotSpaceLocale::En => format!("{preset_count} companions"),
+        BotSpaceLocale::ZhCn => format!("{preset_count} 位可选"),
+        BotSpaceLocale::ZhTw => format!("{preset_count} 位可選"),
+    };
+
+    let topbar = view()
+        .w_full()
+        .h(px(TOPBAR_H))
+        .px(px(22.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .on_press(|| {})
+        .child(
+            view()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
-                .cursor_pointer()
-                .hover(|s| s.opacity(0.86))
-                .active(|s| s.scale(0.96))
-                .child(svg(icons::sparkles()).size(px(12.0)).text_color(pp.accent))
+                .gap(px(8.0))
                 .child(
-                    text(p_name)
-                        .text_size(px(12.0))
+                    text(topbar_title)
+                        .text_size(px(13.5))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(pp.accent),
+                        .text_color(theme.fg_secondary),
+                )
+                .child(text("·").text_size(px(12.0)).text_color(theme.fg_muted))
+                .child(
+                    text(count_badge)
+                        .text_size(px(12.0))
+                        .text_color(theme.fg_muted),
                 ),
-        );
-    }
+        )
+        .child(topbar_right);
 
-    let mut color_swatches = view().w_full().flex_row().flex_wrap().gap(px(9.0));
-    for c in ALL_AVATAR_COLORS {
-        let cp = bot_palette(c, theme.dark);
-        let is_sel = cur_color == c;
-        color_swatches = color_swatches.child(
-            button()
-                .on_press(move || sig.color.set(c))
-                .size(px(28.0))
-                .rounded_full()
-                .bg_linear_to_br()
-                .gradient_from(cp.grad_from)
-                .gradient_to(cp.grad_to)
-                .border_2()
-                .border_color(if is_sel {
-                    theme.fg
-                } else {
-                    rgba(0x00000000).into()
-                })
-                .shadow_xs()
-                .cursor_pointer()
-                .transition_all()
-                .duration(140.0)
-                .hover(|s| s.scale(1.12))
-                .active(|s| s.scale(0.92)),
-        );
-    }
-
-    let selected_preset_id = cur_custom.as_ref().map(|c| c.id.clone());
-    let preset_carousel = avatar_preset_carousel(
-        selected_preset_id,
+    // Centered top parade & spring-centering stage
+    let stage = bot_adoption_stage(
+        cur_selected_idx,
         cur_color,
+        cur_custom.clone(),
+        cur_preview_motion,
+        cur_pet_whisper,
         locale,
         theme,
         avatar_clock,
         sig.carousel,
-        false,
-        move |preset| {
+        move |idx, preset| {
+            sig.selected_preset_idx.set(Some(idx));
             sig.custom_silhouette.set(Some(preset.spec.clone()));
             sig.color.set(preset.default_color);
             sig.custom_json_error.set(None);
-            if sig.custom_json_open.with_untracked(|v| *v) {
+            sig.pet_whisper.set(None);
+            sig.preview_motion.set(AvatarMotionState::Idle);
+            if sig
+                .open_tray
+                .with_untracked(|t| *t == Some(AdoptionTray::CustomJson))
+            {
                 sig.custom_json_text.set(to_silhouette_json(&preset.spec));
             }
         },
+        move |_idx, _preset| {
+            let next_step = sig.pet_step.with_untracked(|v| v.wrapping_add(1));
+            sig.pet_step.set(next_step);
+            sig.pet_whisper
+                .set(Some(pet_reaction_text(next_step, locale).to_string()));
+        },
+        move || {
+            sig.selected_preset_idx.set(None);
+            sig.open_tray.set(None);
+            sig.pet_whisper.set(None);
+            sig.preview_motion.set(AvatarMotionState::Idle);
+        },
     );
 
-    // Interactive state preview selector strip so users can watch every 3D animation live
-    let mut state_strip = view()
-        .w_full()
-        .flex_row()
-        .flex_wrap()
-        .justify_center()
-        .gap(px(5.0));
-    let preview_states = [
-        (BotExpressionState::Idle, locale.tr("Idle", "待机", "待機")),
-        (
-            BotExpressionState::Working,
-            locale.tr("Working", "工作中", "工作中"),
-        ),
-        (
-            BotExpressionState::NeedsYou,
-            locale.tr("Needs you", "待确认", "待確認"),
-        ),
-        (
-            BotExpressionState::Waiting,
-            locale.tr("Waiting", "等待中", "等待中"),
-        ),
-        (
-            BotExpressionState::Paused,
-            locale.tr("Paused", "已暂停", "已暫停"),
-        ),
-        (
-            BotExpressionState::Celebration,
-            locale.tr("Done", "完成", "完成"),
-        ),
-    ];
-    for (expr, lbl) in preview_states {
-        state_strip = state_strip.child(choice_pill(
-            lbl,
-            cur_preview_expr == expr,
-            pal.accent,
-            pal.soft_tint,
-            theme,
-            move || sig.preview_expression.set(expr),
-        ));
-    }
+    // Lower body: Phase 0 (Browsing invitation) vs Phase 1 (Minimalist Adoption Sheet)
+    let lower_content = if let Some(active_preset) = selected_preset {
+        let fallback_name = preset_label(&active_preset, locale).to_string();
+        let display_adopt_name = if cur_name.trim().is_empty() {
+            fallback_name.clone()
+        } else {
+            cur_name.trim().to_string()
+        };
 
-    let template_source = cur_custom
-        .clone()
-        .unwrap_or_else(|| mascot_silhouette(cur_species));
-    let template_json = to_silhouette_json(&template_source);
-    let custom_json_drawer = {
-        let mut box_el = view().w_full().gap(px(8.0));
-        box_el = box_el.child(
-            view()
+        // Sample names for quick shuffle
+        let sample_names: &'static [&'static str] = match locale {
+            BotSpaceLocale::En => active_preset.sample_names_en,
+            BotSpaceLocale::ZhCn | BotSpaceLocale::ZhTw => active_preset.sample_names_zh,
+        };
+
+        // Borderless centered large name input with hairline underline & shuffle button
+        let name_row = view()
+            .w_full()
+            .max_w(px(360.0))
+            .pb(px(6.0))
+            .border_b_1()
+            .border_color(if cur_name.trim().is_empty() {
+                theme.border
+            } else {
+                theme.border_strong
+            })
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(view().w(px(28.0))) // optical symmetry balance for shuffle button on right
+            .child(
+                input()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .value(cur_name.clone())
+                    .placeholder(locale.tr("Name your companion", "给它起个名字", "幫它取個名字"))
+                    .placeholder_color(with_alpha(theme.fg_muted, 0.72))
+                    .caret_color(theme.fg)
+                    .text_size(px(24.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.fg)
+                    .text_center()
+                    .on_change(move |v: &str| {
+                        sig.name.set(v.to_string());
+                        sig.pet_whisper.set(None);
+                        sig.carousel.trigger_nod(avatar_clock.peek_time_secs());
+                    }),
+            )
+            .child(icon_btn(
+                icons::refresh_cw(),
+                28.0,
+                14.0,
+                theme.fg_muted,
+                theme.surface_hover,
+                None,
+                move || {
+                    if !sample_names.is_empty() {
+                        let step = sig.name_shuffle_step.with_untracked(|v| *v);
+                        let picked = sample_names[step % sample_names.len()];
+                        sig.name_shuffle_step.set(step.wrapping_add(1));
+                        sig.name.set(picked.to_string());
+                        sig.pet_whisper.set(None);
+                        sig.carousel.trigger_nod(avatar_clock.peek_time_secs());
+                    }
+                },
+            ));
+
+        // Centered quiet single-line description input
+        let desc_row = view().w_full().max_w(px(400.0)).child(
+            input()
                 .w_full()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    text(locale.tr("Custom Silhouette JSON", "自定义剪影 JSON", "自訂剪影 JSON"))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg_muted),
-                )
-                .child(pill_button(
-                    if cur_json_open {
-                        locale.tr("Hide JSON", "收起 JSON", "收合 JSON")
-                    } else {
-                        locale.tr("Custom JSON", "导入自定义 JSON", "匯入自訂 JSON")
-                    },
-                    None,
-                    theme.surface_subtle,
-                    theme.surface_hover,
-                    pal.accent,
-                    Some(theme.border_subtle),
-                    move || {
-                        let next_open = !sig.custom_json_open.get();
-                        if next_open && sig.custom_json_text.get().trim().is_empty() {
-                            sig.custom_json_text.set(template_json.clone());
-                        }
-                        sig.custom_json_open.set(next_open);
-                    },
-                )),
+                .value(cur_desc.clone())
+                .placeholder(locale.tr(
+                    "One line on what it helps you with (optional)",
+                    "一句话描述它擅长或负责什么（可选）",
+                    "一句話描述它擅長或負責什麼（可選）",
+                ))
+                .placeholder_color(with_alpha(theme.fg_muted, 0.65))
+                .caret_color(theme.fg)
+                .text_size(px(13.0))
+                .text_color(theme.fg_secondary)
+                .text_center()
+                .on_change(move |v: &str| sig.description.set(v.to_string())),
         );
 
-        if cur_json_open {
-            let mut panel = view()
-                .w_full()
-                .p(px(10.0))
-                .rounded(px(12.0))
-                .bg(theme.surface_subtle)
-                .border_1()
-                .border_color(theme.border_subtle)
-                .gap(px(8.0))
-                .child(
-                    text(locale.tr(
-                        "Paste a 0..100 monochrome SVG silhouette JSON ({ version: 1, id, name, body: { path }, eyes: { x, y, spacing, scale } }).",
-                        "粘贴 0..100 单色 SVG 剪影 JSON（含 id、name、body.path 与 eyes 参数），自动生成 3D 体积与状态动效。",
-                        "貼上 0..100 單色 SVG 剪影 JSON（含 id、name、body.path 與 eyes 參數），自動生成 3D 體積與狀態動效。",
-                    ))
-                    .text_size(px(11.0))
-                    .text_color(theme.fg_muted),
-                )
-                .child(styled_input(
-                    cur_json_text,
-                    "{ \"version\": 1, \"id\": \"custom-bot\", ... }",
-                    pal.accent,
-                    theme,
-                    true,
-                    move |raw| {
-                        sig.custom_json_text.set(raw.clone());
-                        if raw.trim().is_empty() {
-                            sig.custom_json_error.set(None);
-                            sig.custom_silhouette.set(None);
-                        } else {
-                            match parse_silhouette_json(&raw) {
-                                Ok(valid) => {
-                                    sig.custom_silhouette.set(Some(valid.spec));
-                                    sig.custom_json_error.set(None);
-                                }
-                                Err(errs) => {
-                                    sig.custom_json_error.set(errs.into_iter().next());
-                                }
-                            }
-                        }
-                    },
-                ));
-
-            if let Some(err) = cur_json_err {
-                panel = panel.child(text(err).text_size(px(11.0)).text_color(theme.danger));
-            } else if let Some(active_spec) = &cur_custom {
-                panel = panel.child(
-                    text(format!(
-                        "{}: {}",
-                        locale.tr("Active silhouette", "当前剪影", "目前剪影"),
-                        active_spec.name
-                    ))
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(pal.accent),
-                );
-            }
-
-            box_el = box_el.child(panel);
-        }
-
-        box_el
-    };
-
-    let mut reply_pills = view().w_full().flex_row().flex_wrap().gap(px(6.0));
-    for rs in [
-        BotReplyStyle::Concise,
-        BotReplyStyle::WarmDetailed,
-        BotReplyStyle::BulletPoints,
-    ] {
-        reply_pills = reply_pills.child(choice_pill(
-            reply_style_label(rs, locale),
-            cur_reply == rs,
-            pal.accent,
-            pal.soft_tint,
-            theme,
-            move || sig.reply_style.set(rs),
-        ));
-    }
-
-    let mut autonomy_pills = view().w_full().flex_row().flex_wrap().gap(px(6.0));
-    for au in [
-        BotAutonomyPreset::Cautious,
-        BotAutonomyPreset::StandardEngineering,
-        BotAutonomyPreset::HighAutonomy,
-    ] {
-        autonomy_pills = autonomy_pills.child(choice_pill(
-            autonomy_label(au, locale),
-            cur_autonomy == au,
-            pal.accent,
-            pal.soft_tint,
-            theme,
-            move || sig.autonomy.set(au),
-        ));
-    }
-
-    let mut projects_section = view().w_full().gap(px(6.0));
-    if !snap.projects.is_empty() {
-        projects_section = projects_section.child(section_header(
-            locale.tr(
-                "Authorized Projects (optional)",
-                "授权项目（可选）",
-                "授權專案（可選）",
-            ),
-            theme,
-        ));
-        for proj in &snap.projects {
-            let checked = cur_projects.contains(&proj.id);
-            let pid = proj.id.clone();
-            projects_section = projects_section.child(
-                view()
-                    .w_full()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(11.0))
-                    .bg(theme.surface_subtle)
-                    .flex_row()
+        // 10 matte swatch dots + custom silhouette pill on one centered row
+        let mut color_row = view()
+            .w_full()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .gap(px(9.0));
+        for c in ALL_AVATAR_COLORS {
+            let cp = bot_palette(c, theme.dark);
+            let is_sel = cur_color == c;
+            color_row = color_row.child(
+                button()
+                    .on_press(move || sig.color.set(c))
+                    .size(px(22.0))
+                    .rounded_full()
                     .items_center()
-                    .justify_between()
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .child(
-                                text(proj.name.clone())
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.fg)
-                                    .truncate(),
-                            )
-                            .child(
-                                text(proj.root_path.clone())
-                                    .text_size(px(10.5))
-                                    .text_color(theme.fg_muted)
-                                    .truncate(),
-                            ),
-                    )
-                    .child(toggle_switch(checked, pal.accent, theme, move || {
-                        let mut next = sig.allowed_projects.get();
-                        if let Some(pos) = next.iter().position(|x| x == &pid) {
-                            next.remove(pos);
-                        } else {
-                            next.push(pid.clone());
-                        }
-                        sig.allowed_projects.set(next);
-                    })),
+                    .justify_center()
+                    .border(px(if is_sel { 1.5 } else { 0.0 }))
+                    .border_color(if is_sel {
+                        theme.fg
+                    } else {
+                        rgba(0x00000000).into()
+                    })
+                    .cursor_pointer()
+                    .transition_all()
+                    .duration(140.0)
+                    .hover(|s| s.scale(1.14))
+                    .active(|s| s.scale(0.92))
+                    .child(view().size(px(15.0)).rounded_full().bg(cp.accent)),
             );
         }
-    }
 
-    let name_submit = cur_name.clone();
-    let desc_submit = cur_desc.clone();
-    let projects_submit = cur_projects.clone();
-    let custom_submit = cur_custom.clone();
+        let template_source = cur_custom
+            .clone()
+            .unwrap_or_else(|| mascot_silhouette(cur_species));
+        let template_json = to_silhouette_json(&template_source);
+        let json_open = cur_tray == Some(AdoptionTray::CustomJson);
+        color_row = color_row
+            .child(view().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(theme.border))
+            .child(quiet_chip(
+                locale.tr("Custom silhouette", "自定义剪影", "自訂剪影"),
+                None,
+                None,
+                json_open,
+                theme,
+                move || {
+                    let was_open = sig
+                        .open_tray
+                        .with_untracked(|t| *t == Some(AdoptionTray::CustomJson));
+                    if was_open {
+                        sig.open_tray.set(None);
+                    } else {
+                        if sig.custom_json_text.with_untracked(|s| s.trim().is_empty()) {
+                            sig.custom_json_text.set(template_json.clone());
+                        }
+                        sig.open_tray.set(Some(AdoptionTray::CustomJson));
+                    }
+                },
+            ));
+
+        // Single quiet inline preference bar
+        let mut pref_bar = view()
+            .w_full()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .gap(px(7.0))
+            .child(quiet_chip(
+                format!(
+                    "{} · {}",
+                    locale.tr("Tone", "表达", "表達"),
+                    reply_style_label(cur_reply, locale)
+                ),
+                None,
+                None,
+                cur_tray == Some(AdoptionTray::ReplyStyle),
+                theme,
+                move || {
+                    let next = if sig
+                        .open_tray
+                        .with_untracked(|t| *t == Some(AdoptionTray::ReplyStyle))
+                    {
+                        None
+                    } else {
+                        Some(AdoptionTray::ReplyStyle)
+                    };
+                    sig.open_tray.set(next);
+                },
+            ))
+            .child(quiet_chip(
+                format!(
+                    "{} · {}",
+                    locale.tr("Autonomy", "自治", "自治"),
+                    autonomy_label(cur_autonomy, locale)
+                ),
+                None,
+                None,
+                cur_tray == Some(AdoptionTray::Autonomy),
+                theme,
+                move || {
+                    let next = if sig
+                        .open_tray
+                        .with_untracked(|t| *t == Some(AdoptionTray::Autonomy))
+                    {
+                        None
+                    } else {
+                        Some(AdoptionTray::Autonomy)
+                    };
+                    sig.open_tray.set(next);
+                },
+            ))
+            .child(quiet_chip(
+                if cur_delegate {
+                    locale.tr("Code Worker · On", "编码 Worker · 开", "編碼 Worker · 開")
+                } else {
+                    locale.tr("Code Worker · Off", "编码 Worker · 关", "編碼 Worker · 關")
+                },
+                Some(if cur_delegate {
+                    pal.accent
+                } else {
+                    with_alpha(theme.fg_muted, 0.4)
+                }),
+                None,
+                false,
+                theme,
+                move || sig.delegate_code.set(!cur_delegate),
+            ));
+
+        if !snap.projects.is_empty() {
+            let proj_label = if cur_projects.is_empty() {
+                locale
+                    .tr("Projects · All", "授权项目 · 全部", "授權專案 · 全部")
+                    .to_string()
+            } else {
+                match locale {
+                    BotSpaceLocale::En => format!("Projects · {}", cur_projects.len()),
+                    BotSpaceLocale::ZhCn => format!("授权项目 · {} 个", cur_projects.len()),
+                    BotSpaceLocale::ZhTw => format!("授權專案 · {} 個", cur_projects.len()),
+                }
+            };
+            pref_bar = pref_bar.child(quiet_chip(
+                proj_label,
+                None,
+                Some(icons::folder()),
+                cur_tray == Some(AdoptionTray::Projects),
+                theme,
+                move || {
+                    let next = if sig
+                        .open_tray
+                        .with_untracked(|t| *t == Some(AdoptionTray::Projects))
+                    {
+                        None
+                    } else {
+                        Some(AdoptionTray::Projects)
+                    };
+                    sig.open_tray.set(next);
+                },
+            ));
+        }
+
+        // Shared single inline progressive-disclosure tray (only when a pref pill is open)
+        let active_tray_el = match cur_tray {
+            None => None,
+            Some(AdoptionTray::ReplyStyle) => {
+                let mut pills = view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .justify_center()
+                    .gap(px(8.0));
+                for rs in [
+                    BotReplyStyle::Concise,
+                    BotReplyStyle::WarmDetailed,
+                    BotReplyStyle::BulletPoints,
+                ] {
+                    let selected = cur_reply == rs;
+                    pills = pills.child(quiet_chip(
+                        reply_style_label(rs, locale),
+                        if selected { Some(pal.accent) } else { None },
+                        None,
+                        selected,
+                        theme,
+                        move || {
+                            sig.reply_style.set(rs);
+                            sig.open_tray.set(None);
+                        },
+                    ));
+                }
+                Some(
+                    view()
+                        .w_full()
+                        .p(px(14.0))
+                        .rounded(px(14.0))
+                        .bg(theme.surface_subtle)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(pills)
+                        .child(
+                            text(locale.tr(
+                                "Sets how this Bot structures replies and summaries.",
+                                "设定这位 Bot 日常对话与汇总汇报的表达习惯。",
+                                "設定這位 Bot 日常對話與彙總回報的表達習慣。",
+                            ))
+                            .text_size(px(11.5))
+                            .text_color(theme.fg_muted),
+                        ),
+                )
+            }
+            Some(AdoptionTray::Autonomy) => {
+                let mut pills = view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .justify_center()
+                    .gap(px(8.0));
+                for au in [
+                    BotAutonomyPreset::Cautious,
+                    BotAutonomyPreset::StandardEngineering,
+                    BotAutonomyPreset::HighAutonomy,
+                ] {
+                    let selected = cur_autonomy == au;
+                    pills = pills.child(quiet_chip(
+                        autonomy_label(au, locale),
+                        if selected { Some(pal.accent) } else { None },
+                        None,
+                        selected,
+                        theme,
+                        move || {
+                            sig.autonomy.set(au);
+                            sig.open_tray.set(None);
+                        },
+                    ));
+                }
+                Some(
+                    view()
+                        .w_full()
+                        .p(px(14.0))
+                        .rounded(px(14.0))
+                        .bg(theme.surface_subtle)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(pills)
+                        .child(
+                            text(locale.tr(
+                                "Controls when the Bot asks before running tools or routines.",
+                                "控制 Bot 执行工具或例行任务前是否先向你确认。",
+                                "控制 Bot 執行工具或例行任務前是否先向你確認。",
+                            ))
+                            .text_size(px(11.5))
+                            .text_color(theme.fg_muted),
+                        ),
+                )
+            }
+            Some(AdoptionTray::Projects) => {
+                let mut rows = view().w_full().gap(px(6.0));
+                for proj in &snap.projects {
+                    let checked = cur_projects.contains(&proj.id);
+                    let pid = proj.id.clone();
+                    rows = rows.child(
+                        view()
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(10.0))
+                            .bg(theme.canvas_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(
+                                        text(proj.name.clone())
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.fg)
+                                            .truncate(),
+                                    )
+                                    .child(
+                                        text(proj.root_path.clone())
+                                            .text_size(px(10.5))
+                                            .text_color(theme.fg_muted)
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(toggle_switch(checked, pal.accent, theme, move || {
+                                let mut next = sig.allowed_projects.get();
+                                if let Some(pos) = next.iter().position(|x| x == &pid) {
+                                    next.remove(pos);
+                                } else {
+                                    next.push(pid.clone());
+                                }
+                                sig.allowed_projects.set(next);
+                            })),
+                    );
+                }
+                Some(
+                    view()
+                        .w_full()
+                        .p(px(12.0))
+                        .rounded(px(14.0))
+                        .bg(theme.surface_subtle)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .gap(px(8.0))
+                        .child(
+                            text(locale.tr(
+                                "Leave all unchecked to allow workspace access as needed, or pick specific projects.",
+                                "全部留空表示按需访问，也可仅授权指定项目。",
+                                "全部留空表示按需存取，也可僅授權指定專案。",
+                            ))
+                            .text_size(px(11.5))
+                            .text_color(theme.fg_muted),
+                        )
+                        .child(scroll().w_full().max_h(px(176.0)).child(rows)),
+                )
+            }
+            Some(AdoptionTray::CustomJson) => {
+                let reset_spec = active_preset.spec.clone();
+                let mut panel = view()
+                    .w_full()
+                    .p(px(14.0))
+                    .rounded(px(14.0))
+                    .bg(theme.surface_subtle)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                text(locale.tr(
+                                    "Custom 0..100 SVG silhouette JSON",
+                                    "粘贴 0..100 单色 SVG 剪影 JSON，上方实时生成 3D 体积",
+                                    "貼上 0..100 單色 SVG 剪影 JSON，上方即時生成 3D 體積",
+                                ))
+                                .text_size(px(11.5))
+                                .text_color(theme.fg_muted),
+                            )
+                            .child(quiet_chip(
+                                locale.tr("Reset", "恢复预置", "恢復預置"),
+                                None,
+                                None,
+                                false,
+                                theme,
+                                move || {
+                                    sig.custom_silhouette.set(Some(reset_spec.clone()));
+                                    sig.custom_json_text.set(to_silhouette_json(&reset_spec));
+                                    sig.custom_json_error.set(None);
+                                },
+                            )),
+                    )
+                    .child(styled_input(
+                        cur_json_text,
+                        "{ \"version\": 1, \"id\": \"custom-bot\", ... }",
+                        theme.fg,
+                        theme,
+                        true,
+                        move |raw| {
+                            sig.custom_json_text.set(raw.clone());
+                            if raw.trim().is_empty() {
+                                sig.custom_json_error.set(None);
+                            } else {
+                                match parse_silhouette_json(&raw) {
+                                    Ok(valid) => {
+                                        sig.custom_silhouette.set(Some(valid.spec));
+                                        sig.custom_json_error.set(None);
+                                    }
+                                    Err(errs) => {
+                                        sig.custom_json_error.set(errs.into_iter().next());
+                                    }
+                                }
+                            }
+                        },
+                    ));
+
+                if let Some(err) = cur_json_err {
+                    panel = panel.child(text(err).text_size(px(11.0)).text_color(theme.danger));
+                }
+                Some(panel)
+            }
+        };
+
+        // Stark monochrome Grok-style primary Adopt pill with small signature Bot dot
+        let adopt_label = match locale {
+            BotSpaceLocale::En => format!("Adopt {display_adopt_name}"),
+            BotSpaceLocale::ZhCn => format!("领养 {display_adopt_name}"),
+            BotSpaceLocale::ZhTw => format!("領養 {display_adopt_name}"),
+        };
+        let submit_name = display_adopt_name;
+        let submit_desc = cur_desc.trim().to_string();
+        let submit_custom = cur_custom.or_else(|| Some(active_preset.spec.clone()));
+        let submit_projects = cur_projects;
+
+        let adopt_cta = button()
+            .on_mouse_enter(move |_ev: &MouseEvent| {
+                sig.carousel.set_cta_hovered(true);
+            })
+            .on_mouse_leave(move |_ev: &MouseEvent| {
+                sig.carousel.set_cta_hovered(false);
+            })
+            .on_press(move || {
+                sig.carousel.set_cta_hovered(false);
+                b_create.send(BotSpaceCommand::CreateBot {
+                    name: submit_name.clone(),
+                    description: submit_desc.clone(),
+                    species: cur_species,
+                    custom_silhouette: submit_custom.clone(),
+                    tile_color: cur_color,
+                    reply_style: cur_reply,
+                    autonomy_preset: cur_autonomy,
+                    delegate_code_work: cur_delegate,
+                    allowed_project_ids: submit_projects.clone(),
+                });
+                sig.reset();
+            })
+            .h(px(44.0))
+            .px(px(28.0))
+            .rounded_full()
+            .bg(theme.primary)
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(9.0))
+            .shadow_sm()
+            .cursor_pointer()
+            .transition_all()
+            .duration(150.0)
+            .hover(move |s| s.bg(theme.primary_hover).scale(1.02))
+            .active(|s| s.scale(0.97))
+            .child(view().size(px(8.5)).rounded_full().bg(pal.accent))
+            .child(
+                text(adopt_label)
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.primary_fg),
+            );
+
+        let mut sheet = view()
+            .w_full()
+            .max_w(px(560.0))
+            .px(px(24.0))
+            .pt(px(16.0))
+            .pb(px(36.0))
+            .items_center()
+            .gap(px(16.0))
+            .on_press(|| {})
+            .child(name_row)
+            .child(desc_row)
+            .child(view().pt(px(2.0)).w_full().child(color_row))
+            .child(pref_bar);
+
+        if let Some(tray) = active_tray_el {
+            sheet = sheet.child(tray);
+        }
+
+        sheet.child(view().pt(px(8.0)).child(adopt_cta))
+    } else {
+        // Phase 0: Browsing invitation + 4 classic shape quick-jumps + 3 role archetypes
+        let flagship_chips = {
+            let mut row = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .gap(px(8.0));
+            for (idx, preset) in presets.iter().take(4).enumerate() {
+                let p_clone = preset.clone();
+                let pp = bot_palette(preset.default_color, theme.dark);
+                row = row.child(quiet_chip(
+                    preset_label(preset, locale),
+                    Some(pp.accent),
+                    None,
+                    false,
+                    theme,
+                    move || {
+                        let now = avatar_clock.peek_time_secs();
+                        sig.selected_preset_idx.set(Some(idx));
+                        sig.custom_silhouette.set(Some(p_clone.spec.clone()));
+                        sig.color.set(p_clone.default_color);
+                        sig.custom_json_error.set(None);
+                        sig.pet_whisper.set(None);
+                        sig.preview_motion.set(AvatarMotionState::Idle);
+                        sig.carousel.center_preset(idx, preset_count, true);
+                        sig.carousel.trigger_celebrate(&p_clone.spec.id, now, 1.85);
+                        avatar_clock.trigger_cheering();
+                    },
+                ));
+            }
+            row
+        };
+
+        let archetypes = [
+            (
+                locale.tr("Engineering Partner", "工程搭档", "工程搭檔"),
+                locale.tr(
+                    "Tracks PRs, delegates focused fixes, and summarizes codebase changes.",
+                    "跟进 PR、委派专项修复并汇总代码库变更。",
+                    "跟進 PR、委派專項修復並彙總程式碼庫變更。",
+                ),
+                BotMascotSpecies::Fox,
+                "preset-cube",
+                BotAvatarColor::Indigo,
+                BotReplyStyle::Concise,
+                BotAutonomyPreset::StandardEngineering,
+            ),
+            (
+                locale.tr("Research Analyst", "调研专家", "調研專家"),
+                locale.tr(
+                    "Synthesizes technical docs, benchmarks alternatives, and maintains topic notes.",
+                    "梳理技术方案、对比选型并沉淀主题笔记。",
+                    "梳理技術方案、對比選型並沉澱主題筆記。",
+                ),
+                BotMascotSpecies::Owl,
+                "preset-gem",
+                BotAvatarColor::Teal,
+                BotReplyStyle::BulletPoints,
+                BotAutonomyPreset::StandardEngineering,
+            ),
+            (
+                locale.tr("Daily Chief of Staff", "日常助理", "日常助理"),
+                locale.tr(
+                    "Runs morning briefings, coordinates fellow Bots, and keeps priorities clear.",
+                    "运行每日早报、协调其他 Bot 并梳理事项优先级。",
+                    "執行每日早報、協調其他 Bot 並梳理事項優先級。",
+                ),
+                BotMascotSpecies::Cat,
+                "preset-kitty",
+                BotAvatarColor::Amber,
+                BotReplyStyle::WarmDetailed,
+                BotAutonomyPreset::HighAutonomy,
+            ),
+        ];
+
+        let mut archetype_row = view()
+            .w_full()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .gap(px(8.0));
+        for (a_name, a_desc, a_sp, a_preset_id, a_col, a_rs, a_au) in archetypes {
+            let matched = presets
+                .iter()
+                .enumerate()
+                .find(|(_, p)| p.spec.id == a_preset_id)
+                .map(|(i, p)| (i, p.clone()));
+            archetype_row = archetype_row.child(quiet_chip(
+                a_name,
+                None,
+                Some(icons::sparkles()),
+                false,
+                theme,
+                move || {
+                    let now = avatar_clock.peek_time_secs();
+                    sig.name.set(a_name.to_string());
+                    sig.description.set(a_desc.to_string());
+                    sig.species.set(a_sp);
+                    sig.color.set(a_col);
+                    sig.reply_style.set(a_rs);
+                    sig.autonomy.set(a_au);
+                    sig.custom_json_error.set(None);
+                    sig.pet_whisper.set(None);
+                    sig.preview_motion.set(AvatarMotionState::Idle);
+                    if let Some((idx, preset)) = matched.clone() {
+                        sig.selected_preset_idx.set(Some(idx));
+                        sig.custom_silhouette.set(Some(preset.spec.clone()));
+                        sig.carousel.center_preset(idx, preset_count, true);
+                        sig.carousel.trigger_celebrate(&preset.spec.id, now, 1.85);
+                    }
+                    avatar_clock.trigger_cheering();
+                },
+            ));
+        }
+
+        let headline = if can_close {
+            locale.tr("Pick a companion", "挑选一位专属伙伴", "挑選一位專屬夥伴")
+        } else {
+            locale.tr(
+                "Adopt your first Bot",
+                "领养你的第一位 Bot 伙伴",
+                "領養你的第一位 Bot 夥伴",
+            )
+        };
+        let subtitle = if can_close {
+            locale.tr(
+                "Click any Bot above to bring it to center and make it yours, or jump straight into a classic shape.",
+                "点击上方任意形象，它会跳到中央等待你起名；也可以直接选一款经典造型或角色模板开始。",
+                "點擊上方任意形象，它會跳到中央等待你取名；也可以直接選一款經典造型或角色範本開始。",
+            )
+        } else {
+            locale.tr(
+                "Persistent specialist AI teammates with long-term memory, routines, and group collaboration. Click any Bot above to begin.",
+                "拥有长期记忆、例行任务与多 Bot 群聊协作能力的专属 AI 队友。点击上方任意形象即可开始领养。",
+                "擁有長期記憶、例行任務與多 Bot 群聊協作能力的專屬 AI 隊友。點擊上方任意形象即可開始領養。",
+            )
+        };
+
+        view()
+            .w_full()
+            .max_w(px(540.0))
+            .px(px(24.0))
+            .pt(px(24.0))
+            .pb(px(36.0))
+            .items_center()
+            .gap(px(14.0))
+            .child(
+                text(headline)
+                    .text_size(px(26.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.fg)
+                    .text_center(),
+            )
+            .child(
+                text(subtitle)
+                    .text_size(px(13.5))
+                    .line_height(px(21.0))
+                    .text_color(theme.fg_muted)
+                    .text_center(),
+            )
+            .child(view().pt(px(10.0)).w_full().child(flagship_chips))
+            .child(
+                view()
+                    .w_full()
+                    .pt(px(6.0))
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        text(locale.tr(
+                            "Or start from a role",
+                            "或从角色模板开始",
+                            "或從角色範本開始",
+                        ))
+                        .text_size(px(11.5))
+                        .text_color(with_alpha(theme.fg_muted, 0.8)),
+                    )
+                    .child(archetype_row),
+            )
+    };
 
     view()
         .flex_1()
         .min_w(px(0.0))
         .h_full()
         .bg(theme.canvas_bg)
-        .child(
-            view()
-                .w_full()
-                .h(px(62.0))
-                .px(px(22.0))
-                .bg(theme.glass_header_bg)
-                .backdrop_blur(px(18.0))
-                .border_b_1()
-                .border_color(theme.border_subtle)
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    text(locale.tr("Create a Bot", "创建新 Bot", "建立新 Bot"))
-                        .text_size(px(15.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.fg),
-                )
-                .child(icon_btn(
-                    icons::x_mark(),
-                    30.0,
-                    15.0,
-                    theme.fg_muted,
-                    theme.surface_hover,
-                    None,
-                    move || b_close.send(BotSpaceCommand::CloseSubView),
-                )),
-        )
+        .on_layout(move |bounds: &Bounds<Points>| {
+            sig.carousel.set_root_width(bounds.size.width.0);
+        })
+        .on_mouse_move(move |ev: &MouseEvent| {
+            let mx = ev.position.x.0;
+            let my = ev.position.y.0 - stage_y_offset;
+            sig.carousel.set_global_cursor(Some((mx, my)));
+        })
+        .on_mouse_leave(move |_ev: &MouseEvent| {
+            sig.carousel.set_global_cursor(None);
+        })
+        .on_press(move || {
+            if sig.open_tray.with_untracked(|t| t.is_some()) {
+                sig.open_tray.set(None);
+            } else if sig.selected_preset_idx.with_untracked(|s| s.is_some()) {
+                sig.selected_preset_idx.set(None);
+                sig.pet_whisper.set(None);
+                sig.preview_motion.set(AvatarMotionState::Idle);
+                sig.carousel.release_selection();
+            }
+        })
+        .child(topbar)
         .child(
             scroll().flex_1().min_h(px(0.0)).child(
-                view().w_full().items_center().child(
-                    view()
-                        .w_full()
-                        .max_w(px(640.0))
-                        .px(px(24.0))
-                        .py(px(24.0))
-                        .gap(px(18.0))
-                        // Live volumetric 3D animated avatar preview
-                        .child(
-                            view()
-                                .w_full()
-                                .py(px(18.0))
-                                .px(px(16.0))
-                                .rounded(px(20.0))
-                                .bg(theme.surface_card)
-                                .border_1()
-                                .border_color(theme.border_subtle)
-                                .shadow_xs()
-                                .items_center()
-                                .gap(px(10.0))
-                                .child(view().p(px(8.0)).rounded_full().bg(pal.soft_tint).child(
-                                    bot_avatar_live(
-                                        "studio-preview",
-                                        &preview_avatar,
-                                        cur_preview_expr,
-                                        88.0,
-                                        theme.dark,
-                                        true,
-                                        avatar_clock,
-                                    ),
-                                ))
-                                .child(
-                                    text(if cur_name.trim().is_empty() {
-                                        locale
-                                            .tr("Your new Bot", "你的新 Bot", "你的新 Bot")
-                                            .to_string()
-                                    } else {
-                                        cur_name.clone()
-                                    })
-                                    .text_size(px(18.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme.fg),
-                                )
-                                .child(state_strip)
-                                .child(presets_row),
-                        )
-                        // Identity fields
-                        .child(
-                            view()
-                                .w_full()
-                                .p(px(16.0))
-                                .rounded(px(16.0))
-                                .bg(theme.surface_card)
-                                .border_1()
-                                .border_color(theme.border_subtle)
-                                .gap(px(12.0))
-                                .child(section_header(
-                                    locale.tr("Identity", "基础信息", "基礎資訊"),
-                                    theme,
-                                ))
-                                .child(styled_input(
-                                    cur_name,
-                                    locale.tr(
-                                        "Give your Bot a name…",
-                                        "给 Bot 起个名字…",
-                                        "幫 Bot 取個名字…",
-                                    ),
-                                    pal.accent,
-                                    theme,
-                                    false,
-                                    move |v| sig.name.set(v),
-                                ))
-                                .child(styled_input(
-                                    cur_desc,
-                                    locale.tr(
-                                        "What should this Bot focus on?",
-                                        "这个 Bot 擅长或负责什么？",
-                                        "這個 Bot 擅長或負責什麼？",
-                                    ),
-                                    pal.accent,
-                                    theme,
-                                    true,
-                                    move |v| sig.description.set(v),
-                                ))
-                                .child(preset_carousel)
-                                .child(color_swatches)
-                                .child(custom_json_drawer),
-                        )
-                        // Behavior & permissions
-                        .child(
-                            view()
-                                .w_full()
-                                .p(px(16.0))
-                                .rounded(px(16.0))
-                                .bg(theme.surface_card)
-                                .border_1()
-                                .border_color(theme.border_subtle)
-                                .gap(px(12.0))
-                                .child(section_header(
-                                    locale.tr("Style & Autonomy", "风格与权限", "風格與權限"),
-                                    theme,
-                                ))
-                                .child(reply_pills)
-                                .child(autonomy_pills)
-                                .child(
-                                    view()
-                                        .w_full()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            text(locale.tr(
-                                                "Delegate coding work to specialized workers",
-                                                "将代码任务委派给独立编码 Worker 执行",
-                                                "將程式碼任務委派給獨立編碼 Worker 執行",
-                                            ))
-                                            .text_size(px(12.5))
-                                            .text_color(theme.fg_secondary),
-                                        )
-                                        .child(toggle_switch(
-                                            cur_delegate,
-                                            pal.accent,
-                                            theme,
-                                            move || sig.delegate_code.set(!cur_delegate),
-                                        )),
-                                )
-                                .child(projects_section),
-                        )
-                        .child(view().w_full().flex_row().justify_end().pb(px(16.0)).child(
-                            gradient_button(
-                                locale.tr("Create Bot", "创建 Bot", "建立 Bot"),
-                                Some(icons::sparkles()),
-                                pal.grad_from,
-                                pal.grad_to,
-                                pal.bubble_fg,
-                                !can_create,
-                                move || {
-                                    b_create.send(BotSpaceCommand::CreateBot {
-                                        name: name_submit.trim().to_string(),
-                                        description: desc_submit.trim().to_string(),
-                                        species: cur_species,
-                                        custom_silhouette: custom_submit.clone(),
-                                        tile_color: cur_color,
-                                        reply_style: cur_reply,
-                                        autonomy_preset: cur_autonomy,
-                                        delegate_code_work: cur_delegate,
-                                        allowed_project_ids: projects_submit.clone(),
-                                    });
-                                    sig.reset();
-                                },
-                            ),
-                        )),
-                ),
+                view()
+                    .w_full()
+                    .items_center()
+                    .pt(px(STAGE_TOP_PAD))
+                    .child(stage)
+                    .child(lower_content),
             ),
         )
 }
