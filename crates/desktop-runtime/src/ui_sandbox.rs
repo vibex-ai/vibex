@@ -1025,7 +1025,10 @@ fn build_bridge_script(
       }}));
     }} catch (_) {{}}
     let lastReportedHeight = 0;
-    let resizeRaf = 0;
+    let lastViewportHeight = window.innerHeight || 0;
+    let viewportCoupled = false;
+    let resizeTimer = 0;
+    const RESIZE_SETTLE_MS = 120;
 
     function measureContentHeight() {{
       const body = document.body;
@@ -1060,21 +1063,33 @@ fn build_bridge_script(
     }}
 
     function reportResizeNow() {{
-      resizeRaf = 0;
+      resizeTimer = 0;
+      if (viewportCoupled) return;
+      const currentVh = window.innerHeight || 0;
       const next = Math.round(measureContentHeight());
       if (!Number.isFinite(next) || next <= 0) return;
-      if (lastReportedHeight > 0 && Math.abs(next - lastReportedHeight) < 4) return;
+      if (lastReportedHeight > 0) {{
+        const vhDelta = currentVh - lastViewportHeight;
+        const heightDelta = next - lastReportedHeight;
+        if (vhDelta > 4 && heightDelta >= vhDelta * 0.5) {{
+          viewportCoupled = true;
+          lastViewportHeight = currentVh;
+          return;
+        }}
+        if (Math.abs(heightDelta) < 8) {{
+          lastViewportHeight = currentVh;
+          return;
+        }}
+      }}
+      lastViewportHeight = currentVh;
       lastReportedHeight = next;
       window.vibex.notifyResize(next);
     }}
 
     function scheduleResizeReport() {{
-      if (resizeRaf) return;
-      if (typeof requestAnimationFrame === "function") {{
-        resizeRaf = requestAnimationFrame(reportResizeNow);
-      }} else {{
-        resizeRaf = setTimeout(reportResizeNow, 16);
-      }}
+      if (viewportCoupled) return;
+      if (resizeTimer) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(reportResizeNow, RESIZE_SETTLE_MS);
     }}
 
     if (typeof ResizeObserver === "function" && document.body) {{
@@ -1168,7 +1183,12 @@ const VIBEX_SANDBOX_THEME_CSS: &str = r#":root {
   --chart-6: oklch(0.73 0.2 28);
 }
 *, *::before, *::after { box-sizing: border-box; }
-html, body {
+:where(html) {
+  margin: 0;
+  padding: 0;
+  background: var(--background);
+}
+:where(body) {
   margin: 0;
   padding: 16px;
   background: var(--background);
@@ -1410,5 +1430,23 @@ mod tests {
         assert!(doc.contains("ui/notifications/tool-result"));
         assert!(doc.contains("MCP · postgres"));
         assert!(doc.contains("SELECT 1"));
+    }
+
+    #[test]
+    fn sandboxed_html_avoids_html_padding_and_guards_viewport_resize_loops() {
+        let doc = build_sandboxed_html_document(
+            "Full Viewport App",
+            "<!DOCTYPE html><html><head><style>* { margin: 0; padding: 0; } .app { min-height: 100vh; }</style></head><body><div class=\"app\">Hello</div></body></html>",
+            "uis_vh_1",
+            1,
+            Some("dark"),
+        )
+        .expect("valid html");
+
+        assert!(doc.contains(":where(html) {\n  margin: 0;\n  padding: 0;"));
+        assert!(doc.contains(":where(body) {"));
+        assert!(!doc.contains("html, body {\n  margin: 0;\n  padding: 16px;"));
+        assert!(doc.contains("viewportCoupled"));
+        assert!(doc.contains("RESIZE_SETTLE_MS"));
     }
 }

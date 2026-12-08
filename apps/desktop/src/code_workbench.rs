@@ -501,9 +501,71 @@ pub(crate) enum CodeWorkbenchEvent {
     FocusWorkspaceSearchRequested,
 }
 
-const MAX_INLINE_UI_BROWSER_SURFACES: usize = 6;
+const MAX_INLINE_UI_BROWSER_SURFACES: usize = 3;
 const INLINE_UI_MIN_HEIGHT_PX: f64 = 240.0;
-const INLINE_UI_MAX_HEIGHT_PX: f64 = 1600.0;
+const INLINE_UI_MAX_HEIGHT_PX: f64 = 960.0;
+const INLINE_UI_RESIZE_DEBOUNCE: Duration = Duration::from_millis(120);
+const INLINE_UI_RESIZE_DEADBAND_PX: u32 = 12;
+const INLINE_UI_RUNAWAY_GROW_WINDOW: Duration = Duration::from_secs(3);
+
+/// Stabilizes host-side `vibex:resize` updates for an inline HTML surface.
+///
+/// Legacy pages or viewport-relative layouts (`min-height: 100vh` + outer
+/// padding) can respond to each host resize by reporting an even taller height.
+/// Once a surface grows twice in rapid succession after its initial sizing,
+/// automatic resizing locks until the document reloads so the timeline never
+/// steps downward/upward in a loop.
+#[derive(Debug, Default)]
+struct InlineUiResizeGuard {
+    applied_height_px: Option<u32>,
+    last_grow_at: Option<std::time::Instant>,
+    grow_streak: u8,
+    locked: bool,
+}
+
+impl InlineUiResizeGuard {
+    fn reset(&mut self) {
+        self.applied_height_px = None;
+        self.last_grow_at = None;
+        self.grow_streak = 0;
+        self.locked = false;
+    }
+
+    fn is_locked(&self) -> bool {
+        self.locked
+    }
+
+    fn evaluate(&mut self, target_height: u32, now: std::time::Instant) -> Option<u32> {
+        if self.locked {
+            return None;
+        }
+        if let Some(prev) = self.applied_height_px {
+            if prev.abs_diff(target_height) < INLINE_UI_RESIZE_DEADBAND_PX {
+                return None;
+            }
+            if target_height > prev {
+                let rapid_repeat = self.last_grow_at.is_some_and(|prev_at| {
+                    now.saturating_duration_since(prev_at) <= INLINE_UI_RUNAWAY_GROW_WINDOW
+                });
+                if rapid_repeat {
+                    self.grow_streak = self.grow_streak.saturating_add(1);
+                    if self.grow_streak >= 2 {
+                        self.locked = true;
+                        return None;
+                    }
+                } else {
+                    self.grow_streak = 1;
+                }
+                self.last_grow_at = Some(now);
+            } else {
+                self.grow_streak = 0;
+                self.last_grow_at = None;
+            }
+        }
+        self.applied_height_px = Some(target_height);
+        Some(target_height)
+    }
+}
 
 struct InlineUiBrowserEntry {
     browser_tab_id: String,
@@ -514,7 +576,8 @@ struct InlineUiBrowserEntry {
     is_dark: bool,
     preview_path: String,
     last_used_seq: u64,
-    measured_height_px: Option<u32>,
+    resize_guard: InlineUiResizeGuard,
+    resize_debounce_task: Option<Task<()>>,
 }
 
 #[derive(Debug, Clone)]
@@ -6905,6 +6968,17 @@ impl CodeWorkbench {
             .map(|entry| entry.surface.clone())
     }
 
+    /// Releases every retired browser texture parked by closed or paused
+    /// surfaces. Call from any top-level render path (including the main
+    /// workbench when the right preview panel is closed) so sprite-atlas tiles
+    /// and decoded RGBA buffers never linger in RAM.
+    pub(crate) fn drain_browser_texture_orphans(&self, window: &mut Window) {
+        let orphans = std::mem::take(&mut *self.browser_texture_orphans.borrow_mut());
+        for image in orphans {
+            let _ = window.drop_image(image);
+        }
+    }
+
     pub(crate) fn inline_ui_surface_browser_matches(
         &self,
         surface_id: &str,
@@ -6921,9 +6995,35 @@ impl CodeWorkbench {
             })
     }
 
-    /// Pauses inline UI browser screencasts for inactive sessions while keeping
-    /// their targets and last rendered frames warm, and immediately resumes any
-    /// cached canvases belonging to `session_id`.
+    /// Resumes an already-loaded inline browser surface whose revision and
+    /// theme still match without rewriting preview HTML to disk or reloading
+    /// the page.
+    pub(crate) fn resume_inline_ui_surface_browser_if_matching(
+        &mut self,
+        surface_id: &str,
+        revision: u32,
+        is_dark: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(entry) = self.inline_ui_browser_surfaces.get_mut(surface_id) else {
+            return false;
+        };
+        if entry.revision != revision || entry.is_dark != is_dark {
+            return false;
+        }
+        self.inline_ui_browser_seq = self.inline_ui_browser_seq.saturating_add(1);
+        entry.last_used_seq = self.inline_ui_browser_seq;
+        let surface = entry.surface.clone();
+        if !surface.read(cx).is_active() {
+            surface.update(cx, |surface, cx| surface.set_active(true, cx));
+        }
+        true
+    }
+
+    /// Pauses all cached inline UI browser screencasts when switching sessions
+    /// while keeping their targets and last rendered frames warm. Only cards
+    /// actually rendered in the active timeline viewport resume their
+    /// screencast, avoiding background CPU/RAM work for off-screen cards.
     pub(crate) fn sync_inline_ui_surface_browsers_for_session(
         &mut self,
         session_id: &vibex_core::VibexSessionId,
@@ -6931,14 +7031,9 @@ impl CodeWorkbench {
     ) {
         self.active_inline_ui_session_id = Some(session_id.clone());
         for entry in self.inline_ui_browser_surfaces.values_mut() {
-            let active = &entry.meta.session_id == session_id;
-            if active {
-                self.inline_ui_browser_seq = self.inline_ui_browser_seq.saturating_add(1);
-                entry.last_used_seq = self.inline_ui_browser_seq;
-            }
             entry
                 .surface
-                .update(cx, |surface, cx| surface.set_active(active, cx));
+                .update(cx, |surface, cx| surface.set_active(false, cx));
         }
     }
 
@@ -6967,7 +7062,8 @@ impl CodeWorkbench {
             entry.is_dark = is_dark;
             entry.preview_path = path_str;
             if needs_reload {
-                entry.measured_height_px = None;
+                entry.resize_guard.reset();
+                entry.resize_debounce_task = None;
             }
             let surface = entry.surface.clone();
             let was_active = surface.read(cx).is_active();
@@ -7092,7 +7188,8 @@ impl CodeWorkbench {
                         is_dark,
                         preview_path: path_str,
                         last_used_seq: seq,
-                        measured_height_px: None,
+                        resize_guard: InlineUiResizeGuard::default(),
+                        resize_debounce_task: None,
                     },
                 );
                 while workbench.inline_ui_browser_surfaces.len() > MAX_INLINE_UI_BROWSER_SURFACES {
@@ -7994,30 +8091,61 @@ impl CodeWorkbench {
                 .round()
                 .clamp(INLINE_UI_MIN_HEIGHT_PX, INLINE_UI_MAX_HEIGHT_PX)
                 as u32;
-            let surface_id = meta.surface_id.to_string();
-            let mut should_emit = false;
-            if let Some(entry) = self
+            let expected_tab_id = tab_id.as_str().to_string();
+            let Some(surface_key) = self
                 .inline_ui_browser_surfaces
-                .values_mut()
-                .find(|entry| entry.browser_tab_id == tab_id.as_str())
-            {
-                entry.surface.update(cx, |surface, _| {
-                    surface.set_reported_content_height(Some(bounded_raw_height as f32));
-                });
-                if entry
-                    .measured_height_px
-                    .is_none_or(|prev| prev.abs_diff(target_height) >= 6)
-                {
-                    entry.measured_height_px = Some(target_height);
-                    should_emit = true;
-                }
+                .iter()
+                .find(|(_, entry)| entry.browser_tab_id == expected_tab_id)
+                .map(|(key, _)| key.clone())
+            else {
+                return;
+            };
+            let Some(entry) = self.inline_ui_browser_surfaces.get_mut(&surface_key) else {
+                return;
+            };
+            entry.surface.update(cx, |surface, _| {
+                surface.set_reported_content_height(Some(bounded_raw_height as f32));
+            });
+            if entry.resize_guard.is_locked() {
+                return;
             }
-            if should_emit {
-                cx.emit(CodeWorkbenchEvent::InlineUiSurfaceResized {
-                    surface_id,
-                    height_px: target_height,
+            if entry
+                .resize_guard
+                .applied_height_px
+                .is_some_and(|prev| prev.abs_diff(target_height) < INLINE_UI_RESIZE_DEADBAND_PX)
+            {
+                entry.resize_debounce_task = None;
+                return;
+            }
+            let surface_id = meta.surface_id.to_string();
+            let surface_key_for_task = surface_key.clone();
+            let task = cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(INLINE_UI_RESIZE_DEBOUNCE)
+                    .await;
+                let _ = this.update(cx, |workbench, cx| {
+                    let now = cx.background_executor().now();
+                    let Some(entry) = workbench
+                        .inline_ui_browser_surfaces
+                        .get_mut(&surface_key_for_task)
+                    else {
+                        return;
+                    };
+                    entry.resize_debounce_task = None;
+                    if entry.browser_tab_id != expected_tab_id {
+                        return;
+                    }
+                    if let Some(applied_height) = entry.resize_guard.evaluate(target_height, now) {
+                        cx.emit(CodeWorkbenchEvent::InlineUiSurfaceResized {
+                            surface_id,
+                            height_px: applied_height,
+                        });
+                        cx.notify();
+                    }
                 });
-                cx.notify();
+            });
+            if let Some(entry) = self.inline_ui_browser_surfaces.get_mut(&surface_key) {
+                entry.resize_debounce_task = Some(task);
             }
             return;
         }
@@ -19337,10 +19465,7 @@ impl Render for CodeWorkbench {
         // Release every texture a closed browser tab left behind. The sprite
         // atlas has no eviction, so an image whose surface is gone still holds
         // its tile until the window is told to drop it.
-        let orphans = std::mem::take(&mut *self.browser_texture_orphans.borrow_mut());
-        for image in orphans {
-            let _ = window.drop_image(image);
-        }
+        self.drain_browser_texture_orphans(window);
         self.schedule_restore_hydration(window, cx);
         self.flush_pending_editor_refresh(window, cx);
         self.present_pending_error(window, cx);
@@ -35748,5 +35873,49 @@ mod tests {
                 "{loader} should detach silently when the authority reports workspace_not_found"
             );
         }
+    }
+
+    #[test]
+    fn inline_ui_resize_guard_locks_runaway_growth_and_allows_settled_changes() {
+        let mut guard = InlineUiResizeGuard::default();
+        let t0 = std::time::Instant::now();
+
+        // Initial measurement is always accepted.
+        assert_eq!(guard.evaluate(704, t0), Some(704));
+        // Small jitter inside the deadband is ignored.
+        assert_eq!(guard.evaluate(712, t0 + Duration::from_millis(200)), None);
+        // One follow-up growth (e.g. font/async layout settle) is allowed.
+        assert_eq!(
+            guard.evaluate(768, t0 + Duration::from_millis(300)),
+            Some(768)
+        );
+        assert!(!guard.is_locked());
+        // A second rapid growth right after resizing indicates a 100vh loop -> lock.
+        assert_eq!(guard.evaluate(832, t0 + Duration::from_millis(600)), None);
+        assert!(guard.is_locked());
+        // Subsequent reports stay ignored until reset (document reload).
+        assert_eq!(guard.evaluate(896, t0 + Duration::from_secs(10)), None);
+
+        // Reset allows fresh sizing and spaced-out interactive growth stays unlocked.
+        guard.reset();
+        assert!(!guard.is_locked());
+        assert_eq!(guard.evaluate(520, t0), Some(520));
+        assert_eq!(
+            guard.evaluate(640, t0 + Duration::from_millis(400)),
+            Some(640)
+        );
+        // Growth after the runaway window expires is treated as user interaction.
+        assert_eq!(guard.evaluate(780, t0 + Duration::from_secs(5)), Some(780));
+        assert!(!guard.is_locked());
+        // Shrinking resets the grow streak.
+        assert_eq!(guard.evaluate(500, t0 + Duration::from_secs(6)), Some(500));
+        assert_eq!(
+            guard.evaluate(
+                620,
+                t0 + Duration::from_secs(6) + Duration::from_millis(300)
+            ),
+            Some(620)
+        );
+        assert!(!guard.is_locked());
     }
 }

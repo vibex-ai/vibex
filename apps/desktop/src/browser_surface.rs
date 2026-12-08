@@ -113,6 +113,9 @@ fn relative_time(at_ms: i64, now_ms: i64) -> String {
 /// Resizing the window fires continuously; `Emulation.setDeviceMetricsOverride`
 /// re-lays-out the page, so it must not run per frame.
 const VIEWPORT_DEBOUNCE: Duration = Duration::from_millis(160);
+/// How long an embedded inline canvas may receive frames without painting
+/// before its screencast auto-pauses because the card scrolled off-screen.
+const INLINE_OFFSCREEN_PAUSE_AFTER: Duration = Duration::from_millis(600);
 /// Diameter of the Agent's play/pause control.
 const AGENT_CONTROL_SIZE: f32 = 58.0;
 /// Distance the control keeps from the frame's corner.
@@ -175,6 +178,15 @@ pub struct BrowserSurface {
     message: Option<String>,
     /// The frame currently painted. Replaced wholesale on each new frame.
     frame_image: Option<Arc<RenderImage>>,
+    /// True once `frame_image` has been emitted into GPUI's paint pass (and
+    /// therefore uploaded to the sprite atlas). Unpainted frames never enter
+    /// the GPU atlas and can be dropped immediately instead of piling up in
+    /// `pending_drop` while a surface is scrolled off-screen.
+    frame_painted: bool,
+    /// Timestamp of the first frame accepted since the last `render` call.
+    /// Used to detect off-screen embedded canvases whose screencasts should
+    /// auto-pause.
+    unpainted_since: Option<std::time::Instant>,
     /// Textures that must be released on the next paint.
     ///
     /// `Window::drop_image` needs a `&mut Window`, which only `render` has, so
@@ -342,6 +354,8 @@ impl BrowserSurface {
             phase: SurfacePhase::Idle,
             message: None,
             frame_image: None,
+            frame_painted: false,
+            unpainted_since: None,
             pending_drop: Vec::new(),
             orphans: None,
             frame_metadata: BrowserFrameMetadata::default(),
@@ -591,11 +605,14 @@ impl BrowserSurface {
             // A stop that is still on its way would cancel the screencast the
             // pump is about to start.
             self.stop_task = None;
+            self.unpainted_since = None;
             self.start_frame_pump(cx);
         } else {
             self.frame_task = None;
             self.viewport_task = None;
             self.requested_viewport = None;
+            self.unpainted_since = None;
+            self.flush_pending_drop_to_orphans();
             let transport = self.transport.clone();
             let tab_id = self.tab_id.clone();
             if let (Some(transport), Some(tab_id)) = (transport, tab_id) {
@@ -721,9 +738,13 @@ impl BrowserSurface {
         self.tab_id = tab_id;
         self.ledger.clear();
         self.ledger_error = None;
-        if let Some(previous) = self.frame_image.take() {
+        if let Some(previous) = self.frame_image.take()
+            && self.frame_painted
+        {
             self.pending_drop.push(previous);
         }
+        self.frame_painted = false;
+        self.unpainted_since = None;
         self.dialog = None;
         self.file_chooser_pending = false;
         // The next tab's downloads are its own; a card left over from the last
@@ -873,8 +894,13 @@ impl BrowserSurface {
                         continue;
                     };
                     let alive = this.update(cx, |surface, cx| {
-                        surface.accept_frame(frame, decoded);
-                        cx.notify();
+                        let now = cx.background_executor().now();
+                        surface.accept_frame(frame, decoded, now);
+                        if surface.should_auto_pause_offscreen(now) {
+                            surface.set_active(false, cx);
+                        } else {
+                            cx.notify();
+                        }
                     });
                     if alive.is_err() {
                         return;
@@ -903,17 +929,33 @@ impl BrowserSurface {
         }));
     }
 
-    fn accept_frame(&mut self, frame: BrowserFrame, image: DecodedFrame) {
-        // Park the outgoing texture: `Window::drop_image` needs a window, which
-        // only `render` has.
-        if let Some(previous) = self.frame_image.take() {
+    fn accept_frame(&mut self, frame: BrowserFrame, image: DecodedFrame, now: std::time::Instant) {
+        // Park the outgoing texture only if GPUI actually painted it: an
+        // unpainted `RenderImage` never entered the sprite atlas, so dropping
+        // it immediately frees its RGBA buffer instead of leaking memory when
+        // an inline canvas is scrolled off-screen.
+        if let Some(previous) = self.frame_image.take()
+            && self.frame_painted
+        {
             self.pending_drop.push(previous);
         }
         self.frame_image = Some(Arc::new(RenderImage::new(vec![Frame::new(image.image)])));
+        self.frame_painted = false;
+        if self.unpainted_since.is_none() {
+            self.unpainted_since = Some(now);
+        }
         self.frame_pixel_size = (image.width as f32, image.height as f32);
         self.frame_metadata = frame.metadata;
         self.phase = SurfacePhase::Live;
         self.message = None;
+    }
+
+    fn should_auto_pause_offscreen(&self, now: std::time::Instant) -> bool {
+        self.embedded_chrome_hidden
+            && self.active
+            && self.unpainted_since.is_some_and(|since| {
+                now.saturating_duration_since(since) >= INLINE_OFFSCREEN_PAUSE_AFTER
+            })
     }
 
     fn apply_transport_error(&mut self, error: &BrowserTransportError) {
@@ -2020,6 +2062,9 @@ impl BrowserSurface {
         let stalled =
             has_frame && matches!(self.phase, SurfacePhase::Failed | SurfacePhase::Unavailable);
         let image = self.frame_image.clone();
+        if image.is_some() {
+            self.frame_painted = true;
+        }
         div()
             .id("browser-frame")
             .relative()
@@ -3730,15 +3775,29 @@ impl BrowserSurface {
         self.orphans = Some(orphans);
     }
 
+    fn flush_pending_drop_to_orphans(&mut self) {
+        if self.pending_drop.is_empty() {
+            return;
+        }
+        if let Some(orphans) = self.orphans.as_ref() {
+            let mut images = std::mem::take(&mut self.pending_drop);
+            orphans.borrow_mut().append(&mut images);
+        }
+    }
+
     /// Hands every texture this surface still owns to the workbench.
     ///
     /// Called when the surface is removed from the panel: `Window::drop_image`
     /// is the only release, and the code that closes a tab has no window.
     pub fn retire_textures(&mut self) {
         let mut images = std::mem::take(&mut self.pending_drop);
-        if let Some(frame) = self.frame_image.take() {
+        if let Some(frame) = self.frame_image.take()
+            && self.frame_painted
+        {
             images.push(frame);
         }
+        self.frame_painted = false;
+        self.unpainted_since = None;
         if let Some(favicon) = self.favicon.take() {
             images.push(favicon);
         }
@@ -3761,6 +3820,7 @@ impl Render for BrowserSurface {
         for stale in self.pending_drop.drain(..) {
             let _ = window.drop_image(stale);
         }
+        self.unpainted_since = None;
         self.sync_address_field(window, cx);
         let toolbar = (!self.embedded_chrome_hidden).then(|| self.render_toolbar(cx));
         let find_bar = self.render_find_bar(cx);
@@ -5909,5 +5969,88 @@ mod tests {
             Some(920.0),
             true
         ));
+    }
+
+    #[gpui::test]
+    fn offscreen_unpainted_frames_do_not_accumulate_and_auto_pause_inline_canvas(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let orphans = OrphanTextures::default();
+        let tab_id = BrowserTabId::new();
+        let make_frame = |seq: u64| {
+            (
+                BrowserFrame {
+                    tab_id: tab_id.clone(),
+                    sequence: seq,
+                    format: vibex_core::BrowserFrameFormat::Jpeg,
+                    bytes: Vec::new(),
+                    metadata: BrowserFrameMetadata::default(),
+                },
+                DecodedFrame {
+                    image: image::RgbaImage::new(4, 4),
+                    width: 4,
+                    height: 4,
+                },
+            )
+        };
+
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| {
+                    let mut surface =
+                        BrowserSurface::new("browser_tab_offscreen".to_string(), window, cx);
+                    surface.set_embedded_chrome_hidden(true, cx);
+                    surface.set_orphan_textures(orphans.clone());
+                    surface.active = true;
+                    surface
+                })
+            })
+            .expect("offscreen browser window")
+        });
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let surface = window.root(&mut cx).expect("surface");
+
+        let t0 = std::time::Instant::now();
+        surface.update(&mut cx, |surface, _| {
+            // Simulate one painted frame (e.g. card was visible, then scrolled away).
+            let (frame, decoded) = make_frame(1);
+            surface.accept_frame(frame, decoded, t0);
+            surface.frame_painted = true;
+            surface.unpainted_since = None;
+
+            // Off-screen frame 2 replaces painted frame 1 -> parks only frame 1.
+            let (frame, decoded) = make_frame(2);
+            surface.accept_frame(frame, decoded, t0 + Duration::from_millis(100));
+            assert_eq!(surface.pending_drop.len(), 1);
+            assert!(!surface.should_auto_pause_offscreen(t0 + Duration::from_millis(100)));
+
+            // Off-screen frames 3..=6 arrive without render -> must NOT grow pending_drop.
+            for step in 3..=6 {
+                let at = t0 + Duration::from_millis(100 * step);
+                let (frame, decoded) = make_frame(step);
+                surface.accept_frame(frame, decoded, at);
+                assert_eq!(
+                    surface.pending_drop.len(),
+                    1,
+                    "unpainted frames must be dropped immediately instead of piling up"
+                );
+            }
+
+            // Before 600ms since first unpainted frame (t0 + 100ms), stay active;
+            // once elapsed >= 600ms (t0 + 700ms), auto-pause triggers.
+            assert!(!surface.should_auto_pause_offscreen(t0 + Duration::from_millis(650)));
+            assert!(surface.should_auto_pause_offscreen(t0 + Duration::from_millis(700)));
+        });
+
+        // Deactivating flushes parked painted textures to orphans while keeping
+        // the latest frame_image warm for flicker-free resume.
+        surface.update(&mut cx, |surface, cx| {
+            surface.set_active(false, cx);
+            assert!(!surface.is_active());
+            assert!(surface.pending_drop.is_empty());
+            assert!(surface.frame_image.is_some());
+        });
+        assert_eq!(orphans.borrow().len(), 1);
     }
 }

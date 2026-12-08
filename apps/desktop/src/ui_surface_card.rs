@@ -91,7 +91,7 @@ impl VibexWorkbench {
                     .and_then(|meta| meta.preferred_height_px)
             })
             .unwrap_or(480);
-        raw_height.clamp(240, 1600) as f32
+        raw_height.clamp(240, 960) as f32
     }
 
     pub(super) fn estimated_ui_surface_height(
@@ -363,9 +363,38 @@ impl VibexWorkbench {
             "{}.html",
             Self::ui_surface_safe_filename(surface_id)
         ));
-        std::fs::write(&path, html.as_bytes())
+        let normalized = normalize_legacy_sandbox_html(html);
+        std::fs::write(&path, normalized.as_bytes())
             .map_err(|err| format!("failed to write preview HTML: {err}"))?;
         Ok(path)
+    }
+
+    fn insert_ui_surface_html_cache(&mut self, cache_key: String, html: String) {
+        const MAX_UI_SURFACE_HTML_CACHE: usize = 16;
+        if !self.ui_surface_html_cache.contains_key(&cache_key) {
+            while self.ui_surface_html_cache.len() >= MAX_UI_SURFACE_HTML_CACHE {
+                if self.ui_surface_html_cache.pop_first().is_none() {
+                    break;
+                }
+            }
+        }
+        self.ui_surface_html_cache.insert(cache_key, html);
+    }
+
+    fn insert_ui_surface_snapshot_cache(
+        &mut self,
+        cache_key: String,
+        entry: UiSurfaceSnapshotEntry,
+    ) {
+        const MAX_UI_SURFACE_SNAPSHOT_CACHE: usize = 12;
+        if !self.ui_surface_snapshots.contains_key(&cache_key) {
+            while self.ui_surface_snapshots.len() >= MAX_UI_SURFACE_SNAPSHOT_CACHE {
+                if self.ui_surface_snapshots.pop_first().is_none() {
+                    break;
+                }
+            }
+        }
+        self.ui_surface_snapshots.insert(cache_key, entry);
     }
 
     fn ensure_ui_surface_snapshot_loaded(
@@ -391,8 +420,7 @@ impl VibexWorkbench {
         let Some(session_id) = self.selected_session_id.clone() else {
             return;
         };
-        self.ui_surface_snapshots
-            .insert(cache_key.clone(), UiSurfaceSnapshotEntry::Loading);
+        self.insert_ui_surface_snapshot_cache(cache_key.clone(), UiSurfaceSnapshotEntry::Loading);
 
         let request = ReadUiSurfaceSnapshotRequest {
             session_id,
@@ -425,7 +453,7 @@ impl VibexWorkbench {
                             .unwrap_or(UiSurfaceSnapshotEntry::Failed),
                         _ => UiSurfaceSnapshotEntry::Failed,
                     };
-                    this.ui_surface_snapshots.insert(cache_key, entry);
+                    this.insert_ui_surface_snapshot_cache(cache_key, entry);
                     cx.notify();
                 });
             },
@@ -504,8 +532,7 @@ impl VibexWorkbench {
                 }
                 match outcome {
                     Ok(Ok(response)) => {
-                        this.ui_surface_html_cache
-                            .insert(cache_key, response.html.clone());
+                        this.insert_ui_surface_html_cache(cache_key, response.html.clone());
                         match this.write_ui_surface_preview_html(&surface_id_str, &response.html) {
                             Ok(path) => {
                                 this.code_workbench.update(cx, |workbench, cx| {
@@ -821,8 +848,7 @@ impl VibexWorkbench {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| match outcome {
                     Ok(Ok(response)) => {
-                        this.ui_surface_html_cache
-                            .insert(cache_key, response.html.clone());
+                        this.insert_ui_surface_html_cache(cache_key, response.html.clone());
                         cx.write_to_clipboard(ClipboardItem::new_string(response.html));
                     }
                     Ok(Err(error)) => {
@@ -839,13 +865,13 @@ impl VibexWorkbench {
         .detach();
     }
 
-    fn export_ui_surface_png(&mut self, surface: UiSurfacePayload, cx: &mut Context<Self>) {
-        let cache_key = format!("{}:{}", surface.surface_id, surface.revision);
-        let Some(UiSurfaceSnapshotEntry::Ready { png_bytes, .. }) =
-            self.ui_surface_snapshots.get(&cache_key)
-        else {
-            return;
-        };
+    fn write_and_reveal_ui_surface_png(
+        &mut self,
+        surface_id: &str,
+        revision: u32,
+        png_bytes: &[u8],
+        cx: &mut Context<Self>,
+    ) {
         let exports_dir = self.ui_surface_preview_dir().join("exports");
         if let Err(error) = std::fs::create_dir_all(&exports_dir) {
             self.agent_error = Some(format!("failed to create export directory: {error}"));
@@ -854,8 +880,8 @@ impl VibexWorkbench {
         }
         let filename = format!(
             "{}-r{}.png",
-            Self::ui_surface_safe_filename(surface.surface_id.as_str()),
-            surface.revision
+            Self::ui_surface_safe_filename(surface_id),
+            revision
         );
         let export_path = exports_dir.join(filename);
         if let Err(error) = std::fs::write(&export_path, png_bytes) {
@@ -864,6 +890,70 @@ impl VibexWorkbench {
             return;
         }
         let _ = crate::platform::reveal_path_in_file_manager(&export_path);
+    }
+
+    fn export_ui_surface_png(&mut self, surface: UiSurfacePayload, cx: &mut Context<Self>) {
+        let cache_key = format!("{}:{}", surface.surface_id, surface.revision);
+        if let Some(UiSurfaceSnapshotEntry::Ready { png_bytes, .. }) =
+            self.ui_surface_snapshots.get(&cache_key).cloned()
+        {
+            self.write_and_reveal_ui_surface_png(
+                surface.surface_id.as_str(),
+                surface.revision,
+                &png_bytes,
+                cx,
+            );
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
+        let surface_id_str = surface.surface_id.to_string();
+        let revision = surface.revision;
+        let request = ReadUiSurfaceSnapshotRequest {
+            session_id,
+            surface_id: surface.surface_id.clone(),
+            revision: Some(revision),
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.agent().read_ui_surface_snapshot(request).await
+        });
+        cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| match outcome {
+                    Ok(Ok(response)) => {
+                        if let Ok(png_bytes) =
+                            BASE64_STANDARD.decode(response.png_base64.as_bytes())
+                            && !png_bytes.is_empty()
+                        {
+                            this.write_and_reveal_ui_surface_png(
+                                &surface_id_str,
+                                revision,
+                                &png_bytes,
+                                cx,
+                            );
+                        } else {
+                            this.agent_error =
+                                Some("failed to decode UI surface PNG snapshot".to_string());
+                            cx.notify();
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        this.agent_error = Some(format!("{}: {}", error.code, error.message));
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        this.agent_error = Some(error.to_string());
+                        cx.notify();
+                    }
+                });
+            },
+        )
+        .detach();
     }
 
     fn open_ui_surface_external(&mut self, surface: UiSurfacePayload, cx: &mut Context<Self>) {
@@ -911,8 +1001,7 @@ impl VibexWorkbench {
                 let _ = entity.update(cx, |this, cx| {
                     match outcome {
                         Ok(Ok(response)) => {
-                            this.ui_surface_html_cache
-                                .insert(cache_key, response.html.clone());
+                            this.insert_ui_surface_html_cache(cache_key, response.html.clone());
                             match this
                                 .write_ui_surface_preview_html(&surface_id_str, &response.html)
                             {
@@ -959,6 +1048,16 @@ impl VibexWorkbench {
             cx,
         ) || !workbench.can_host_inline_ui_surface_browser(&surface_id_str)
         {
+            return;
+        }
+        if self.code_workbench.update(cx, |workbench, cx| {
+            workbench.resume_inline_ui_surface_browser_if_matching(
+                &surface_id_str,
+                surface.revision,
+                is_dark,
+                cx,
+            )
+        }) {
             return;
         }
         let Some(session_id) = self.selected_session_id.clone() else {
@@ -1028,8 +1127,7 @@ impl VibexWorkbench {
                     return;
                 }
                 if let Ok(Ok(response)) = outcome {
-                    this.ui_surface_html_cache
-                        .insert(cache_key, response.html.clone());
+                    this.insert_ui_surface_html_cache(cache_key, response.html.clone());
                     if let Ok(path) =
                         this.write_ui_surface_preview_html(&surface_id_str, &response.html)
                     {
@@ -1062,12 +1160,8 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.ensure_inline_ui_surface_loaded(&surface, window, cx);
-        self.ensure_ui_surface_snapshot_loaded(&surface, cx);
 
         let surface_id = surface.surface_id.to_string();
-        let cache_key = format!("{surface_id}:{}", surface.revision);
-        let snapshot_state = self.ui_surface_snapshots.get(&cache_key).cloned();
-        let has_ready_png = matches!(snapshot_state, Some(UiSurfaceSnapshotEntry::Ready { .. }));
         let inline_browser = self
             .code_workbench
             .read(cx)
@@ -1078,6 +1172,19 @@ impl VibexWorkbench {
             .can_host_inline_ui_surface_browser(&surface_id);
         let has_inline_browser = inline_browser.is_some();
         let expect_inline_canvas = has_inline_browser || inline_browser_capable;
+        if !expect_inline_canvas {
+            self.ensure_ui_surface_snapshot_loaded(&surface, cx);
+        }
+
+        let cache_key = format!("{surface_id}:{}", surface.revision);
+        let snapshot_state = self.ui_surface_snapshots.get(&cache_key).cloned();
+        let has_ready_png = matches!(snapshot_state, Some(UiSurfaceSnapshotEntry::Ready { .. }));
+        let can_export_png = has_ready_png
+            || surface
+                .html_meta
+                .as_ref()
+                .and_then(|meta| meta.snapshot_artifact_id.as_ref())
+                .is_some();
         let canvas_height = self.inline_html_canvas_height(&surface);
 
         let is_mcp_app = surface.mode == UiSurfaceMode::McpApp;
@@ -1344,7 +1451,7 @@ impl VibexWorkbench {
                                 this.copy_ui_surface_html_source(copy_html_surface.clone(), cx);
                             })),
                     )
-                    .when(has_ready_png, |this| {
+                    .when(can_export_png, |this| {
                         this.child(
                             Button::new(format!("ui-html-export-png:{surface_id}"))
                                 .xsmall()
@@ -3873,6 +3980,21 @@ fn format_table_row_copy_text(columns: &[UiTableColumn], row_cells: &[String]) -
         .join("\n")
 }
 
+/// Upgrades legacy sandboxed HTML documents saved before the zero-specificity
+/// theme reset fix. Previously the injected `<style id="vibex-theme-tokens">`
+/// block applied `padding: 16px` to both `html` and `body` with element
+/// specificity, which beat `* { padding: 0 }` and caused `min-height: 100vh`
+/// pages to inflate by +64px on every viewport resize.
+fn normalize_legacy_sandbox_html(html: &str) -> std::borrow::Cow<'_, str> {
+    const LEGACY_RULE: &str = "html, body {\n  margin: 0;\n  padding: 16px;";
+    const NORMALIZED_RULE: &str = ":where(html) {\n  margin: 0;\n  padding: 0;\n  background: var(--background);\n}\n:where(body) {\n  margin: 0;\n  padding: 16px;";
+    if html.contains("id=\"vibex-theme-tokens\"") && html.contains(LEGACY_RULE) {
+        std::borrow::Cow::Owned(html.replacen(LEGACY_RULE, NORMALIZED_RULE, 1))
+    } else {
+        std::borrow::Cow::Borrowed(html)
+    }
+}
+
 #[allow(dead_code)]
 fn _unused_map_guard(_: &BTreeMap<String, serde_json::Value>) {}
 
@@ -3953,5 +4075,21 @@ mod tests {
             text,
             "优先级: P0\n建议方案: 完整展示每一行的所有文字，不再用省略号截断，支持点击查看详情并一键复制或引用。\n负责人: —"
         );
+    }
+
+    #[test]
+    fn normalize_legacy_sandbox_html_rewrites_only_legacy_theme_tokens() {
+        let legacy = "<head><style id=\"vibex-theme-tokens\">\n*, *::before, *::after { box-sizing: border-box; }\nhtml, body {\n  margin: 0;\n  padding: 16px;\n  background: var(--background);\n}\n</style></head>";
+        let normalized = normalize_legacy_sandbox_html(legacy);
+        assert!(matches!(normalized, std::borrow::Cow::Owned(_)));
+        assert!(normalized.contains(":where(html) {\n  margin: 0;\n  padding: 0;"));
+        assert!(normalized.contains(":where(body) {\n  margin: 0;\n  padding: 16px;"));
+        assert!(!normalized.contains("html, body {\n  margin: 0;\n  padding: 16px;"));
+
+        let modern = "<head><style id=\"vibex-theme-tokens\">\n:where(html) { margin: 0; padding: 0; }\n</style></head>";
+        assert!(matches!(
+            normalize_legacy_sandbox_html(modern),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 }

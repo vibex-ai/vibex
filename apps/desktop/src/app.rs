@@ -39474,6 +39474,7 @@ impl VibexWorkbench {
             }
         }
         self.timeline_measured_turn_heights.remove(turn_id);
+        self.timeline_estimated_turn_heights.remove(turn_id);
         self.clear_timeline_turn_layout(turn_id);
     }
 
@@ -39874,6 +39875,18 @@ impl VibexWorkbench {
                 .as_ref()
                 .is_some_and(|edit| edit.matches(&row.id, self.selected_session_id.as_ref()))
                 .hash(&mut hasher);
+            if row.kind == TimelineRowKind::UiSurface
+                && let Some(surface_id) = row.id.strip_prefix("ui-surface:")
+            {
+                self.ui_surface_measured_heights
+                    .get(surface_id)
+                    .copied()
+                    .hash(&mut hasher);
+                self.ui_surface_forms
+                    .get(surface_id)
+                    .map(|form| (form.expanded_after_settled, form.show_raw_json))
+                    .hash(&mut hasher);
+            }
         }
         for group in &turn.process_activity_groups {
             group.id.hash(&mut hasher);
@@ -119758,6 +119771,11 @@ impl Render for VibexWorkbench {
         motion::schedule_hover_frames(window);
         // The composer's height glide rides the same per-frame drive.
         motion::schedule_height_morph_frames(window);
+        // Release retired browser textures even while the right preview panel
+        // is closed; inline timeline canvases park their textures here too.
+        self.code_workbench
+            .read(cx)
+            .drain_browser_texture_orphans(window);
         self.present_persistence_note(window, cx);
         self.present_settings_operation_notice(window, cx);
         self.present_archive_undo_notice(window, cx);
