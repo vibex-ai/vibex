@@ -5353,10 +5353,71 @@ fn composer_wrap_plain_text(
     (lines.join("\n"), row_count)
 }
 
-/// Formats a predicted follow-up input for display inside the composer
-/// placeholder, keeping the raw text clean when Tab accepts it.
-fn format_predicted_input_placeholder(text: &str) -> String {
-    format!("{text}  [Tab]")
+const PREDICTED_INPUT_TAB_ICON_PATH: &str = "icons/vibex/key-tab.svg";
+const PREDICTED_INPUT_TAB_ICON_SIZE: f32 = 14.0;
+const PREDICTED_INPUT_TAB_ICON_GAP: f32 = 6.0;
+
+#[derive(Debug, Clone, PartialEq)]
+struct PredictedPlaceholderLayout {
+    wrapped_text: String,
+    total_rows: usize,
+    icon_rel_x: f32,
+    icon_row: usize,
+}
+
+/// Wraps a predicted follow-up prompt to fit `inner_text_width` and computes
+/// where the trailing `key-tab` hint icon should sit right after the last line.
+///
+/// The placeholder string itself stays plain text (no `[Tab]` suffix); the
+/// desktop composer renders the `andrsrxn:key-tab` SVG icon at the computed
+/// trailing position so it sits inline with the end of the prediction.
+fn layout_predicted_input_placeholder(
+    text: &str,
+    inner_text_width: f32,
+    font: &gpui::Font,
+    font_size: f32,
+    window: &Window,
+    cx: &App,
+) -> PredictedPlaceholderLayout {
+    let inner_text_width = inner_text_width.max(120.0);
+    let (wrapped_text, rows) =
+        composer_wrap_plain_text(text, inner_text_width, font, font_size, cx);
+    let last_line = wrapped_text.rsplit('\n').next().unwrap_or("");
+    let last_line_width = if last_line.is_empty() {
+        0.0
+    } else {
+        let run = gpui::TextRun {
+            len: last_line.len(),
+            font: font.clone(),
+            color: gpui::black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        f32::from(
+            window
+                .text_system()
+                .shape_line(last_line.to_string().into(), px(font_size), &[run], None)
+                .width,
+        )
+    };
+    let trailing_needed = PREDICTED_INPUT_TAB_ICON_GAP + PREDICTED_INPUT_TAB_ICON_SIZE;
+    let (icon_rel_x, icon_row, total_rows) =
+        if last_line_width + trailing_needed <= inner_text_width {
+            (
+                last_line_width + PREDICTED_INPUT_TAB_ICON_GAP,
+                rows.saturating_sub(1),
+                rows,
+            )
+        } else {
+            (0.0, rows, rows + 1)
+        };
+    PredictedPlaceholderLayout {
+        wrapped_text,
+        total_rows,
+        icon_rel_x,
+        icon_row,
+    }
 }
 
 /// The width the slim row's run-configuration control takes, for the estimate.
@@ -40475,6 +40536,35 @@ impl VibexWorkbench {
         cx.stop_propagation();
     }
 
+    fn dismiss_active_predicted_session_input(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(prediction) = self.active_predicted_session_input() else {
+            return false;
+        };
+        self.dismissed_predicted_inputs.insert(prediction.item_id);
+        cx.notify();
+        true
+    }
+
+    /// Backspace on the session composer: when the user has not typed anything
+    /// (empty draft, no attachments, no active IME composition) and an
+    /// AI-predicted follow-up is shown in the composer, Backspace dismisses
+    /// the prediction so the composer returns to its normal empty state;
+    /// otherwise fall through to inline attachment deletion.
+    fn capture_composer_backspace_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let empty_uncomposed = self.composer_input_entity().is_some_and(|input| {
+            let state = input.read(cx);
+            state.value().is_empty() && !state.is_composing()
+        });
+        if empty_uncomposed
+            && self.composer_attachments.is_empty()
+            && self.dismiss_active_predicted_session_input(cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
+        self.capture_inline_attachment_edit(InlineAttachmentEdit::Backspace, false, window, cx);
+    }
+
     /// Escape on the session composer. The suggestion popup dismisses first;
     /// next Escape ends a history recall and puts the preserved draft back;
     /// finally, on an empty composer with an AI-predicted follow-up, Escape
@@ -40493,13 +40583,12 @@ impl VibexWorkbench {
             cx.stop_propagation();
             return;
         }
-        let empty_draft = self
-            .composer_input_entity()
-            .is_some_and(|input| input.read(cx).value().is_empty());
-        if empty_draft && let Some(prediction) = self.active_predicted_session_input() {
-            self.dismissed_predicted_inputs.insert(prediction.item_id);
+        let empty_uncomposed = self.composer_input_entity().is_some_and(|input| {
+            let state = input.read(cx);
+            state.value().is_empty() && !state.is_composing()
+        });
+        if empty_uncomposed && self.dismiss_active_predicted_session_input(cx) {
             cx.stop_propagation();
-            cx.notify();
         }
     }
 
@@ -88954,25 +89043,24 @@ impl VibexWorkbench {
             &composer_agent_identities,
             cx,
         );
+        let composer_input_composing = composer_input.read(cx).is_composing();
         let active_predicted_input = self.active_predicted_session_input();
-        let predicted_placeholder_formatted = active_predicted_input
-            .as_ref()
-            .map(|prediction| format_predicted_input_placeholder(&prediction.text));
-        let (predicted_placeholder_slim_text, predicted_placeholder_slim_rows) =
-            if composer_draft_is_empty
-                && let Some(formatted) = predicted_placeholder_formatted.as_deref()
-            {
-                let (wrapped, rows) = composer_wrap_plain_text(
-                    formatted,
-                    (composer_slim_width - 4.0).max(120.0),
+        let predicted_placeholder_slim =
+            if composer_draft_is_empty && let Some(prediction) = active_predicted_input.as_ref() {
+                Some(layout_predicted_input_placeholder(
+                    &prediction.text,
+                    (composer_slim_width - COMPOSER_INPUT_TEXT_INSET).max(120.0),
                     &composer_probe_font,
                     composer_probe_font_size,
+                    window,
                     cx,
-                );
-                (Some(wrapped), rows)
+                ))
             } else {
-                (None, 1)
+                None
             };
+        let predicted_placeholder_slim_rows = predicted_placeholder_slim
+            .as_ref()
+            .map_or(1, |layout| layout.total_rows);
         let composer_density = composer_density(
             composer_density_rows.max(predicted_placeholder_slim_rows),
             composer_draft_is_empty && predicted_placeholder_slim_rows <= 1,
@@ -88980,29 +89068,56 @@ impl VibexWorkbench {
             self.composer_expanded,
         );
         let composer_is_slim = composer_density == ComposerDensity::Slim;
-        let (desired_placeholder, placeholder_rows) = if let Some(formatted) =
-            predicted_placeholder_formatted.as_deref()
-        {
-            if composer_is_slim {
-                let text = predicted_placeholder_slim_text.unwrap_or_else(|| formatted.to_string());
-                (SharedString::from(text), 1)
+        let (desired_placeholder, placeholder_rows, predicted_tab_hint_pos) =
+            if let Some(prediction) = active_predicted_input.as_ref() {
+                let layout = if composer_is_slim {
+                    predicted_placeholder_slim.unwrap_or_else(|| {
+                        layout_predicted_input_placeholder(
+                            &prediction.text,
+                            (composer_slim_width - COMPOSER_INPUT_TEXT_INSET).max(120.0),
+                            &composer_probe_font,
+                            composer_probe_font_size,
+                            window,
+                            cx,
+                        )
+                    })
+                } else {
+                    let composer_full_width = composer_full_input_width(
+                        composer_surface_width,
+                        self.composer_geometry.full_input_width,
+                    );
+                    layout_predicted_input_placeholder(
+                        &prediction.text,
+                        (composer_full_width - COMPOSER_INPUT_TEXT_INSET).max(120.0),
+                        &composer_probe_font,
+                        composer_probe_font_size,
+                        window,
+                        cx,
+                    )
+                };
+                let tab_hint_pos = if composer_draft_is_empty
+                    && !composer_input_composing
+                    && (composer_is_expanded || layout.icon_row < COMPOSER_INPUT_MAX_ROWS)
+                {
+                    let input_px = f32::from(gpui_component::Size::Medium.input_px());
+                    let input_py = f32::from(gpui_component::Size::Medium.input_py());
+                    let line_height = f32::from(window.rem_size()) * 1.25;
+                    let icon_x = input_px + layout.icon_rel_x;
+                    let icon_y = input_py
+                        + (layout.icon_row as f32) * line_height
+                        + ((line_height - PREDICTED_INPUT_TAB_ICON_SIZE) * 0.5).max(0.0);
+                    Some((icon_x, icon_y))
+                } else {
+                    None
+                };
+                (
+                    SharedString::from(layout.wrapped_text),
+                    layout.total_rows,
+                    tab_hint_pos,
+                )
             } else {
-                let composer_full_width = composer_full_input_width(
-                    composer_surface_width,
-                    self.composer_geometry.full_input_width,
-                );
-                let (wrapped, rows) = composer_wrap_plain_text(
-                    formatted,
-                    composer_full_width,
-                    &composer_probe_font,
-                    composer_probe_font_size,
-                    cx,
-                );
-                (SharedString::from(wrapped), rows)
-            }
-        } else {
-            (SharedString::from(self.strings().message_agent), 1)
-        };
+                (SharedString::from(self.strings().message_agent), 1, None)
+            };
         if self.composer_applied_placeholder != desired_placeholder {
             let placeholder = desired_placeholder.clone();
             composer_input.update(cx, |input, cx| {
@@ -89758,11 +89873,8 @@ impl VibexWorkbench {
                                             )
                                             .capture_action(cx.listener(
                                                 |this, _: &InputBackspace, window, cx| {
-                                                    this.capture_inline_attachment_edit(
-                                                        InlineAttachmentEdit::Backspace,
-                                                        false,
-                                                        window,
-                                                        cx,
+                                                    this.capture_composer_backspace_action(
+                                                        window, cx,
                                                     )
                                                 },
                                             ))
@@ -89926,6 +90038,35 @@ impl VibexWorkbench {
                                                             );
                                                         },
                                                     )),
+                                            )
+                                            .when_some(
+                                                predicted_tab_hint_pos,
+                                                |this, (icon_x, icon_y)| {
+                                                    this.child(
+                                                        div()
+                                                            .absolute()
+                                                            .left(px(icon_x))
+                                                            .top(px(icon_y))
+                                                            .size(px(
+                                                                PREDICTED_INPUT_TAB_ICON_SIZE,
+                                                            ))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(
+                                                                Icon::default()
+                                                                    .path(
+                                                                        PREDICTED_INPUT_TAB_ICON_PATH,
+                                                                    )
+                                                                    .size(px(
+                                                                        PREDICTED_INPUT_TAB_ICON_SIZE,
+                                                                    ))
+                                                                    .text_color(
+                                                                        cx.theme().muted_foreground,
+                                                                    ),
+                                                            ),
+                                                    )
+                                                },
                                             )
                                     )
                                     // The two densities seat their controls
@@ -129860,7 +130001,8 @@ mod tests {
                 "{name} should drive its hover fade via hover_listener"
             );
             assert!(
-                body.contains("hover_blend(") && body.contains("row.hover(move |style| style.bg(tone))"),
+                body.contains("hover_blend(")
+                    && body.contains("row.hover(move |style| style.bg(tone))"),
                 "{name} should blend and paint the hover background wash like session rows"
             );
             assert!(
@@ -146256,10 +146398,17 @@ mod tests {
         .expect("latest prediction for the newest user message should be extracted");
         assert_eq!(extracted.item_id, updated_prediction.id.to_string());
         assert_eq!(extracted.text, "Run clippy next");
-        assert_eq!(
-            format_predicted_input_placeholder(&extracted.text),
-            "Run clippy next  [Tab]"
+        assert!(!extracted.text.contains("[Tab]"));
+
+        // Verify the bundled key-tab SVG icon asset and Esc/Backspace dismissal paths stay wired.
+        let assets_source = include_str!("assets.rs");
+        assert!(
+            assets_source.contains(PREDICTED_INPUT_TAB_ICON_PATH),
+            "key-tab icon asset path should remain registered in VibexAssets"
         );
+        let app_source = include_str!("app.rs");
+        assert!(app_source.contains("fn capture_composer_backspace_action("));
+        assert!(app_source.contains("fn dismiss_active_predicted_session_input("));
 
         // Once the user sends a newer message, the previous turn's prediction expires.
         let second_user = user_item(5, "Run clippy next");

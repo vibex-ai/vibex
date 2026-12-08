@@ -851,6 +851,14 @@ const VIBEX_ASSETS: &[(&str, &[u8])] = &[
             "/assets/icons/archive.svg"
         )),
     ),
+    // Iconify `andrsrxn:key-tab` hint shown at the end of a predicted composer prompt.
+    (
+        "icons/vibex/key-tab.svg",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/icons/key-tab.svg"
+        )),
+    ),
 ];
 
 macro_rules! bundled_icon_asset {
