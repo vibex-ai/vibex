@@ -17,7 +17,9 @@ use vibex_core::{
     parse_ui_surface_quote_attachment,
 };
 
-use crate::markdown::{MarkdownLinkKind, escape_markdown_literal, local_file_path, markdown_link_kind};
+use crate::markdown::{
+    MarkdownLinkKind, escape_markdown_literal, local_file_path, markdown_link_kind,
+};
 
 /// Internal URI scheme embedded into Markdown links by
 /// [`encode_inline_token_url`] and recognized by Desktop and Mobile renderers.
@@ -405,8 +407,7 @@ pub fn classify_vibex_uri(
     {
         let matched = known.iter().find(|entity| {
             entity.kind == InlineTokenKind::Agent
-                && (entity.target == trimmed
-                    || entity.agent_identity.as_deref() == Some(agent_id))
+                && (entity.target == trimmed || entity.agent_identity.as_deref() == Some(agent_id))
         });
         let label = explicit_label
             .filter(|s| !s.trim().is_empty())
@@ -762,12 +763,8 @@ fn annotate_markdown_line(
             b'`' => {
                 // Flush prose before inline code span.
                 if plain_start < pos {
-                    modified |= flush_plain_markdown_segment(
-                        &line[plain_start..pos],
-                        known,
-                        options,
-                        out,
-                    );
+                    modified |=
+                        flush_plain_markdown_segment(&line[plain_start..pos], known, options, out);
                 }
                 let tick_len = bytes[pos..].iter().take_while(|&&b| b == b'`').count();
                 let mut end = pos + tick_len;
@@ -999,14 +996,20 @@ fn match_bracket_placeholder(text: &str, start: usize) -> Option<(usize, InlineT
 }
 
 fn is_image_placeholder(raw: &str) -> bool {
-    let Some(inner) = raw.strip_prefix("[Image #").and_then(|s| s.strip_suffix(']')) else {
+    let Some(inner) = raw
+        .strip_prefix("[Image #")
+        .and_then(|s| s.strip_suffix(']'))
+    else {
         return false;
     };
     !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn is_paste_placeholder(raw: &str) -> bool {
-    let Some(inner) = raw.strip_prefix("[Pasted: ").and_then(|s| s.strip_suffix(']')) else {
+    let Some(inner) = raw
+        .strip_prefix("[Pasted: ")
+        .and_then(|s| s.strip_suffix(']'))
+    else {
         return false;
     };
     !inner.is_empty() && !inner.contains(['\n', '\r', ']'])
@@ -1067,7 +1070,10 @@ fn match_at_mention(
             && is_token_end_boundary(after_at, matched_len)
         {
             let end = start + 1 + matched_len;
-            if best_mention.as_ref().is_none_or(|(best_end, _)| end > *best_end) {
+            if best_mention
+                .as_ref()
+                .is_none_or(|(best_end, _)| end > *best_end)
+            {
                 let kind = match mention.kind {
                     VibexUseMentionKind::Agent => InlineTokenKind::Agent,
                     VibexUseMentionKind::Session => InlineTokenKind::Session,
@@ -1117,7 +1123,10 @@ fn match_at_mention(
             && is_token_end_boundary(after_at, matched_len)
         {
             let end = start + 1 + matched_len;
-            if best_known.as_ref().is_none_or(|(best_end, _)| end > *best_end) {
+            if best_known
+                .as_ref()
+                .is_none_or(|(best_end, _)| end > *best_end)
+            {
                 best_known = Some((
                     end,
                     InlineToken {
