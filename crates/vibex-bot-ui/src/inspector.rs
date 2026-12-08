@@ -37,6 +37,7 @@ pub struct BotInspectorSignals {
     pub routine_prompt: Signal<String>,
     pub routine_preset: Signal<BotRoutinePreset>,
     pub profile_synced_bot: Signal<Option<BotId>>,
+    pub profile_synced_avatar_revision: Signal<u64>,
     pub profile_name: Signal<String>,
     pub profile_desc: Signal<String>,
     pub profile_species: Signal<BotMascotSpecies>,
@@ -63,6 +64,7 @@ impl BotInspectorSignals {
             routine_prompt: signal(String::new()),
             routine_preset: signal(BotRoutinePreset::DailyMorning),
             profile_synced_bot: signal(None),
+            profile_synced_avatar_revision: signal(0u64),
             profile_name: signal(String::new()),
             profile_desc: signal(String::new()),
             profile_species: signal(BotMascotSpecies::Fox),
@@ -81,31 +83,36 @@ impl BotInspectorSignals {
         }
     }
 
+    fn sync_avatar_fields(&self, avatar: &BotAvatar) {
+        match &avatar.kind {
+            BotAvatarKind::Mascot { species } => {
+                self.profile_species.set(*species);
+                self.profile_custom_silhouette.set(None);
+                self.profile_json_text.set(String::new());
+            }
+            BotAvatarKind::Silhouette { spec } => {
+                self.profile_species.set(BotMascotSpecies::Fox);
+                self.profile_custom_silhouette.set(Some(spec.clone()));
+                self.profile_json_text.set(to_silhouette_json(spec));
+            }
+            BotAvatarKind::CustomImage { .. } | BotAvatarKind::Emoji { .. } => {
+                self.profile_species.set(BotMascotSpecies::Fox);
+                self.profile_custom_silhouette.set(None);
+                self.profile_json_text.set(String::new());
+            }
+        }
+        self.profile_json_error.set(None);
+        self.profile_color.set(avatar.tile_color);
+        self.profile_synced_avatar_revision.set(avatar.revision);
+    }
+
     pub fn sync_for_bot(&self, status: &BotStatusSnapshot) {
         if self.profile_synced_bot.get().as_ref() != Some(&status.bot.id) {
             self.profile_synced_bot.set(Some(status.bot.id.clone()));
             self.profile_name.set(status.bot.name.clone());
             self.profile_desc.set(status.bot.description.clone());
-            match &status.bot.avatar.kind {
-                BotAvatarKind::Mascot { species } => {
-                    self.profile_species.set(*species);
-                    self.profile_custom_silhouette.set(None);
-                    self.profile_json_text.set(String::new());
-                }
-                BotAvatarKind::Silhouette { spec } => {
-                    self.profile_species.set(BotMascotSpecies::Fox);
-                    self.profile_custom_silhouette.set(Some(spec.clone()));
-                    self.profile_json_text.set(to_silhouette_json(spec));
-                }
-                BotAvatarKind::CustomImage { .. } | BotAvatarKind::Emoji { .. } => {
-                    self.profile_species.set(BotMascotSpecies::Fox);
-                    self.profile_custom_silhouette.set(None);
-                    self.profile_json_text.set(String::new());
-                }
-            }
+            self.sync_avatar_fields(&status.bot.avatar);
             self.profile_json_open.set(false);
-            self.profile_json_error.set(None);
-            self.profile_color.set(status.bot.avatar.tile_color);
             self.profile_reply.set(status.bot.reply_style);
             self.profile_autonomy.set(status.bot.autonomy_preset);
             self.profile_delegate.set(matches!(
@@ -114,6 +121,8 @@ impl BotInspectorSignals {
             ));
             self.confirm_delete_bot.set(None);
             self.routine_form_open.set(false);
+        } else if self.profile_synced_avatar_revision.get() != status.bot.avatar.revision {
+            self.sync_avatar_fields(&status.bot.avatar);
         }
     }
 

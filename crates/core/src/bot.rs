@@ -15,6 +15,8 @@ use crate::ids::{
 };
 use crate::runtime::SessionRuntimeSelection;
 
+pub mod silhouette;
+
 /// Maximum byte size allowed for a Bot's `SOUL.md` persona document.
 pub const BOT_MAX_SOUL_BYTES: usize = 24 * 1024;
 

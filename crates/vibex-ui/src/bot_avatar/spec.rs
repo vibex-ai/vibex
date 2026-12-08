@@ -4,17 +4,10 @@
 use serde::{Deserialize, Serialize};
 use vibex_core::{BotMascotSpecies, BotSilhouetteEyes, BotSilhouetteSpec};
 
-use super::path::{
-    Bounds2D, Pt, edge_distance, is_inside_nonzero, parse_svg_path_to_polygons, polygons_bounds,
-    signed_area,
+pub use vibex_core::bot::silhouette::{
+    AVATAR_VIEWBOX_SIZE, BASE_EYE_RADIUS, MIN_EYE_EDGE_CLEARANCE, ValidatedSilhouette,
+    validate_silhouette,
 };
-
-/// Normalized avatar viewBox width & height.
-pub const AVATAR_VIEWBOX_SIZE: f32 = 100.0;
-/// Base eye circle half-width at `scale = 1.0`.
-pub const BASE_EYE_RADIUS: f32 = 4.2;
-/// Minimum required distance from each eye center to the silhouette boundary.
-pub const MIN_EYE_EDGE_CLEARANCE: f32 = 4.5;
 
 /// Interchange JSON format for importing/exporting a custom avatar silhouette.
 ///
@@ -97,130 +90,6 @@ pub fn parse_silhouette_json(raw: &str) -> Result<ValidatedSilhouette, Vec<Strin
 /// Serializes a `BotSilhouetteSpec` into pretty interchange JSON.
 pub fn to_silhouette_json(spec: &BotSilhouetteSpec) -> String {
     serde_json::to_string_pretty(&BotSilhouetteJson::from(spec)).unwrap_or_default()
-}
-
-/// Result of validating a `BotSilhouetteSpec`.
-#[derive(Debug, Clone)]
-pub struct ValidatedSilhouette {
-    pub spec: BotSilhouetteSpec,
-    pub polygons: Vec<Vec<Pt>>,
-    pub bounds: Bounds2D,
-    pub net_area: f32,
-}
-
-/// Validates silhouette metadata, SVG path geometry, bounds, and eye clearance.
-pub fn validate_silhouette(spec: &BotSilhouetteSpec) -> Result<ValidatedSilhouette, Vec<String>> {
-    let mut errors = Vec::new();
-
-    let id = spec.id.trim();
-    if id.is_empty() || id.len() > 64 {
-        errors.push("Silhouette id must be 1..=64 characters.".to_string());
-    } else if !id
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-    {
-        errors.push("Silhouette id must use lowercase letters, digits, '-' or '_'.".to_string());
-    }
-
-    let name = spec.name.trim();
-    if name.is_empty() || name.len() > 64 {
-        errors.push("Silhouette name must be 1..=64 characters.".to_string());
-    }
-
-    let eyes = spec.eyes;
-    if !eyes.x.is_finite()
-        || !eyes.y.is_finite()
-        || !eyes.spacing.is_finite()
-        || !eyes.scale.is_finite()
-    {
-        errors.push("Eye coordinates, spacing, and scale must be finite numbers.".to_string());
-    }
-    if !(4.0..=52.0).contains(&eyes.spacing) {
-        errors.push(format!(
-            "Eye spacing ({:.1}) must be within 4..=52.",
-            eyes.spacing
-        ));
-    }
-    if !(0.4..=2.2).contains(&eyes.scale) {
-        errors.push(format!(
-            "Eye scale ({:.2}) must be within 0.4..=2.2.",
-            eyes.scale
-        ));
-    }
-
-    let polygons = match parse_svg_path_to_polygons(&spec.body_path) {
-        Ok(polys) => polys,
-        Err(err) => {
-            errors.push(err);
-            return Err(errors);
-        }
-    };
-
-    let bounds = polygons_bounds(&polygons);
-    if !bounds.is_valid() {
-        errors.push("Silhouette path has invalid bounds.".to_string());
-        return Err(errors);
-    }
-
-    if bounds.min_x < -4.0
-        || bounds.min_y < -4.0
-        || bounds.max_x > AVATAR_VIEWBOX_SIZE + 4.0
-        || bounds.max_y > AVATAR_VIEWBOX_SIZE + 4.0
-    {
-        errors.push(format!(
-            "Silhouette bounds ({:.1},{:.1})..({:.1},{:.1}) exceed the 0..100 viewBox.",
-            bounds.min_x, bounds.min_y, bounds.max_x, bounds.max_y
-        ));
-    }
-
-    if bounds.width() < 20.0 || bounds.height() < 20.0 {
-        errors.push("Silhouette is too small (minimum width and height is 20 units).".to_string());
-    }
-
-    // Net area via positive outer loops minus opposite-wound interior holes.
-    let net_area: f32 = polygons.iter().map(|p| signed_area(p)).sum();
-    if net_area.abs() < 250.0 {
-        errors.push("Silhouette enclosed area is too small.".to_string());
-    }
-
-    // Verify both eyes sit cleanly inside the silhouette with safe edge clearance.
-    let half_sep = eyes.spacing * 0.5;
-    let left_eye = [eyes.x - half_sep, eyes.y];
-    let right_eye = [eyes.x + half_sep, eyes.y];
-    let required_clearance = (BASE_EYE_RADIUS * eyes.scale * 0.85).max(MIN_EYE_EDGE_CLEARANCE);
-
-    for (label, pt) in [("left", left_eye), ("right", right_eye)] {
-        if !is_inside_nonzero(&polygons, pt[0], pt[1]) {
-            errors.push(format!(
-                "The {label} eye ({:.1}, {:.1}) lies outside the silhouette body.",
-                pt[0], pt[1]
-            ));
-        } else {
-            let clearance = edge_distance(&polygons, pt[0], pt[1]);
-            if clearance < required_clearance {
-                errors.push(format!(
-                    "The {label} eye ({:.1}, {:.1}) is too close to the outline ({clearance:.1} < {required_clearance:.1}).",
-                    pt[0], pt[1]
-                ));
-            }
-        }
-    }
-
-    if !errors.is_empty() {
-        return Err(errors);
-    }
-
-    Ok(ValidatedSilhouette {
-        spec: BotSilhouetteSpec {
-            id: id.to_string(),
-            name: name.to_string(),
-            body_path: spec.body_path.trim().to_string(),
-            eyes,
-        },
-        polygons,
-        bounds,
-        net_area: net_area.abs(),
-    })
 }
 
 /// Built-in mascot silhouette for each `BotMascotSpecies`.

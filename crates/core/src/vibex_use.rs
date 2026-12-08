@@ -945,10 +945,11 @@ pub enum VibexUseTool {
     BotCreate,
     BotMessagePeer,
     BotRoutineCreate,
+    BotUpdateAvatar,
 }
 
 impl VibexUseTool {
-    pub const ALL: [Self; 38] = [
+    pub const ALL: [Self; 39] = [
         Self::Discover,
         Self::ListSessions,
         Self::GetSession,
@@ -987,6 +988,7 @@ impl VibexUseTool {
         Self::BotCreate,
         Self::BotMessagePeer,
         Self::BotRoutineCreate,
+        Self::BotUpdateAvatar,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -1029,6 +1031,7 @@ impl VibexUseTool {
             Self::BotCreate => "vibex_bot_create",
             Self::BotMessagePeer => "vibex_bot_message_peer",
             Self::BotRoutineCreate => "vibex_bot_routine_create",
+            Self::BotUpdateAvatar => "vibex_bot_update_avatar",
         }
     }
 
@@ -1050,6 +1053,7 @@ impl VibexUseTool {
                 | Self::BotCreate
                 | Self::BotMessagePeer
                 | Self::BotRoutineCreate
+                | Self::BotUpdateAvatar
         )
     }
 
@@ -1383,6 +1387,12 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
             "Create a recurring or one-shot scheduled Routine for this Bot (or another named \
              Bot) such as a daily digest, periodic check, or reminder, and emit an inline \
              routine-created notice in the conversation."
+        }
+        VibexUseTool::BotUpdateAvatar => {
+            "Update this Bot's (or another named Bot's) visual avatar — either by sculpting a \
+             custom 2D monochrome SVG silhouette in a 0 0 100 100 viewBox with parametric eyes \
+             (the renderer infers 3D volume, lighting, blinking, gaze, and live state motion \
+             automatically), switching to a built-in mascot preset, or changing its palette color."
         }
     }
 }
@@ -1952,7 +1962,32 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 "soul": string("Optional Markdown persona and operating rules for the new Bot's SOUL.md."),
                 "avatarColor": {
                     "type": "string",
-                    "enum": ["obsidian", "indigo", "cobalt", "teal", "emerald", "amber", "coral", "plum", "slate", "sky"]
+                    "enum": ["obsidian", "indigo", "slate", "sky", "teal", "emerald", "amber", "coral", "rose", "plum"]
+                },
+                "species": {
+                    "type": "string",
+                    "enum": ["fox", "cat", "bear", "otter", "owl", "robot"],
+                    "description": "Optional built-in mascot preset. Mutually exclusive with silhouette."
+                },
+                "silhouette": {
+                    "type": "object",
+                    "description": "Optional custom monochrome silhouette in a 0 0 100 100 viewBox with parametric eyes.",
+                    "properties": {
+                        "id": string("Optional stable kebab-case identifier (for example 'rubber-duck')."),
+                        "name": string("Short display label for this silhouette."),
+                        "bodyPath": string("Closed monochrome SVG path data in a 0 0 100 100 viewBox (path commands only; no <svg> tags, colors, shading, or eyes)."),
+                        "eyes": {
+                            "type": "object",
+                            "properties": {
+                                "x": { "type": "number", "minimum": 10, "maximum": 90, "description": "Horizontal center of the eye pair in 0..100." },
+                                "y": { "type": "number", "minimum": 10, "maximum": 90, "description": "Vertical center of the eye pair in 0..100." },
+                                "spacing": { "type": "number", "minimum": 6, "maximum": 48, "description": "Distance between left and right eye centers in viewBox units." },
+                                "scale": { "type": "number", "minimum": 0.6, "maximum": 1.6, "description": "Optional eye size multiplier (defaults to 1.0)." }
+                            },
+                            "required": ["x", "y", "spacing"]
+                        }
+                    },
+                    "required": ["bodyPath", "eyes"]
                 },
                 "replyStyle": {
                     "type": "string",
@@ -1994,6 +2029,43 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 "timezone": string("Optional IANA timezone name (defaults to local/UTC).")
             },
             "required": ["title", "prompt"]
+        }),
+        VibexUseTool::BotUpdateAvatar => json!({
+            "type": "object",
+            "properties": {
+                "targetBot": string("Optional Bot ID, slug, or display name. Defaults to the current Bot."),
+                "tileColor": {
+                    "type": "string",
+                    "enum": ["obsidian", "indigo", "slate", "sky", "teal", "emerald", "amber", "coral", "rose", "plum"],
+                    "description": "Optional palette color for the avatar body and backdrop tile."
+                },
+                "species": {
+                    "type": "string",
+                    "enum": ["fox", "cat", "bear", "otter", "owl", "robot"],
+                    "description": "Optional built-in mascot preset. Mutually exclusive with silhouette."
+                },
+                "silhouette": {
+                    "type": "object",
+                    "description": "Custom geometry-only monochrome silhouette in a 0 0 100 100 viewBox. Mutually exclusive with species.",
+                    "properties": {
+                        "id": string("Optional stable kebab-case identifier (for example 'cloud-cat')."),
+                        "name": string("Short display label for this silhouette."),
+                        "bodyPath": string("Closed monochrome SVG path data in a 0 0 100 100 viewBox (M/L/H/V/C/S/Q/T/A/Z commands only; no <svg> tags, colors, shading, or eyes). Keep the main outline roughly inside 10..90 with solid body mass around the eye area."),
+                        "eyes": {
+                            "type": "object",
+                            "description": "Parametric eye pair center and spacing. Both eyes must sit comfortably inside the silhouette with clear margin from edges and holes.",
+                            "properties": {
+                                "x": { "type": "number", "minimum": 10, "maximum": 90, "description": "Horizontal center of the eye pair in 0..100 (usually ~50)." },
+                                "y": { "type": "number", "minimum": 10, "maximum": 90, "description": "Vertical center of the eye pair in 0..100." },
+                                "spacing": { "type": "number", "minimum": 6, "maximum": 48, "description": "Distance between left and right eye centers in viewBox units (typically 12..24)." },
+                                "scale": { "type": "number", "minimum": 0.6, "maximum": 1.6, "description": "Optional eye size multiplier (defaults to 1.0)." }
+                            },
+                            "required": ["x", "y", "spacing"]
+                        }
+                    },
+                    "required": ["bodyPath", "eyes"]
+                }
+            }
         }),
     }
 }
@@ -3552,6 +3624,7 @@ mod tests {
         assert!(names.contains(&"vibex_update_ui"));
         assert!(names.contains(&"vibex_render_html"));
         assert!(!names.contains(&"vibex_bot_memory_save"));
+        assert!(!names.contains(&"vibex_bot_update_avatar"));
         assert!(!names.contains(&"vibex_create_group"));
         assert!(!names.contains(&"vibex_present_group"));
 
@@ -3563,6 +3636,7 @@ mod tests {
             .collect();
         assert!(bot_names.iter().any(|n| n == "vibex_bot_memory_save"));
         assert!(bot_names.iter().any(|n| n == "vibex_bot_noop"));
+        assert!(bot_names.iter().any(|n| n == "vibex_bot_update_avatar"));
 
         let mut reactions_off = capability.clone();
         reactions_off.reactions_available = false;

@@ -5489,6 +5489,7 @@ impl VibexUseToolHost for VibexUseService {
                 VibexUseTool::BotCreate => self.bot_create(&actor, &arguments).await,
                 VibexUseTool::BotMessagePeer => self.bot_message_peer(&actor, &arguments).await,
                 VibexUseTool::BotRoutineCreate => self.bot_routine_create(&actor, &arguments),
+                VibexUseTool::BotUpdateAvatar => self.bot_update_avatar(&actor, &arguments),
             };
             self.record_operation_response(&actor, tool, &arguments, &result)?;
             if matches!(
@@ -5830,19 +5831,28 @@ impl VibexUseService {
         let name = required_string(arguments, "name", 80)?;
         let description = optional_string(arguments, "description", 512);
         let soul = optional_string(arguments, "soul", 16 * 1024);
-        let avatar_color = optional_string(arguments, "avatarColor", 32).and_then(|raw| {
-            serde_json::from_value::<vibex_core::BotAvatarColor>(serde_json::Value::String(raw))
-                .ok()
-        });
+        let avatar_color = optional_string(arguments, "avatarColor", 32)
+            .or_else(|| optional_string(arguments, "tileColor", 32))
+            .map(|raw| Self::parse_avatar_color(&raw))
+            .transpose()?;
+        let avatar_kind = Self::parse_optional_avatar_kind(arguments, Some(&name))?;
         let reply_style = optional_string(arguments, "replyStyle", 32).and_then(|raw| {
             serde_json::from_value::<vibex_core::BotReplyStyle>(serde_json::Value::String(raw)).ok()
         });
         let initial_message = optional_string(arguments, "initialMessage", 4096);
 
-        let avatar = avatar_color.map(|tile_color| vibex_core::BotAvatar {
-            tile_color,
-            ..vibex_core::BotAvatar::default()
-        });
+        let avatar = if avatar_color.is_some() || avatar_kind.is_some() {
+            let mut next = vibex_core::BotAvatar::default();
+            if let Some(tile_color) = avatar_color {
+                next.tile_color = tile_color;
+            }
+            if let Some((kind, _)) = avatar_kind {
+                next.kind = kind;
+            }
+            Some(next)
+        } else {
+            None
+        };
 
         let created = bots
             .create_bot(vibex_core::CreateBotRequest {
@@ -6090,6 +6100,328 @@ impl VibexUseService {
             "schedule": crate::bot::describe_routine_schedule(&task.schedule),
             "nextRunAtMs": task.next_run_at_ms,
         }))
+    }
+
+    fn parse_avatar_color(raw: &str) -> VibexResult<vibex_core::BotAvatarColor> {
+        let normalized = raw.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "slate" => Ok(vibex_core::BotAvatarColor::Slate),
+            "indigo" | "cobalt" => Ok(vibex_core::BotAvatarColor::Indigo),
+            "sky" => Ok(vibex_core::BotAvatarColor::Sky),
+            "teal" => Ok(vibex_core::BotAvatarColor::Teal),
+            "emerald" => Ok(vibex_core::BotAvatarColor::Emerald),
+            "amber" => Ok(vibex_core::BotAvatarColor::Amber),
+            "coral" => Ok(vibex_core::BotAvatarColor::Coral),
+            "rose" => Ok(vibex_core::BotAvatarColor::Rose),
+            "plum" => Ok(vibex_core::BotAvatarColor::Plum),
+            "obsidian" => Ok(vibex_core::BotAvatarColor::Obsidian),
+            other => Err(VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                format!(
+                    "invalid tileColor '{other}'; expected one of: obsidian, indigo, slate, sky, teal, emerald, amber, coral, rose, plum"
+                ),
+            )),
+        }
+    }
+
+    fn parse_mascot_species(raw: &str) -> VibexResult<vibex_core::BotMascotSpecies> {
+        let normalized = raw.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "fox" => Ok(vibex_core::BotMascotSpecies::Fox),
+            "owl" => Ok(vibex_core::BotMascotSpecies::Owl),
+            "otter" => Ok(vibex_core::BotMascotSpecies::Otter),
+            "cat" => Ok(vibex_core::BotMascotSpecies::Cat),
+            "bear" => Ok(vibex_core::BotMascotSpecies::Bear),
+            "robot" => Ok(vibex_core::BotMascotSpecies::Robot),
+            other => Err(VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                format!(
+                    "invalid species '{other}'; expected one of: fox, cat, bear, otter, owl, robot"
+                ),
+            )),
+        }
+    }
+
+    fn slugify_silhouette_id(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len().min(64));
+        let mut last_dash = false;
+        for ch in raw.chars() {
+            if out.len() >= 64 {
+                break;
+            }
+            if ch.is_ascii_alphanumeric() {
+                out.push(ch.to_ascii_lowercase());
+                last_dash = false;
+            } else if !last_dash && !out.is_empty() {
+                out.push('-');
+                last_dash = true;
+            }
+        }
+        let trimmed = out.trim_matches('-');
+        if trimmed.is_empty() {
+            "custom-silhouette".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    fn parse_silhouette_spec(
+        raw: &serde_json::Value,
+        fallback_name: Option<&str>,
+    ) -> VibexResult<(
+        vibex_core::BotSilhouetteSpec,
+        vibex_core::bot::silhouette::ValidatedSilhouette,
+    )> {
+        let owned;
+        let obj = if let Some(map) = raw.as_object() {
+            map
+        } else if let Some(text) = raw.as_str() {
+            owned = serde_json::from_str::<serde_json::Value>(text).map_err(|err| {
+                VibexError::validation(
+                    use_codes::REQUEST_INVALID,
+                    format!("silhouette JSON could not be parsed: {err}"),
+                )
+            })?;
+            owned.as_object().ok_or_else(|| {
+                VibexError::validation(
+                    use_codes::REQUEST_INVALID,
+                    "silhouette must be a JSON object with bodyPath and eyes",
+                )
+            })?
+        } else {
+            return Err(VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                "silhouette must be a JSON object with bodyPath and eyes",
+            ));
+        };
+
+        let body_path = obj
+            .get("bodyPath")
+            .or_else(|| obj.get("body_path"))
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                obj.get("body")
+                    .and_then(serde_json::Value::as_object)
+                    .and_then(|body| body.get("path"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                VibexError::validation(
+                    use_codes::REQUEST_INVALID,
+                    "silhouette.bodyPath is required and must be a non-empty SVG path string in a 0 0 100 100 viewBox",
+                )
+            })?
+            .to_string();
+
+        let eyes_obj = obj
+            .get("eyes")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| {
+                VibexError::validation(
+                    use_codes::REQUEST_INVALID,
+                    "silhouette.eyes is required and must be an object with numeric x, y, and spacing",
+                )
+            })?;
+
+        let read_coord = |key: &str| -> VibexResult<f32> {
+            let v = eyes_obj
+                .get(key)
+                .and_then(serde_json::Value::as_f64)
+                .ok_or_else(|| {
+                    VibexError::validation(
+                        use_codes::REQUEST_INVALID,
+                        format!("silhouette.eyes.{key} must be a finite number"),
+                    )
+                })? as f32;
+            if !v.is_finite() {
+                return Err(VibexError::validation(
+                    use_codes::REQUEST_INVALID,
+                    format!("silhouette.eyes.{key} must be a finite number"),
+                ));
+            }
+            Ok(v)
+        };
+
+        let x = read_coord("x")?;
+        let y = read_coord("y")?;
+        let spacing = read_coord("spacing")?;
+        let scale = match eyes_obj.get("scale") {
+            None | Some(serde_json::Value::Null) => 1.0_f32,
+            Some(v) => {
+                let s = v.as_f64().ok_or_else(|| {
+                    VibexError::validation(
+                        use_codes::REQUEST_INVALID,
+                        "silhouette.eyes.scale must be a finite number between 0.6 and 1.6",
+                    )
+                })? as f32;
+                if !s.is_finite() {
+                    return Err(VibexError::validation(
+                        use_codes::REQUEST_INVALID,
+                        "silhouette.eyes.scale must be a finite number between 0.6 and 1.6",
+                    ));
+                }
+                s
+            }
+        };
+
+        let name = obj
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(64).collect::<String>())
+            .unwrap_or_else(|| {
+                fallback_name
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(64).collect::<String>())
+                    .unwrap_or_else(|| "Custom Silhouette".to_string())
+            });
+        let id = obj
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Self::slugify_silhouette_id)
+            .unwrap_or_else(|| Self::slugify_silhouette_id(&name));
+
+        let spec = vibex_core::BotSilhouetteSpec {
+            id,
+            name,
+            body_path,
+            eyes: vibex_core::BotSilhouetteEyes {
+                x,
+                y,
+                spacing,
+                scale,
+            },
+        };
+
+        let validated = vibex_core::bot::silhouette::validate_silhouette(&spec).map_err(|issues| {
+            VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                format!(
+                    "silhouette validation failed: {}. Adjust bodyPath or eye coordinates within the 0 0 100 100 viewBox (keep both eyes well inside the solid silhouette body with clear edge margin) and retry.",
+                    issues.join("; ")
+                ),
+            )
+        })?;
+
+        Ok((spec, validated))
+    }
+
+    fn parse_optional_avatar_kind(
+        arguments: &serde_json::Value,
+        fallback_name: Option<&str>,
+    ) -> VibexResult<
+        Option<(
+            vibex_core::BotAvatarKind,
+            Option<vibex_core::bot::silhouette::ValidatedSilhouette>,
+        )>,
+    > {
+        let species = optional_string(arguments, "species", 32);
+        let silhouette_val = arguments.get("silhouette").filter(|v| !v.is_null());
+        if species.is_some() && silhouette_val.is_some() {
+            return Err(VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                "provide either 'species' or 'silhouette', not both",
+            ));
+        }
+        if let Some(raw_species) = species {
+            let parsed = Self::parse_mascot_species(&raw_species)?;
+            return Ok(Some((
+                vibex_core::BotAvatarKind::Mascot { species: parsed },
+                None,
+            )));
+        }
+        if let Some(raw_silhouette) = silhouette_val {
+            let (spec, validated) = Self::parse_silhouette_spec(raw_silhouette, fallback_name)?;
+            return Ok(Some((
+                vibex_core::BotAvatarKind::Silhouette { spec },
+                Some(validated),
+            )));
+        }
+        Ok(None)
+    }
+
+    fn bot_update_avatar(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let (bots, caller_bot) = self.require_bot_context(actor)?;
+        let target_bot = match optional_string(arguments, "targetBot", 128) {
+            Some(target_ref) => Self::resolve_bot_by_ref(&bots, &target_ref)?,
+            None => caller_bot,
+        };
+
+        let tile_color = optional_string(arguments, "tileColor", 32)
+            .or_else(|| optional_string(arguments, "color", 32))
+            .or_else(|| optional_string(arguments, "avatarColor", 32))
+            .map(|raw| Self::parse_avatar_color(&raw))
+            .transpose()?;
+        let kind_update = Self::parse_optional_avatar_kind(arguments, Some(&target_bot.name))?;
+
+        if tile_color.is_none() && kind_update.is_none() {
+            return Err(VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                "provide at least one of 'silhouette', 'species', or 'tileColor'",
+            ));
+        }
+
+        let mut next_avatar = target_bot.avatar.clone();
+        let mut geometry_summary = None;
+        if let Some(color) = tile_color {
+            next_avatar.tile_color = color;
+        }
+        if let Some((kind, validated)) = kind_update {
+            next_avatar.kind = kind;
+            if let Some(v) = validated {
+                geometry_summary = Some(serde_json::json!({
+                    "bounds": {
+                        "minX": (v.bounds.min_x * 100.0).round() / 100.0,
+                        "minY": (v.bounds.min_y * 100.0).round() / 100.0,
+                        "maxX": (v.bounds.max_x * 100.0).round() / 100.0,
+                        "maxY": (v.bounds.max_y * 100.0).round() / 100.0,
+                        "width": (v.bounds.width() * 100.0).round() / 100.0,
+                        "height": (v.bounds.height() * 100.0).round() / 100.0,
+                    },
+                    "netArea": (v.net_area * 10.0).round() / 10.0,
+                    "polygonCount": v.polygons.len(),
+                }));
+            }
+        }
+        next_avatar.revision = target_bot.avatar.revision.saturating_add(1);
+
+        let updated = bots.update_bot(vibex_core::UpdateBotRequest {
+            bot_id: target_bot.id.clone(),
+            name: None,
+            description: None,
+            avatar: Some(next_avatar),
+            reply_style: None,
+            soul: None,
+            default_runtime: None,
+            autonomy_preset: None,
+            execution_policy: None,
+            allowed_project_ids: None,
+            skill_project_ids: None,
+            memory_config: None,
+            look_around: None,
+        })?;
+
+        let mut response = serde_json::json!({
+            "botId": updated.id.as_str(),
+            "name": updated.name,
+            "avatar": updated.avatar,
+        });
+        if let Some(geometry) = geometry_summary
+            && let Some(map) = response.as_object_mut()
+        {
+            map.insert("geometry".to_string(), geometry);
+        }
+        Ok(response)
     }
 }
 
@@ -7390,5 +7722,57 @@ mod tests {
             }),
         };
         assert!(item_text(&item).is_none());
+    }
+
+    #[test]
+    fn bot_update_avatar_parses_and_validates_silhouettes() {
+        let valid = serde_json::json!({
+            "name": "Puffy Cloud",
+            "bodyPath": "M 22 72 C 12 72 10 56 18 46 C 18 30 34 20 50 22 C 66 20 82 30 82 46 C 90 56 88 72 78 72 Z",
+            "eyes": { "x": 50, "y": 48, "spacing": 18, "scale": 1.0 }
+        });
+        let (spec, validated) = VibexUseService::parse_silhouette_spec(&valid, None).unwrap();
+        assert_eq!(spec.id, "puffy-cloud");
+        assert_eq!(spec.name, "Puffy Cloud");
+        assert!(validated.net_area > 500.0);
+
+        // Also accepts nested body.path fallback
+        let nested = serde_json::json!({
+            "body": { "path": "M 20 20 L 80 20 L 80 80 L 20 80 Z" },
+            "eyes": { "x": 50, "y": 45, "spacing": 16 }
+        });
+        let (spec2, _) =
+            VibexUseService::parse_silhouette_spec(&nested, Some("Cube Buddy")).unwrap();
+        assert_eq!(spec2.id, "cube-buddy");
+        assert_eq!(spec2.eyes.scale, 1.0);
+
+        // Eyes outside the body produce an actionable retry error
+        let bad_eyes = serde_json::json!({
+            "bodyPath": "M 30 30 L 70 30 L 70 70 L 30 70 Z",
+            "eyes": { "x": 50, "y": 15, "spacing": 16 }
+        });
+        let err = VibexUseService::parse_silhouette_spec(&bad_eyes, None).unwrap_err();
+        assert!(err.to_string().contains("silhouette validation failed"));
+
+        // Markup in bodyPath is rejected
+        let markup = serde_json::json!({
+            "bodyPath": "<svg><path d='M 20 20 L 80 20 L 80 80 Z'/></svg>",
+            "eyes": { "x": 50, "y": 50, "spacing": 16 }
+        });
+        assert!(VibexUseService::parse_silhouette_spec(&markup, None).is_err());
+
+        // Mutually exclusive species + silhouette is rejected
+        let both = serde_json::json!({
+            "species": "fox",
+            "silhouette": valid
+        });
+        assert!(VibexUseService::parse_optional_avatar_kind(&both, None).is_err());
+
+        // Color palette includes rose
+        assert_eq!(
+            VibexUseService::parse_avatar_color("rose").unwrap(),
+            vibex_core::BotAvatarColor::Rose
+        );
+        assert!(VibexUseService::parse_avatar_color("neon-green").is_err());
     }
 }
