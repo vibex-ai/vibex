@@ -290,6 +290,13 @@ const RECONNECT_MAX_MS: u64 = 15_000;
 /// a dead link is found by a ping rather than by a request that mattered.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
+/// Shorter liveness-probe timeout used right after returning to the foreground.
+///
+/// Periodic idle heartbeats keep the transport's 45s budget so they never tear
+/// down a link behind a slow RPC, whereas an explicit resume probe checks
+/// whether a backgrounded TCP mapping silently died and must fail over fast.
+const RESUME_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+
 /// Coalescing window for bursty session-list refreshes triggered by projection
 /// invalidation or lag events.
 const REFRESH_COALESCE_DELAY: Duration = Duration::from_millis(200);
@@ -297,6 +304,143 @@ const REFRESH_COALESCE_DELAY: Duration = Duration::from_millis(200);
 /// Backoff before retrying a session-list refresh after a transient RPC timeout
 /// or concurrency limit on an otherwise open WebSocket.
 const REFRESH_TRANSIENT_RETRY_DELAY: Duration = Duration::from_secs(2);
+
+/// Whether a backend error leaves a mutation's outcome uncertain (the request
+/// may already have reached the desktop authority before the link dropped).
+fn is_unknown_mutation_error(error: &BackendError) -> bool {
+    matches!(
+        error.code.as_str(),
+        "remote_rpc_timeout" | "remote_rpc_result_unknown" | "remote_socket_write_failed"
+    )
+}
+
+/// Result of sending a message and optionally fetching the trailing timeline.
+///
+/// Keeps the send result separate from the follow-up timeline fetch so a
+/// network drop during refetch never treats a confirmed send as failed or
+/// puts the already-sent text back into the composer.
+enum SendAndRefetchOutcome {
+    /// The authority accepted the message; the follow-up timeline read may
+    /// still have failed if the app backgrounded right after send.
+    Sent {
+        timeline: BackendResult<TimelineFetchOutcome>,
+    },
+    /// The send RPC itself did not return a confirmed success.
+    SendFailed {
+        error: BackendError,
+        /// Present when the send ended with an unknown-result transport error
+        /// and can be reconciled against the authority after reconnect.
+        unknown_request: Option<(vibex_core::RequestId, String)>,
+    },
+}
+
+/// An in-flight message send whose RPC ended with an unknown outcome (e.g. the
+/// app backgrounded mid-flight). Kept off the composer until reconnect queries
+/// the authority so already-sent text is never restored into the input box.
+#[derive(Clone)]
+struct PendingUnknownSend {
+    request_id: vibex_core::RequestId,
+    session_id: String,
+    message_idempotency_key: String,
+    composer_snapshot: Option<(String, Vec<AttachmentItem>)>,
+    baseline_sequence: Option<i64>,
+    pending_token: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingSidebarSendKind {
+    Queued,
+    Scheduled,
+}
+
+/// A queued or scheduled send whose sidebar mutation ended with an unknown
+/// outcome. Reconciled against the refreshed sidebar snapshot after reconnect
+/// before deciding whether to restore the composer draft.
+#[derive(Clone)]
+struct PendingUnknownSidebarSend {
+    session_id: String,
+    text: String,
+    raw_draft: String,
+    raw_attachments: Vec<AttachmentItem>,
+    baseline_sequence: Option<i64>,
+    kind: PendingSidebarSendKind,
+}
+
+/// A new-session creation whose `create_session` RPC ended with an unknown
+/// outcome. Reconciled on reconnect against the authority's session list (or
+/// retried once with the same idempotency key) so switching away right after
+/// tapping Create does not drop the session or strand an empty session.
+#[derive(Clone)]
+struct PendingUnknownSessionCreate {
+    session_id: VibexSessionId,
+    request: CreateAgentSessionRequest,
+    idempotency_key: String,
+    draft: NewSessionDraft,
+    selection: SessionRuntimeSelection,
+    raw_new_prompt: String,
+    raw_new_attachments: Vec<AttachmentItem>,
+    pending_token: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubmissionReconcileDecision {
+    ConfirmedAccepted,
+    ConfirmedAbsent,
+    RetryLater,
+    FallbackTimelineCheck,
+}
+
+/// Classifies the authoritative `GetMessageSubmission` answer for an
+/// unknown-outcome send so the mobile client only restores the composer when
+/// the server confirms the message was not accepted.
+fn classify_submission_reconcile(
+    result: &BackendResult<vibex_core::MessageSubmissionState>,
+) -> SubmissionReconcileDecision {
+    match result {
+        Ok(state) => {
+            if state.user_message_timeline_item_id.is_some() {
+                return SubmissionReconcileDecision::ConfirmedAccepted;
+            }
+            match state.status {
+                vibex_core::MessageSubmissionStatus::Failed
+                | vibex_core::MessageSubmissionStatus::Cancelled => {
+                    SubmissionReconcileDecision::ConfirmedAbsent
+                }
+                vibex_core::MessageSubmissionStatus::AwaitingRuntime
+                | vibex_core::MessageSubmissionStatus::ReadyToDispatch
+                | vibex_core::MessageSubmissionStatus::AboutToPrompt
+                | vibex_core::MessageSubmissionStatus::Dispatched
+                | vibex_core::MessageSubmissionStatus::Completed
+                | vibex_core::MessageSubmissionStatus::AmbiguousPromptDispatch => {
+                    SubmissionReconcileDecision::ConfirmedAccepted
+                }
+            }
+        }
+        Err(error) => {
+            if error.code == "message_submission_not_found" {
+                SubmissionReconcileDecision::ConfirmedAbsent
+            } else if error.kind == BackendErrorKind::Offline || is_unknown_mutation_error(error) {
+                SubmissionReconcileDecision::RetryLater
+            } else {
+                SubmissionReconcileDecision::FallbackTimelineCheck
+            }
+        }
+    }
+}
+
+fn sidebar_snapshot_confirms_send(
+    snapshot: &RemoteSidebarOrganizationSnapshot,
+    entry: &PendingUnknownSidebarSend,
+) -> bool {
+    snapshot.queued_sends.iter().any(|send| {
+        send.session_id == entry.session_id
+            && send.text == entry.text
+            && match entry.kind {
+                PendingSidebarSendKind::Scheduled => send.scheduled_at_ms.is_some(),
+                PendingSidebarSendKind::Queued => true,
+            }
+    })
+}
 
 /// A user message the composer is replacing.
 #[derive(Clone, Debug)]
@@ -661,6 +805,12 @@ pub struct SessionService {
     voice_auto_send: Rc<Cell<bool>>,
     voice_cancelled: Rc<Cell<bool>>,
     voice_last_partial: Rc<RefCell<String>>,
+    /// In-flight mutations whose transport result was unknown (e.g. background
+    /// drop), reconciled against the desktop authority after reconnect.
+    pending_unknown_sends: Rc<RefCell<Vec<PendingUnknownSend>>>,
+    pending_unknown_sidebar_sends: Rc<RefCell<Vec<PendingUnknownSidebarSend>>>,
+    pending_unknown_session_creates: Rc<RefCell<Vec<PendingUnknownSessionCreate>>>,
+    reconciling_unknown: Rc<Cell<bool>>,
 }
 
 type ActivityDetailsCache = BTreeMap<String, (i64, Vec<ActivityDetail>)>;
@@ -997,6 +1147,10 @@ impl SessionService {
             voice_auto_send: Rc::new(Cell::new(false)),
             voice_cancelled: Rc::new(Cell::new(false)),
             voice_last_partial: Rc::new(RefCell::new(String::new())),
+            pending_unknown_sends: Rc::new(RefCell::new(Vec::new())),
+            pending_unknown_sidebar_sends: Rc::new(RefCell::new(Vec::new())),
+            pending_unknown_session_creates: Rc::new(RefCell::new(Vec::new())),
+            reconciling_unknown: Rc::new(Cell::new(false)),
         };
         Ok(service)
     }
@@ -2208,11 +2362,22 @@ impl SessionService {
                 }
             };
             let had_active = self.active.get_untracked();
-            if had_active.is_some() {
+            let is_reconnect = self.workspace_records.with_untracked(|w| !w.is_empty());
+            let mut kicked_active_reload = false;
+            if let Some(active) = had_active.as_deref() {
                 self.mark_caches_stale_after_reconnect();
+                if !self.has_pending_unknown_session_create(active)
+                    && let Ok(session_id) = VibexSessionId::parse(active)
+                {
+                    // Start catching up the open conversation in parallel with
+                    // the session/sidebar listing so the visible chat updates
+                    // as soon as the socket reconnects.
+                    self.reload(&session_id);
+                    kicked_active_reload = true;
+                }
             }
             let listed = {
-                let mut reload = std::pin::pin!(self.reload_sessions());
+                let mut reload = std::pin::pin!(self.reload_sessions_with_options(!is_reconnect));
                 loop {
                     tokio::select! {
                         listed = &mut reload => break Some(listed),
@@ -2258,10 +2423,16 @@ impl SessionService {
             if listed {
                 self.connection.set(ConnectionState::Online);
                 self.connection_error.set(None);
+                // Reconcile any messages or new-session creations whose RPC
+                // outcome became unknown when the app backgrounded or dropped.
+                self.reconcile_unknown_mutations();
                 // On reconnect, incrementally catch up the open session if it
-                // remained active across the disconnect.
-                if let Some(active) = had_active
+                // remained active across the disconnect and was not already
+                // queued above.
+                if !kicked_active_reload
+                    && let Some(active) = had_active
                     && self.active.get_untracked().as_deref() == Some(active.as_str())
+                    && !self.has_pending_unknown_session_create(&active)
                     && let Ok(session_id) = VibexSessionId::parse(active)
                 {
                     self.reload(&session_id);
@@ -2269,6 +2440,7 @@ impl SessionService {
             }
             let mut got_event = false;
             let mut force_disconnect = false;
+            let mut immediate_reconnect = false;
             let mut subscription = subscription;
             // A socket that goes quiet is not a socket that is gone: a carrier
             // NAT, a router, or a tunnel in between can drop the mapping while
@@ -2282,6 +2454,11 @@ impl SessionService {
                 Heartbeat,
                 Control,
             }
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum HeartbeatMode {
+                Periodic,
+                ResumeProbe,
+            }
             let mut heartbeat = timer(HEARTBEAT_INTERVAL);
             while self.alive.get() {
                 let next = if self.retry_now.get() || self.probe_now.get() {
@@ -2293,8 +2470,8 @@ impl SessionService {
                         () = self.connection_wake.notified() => ConnectionWake::Control,
                     }
                 };
-                let run_heartbeat = match next {
-                    ConnectionWake::Heartbeat => true,
+                let heartbeat_mode = match next {
+                    ConnectionWake::Heartbeat => Some(HeartbeatMode::Periodic),
                     ConnectionWake::Control => {
                         if !self.alive.get() {
                             break;
@@ -2303,7 +2480,9 @@ impl SessionService {
                             force_disconnect = true;
                             break;
                         }
-                        self.probe_now.replace(false)
+                        self.probe_now
+                            .replace(false)
+                            .then_some(HeartbeatMode::ResumeProbe)
                     }
                     ConnectionWake::Event(event) => match *event {
                         Ok(Some(event)) => {
@@ -2313,21 +2492,29 @@ impl SessionService {
                             if lost {
                                 break;
                             }
-                            false
+                            None
                         }
                         _ => break,
                     },
                 };
-                if !run_heartbeat {
+                let Some(heartbeat_mode) = heartbeat_mode else {
                     continue;
-                }
+                };
                 // Due a ping (either periodic or an immediate foreground resume
-                // probe). A pong that does not come back is a link that has
-                // gone; dropping the subscription makes the loop reconnect
-                // rather than wait for a request to fail.
+                // probe). Foreground resume probes use a tight budget so a
+                // silently dead TCP socket fails over in seconds instead of
+                // blocking behind the 45s periodic heartbeat timeout.
                 let web = self.web.clone();
-                let mut beat_task = crate::runtime::handle()
-                    .spawn(async move { web.transport().heartbeat().await });
+                let mut beat_task = crate::runtime::handle().spawn(async move {
+                    match heartbeat_mode {
+                        HeartbeatMode::Periodic => web.transport().heartbeat().await,
+                        HeartbeatMode::ResumeProbe => {
+                            web.transport()
+                                .heartbeat_with_timeout(RESUME_PROBE_TIMEOUT)
+                                .await
+                        }
+                    }
+                });
                 let beat = loop {
                     tokio::select! {
                         result = &mut beat_task => break Some(result),
@@ -2348,10 +2535,16 @@ impl SessionService {
                     }
                     Some(Ok(Err(error))) => {
                         log::warn!("heartbeat failed: {} ({})", error.code, error.message);
+                        if heartbeat_mode == HeartbeatMode::ResumeProbe {
+                            immediate_reconnect = true;
+                        }
                         break;
                     }
                     Some(Err(error)) => {
                         log::warn!("heartbeat task failed: {error}");
+                        if heartbeat_mode == HeartbeatMode::ResumeProbe {
+                            immediate_reconnect = true;
+                        }
                         break;
                     }
                     Some(Ok(Ok(()))) => {
@@ -2374,7 +2567,7 @@ impl SessionService {
                     .await;
             }
             self.connection.set(ConnectionState::Connecting);
-            if self.retry_now.get() {
+            if self.retry_now.get() || immediate_reconnect {
                 delay = RECONNECT_MIN_MS;
                 continue;
             }
@@ -2389,9 +2582,11 @@ impl SessionService {
         }
         // Cleanly close any lingering socket when this SessionService is shut
         // down (for example during re-pairing, route switch, or runtime switch).
+        // Going through `web.disconnect()` honors active `acquire_disconnect_guard`
+        // holders so in-flight create/send submissions finish before teardown.
         let web = self.web.clone();
         let _ = crate::runtime::handle()
-            .spawn(async move { web.transport().disconnect().await })
+            .spawn(async move { web.disconnect().await })
             .await;
     }
 
@@ -4729,10 +4924,21 @@ impl SessionService {
         self.schedule_open.set(false);
         let (raw_draft, raw_attachments) = self.clear_composer_for_send();
         let service = self.clone();
+        let web = self.web.clone();
         let session_id = active.clone();
+        let expected_text = text.clone();
+        let baseline_sequence = self
+            .model
+            .borrow()
+            .items
+            .iter()
+            .filter(|item| item.session_id.as_str() == active)
+            .map(|item| item.sequence)
+            .max();
         // Detach from the delay sheet's owner: closing the sheet immediately
         // disposes its scope and would cancel a task tied to it before polling.
         detach(async move {
+            let _disconnect_guard = web.acquire_disconnect_guard();
             let mutation = RemoteSidebarOrganizationMutation::EnqueueScheduledSend {
                 session_id: session_id.clone(),
                 text,
@@ -4750,8 +4956,22 @@ impl SessionService {
                 desired_runtime: None,
             };
             if let Err(error) = service.submit_sidebar(mutation, None).await {
-                service.restore_composer_after_failed_send(&active, raw_draft, raw_attachments);
-                service.fail(&error);
+                if !service.alive.get() {
+                    return;
+                }
+                if is_unknown_mutation_error(&error) {
+                    service.queue_unknown_sidebar_send(PendingUnknownSidebarSend {
+                        session_id: active,
+                        text: expected_text,
+                        raw_draft,
+                        raw_attachments,
+                        baseline_sequence,
+                        kind: PendingSidebarSendKind::Scheduled,
+                    });
+                } else {
+                    service.restore_composer_after_failed_send(&active, raw_draft, raw_attachments);
+                    service.fail(&error);
+                }
             }
         });
     }
@@ -4909,11 +5129,22 @@ impl SessionService {
     ) {
         let (raw_draft, raw_attachments) = self.clear_composer_for_send();
         let service = self.clone();
+        let web = self.web.clone();
+        let expected_text = text.clone();
+        let baseline_sequence = self
+            .model
+            .borrow()
+            .items
+            .iter()
+            .filter(|item| item.session_id.as_str() == session)
+            .map(|item| item.sequence)
+            .max();
         // Clearing the draft while a turn is running flips the composer's
         // `dynamic` button back from Send to Stop, disposing the Send button's
         // owner immediately after this handler returns. Detach the RPC so it
         // outlives that transient button branch.
         detach(async move {
+            let _disconnect_guard = web.acquire_disconnect_guard();
             let mutation = RemoteSidebarOrganizationMutation::EnqueueQueuedSend {
                 session_id: session.clone(),
                 text,
@@ -4930,8 +5161,26 @@ impl SessionService {
                 desired_runtime: None,
             };
             if let Err(error) = service.submit_sidebar(mutation, None).await {
-                service.restore_composer_after_failed_send(&session, raw_draft, raw_attachments);
-                service.fail(&error);
+                if !service.alive.get() {
+                    return;
+                }
+                if is_unknown_mutation_error(&error) {
+                    service.queue_unknown_sidebar_send(PendingUnknownSidebarSend {
+                        session_id: session,
+                        text: expected_text,
+                        raw_draft,
+                        raw_attachments,
+                        baseline_sequence,
+                        kind: PendingSidebarSendKind::Queued,
+                    });
+                } else {
+                    service.restore_composer_after_failed_send(
+                        &session,
+                        raw_draft,
+                        raw_attachments,
+                    );
+                    service.fail(&error);
+                }
             }
         });
     }
@@ -5055,6 +5304,25 @@ impl SessionService {
         from_composer: bool,
         selection_override: Option<SessionRuntimeSelection>,
     ) {
+        self.deliver_with_selection_and_fallback(
+            text,
+            attachments,
+            mentions,
+            from_composer,
+            selection_override,
+            None,
+        );
+    }
+
+    fn deliver_with_selection_and_fallback(
+        &self,
+        text: String,
+        attachments: Vec<AttachmentItem>,
+        mentions: Vec<VibexUseMention>,
+        from_composer: bool,
+        selection_override: Option<SessionRuntimeSelection>,
+        fallback_restore: Option<(String, Vec<AttachmentItem>)>,
+    ) {
         let Some(active) = self.active.get_untracked() else {
             return;
         };
@@ -5062,11 +5330,13 @@ impl SessionService {
             return;
         };
         self.clear_paused_turn_auto_continue(session_id.as_str());
-        let composer_snapshot = from_composer.then(|| self.clear_composer_for_send());
-        if !from_composer {
+        let composer_snapshot = if from_composer {
+            Some(self.clear_composer_for_send())
+        } else {
             self.armed_command.borrow_mut().take();
             self.armed_mentions.borrow_mut().clear();
-        }
+            fallback_restore
+        };
         self.sending.set(true);
         self.error.set(None);
         let (pending_token, baseline_sequence) = if from_composer {
@@ -5094,6 +5364,7 @@ impl SessionService {
             }
         };
         let service = self.clone();
+        let web = self.web.clone();
         let backend = self.backend.clone();
         let active_bot_id = self.bots.bot_for_session(session_id.as_str());
         let bot_backend = self.bots.bot_backend();
@@ -5101,6 +5372,7 @@ impl SessionService {
         // that closes the moment it hands its draft over: the message must
         // outlive both.
         detach(async move {
+            let _disconnect_guard = web.acquire_disconnect_guard();
             let sends = attachments
                 .iter()
                 .map(|item| MessageAttachment {
@@ -5144,16 +5416,35 @@ impl SessionService {
                 service.sending.set(false);
             }
             match result {
-                Ok(Ok(outcome)) => {
-                    // Apply the authoritative timeline BEFORE settling `pending_turn`
-                    // so `publish()` adopts the optimistic rows' render keys and keeps
-                    // the live working header steady until `SessionUpdated(Running)`
-                    // or an authoritative response arrives.
-                    service.apply_timeline_outcome(&session_id, outcome);
-                    if !service.has_authoritative_turn_after(session_id.as_str(), baseline_sequence)
-                    {
-                        service.finish_pending_turn(pending_token);
-                        service.publish();
+                Ok(SendAndRefetchOutcome::Sent { timeline }) => {
+                    // The authority already accepted the message — never restore
+                    // `composer_snapshot`, even if the trailing timeline refetch
+                    // failed because the app backgrounded right after send.
+                    match timeline {
+                        Ok(outcome) => {
+                            // Apply the authoritative timeline BEFORE settling `pending_turn`
+                            // so `publish()` adopts the optimistic rows' render keys and keeps
+                            // the live working header steady until `SessionUpdated(Running)`
+                            // or an authoritative response arrives.
+                            service.apply_timeline_outcome(&session_id, outcome);
+                            if !service.has_authoritative_turn_after(
+                                session_id.as_str(),
+                                baseline_sequence,
+                            ) {
+                                service.finish_pending_turn(pending_token);
+                                service.publish();
+                            }
+                        }
+                        Err(error) => {
+                            log::warn!(
+                                "post-send timeline refetch failed after confirmed send: {} ({})",
+                                error.code,
+                                error.message
+                            );
+                            if error.kind != BackendErrorKind::Offline {
+                                service.reload(&session_id);
+                            }
+                        }
                     }
                     if is_bot_session {
                         service
@@ -5164,7 +5455,27 @@ impl SessionService {
                         nsh_core::HapticNotification::Success,
                     ));
                 }
-                Ok(Err(error)) => {
+                Ok(SendAndRefetchOutcome::SendFailed {
+                    error,
+                    unknown_request,
+                }) => {
+                    if let Some((request_id, message_idempotency_key)) = unknown_request
+                        && !service
+                            .has_authoritative_turn_after(session_id.as_str(), baseline_sequence)
+                    {
+                        // The send may already have reached the desktop before
+                        // the link dropped. Keep the draft out of the composer
+                        // until reconnect reconciles the authoritative status.
+                        service.queue_unknown_send(PendingUnknownSend {
+                            request_id,
+                            session_id: session_id.as_str().to_owned(),
+                            message_idempotency_key,
+                            composer_snapshot,
+                            baseline_sequence,
+                            pending_token,
+                        });
+                        return;
+                    }
                     service.finish_pending_turn(pending_token);
                     if let Some((raw_draft, raw_attachments)) = composer_snapshot
                         && !service
@@ -9311,14 +9622,17 @@ impl SessionService {
         let raw_new_prompt = self.new_prompt.get_untracked();
         let raw_new_attachments = self.new_attachments.get_untracked();
         let session_id = VibexSessionId::new();
+        let idempotency_key = vibex_core::RequestId::new().into_string();
         let pending_token = self.begin_pending_turn(&session_id, &workspace, &draft, &selection);
         let service = self.clone();
+        let web = self.web.clone();
         let backend = self.backend.clone();
         let request_id = session_id.clone();
         // The sheet closes as soon as the session exists, so this task must
         // not be owned by it: it would be cancelled before it ever ran, and
         // the session would never be made at all.
         detach(async move {
+            let _disconnect_guard = web.acquire_disconnect_guard();
             let request = CreateAgentSessionRequest {
                 runtime: selection.clone(),
                 workspace_root: workspace.workspace.root_path.clone(),
@@ -9329,54 +9643,58 @@ impl SessionService {
                 defer_runtime_materialization: draft.command.is_none(),
                 tools: Default::default(),
             };
+            let request_for_rpc = request.clone();
+            let key_for_rpc = idempotency_key.clone();
             let result = crate::runtime::handle()
-                .spawn(async move { backend.create_session(MutationRequest::new(request)).await })
+                .spawn(async move {
+                    backend
+                        .create_session(
+                            MutationRequest::new(request_for_rpc).with_idempotency_key(key_for_rpc),
+                        )
+                        .await
+                })
                 .await;
+            if !service.alive.get() {
+                return;
+            }
             service.new_creating.set(false);
             service.refresh_new_busy();
             match result {
                 Ok(Ok(session)) => {
                     service.finish_new_session(session, draft, Some(selection));
                 }
+                Ok(Err(error)) if is_unknown_mutation_error(&error) => {
+                    // The create RPC may have reached the desktop before the
+                    // mobile socket suspended. Keep the optimistic session and
+                    // reconcile on reconnect instead of tearing down the turn.
+                    service.queue_unknown_session_create(PendingUnknownSessionCreate {
+                        session_id,
+                        request,
+                        idempotency_key,
+                        draft,
+                        selection,
+                        raw_new_prompt,
+                        raw_new_attachments,
+                        pending_token,
+                    });
+                }
                 Ok(Err(error)) => {
-                    // Nothing was made, so nothing may keep showing a turn the
-                    // runtime will never answer for.
-                    if let Some(token) = pending_token {
-                        service.finish_pending_turn(token);
-                    }
-                    service.clear_pending_created_session(session_id.as_str());
-                    if service.new_prompt.get_untracked().trim().is_empty()
-                        && !raw_new_prompt.trim().is_empty()
-                    {
-                        service.new_prompt.set(raw_new_prompt);
-                    }
-                    if service.new_attachments.get_untracked().is_empty()
-                        && !raw_new_attachments.is_empty()
-                    {
-                        service.new_attachments.set(raw_new_attachments);
-                    }
-                    service.publish();
-                    service.new_error.set(Some(error_text(&error)));
+                    service.rollback_failed_new_session(
+                        session_id.as_str(),
+                        pending_token,
+                        raw_new_prompt,
+                        raw_new_attachments,
+                        error_text(&error),
+                    );
                 }
                 Err(error) => {
-                    if let Some(token) = pending_token {
-                        service.finish_pending_turn(token);
-                    }
-                    service.clear_pending_created_session(session_id.as_str());
-                    if service.new_prompt.get_untracked().trim().is_empty()
-                        && !raw_new_prompt.trim().is_empty()
-                    {
-                        service.new_prompt.set(raw_new_prompt);
-                    }
-                    if service.new_attachments.get_untracked().is_empty()
-                        && !raw_new_attachments.is_empty()
-                    {
-                        service.new_attachments.set(raw_new_attachments);
-                    }
-                    service.publish();
-                    service.new_error.set(Some(
+                    service.rollback_failed_new_session(
+                        session_id.as_str(),
+                        pending_token,
+                        raw_new_prompt,
+                        raw_new_attachments,
                         format!("creating the session did not finish: {error}").into(),
-                    ));
+                    );
                 }
             }
         });
@@ -9478,6 +9796,483 @@ impl SessionService {
             drop(att_drafts);
             self.persist_drafts();
         }
+    }
+
+    fn rollback_failed_new_session(
+        &self,
+        session_id: &str,
+        pending_token: Option<u64>,
+        raw_new_prompt: String,
+        raw_new_attachments: Vec<AttachmentItem>,
+        message: SharedString,
+    ) {
+        // Nothing was made, so nothing may keep showing a turn the runtime will
+        // never answer for.
+        if let Some(token) = pending_token {
+            self.finish_pending_turn(token);
+        }
+        self.clear_pending_created_session(session_id);
+        if self.new_prompt.get_untracked().trim().is_empty() && !raw_new_prompt.trim().is_empty() {
+            self.new_prompt.set(raw_new_prompt);
+        }
+        if self.new_attachments.get_untracked().is_empty() && !raw_new_attachments.is_empty() {
+            self.new_attachments.set(raw_new_attachments);
+        }
+        self.publish();
+        self.new_error.set(Some(message));
+    }
+
+    fn has_pending_unknown_session_create(&self, session_id: &str) -> bool {
+        self.pending_unknown_session_creates
+            .borrow()
+            .iter()
+            .any(|entry| entry.session_id.as_str() == session_id)
+    }
+
+    fn has_matching_user_message_after(
+        &self,
+        session_id: &str,
+        baseline_sequence: Option<i64>,
+        expected_text: &str,
+    ) -> bool {
+        self.model.borrow().items.iter().any(|item| {
+            item.session_id.as_str() == session_id
+                && baseline_sequence.is_none_or(|baseline| item.sequence > baseline)
+                && matches!(
+                    &item.payload,
+                    TimelinePayload::UserMessage(message) if message.text == expected_text
+                )
+        })
+    }
+
+    fn queue_unknown_send(&self, entry: PendingUnknownSend) {
+        self.pending_unknown_sends.borrow_mut().push(entry);
+        if self.connection.get_untracked() == ConnectionState::Online {
+            self.reconcile_unknown_mutations();
+        }
+    }
+
+    fn queue_unknown_sidebar_send(&self, entry: PendingUnknownSidebarSend) {
+        self.pending_unknown_sidebar_sends.borrow_mut().push(entry);
+        if self.connection.get_untracked() == ConnectionState::Online {
+            self.reconcile_unknown_mutations();
+        }
+    }
+
+    fn queue_unknown_session_create(&self, entry: PendingUnknownSessionCreate) {
+        self.pending_unknown_session_creates
+            .borrow_mut()
+            .push(entry);
+        if self.connection.get_untracked() == ConnectionState::Online {
+            self.reconcile_unknown_mutations();
+        }
+    }
+
+    fn reconcile_unknown_mutations(&self) {
+        if self.pending_unknown_session_creates.borrow().is_empty()
+            && self.pending_unknown_sends.borrow().is_empty()
+            && self.pending_unknown_sidebar_sends.borrow().is_empty()
+        {
+            return;
+        }
+        if self.reconciling_unknown.replace(true) {
+            return;
+        }
+        let service = self.clone();
+        detach(async move {
+            loop {
+                let hit_offline = service.run_unknown_mutation_reconciliation().await;
+                if !service.alive.get() {
+                    break;
+                }
+                if hit_offline || service.connection.get_untracked() != ConnectionState::Online {
+                    break;
+                }
+                let has_more = !service.pending_unknown_session_creates.borrow().is_empty()
+                    || !service.pending_unknown_sends.borrow().is_empty()
+                    || !service.pending_unknown_sidebar_sends.borrow().is_empty();
+                if !has_more {
+                    break;
+                }
+            }
+            service.reconciling_unknown.set(false);
+        });
+    }
+
+    /// Reconciles one pass of queued unknown-outcome mutations against the
+    /// desktop authority. Returns `true` if any query hit an offline/unknown
+    /// transport error and remaining items should wait for the next reconnect.
+    async fn run_unknown_mutation_reconciliation(&self) -> bool {
+        let mut hit_offline = false;
+
+        // 1. Reconcile unknown new-session creations first so any follow-up
+        //    initial prompt gets handed off cleanly.
+        let creates = std::mem::take(&mut *self.pending_unknown_session_creates.borrow_mut());
+        let mut deferred_creates = Vec::new();
+        for entry in creates {
+            if !self.alive.get() {
+                deferred_creates.push(entry);
+                hit_offline = true;
+                continue;
+            }
+            if hit_offline {
+                deferred_creates.push(entry);
+                continue;
+            }
+            let existing = self.session_records.with_untracked(|sessions| {
+                sessions
+                    .iter()
+                    .find(|session| session.id == entry.session_id)
+                    .cloned()
+            });
+            if let Some(session) = existing {
+                self.finish_new_session(session, entry.draft, Some(entry.selection));
+                continue;
+            }
+            let backend = self.backend.clone();
+            let lookup_id = entry.session_id.clone();
+            let opened = crate::runtime::handle()
+                .spawn(async move { backend.open_session(lookup_id).await })
+                .await;
+            if !self.alive.get() {
+                deferred_creates.push(entry);
+                hit_offline = true;
+                continue;
+            }
+            match opened {
+                Ok(Ok(session)) => {
+                    self.finish_new_session(session, entry.draft, Some(entry.selection));
+                    continue;
+                }
+                Ok(Err(error))
+                    if error.kind == BackendErrorKind::Offline
+                        || is_unknown_mutation_error(&error) =>
+                {
+                    deferred_creates.push(entry);
+                    hit_offline = true;
+                    continue;
+                }
+                _ => {}
+            }
+            // The session does not exist on the desktop yet: retry create once
+            // with the same idempotency key so switching away right after
+            // tapping Create still completes cleanly.
+            let backend = self.backend.clone();
+            let web = self.web.clone();
+            let request = entry.request.clone();
+            let key = entry.idempotency_key.clone();
+            let retried = crate::runtime::handle()
+                .spawn(async move {
+                    let _disconnect_guard = web.acquire_disconnect_guard();
+                    backend
+                        .create_session(MutationRequest::new(request).with_idempotency_key(key))
+                        .await
+                })
+                .await;
+            if !self.alive.get() {
+                deferred_creates.push(entry);
+                hit_offline = true;
+                continue;
+            }
+            match retried {
+                Ok(Ok(session)) => {
+                    self.finish_new_session(session, entry.draft, Some(entry.selection));
+                }
+                Ok(Err(error))
+                    if error.kind == BackendErrorKind::Offline
+                        || is_unknown_mutation_error(&error) =>
+                {
+                    deferred_creates.push(entry);
+                    hit_offline = true;
+                }
+                Ok(Err(error)) => {
+                    self.rollback_failed_new_session(
+                        entry.session_id.as_str(),
+                        entry.pending_token,
+                        entry.raw_new_prompt,
+                        entry.raw_new_attachments,
+                        error_text(&error),
+                    );
+                }
+                Err(error) => {
+                    self.rollback_failed_new_session(
+                        entry.session_id.as_str(),
+                        entry.pending_token,
+                        entry.raw_new_prompt,
+                        entry.raw_new_attachments,
+                        format!("creating the session did not finish: {error}").into(),
+                    );
+                }
+            }
+        }
+        if !deferred_creates.is_empty() {
+            let mut queue = self.pending_unknown_session_creates.borrow_mut();
+            deferred_creates.append(&mut *queue);
+            *queue = deferred_creates;
+        }
+
+        // 2. Reconcile unknown message sends before ever restoring a composer
+        //    draft, so already-delivered messages never reappear in the input.
+        let sends = std::mem::take(&mut *self.pending_unknown_sends.borrow_mut());
+        let mut deferred_sends = Vec::new();
+        for entry in sends {
+            if !self.alive.get() {
+                deferred_sends.push(entry);
+                hit_offline = true;
+                continue;
+            }
+            if hit_offline {
+                deferred_sends.push(entry);
+                continue;
+            }
+            if self.has_authoritative_turn_after(&entry.session_id, entry.baseline_sequence) {
+                continue;
+            }
+            let Ok(session_id) = VibexSessionId::parse(entry.session_id.clone()) else {
+                continue;
+            };
+            let web = self.web.clone();
+            let backend = self.backend.clone();
+            let request_id = entry.request_id.clone();
+            let query_session_id = session_id.clone();
+            let message_key = entry.message_idempotency_key.clone();
+            let query_result = crate::runtime::handle()
+                .spawn(async move {
+                    match web.resolve_unknown_mutation(&request_id).await {
+                        Err(error) if error.code == "remote_mutation_result_query_unavailable" => {
+                            backend
+                                .agent_message_submission(vibex_core::GetMessageSubmissionRequest {
+                                    session_id: query_session_id,
+                                    message_idempotency_key: message_key,
+                                })
+                                .await
+                        }
+                        other => other,
+                    }
+                })
+                .await;
+            if !self.alive.get() {
+                deferred_sends.push(entry);
+                hit_offline = true;
+                continue;
+            }
+            let decision = match query_result {
+                Ok(result) => classify_submission_reconcile(&result),
+                Err(_) => SubmissionReconcileDecision::RetryLater,
+            };
+            match decision {
+                SubmissionReconcileDecision::ConfirmedAccepted => {
+                    if self.active.get_untracked().as_deref() == Some(entry.session_id.as_str()) {
+                        self.reload(&session_id);
+                    }
+                }
+                SubmissionReconcileDecision::ConfirmedAbsent => {
+                    self.finish_pending_turn(entry.pending_token);
+                    if let Some((raw_draft, raw_attachments)) = entry.composer_snapshot
+                        && !self.has_authoritative_turn_after(
+                            &entry.session_id,
+                            entry.baseline_sequence,
+                        )
+                    {
+                        self.restore_composer_after_failed_send(
+                            &entry.session_id,
+                            raw_draft,
+                            raw_attachments,
+                        );
+                    }
+                    self.publish();
+                }
+                SubmissionReconcileDecision::RetryLater => {
+                    deferred_sends.push(entry);
+                    hit_offline = true;
+                }
+                SubmissionReconcileDecision::FallbackTimelineCheck => {
+                    let backend = self.backend.clone();
+                    let fetch_session_id = session_id.clone();
+                    let resume =
+                        entry
+                            .baseline_sequence
+                            .filter(|seq| *seq > 0)
+                            .map(|after_sequence| MobileTimelineResume {
+                                after_sequence,
+                                verify_first: None,
+                                max_items: MOBILE_TIMELINE_DELTA_MAX_ITEMS,
+                            });
+                    let fetched = crate::runtime::handle()
+                        .spawn(fetch_timeline_incremental_or_full(
+                            backend,
+                            fetch_session_id,
+                            resume,
+                        ))
+                        .await;
+                    if !self.alive.get() {
+                        deferred_sends.push(entry);
+                        hit_offline = true;
+                        continue;
+                    }
+                    match fetched {
+                        Ok(Ok(outcome)) => {
+                            let has_new_turn = timeline_outcome_has_turn_after(
+                                &outcome,
+                                &entry.session_id,
+                                entry.baseline_sequence,
+                            );
+                            if self.active.get_untracked().as_deref()
+                                == Some(entry.session_id.as_str())
+                            {
+                                self.apply_timeline_outcome(&session_id, outcome);
+                            }
+                            if !has_new_turn
+                                && !self.has_authoritative_turn_after(
+                                    &entry.session_id,
+                                    entry.baseline_sequence,
+                                )
+                            {
+                                self.finish_pending_turn(entry.pending_token);
+                                if let Some((raw_draft, raw_attachments)) = entry.composer_snapshot
+                                {
+                                    self.restore_composer_after_failed_send(
+                                        &entry.session_id,
+                                        raw_draft,
+                                        raw_attachments,
+                                    );
+                                }
+                                self.publish();
+                            }
+                        }
+                        Ok(Err(error))
+                            if error.kind == BackendErrorKind::Offline
+                                || is_unknown_mutation_error(&error) =>
+                        {
+                            deferred_sends.push(entry);
+                            hit_offline = true;
+                        }
+                        _ => {
+                            deferred_sends.push(entry);
+                            hit_offline = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !deferred_sends.is_empty() {
+            let mut queue = self.pending_unknown_sends.borrow_mut();
+            deferred_sends.append(&mut *queue);
+            *queue = deferred_sends;
+        }
+
+        // 3. Reconcile unknown queued/scheduled sidebar sends against a fresh
+        //    sidebar snapshot (and timeline if already dispatched).
+        let sidebar_sends = std::mem::take(&mut *self.pending_unknown_sidebar_sends.borrow_mut());
+        if !sidebar_sends.is_empty() {
+            let mut deferred_sidebar = Vec::new();
+            if hit_offline {
+                deferred_sidebar = sidebar_sends;
+            } else {
+                match self.reload_sidebar().await {
+                    Ok(()) => {
+                        for entry in sidebar_sends {
+                            if !self.alive.get() || hit_offline {
+                                deferred_sidebar.push(entry);
+                                hit_offline = true;
+                                continue;
+                            }
+                            if sidebar_snapshot_confirms_send(
+                                &self.sidebar_snapshot.borrow(),
+                                &entry,
+                            ) {
+                                continue;
+                            }
+                            if self.has_matching_user_message_after(
+                                &entry.session_id,
+                                entry.baseline_sequence,
+                                &entry.text,
+                            ) {
+                                continue;
+                            }
+                            // The queued/scheduled message may have been accepted
+                            // and already dispatched into the session timeline
+                            // while the app was backgrounded. Check the fresh
+                            // timeline before restoring the draft.
+                            if let Ok(session_id) = VibexSessionId::parse(entry.session_id.clone())
+                            {
+                                let backend = self.backend.clone();
+                                let fetch_session_id = session_id.clone();
+                                let resume = entry.baseline_sequence.filter(|seq| *seq > 0).map(
+                                    |after_sequence| MobileTimelineResume {
+                                        after_sequence,
+                                        verify_first: None,
+                                        max_items: MOBILE_TIMELINE_DELTA_MAX_ITEMS,
+                                    },
+                                );
+                                let fetched = crate::runtime::handle()
+                                    .spawn(fetch_timeline_incremental_or_full(
+                                        backend,
+                                        fetch_session_id,
+                                        resume,
+                                    ))
+                                    .await;
+                                if !self.alive.get() {
+                                    deferred_sidebar.push(entry);
+                                    hit_offline = true;
+                                    continue;
+                                }
+                                match fetched {
+                                    Ok(Ok(outcome)) => {
+                                        let dispatched = timeline_outcome_has_user_message_after(
+                                            &outcome,
+                                            &entry.session_id,
+                                            entry.baseline_sequence,
+                                            &entry.text,
+                                        );
+                                        if self.active.get_untracked().as_deref()
+                                            == Some(entry.session_id.as_str())
+                                        {
+                                            self.apply_timeline_outcome(&session_id, outcome);
+                                        }
+                                        if dispatched {
+                                            continue;
+                                        }
+                                    }
+                                    Ok(Err(error))
+                                        if error.kind == BackendErrorKind::Offline
+                                            || is_unknown_mutation_error(&error) =>
+                                    {
+                                        deferred_sidebar.push(entry);
+                                        hit_offline = true;
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            self.restore_composer_after_failed_send(
+                                &entry.session_id,
+                                entry.raw_draft,
+                                entry.raw_attachments,
+                            );
+                        }
+                    }
+                    Err(error)
+                        if error.kind == BackendErrorKind::Offline
+                            || is_unknown_mutation_error(&error) =>
+                    {
+                        deferred_sidebar = sidebar_sends;
+                        hit_offline = true;
+                    }
+                    Err(_) => {
+                        deferred_sidebar = sidebar_sends;
+                        hit_offline = true;
+                    }
+                }
+            }
+            if !deferred_sidebar.is_empty() {
+                let mut queue = self.pending_unknown_sidebar_sends.borrow_mut();
+                deferred_sidebar.append(&mut *queue);
+                *queue = deferred_sidebar;
+            }
+        }
+
+        hit_offline
     }
 
     /// Appends an optimistic pending turn to an existing session immediately on
@@ -9788,12 +10583,14 @@ impl SessionService {
         if let Some(command) = draft.command {
             self.execute_command(command, draft.text, draft.attachments, false);
         } else if !draft.text.is_empty() || !draft.attachments.is_empty() {
-            self.deliver_with_selection(
+            let fallback = Some((draft.text.clone(), draft.attachments.clone()));
+            self.deliver_with_selection_and_fallback(
                 draft.text,
                 draft.attachments,
                 draft.mentions,
                 false,
                 selection,
+                fallback,
             );
         }
     }
@@ -13532,26 +14329,38 @@ async fn send_and_refetch(
     mentions: Vec<VibexUseMention>,
     cached_selection: Option<SessionRuntimeSelection>,
     after_sequence: Option<i64>,
-) -> BackendResult<TimelineFetchOutcome> {
+) -> SendAndRefetchOutcome {
     // Reuse the session's cached desired selection when held to avoid an extra
     // round-trip before every prompt.
     let selection = match cached_selection {
         Some(selection) => selection,
-        None => backend.runtime_selection(session_id.clone()).await?.desired,
+        None => match backend.runtime_selection(session_id.clone()).await {
+            Ok(state) => state.desired,
+            Err(error) => {
+                return SendAndRefetchOutcome::SendFailed {
+                    error,
+                    unknown_request: None,
+                };
+            }
+        },
     };
     // Send through `send_message_with_mentions` so `@Agent` and `@session`
     // mentions carry their authority-constructed routing notes and read grants;
     // when `mentions` is empty on a backend without team support, the trait's
     // default implementation falls back to `send_message`.
-    backend
-        .send_message_with_mentions(MutationRequest::new(build_human_message_request(
-            session_id.clone(),
-            selection,
-            text,
-            attachments,
-            mentions,
-        )))
-        .await?;
+    let payload =
+        build_human_message_request(session_id.clone(), selection, text, attachments, mentions);
+    let message_idempotency_key = payload.message.message_idempotency_key.clone();
+    let mutation = MutationRequest::new(payload);
+    let request_id = mutation.request_id.clone();
+    if let Err(error) = backend.send_message_with_mentions(mutation).await {
+        let unknown_request =
+            is_unknown_mutation_error(&error).then_some((request_id, message_idempotency_key));
+        return SendAndRefetchOutcome::SendFailed {
+            error,
+            unknown_request,
+        };
+    }
     let resume = after_sequence
         .filter(|seq| *seq > 0)
         .map(|after_sequence| MobileTimelineResume {
@@ -13559,7 +14368,8 @@ async fn send_and_refetch(
             verify_first: None,
             max_items: MOBILE_TIMELINE_DELTA_MAX_ITEMS,
         });
-    fetch_timeline_incremental_or_full(backend, session_id, resume).await
+    let timeline = fetch_timeline_incremental_or_full(backend, session_id, resume).await;
+    SendAndRefetchOutcome::Sent { timeline }
 }
 
 async fn send_bot_and_refetch(
@@ -13571,8 +14381,8 @@ async fn send_bot_and_refetch(
     attachments: Vec<MessageAttachment>,
     cached_selection: Option<SessionRuntimeSelection>,
     after_sequence: Option<i64>,
-) -> BackendResult<TimelineFetchOutcome> {
-    bot_backend
+) -> SendAndRefetchOutcome {
+    if let Err(error) = bot_backend
         .send_bot_message(SendBotMessageRequest {
             bot_id,
             session_id: Some(session_id.clone()),
@@ -13581,7 +14391,13 @@ async fn send_bot_and_refetch(
             desired_runtime: cached_selection,
             sender_label: Some("Owner (Mobile)".to_owned()),
         })
-        .await?;
+        .await
+    {
+        return SendAndRefetchOutcome::SendFailed {
+            error,
+            unknown_request: None,
+        };
+    }
     let resume = after_sequence
         .filter(|seq| *seq > 0)
         .map(|after_sequence| MobileTimelineResume {
@@ -13589,7 +14405,43 @@ async fn send_bot_and_refetch(
             verify_first: None,
             max_items: MOBILE_TIMELINE_DELTA_MAX_ITEMS,
         });
-    fetch_timeline_incremental_or_full(backend, session_id, resume).await
+    let timeline = fetch_timeline_incremental_or_full(backend, session_id, resume).await;
+    SendAndRefetchOutcome::Sent { timeline }
+}
+
+fn timeline_outcome_items(outcome: &TimelineFetchOutcome) -> &[vibex_core::TimelineItem] {
+    match outcome {
+        TimelineFetchOutcome::Full(page) => &page.items,
+        TimelineFetchOutcome::Delta { items, .. } => items,
+    }
+}
+
+fn timeline_outcome_has_turn_after(
+    outcome: &TimelineFetchOutcome,
+    session_id: &str,
+    baseline_sequence: Option<i64>,
+) -> bool {
+    timeline_outcome_items(outcome).iter().any(|item| {
+        is_authoritative_turn_item(item)
+            && item.session_id.as_str() == session_id
+            && baseline_sequence.is_none_or(|baseline| item.sequence > baseline)
+    })
+}
+
+fn timeline_outcome_has_user_message_after(
+    outcome: &TimelineFetchOutcome,
+    session_id: &str,
+    baseline_sequence: Option<i64>,
+    expected_text: &str,
+) -> bool {
+    timeline_outcome_items(outcome).iter().any(|item| {
+        item.session_id.as_str() == session_id
+            && baseline_sequence.is_none_or(|baseline| item.sequence > baseline)
+            && matches!(
+                &item.payload,
+                TimelinePayload::UserMessage(message) if message.text == expected_text
+            )
+    })
 }
 
 fn build_send_agent_message_request(
@@ -13866,6 +14718,7 @@ impl PaletteScope {
     }
 }
 
+#[derive(Clone)]
 struct NewSessionDraft {
     title: Option<String>,
     text: String,
@@ -20721,5 +21574,1010 @@ mod terminal_lifecycle_tests {
         let mut app =
             Headless::start(EngineConfig::new(Root::of::<CapsuleOpenSessionView>())).unwrap();
         app.wait_for("capsule-open-session-ok").unwrap();
+    }
+}
+
+#[cfg(test)]
+mod background_send_reconciliation_tests {
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use nsh_core::prelude::*;
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+    use vibex_backend::{
+        AgentBackend, BackendError, BackendEvent, BackendFuture, BackendResult, MutationRequest,
+        SidebarBackend, WorkspaceSummary,
+    };
+    use vibex_core::{
+        AgentId, AgentSession, AgentSessionRuntimeSelectionState, AgentSessionState,
+        ContinueAgentTurnRequest, CreateAgentSessionRequest, DeviceId, FetchTimelineRequest,
+        GetMessageSubmissionRequest, MessageSubmissionId, MessageSubmissionState,
+        MessageSubmissionStatus, ProjectId, ProjectRecord, RemoteAuthProof, RemoteClientType,
+        RemoteQueuedSend, RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationSnapshot,
+        RenameAgentSessionRequest, ResolveElicitationRequest, ResolvePermissionRequest,
+        SendAgentMessageRequest, SessionRuntimeOptionCatalog, SessionRuntimeSelection,
+        SetDesiredAgentSessionRuntimeRequest, TimelineItem, TimelineItemId, TimelinePage,
+        VibexSessionId, WorkspaceId, WorkspaceMode, WorkspaceRecord,
+    };
+    use vibex_mobile_pairing::{
+        MOBILE_CREDENTIAL_SCHEMA_VERSION, MobileCredentialBundle, MobileRemoteRouteBundle,
+    };
+    use vibex_remote_client::{ClientDeviceIdentity, RemoteCredentialRecord};
+
+    use super::{
+        ConnectionState, PendingSidebarSendKind, PendingUnknownSidebarSend, SessionService,
+        SessionState, SessionSummary, SubmissionReconcileDecision, classify_submission_reconcile,
+        sidebar_snapshot_confirms_send,
+    };
+
+    struct PendingEventsSubscription;
+
+    impl vibex_backend::BackendEventSubscription for PendingEventsSubscription {
+        fn next(&mut self) -> BackendFuture<'_, Option<BackendEvent>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    fn test_bundle() -> MobileCredentialBundle {
+        let device_id = DeviceId::new();
+        let identity = ClientDeviceIdentity::generate(device_id.clone()).unwrap();
+        let server = ClientDeviceIdentity::generate(DeviceId::new()).unwrap();
+        MobileCredentialBundle {
+            schema_version: MOBILE_CREDENTIAL_SCHEMA_VERSION.to_owned(),
+            record: RemoteCredentialRecord {
+                server_url: "https://desktop.example".to_owned(),
+                auth: RemoteAuthProof {
+                    device_id,
+                    auth_token: "grant".to_owned(),
+                },
+                device_identity_public_key: identity.public_key_base64(),
+                server_identity_public_key: Some(server.public_key_base64()),
+            },
+            identity_private_key: identity.private_key_base64(),
+            expected_server_id: "server-test".to_owned(),
+            client_type: RemoteClientType::Mobile,
+            allow_insecure_local_dev: false,
+            display_name: Some("Test Studio".to_owned()),
+            route: Some(MobileRemoteRouteBundle {
+                local_network: None,
+                direct_candidates: vec!["https://desktop.example".to_owned()],
+                relay: None,
+            }),
+        }
+    }
+
+    fn test_selection() -> SessionRuntimeSelection {
+        SessionRuntimeSelection {
+            agent_id: AgentId::parse("codex").unwrap(),
+            auth_source: vibex_core::RuntimeAuthSource::ProviderProfile {
+                provider_profile_id: vibex_core::ProviderProfileId::new(),
+            },
+            model: vibex_core::RuntimeModelSelection::Explicit {
+                model_id: "gpt-5.4".to_owned(),
+            },
+            reasoning_effort: None,
+            mode_id: None,
+            config_values: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn empty_timeline_page(session_id: VibexSessionId) -> TimelinePage {
+        TimelinePage {
+            session_id,
+            items: Vec::new(),
+            start_sequence: None,
+            end_sequence: None,
+            has_older: false,
+            has_newer: false,
+            starts_at_turn_start: true,
+            leading_turn_start: None,
+            omitted: None,
+        }
+    }
+
+    fn make_session(
+        id: VibexSessionId,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+    ) -> AgentSession {
+        AgentSession {
+            id,
+            project_id,
+            workspace_id,
+            agent_id: AgentId::parse("codex").unwrap(),
+            title: "Test Session".to_owned(),
+            state: AgentSessionState::Idle,
+            safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+            workspace_root: "/work".to_owned(),
+            workspace_mode: WorkspaceMode::CurrentCheckout,
+            created_at_ms: 1_000,
+            updated_at_ms: 2_000,
+            last_message_at_ms: 2_000,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: Default::default(),
+            terminal: None,
+        }
+    }
+
+    fn make_submission(
+        session_id: &VibexSessionId,
+        status: MessageSubmissionStatus,
+        timeline_item_id: Option<TimelineItemId>,
+    ) -> MessageSubmissionState {
+        MessageSubmissionState {
+            submission_id: MessageSubmissionId::new(),
+            session_id: session_id.clone(),
+            message_idempotency_key: "key-1".to_owned(),
+            submission_sequence: 1,
+            desired_runtime: test_selection(),
+            required_switch_id: None,
+            status,
+            user_message_timeline_item_id: timeline_item_id,
+            error_code: None,
+            error_detail_redacted: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            dispatched_at_ms: None,
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeReconcileAgentState {
+        send_results: Vec<BackendResult<Vec<TimelineItem>>>,
+        sent_texts: Vec<String>,
+        fetch_results: Vec<BackendResult<TimelinePage>>,
+        submission_results: Vec<BackendResult<MessageSubmissionState>>,
+        create_results: Vec<BackendResult<AgentSession>>,
+        create_keys: Vec<Option<String>>,
+        open_results: Vec<BackendResult<AgentSession>>,
+    }
+
+    #[derive(Clone)]
+    struct FakeReconcileAgentBackend {
+        state: Arc<Mutex<FakeReconcileAgentState>>,
+    }
+
+    impl FakeReconcileAgentBackend {
+        fn new(state: FakeReconcileAgentState) -> Self {
+            Self {
+                state: Arc::new(Mutex::new(state)),
+            }
+        }
+    }
+
+    impl AgentBackend for FakeReconcileAgentBackend {
+        fn subscribe(&self) -> BackendResult<Box<dyn vibex_backend::BackendEventSubscription>> {
+            Ok(Box::new(PendingEventsSubscription))
+        }
+
+        fn list_sessions(&self, _include_archived: bool) -> BackendFuture<'_, Vec<AgentSession>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn open_session(&self, session_id: VibexSessionId) -> BackendFuture<'_, AgentSession> {
+            let state = self.state.clone();
+            Box::pin(async move {
+                let mut guard = state.lock().unwrap();
+                if !guard.open_results.is_empty() {
+                    match guard.open_results.remove(0) {
+                        Ok(mut session) => {
+                            session.id = session_id;
+                            Ok(session)
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    Err(BackendError::failed("session_not_found", "not found"))
+                }
+            })
+        }
+
+        fn create_session(
+            &self,
+            request: MutationRequest<CreateAgentSessionRequest>,
+        ) -> BackendFuture<'_, AgentSession> {
+            let state = self.state.clone();
+            Box::pin(async move {
+                let mut guard = state.lock().unwrap();
+                guard.create_keys.push(request.idempotency_key.clone());
+                if !guard.create_results.is_empty() {
+                    let result = guard.create_results.remove(0);
+                    match result {
+                        Ok(mut session) => {
+                            if let Some(id) = request.payload.session_id {
+                                session.id = id;
+                            }
+                            Ok(session)
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    Err(BackendError::failed(
+                        "unexpected_create",
+                        "no scripted create",
+                    ))
+                }
+            })
+        }
+
+        fn fetch_timeline(&self, request: FetchTimelineRequest) -> BackendFuture<'_, TimelinePage> {
+            let state = self.state.clone();
+            Box::pin(async move {
+                let mut guard = state.lock().unwrap();
+                if !guard.fetch_results.is_empty() {
+                    guard.fetch_results.remove(0)
+                } else {
+                    Ok(empty_timeline_page(request.session_id))
+                }
+            })
+        }
+
+        fn send_message(
+            &self,
+            request: MutationRequest<SendAgentMessageRequest>,
+        ) -> BackendFuture<'_, Vec<TimelineItem>> {
+            let state = self.state.clone();
+            Box::pin(async move {
+                let mut guard = state.lock().unwrap();
+                guard.sent_texts.push(request.payload.text.clone());
+                if !guard.send_results.is_empty() {
+                    guard.send_results.remove(0)
+                } else {
+                    Ok(Vec::new())
+                }
+            })
+        }
+
+        fn agent_message_submission(
+            &self,
+            _request: GetMessageSubmissionRequest,
+        ) -> BackendFuture<'_, MessageSubmissionState> {
+            let state = self.state.clone();
+            Box::pin(async move {
+                let mut guard = state.lock().unwrap();
+                if !guard.submission_results.is_empty() {
+                    guard.submission_results.remove(0)
+                } else {
+                    Err(BackendError::failed(
+                        "message_submission_not_found",
+                        "not found",
+                    ))
+                }
+            })
+        }
+
+        fn continue_turn(
+            &self,
+            _request: MutationRequest<ContinueAgentTurnRequest>,
+        ) -> BackendFuture<'_, Vec<TimelineItem>> {
+            Box::pin(async { Err(BackendError::unsupported("unsupported", "unused")) })
+        }
+
+        fn interrupt(&self, _request: MutationRequest<VibexSessionId>) -> BackendFuture<'_, bool> {
+            Box::pin(async { Ok(false) })
+        }
+
+        fn resolve_permission(
+            &self,
+            _request: MutationRequest<ResolvePermissionRequest>,
+        ) -> BackendFuture<'_, TimelineItem> {
+            Box::pin(async { Err(BackendError::unsupported("unsupported", "unused")) })
+        }
+
+        fn resolve_elicitation(
+            &self,
+            _request: MutationRequest<ResolveElicitationRequest>,
+        ) -> BackendFuture<'_, TimelineItem> {
+            Box::pin(async { Err(BackendError::unsupported("unsupported", "unused")) })
+        }
+
+        fn replace_user_message(
+            &self,
+            _request: MutationRequest<vibex_core::ReplaceUserMessagePayload>,
+        ) -> BackendFuture<'_, Vec<TimelineItem>> {
+            Box::pin(async { Err(BackendError::unsupported("unsupported", "unused")) })
+        }
+
+        fn rename_session(
+            &self,
+            _request: MutationRequest<RenameAgentSessionRequest>,
+        ) -> BackendFuture<'_, AgentSession> {
+            Box::pin(async { Err(BackendError::unsupported("unsupported", "unused")) })
+        }
+
+        fn archive_session(
+            &self,
+            _request: MutationRequest<VibexSessionId>,
+        ) -> BackendFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn unarchive_session(
+            &self,
+            _request: MutationRequest<VibexSessionId>,
+        ) -> BackendFuture<'_, AgentSession> {
+            Box::pin(async { Err(BackendError::unsupported("unsupported", "unused")) })
+        }
+
+        fn delete_session(
+            &self,
+            _request: MutationRequest<VibexSessionId>,
+        ) -> BackendFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn list_runtime_options(&self) -> BackendFuture<'_, SessionRuntimeOptionCatalog> {
+            Box::pin(async { Err(BackendError::unsupported("unsupported", "unused")) })
+        }
+
+        fn probe_agent_runtime_options(
+            &self,
+            _request: MutationRequest<vibex_core::AgentRuntimeOptionProbeRequest>,
+        ) -> BackendFuture<'_, vibex_core::AgentRuntimeOptionProbeResult> {
+            Box::pin(async { Err(BackendError::unsupported("unsupported", "unused")) })
+        }
+
+        fn runtime_selection(
+            &self,
+            _session_id: VibexSessionId,
+        ) -> BackendFuture<'_, AgentSessionRuntimeSelectionState> {
+            Box::pin(async { Err(BackendError::unsupported("unsupported", "unused")) })
+        }
+
+        fn set_desired_runtime(
+            &self,
+            _request: MutationRequest<SetDesiredAgentSessionRuntimeRequest>,
+        ) -> BackendFuture<'_, AgentSessionRuntimeSelectionState> {
+            Box::pin(async { Err(BackendError::unsupported("unsupported", "unused")) })
+        }
+
+        fn cancel_runtime_switch(
+            &self,
+            _request: MutationRequest<vibex_core::CancelAgentSessionRuntimeSwitchRequest>,
+        ) -> BackendFuture<'_, AgentSessionRuntimeSelectionState> {
+            Box::pin(async { Err(BackendError::unsupported("unsupported", "unused")) })
+        }
+
+        fn ensure_default_agent_auth_context(
+            &self,
+            _request: MutationRequest<AgentId>,
+        ) -> BackendFuture<'_, vibex_core::AgentAuthContext> {
+            Box::pin(async { Err(BackendError::unsupported("unsupported", "unused")) })
+        }
+
+        fn refresh_agent_auth_methods(
+            &self,
+            _request: MutationRequest<AgentId>,
+        ) -> BackendFuture<'_, vibex_core::AgentAuthCatalog> {
+            Box::pin(async { Err(BackendError::unsupported("unsupported", "unused")) })
+        }
+    }
+
+    struct FakeReconcileSidebarBackend {
+        snapshot: Arc<Mutex<RemoteSidebarOrganizationSnapshot>>,
+        mutate_error: Option<BackendError>,
+    }
+
+    impl SidebarBackend for FakeReconcileSidebarBackend {
+        fn sidebar_organization(&self) -> BackendFuture<'_, RemoteSidebarOrganizationSnapshot> {
+            let snapshot = self.snapshot.clone();
+            Box::pin(async move { Ok(snapshot.lock().unwrap().clone()) })
+        }
+
+        fn mutate_sidebar_organization(
+            &self,
+            _mutation: RemoteSidebarOrganizationMutation,
+            _expected_revision: Option<u64>,
+        ) -> BackendFuture<'_, RemoteSidebarOrganizationSnapshot> {
+            let err = self.mutate_error.clone();
+            let snapshot = self.snapshot.clone();
+            Box::pin(async move {
+                if let Some(error) = err {
+                    Err(error)
+                } else {
+                    Ok(snapshot.lock().unwrap().clone())
+                }
+            })
+        }
+    }
+
+    fn build_service_with_session(
+        backend: Arc<dyn AgentBackend>,
+    ) -> (SessionService, VibexSessionId, WorkspaceSummary) {
+        let mut service = SessionService::build_unstarted(
+            &test_bundle(),
+            Rc::new(|| {}),
+            Rc::new(|| {}),
+            Rc::new(|| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+        )
+        .unwrap();
+        service.backend = backend;
+        let project_id = ProjectId::new();
+        let workspace_id = WorkspaceId::new();
+        let session_id = VibexSessionId::new();
+        let session = make_session(session_id.clone(), workspace_id.clone(), project_id.clone());
+        let workspace = WorkspaceSummary {
+            project: ProjectRecord {
+                id: project_id.clone(),
+                name: "Vibex".to_owned(),
+                root_path: "/work".to_owned(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            },
+            workspace: WorkspaceRecord {
+                id: workspace_id.clone(),
+                project_id: project_id.clone(),
+                root_path: "/work".to_owned(),
+                mode: WorkspaceMode::CurrentCheckout,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            },
+            git_branch: Some("main".to_owned()),
+        };
+        service.workspace_records.set(vec![workspace.clone()]);
+        service.active.set(Some(session_id.as_str().to_owned()));
+        service.session_records.set(vec![session.clone()]);
+        service
+            .session_states
+            .borrow_mut()
+            .insert(session_id.as_str().to_owned(), AgentSessionState::Idle);
+        service.sessions.set(vec![SessionSummary {
+            id: session_id.as_str().to_owned(),
+            title: session.title.clone(),
+            agent: "codex".to_owned(),
+            meta: String::new(),
+            state: SessionState::Idle,
+            terminal: false,
+            project_id: project_id.as_str().to_owned(),
+            project_name: "Vibex".to_owned(),
+            workspace_id: workspace_id.as_str().to_owned(),
+            workspace_label: "main".to_owned(),
+        }]);
+        (service, session_id, workspace)
+    }
+
+    #[test]
+    fn classify_submission_reconcile_covers_accepted_absent_and_retry_cases() {
+        let session_id = VibexSessionId::new();
+        for accepted_status in [
+            MessageSubmissionStatus::AwaitingRuntime,
+            MessageSubmissionStatus::ReadyToDispatch,
+            MessageSubmissionStatus::AboutToPrompt,
+            MessageSubmissionStatus::Dispatched,
+            MessageSubmissionStatus::Completed,
+            MessageSubmissionStatus::AmbiguousPromptDispatch,
+        ] {
+            let state = make_submission(&session_id, accepted_status, None);
+            assert_eq!(
+                classify_submission_reconcile(&Ok(state)),
+                SubmissionReconcileDecision::ConfirmedAccepted
+            );
+        }
+        // Failed with an already-materialized timeline item must NOT restore composer.
+        let failed_with_item = make_submission(
+            &session_id,
+            MessageSubmissionStatus::Failed,
+            Some(TimelineItemId::new()),
+        );
+        assert_eq!(
+            classify_submission_reconcile(&Ok(failed_with_item)),
+            SubmissionReconcileDecision::ConfirmedAccepted
+        );
+        // Failed/Cancelled without a timeline item confirms absence.
+        for absent_status in [
+            MessageSubmissionStatus::Failed,
+            MessageSubmissionStatus::Cancelled,
+        ] {
+            let state = make_submission(&session_id, absent_status, None);
+            assert_eq!(
+                classify_submission_reconcile(&Ok(state)),
+                SubmissionReconcileDecision::ConfirmedAbsent
+            );
+        }
+        assert_eq!(
+            classify_submission_reconcile(&Err(BackendError::failed(
+                "message_submission_not_found",
+                "missing",
+            ))),
+            SubmissionReconcileDecision::ConfirmedAbsent
+        );
+        assert_eq!(
+            classify_submission_reconcile(&Err(BackendError::offline(
+                "remote_rpc_result_unknown",
+                "disconnected",
+            ))),
+            SubmissionReconcileDecision::RetryLater
+        );
+        assert_eq!(
+            classify_submission_reconcile(&Err(BackendError::unsupported(
+                "agent_message_submission_unavailable",
+                "unsupported",
+            ))),
+            SubmissionReconcileDecision::FallbackTimelineCheck
+        );
+    }
+
+    #[test]
+    fn sidebar_snapshot_confirms_send_matches_queued_and_scheduled_entries() {
+        let mut snapshot = RemoteSidebarOrganizationSnapshot::default();
+        snapshot.queued_sends.push(RemoteQueuedSend {
+            message_id: 1,
+            session_id: "sess_1".to_owned(),
+            text: "queued follow-up".to_owned(),
+            attachments: Vec::new(),
+            mentions: Vec::new(),
+            scheduled_at_ms: None,
+            desired_runtime: None,
+        });
+        snapshot.queued_sends.push(RemoteQueuedSend {
+            message_id: 2,
+            session_id: "sess_1".to_owned(),
+            text: "scheduled follow-up".to_owned(),
+            attachments: Vec::new(),
+            mentions: Vec::new(),
+            scheduled_at_ms: Some(9_999),
+            desired_runtime: None,
+        });
+        let queued_entry = PendingUnknownSidebarSend {
+            session_id: "sess_1".to_owned(),
+            text: "queued follow-up".to_owned(),
+            raw_draft: "queued follow-up".to_owned(),
+            raw_attachments: Vec::new(),
+            baseline_sequence: None,
+            kind: PendingSidebarSendKind::Queued,
+        };
+        let scheduled_entry = PendingUnknownSidebarSend {
+            session_id: "sess_1".to_owned(),
+            text: "scheduled follow-up".to_owned(),
+            raw_draft: "scheduled follow-up".to_owned(),
+            raw_attachments: Vec::new(),
+            baseline_sequence: None,
+            kind: PendingSidebarSendKind::Scheduled,
+        };
+        let mismatched_scheduled = PendingUnknownSidebarSend {
+            kind: PendingSidebarSendKind::Scheduled,
+            ..queued_entry.clone()
+        };
+        assert!(sidebar_snapshot_confirms_send(&snapshot, &queued_entry));
+        assert!(sidebar_snapshot_confirms_send(&snapshot, &scheduled_entry));
+        assert!(!sidebar_snapshot_confirms_send(
+            &snapshot,
+            &mismatched_scheduled
+        ));
+    }
+
+    #[component]
+    fn ConfirmedSendRefetchFailureView() -> impl IntoElement {
+        let status = signal("running".to_owned());
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState {
+            send_results: vec![Ok(Vec::new())],
+            fetch_results: vec![Err(BackendError::offline(
+                "remote_rpc_timeout",
+                "socket suspended during post-send refetch",
+            ))],
+            ..Default::default()
+        });
+        let (service, _session_id, _) = build_service_with_session(Arc::new(backend));
+        service.connection.set(ConnectionState::Online);
+        service.draft.set("Already delivered message".to_owned());
+        service.deliver_with_selection(
+            "Already delivered message".to_owned(),
+            Vec::new(),
+            Vec::new(),
+            true,
+            Some(test_selection()),
+        );
+        let check_service = service.clone();
+        spawn(async move {
+            for _ in 0..50 {
+                if !check_service.sending.get_untracked() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let ok = !check_service.sending.get_untracked()
+                && check_service.draft.get_untracked().is_empty()
+                && check_service.error.get_untracked().is_none()
+                && check_service.pending_unknown_sends.borrow().is_empty();
+            check_service.shutdown();
+            status.set(if ok {
+                "confirmed-send-refetch-ok".to_owned()
+            } else {
+                "confirmed-send-refetch-failed".to_owned()
+            });
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn confirmed_send_with_refetch_failure_keeps_composer_empty() {
+        let mut app = Headless::start(EngineConfig::new(
+            Root::of::<ConfirmedSendRefetchFailureView>(),
+        ))
+        .unwrap();
+        app.wait_for("confirmed-send-refetch-ok").unwrap();
+    }
+
+    #[component]
+    fn UnknownSendReconcileView() -> impl IntoElement {
+        let status = signal("running".to_owned());
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState {
+            send_results: vec![
+                Err(BackendError::offline(
+                    "remote_rpc_result_unknown",
+                    "app suspended mid-flight",
+                )),
+                Err(BackendError::offline(
+                    "remote_rpc_result_unknown",
+                    "app suspended mid-flight",
+                )),
+            ],
+            ..Default::default()
+        });
+        let backend_state = backend.state.clone();
+        let (service, session_id, _) = build_service_with_session(Arc::new(backend));
+        {
+            let mut guard = backend_state.lock().unwrap();
+            guard.submission_results.push(Ok(make_submission(
+                &session_id,
+                MessageSubmissionStatus::Dispatched,
+                None,
+            )));
+            guard.submission_results.push(Err(BackendError::failed(
+                "message_submission_not_found",
+                "not found",
+            )));
+        }
+        // Keep connection Offline during the send so unknown reconciliation waits
+        // for the simulated reconnect pass.
+        service.connection.set(ConnectionState::Offline);
+        service.draft.set("Delivered before suspend".to_owned());
+        service.deliver_with_selection(
+            "Delivered before suspend".to_owned(),
+            Vec::new(),
+            Vec::new(),
+            true,
+            Some(test_selection()),
+        );
+        let check_service = service.clone();
+        spawn(async move {
+            for _ in 0..50 {
+                if !check_service.pending_unknown_sends.borrow().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let queued_while_offline = check_service.draft.get_untracked().is_empty()
+                && check_service.pending_unknown_sends.borrow().len() == 1;
+
+            // Simulate reconnect: authority confirms Dispatched -> draft MUST stay empty.
+            check_service.connection.set(ConnectionState::Online);
+            let hit_offline = check_service.run_unknown_mutation_reconciliation().await;
+            let accepted_stays_empty = !hit_offline
+                && check_service.draft.get_untracked().is_empty()
+                && check_service.pending_unknown_sends.borrow().is_empty();
+
+            // Second send: authority confirms message_submission_not_found -> draft MUST restore.
+            check_service.connection.set(ConnectionState::Offline);
+            check_service.draft.set("Never reached desktop".to_owned());
+            check_service.deliver_with_selection(
+                "Never reached desktop".to_owned(),
+                Vec::new(),
+                Vec::new(),
+                true,
+                Some(test_selection()),
+            );
+            for _ in 0..50 {
+                if !check_service.pending_unknown_sends.borrow().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            check_service.connection.set(ConnectionState::Online);
+            let hit_offline_2 = check_service.run_unknown_mutation_reconciliation().await;
+            let absent_restores = !hit_offline_2
+                && check_service.draft.get_untracked() == "Never reached desktop"
+                && check_service.pending_unknown_sends.borrow().is_empty();
+
+            check_service.shutdown();
+            status.set(
+                if queued_while_offline && accepted_stays_empty && absent_restores {
+                    "unknown-send-reconcile-ok".to_owned()
+                } else {
+                    "unknown-send-reconcile-failed".to_owned()
+                },
+            );
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn unknown_send_reconciles_submission_state_without_false_restore() {
+        let mut app =
+            Headless::start(EngineConfig::new(Root::of::<UnknownSendReconcileView>())).unwrap();
+        app.wait_for("unknown-send-reconcile-ok").unwrap();
+    }
+
+    #[component]
+    fn UnknownSidebarEnqueueReconcileView() -> impl IntoElement {
+        let status = signal("running".to_owned());
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState::default());
+        let (mut service, session_id, _) = build_service_with_session(Arc::new(backend));
+        let snapshot = Arc::new(Mutex::new(RemoteSidebarOrganizationSnapshot {
+            queued_sends: vec![RemoteQueuedSend {
+                message_id: 7,
+                session_id: session_id.as_str().to_owned(),
+                text: "Queued before background".to_owned(),
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+                scheduled_at_ms: None,
+                desired_runtime: None,
+            }],
+            ..Default::default()
+        }));
+        service.sidebar_backend = Arc::new(FakeReconcileSidebarBackend {
+            snapshot: snapshot.clone(),
+            mutate_error: Some(BackendError::offline(
+                "remote_rpc_result_unknown",
+                "socket dropped during enqueue",
+            )),
+        });
+        service.connection.set(ConnectionState::Offline);
+        service.draft.set("Queued before background".to_owned());
+        service.enqueue(
+            session_id.as_str().to_owned(),
+            "Queued before background".to_owned(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let check_service = service.clone();
+        spawn(async move {
+            for _ in 0..50 {
+                if !check_service
+                    .pending_unknown_sidebar_sends
+                    .borrow()
+                    .is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            check_service.connection.set(ConnectionState::Online);
+            let _ = check_service.run_unknown_mutation_reconciliation().await;
+            let confirmed_no_restore = check_service.draft.get_untracked().is_empty()
+                && check_service
+                    .pending_unknown_sidebar_sends
+                    .borrow()
+                    .is_empty();
+
+            // Clear server snapshot so a second unknown enqueue is confirmed absent.
+            snapshot.lock().unwrap().queued_sends.clear();
+            check_service.connection.set(ConnectionState::Offline);
+            check_service.draft.set("Dropped enqueue".to_owned());
+            check_service.enqueue(
+                session_id.as_str().to_owned(),
+                "Dropped enqueue".to_owned(),
+                Vec::new(),
+                Vec::new(),
+            );
+            for _ in 0..50 {
+                if !check_service
+                    .pending_unknown_sidebar_sends
+                    .borrow()
+                    .is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            check_service.connection.set(ConnectionState::Online);
+            let _ = check_service.run_unknown_mutation_reconciliation().await;
+            let absent_restored = check_service.draft.get_untracked() == "Dropped enqueue"
+                && check_service
+                    .pending_unknown_sidebar_sends
+                    .borrow()
+                    .is_empty();
+
+            check_service.shutdown();
+            status.set(if confirmed_no_restore && absent_restored {
+                "unknown-sidebar-reconcile-ok".to_owned()
+            } else {
+                "unknown-sidebar-reconcile-failed".to_owned()
+            });
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn unknown_sidebar_enqueue_reconciles_against_refreshed_snapshot() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<
+            UnknownSidebarEnqueueReconcileView,
+        >()))
+        .unwrap();
+        app.wait_for("unknown-sidebar-reconcile-ok").unwrap();
+    }
+
+    #[component]
+    fn UnknownCreateSessionReconcileView() -> impl IntoElement {
+        let status = signal("running".to_owned());
+        let project_id = ProjectId::new();
+        let workspace_id = WorkspaceId::new();
+        let retried_session = make_session(
+            VibexSessionId::new(),
+            workspace_id.clone(),
+            project_id.clone(),
+        );
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState {
+            create_results: vec![
+                Err(BackendError::offline(
+                    "remote_rpc_result_unknown",
+                    "backgrounded right after create",
+                )),
+                Ok(retried_session),
+            ],
+            open_results: vec![Err(BackendError::failed(
+                "session_not_found",
+                "not created yet",
+            ))],
+            send_results: vec![Ok(Vec::new())],
+            ..Default::default()
+        });
+        let backend_state = backend.state.clone();
+        let (service, _, workspace) = build_service_with_session(Arc::new(backend));
+        service.connection.set(ConnectionState::Offline);
+        service
+            .new_workspace
+            .set(Some(workspace.workspace.id.as_str().to_owned()));
+        *service.new_runtime_selection.borrow_mut() = Some(test_selection());
+        service
+            .new_prompt
+            .set("Start task and survive background".to_owned());
+        service.create_new_session();
+
+        let check_service = service.clone();
+        spawn(async move {
+            for _ in 0..50 {
+                if !check_service
+                    .pending_unknown_session_creates
+                    .borrow()
+                    .is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let pending_preserved = check_service.pending_turn.get_untracked().is_some()
+                && check_service.pending_unknown_session_creates.borrow().len() == 1;
+
+            check_service.connection.set(ConnectionState::Online);
+            let hit_offline = check_service.run_unknown_mutation_reconciliation().await;
+            for _ in 0..50 {
+                if !backend_state.lock().unwrap().sent_texts.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let guard = backend_state.lock().unwrap();
+            let same_key_retried = guard.create_keys.len() == 2
+                && guard.create_keys[0].is_some()
+                && guard.create_keys[0] == guard.create_keys[1];
+            let initial_prompt_sent =
+                guard.sent_texts == vec!["Start task and survive background".to_owned()];
+            drop(guard);
+
+            check_service.shutdown();
+            status.set(
+                if !hit_offline && pending_preserved && same_key_retried && initial_prompt_sent {
+                    "unknown-create-reconcile-ok".to_owned()
+                } else {
+                    "unknown-create-reconcile-failed".to_owned()
+                },
+            );
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn unknown_create_session_reconciles_and_sends_initial_prompt() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<
+            UnknownCreateSessionReconcileView,
+        >()))
+        .unwrap();
+        app.wait_for("unknown-create-reconcile-ok").unwrap();
+    }
+
+    #[component]
+    fn UnknownCreateSessionExistingDesktopView() -> impl IntoElement {
+        let status = signal("running".to_owned());
+        let project_id = ProjectId::new();
+        let workspace_id = WorkspaceId::new();
+        let existing_desktop_session = make_session(
+            VibexSessionId::new(),
+            workspace_id.clone(),
+            project_id.clone(),
+        );
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState {
+            create_results: vec![Err(BackendError::offline(
+                "remote_rpc_result_unknown",
+                "backgrounded right after create reached desktop",
+            ))],
+            open_results: vec![Ok(existing_desktop_session)],
+            send_results: vec![Ok(Vec::new())],
+            ..Default::default()
+        });
+        let backend_state = backend.state.clone();
+        let (service, _, workspace) = build_service_with_session(Arc::new(backend));
+        service.connection.set(ConnectionState::Offline);
+        service
+            .new_workspace
+            .set(Some(workspace.workspace.id.as_str().to_owned()));
+        *service.new_runtime_selection.borrow_mut() = Some(test_selection());
+        service
+            .new_prompt
+            .set("Deliver first prompt to existing session".to_owned());
+        service.create_new_session();
+
+        let check_service = service.clone();
+        spawn(async move {
+            for _ in 0..50 {
+                if !check_service
+                    .pending_unknown_session_creates
+                    .borrow()
+                    .is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            check_service.connection.set(ConnectionState::Online);
+            let hit_offline = check_service.run_unknown_mutation_reconciliation().await;
+            for _ in 0..50 {
+                if !backend_state.lock().unwrap().sent_texts.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let guard = backend_state.lock().unwrap();
+            let no_duplicate_create = guard.create_keys.len() == 1;
+            let initial_prompt_sent =
+                guard.sent_texts == vec!["Deliver first prompt to existing session".to_owned()];
+            drop(guard);
+
+            check_service.shutdown();
+            status.set(
+                if !hit_offline && no_duplicate_create && initial_prompt_sent {
+                    "unknown-create-existing-ok".to_owned()
+                } else {
+                    "unknown-create-existing-failed".to_owned()
+                },
+            );
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn unknown_create_session_reuses_existing_desktop_session_without_duplicate_create() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<
+            UnknownCreateSessionExistingDesktopView,
+        >()))
+        .unwrap();
+        app.wait_for("unknown-create-existing-ok").unwrap();
     }
 }
