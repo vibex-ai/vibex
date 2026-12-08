@@ -502,15 +502,147 @@ fn project_eyes(
         .eye_catchlight
         .with_alpha((alpha * (1.0 + look.perk * 0.45)).min(1.0));
 
+    let project_eye_pt = |ex: f32, ey: f32, ez: f32, lx: f32, ly: f32, dz: f32| -> Pt {
+        let local = [
+            ex + lx - volume.pivot[0],
+            ey + ly - volume.pivot[1],
+            ez + dz,
+        ];
+        project_point(
+            local,
+            rot,
+            pivot,
+            pose.scale_x,
+            pose.scale_y,
+            pose.offset_x,
+            pose.offset_y,
+            body_scale,
+        )
+        .0
+    };
+
     for side in [-1.0_f32, 1.0_f32] {
         let ex = ep.center[0] + side * half_sep + gaze_dx;
         let ey = ep.center[1] + gaze_dy;
         let ez = ep.surface_z + (side * half_sep) * ep.slope_x * 0.25 + gaze_dy * ep.slope_y * 0.2;
 
-        // Happy arc (`^`) or calm closed curve (`u`)
-        if look.arc > 0.55 || look.closed > 0.55 {
-            let is_arc = look.arc >= look.closed;
-            let strength = if is_arc { look.arc } else { look.closed };
+        let side_wink = if side < 0.0 {
+            (-look.wink).clamp(0.0, 1.0)
+        } else {
+            look.wink.clamp(0.0, 1.0)
+        };
+
+        // 1. Bright four-point starry eyes (`✦ ✦`)
+        if look.star > 0.50 {
+            let pop = ((look.star - 0.50) / 0.50).clamp(0.0, 1.0);
+            let s = 0.74 + 0.26 * pop;
+            let steps = 24_usize;
+            let mut poly = Vec::with_capacity(steps);
+            for i in 0..steps {
+                let theta = (i as f32 / steps as f32) * std::f32::consts::TAU;
+                let lobe = (2.0 * theta).cos().abs().powf(1.65);
+                let rad = r_base * s * (0.50 + 0.94 * lobe);
+                let lx = theta.cos() * rad;
+                let ly = theta.sin() * rad * 1.08;
+                poly.push(project_eye_pt(ex, ey, ez, lx, ly, 0.3));
+            }
+            let cp = project_eye_pt(ex, ey, ez, -r_base * 0.14 * s, -r_base * 0.14 * s, 0.5);
+            out.push(ProjectedEye::Filled {
+                polygon: poly,
+                fill: ink,
+                catchlight: Some((
+                    cp,
+                    (r_base * 0.36 * s * body_scale).max(0.95),
+                    catchlight_col,
+                )),
+            });
+            continue;
+        }
+
+        // 2. Plump warm heart eyes (`♥ ♥`)
+        if look.heart > 0.50 {
+            let pop = ((look.heart - 0.50) / 0.50).clamp(0.0, 1.0);
+            let s = 0.74 + 0.26 * pop;
+            let steps = 24_usize;
+            let mut poly = Vec::with_capacity(steps);
+            let scale_h = (r_base * 1.24 * s) / 13.5;
+            for i in 0..steps {
+                let theta = (i as f32 / steps as f32) * std::f32::consts::TAU;
+                let sin_t = theta.sin();
+                let x_raw = 16.0 * sin_t * sin_t * sin_t;
+                let y_raw = -(13.0 * theta.cos()
+                    - 5.0 * (2.0 * theta).cos()
+                    - 2.0 * (3.0 * theta).cos()
+                    - (4.0 * theta).cos());
+                let lx = x_raw * scale_h;
+                let ly = (y_raw - 1.8) * scale_h;
+                poly.push(project_eye_pt(ex, ey, ez, lx, ly, 0.3));
+            }
+            let cp = project_eye_pt(ex, ey, ez, -r_base * 0.42 * s, -r_base * 0.34 * s, 0.5);
+            out.push(ProjectedEye::Filled {
+                polygon: poly,
+                fill: ink,
+                catchlight: Some((
+                    cp,
+                    (r_base * 0.28 * s * body_scale).max(0.85),
+                    catchlight_col,
+                )),
+            });
+            continue;
+        }
+
+        // 3. Laughing squeezed chevron eyes (`> <`)
+        if look.laugh > 0.50 {
+            let pop = ((look.laugh - 0.50) / 0.50).clamp(0.0, 1.0);
+            let s = 0.78 + 0.22 * pop;
+            let dir = -side; // left eye points right (`>`), right eye points left (`<`)
+            let w = r_base * 1.08 * s;
+            let h = r_base * 0.88 * s;
+            // Smooth 5-point rounded chevron polyline
+            let local_pts = [
+                (-dir * w * 0.85, -h),
+                (dir * w * 0.28, -h * 0.34),
+                (dir * w * 0.78, 0.0),
+                (dir * w * 0.28, h * 0.34),
+                (-dir * w * 0.85, h),
+            ];
+            let pts = local_pts
+                .into_iter()
+                .map(|(lx, ly)| project_eye_pt(ex, ey, ez, lx, ly, 0.3))
+                .collect();
+            out.push(ProjectedEye::Stroked {
+                points: pts,
+                stroke_width: (r_base * 0.54 * body_scale).max(1.8),
+                stroke: ink,
+            });
+            continue;
+        }
+
+        // 4. Startled / dizzy hollow ring eyes (`○ ○`)
+        if look.ring > 0.50 {
+            let pop = ((look.ring - 0.50) / 0.50).clamp(0.0, 1.0);
+            let rad = r_base * (0.95 + 0.22 * pop) * (1.0 + look.perk.clamp(0.0, 1.35) * 0.14);
+            let steps = 18_usize;
+            let mut pts = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
+                let theta = (i as f32 / steps as f32) * std::f32::consts::TAU;
+                let lx = theta.cos() * rad;
+                let ly = theta.sin() * rad;
+                pts.push(project_eye_pt(ex, ey, ez, lx, ly, 0.3));
+            }
+            out.push(ProjectedEye::Stroked {
+                points: pts,
+                stroke_width: (r_base * 0.42 * body_scale).max(1.6),
+                stroke: ink,
+            });
+            continue;
+        }
+
+        // 5. Happy arc (`^`), playful single-eye wink (`^`), or calm closed curve (`u`)
+        if look.arc > 0.55 || look.closed > 0.55 || side_wink > 0.55 {
+            let arc_strength = look.arc.max(side_wink);
+            let is_arc = arc_strength >= look.closed;
+            let strength = if is_arc { arc_strength } else { look.closed };
             let arch_sign = if is_arc { -1.0 } else { 1.0 };
             let width = r_base * 1.18;
             let height = r_base * 0.72 * strength;
@@ -519,22 +651,7 @@ fn project_eyes(
                 let u = i as f32 / 8.0; // 0..1
                 let lx = (u * 2.0 - 1.0) * width;
                 let ly = arch_sign * (1.0 - (u * 2.0 - 1.0).powi(2)) * height;
-                let local = [
-                    ex + lx - volume.pivot[0],
-                    ey + ly - volume.pivot[1],
-                    ez + 0.3,
-                ];
-                let (sp, _) = project_point(
-                    local,
-                    rot,
-                    pivot,
-                    pose.scale_x,
-                    pose.scale_y,
-                    pose.offset_x,
-                    pose.offset_y,
-                    body_scale,
-                );
-                pts.push(sp);
+                pts.push(project_eye_pt(ex, ey, ez, lx, ly, 0.3));
             }
             out.push(ProjectedEye::Stroked {
                 points: pts,
@@ -544,55 +661,69 @@ fn project_eyes(
             continue;
         }
 
-        // Open / blinking / slit / eager-perked pill eye
-        let perk = look.perk.clamp(0.0, 1.0);
-        let rx = r_base * (0.94 + look.slit * 0.16) * (1.0 + perk * 0.12);
-        let open_ry = r_base * 1.24 * (1.0 - look.slit * 0.58) * (1.0 + perk * 0.16);
-        let ry = (open_ry * (1.0 - look.blink * 0.88)).max(r_base * 0.18);
+        // 6. Continuous parametric pill eye supporting perk, asymmetric curiosity (`O o`),
+        //    slanted brow (`\ /` focused vs `/ \` shy/puppy), flat upper lid (suspicious/drowsy),
+        //    and raised lower crescent (`◠ ◠` proud/smug).
+        let side_asym = (side * look.asym).clamp(-1.0, 1.0);
+        let asym_wide = side_asym.max(0.0);
+        let asym_squint = (-side_asym).max(0.0);
 
-        let steps = 14_usize;
+        let perk = (look.perk + asym_wide * 0.42).clamp(0.0, 1.35);
+        let rx = r_base * (0.94 + look.slit * 0.16) * (1.0 + perk * 0.27);
+        let open_ry = r_base * 1.24 * (1.0 - look.slit * 0.58) * (1.0 + perk * 0.31);
+        let blink_amt = look.blink.max(side_wink * 0.9).clamp(0.0, 1.0);
+        let ry = (open_ry * (1.0 - blink_amt * 0.88)).max(r_base * 0.18);
+
+        let upper_lid = (look.upper_lid + asym_squint * 0.46).clamp(0.0, 0.92);
+        let lower_lid = look.lower_lid.clamp(0.0, 0.96);
+        let brow = look.brow.clamp(-1.0, 1.0);
+        // Subtle vertical eyebrow-raise offset on asymmetric curious squints
+        let eye_y_shift = (-asym_wide * 0.18 + asym_squint * 0.14) * r_base;
+
+        let steps = 20_usize;
         let mut poly = Vec::with_capacity(steps);
         for i in 0..steps {
             let theta = (i as f32 / steps as f32) * std::f32::consts::TAU;
-            let lx = theta.cos() * rx;
-            let ly = theta.sin() * ry;
-            let local = [
-                ex + lx - volume.pivot[0],
-                ey + ly - volume.pivot[1],
-                ez + 0.3,
-            ];
-            let (sp, _) = project_point(
-                local,
-                rot,
-                pivot,
-                pose.scale_x,
-                pose.scale_y,
-                pose.offset_x,
-                pose.offset_y,
-                body_scale,
-            );
-            poly.push(sp);
+            let ux = theta.cos();
+            let mut uy = theta.sin();
+
+            // `inner` is +1 toward nose bridge, -1 toward outer temple
+            let inner = -side * ux;
+            let brow_cut = if brow > 0.0 {
+                // Focused / determined (`\ /`): press down inner top corner
+                brow * (0.44 + 0.50 * inner) * 0.82
+            } else {
+                // Shy / puppy (`/ \`): soften and droop outer top corner
+                (-brow) * (0.44 - 0.50 * inner) * 0.82
+            };
+            let top_limit = (-1.0 + upper_lid * 0.94 + brow_cut).clamp(-1.0, 0.42);
+            if uy < top_limit {
+                // Blend softly toward lid line to preserve rounded corners
+                uy = top_limit + (uy - top_limit) * 0.14;
+            }
+
+            if lower_lid > 0.01 {
+                // Proud / smug solid crescent (`◠ ◠`): push bottom edge upward in a smooth arch
+                let arch_push = lower_lid * (0.46 + 0.62 * (1.0 - ux * ux));
+                let bot_limit = (1.0 - arch_push).clamp(-0.22, 1.0);
+                if uy > bot_limit {
+                    uy = bot_limit;
+                }
+            }
+
+            let lx = ux * rx;
+            let ly = uy * ry + eye_y_shift;
+            poly.push(project_eye_pt(ex, ey, ez, lx, ly, 0.3));
         }
 
-        let catchlight = if look.blink < 0.35 && look.slit < 0.55 {
-            let local = [
-                ex - rx * 0.28 - volume.pivot[0],
-                ey - ry * 0.32 - volume.pivot[1],
-                ez + 0.5,
-            ];
-            let (cp, _) = project_point(
-                local,
-                rot,
-                pivot,
-                pose.scale_x,
-                pose.scale_y,
-                pose.offset_x,
-                pose.offset_y,
-                body_scale,
-            );
+        let catchlight = if blink_amt < 0.35 && look.slit < 0.55 && upper_lid < 0.82 {
+            // Keep catchlight nestled inside the visible pupil area even under lowered lids/brows.
+            let lid_push = (upper_lid * 0.42 + brow.abs() * 0.22).clamp(0.0, 0.52);
+            let cy_frac = (-0.32 + lid_push).min(0.10);
+            let cp = project_eye_pt(ex, ey, ez, -rx * 0.28, ry * cy_frac + eye_y_shift, 0.5);
             Some((
                 cp,
-                (r_base * (0.28 + perk * 0.10) * body_scale).max(0.85),
+                (r_base * (0.28 + perk * 0.16) * (1.0 - upper_lid * 0.25) * body_scale).max(0.85),
                 catchlight_col,
             ))
         } else {

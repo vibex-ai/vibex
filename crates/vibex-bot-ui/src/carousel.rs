@@ -55,6 +55,8 @@ struct CarouselRuntime {
     hovered: bool,
     cursor_pos: Option<(f32, f32)>,
     global_cursor: Option<(f32, f32)>,
+    last_ptr_seen: Option<(f32, f32)>,
+    last_ptr_move_time: f32,
     celebrate_id: Option<String>,
     celebrate_until: f32,
     nod_until: f32,
@@ -78,6 +80,8 @@ impl Default for CarouselRuntime {
             hovered: false,
             cursor_pos: None,
             global_cursor: None,
+            last_ptr_seen: None,
+            last_ptr_move_time: -10.0,
             celebrate_id: None,
             celebrate_until: 0.0,
             nod_until: 0.0,
@@ -558,6 +562,7 @@ pub fn bot_adoption_stage(
                     scroll_offset,
                     viewport_width,
                     pointer_pos,
+                    ptr_fresh,
                     hovered_idx,
                     celebrate_id,
                     celebrate_active,
@@ -650,16 +655,31 @@ pub fn bot_adoption_stage(
                     }
 
                     // Prefer stage-local pointer when hovering stage, else project global studio cursor
-                    // into the horizontally centered stage coordinate space.
+                    // into the horizontally centered stage coordinate space. Track motion recency so a
+                    // resting pointer never freezes Bots out of their autonomous looking-around acts.
                     let stage_left = ((rt.root_width - rt.viewport_width) * 0.5).max(0.0);
-                    let ptr = rt
+                    let raw_ptr = rt
                         .cursor_pos
                         .or_else(|| rt.global_cursor.map(|(gx, gy)| (gx - stage_left, gy)));
+                    if let Some((px_now, py_now)) = raw_ptr {
+                        let moved = match rt.last_ptr_seen {
+                            Some((lx, ly)) => (px_now - lx).hypot(py_now - ly) > 2.0,
+                            None => true,
+                        };
+                        if moved {
+                            rt.last_ptr_seen = Some((px_now, py_now));
+                            rt.last_ptr_move_time = now;
+                        }
+                    } else {
+                        rt.last_ptr_seen = None;
+                    }
+                    let ptr_fresh = (now - rt.last_ptr_move_time) < 1.35;
 
                     (
                         rt.scroll_offset.rem_euclid(total_width),
                         rt.viewport_width,
-                        ptr,
+                        raw_ptr,
+                        ptr_fresh,
                         hit,
                         rt.celebrate_id.clone(),
                         cel_active,
@@ -775,11 +795,11 @@ pub fn bot_adoption_stage(
                                 x: (dx / (ADOPTION_SLOT_STEP * 0.85)).clamp(-0.36, 0.36),
                                 y: (dy / (ADOPTION_STAGE_HEIGHT * 0.85)).clamp(-0.32, 0.32),
                             })
-                        } else if dist > 1.0 {
+                        } else if ptr_fresh && dist > 1.0 {
                             let strength = (dist / (dist + 64.0)).clamp(0.0, 1.0);
                             Some(GazeTarget {
-                                x: ((dx / dist) * strength * 0.96).clamp(-1.0, 1.0),
-                                y: ((dy / dist) * strength * 0.85).clamp(-1.0, 1.0),
+                                x: ((dx / dist) * strength * 0.92).clamp(-1.0, 1.0),
+                                y: ((dy / dist) * strength * 0.82).clamp(-1.0, 1.0),
                             })
                         } else {
                             None

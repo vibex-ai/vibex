@@ -101,8 +101,26 @@ pub struct EyeLook {
     pub slit: f32,
     /// `0.0` = awake, `1.0` = serene downward closed curve (`u u`).
     pub closed: f32,
-    /// `0.0` = normal, `1.0` = bright widened expectant sparkle.
+    /// `0.0` = normal, `1.0..=1.35` = bright widened curious/expectant sparkle.
     pub perk: f32,
+    /// Single-eye playful wink (`-1.0` = left eye winks, `+1.0` = right eye winks).
+    pub wink: f32,
+    /// `0.0` = neutral, `1.0` = laughing squeezed chevrons (`> <`).
+    pub laugh: f32,
+    /// `0.0` = neutral, `1.0` = bright four-point starry eyes (`✦ ✦`).
+    pub star: f32,
+    /// `0.0` = neutral, `1.0` = warm plump heart eyes (`♥ ♥`).
+    pub heart: f32,
+    /// Top eyelid slant: `+1.0` = focused/determined (`\ /`), `-1.0` = shy/puppy (`/ \`).
+    pub brow: f32,
+    /// `0.0` = open, `1.0` = flat lowered upper eyelid (suspicious side-eye / drowsy).
+    pub upper_lid: f32,
+    /// `0.0` = open, `1.0` = raised lower cheek smile crescent (proud / smug `◠ ◠`).
+    pub lower_lid: f32,
+    /// Asymmetric curious squint (`-1.0` = left wide / right squint, `+1.0` = right wide / left squint).
+    pub asym: f32,
+    /// `0.0` = filled eye, `1.0` = startled/dizzy hollow ring eye (`○ ○`).
+    pub ring: f32,
 }
 
 impl Default for EyeLook {
@@ -113,6 +131,15 @@ impl Default for EyeLook {
             slit: 0.0,
             closed: 0.0,
             perk: 0.0,
+            wink: 0.0,
+            laugh: 0.0,
+            star: 0.0,
+            heart: 0.0,
+            brow: 0.0,
+            upper_lid: 0.0,
+            lower_lid: 0.0,
+            asym: 0.0,
+            ring: 0.0,
         }
     }
 }
@@ -340,35 +367,43 @@ pub fn compute_pose_with_personality(
             AvatarMood::Happy => {
                 pose.eyes.arc = pose.eyes.arc.max(0.95);
                 pose.eyes.slit *= 0.2;
+                pose.eyes.upper_lid = 0.0;
+                pose.eyes.brow = 0.0;
+                pose.eyes.ring = 0.0;
                 pose.offset_y -= 1.2 * (t * 5.2).sin().abs();
             }
             AvatarMood::Eager => {
                 // Perked-up expectant bounce, bright wide eyes, curious playful head wiggle
                 let pulse = (t * 6.2 + phase).sin();
                 let bounce = pulse.abs();
-                pose.offset_y = -2.2 - bounce * 2.4;
+                pose.offset_y = -2.2 - bounce * 2.6;
                 pose.pitch = -0.10 + (t * 3.1 + phase).sin() * 0.035;
-                pose.roll = (t * 4.6 + phase).sin() * 0.085;
+                pose.roll = (t * 4.6 + phase).sin() * 0.095;
                 pose.yaw *= 0.45;
-                pose.scale_x = 1.0 - bounce * 0.028;
-                pose.scale_y = 1.03 + bounce * 0.04;
-                pose.eyes.perk = 1.0;
-                pose.eyes.slit = 0.0;
-                pose.eyes.blink *= 0.2;
+                pose.scale_x = 1.0 - bounce * 0.03;
+                pose.scale_y = 1.03 + bounce * 0.045;
+                pose.eyes = EyeLook {
+                    blink: pose.eyes.blink * 0.2,
+                    perk: 1.08,
+                    ..EyeLook::default()
+                };
             }
             AvatarMood::Cheering => {
-                // Joyful rhythmic cheering hops, happy arched eyes, celebratory twist & sparkle ribbons
+                // Joyful rhythmic cheering hops, happy arched eyes alternating with starry sparkle,
+                // celebratory twist & sparkle ribbons
                 let hop = (t * 8.4 + phase * 0.35).sin().abs().powf(0.75);
+                let star_phase = (t.rem_euclid(1.8)) > 0.92;
                 pose.offset_y = -1.2 - hop * 8.4;
                 pose.yaw = (t * 5.4 + phase * 0.35).sin() * 0.44;
                 pose.pitch = -0.11 - hop * 0.05;
                 pose.roll = (t * 7.8 + phase * 0.35).cos() * 0.14;
                 pose.scale_x = 1.04 - hop * 0.085;
                 pose.scale_y = 0.94 + hop * 0.125;
-                pose.eyes.arc = 1.0;
-                pose.eyes.slit = 0.0;
-                pose.eyes.blink = 0.0;
-                pose.eyes.perk = 0.0;
+                pose.eyes = EyeLook {
+                    arc: 1.0,
+                    star: if star_phase { 0.95 } else { 0.0 },
+                    ..EyeLook::default()
+                };
                 if pose.ribbons.is_empty() {
                     pose.ribbons = build_cheer_ribbons(t * 4.4 + phase * 0.3, 0.92);
                 }
@@ -381,10 +416,13 @@ pub fn compute_pose_with_personality(
     {
         let gx = target.x.clamp(-1.0, 1.0);
         let gy = target.y.clamp(-1.0, 1.0);
-        pose.gaze[0] = lerp(pose.gaze[0], gx, 0.92);
-        pose.gaze[1] = lerp(pose.gaze[1], gy, 0.92);
-        pose.yaw = lerp(pose.yaw, gx * 0.28, 0.78);
-        pose.pitch = lerp(pose.pitch, gy * 0.18, 0.78);
+        pose.gaze[0] = lerp(pose.gaze[0], gx, 0.90);
+        pose.gaze[1] = lerp(pose.gaze[1], gy, 0.90);
+        // Preserve full-turn spins instead of snapping yaw back mid-twirl.
+        if pose.yaw.abs() < 1.15 {
+            pose.yaw = lerp(pose.yaw, gx * 0.30, 0.74);
+        }
+        pose.pitch = lerp(pose.pitch, gy * 0.20, 0.74);
     }
 
     pose
@@ -541,9 +579,669 @@ pub fn compute_static_pose(
     pose
 }
 
-fn periodic_window(t: f32, phase: f32, period: f32, duty: f32) -> f32 {
-    let u = ((t + phase) / period).rem_euclid(1.0);
-    if u < duty { (u / duty * PI).sin() } else { 0.0 }
+/// Expressive multi-beat micro-acts chained continuously during `Idle` so Bots
+/// feel spontaneously alive (looking around, widening eyes, hopping, winking,
+/// starry sparkle, heart eyes, `> <` laughing, suspicious side-eye, curious
+/// asymmetric squint, shy puppy eyes, proud smug crescents, drowsy nod-wake,
+/// startling, stretching, and twirling) rather than looping one sine wave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdleMicroAct {
+    /// Crisp left-right look-around (东张西望 / 左顾右盼) with head follow-through.
+    LookAround,
+    /// Eyes enlarge noticeably with curious head tilt & lean-in (眼睛放大 + 歪头看).
+    WideEyedZoom,
+    /// Anticipation crouch + joyful double hop with elastic squash & stretch (上下连跳).
+    DoubleHop,
+    /// Looks high up overhead then peeks down curiously (抬头望天 + 低头打量).
+    PeekUpDown,
+    /// Happy arched eyes with playful rhythmic shimmy & mini-bounces (弯眼摇摆).
+    HappyWiggle,
+    /// Cheeky single-eye wink with bright widened opposite eye & head tilt (俏皮眨眼).
+    PlayfulWink,
+    /// Tiny surprised jolt with hollow startled eyes followed by rapid left/right check (小惊讶).
+    StartleDoubleTake,
+    /// Elastic vertical stretch followed by soft jelly squish settle (Q弹伸懒腰).
+    SquishStretch,
+    /// Airy playful 360° twirl with a happy landing bounce (转个小圈回眸).
+    SpinTwirl,
+    /// Relaxed breathing beat with gentle curious glance for natural pacing contrast.
+    CalmScan,
+    /// Asymmetric one-big one-squint curious stare with head tilt (疑惑大小眼 `O o`).
+    CuriousSquint,
+    /// Lowered flat upper eyelids with slow sideways suspicious peer (半眯斜眼“盯——”).
+    SuspiciousPeer,
+    /// Sudden eureka bounce with four-point starry eyes (灵光一闪星星眼 `✦ ✦`).
+    StarrySparkle,
+    /// Squeezed `> <` laughing chevrons with giggly rapid mini-hops (爆笑挤眼 `> <`).
+    LaughSquint,
+    /// Soft drooping outer brows with gentle bashful rock (害羞软萌八字眼 `/ \`).
+    ShyPuppy,
+    /// Raised lower cheek smile crescents with poised chin-up pride (得意半月笑 `◠ ◠`).
+    ProudSmug,
+    /// Sleepy heavy eyelids nodding down then jolting wide awake (打瞌睡惊醒).
+    DrowsyYawn,
+    /// Warm plump heart eyes with floating affectionate sway (满眼小爱心 `♥ ♥`).
+    HeartAdmire,
+}
+
+fn personality_repertoire(personality: BotIdlePersonality) -> &'static [IdleMicroAct] {
+    use IdleMicroAct::*;
+    match personality {
+        BotIdlePersonality::Default => &[
+            LookAround,
+            WideEyedZoom,
+            DoubleHop,
+            CuriousSquint,
+            StarrySparkle,
+            PlayfulWink,
+            LaughSquint,
+            SuspiciousPeer,
+            ShyPuppy,
+            ProudSmug,
+            HeartAdmire,
+            DrowsyYawn,
+            PeekUpDown,
+            HappyWiggle,
+            StartleDoubleTake,
+            SquishStretch,
+            SpinTwirl,
+            CalmScan,
+        ],
+        BotIdlePersonality::GentleRoll => &[
+            LookAround,
+            HappyWiggle,
+            WideEyedZoom,
+            HeartAdmire,
+            PlayfulWink,
+            ShyPuppy,
+            ProudSmug,
+            DoubleHop,
+            SquishStretch,
+            CalmScan,
+        ],
+        BotIdlePersonality::PillBounce => &[
+            DoubleHop,
+            LaughSquint,
+            SquishStretch,
+            StarrySparkle,
+            LookAround,
+            PlayfulWink,
+            WideEyedZoom,
+            SpinTwirl,
+            CuriousSquint,
+        ],
+        BotIdlePersonality::CuriousTilt => &[
+            CuriousSquint,
+            WideEyedZoom,
+            LookAround,
+            SuspiciousPeer,
+            ProudSmug,
+            PeekUpDown,
+            StartleDoubleTake,
+            PlayfulWink,
+            StarrySparkle,
+        ],
+        BotIdlePersonality::PuppyWag => &[
+            DoubleHop,
+            HeartAdmire,
+            LaughSquint,
+            ShyPuppy,
+            HappyWiggle,
+            LookAround,
+            WideEyedZoom,
+            SpinTwirl,
+            StarrySparkle,
+        ],
+        BotIdlePersonality::SleepyFloat => &[
+            DrowsyYawn,
+            CalmScan,
+            ShyPuppy,
+            SquishStretch,
+            PeekUpDown,
+            ProudSmug,
+            LookAround,
+            HappyWiggle,
+        ],
+        BotIdlePersonality::BouncyHop => &[
+            DoubleHop,
+            StarrySparkle,
+            LaughSquint,
+            SquishStretch,
+            WideEyedZoom,
+            LookAround,
+            SpinTwirl,
+            CuriousSquint,
+        ],
+        BotIdlePersonality::HappySway => &[
+            StarrySparkle,
+            LaughSquint,
+            HappyWiggle,
+            PlayfulWink,
+            ProudSmug,
+            HeartAdmire,
+            DoubleHop,
+            SpinTwirl,
+        ],
+        BotIdlePersonality::StepScan => &[
+            SuspiciousPeer,
+            CuriousSquint,
+            LookAround,
+            PeekUpDown,
+            StartleDoubleTake,
+            WideEyedZoom,
+            ProudSmug,
+            CalmScan,
+        ],
+        BotIdlePersonality::Heartbeat => &[
+            HeartAdmire,
+            ShyPuppy,
+            StarrySparkle,
+            HappyWiggle,
+            PlayfulWink,
+            WideEyedZoom,
+            LaughSquint,
+            LookAround,
+        ],
+        BotIdlePersonality::Figure8 => &[
+            PeekUpDown,
+            CuriousSquint,
+            SpinTwirl,
+            SuspiciousPeer,
+            LookAround,
+            StartleDoubleTake,
+            PlayfulWink,
+            StarrySparkle,
+        ],
+        BotIdlePersonality::Jelly => &[
+            SquishStretch,
+            DoubleHop,
+            ShyPuppy,
+            LaughSquint,
+            WideEyedZoom,
+            DrowsyYawn,
+            LookAround,
+            HeartAdmire,
+        ],
+        BotIdlePersonality::CloverRoll => &[
+            LaughSquint,
+            HappyWiggle,
+            PlayfulWink,
+            StarrySparkle,
+            LookAround,
+            DoubleHop,
+            ProudSmug,
+            SpinTwirl,
+        ],
+        BotIdlePersonality::CalmNod => &[
+            ProudSmug,
+            SuspiciousPeer,
+            LookAround,
+            CuriousSquint,
+            StarrySparkle,
+            CalmScan,
+            PlayfulWink,
+            PeekUpDown,
+        ],
+        BotIdlePersonality::CozyRock => &[
+            DrowsyYawn,
+            ProudSmug,
+            ShyPuppy,
+            SquishStretch,
+            HappyWiggle,
+            HeartAdmire,
+            LookAround,
+            CalmScan,
+        ],
+        BotIdlePersonality::Levitate => &[
+            CuriousSquint,
+            SuspiciousPeer,
+            StarrySparkle,
+            SpinTwirl,
+            PeekUpDown,
+            ProudSmug,
+            WideEyedZoom,
+            LookAround,
+        ],
+    }
+}
+
+fn pick_micro_act(personality: BotIdlePersonality, seed: u32, slot: u32) -> IdleMicroAct {
+    let list = personality_repertoire(personality);
+    let n = list.len();
+    let idx = ((hash_noise(seed ^ 0x4E6D, slot) * n as f32).floor() as usize).min(n - 1);
+    if slot == 0 || n <= 1 {
+        return list[idx];
+    }
+    let prev_idx = ((hash_noise(seed ^ 0x4E6D, slot - 1) * n as f32).floor() as usize).min(n - 1);
+    if idx == prev_idx {
+        list[(idx + 1) % n]
+    } else {
+        list[idx]
+    }
+}
+
+/// Smooth trapezoid window that is `0.0` at `a` and `d`, `1.0` across `[b, c]`.
+#[inline]
+fn band(u: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
+    smoothstep(a, b, u) * (1.0 - smoothstep(c, d, u))
+}
+
+/// Single clean sine hump over `[a, b]` (`0.0` outside).
+#[inline]
+fn hump(u: f32, a: f32, b: f32) -> f32 {
+    if u <= a || u >= b || b <= a {
+        0.0
+    } else {
+        ((u - a) / (b - a) * PI).sin()
+    }
+}
+
+/// Layers a continuous, seed-staggered sequence of expressive multi-beat
+/// micro-acts seamlessly over the Bot's baseline idle pose.
+fn apply_idle_micro_act(pose: &mut AvatarPose, personality: BotIdlePersonality, t: f32, seed: u32) {
+    // Slightly varied per-Bot tempo (2.75s..3.45s) and staggered timeline start so
+    // companions in a row never move in lockstep.
+    let act_dur = 2.75 + hash_noise(seed ^ 0x91A2, 3) * 0.70;
+    let time_shift = hash_noise(seed ^ 0x33C7, 5) * 29.0;
+    let shifted = (t + time_shift).max(0.0);
+    let slot = (shifted / act_dur).floor() as u32;
+    let u = (shifted / act_dur).fract();
+
+    let act = pick_micro_act(personality, seed, slot);
+    let dir = if hash_noise(seed ^ 0xBEEF, slot) > 0.5 {
+        1.0_f32
+    } else {
+        -1.0_f32
+    };
+
+    // SleepyFloat keeps gestures slightly gentler and dreamier.
+    let energy = match personality {
+        BotIdlePersonality::SleepyFloat => 0.72,
+        BotIdlePersonality::CalmNod | BotIdlePersonality::CozyRock => 0.86,
+        BotIdlePersonality::PuppyWag
+        | BotIdlePersonality::BouncyHop
+        | BotIdlePersonality::PillBounce => 1.12,
+        _ => 1.0,
+    };
+
+    // Global zero-at-boundary envelope guaranteeing zero pops across slot boundaries.
+    let env = band(u, 0.0, 0.11, 0.89, 1.0);
+
+    match act {
+        IdleMicroAct::LookAround => {
+            // Crisp 3-beat east-west look-around: eyes lead, head follows with curious tilt.
+            let look_a = band(u, 0.04, 0.16, 0.34, 0.46);
+            let look_b = band(u, 0.44, 0.56, 0.75, 0.89);
+            let head_a = band(u, 0.08, 0.22, 0.35, 0.48);
+            let head_b = band(u, 0.48, 0.62, 0.76, 0.91);
+            let whip_hop = hump(u, 0.38, 0.54);
+            let end_blink = hump(u, 0.82, 0.91);
+
+            let gx = (look_a - look_b) * 0.96 * dir;
+            let gy = (-0.22 * look_a + 0.14 * look_b) * energy;
+            pose.gaze[0] = lerp(pose.gaze[0], gx, (look_a + look_b).clamp(0.0, 1.0));
+            pose.gaze[1] = lerp(pose.gaze[1], gy, (look_a + look_b).clamp(0.0, 1.0));
+            pose.yaw += (head_a - head_b) * 0.34 * dir * energy;
+            pose.roll += (head_a - head_b) * 0.11 * dir * energy;
+            pose.pitch += (-0.06 * head_a + 0.04 * head_b) * energy;
+            pose.offset_x += (head_a - head_b) * 2.1 * dir * energy;
+            pose.offset_y -= (whip_hop * 2.4 + (head_a + head_b) * 0.9) * energy;
+            pose.eyes.perk = pose.eyes.perk.max((look_a + look_b) * 0.42 * energy);
+            pose.eyes.slit *= 1.0 - 0.8 * (look_a + look_b).clamp(0.0, 1.0);
+            pose.eyes.blink = pose.eyes.blink.max(end_blink);
+        }
+        IdleMicroAct::WideEyedZoom => {
+            // Sudden curious wide-eyed pop + inquisitive head tilt + lean closer.
+            let focus = band(u, 0.07, 0.20, 0.74, 0.90);
+            let pop_overshoot = hump(u, 0.08, 0.28);
+            let scan_x = ((u - 0.20) * 6.5).sin() * 0.52 * dir * focus;
+            let scan_y = -0.24 * focus + ((u - 0.20) * 4.2).cos() * 0.12 * focus;
+            let end_blink = hump(u, 0.79, 0.88);
+
+            pose.gaze[0] = lerp(pose.gaze[0], scan_x, focus * 0.92);
+            pose.gaze[1] = lerp(pose.gaze[1], scan_y, focus * 0.92);
+            pose.roll += focus * 0.20 * dir * energy;
+            pose.yaw += focus * 0.16 * dir * energy;
+            pose.pitch -= focus * 0.09 * energy;
+            pose.offset_y -= (focus * 2.2 + pop_overshoot * 2.1) * energy;
+            // Subtle pop-closer scale lift + elastic overshoot
+            let zoom = (focus * 0.065 + pop_overshoot * 0.045) * energy;
+            pose.scale_x += zoom;
+            pose.scale_y += zoom * 1.1;
+            pose.eyes.perk = pose
+                .eyes
+                .perk
+                .max((focus * 1.05 + pop_overshoot * 0.28).min(1.35));
+            pose.eyes.slit *= 1.0 - focus;
+            pose.eyes.blink = if focus > 0.35 && end_blink < 0.1 {
+                pose.eyes.blink * 0.15
+            } else {
+                pose.eyes.blink.max(end_blink)
+            };
+        }
+        IdleMicroAct::DoubleHop => {
+            // Anticipation crouch -> big wide-eyed hop -> squash -> happy second hop!
+            let crouch = hump(u, 0.02, 0.19);
+            let hop1 = hump(u, 0.18, 0.50);
+            let land1 = hump(u, 0.48, 0.62);
+            let hop2 = hump(u, 0.60, 0.86);
+            let land2 = hump(u, 0.84, 0.96);
+
+            let squash = (crouch * 0.85 + land1 * 1.0 + land2 * 0.55) * energy;
+            let lift = (hop1 * 9.8 + hop2 * 6.8) * energy;
+            pose.offset_y += squash * 2.5 - lift;
+            pose.scale_x += squash * 0.105 - (hop1 * 0.085 + hop2 * 0.065) * energy;
+            pose.scale_y += -squash * 0.11 + (hop1 * 0.125 + hop2 * 0.095) * energy;
+            pose.yaw += (hop1 * 0.24 - hop2 * 0.26) * dir * energy;
+            pose.roll += (hop1 * 0.11 - hop2 * 0.12) * dir * energy;
+            pose.pitch += (crouch * 0.09 - hop1 * 0.11 - hop2 * 0.08) * energy;
+            pose.offset_x += (hop1 * 1.4 - hop2 * 1.4) * dir * energy;
+
+            pose.eyes.perk = pose.eyes.perk.max(hop1 * 0.95);
+            pose.eyes.arc = pose.eyes.arc.max(hop2 * 0.95);
+            pose.eyes.slit *= 1.0 - (hop1 + hop2).clamp(0.0, 1.0);
+            if hop1 > 0.2 || hop2 > 0.2 {
+                pose.eyes.blink *= 0.1;
+            }
+        }
+        IdleMicroAct::PeekUpDown => {
+            // Gaze & chin track up overhead, hold in wonder, then peek down curiously.
+            let up = band(u, 0.05, 0.18, 0.39, 0.52);
+            let down = band(u, 0.50, 0.62, 0.79, 0.91);
+
+            let gx = (up * 0.34 - down * 0.28) * dir;
+            let gy = -up * 0.96 + down * 0.86;
+            let w = (up + down).clamp(0.0, 1.0);
+            pose.gaze[0] = lerp(pose.gaze[0], gx, w * 0.92);
+            pose.gaze[1] = lerp(pose.gaze[1], gy, w * 0.92);
+            pose.pitch += (-up * 0.26 + down * 0.21) * energy;
+            pose.yaw += (up * 0.16 - down * 0.14) * dir * energy;
+            pose.roll += (up * 0.08 - down * 0.10) * dir * energy;
+            pose.offset_y += (-up * 2.8 + down * 1.6) * energy;
+            pose.scale_x += (-up * 0.03 + down * 0.03) * energy;
+            pose.scale_y += (up * 0.055 - down * 0.035) * energy;
+            pose.eyes.perk = pose.eyes.perk.max(up * 0.78 * energy);
+            pose.eyes.slit *= 1.0 - up * 0.85;
+        }
+        IdleMicroAct::HappyWiggle => {
+            // Joyful smiling eyes + rhythmic side-to-side shimmy & mini-bounces.
+            let smile = band(u, 0.08, 0.20, 0.80, 0.93);
+            let wiggle = (u * 3.0 * TAU).sin() * env;
+            let bounce = (u * 3.0 * PI).sin().abs() * env;
+
+            pose.yaw += wiggle * 0.24 * dir * energy;
+            pose.roll += wiggle * 0.15 * dir * energy;
+            pose.offset_x += wiggle * 2.2 * dir * energy;
+            pose.offset_y -= bounce * 3.8 * energy;
+            pose.scale_x -= bounce * 0.035 * energy;
+            pose.scale_y += bounce * 0.048 * energy;
+            pose.eyes.arc = pose.eyes.arc.max(smile * 0.98);
+            pose.eyes.slit *= 1.0 - smile;
+            if smile > 0.25 {
+                pose.eyes.blink *= 0.1;
+            }
+        }
+        IdleMicroAct::PlayfulWink => {
+            // Single-eye cheeky wink + bright wide opposite eye + playful tilt & lift.
+            let hold = band(u, 0.10, 0.22, 0.72, 0.88);
+            let pop = hump(u, 0.12, 0.36);
+
+            pose.roll += hold * 0.19 * dir * energy;
+            pose.yaw -= hold * 0.18 * dir * energy;
+            pose.pitch -= hold * 0.07 * energy;
+            pose.offset_y -= (hold * 2.4 + pop * 2.0) * energy;
+            pose.scale_y += pop * 0.055 * energy;
+            pose.scale_x -= pop * 0.03 * energy;
+            pose.gaze[0] = lerp(pose.gaze[0], -0.25 * dir, hold * 0.75);
+            pose.gaze[1] = lerp(pose.gaze[1], -0.10, hold * 0.75);
+            pose.eyes.wink = dir * hold;
+            pose.eyes.perk = pose.eyes.perk.max(hold * 0.85);
+            pose.eyes.slit *= 1.0 - hold;
+            if hold > 0.2 {
+                pose.eyes.blink = 0.0;
+            }
+        }
+        IdleMicroAct::StartleDoubleTake => {
+            // Crisp surprised jolt with hollow shocked ring eyes -> wide-eyed rapid check -> exhale.
+            let jolt = hump(u, 0.04, 0.25);
+            let check_a = band(u, 0.25, 0.34, 0.50, 0.58);
+            let check_b = band(u, 0.56, 0.65, 0.78, 0.87);
+            let exhale = hump(u, 0.83, 0.97);
+            let shiver = (u * 26.0 * PI).sin() * jolt;
+
+            pose.offset_y += (-jolt * 6.4 + exhale * 1.8) * energy;
+            pose.offset_x += shiver * 1.9 * energy;
+            pose.scale_x += (-jolt * 0.085 + exhale * 0.04) * energy;
+            pose.scale_y += (jolt * 0.12 - exhale * 0.045) * energy;
+            pose.yaw += (check_a * 0.38 - check_b * 0.36) * dir * energy;
+            pose.roll += (shiver * 0.09 + (check_a - check_b) * 0.09 * dir) * energy;
+            let gx = (check_a - check_b) * 0.98 * dir;
+            let w = (check_a + check_b).clamp(0.0, 1.0);
+            pose.gaze[0] = lerp(pose.gaze[0], gx, w);
+            pose.gaze[1] = lerp(pose.gaze[1], -0.18 * jolt, jolt.max(w * 0.4));
+            pose.eyes.ring = pose.eyes.ring.max(band(u, 0.05, 0.11, 0.20, 0.27));
+            pose.eyes.perk = pose
+                .eyes
+                .perk
+                .max((jolt * 1.25 + check_a * 0.92 + check_b * 0.70).min(1.35));
+            pose.eyes.slit *= 1.0 - (jolt + w).clamp(0.0, 1.0);
+            if jolt > 0.12 || w > 0.2 {
+                pose.eyes.blink *= 0.1;
+            } else {
+                pose.eyes.blink = pose.eyes.blink.max(exhale * 0.85);
+            }
+        }
+        IdleMicroAct::SquishStretch => {
+            // Elastic vertical morning stretch -> soft jelly squish -> crisp bounce-back.
+            let stretch = hump(u, 0.06, 0.48);
+            let squish = hump(u, 0.46, 0.84);
+            let settle_blink = hump(u, 0.78, 0.88);
+
+            pose.offset_y += (-stretch * 4.8 + squish * 2.8) * energy;
+            pose.scale_y += (stretch * 0.15 - squish * 0.125) * energy;
+            pose.scale_x += (-stretch * 0.105 + squish * 0.13) * energy;
+            pose.pitch += (-stretch * 0.11 + squish * 0.07) * energy;
+            pose.roll += (stretch * 0.07 - squish * 0.09) * dir * energy;
+            pose.eyes.arc = pose.eyes.arc.max(stretch * 0.88);
+            pose.eyes.blink = pose.eyes.blink.max(settle_blink);
+        }
+        IdleMicroAct::SpinTwirl => {
+            // Joyful airy 360-degree twirl with wide-eyed takeoff and smiling landing!
+            let spin_u = smoothstep(0.08, 0.74, u);
+            let spin_lift = hump(u, 0.08, 0.74);
+            let land_bounce = hump(u, 0.74, 0.93);
+
+            pose.yaw += spin_u * TAU * dir;
+            pose.offset_y -= (spin_lift * 7.6 + land_bounce * 2.6) * energy;
+            pose.roll += spin_lift * 0.13 * dir * energy;
+            pose.pitch -= spin_lift * 0.09 * energy;
+            pose.scale_x += (-spin_lift * 0.055 + land_bounce * 0.05) * energy;
+            pose.scale_y += (spin_lift * 0.085 - land_bounce * 0.04) * energy;
+            pose.eyes.perk = pose.eyes.perk.max(hump(u, 0.06, 0.36) * 0.85);
+            pose.eyes.arc = pose.eyes.arc.max(band(u, 0.58, 0.70, 0.86, 0.96) * 0.98);
+            pose.eyes.slit *= 1.0 - (spin_lift + land_bounce).clamp(0.0, 1.0);
+            if spin_lift > 0.15 {
+                pose.eyes.blink = 0.0;
+            }
+        }
+        IdleMicroAct::CalmScan => {
+            // Relaxed contrast beat: gentle curious side glance + soft nod + easy breath.
+            let glance = band(u, 0.16, 0.34, 0.66, 0.86);
+            pose.gaze[0] = lerp(pose.gaze[0], 0.58 * dir, glance * 0.8);
+            pose.gaze[1] = lerp(pose.gaze[1], -0.14, glance * 0.7);
+            pose.yaw += glance * 0.14 * dir * energy;
+            pose.roll += glance * 0.05 * dir * energy;
+            pose.offset_y -= glance * 0.9 * energy;
+        }
+        IdleMicroAct::CuriousSquint => {
+            // Asymmetric big-eye / squinted-eye inquisitive look ("hmm? what's that?")
+            let hold = band(u, 0.08, 0.22, 0.76, 0.90);
+            let shift = band(u, 0.46, 0.58, 0.76, 0.88);
+            let end_blink = hump(u, 0.82, 0.92);
+
+            pose.roll += (hold * 0.22 - shift * 0.08) * dir * energy;
+            pose.yaw += (hold * 0.18 - shift * 0.12) * dir * energy;
+            pose.pitch -= hold * 0.06 * energy;
+            pose.offset_y -= hold * 1.4 * energy;
+            pose.gaze[0] = lerp(pose.gaze[0], (0.45 - shift * 0.75) * dir, hold * 0.88);
+            pose.gaze[1] = lerp(pose.gaze[1], -0.16, hold * 0.75);
+            pose.eyes.asym = dir * hold * 0.96;
+            pose.eyes.brow += hold * 0.22;
+            pose.eyes.slit *= 1.0 - hold;
+            pose.eyes.blink = if hold > 0.25 && end_blink < 0.1 {
+                pose.eyes.blink * 0.15
+            } else {
+                pose.eyes.blink.max(end_blink)
+            };
+        }
+        IdleMicroAct::SuspiciousPeer => {
+            // Lowered flat upper eyelids + slow side-eye scan ("stare...")
+            let squint = band(u, 0.06, 0.18, 0.80, 0.92);
+            let peer_a = band(u, 0.10, 0.24, 0.48, 0.58);
+            let peer_b = band(u, 0.54, 0.66, 0.80, 0.90);
+
+            let gx = (peer_a * 0.92 - peer_b * 0.88) * dir;
+            let w = (peer_a + peer_b).clamp(0.0, 1.0);
+            pose.gaze[0] = lerp(pose.gaze[0], gx, w * 0.95);
+            pose.gaze[1] = lerp(pose.gaze[1], -0.05, squint * 0.75);
+            pose.yaw += (peer_a * 0.14 - peer_b * 0.14) * dir * energy;
+            pose.pitch += squint * 0.08 * energy;
+            pose.offset_y += squint * 1.2 * energy;
+            pose.scale_x += squint * 0.03 * energy;
+            pose.scale_y -= squint * 0.035 * energy;
+            pose.eyes.upper_lid = pose.eyes.upper_lid.max(squint * 0.74);
+            pose.eyes.brow += squint * 0.26;
+            pose.eyes.slit *= 1.0 - squint;
+            if squint > 0.25 {
+                pose.eyes.blink *= 0.15;
+            }
+        }
+        IdleMicroAct::StarrySparkle => {
+            // Sudden eureka pop with glowing four-point starry eyes (`✦ ✦`)!
+            let hold = band(u, 0.10, 0.20, 0.76, 0.90);
+            let hop = hump(u, 0.08, 0.36);
+            let sway = (u * 2.5 * TAU).sin() * hold;
+
+            pose.offset_y -= (hop * 6.8 + hold * 2.2) * energy;
+            pose.scale_x += (-hop * 0.065 + hold * 0.03) * energy;
+            pose.scale_y += (hop * 0.095 + hold * 0.04) * energy;
+            pose.pitch -= (hold * 0.12 + hop * 0.06) * energy;
+            pose.roll += sway * 0.12 * energy;
+            pose.yaw += sway * 0.16 * energy;
+            pose.gaze[1] = lerp(pose.gaze[1], -0.22, hold * 0.8);
+            pose.eyes.star = pose.eyes.star.max(hold);
+            pose.eyes.perk = pose.eyes.perk.max(hold * 0.85);
+            pose.eyes.slit *= 1.0 - hold;
+            if hold > 0.2 {
+                pose.eyes.blink = 0.0;
+            }
+        }
+        IdleMicroAct::LaughSquint => {
+            // Giggly `> <` squeezed chevron laughing eyes + rapid joyful mini-hops!
+            let hold = band(u, 0.08, 0.18, 0.80, 0.92);
+            let giggle = (u * 4.5 * PI).sin().abs() * hold;
+            let rock = (u * 4.5 * TAU).sin() * hold;
+
+            pose.offset_y -= giggle * 5.2 * energy;
+            pose.offset_x += rock * 1.4 * energy;
+            pose.roll += rock * 0.14 * energy;
+            pose.yaw += rock * 0.18 * energy;
+            pose.pitch -= giggle * 0.10 * energy;
+            pose.scale_x += (0.045 - giggle * 0.075) * hold * energy;
+            pose.scale_y += (-0.04 + giggle * 0.095) * hold * energy;
+            pose.eyes.laugh = pose.eyes.laugh.max(hold);
+            pose.eyes.slit *= 1.0 - hold;
+            if hold > 0.2 {
+                pose.eyes.blink = 0.0;
+            }
+        }
+        IdleMicroAct::ShyPuppy => {
+            // Bashful pleading puppy eyes (`/ \`) with shy chin tuck & gentle sway!
+            let hold = band(u, 0.08, 0.22, 0.78, 0.92);
+            let sway = (u * 1.6 * TAU).sin() * hold;
+
+            pose.pitch += hold * 0.13 * energy;
+            pose.roll += (sway * 0.14 + hold * 0.07 * dir) * energy;
+            pose.yaw += sway * 0.16 * energy;
+            pose.offset_y += hold * 1.6 * energy;
+            pose.scale_x += hold * 0.03 * energy;
+            pose.scale_y -= hold * 0.025 * energy;
+            pose.gaze[0] = lerp(pose.gaze[0], -sway * 0.35, hold * 0.75);
+            pose.gaze[1] = lerp(pose.gaze[1], -0.28, hold * 0.85);
+            pose.eyes.brow = lerp(pose.eyes.brow, -0.92, hold);
+            pose.eyes.perk = pose.eyes.perk.max(hold * 0.65);
+            pose.eyes.slit *= 1.0 - hold;
+        }
+        IdleMicroAct::ProudSmug => {
+            // Raised lower cheek crescent smile (`◠ ◠`) with poised chin-up nod!
+            let hold = band(u, 0.08, 0.20, 0.78, 0.92);
+            let nod = (u * 2.0 * TAU).sin() * hold;
+
+            pose.pitch -= (hold * 0.12 - nod * 0.045) * energy;
+            pose.yaw += (hold * 0.18 * dir + nod * 0.08) * energy;
+            pose.roll += hold * 0.09 * dir * energy;
+            pose.offset_y -= (hold * 2.2 + nod.abs() * 1.2) * energy;
+            pose.scale_y += hold * 0.04 * energy;
+            pose.gaze[0] = lerp(pose.gaze[0], -0.28 * dir, hold * 0.75);
+            pose.gaze[1] = lerp(pose.gaze[1], 0.14, hold * 0.7);
+            pose.eyes.lower_lid = pose.eyes.lower_lid.max(hold * 0.92);
+            pose.eyes.slit *= 1.0 - hold;
+            if hold > 0.25 {
+                pose.eyes.blink *= 0.2;
+            }
+        }
+        IdleMicroAct::DrowsyYawn => {
+            // Heavy sleepy eyelids nodding downward -> brief doze -> sudden wide-eyed wake jolt!
+            let doze = band(u, 0.05, 0.24, 0.56, 0.66);
+            let nod_drop = smoothstep(0.10, 0.56, u) * (1.0 - smoothstep(0.58, 0.68, u));
+            let wake_jolt = hump(u, 0.62, 0.84);
+            let wake_look = band(u, 0.68, 0.76, 0.88, 0.96);
+
+            pose.pitch += (nod_drop * 0.28 - wake_jolt * 0.16) * energy;
+            pose.roll += (nod_drop * 0.11 * dir - wake_jolt * 0.08 * dir) * energy;
+            pose.offset_y += (nod_drop * 2.8 - wake_jolt * 5.8) * energy;
+            pose.scale_x += (nod_drop * 0.05 - wake_jolt * 0.065) * energy;
+            pose.scale_y += (-nod_drop * 0.055 + wake_jolt * 0.09) * energy;
+            pose.yaw += wake_look * 0.24 * dir * energy;
+            pose.gaze[0] = lerp(pose.gaze[0], wake_look * 0.72 * dir, wake_look);
+            pose.gaze[1] = lerp(
+                pose.gaze[1],
+                nod_drop * 0.45 - wake_jolt * 0.2,
+                (doze + wake_jolt).clamp(0.0, 1.0),
+            );
+
+            pose.eyes.upper_lid = pose.eyes.upper_lid.max(doze * 0.82);
+            pose.eyes.closed = pose.eyes.closed.max(band(u, 0.34, 0.44, 0.56, 0.64));
+            pose.eyes.perk = pose
+                .eyes
+                .perk
+                .max((wake_jolt * 1.25 + wake_look * 0.5).min(1.35));
+            if wake_jolt > 0.15 {
+                pose.eyes.blink = 0.0;
+                pose.eyes.slit = 0.0;
+            }
+        }
+        IdleMicroAct::HeartAdmire => {
+            // Plump heart eyes (`♥ ♥`) with happy floating sway and warm heartbeat pulse!
+            let hold = band(u, 0.10, 0.22, 0.78, 0.90);
+            let sway = (u * 2.0 * TAU).sin() * hold;
+            let pulse = (u * 3.0 * PI).sin().abs().powi(2) * hold;
+
+            pose.roll += sway * 0.15 * energy;
+            pose.yaw += sway * 0.14 * energy;
+            pose.pitch -= hold * 0.08 * energy;
+            pose.offset_y -= (hold * 2.5 + pulse * 2.2) * energy;
+            pose.scale_x += pulse * 0.06 * energy;
+            pose.scale_y += pulse * 0.06 * energy;
+            pose.gaze[0] = lerp(pose.gaze[0], sway * 0.22, hold * 0.7);
+            pose.gaze[1] = lerp(pose.gaze[1], -0.14, hold * 0.75);
+            pose.eyes.heart = pose.eyes.heart.max(hold);
+            pose.eyes.slit *= 1.0 - hold;
+            if hold > 0.2 {
+                pose.eyes.blink = 0.0;
+            }
+        }
+    }
 }
 
 fn compute_idle_pose_for_personality(
@@ -554,145 +1252,86 @@ fn compute_idle_pose_for_personality(
 ) -> AvatarPose {
     let mut pose = compute_idle_pose(t, phase, seed);
     match personality {
-        BotIdlePersonality::Default => pose,
+        BotIdlePersonality::Default => {}
         BotIdlePersonality::GentleRoll => {
-            // Orb: warm pendulum rolling + cozy bounce + occasional gentle smile
+            // Orb: warm pendulum rolling + cozy bounce
             let roll_wave = (t * 1.15 + phase).sin();
             let bob = (t * 2.1 + phase).cos();
-            let smile = periodic_window(t, phase * 1.7, 6.2, 0.28);
-            pose.roll = roll_wave * 0.14;
-            pose.yaw = roll_wave * 0.22 + pose.gaze[0] * 0.12;
-            pose.offset_x = roll_wave * 1.4;
-            pose.offset_y = bob * 1.9 - smile * 1.2;
-            pose.scale_x = 1.0 - bob * 0.018;
-            pose.scale_y = 1.0 + bob * 0.022;
-            pose.eyes.arc = pose.eyes.arc.max(smile * 0.92);
-            if smile > 0.25 {
-                pose.eyes.blink *= 0.2;
-            }
-            pose
+            pose.roll = roll_wave * 0.11;
+            pose.yaw = roll_wave * 0.15 + pose.gaze[0] * 0.10;
+            pose.offset_x = roll_wave * 1.1;
+            pose.offset_y = bob * 1.6;
+            pose.scale_x = 1.0 - bob * 0.016;
+            pose.scale_y = 1.0 + bob * 0.020;
         }
         BotIdlePersonality::PillBounce => {
-            // Capsule: jaunty diagonal tilt (-10° base) + buoyant jelly hops + happy arches
-            let hop_cycle = ((t * 0.92 + phase * 0.4) % 1.0 + 1.0) % 1.0;
-            let hop = if hop_cycle < 0.42 {
-                (hop_cycle / 0.42 * PI).sin()
-            } else {
-                0.0
-            };
-            let land = if (0.42..0.60).contains(&hop_cycle) {
-                ((hop_cycle - 0.42) / 0.18 * PI).sin()
-            } else {
-                0.0
-            };
-            let smile = periodic_window(t, phase * 0.9, 5.4, 0.30);
-            pose.roll = -0.17 + (t * 1.65 + phase).sin() * 0.085 + hop * 0.06;
-            pose.yaw = (t * 1.1 + phase).sin() * 0.18 + pose.gaze[0] * 0.12;
-            pose.offset_y = -hop * 4.2 + land * 1.1;
-            pose.scale_x = 1.0 - hop * 0.045 + land * 0.055;
-            pose.scale_y = 1.0 + hop * 0.065 - land * 0.055;
-            pose.eyes.arc = pose.eyes.arc.max(smile * 0.9);
-            if smile > 0.25 {
-                pose.eyes.blink *= 0.2;
-            }
-            pose
+            // Capsule: jaunty diagonal tilt (-9° base) + buoyant jelly pulse
+            let bob = (t * 2.4 + phase).sin();
+            pose.roll = -0.15 + (t * 1.55 + phase).sin() * 0.07;
+            pose.yaw = (t * 1.05 + phase).sin() * 0.13 + pose.gaze[0] * 0.10;
+            pose.offset_y = bob * 1.6;
+            pose.scale_x = 1.0 - bob * 0.022;
+            pose.scale_y = 1.0 + bob * 0.026;
         }
         BotIdlePersonality::CuriousTilt => {
-            // Kitty: curious cat-like head tilts with attentive watchful pauses
-            let tilt_slot = (t / 2.9).floor() as u32;
-            let tilt_u = (t / 2.9).fract();
-            let prev_tilt = (hash_noise(seed ^ 0x621A, tilt_slot) * 2.0 - 1.0) * 0.16;
-            let next_tilt = (hash_noise(seed ^ 0x621A, tilt_slot + 1) * 2.0 - 1.0) * 0.16;
-            let tilt = lerp(prev_tilt, next_tilt, smoothstep(0.0, 0.28, tilt_u));
+            // Kitty: attentive cat-like baseline poise + purring breath
             let purr = (t * 2.1 + phase).sin();
-            pose.roll = tilt + purr * 0.025;
-            pose.yaw = tilt * 1.2 + pose.gaze[0] * 0.14;
-            pose.pitch = -0.03 + (t * 1.2 + phase).sin() * 0.045;
-            pose.offset_y = purr * 1.35;
-            pose.scale_x = 1.0 - purr * 0.015;
-            pose.scale_y = 1.0 + purr * 0.018;
-            pose
+            pose.roll = (t * 0.95 + phase).sin() * 0.07 + purr * 0.02;
+            pose.yaw = (t * 0.85 + phase).sin() * 0.12 + pose.gaze[0] * 0.12;
+            pose.pitch = -0.025 + (t * 1.2 + phase).sin() * 0.035;
+            pose.offset_y = purr * 1.25;
+            pose.scale_x = 1.0 - purr * 0.014;
+            pose.scale_y = 1.0 + purr * 0.017;
         }
         BotIdlePersonality::PuppyWag => {
-            // Puppy: cheerful energetic wagging wiggle + excited little bounces + happy arches
-            let wag = (t * 5.2 + phase).sin();
-            let hop_env = periodic_window(t, phase * 1.1, 3.4, 0.45);
-            let bounce = (t * 4.2 + phase).sin().abs() * hop_env;
-            pose.yaw = wag * 0.16 + pose.gaze[0] * 0.12;
-            pose.roll = wag * 0.095;
-            pose.offset_x = wag * 0.9;
-            pose.offset_y = -bounce * 3.8 + (t * 2.0 + phase).sin() * 0.8;
-            pose.scale_x = 1.0 - bounce * 0.035;
-            pose.scale_y = 1.0 + bounce * 0.048;
-            pose.eyes.arc = pose.eyes.arc.max(hop_env * 0.88);
-            if hop_env > 0.3 {
-                pose.eyes.blink *= 0.2;
-            }
-            pose
+            // Puppy: cheerful energetic wagging wiggle baseline
+            let wag = (t * 4.8 + phase).sin();
+            pose.yaw = wag * 0.12 + pose.gaze[0] * 0.10;
+            pose.roll = wag * 0.075;
+            pose.offset_x = wag * 0.8;
+            pose.offset_y = (t * 2.3 + phase).sin() * 1.1;
         }
         BotIdlePersonality::SleepyFloat => {
             // Cloud: slow dreamy drift + gentle drowsiness
             let drift = (t * 0.72 + phase).sin();
             let drowsy = 0.5 + 0.5 * (t * 0.48 + phase * 1.4).sin();
-            pose.yaw = drift * 0.11;
-            pose.pitch = 0.05 + drowsy * 0.04;
-            pose.roll = (t * 0.55 + phase).cos() * 0.055;
-            pose.offset_x = drift * 1.3;
-            pose.offset_y = (t * 0.95 + phase).sin() * 2.8;
-            pose.scale_x = 1.0 + (t * 0.95 + phase).cos() * 0.02;
-            pose.scale_y = 1.0 - (t * 0.95 + phase).cos() * 0.02;
-            pose.eyes.slit = pose.eyes.slit.max(0.35 + drowsy * 0.38);
-            pose
+            pose.yaw = drift * 0.10;
+            pose.pitch = 0.04 + drowsy * 0.035;
+            pose.roll = (t * 0.55 + phase).cos() * 0.05;
+            pose.offset_x = drift * 1.1;
+            pose.offset_y = (t * 0.95 + phase).sin() * 2.4;
+            pose.scale_x = 1.0 + (t * 0.95 + phase).cos() * 0.018;
+            pose.scale_y = 1.0 - (t * 0.95 + phase).cos() * 0.018;
+            pose.eyes.slit = pose.eyes.slit.max(0.28 + drowsy * 0.30);
         }
         BotIdlePersonality::BouncyHop => {
-            // Sprout: lively spring hops with playful landing squash
-            let cycle = ((t * 0.78 + phase * 0.3) % 1.0 + 1.0) % 1.0;
-            let hop = if cycle < 0.38 {
-                (cycle / 0.38 * PI).sin()
-            } else {
-                0.0
-            };
-            let squash = if (0.38..0.56).contains(&cycle) {
-                ((cycle - 0.38) / 0.18 * PI).sin()
-            } else {
-                0.0
-            };
-            pose.offset_y = -hop * 5.2 + squash * 1.3;
-            pose.scale_x = 1.0 - hop * 0.055 + squash * 0.075;
-            pose.scale_y = 1.0 + hop * 0.08 - squash * 0.07;
-            pose.roll = (t * 1.9 + phase).sin() * 0.075;
-            pose.eyes.perk = pose.eyes.perk.max(hop * 0.65);
-            pose
+            // Sprout: lively springy baseline pulse
+            let spring = (t * 2.5 + phase).sin();
+            pose.offset_y = -spring.abs() * 1.9;
+            pose.scale_x = 1.0 - spring.abs() * 0.024;
+            pose.scale_y = 1.0 + spring.abs() * 0.03;
+            pose.roll = (t * 1.8 + phase).sin() * 0.06;
         }
         BotIdlePersonality::HappySway => {
-            // Star: sunny rhythmic sway with frequent warm arched smiles
-            let sway = (t * 1.55 + phase).sin();
-            let smile = periodic_window(t, phase * 0.8, 4.4, 0.46);
-            pose.yaw = sway * 0.22;
-            pose.roll = sway * 0.11;
-            pose.offset_x = sway * 1.1;
-            pose.offset_y = -(t * 3.1 + phase).sin().abs() * 2.1;
-            pose.eyes.arc = pose.eyes.arc.max(smile * 0.96);
-            if smile > 0.25 {
-                pose.eyes.blink *= 0.15;
-            }
-            pose
+            // Star: sunny rhythmic sway baseline
+            let sway = (t * 1.5 + phase).sin();
+            pose.yaw = sway * 0.16;
+            pose.roll = sway * 0.085;
+            pose.offset_x = sway * 0.9;
+            pose.offset_y = -(t * 3.0 + phase).sin().abs() * 1.5;
         }
         BotIdlePersonality::StepScan => {
-            // Cube: crisp quantized robotic head turns + focused pauses
-            let slot = (t / 1.9).floor() as u32;
-            let u = (t / 1.9).fract();
+            // Cube: crisp quantized robotic poise
+            let slot = (t / 2.2).floor() as u32;
+            let u = (t / 2.2).fract();
             let step_e = smoothstep(0.0, 0.16, u);
-            let prev_a = (hash_noise(seed ^ 0x7171, slot) * 2.0 - 1.0) * 0.32;
-            let next_a = (hash_noise(seed ^ 0x7171, slot + 1) * 2.0 - 1.0) * 0.32;
+            let prev_a = (hash_noise(seed ^ 0x7171, slot) * 2.0 - 1.0) * 0.22;
+            let next_a = (hash_noise(seed ^ 0x7171, slot + 1) * 2.0 - 1.0) * 0.22;
             let yaw = lerp(prev_a, next_a, step_e);
             pose.yaw = yaw;
-            pose.pitch = (t * 0.9 + phase).sin() * 0.04;
-            pose.roll = yaw * 0.12;
-            pose.offset_x = 0.0;
-            pose.offset_y = (t * 1.8 + phase).sin() * 0.9;
-            pose.gaze = [(yaw * 1.9).clamp(-0.85, 0.85), pose.gaze[1] * 0.5];
-            pose
+            pose.pitch = (t * 0.9 + phase).sin() * 0.035;
+            pose.roll = yaw * 0.10;
+            pose.offset_y = (t * 1.8 + phase).sin() * 0.85;
         }
         BotIdlePersonality::Heartbeat => {
             // Heart: warm double-beat lub-dub pulse
@@ -704,72 +1343,68 @@ fn compute_idle_pose_for_personality(
                 0.0
             };
             let pulse = beat1.max(beat2);
-            pose.scale_x = 1.0 + pulse * 0.068;
-            pose.scale_y = 1.0 + pulse * 0.068;
-            pose.offset_y = (t * 1.4 + phase).sin() * 1.5 - pulse * 1.4;
-            pose.roll = (t * 1.0 + phase).sin() * 0.06;
-            pose.eyes.arc = pose.eyes.arc.max(beat2 * 0.85);
-            pose
+            pose.scale_x = 1.0 + pulse * 0.055;
+            pose.scale_y = 1.0 + pulse * 0.055;
+            pose.offset_y = (t * 1.4 + phase).sin() * 1.3 - pulse * 1.2;
+            pose.roll = (t * 1.0 + phase).sin() * 0.05;
         }
         BotIdlePersonality::Figure8 => {
             // Sprite: airy figure-8 Lissajous hover
             let s1 = (t * 1.05 + phase).sin();
             let s2 = (t * 2.1 + phase * 2.0).sin();
-            pose.offset_x = s1 * 2.6;
-            pose.offset_y = s2 * 2.4;
-            pose.yaw = s1 * 0.24;
-            pose.roll = -s1 * 0.095;
-            pose.pitch = s2 * 0.06;
-            pose
+            pose.offset_x = s1 * 2.2;
+            pose.offset_y = s2 * 2.0;
+            pose.yaw = s1 * 0.18;
+            pose.roll = -s1 * 0.08;
+            pose.pitch = s2 * 0.05;
         }
         BotIdlePersonality::Jelly => {
             // Drop: elastic jelly breathing squash & stretch
             let wave = (t * 2.25 + phase).sin();
-            pose.scale_x = 1.0 - wave * 0.055;
-            pose.scale_y = 1.0 + wave * 0.065;
-            pose.offset_y = -wave * 1.9;
-            pose.roll = (t * 1.15 + phase).cos() * 0.06;
-            pose
+            pose.scale_x = 1.0 - wave * 0.045;
+            pose.scale_y = 1.0 + wave * 0.052;
+            pose.offset_y = -wave * 1.6;
+            pose.roll = (t * 1.15 + phase).cos() * 0.05;
         }
         BotIdlePersonality::CloverRoll => {
             // Clover: lighthearted rolling sway
             let sway = (t * 1.35 + phase).sin();
-            pose.roll = sway * 0.13;
-            pose.yaw = sway * 0.17;
-            pose.offset_x = sway * 1.1;
-            pose.offset_y = (t * 2.7 + phase).cos() * 1.4;
-            pose
+            pose.roll = sway * 0.10;
+            pose.yaw = sway * 0.14;
+            pose.offset_x = sway * 0.9;
+            pose.offset_y = (t * 2.7 + phase).cos() * 1.2;
         }
         BotIdlePersonality::CalmNod => {
             // Crown: composed chin-up nod with regal steadiness
             let nod = (t * 1.05 + phase).sin();
-            pose.yaw = (t * 0.62 + phase).sin() * 0.14;
-            pose.pitch = -0.05 + nod * 0.065;
-            pose.roll = (t * 0.62 + phase).cos() * 0.035;
-            pose.offset_y = nod * 1.3;
-            pose
+            pose.yaw = (t * 0.62 + phase).sin() * 0.12;
+            pose.pitch = -0.04 + nod * 0.05;
+            pose.roll = (t * 0.62 + phase).cos() * 0.03;
+            pose.offset_y = nod * 1.1;
         }
         BotIdlePersonality::CozyRock => {
             // Mug: cozy gentle rocking tilt
             let rock = (t * 1.25 + phase).sin();
-            pose.roll = rock * 0.095;
-            pose.yaw = rock * 0.12;
-            pose.offset_y = (t * 2.5 + phase).cos() * 1.05;
-            pose.scale_x = 1.0 + (t * 1.25 + phase).cos() * 0.014;
-            pose.scale_y = 1.0 - (t * 1.25 + phase).cos() * 0.014;
-            pose
+            pose.roll = rock * 0.08;
+            pose.yaw = rock * 0.10;
+            pose.offset_y = (t * 2.5 + phase).cos() * 0.95;
+            pose.scale_x = 1.0 + (t * 1.25 + phase).cos() * 0.012;
+            pose.scale_y = 1.0 - (t * 1.25 + phase).cos() * 0.012;
         }
         BotIdlePersonality::Levitate => {
             // Crystal: serene slow levitation with subtle 3D facet turn
             let float_y = (t * 1.1 + phase).sin();
             let turn = (t * 0.65 + phase).sin();
-            pose.offset_y = float_y * 3.1;
-            pose.yaw = turn * 0.30;
-            pose.pitch = -0.04 + (t * 0.85 + phase).cos() * 0.045;
-            pose.roll = turn * 0.04;
-            pose
+            pose.offset_y = float_y * 2.6;
+            pose.yaw = turn * 0.22;
+            pose.pitch = -0.035 + (t * 0.85 + phase).cos() * 0.04;
+            pose.roll = turn * 0.035;
         }
     }
+
+    // Layer chained expressive micro-acts seamlessly over the baseline personality.
+    apply_idle_micro_act(&mut pose, personality, t, seed);
+    pose
 }
 
 fn compute_idle_pose(t: f32, phase: f32, seed: u32) -> AvatarPose {
@@ -886,6 +1521,7 @@ fn compute_working_pose(t: f32, phase: f32, seed: u32) -> AvatarPose {
         gaze: [gx, gy],
         eyes: EyeLook {
             blink: compute_blink(t * 1.25, seed ^ 0x99),
+            brow: 0.48 + ribbon_env * 0.18,
             ..EyeLook::default()
         },
         ribbons,
@@ -916,7 +1552,9 @@ fn compute_waiting_pose(t: f32, phase: f32, seed: u32) -> AvatarPose {
         gaze: [0.62 + drift * 0.14, -0.12 + sigh * 0.18],
         eyes: EyeLook {
             blink: compute_blink(t * 0.75, seed ^ 0x44),
-            slit: 0.72 + sigh * 0.18,
+            slit: 0.42 + sigh * 0.18,
+            upper_lid: 0.46 + sigh * 0.24,
+            brow: -0.28 - sigh * 0.18,
             ..EyeLook::default()
         },
         ribbons: Vec::new(),
@@ -974,7 +1612,7 @@ fn compute_paused_pose(t: f32, phase: f32) -> AvatarPose {
 
 fn compute_done_pose(t: f32, phase: f32) -> AvatarPose {
     // Celebratory cycle: energetic 360-degree spin inside a 3-hoop (9-ribbon) cage,
-    // followed by a joyful bounce & brief rest before repeating.
+    // followed by a joyful starry-eyed bounce & smiling rest before repeating.
     let cycle = 3.8_f32;
     let u = ((t + phase * 0.2) / cycle).fract();
 
@@ -998,6 +1636,8 @@ fn compute_done_pose(t: f32, phase: f32) -> AvatarPose {
         Vec::new()
     };
 
+    let star_flash = band(u, 0.44, 0.50, 0.68, 0.76);
+
     AvatarPose {
         yaw,
         pitch: -0.08 - hop * 0.012,
@@ -1010,6 +1650,7 @@ fn compute_done_pose(t: f32, phase: f32) -> AvatarPose {
         gaze: [0.0, -0.1],
         eyes: EyeLook {
             arc: 1.0,
+            star: star_flash,
             ..EyeLook::default()
         },
         ribbons,
@@ -1171,6 +1812,15 @@ pub fn blend_poses(from: &AvatarPose, to: &AvatarPose, t: f32) -> AvatarPose {
             slit: lerp(from.eyes.slit, to.eyes.slit, ease),
             closed: lerp(from.eyes.closed, to.eyes.closed, ease),
             perk: lerp(from.eyes.perk, to.eyes.perk, ease),
+            wink: lerp(from.eyes.wink, to.eyes.wink, ease),
+            laugh: lerp(from.eyes.laugh, to.eyes.laugh, ease),
+            star: lerp(from.eyes.star, to.eyes.star, ease),
+            heart: lerp(from.eyes.heart, to.eyes.heart, ease),
+            brow: lerp(from.eyes.brow, to.eyes.brow, ease),
+            upper_lid: lerp(from.eyes.upper_lid, to.eyes.upper_lid, ease),
+            lower_lid: lerp(from.eyes.lower_lid, to.eyes.lower_lid, ease),
+            asym: lerp(from.eyes.asym, to.eyes.asym, ease),
+            ring: lerp(from.eyes.ring, to.eyes.ring, ease),
         },
         ribbons,
         mark,

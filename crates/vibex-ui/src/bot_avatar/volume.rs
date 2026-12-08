@@ -343,9 +343,9 @@ fn compute_eye_plane(
     let effective_scale = (eyes.scale * safe_boost).clamp(0.5, 1.85);
 
     let eye_r = BASE_EYE_RADIUS * effective_scale;
-    let max_shift = (min_clearance - eye_r - MIN_EYE_EDGE_CLEARANCE * 0.35).clamp(1.2, 6.2);
-    let gaze_x = max_shift.min(bounds.width() * 0.085);
-    let gaze_y = (max_shift * 0.72).min(bounds.height() * 0.068);
+    let max_shift = (min_clearance - eye_r - MIN_EYE_EDGE_CLEARANCE * 0.25).clamp(1.6, 7.8);
+    let gaze_x = max_shift.min(bounds.width() * 0.115);
+    let gaze_y = (max_shift * 0.78).min(bounds.height() * 0.09);
 
     EyePlane {
         center: [eyes.x, eyes.y],

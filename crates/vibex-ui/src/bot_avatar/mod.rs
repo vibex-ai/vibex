@@ -267,6 +267,164 @@ mod tests {
     }
 
     #[test]
+    fn idle_choreography_chains_look_around_wide_eyes_hops_and_wink() {
+        let presets = gallery_presets();
+        let mut saw_look_left = false;
+        let mut saw_look_right = false;
+        let mut saw_wide_eyes = false;
+        let mut saw_hop = false;
+        let mut saw_wink = false;
+        let mut saw_star = false;
+        let mut saw_heart = false;
+        let mut saw_laugh = false;
+        let mut saw_asym = false;
+        let mut saw_upper_lid = false;
+        let mut saw_lower_lid = false;
+        let mut saw_shy_brow = false;
+        let mut saw_ring = false;
+
+        // Sample across a 50s window across presets to ensure the chained
+        // procedural choreographer exercises the full expression repertoire.
+        for preset in presets.iter().take(10) {
+            let seed = hash_seed(&preset.spec.id);
+            for step in 0..500 {
+                let t = step as f32 * 0.1;
+                let pose = compute_pose_with_personality(
+                    AvatarMotionState::Idle,
+                    t,
+                    seed,
+                    AvatarMood::Neutral,
+                    None,
+                    preset.personality,
+                    false,
+                );
+                if pose.gaze[0] < -0.55 {
+                    saw_look_left = true;
+                }
+                if pose.gaze[0] > 0.55 {
+                    saw_look_right = true;
+                }
+                if pose.eyes.perk > 0.85 {
+                    saw_wide_eyes = true;
+                }
+                if pose.offset_y < -4.0 {
+                    saw_hop = true;
+                }
+                if pose.eyes.wink.abs() > 0.55 {
+                    saw_wink = true;
+                }
+                if pose.eyes.star > 0.65 {
+                    saw_star = true;
+                }
+                if pose.eyes.heart > 0.65 {
+                    saw_heart = true;
+                }
+                if pose.eyes.laugh > 0.65 {
+                    saw_laugh = true;
+                }
+                if pose.eyes.asym.abs() > 0.65 {
+                    saw_asym = true;
+                }
+                if pose.eyes.upper_lid > 0.60 {
+                    saw_upper_lid = true;
+                }
+                if pose.eyes.lower_lid > 0.65 {
+                    saw_lower_lid = true;
+                }
+                if pose.eyes.brow < -0.60 {
+                    saw_shy_brow = true;
+                }
+                if pose.eyes.ring > 0.65 {
+                    saw_ring = true;
+                }
+            }
+        }
+
+        assert!(saw_look_left, "idle choreography should look left");
+        assert!(saw_look_right, "idle choreography should look right");
+        assert!(saw_wide_eyes, "idle choreography should widen eyes");
+        assert!(saw_hop, "idle choreography should include vertical hops");
+        assert!(saw_wink, "idle choreography should include winks");
+        assert!(saw_star, "idle choreography should include starry eyes");
+        assert!(saw_heart, "idle choreography should include heart eyes");
+        assert!(saw_laugh, "idle choreography should include > < laugh eyes");
+        assert!(
+            saw_asym,
+            "idle choreography should include curious asym eyes"
+        );
+        assert!(
+            saw_upper_lid,
+            "idle choreography should include side-eye/drowsy upper lids"
+        );
+        assert!(
+            saw_lower_lid,
+            "idle choreography should include proud crescent lower lids"
+        );
+        assert!(
+            saw_shy_brow,
+            "idle choreography should include shy puppy brows"
+        );
+        assert!(
+            saw_ring,
+            "idle choreography should include startled ring eyes"
+        );
+
+        // Verify every expressive eye shape projects and renders valid SVG cleanly.
+        let vol = get_or_build_volume(&presets[0].spec, DEFAULT_AVATAR_DEPTH);
+        let palette = AvatarRenderPalette::from_bot_color(presets[0].default_color, true);
+        let eye_looks = [
+            EyeLook {
+                perk: 1.25,
+                wink: 0.9,
+                ..EyeLook::default()
+            },
+            EyeLook {
+                star: 1.0,
+                ..EyeLook::default()
+            },
+            EyeLook {
+                heart: 1.0,
+                ..EyeLook::default()
+            },
+            EyeLook {
+                laugh: 1.0,
+                ..EyeLook::default()
+            },
+            EyeLook {
+                ring: 1.0,
+                ..EyeLook::default()
+            },
+            EyeLook {
+                asym: 0.95,
+                brow: 0.25,
+                ..EyeLook::default()
+            },
+            EyeLook {
+                upper_lid: 0.78,
+                brow: 0.45,
+                ..EyeLook::default()
+            },
+            EyeLook {
+                lower_lid: 0.9,
+                ..EyeLook::default()
+            },
+            EyeLook {
+                brow: -0.9,
+                perk: 0.6,
+                ..EyeLook::default()
+            },
+        ];
+        for eyes in eye_looks {
+            let mut pose = compute_static_pose(AvatarMotionState::Idle, AvatarMood::Neutral, None);
+            pose.eyes = eyes;
+            let frame = project_frame(&vol, &pose, palette);
+            assert_eq!(frame.eyes.len(), 2);
+            let svg = render_frame_svg(&frame, 96, true);
+            assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>"));
+        }
+    }
+
+    #[test]
     fn eager_and_cheering_moods_produce_distinct_expressive_poses() {
         let seed = hash_seed("preset-kitty");
         let eager = compute_pose(
