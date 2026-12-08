@@ -13772,6 +13772,10 @@ pub struct VibexWorkbench {
     pending_new_session: Option<PendingNewSession>,
     pending_new_session_titles: HashMap<String, String>,
     pending_initial_turn_interrupts: BTreeMap<String, watch::Sender<bool>>,
+    /// Sessions whose pending initial-turn interrupt actually acquired
+    /// `agent_action_pending`, so background initial-turn interrupts settling
+    /// never clear another selected session's active lock.
+    pending_initial_turn_interrupt_locks: BTreeSet<String>,
     /// The sidebar folder the open new-session draft was started from, when the
     /// user asked for it with a folder row's new-chat action. The session the
     /// draft creates is filed under that folder instead of the project root.
@@ -14068,12 +14072,17 @@ pub struct VibexWorkbench {
     /// Sessions whose live Agent runtime advertised native steering. The queue
     /// exposes the native steer action only for these sessions.
     native_steering_supported_session_ids: BTreeSet<String>,
+    /// Sessions whose live Agent runtime explicitly reported that native
+    /// steering is unsupported, so cold or in-flight probes do not falsely
+    /// bypass native steering.
+    native_steering_unsupported_session_ids: BTreeSet<String>,
     /// Last runtime activation generation probed for native steering, so a
     /// runtime switch re-probes once instead of on every selection event.
     native_steering_probed_generations: BTreeMap<String, i64>,
-    /// Queued message ids whose native steer RPC is currently in flight, so
-    /// duplicate taps from mobile or desktop cannot double-inject a message.
-    in_flight_native_steer_message_ids: BTreeSet<u64>,
+    /// Queued message ids whose native steer RPC is currently in flight, mapped
+    /// to their session id so duplicate taps, concurrent steers, or background
+    /// queue dispatches cannot race the same session.
+    in_flight_native_steer_message_ids: BTreeMap<u64, VibexSessionId>,
     /// Session ids with an interrupt RPC currently in flight, so background
     /// steers never race two interrupts on the same session.
     in_flight_interrupt_sessions: BTreeSet<String>,
@@ -15843,6 +15852,7 @@ impl VibexWorkbench {
             pending_new_session: None,
             pending_new_session_titles: HashMap::new(),
             pending_initial_turn_interrupts: BTreeMap::new(),
+            pending_initial_turn_interrupt_locks: BTreeSet::new(),
             new_session_folder_id: None,
             new_session_group_id: None,
             new_session_open: false,
@@ -15954,8 +15964,9 @@ impl VibexWorkbench {
             composer_queue_steering_dispatches: BTreeMap::new(),
             composer_queue_dispatch_fences: BTreeMap::new(),
             native_steering_supported_session_ids: BTreeSet::new(),
+            native_steering_unsupported_session_ids: BTreeSet::new(),
             native_steering_probed_generations: BTreeMap::new(),
-            in_flight_native_steer_message_ids: BTreeSet::new(),
+            in_flight_native_steer_message_ids: BTreeMap::new(),
             in_flight_interrupt_sessions: BTreeSet::new(),
             optimistic_user_messages: BTreeMap::new(),
             remote_pending_submission_keys: BTreeMap::new(),
@@ -23780,6 +23791,10 @@ impl VibexWorkbench {
         self.agent_action_pending = false;
         self.agent_action_task = None;
         self.pending_initial_turn_interrupts.clear();
+        self.pending_initial_turn_interrupt_locks.clear();
+        self.native_steering_supported_session_ids.clear();
+        self.native_steering_unsupported_session_ids.clear();
+        self.native_steering_probed_generations.clear();
         self.in_flight_native_steer_message_ids.clear();
         self.in_flight_interrupt_sessions.clear();
         self.runtime_authentication_generation =
@@ -36030,6 +36045,10 @@ impl VibexWorkbench {
         };
         self.native_steering_probed_generations
             .insert(session_key.clone(), activation_generation);
+        self.native_steering_unsupported_session_ids
+            .remove(&session_key);
+        let authority_generation = self.authority_generation;
+        let was_active = self.agent_session_is_active(session_id);
         let probe_session_id = session_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
@@ -36037,17 +36056,48 @@ impl VibexWorkbench {
                 .native_steering_supported(probe_session_id)
                 .await
         });
+        let callback_session_id = session_id.clone();
         cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
-                    let supported = matches!(outcome, Ok(Ok(true)));
-                    let changed = if supported {
-                        this.native_steering_supported_session_ids
-                            .insert(session_key.clone())
-                    } else {
-                        this.native_steering_supported_session_ids
-                            .remove(&session_key)
+                    if this.authority_generation != authority_generation
+                        || this.native_steering_probed_generations.get(&session_key)
+                            != Some(&activation_generation)
+                    {
+                        return;
+                    }
+                    let changed = match outcome {
+                        Ok(Ok(true)) => {
+                            let supported_changed = this
+                                .native_steering_supported_session_ids
+                                .insert(session_key.clone());
+                            let unsupported_changed = this
+                                .native_steering_unsupported_session_ids
+                                .remove(&session_key);
+                            supported_changed || unsupported_changed
+                        }
+                        Ok(Ok(false)) => {
+                            let supported_changed = this
+                                .native_steering_supported_session_ids
+                                .remove(&session_key);
+                            // A cold idle session without a live ACP attachment
+                            // answers `false` before its runtime has started, so
+                            // only an active session's negative answer proves
+                            // native steering is unsupported.
+                            let unsupported_changed = if was_active
+                                || this.agent_session_is_active(&callback_session_id)
+                            {
+                                this.native_steering_unsupported_session_ids
+                                    .insert(session_key.clone())
+                            } else {
+                                false
+                            };
+                            supported_changed || unsupported_changed
+                        }
+                        Ok(Err(_)) | Err(_) => this
+                            .native_steering_supported_session_ids
+                            .remove(&session_key),
                     };
                     if changed {
                         cx.notify();
@@ -43273,6 +43323,7 @@ impl VibexWorkbench {
         let now_ms = unix_timestamp_ms();
         let Some(index) = message_schedule::next_queue_message_index(&self.composer_queue, |id| {
             self.queue_message_is_being_edited(id)
+                || self.in_flight_native_steer_message_ids.contains_key(&id)
         }) else {
             return false;
         };
@@ -43344,6 +43395,10 @@ impl VibexWorkbench {
                 && !self.probe_composer_queue_turn_status(&session_id, cx));
         if !dispatch_enabled
             || self.agent_action_pending
+            || self
+                .in_flight_interrupt_sessions
+                .contains(session_id.as_str())
+            || self.in_flight_native_steer_for_session(&session_id)
             || fence_blocks
             || composer_queue_session_blocks_dispatch(
                 behavior,
@@ -43457,11 +43512,20 @@ impl VibexWorkbench {
     /// turn, and the reader's next stop would release it again as a turn of its
     /// own.
     fn composer_queue_handover_must_wait(&self, session_id: &VibexSessionId) -> bool {
-        composer_queue_fence_waits(
-            self.session_turn_pending(session_id),
-            self.registered_session(session_id.as_str())
-                .map(|session| session.state),
-        )
+        self.in_flight_interrupt_sessions
+            .contains(session_id.as_str())
+            || self.in_flight_native_steer_for_session(session_id)
+            || composer_queue_fence_waits(
+                self.session_turn_pending(session_id),
+                self.registered_session(session_id.as_str())
+                    .map(|session| session.state),
+            )
+    }
+
+    fn in_flight_native_steer_for_session(&self, session_id: &VibexSessionId) -> bool {
+        self.in_flight_native_steer_message_ids
+            .values()
+            .any(|active_session_id| active_session_id == session_id)
     }
 
     /// Drops the fence of the handed-over message `message_id`.
@@ -44000,11 +44064,8 @@ impl VibexWorkbench {
         };
         let session_id = message.session_id.clone();
         let known_unsupported = self
-            .native_steering_probed_generations
-            .contains_key(session_id.as_str())
-            && !self
-                .native_steering_supported_session_ids
-                .contains(session_id.as_str());
+            .native_steering_unsupported_session_ids
+            .contains(session_id.as_str());
         if self.agent_session_is_active(&session_id)
             && message.mentions.is_empty()
             && message.command_invocation.is_none()
@@ -44037,6 +44098,13 @@ impl VibexWorkbench {
         else {
             return;
         };
+        if self.in_flight_native_steer_for_session(&session_id)
+            || self
+                .in_flight_interrupt_sessions
+                .contains(session_id.as_str())
+        {
+            return;
+        }
         // An explicit per-message send clears the deadline: the reader asked
         // for this message now, and the entry must not re-arm its old moment —
         // whether the send lands here or after the busy turn it interrupts
@@ -44049,23 +44117,18 @@ impl VibexWorkbench {
             message.scheduled_at_ms = None;
         }
         if self.agent_session_is_active(&session_id) {
-            if !self
-                .in_flight_interrupt_sessions
-                .contains(session_id.as_str())
-            {
-                // The turn in the way has to stop first. The intent remembers
-                // WHICH message the reader sent, so the settled queue
-                // re-evaluation dispatches that one — not whatever sits at the
-                // head by then.
-                self.composer_queue_steering_dispatches
-                    .insert(session_id.as_str().to_string(), message_id);
-                self.interrupt_session_by_id_with_queue_behavior(
-                    session_id,
-                    ComposerQueueInterruptBehavior::Steer,
-                    window,
-                    cx,
-                );
-            }
+            // The turn in the way has to stop first. The intent remembers
+            // WHICH message the reader sent, so the settled queue
+            // re-evaluation dispatches that one — not whatever sits at the
+            // head by then.
+            self.composer_queue_steering_dispatches
+                .insert(session_id.as_str().to_string(), message_id);
+            self.interrupt_session_by_id_with_queue_behavior(
+                session_id,
+                ComposerQueueInterruptBehavior::Steer,
+                window,
+                cx,
+            );
         } else {
             self.dispatch_explicit_queue_message(
                 message_id,
@@ -48317,15 +48380,23 @@ impl VibexWorkbench {
                 // invoke AgentManager::interrupt after that fence exists.
                 self.in_flight_interrupt_sessions
                     .remove(session_id.as_str());
-                if is_selected {
+                if is_selected && !self.agent_action_pending {
                     self.agent_action_pending = true;
                     self.agent_error = None;
+                    self.pending_initial_turn_interrupt_locks
+                        .insert(session_id.as_str().to_string());
                 }
                 cx.notify();
                 return;
             }
             self.pending_initial_turn_interrupts
                 .remove(session_id.as_str());
+            if self
+                .pending_initial_turn_interrupt_locks
+                .remove(session_id.as_str())
+            {
+                self.release_initial_turn_interrupt_lock(true);
+            }
         }
         let took_action_lock = is_selected && !self.agent_action_pending;
         if took_action_lock {
@@ -48467,9 +48538,18 @@ impl VibexWorkbench {
             self.steer_composer_queue_message(message_id, window, cx);
             return;
         }
-        if !self.in_flight_native_steer_message_ids.insert(message_id) {
+        if self
+            .in_flight_interrupt_sessions
+            .contains(session_id.as_str())
+            || self.in_flight_native_steer_for_session(&session_id)
+            || self
+                .in_flight_native_steer_message_ids
+                .contains_key(&message_id)
+        {
             return;
         }
+        self.in_flight_native_steer_message_ids
+            .insert(message_id, session_id.clone());
         if let Some(queued) = self
             .composer_queue
             .iter_mut()
@@ -48531,6 +48611,8 @@ impl VibexWorkbench {
                 if injected {
                     this.native_steering_supported_session_ids
                         .insert(session_id.as_str().to_string());
+                    this.native_steering_unsupported_session_ids
+                        .remove(session_id.as_str());
                     this.composer_queue.retain(|queued| queued.id != message_id);
                     this.clear_empty_composer_queue_pause(session_id.as_str());
                     this.set_session_turn_pending(&session_id, true);
@@ -48544,11 +48626,38 @@ impl VibexWorkbench {
                     cx.notify();
                     return;
                 }
+                if matches!(
+                    &outcome,
+                    Ok(Err(error))
+                        if matches!(
+                            error.code.as_str(),
+                            "provider_steering_unsupported"
+                                | "acp_steering_unsupported"
+                                | "agent_steering_unavailable"
+                        )
+                ) {
+                    this.native_steering_supported_session_ids
+                        .remove(session_id.as_str());
+                    this.native_steering_unsupported_session_ids
+                        .insert(session_id.as_str().to_string());
+                }
                 this.discard_optimistic_user_message_by_item_id(&session_id, &optimistic_item_id);
+                let still_queued = this
+                    .composer_queue
+                    .iter()
+                    .any(|queued| queued.id == message_id);
                 // `PromptRequired` and transport failures keep the
                 // universal cancel + resend fallback, which owns idle
                 // dispatch and pause state.
                 this.steer_composer_queue_message(message_id, window, cx);
+                if !still_queued {
+                    this.maybe_dispatch_next_composer_queue_message(
+                        Some(&session_id),
+                        ComposerQueueDispatchBehavior::Automatic,
+                        window,
+                        cx,
+                    );
+                }
             });
         })
         .detach();
@@ -49451,12 +49560,14 @@ impl VibexWorkbench {
         self.optimistic_runtime_selections
             .remove(session_id.as_str());
         self.pending_new_session_titles.remove(session_id.as_str());
-        let interrupted = self
+        let _ = self
             .pending_initial_turn_interrupts
+            .remove(session_id.as_str());
+        if self
+            .pending_initial_turn_interrupt_locks
             .remove(session_id.as_str())
-            .is_some_and(|interrupt| *interrupt.borrow());
-        if interrupted {
-            self.agent_action_pending = false;
+        {
+            self.release_initial_turn_interrupt_lock(true);
         }
         self.discard_optimistic_user_messages(session_id);
         // The session never existed, so its durable submission never will
@@ -51577,7 +51688,12 @@ impl VibexWorkbench {
                         let _ = entity.update_in(cx, |this, _window, cx| {
                             this.pending_initial_turn_interrupts
                                 .remove(session_id.as_str());
-                            this.release_initial_turn_interrupt_lock(true);
+                            if this
+                                .pending_initial_turn_interrupt_locks
+                                .remove(session_id.as_str())
+                            {
+                                this.release_initial_turn_interrupt_lock(true);
+                            }
                             if this.session_turn_generation(&session_id) == initial_turn_generation
                             {
                                 this.set_session_turn_pending(&session_id, false);
@@ -51590,11 +51706,13 @@ impl VibexWorkbench {
             let outcome = runner.await;
             let _ = entity.update_in(cx, |this, window, cx| {
                 let cleanup_session_id = created_session_id.as_ref().unwrap_or(&pending_session_id);
-                let initial_turn_interrupted = this
+                let _ = this
                     .pending_initial_turn_interrupts
-                    .remove(cleanup_session_id.as_str())
-                    .is_some_and(|interrupt| *interrupt.borrow());
-                this.release_initial_turn_interrupt_lock(initial_turn_interrupted);
+                    .remove(cleanup_session_id.as_str());
+                let held_initial_turn_interrupt_lock = this
+                    .pending_initial_turn_interrupt_locks
+                    .remove(cleanup_session_id.as_str());
+                this.release_initial_turn_interrupt_lock(held_initial_turn_interrupt_lock);
                 let turn_is_current =
                     this.session_turn_generation(cleanup_session_id) == initial_turn_generation;
                 if has_initial_message && !initial_turn_interrupt_settled && turn_is_current {
@@ -89371,9 +89489,7 @@ impl VibexWorkbench {
                                 ))
                                 .disabled(
                                     self.agent_action_pending
-                                        || self
-                                            .in_flight_native_steer_message_ids
-                                            .contains(&message_id)
+                                        || self.in_flight_native_steer_for_session(&session_id)
                                         || self
                                             .in_flight_interrupt_sessions
                                             .contains(session_id.as_str()),
@@ -89403,9 +89519,7 @@ impl VibexWorkbench {
                             ))
                             .disabled(
                                 self.agent_action_pending
-                                    || self
-                                        .in_flight_native_steer_message_ids
-                                        .contains(&message_id)
+                                    || self.in_flight_native_steer_for_session(&session_id)
                                     || self
                                         .in_flight_interrupt_sessions
                                         .contains(session_id.as_str()),
@@ -144073,6 +144187,296 @@ mod tests {
         assert!(native_steer.contains("discard_optimistic_user_message_by_item_id"));
         assert!(native_steer.contains(".detach();"));
         assert!(native_steer.contains("queued.scheduled_at_ms = None;"));
+    }
+
+    #[gpui::test]
+    fn in_flight_native_steer_and_interrupt_guard_queue_dispatch_and_capability_routing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            gpui_tokio::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let offline = Arc::new(vibex_backend::DisconnectedBackend);
+        let facade = BackendFacade::new(
+            vibex_backend::BackendCapabilitySnapshot::disconnected_v1(),
+            offline.clone(),
+            offline.clone(),
+            offline.clone(),
+            offline.clone(),
+            offline.clone(),
+            offline.clone(),
+            offline.clone(),
+            offline.clone(),
+            offline,
+        );
+        let workbench = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut view = VibexWorkbench::with_initial_state(
+                    None,
+                    DesktopUiStateV1::default(),
+                    None,
+                    window,
+                    cx,
+                );
+                view.backend = Some(facade);
+                view
+            });
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        let project_id = ProjectId::parse("project_steer_guard").unwrap();
+        let workspace_id = vibex_core::WorkspaceId::parse("workspace_steer_guard").unwrap();
+        let session_a = VibexSessionId::parse("session_steer_a").unwrap();
+        let session_b = VibexSessionId::parse("session_steer_b").unwrap();
+        let runtime = SessionRuntimeSelection::provider(
+            AgentId::parse("codex").unwrap(),
+            ProviderProfileId::parse("provider_test").unwrap(),
+            "gpt-5",
+        );
+        let future_ms = unix_timestamp_ms() + 60_000;
+        let make_session = |id: &VibexSessionId, state: AgentSessionState| AgentSession {
+            id: id.clone(),
+            title: id.as_str().to_string(),
+            project_id: project_id.clone(),
+            workspace_id: workspace_id.clone(),
+            workspace_root: "/workspace/steer_guard".into(),
+            workspace_mode: WorkspaceMode::CurrentCheckout,
+            agent_id: AgentId::parse("codex").unwrap(),
+            state,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: 100,
+            updated_at_ms: 200,
+            last_message_at_ms: 250,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+
+        cx.update(|window, cx| {
+            workbench.update(cx, |this, cx| {
+                this.sessions = vec![
+                    make_session(&session_a, AgentSessionState::Idle),
+                    make_session(&session_b, AgentSessionState::Idle),
+                ];
+                this.selected_session_id = Some(session_b.clone());
+                this.cache_auto_continue_turn_status(&session_a, 200, Some(true), cx);
+                this.cache_auto_continue_turn_status(&session_b, 200, Some(true), cx);
+                this.composer_queue = vec![
+                    ComposerQueueMessage {
+                        id: 1,
+                        session_id: session_a.clone(),
+                        desired_runtime: runtime.clone(),
+                        text: "first".into(),
+                        attachments: Vec::new(),
+                        command_invocation: None,
+                        scheduled_at_ms: None,
+                        mentions: Vec::new(),
+                        dispatch_key: mint_composer_queue_dispatch_key(),
+                    },
+                    ComposerQueueMessage {
+                        id: 2,
+                        session_id: session_a.clone(),
+                        desired_runtime: runtime.clone(),
+                        text: "second".into(),
+                        attachments: Vec::new(),
+                        command_invocation: None,
+                        scheduled_at_ms: Some(future_ms),
+                        mentions: Vec::new(),
+                        dispatch_key: mint_composer_queue_dispatch_key(),
+                    },
+                ];
+
+                // While msg 1's native steer is in flight on session_a, handover
+                // and automatic queue dispatch for session_a must block (while
+                // session_b stays unblocked) and steer/send-now on msg 2 must
+                // return early without wiping msg 2's schedule.
+                this.in_flight_native_steer_message_ids
+                    .insert(1, session_a.clone());
+                assert!(this.composer_queue_handover_must_wait(&session_a));
+                assert!(!this.composer_queue_handover_must_wait(&session_b));
+                assert!(!this.maybe_dispatch_next_composer_queue_message(
+                    Some(&session_a),
+                    ComposerQueueDispatchBehavior::Automatic,
+                    window,
+                    cx,
+                ));
+                assert_eq!(this.composer_queue.len(), 2);
+
+                this.steer_composer_queue_message(2, window, cx);
+                assert_eq!(this.composer_queue[1].scheduled_at_ms, Some(future_ms));
+                this.native_steer_composer_queue_message(2, window, cx);
+                assert!(!this.in_flight_native_steer_message_ids.contains_key(&2));
+                assert_eq!(this.composer_queue[1].scheduled_at_ms, Some(future_ms));
+
+                // Same guards while an interrupt is in flight on session_a.
+                this.in_flight_native_steer_message_ids.clear();
+                this.in_flight_interrupt_sessions
+                    .insert(session_a.as_str().to_string());
+                assert!(this.composer_queue_handover_must_wait(&session_a));
+                assert!(!this.maybe_dispatch_next_composer_queue_message(
+                    Some(&session_a),
+                    ComposerQueueDispatchBehavior::Automatic,
+                    window,
+                    cx,
+                ));
+                this.steer_composer_queue_message(2, window, cx);
+                assert_eq!(this.composer_queue[1].scheduled_at_ms, Some(future_ms));
+
+                // An in-flight or cold idle probe (recorded only in
+                // `native_steering_probed_generations`) must NOT bypass native
+                // steering when `send_queued_message_now` runs on an active
+                // session.
+                this.in_flight_interrupt_sessions.clear();
+                this.sessions[0].state = AgentSessionState::Running;
+                this.native_steering_probed_generations
+                    .insert(session_a.as_str().to_string(), 1);
+                this.send_queued_message_now(1, window, cx);
+                assert!(
+                    this.in_flight_native_steer_message_ids.contains_key(&1),
+                    "probed_generations without explicit unsupported verdict must still attempt native steering"
+                );
+                assert!(!this.in_flight_interrupt_sessions.contains(session_a.as_str()));
+
+                // Once explicitly marked unsupported, `send_queued_message_now`
+                // skips native steering and goes straight to interrupt + resend.
+                this.in_flight_native_steer_message_ids.clear();
+                this.native_steering_unsupported_session_ids
+                    .insert(session_a.as_str().to_string());
+                this.send_queued_message_now(2, window, cx);
+                assert!(!this.in_flight_native_steer_message_ids.contains_key(&2));
+                assert!(this.in_flight_interrupt_sessions.contains(session_a.as_str()));
+                assert_eq!(
+                    this.composer_queue_steering_dispatches
+                        .get(session_a.as_str()),
+                    Some(&2)
+                );
+                assert_eq!(this.composer_queue[1].scheduled_at_ms, None);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn background_initial_turn_interrupt_preserves_selected_session_action_lock(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            gpui_tokio::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let offline = Arc::new(vibex_backend::DisconnectedBackend);
+        let facade = BackendFacade::new(
+            vibex_backend::BackendCapabilitySnapshot::disconnected_v1(),
+            offline.clone(),
+            offline.clone(),
+            offline.clone(),
+            offline.clone(),
+            offline.clone(),
+            offline.clone(),
+            offline.clone(),
+            offline.clone(),
+            offline,
+        );
+        let workbench = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut view = VibexWorkbench::with_initial_state(
+                    None,
+                    DesktopUiStateV1::default(),
+                    None,
+                    window,
+                    cx,
+                );
+                view.backend = Some(facade);
+                view
+            });
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        let selected_id = VibexSessionId::parse("session_selected_busy").unwrap();
+        let background_id = VibexSessionId::parse("session_bg_initial").unwrap();
+        let selected_pending_id = VibexSessionId::parse("session_selected_initial").unwrap();
+
+        cx.update(|window, cx| {
+            workbench.update(cx, |this, cx| {
+                // Background initial-turn interrupt while another selected
+                // session holds `agent_action_pending` must signal cancellation
+                // without claiming or releasing the selected session's lock.
+                this.selected_session_id = Some(selected_id.clone());
+                this.agent_action_pending = true;
+                let (bg_tx, bg_rx) = watch::channel(false);
+                this.pending_initial_turn_interrupts
+                    .insert(background_id.as_str().to_string(), bg_tx);
+
+                this.interrupt_session_by_id_with_queue_behavior(
+                    background_id.clone(),
+                    ComposerQueueInterruptBehavior::Steer,
+                    window,
+                    cx,
+                );
+                assert!(*bg_rx.borrow());
+                assert!(this.agent_action_pending);
+                assert!(
+                    !this
+                        .pending_initial_turn_interrupt_locks
+                        .contains(background_id.as_str())
+                );
+                let held = this
+                    .pending_initial_turn_interrupt_locks
+                    .remove(background_id.as_str());
+                this.release_initial_turn_interrupt_lock(held);
+                assert!(
+                    this.agent_action_pending,
+                    "settling a background initial-turn interrupt must not clear another session's action lock"
+                );
+
+                // Selected initial-turn interrupt acquires ownership and
+                // releases it when settled.
+                this.selected_session_id = Some(selected_pending_id.clone());
+                this.agent_action_pending = false;
+                let (sel_tx, sel_rx) = watch::channel(false);
+                this.pending_initial_turn_interrupts
+                    .insert(selected_pending_id.as_str().to_string(), sel_tx);
+
+                this.interrupt_session_by_id_with_queue_behavior(
+                    selected_pending_id.clone(),
+                    ComposerQueueInterruptBehavior::Pause,
+                    window,
+                    cx,
+                );
+                assert!(*sel_rx.borrow());
+                assert!(this.agent_action_pending);
+                assert!(
+                    this.pending_initial_turn_interrupt_locks
+                        .contains(selected_pending_id.as_str())
+                );
+                let held = this
+                    .pending_initial_turn_interrupt_locks
+                    .remove(selected_pending_id.as_str());
+                assert!(held);
+                this.release_initial_turn_interrupt_lock(held);
+                assert!(!this.agent_action_pending);
+            });
+        });
     }
 
     #[test]
