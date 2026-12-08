@@ -77114,11 +77114,10 @@ impl VibexWorkbench {
             .process_rows
             .iter()
             .any(|row| row.kind != TimelineRowKind::UiSurface);
-        let ui_surface_rows: Vec<&TimelineRow> = turn
+        let has_ui_surface_rows = turn
             .process_rows
             .iter()
-            .filter(|row| row.kind == TimelineRowKind::UiSurface)
-            .collect();
+            .any(|row| row.kind == TimelineRowKind::UiSurface);
         let process_collapsible = has_collapsible_process_rows
             && (timeline_turn_finished(turn) || timeline_turn_conclusion_row(turn).is_some());
         let process_toggle_id = turn.id.clone();
@@ -77284,49 +77283,117 @@ impl VibexWorkbench {
                     ),
                 );
             }
-            if process_reveal > 0.0 && has_collapsible_process_rows {
-                let rows = self.render_timeline_process_rows(turn, turn_index, window, cx);
-                response = response.child(timeline_disclosure_body(
-                    format!("process-body:{}", turn.id),
-                    process_reveal,
-                    v_flex()
-                        .w_full()
-                        .min_w_0()
-                        .flex_none()
-                        .gap_2()
-                        .children(rows)
-                        .into_any_element(),
-                ));
+            let conclusion_row = timeline_turn_conclusion_row(turn);
+            if !has_ui_surface_rows {
+                if process_reveal > 0.0 && has_collapsible_process_rows {
+                    let rows = self.render_timeline_process_rows(turn, turn_index, window, cx);
+                    response = response.child(timeline_disclosure_body(
+                        format!("process-body:{}", turn.id),
+                        process_reveal,
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .flex_none()
+                            .gap_2()
+                            .children(rows)
+                            .into_any_element(),
+                    ));
+                }
+                if let Some(conclusion_row) = conclusion_row {
+                    let content_before_actions = file_changes.take();
+                    let answer_metadata = (!self.rendering_child_agent_timeline())
+                        .then(|| {
+                            self.render_agent_answer_metadata(
+                                turn,
+                                conclusion_row,
+                                execution_attribution.as_ref(),
+                                cx,
+                            )
+                        })
+                        .flatten();
+                    response = response.child(self.render_timeline_row(
+                        conclusion_row,
+                        turn,
+                        content_before_actions,
+                        answer_metadata,
+                        window,
+                        cx,
+                    ));
+                }
+            } else {
+                let units = if process_reveal > 0.0 && has_collapsible_process_rows {
+                    self.timeline_process_units(turn)
+                } else {
+                    Rc::new(Vec::new())
+                };
+                let segments =
+                    timeline_turn_ui_segments(&turn.process_rows, &units, conclusion_row);
+                for (segment_index, segment) in segments.into_iter().enumerate() {
+                    match segment {
+                        TimelineTurnUiSegment::ProcessUnits(range) => {
+                            if process_reveal > 0.0 {
+                                let rows = self.render_timeline_process_unit_range(
+                                    turn,
+                                    turn_index,
+                                    units.clone(),
+                                    range,
+                                    window,
+                                    cx,
+                                );
+                                if !rows.is_empty() {
+                                    response = response.child(timeline_disclosure_body(
+                                        format!("process-body:{}:{segment_index}", turn.id),
+                                        process_reveal,
+                                        v_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex_none()
+                                            .gap_2()
+                                            .children(rows)
+                                            .into_any_element(),
+                                    ));
+                                }
+                            }
+                        }
+                        TimelineTurnUiSegment::UiSurface(row_index) => {
+                            if let Some(ui_row) = turn.process_rows.get(row_index) {
+                                let card =
+                                    self.render_timeline_row(ui_row, turn, None, None, window, cx);
+                                response = response.child(self.highlight_session_search_rows(
+                                    std::slice::from_ref(ui_row),
+                                    card,
+                                    cx,
+                                ));
+                            }
+                        }
+                        TimelineTurnUiSegment::Conclusion => {
+                            if let Some(conclusion_row) = conclusion_row {
+                                let content_before_actions = file_changes.take();
+                                let answer_metadata = (!self.rendering_child_agent_timeline())
+                                    .then(|| {
+                                        self.render_agent_answer_metadata(
+                                            turn,
+                                            conclusion_row,
+                                            execution_attribution.as_ref(),
+                                            cx,
+                                        )
+                                    })
+                                    .flatten();
+                                response = response.child(self.render_timeline_row(
+                                    conclusion_row,
+                                    turn,
+                                    content_before_actions,
+                                    answer_metadata,
+                                    window,
+                                    cx,
+                                ));
+                            }
+                        }
+                    }
+                }
             }
-            for ui_row in &ui_surface_rows {
-                let card = self.render_timeline_row(ui_row, turn, None, None, window, cx);
-                response = response.child(self.highlight_session_search_rows(
-                    std::slice::from_ref(*ui_row),
-                    card,
-                    cx,
-                ));
-            }
-            if let Some(conclusion_row) = timeline_turn_conclusion_row(turn) {
-                let content_before_actions = file_changes.take();
-                let answer_metadata = (!self.rendering_child_agent_timeline())
-                    .then(|| {
-                        self.render_agent_answer_metadata(
-                            turn,
-                            conclusion_row,
-                            execution_attribution.as_ref(),
-                            cx,
-                        )
-                    })
-                    .flatten();
-                response = response.child(self.render_timeline_row(
-                    conclusion_row,
-                    turn,
-                    content_before_actions,
-                    answer_metadata,
-                    window,
-                    cx,
-                ));
-            } else if !timeline_turn_finished(turn)
+            if conclusion_row.is_none()
+                && !timeline_turn_finished(turn)
                 && !(reasoning_display_mode == ReasoningDisplayMode::Timeline
                     && turn
                         .process_rows
@@ -78054,6 +78121,73 @@ impl VibexWorkbench {
                 .is_some_and(|request| {
                     request.risk_category == vibex_core::PermissionRiskCategory::Command
                 })
+    }
+
+    fn render_timeline_process_unit_range(
+        &mut self,
+        turn: &TimelineConversationTurn,
+        turn_index: usize,
+        units: Rc<Vec<TimelineProcessUnit>>,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let Some(slice) = units.get(range) else {
+            return Vec::new();
+        };
+        if slice.is_empty() {
+            return Vec::new();
+        }
+        if self.rendering_child_agent_timeline() || slice.len() <= TIMELINE_PROCESS_RUN_FLOW_LIMIT {
+            return slice
+                .iter()
+                .map(|unit| self.render_timeline_process_unit(turn, unit, window, cx))
+                .collect();
+        }
+        let segment_units = Rc::new(slice.to_vec());
+        let (sizes, origins) = self.timeline_process_run_layout(&segment_units);
+        let total_height = origins
+            .last()
+            .zip(sizes.last())
+            .map(|(origin, size)| *origin + *size)
+            .unwrap_or_default();
+        let pinned_unit = self.timeline_process_pinned_unit(turn, &segment_units);
+        let turn_id = turn.id.clone();
+        let entity = cx.weak_entity();
+        let turns = self.conversation_turns_render_cache.clone();
+        let build_units = segment_units.clone();
+        let build_entity = entity.clone();
+        let run_session_id = self.timeline.session_id.clone();
+        let build_session_id = run_session_id.clone();
+        vec![
+            TimelineProcessRun {
+                units: segment_units,
+                origins,
+                total_height,
+                pinned_unit,
+                hangs_from_bottom: self.timeline_rows_hang_from_bottom(),
+                session_id: run_session_id,
+                entity,
+                build_unit: Box::new(move |index, window, cx| {
+                    let turn = turns
+                        .borrow()
+                        .get(turn_index)
+                        .cloned()
+                        .filter(|turn| turn.id == turn_id);
+                    let (Some(turn), Some(unit)) = (turn, build_units.get(index)) else {
+                        return Empty.into_any_element();
+                    };
+                    build_entity
+                        .update(cx, |this, cx| {
+                            this.with_session_view_for_render(build_session_id.as_ref(), |this| {
+                                this.render_timeline_process_unit(&turn, unit, window, cx)
+                            })
+                        })
+                        .unwrap_or_else(|_| Empty.into_any_element())
+                }),
+            }
+            .into_any_element(),
+        ]
     }
 
     fn permission_request_for_row(
@@ -95403,6 +95537,7 @@ impl Element for SidebarSessionRun {
 /// Runs of tool activity collapse into a single summary row and a command can
 /// pair with the permission prompt that follows it, so the unit — not the raw
 /// row — is what the renderer paints and what the windowed run culls.
+#[derive(Clone)]
 struct TimelineProcessUnit {
     /// Rows this unit covers, as indices into `turn.process_rows`.
     rows: Range<usize>,
@@ -95418,6 +95553,7 @@ struct TimelineProcessUnit {
     kind: TimelineProcessUnitKind,
 }
 
+#[derive(Clone)]
 enum TimelineProcessUnitKind {
     /// A single row painted on its own.
     Row,
@@ -95425,6 +95561,109 @@ enum TimelineProcessUnitKind {
     Group(TimelineProcessActivityGroup),
     /// A command and the permission prompt that follows it.
     CommandPair,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TimelineTurnUiSegment {
+    /// A contiguous slice of indices into `timeline_process_units(turn)`.
+    ProcessUnits(Range<usize>),
+    /// An index into `turn.process_rows` for an always-visible UI surface card.
+    UiSurface(usize),
+    /// The turn's conclusion row.
+    Conclusion,
+}
+
+/// Orders a turn's collapsible process units, always-visible UI surface cards,
+/// and conclusion row so cards keep the same relative position to response text
+/// while streaming and after completion.
+fn timeline_turn_ui_segments(
+    process_rows: &[TimelineRow],
+    units: &[TimelineProcessUnit],
+    conclusion_row: Option<&TimelineRow>,
+) -> Vec<TimelineTurnUiSegment> {
+    let mut segments = Vec::new();
+    let mut unit_cursor = 0;
+
+    for (row_index, row) in process_rows.iter().enumerate() {
+        if row.kind != TimelineRowKind::UiSurface {
+            continue;
+        }
+        let split = unit_cursor
+            + units[unit_cursor..]
+                .iter()
+                .take_while(|unit| unit.rows.start < row_index)
+                .count();
+        if split > unit_cursor {
+            segments.push(TimelineTurnUiSegment::ProcessUnits(unit_cursor..split));
+        }
+        segments.push(TimelineTurnUiSegment::UiSurface(row_index));
+        unit_cursor = split;
+    }
+
+    if unit_cursor < units.len() {
+        segments.push(TimelineTurnUiSegment::ProcessUnits(
+            unit_cursor..units.len(),
+        ));
+    }
+
+    if let Some(conclusion) = conclusion_row {
+        let has_ui_surface_after_conclusion = process_rows.iter().any(|row| {
+            row.kind == TimelineRowKind::UiSurface
+                && row.first_sequence > conclusion.last_sequence
+        });
+        if !has_ui_surface_after_conclusion {
+            segments.push(TimelineTurnUiSegment::Conclusion);
+        } else {
+            let mut inserted = false;
+            let mut ordered = Vec::with_capacity(segments.len() + 2);
+            for segment in segments {
+                if inserted {
+                    ordered.push(segment);
+                    continue;
+                }
+                match segment {
+                    TimelineTurnUiSegment::UiSurface(row_index) => {
+                        if process_rows[row_index].first_sequence > conclusion.last_sequence {
+                            ordered.push(TimelineTurnUiSegment::Conclusion);
+                            inserted = true;
+                        }
+                        ordered.push(TimelineTurnUiSegment::UiSurface(row_index));
+                    }
+                    TimelineTurnUiSegment::ProcessUnits(range) => {
+                        let split_offset = units[range.clone()].iter().position(|unit| {
+                            process_rows
+                                .get(unit.rows.start)
+                                .is_some_and(|row| row.first_sequence > conclusion.last_sequence)
+                        });
+                        match split_offset {
+                            Some(0) => {
+                                ordered.push(TimelineTurnUiSegment::Conclusion);
+                                inserted = true;
+                                ordered.push(TimelineTurnUiSegment::ProcessUnits(range));
+                            }
+                            Some(offset) => {
+                                let mid = range.start + offset;
+                                ordered.push(TimelineTurnUiSegment::ProcessUnits(range.start..mid));
+                                ordered.push(TimelineTurnUiSegment::Conclusion);
+                                inserted = true;
+                                ordered.push(TimelineTurnUiSegment::ProcessUnits(mid..range.end));
+                            }
+                            None => {
+                                ordered.push(TimelineTurnUiSegment::ProcessUnits(range));
+                            }
+                        }
+                    }
+                    TimelineTurnUiSegment::Conclusion => ordered.push(segment),
+                }
+            }
+            if !inserted {
+                ordered.push(TimelineTurnUiSegment::Conclusion);
+            }
+            return ordered;
+        }
+    }
+
+    segments
 }
 
 /// Builds one unit of a [`TimelineProcessRun`] on demand.

@@ -6789,3 +6789,171 @@ fn wheel_scroll_idle_notify_reaches_timeline_view_and_updates_bottom_control(
         "genuine workbench notify after clamped upward wheel scroll must reach ComposerView"
     );
 }
+
+#[test]
+fn timeline_turn_ui_segments_keep_card_and_text_order_stable_across_completion() {
+    let make_row = |id: &str, kind: TimelineRowKind, first: i64, last: i64| TimelineRow {
+        id: id.to_string(),
+        kind,
+        item_ids: vec![id.to_string()],
+        turn_id: Some("turn:ui-order".to_string()),
+        turn_item_count: 0,
+        turn_failed: false,
+        turn_pending_permission: false,
+        conclusion: kind == TimelineRowKind::AgentMessage,
+        first_sequence: first,
+        last_sequence: last,
+        timestamp_ms: 1_700_000_000_000,
+        title: String::new(),
+        body: String::new(),
+        streaming: false,
+        collapsible: false,
+        pending_permission: false,
+        failed: false,
+        runtime_attribution: None,
+        file_path: None,
+    };
+    let make_unit = |row_index: usize, id: &str| TimelineProcessUnit {
+        rows: row_index..row_index + 1,
+        id: id.to_string(),
+        revision: row_index as i64,
+        streaming: false,
+        estimated_height: 32.0,
+        kind: TimelineProcessUnitKind::Row,
+    };
+
+    // 1. Standard case: tool -> UI card -> streaming text.
+    // While streaming, the streaming AgentMessage is still in process_rows after the card,
+    // so it must render below the card instead of jumping above it.
+    let streaming_rows = vec![
+        make_row("tool-1", TimelineRowKind::ToolCall, 1, 1),
+        make_row("ui-1", TimelineRowKind::UiSurface, 2, 2),
+        make_row("msg-1", TimelineRowKind::AgentMessage, 3, 5),
+    ];
+    let streaming_units = vec![make_unit(0, "tool-1"), make_unit(2, "msg-1")];
+    assert_eq!(
+        timeline_turn_ui_segments(&streaming_rows, &streaming_units, None),
+        vec![
+            TimelineTurnUiSegment::ProcessUnits(0..1),
+            TimelineTurnUiSegment::UiSurface(1),
+            TimelineTurnUiSegment::ProcessUnits(1..2),
+        ]
+    );
+
+    // After completion, msg-1 moves to conclusion_row; the card stays above it
+    // whether process rows are expanded or collapsed.
+    let finished_rows = vec![
+        make_row("tool-1", TimelineRowKind::ToolCall, 1, 1),
+        make_row("ui-1", TimelineRowKind::UiSurface, 2, 2),
+    ];
+    let conclusion = make_row("msg-1", TimelineRowKind::AgentMessage, 3, 5);
+    assert_eq!(
+        timeline_turn_ui_segments(&finished_rows, &[make_unit(0, "tool-1")], Some(&conclusion)),
+        vec![
+            TimelineTurnUiSegment::ProcessUnits(0..1),
+            TimelineTurnUiSegment::UiSurface(1),
+            TimelineTurnUiSegment::Conclusion,
+        ]
+    );
+    assert_eq!(
+        timeline_turn_ui_segments(&finished_rows, &[], Some(&conclusion)),
+        vec![
+            TimelineTurnUiSegment::UiSurface(1),
+            TimelineTurnUiSegment::Conclusion,
+        ]
+    );
+
+    // 2. Trailing helper tool call after answer (e.g. input prediction):
+    // conclusion still stays below the card and at the bottom of the turn.
+    let trailing_tool_rows = vec![
+        make_row("tool-1", TimelineRowKind::ToolCall, 1, 1),
+        make_row("ui-1", TimelineRowKind::UiSurface, 2, 2),
+        make_row("tool-2", TimelineRowKind::ToolCall, 6, 6),
+    ];
+    let trailing_units = vec![make_unit(0, "tool-1"), make_unit(2, "tool-2")];
+    assert_eq!(
+        timeline_turn_ui_segments(&trailing_tool_rows, &trailing_units, Some(&conclusion)),
+        vec![
+            TimelineTurnUiSegment::ProcessUnits(0..1),
+            TimelineTurnUiSegment::UiSurface(1),
+            TimelineTurnUiSegment::ProcessUnits(1..2),
+            TimelineTurnUiSegment::Conclusion,
+        ]
+    );
+
+    // 3. Text first, then UI card with no trailing text:
+    // both while streaming and after completion, text stays above the card.
+    let text_then_card_streaming = vec![
+        make_row("msg-1", TimelineRowKind::AgentMessage, 1, 1),
+        make_row("tool-1", TimelineRowKind::ToolCall, 2, 2),
+        make_row("ui-1", TimelineRowKind::UiSurface, 3, 3),
+    ];
+    let text_then_card_streaming_units = vec![make_unit(0, "msg-1"), make_unit(1, "tool-1")];
+    assert_eq!(
+        timeline_turn_ui_segments(
+            &text_then_card_streaming,
+            &text_then_card_streaming_units,
+            None,
+        ),
+        vec![
+            TimelineTurnUiSegment::ProcessUnits(0..2),
+            TimelineTurnUiSegment::UiSurface(2),
+        ]
+    );
+
+    let text_then_card_finished = vec![
+        make_row("tool-1", TimelineRowKind::ToolCall, 2, 2),
+        make_row("ui-1", TimelineRowKind::UiSurface, 3, 3),
+    ];
+    let early_conclusion = make_row("msg-1", TimelineRowKind::AgentMessage, 1, 1);
+    assert_eq!(
+        timeline_turn_ui_segments(
+            &text_then_card_finished,
+            &[make_unit(0, "tool-1")],
+            Some(&early_conclusion),
+        ),
+        vec![
+            TimelineTurnUiSegment::Conclusion,
+            TimelineTurnUiSegment::ProcessUnits(0..1),
+            TimelineTurnUiSegment::UiSurface(1),
+        ]
+    );
+    assert_eq!(
+        timeline_turn_ui_segments(&text_then_card_finished, &[], Some(&early_conclusion)),
+        vec![
+            TimelineTurnUiSegment::Conclusion,
+            TimelineTurnUiSegment::UiSurface(1),
+        ]
+    );
+
+    // 4. Multiple cards interleaved with text: card 1 -> text -> card 2 -> no trailing text.
+    let multi_rows = vec![
+        make_row("tool-1", TimelineRowKind::ToolCall, 1, 1),
+        make_row("ui-1", TimelineRowKind::UiSurface, 2, 2),
+        make_row("tool-2", TimelineRowKind::ToolCall, 4, 4),
+        make_row("ui-2", TimelineRowKind::UiSurface, 5, 5),
+    ];
+    let mid_conclusion = make_row("msg-1", TimelineRowKind::AgentMessage, 3, 3);
+    assert_eq!(
+        timeline_turn_ui_segments(
+            &multi_rows,
+            &[make_unit(0, "tool-1"), make_unit(2, "tool-2")],
+            Some(&mid_conclusion),
+        ),
+        vec![
+            TimelineTurnUiSegment::ProcessUnits(0..1),
+            TimelineTurnUiSegment::UiSurface(1),
+            TimelineTurnUiSegment::Conclusion,
+            TimelineTurnUiSegment::ProcessUnits(1..2),
+            TimelineTurnUiSegment::UiSurface(3),
+        ]
+    );
+    assert_eq!(
+        timeline_turn_ui_segments(&multi_rows, &[], Some(&mid_conclusion)),
+        vec![
+            TimelineTurnUiSegment::UiSurface(1),
+            TimelineTurnUiSegment::Conclusion,
+            TimelineTurnUiSegment::UiSurface(3),
+        ]
+    );
+}

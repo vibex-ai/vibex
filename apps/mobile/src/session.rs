@@ -5999,11 +5999,19 @@ impl SessionService {
                 entries.push(user);
             }
             let mut parent = None;
-            let has_visible_process_rows = turn
+            let has_visible_process_rows = turn.process_rows.iter().any(|row| {
+                row.kind != TimelineRowKind::UiSurface
+                    && row.kind != TimelineRowKind::UiSurfaceAction
+                    && (show_reasoning || row.kind != TimelineRowKind::Reasoning)
+            });
+            let has_ui_surface_rows = turn
                 .process_rows
                 .iter()
-                .any(|row| show_reasoning || row.kind != TimelineRowKind::Reasoning);
-            if has_visible_process_rows || (!finished && !answered && !turn.pending_permission) {
+                .any(|row| row.kind == TimelineRowKind::UiSurface);
+            if has_visible_process_rows
+                || has_ui_surface_rows
+                || (!finished && !answered && !turn.pending_permission)
+            {
                 let header_agent = if !turn_agent.is_empty() {
                     turn_agent.as_str()
                 } else {
@@ -6030,6 +6038,17 @@ impl SessionService {
                 parent = Some(header.id.clone());
                 entries.push(header);
             }
+            let conclusion_insert_before_sequence = turn
+                .conclusion_row
+                .as_ref()
+                .filter(|conclusion| {
+                    turn.process_rows.iter().any(|row| {
+                        row.kind == TimelineRowKind::UiSurface
+                            && row.first_sequence > conclusion.last_sequence
+                    })
+                })
+                .map(|conclusion| conclusion.last_sequence);
+            let mut conclusion_emitted = false;
             let mut groups = turn
                 .process_activity_groups_with_commands_and_file_operations
                 .iter()
@@ -6037,6 +6056,16 @@ impl SessionService {
             let mut group_parent = None::<(&str, usize)>;
             let mut files = Vec::new();
             for (index, row) in turn.process_rows.iter().enumerate() {
+                if !conclusion_emitted
+                    && let Some(conclusion_seq) = conclusion_insert_before_sequence
+                    && row.first_sequence > conclusion_seq
+                    && let Some(conclusion_row) = turn.conclusion_row.as_ref()
+                {
+                    let mut entry = self.entry_from_row(conclusion_row, turn, &model.items);
+                    entry.conclusion = true;
+                    entries.push(entry);
+                    conclusion_emitted = true;
+                }
                 if group_parent.is_some_and(|(_, end)| index >= end) {
                     group_parent = None;
                 }
@@ -6076,9 +6105,13 @@ impl SessionService {
                     continue;
                 }
                 let mut entry = self.entry_from_row(row, turn, &model.items);
-                entry.parent_id = group_parent
-                    .map(|(id, _)| id.to_owned())
-                    .or_else(|| parent.clone());
+                entry.parent_id = if row.kind == TimelineRowKind::UiSurface {
+                    None
+                } else {
+                    group_parent
+                        .map(|(id, _)| id.to_owned())
+                        .or_else(|| parent.clone())
+                };
                 if finished
                     && let Some(change) = turn_file_change(row, row_payload(row, &model.items))
                 {
@@ -6086,11 +6119,11 @@ impl SessionService {
                 }
                 entries.push(entry);
             }
-            if let Some(row) = turn.conclusion_row.as_ref() {
+            if !conclusion_emitted && let Some(row) = turn.conclusion_row.as_ref() {
                 let mut entry = self.entry_from_row(row, turn, &model.items);
                 entry.conclusion = true;
                 entries.push(entry);
-            } else if !finished && !turn.pending_permission {
+            } else if turn.conclusion_row.is_none() && !finished && !turn.pending_permission {
                 if let Some(thought) = turn
                     .live_status
                     .as_deref()
