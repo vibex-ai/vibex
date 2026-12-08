@@ -42,8 +42,9 @@ use crate::git::{
     GitBlameRequest, GitBlameResponse, GitBranchCheckoutRequest, GitBranchCreateRequest,
     GitBranchListResponse, GitCommitDetail, GitCommitDetailRequest, GitCommitRequest,
     GitCommitResult, GitDiffRequest, GitDiffResponse, GitHistoryRequest, GitHistoryResponse,
-    GitProjectEligibility, GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest,
-    GitStatusSummary, GitWorktreeLifecycleSnapshot,
+    GitMergeRequest, GitMergeResult, GitProjectEligibility, GitRebaseRequest, GitRebaseResult,
+    GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest, GitStatusSummary,
+    GitWorktreeLifecycleSnapshot,
 };
 use crate::ids::{
     AgentAuthContextId, AgentRuntimeProbeId, CorrelationId, DeviceId, EventId, RequestId,
@@ -1865,6 +1866,8 @@ pub enum RemoteWorkbenchOperationKind {
     GitBranchList,
     GitBranchCreate,
     GitBranchCheckout,
+    GitMerge,
+    GitRebase,
     GitRemoteAction,
     GitWorktreeEligibility,
     GitWorktreeSnapshot,
@@ -2364,6 +2367,32 @@ pub struct RemoteGitBranchCheckoutRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RemoteGitMergeRequest {
+    pub auth: RemoteAuthProof,
+    pub request: GitMergeRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteGitMergeResponse {
+    pub result: GitMergeResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteGitRebaseRequest {
+    pub auth: RemoteAuthProof,
+    pub request: GitRebaseRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteGitRebaseResponse {
+    pub result: GitRebaseResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RemoteGitRemoteActionRequest {
     pub auth: RemoteAuthProof,
     pub request: GitRemoteActionRequest,
@@ -2483,6 +2512,8 @@ pub enum RemoteWorkbenchRequest {
     GitBranchList(RemoteGitBranchListRequest),
     GitBranchCreate(RemoteGitBranchCreateRequest),
     GitBranchCheckout(RemoteGitBranchCheckoutRequest),
+    GitMerge(RemoteGitMergeRequest),
+    GitRebase(RemoteGitRebaseRequest),
     GitRemoteAction(RemoteGitRemoteActionRequest),
     GitWorktreeEligibility(RemoteGitWorktreeEligibilityRequest),
     GitWorktreeSnapshot(RemoteGitWorktreeSnapshotRequest),
@@ -2542,6 +2573,8 @@ impl RemoteWorkbenchRequest {
             Self::GitBranchList(_) => RemoteWorkbenchOperationKind::GitBranchList,
             Self::GitBranchCreate(_) => RemoteWorkbenchOperationKind::GitBranchCreate,
             Self::GitBranchCheckout(_) => RemoteWorkbenchOperationKind::GitBranchCheckout,
+            Self::GitMerge(_) => RemoteWorkbenchOperationKind::GitMerge,
+            Self::GitRebase(_) => RemoteWorkbenchOperationKind::GitRebase,
             Self::GitRemoteAction(_) => RemoteWorkbenchOperationKind::GitRemoteAction,
             Self::GitWorktreeEligibility(_) => RemoteWorkbenchOperationKind::GitWorktreeEligibility,
             Self::GitWorktreeSnapshot(_) => RemoteWorkbenchOperationKind::GitWorktreeSnapshot,

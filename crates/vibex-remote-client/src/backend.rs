@@ -50,17 +50,17 @@ use vibex_core::{
     FileWriteRequest, ForkAgentSessionRequest, GetMessageSubmissionRequest,
     GitBranchCheckoutRequest, GitBranchListResponse, GitCommitDetail, GitCommitDetailRequest,
     GitCommitRequest, GitCommitResult, GitDiffRequest, GitDiffResponse, GitHistoryRequest,
-    GitHistoryResponse, GitProjectEligibility, GitRemoteActionRequest, GitRemoteActionResult,
-    GitStageRequest, GitStatusSummary, GitWorktreeArchiveRequest,
-    GitWorktreeAssistanceSessionRequest, GitWorktreeConflictResolveRequest,
-    GitWorktreeConflictStageRequest, GitWorktreeCreateRequest, GitWorktreeCreateResult,
-    GitWorktreeDestructivePreflight, GitWorktreeDiscardRequest, GitWorktreeLifecycleSnapshot,
-    GitWorktreeMergePlan, GitWorktreeMergeRequest, GitWorktreeOperationRecord,
-    GitWorktreeOperationRequest, GitWorktreeReadinessRecord, GitWorktreeReadinessRequest,
-    GitWorktreeRestoreRequest, ManagementSnapshotPayload, McpAppBridgeRequest,
-    McpAppBridgeResponse, MessageSubmissionState, OpenWorkspaceRequest, ProjectId, ProjectRecord,
-    ProjectWorkspaceSummary, ProviderConfiguredModel, ProviderHealthSummary,
-    ProviderNativeExportApplyRequest, ProviderNativeExportApplyResult,
+    GitHistoryResponse, GitMergeRequest, GitMergeResult, GitProjectEligibility, GitRebaseRequest,
+    GitRebaseResult, GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest,
+    GitStatusSummary, GitWorktreeArchiveRequest, GitWorktreeAssistanceSessionRequest,
+    GitWorktreeConflictResolveRequest, GitWorktreeConflictStageRequest, GitWorktreeCreateRequest,
+    GitWorktreeCreateResult, GitWorktreeDestructivePreflight, GitWorktreeDiscardRequest,
+    GitWorktreeLifecycleSnapshot, GitWorktreeMergePlan, GitWorktreeMergeRequest,
+    GitWorktreeOperationRecord, GitWorktreeOperationRequest, GitWorktreeReadinessRecord,
+    GitWorktreeReadinessRequest, GitWorktreeRestoreRequest, ManagementSnapshotPayload,
+    McpAppBridgeRequest, McpAppBridgeResponse, MessageSubmissionState, OpenWorkspaceRequest,
+    ProjectId, ProjectRecord, ProjectWorkspaceSummary, ProviderConfiguredModel,
+    ProviderHealthSummary, ProviderNativeExportApplyRequest, ProviderNativeExportApplyResult,
     ProviderNativeExportListRequest, ProviderNativeExportPreview,
     ProviderNativeExportPreviewRequest, ProviderNativeExportRecordSummary,
     ProviderNativeExportRollbackRequest, ProviderNativeExportRollbackResult,
@@ -125,6 +125,7 @@ use vibex_core::{
     RemoteGitBranchListRequest, RemoteGitBranchListResponse, RemoteGitCommitDetailRequest,
     RemoteGitCommitDetailResponse, RemoteGitCommitRequest, RemoteGitCommitResponse,
     RemoteGitDiffRequest, RemoteGitDiffResponse, RemoteGitHistoryRequest, RemoteGitHistoryResponse,
+    RemoteGitMergeRequest, RemoteGitMergeResponse, RemoteGitRebaseRequest, RemoteGitRebaseResponse,
     RemoteGitRemoteActionRequest, RemoteGitRemoteActionResponse, RemoteGitStageRequest,
     RemoteGitStatusMutationResponse, RemoteGitStatusRequest, RemoteGitStatusResponse,
     RemoteGitWorktreeEligibilityRequest, RemoteGitWorktreeEligibilityResponse,
@@ -3913,6 +3914,72 @@ impl GitBackend for WebRemoteBackend {
                 )
                 .await?;
             let result = decode::<RemoteGitRemoteActionResponse>(value)?.result;
+            if result.workspace_id != workspace_id {
+                return Err(BackendError::failed(
+                    "remote_git_workspace_mismatch",
+                    "remote Git response workspace does not match the request",
+                ));
+            }
+            Ok(result)
+        })
+    }
+
+    fn git_merge(
+        &self,
+        request: MutationRequest<GitMergeRequest>,
+    ) -> BackendFuture<'_, GitMergeResult> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let workspace_id = request.payload.workspace_id.clone();
+            let payload = RemoteWorkbenchRequest::GitMerge(RemoteGitMergeRequest {
+                auth: this.auth(),
+                request: request.payload,
+            });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::Git,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            let result = decode::<RemoteGitMergeResponse>(value)?.result;
+            if result.workspace_id != workspace_id {
+                return Err(BackendError::failed(
+                    "remote_git_workspace_mismatch",
+                    "remote Git response workspace does not match the request",
+                ));
+            }
+            Ok(result)
+        })
+    }
+
+    fn git_rebase(
+        &self,
+        request: MutationRequest<GitRebaseRequest>,
+    ) -> BackendFuture<'_, GitRebaseResult> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let workspace_id = request.payload.workspace_id.clone();
+            let payload = RemoteWorkbenchRequest::GitRebase(RemoteGitRebaseRequest {
+                auth: this.auth(),
+                request: request.payload,
+            });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::Git,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            let result = decode::<RemoteGitRebaseResponse>(value)?.result;
             if result.workspace_id != workspace_id {
                 return Err(BackendError::failed(
                     "remote_git_workspace_mismatch",

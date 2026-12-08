@@ -42,6 +42,8 @@ pub struct GitStatusSummary {
     pub unstaged_count: u32,
     pub untracked_count: u32,
     pub changes: Vec<GitChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_operation: Option<String>,
     pub captured_at_ms: i64,
 }
 

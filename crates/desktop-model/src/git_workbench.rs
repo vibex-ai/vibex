@@ -104,6 +104,10 @@ pub enum GitMutationKind {
     Fetch,
     Pull,
     Push,
+    MergeContinue,
+    MergeAbort,
+    RebaseContinue,
+    RebaseAbort,
     BranchCreate,
     BranchCheckout,
     WorktreeCreate,
@@ -1885,6 +1889,8 @@ pub fn mutation_scope(
         kind,
         GitMutationKind::Revert
             | GitMutationKind::Push
+            | GitMutationKind::MergeAbort
+            | GitMutationKind::RebaseAbort
             | GitMutationKind::BranchCheckout
             | GitMutationKind::WorktreeMerge
             | GitMutationKind::WorktreeDiscard
@@ -1898,6 +1904,10 @@ pub fn mutation_scope(
         GitMutationKind::Fetch => "Fetch",
         GitMutationKind::Pull => "Pull",
         GitMutationKind::Push => "Push",
+        GitMutationKind::MergeContinue => "Continue merge",
+        GitMutationKind::MergeAbort => "Abort merge",
+        GitMutationKind::RebaseContinue => "Continue rebase",
+        GitMutationKind::RebaseAbort => "Abort rebase",
         GitMutationKind::BranchCreate => "Create branch",
         GitMutationKind::BranchCheckout => "Checkout branch",
         GitMutationKind::WorktreeCreate => "Create worktree",
@@ -2010,6 +2020,7 @@ mod tests {
                 additions: 1,
                 deletions: 1,
             }],
+            active_operation: None,
             captured_at_ms: 1,
         }
     }

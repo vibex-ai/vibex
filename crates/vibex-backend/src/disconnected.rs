@@ -28,8 +28,9 @@ use vibex_core::{
     FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry,
     FileTreeRequest, FileWriteRequest, GitBranchListResponse, GitCommitDetail,
     GitCommitDetailRequest, GitCommitRequest, GitCommitResult, GitDiffRequest, GitDiffResponse,
-    GitHistoryRequest, GitHistoryResponse, GitProjectEligibility, GitRemoteActionRequest,
-    GitRemoteActionResult, GitStageRequest, GitStatusSummary, GitWorktreeArchiveRequest,
+    GitHistoryRequest, GitHistoryResponse, GitMergeRequest, GitMergeResult, GitProjectEligibility,
+    GitRebaseRequest, GitRebaseResult, GitRemoteActionRequest, GitRemoteActionResult,
+    GitStageRequest, GitStatusSummary, GitWorktreeArchiveRequest,
     GitWorktreeAssistanceSessionRequest, GitWorktreeConflictResolveRequest,
     GitWorktreeConflictStageRequest, GitWorktreeCreateRequest, GitWorktreeCreateResult,
     GitWorktreeDestructivePreflight, GitWorktreeDiscardRequest, GitWorktreeLifecycleSnapshot,
@@ -623,6 +624,20 @@ impl GitBackend for DisconnectedBackend {
         &self,
         _request: MutationRequest<GitRemoteActionRequest>,
     ) -> BackendFuture<'_, GitRemoteActionResult> {
+        disconnected_future!()
+    }
+
+    fn git_merge(
+        &self,
+        _request: MutationRequest<GitMergeRequest>,
+    ) -> BackendFuture<'_, GitMergeResult> {
+        disconnected_future!()
+    }
+
+    fn git_rebase(
+        &self,
+        _request: MutationRequest<GitRebaseRequest>,
+    ) -> BackendFuture<'_, GitRebaseResult> {
         disconnected_future!()
     }
 }

@@ -157631,6 +157631,7 @@ mod tests {
                     additions: 7,
                     deletions: 3,
                 }],
+                active_operation: None,
                 captured_at_ms: 1,
             },
         );

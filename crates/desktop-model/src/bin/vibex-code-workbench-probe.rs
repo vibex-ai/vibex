@@ -349,6 +349,7 @@ fn status(workspace_id: WorkspaceId) -> GitStatusSummary {
             additions: 1,
             deletions: 1,
         }],
+        active_operation: None,
         captured_at_ms: 1,
     }
 }

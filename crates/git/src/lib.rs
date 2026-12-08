@@ -127,6 +127,8 @@ pub fn status(
         .filter(|change| change.kind == GitChangeKind::Untracked)
         .count() as u32;
 
+    let active_operation = active_git_operation(&root).ok().flatten();
+
     Ok(GitStatusSummary {
         workspace_id,
         repo_path: root.to_string_lossy().to_string(),
@@ -138,6 +140,7 @@ pub fn status(
         unstaged_count,
         untracked_count,
         changes,
+        active_operation,
         captured_at_ms: unix_timestamp_ms(),
     })
 }
@@ -4482,9 +4485,13 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(rebase_err.code, "git_pull_rebase_conflicts");
-        assert_eq!(
-            active_git_operation(&root).unwrap().as_deref(),
-            Some("rebase")
+        let rebase_status = status(workspace_id.clone(), &root).unwrap();
+        assert_eq!(rebase_status.active_operation.as_deref(), Some("rebase"));
+        assert!(
+            rebase_status
+                .changes
+                .iter()
+                .any(|change| change.path == "shared.txt" && change.kind == GitChangeKind::Unmerged)
         );
 
         // Attempting another strategy pull while rebase is active reports in-progress.
@@ -4502,13 +4509,30 @@ mod tests {
         .unwrap_err();
         assert_eq!(in_progress_err.code, "git_pull_operation_in_progress");
 
-        run_raw(&root, &["rebase", "--abort"]).unwrap();
+        let aborted_rebase = rebase(
+            workspace_id.clone(),
+            &root,
+            &GitRebaseRequest {
+                workspace_id: workspace_id.clone(),
+                action: GitRebaseAction::Abort,
+                onto_ref: None,
+            },
+        )
+        .unwrap();
+        assert!(!aborted_rebase.conflicted);
+        assert_eq!(
+            aborted_rebase
+                .status_after
+                .as_ref()
+                .and_then(|s| s.active_operation.as_deref()),
+            None
+        );
 
         let merge_err = remote_action(
             workspace_id.clone(),
             &root,
             &GitRemoteActionRequest {
-                workspace_id,
+                workspace_id: workspace_id.clone(),
                 kind: GitRemoteActionKind::Pull,
                 remote: None,
                 branch: None,
@@ -4517,12 +4541,60 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(merge_err.code, "git_pull_merge_conflicts");
-        assert_eq!(
-            active_git_operation(&root).unwrap().as_deref(),
-            Some("merge")
+        let merge_status = status(workspace_id.clone(), &root).unwrap();
+        assert_eq!(merge_status.active_operation.as_deref(), Some("merge"));
+        assert!(
+            merge_status
+                .changes
+                .iter()
+                .any(|change| change.path == "shared.txt" && change.kind == GitChangeKind::Unmerged)
         );
 
-        run_raw(&root, &["merge", "--abort"]).unwrap();
+        // Resolve conflict, stage via `stage()`, and finish with `merge(Continue)`.
+        std::fs::write(root.join("shared.txt"), "resolved change\n").unwrap();
+        let staged_status = stage(
+            workspace_id.clone(),
+            &root,
+            &GitStageRequest {
+                workspace_id: workspace_id.clone(),
+                paths: vec!["shared.txt".to_string()],
+            },
+        )
+        .unwrap();
+        assert_eq!(staged_status.active_operation.as_deref(), Some("merge"));
+        assert!(
+            !staged_status
+                .changes
+                .iter()
+                .any(|change| change.kind == GitChangeKind::Unmerged)
+        );
+
+        let continued_merge = merge(
+            workspace_id.clone(),
+            &root,
+            &GitMergeRequest {
+                workspace_id,
+                action: GitMergeAction::Continue,
+                source_ref: None,
+                no_ff: false,
+                squash: false,
+                message: None,
+            },
+        )
+        .unwrap();
+        assert!(!continued_merge.conflicted);
+        assert_eq!(
+            continued_merge
+                .status_after
+                .as_ref()
+                .and_then(|s| s.active_operation.as_deref()),
+            None
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("shared.txt")).unwrap(),
+            "resolved change\n"
+        );
+
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(bare);
     }

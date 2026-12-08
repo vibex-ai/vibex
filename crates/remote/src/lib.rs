@@ -53,20 +53,20 @@ use vibex_core::{
     RemoteFileReadResponse, RemoteFileRenameResponse, RemoteFileSearchResponse,
     RemoteFileTreeResponse, RemoteFileWriteResponse, RemoteGitBlameResponse,
     RemoteGitBranchListResponse, RemoteGitCommitDetailResponse, RemoteGitCommitResponse,
-    RemoteGitDiffResponse, RemoteGitHistoryResponse, RemoteGitRemoteActionResponse,
-    RemoteGitStatusMutationResponse, RemoteGitStatusResponse, RemoteGitWorktreeCreateResponse,
-    RemoteGitWorktreeEligibilityResponse, RemoteGitWorktreeMergePlanResponse,
-    RemoteGitWorktreeOperationResponse, RemoteGitWorktreePreflightResponse,
-    RemoteGitWorktreeReadinessResponse, RemoteGitWorktreeRenameBranchResponse,
-    RemoteGitWorktreeSnapshotResponse, RemoteHandshakeResponse, RemoteHealthState,
-    RemoteHealthStatus, RemoteLiveEventChannel, RemoteLiveEventEnvelope, RemoteOperationKind,
-    RemotePairingCode, RemoteProtocolVersion, RemoteProviderFailoverRecommendationListResponse,
-    RemoteProviderHealthSummaryListResponse, RemoteProviderInjectionPreviewResponse,
-    RemoteProviderProfileListResponse, RemoteProviderRequest,
-    RemoteProviderRunHealthProbesResponse, RemoteProviderUsageSummaryListResponse,
-    RemoteRenameDeviceRequest, RemoteRequestEnvelope, RemoteResponseEnvelope,
-    RemoteRestoreDeviceRequest, RemoteRevokeDeviceRequest, RemoteServiceInfo,
-    RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationResponse,
+    RemoteGitDiffResponse, RemoteGitHistoryResponse, RemoteGitMergeResponse,
+    RemoteGitRebaseResponse, RemoteGitRemoteActionResponse, RemoteGitStatusMutationResponse,
+    RemoteGitStatusResponse, RemoteGitWorktreeCreateResponse, RemoteGitWorktreeEligibilityResponse,
+    RemoteGitWorktreeMergePlanResponse, RemoteGitWorktreeOperationResponse,
+    RemoteGitWorktreePreflightResponse, RemoteGitWorktreeReadinessResponse,
+    RemoteGitWorktreeRenameBranchResponse, RemoteGitWorktreeSnapshotResponse,
+    RemoteHandshakeResponse, RemoteHealthState, RemoteHealthStatus, RemoteLiveEventChannel,
+    RemoteLiveEventEnvelope, RemoteOperationKind, RemotePairingCode, RemoteProtocolVersion,
+    RemoteProviderFailoverRecommendationListResponse, RemoteProviderHealthSummaryListResponse,
+    RemoteProviderInjectionPreviewResponse, RemoteProviderProfileListResponse,
+    RemoteProviderRequest, RemoteProviderRunHealthProbesResponse,
+    RemoteProviderUsageSummaryListResponse, RemoteRenameDeviceRequest, RemoteRequestEnvelope,
+    RemoteResponseEnvelope, RemoteRestoreDeviceRequest, RemoteRevokeDeviceRequest,
+    RemoteServiceInfo, RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationResponse,
     RemoteSidebarOrganizationSnapshot, RemoteTerminalCreateResponse, RemoteTerminalKillResponse,
     RemoteTerminalListResponse, RemoteTerminalResizeResponse, RemoteTerminalSnapshotResponse,
     RemoteTerminalWriteResponse, RemoteWorkbenchBrowseDirectoriesResponse,
@@ -7975,6 +7975,62 @@ async fn dispatch_workbench_request(
                 )
             },
         ),
+        RemoteWorkbenchRequest::GitMerge(request) => {
+            let auth = authorize_workbench_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateGit,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let root = workspace_root_for_id(runtime, &request.request.workspace_id)?;
+            let result =
+                vibex_git::merge(request.request.workspace_id.clone(), root, &request.request);
+            audit_workbench_mutation(
+                runtime,
+                &auth,
+                RemoteAuditTargetKind::Git,
+                "git_merge",
+                format!("Git merge action: {:?}", request.request.action),
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let result = result?;
+            if let Some(status) = result.status_after.as_ref() {
+                persist_git_snapshot_for_status(runtime, status)?;
+            }
+            serde_json::to_value(RemoteGitMergeResponse { result })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteWorkbenchRequest::GitRebase(request) => {
+            let auth = authorize_workbench_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateGit,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let root = workspace_root_for_id(runtime, &request.request.workspace_id)?;
+            let result =
+                vibex_git::rebase(request.request.workspace_id.clone(), root, &request.request);
+            audit_workbench_mutation(
+                runtime,
+                &auth,
+                RemoteAuditTargetKind::Git,
+                "git_rebase",
+                format!("Git rebase action: {:?}", request.request.action),
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let result = result?;
+            if let Some(status) = result.status_after.as_ref() {
+                persist_git_snapshot_for_status(runtime, status)?;
+            }
+            serde_json::to_value(RemoteGitRebaseResponse { result })
+                .map_err(remote_payload_encode_error)
+        }
         RemoteWorkbenchRequest::GitRemoteAction(request) => {
             let auth = authorize_workbench_action(
                 runtime,

@@ -73,9 +73,10 @@ use vibex_core::{
     FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry,
     FileTreeRequest, FileWriteRequest, GitBranchSummary, GitChange, GitChangeKind,
     GitCommitDetailRequest, GitCommitRequest, GitCommitSummary, GitDiffRequest, GitDiffResponse,
-    GitHistoryAuthor, GitHistoryRequest, GitManagedWorktreeStatus, GitPullStrategy,
-    GitRemoteActionKind, GitRemoteActionRequest, GitRemoteSummary, GitStageRequest,
-    GitStatusSummary, GitWorktreeArchiveRequest, GitWorktreeConflictFile, GitWorktreeConflictKind,
+    GitHistoryAuthor, GitHistoryRequest, GitManagedWorktreeStatus, GitMergeAction, GitMergeRequest,
+    GitPullStrategy, GitRebaseAction, GitRebaseRequest, GitRemoteActionKind,
+    GitRemoteActionRequest, GitRemoteSummary, GitStageRequest, GitStatusSummary,
+    GitWorktreeArchiveRequest, GitWorktreeConflictFile, GitWorktreeConflictKind,
     GitWorktreeConflictResolveRequest, GitWorktreeConflictStageRequest, GitWorktreeConflictVersion,
     GitWorktreeDestructivePreflight, GitWorktreeDiscardRequest, GitWorktreeLifecycleSnapshot,
     GitWorktreeMergePlan, GitWorktreeMergeRequest, GitWorktreeMergeStrategy,
@@ -207,16 +208,49 @@ fn git_mutation_result_notice(kind: GitMutationKind) -> Option<&'static str> {
             "回滚已完成",
             "回復已完成",
         )),
+        GitMutationKind::MergeContinue => {
+            Some(locale::text("Merge completed", "合并已完成", "合併已完成"))
+        }
+        GitMutationKind::MergeAbort => {
+            Some(locale::text("Merge aborted", "合并已中止", "合併已中止"))
+        }
+        GitMutationKind::RebaseContinue => {
+            Some(locale::text("Rebase completed", "变基已完成", "變基已完成"))
+        }
+        GitMutationKind::RebaseAbort => {
+            Some(locale::text("Rebase aborted", "变基已中止", "變基已中止"))
+        }
         _ => None,
     }
 }
 
 fn git_mutation_failure_label(kind: GitMutationKind) -> Option<&'static str> {
     match kind {
+        GitMutationKind::Stage => Some(locale::text("Stage failed", "暂存失败", "暫存失敗")),
         GitMutationKind::Fetch => Some(locale::text("Fetch failed", "获取失败", "取得失敗")),
         GitMutationKind::Pull => Some(locale::text("Pull failed", "拉取失败", "拉取失敗")),
         GitMutationKind::Push => Some(locale::text("Push failed", "推送失败", "推送失敗")),
         GitMutationKind::Revert => Some(locale::text("Rollback failed", "回滚失败", "回復失敗")),
+        GitMutationKind::MergeContinue => Some(locale::text(
+            "Continue merge failed",
+            "继续合并失败",
+            "繼續合併失敗",
+        )),
+        GitMutationKind::MergeAbort => Some(locale::text(
+            "Abort merge failed",
+            "中止合并失败",
+            "中止合併失敗",
+        )),
+        GitMutationKind::RebaseContinue => Some(locale::text(
+            "Continue rebase failed",
+            "继续变基失败",
+            "繼續變基失敗",
+        )),
+        GitMutationKind::RebaseAbort => Some(locale::text(
+            "Abort rebase failed",
+            "中止变基失败",
+            "中止變基失敗",
+        )),
         _ => None,
     }
 }
@@ -229,6 +263,17 @@ fn push_git_mutation_result_notice(kind: GitMutationKind, window: &mut Window, c
     hint_layer::push(
         window,
         hint_notification(NotificationType::Success, message)
+            .id::<GitMutationNotification>()
+            .autohide(true),
+        cx,
+    );
+}
+
+fn push_git_mutation_warning_notice(message: String, window: &mut Window, cx: &mut App) {
+    Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+    hint_layer::push(
+        window,
+        hint_notification(NotificationType::Warning, message)
             .id::<GitMutationNotification>()
             .autohide(true),
         cx,
@@ -1370,6 +1415,8 @@ struct CodeRightRailGitProjection {
     change_count: usize,
     additions: u32,
     deletions: u32,
+    active_operation: Option<String>,
+    unresolved_conflict_count: usize,
     change_rows: Arc<Vec<CodeRightRailGitTreeRow>>,
     history: Arc<Vec<GitCommitSummary>>,
     history_has_more: bool,
@@ -1446,7 +1493,7 @@ fn right_rail_git_projection(
         .get("")
         .copied()
         .unwrap_or(GitPathSelectionState::Unchecked);
-    let (change_count, additions, deletions) = git
+    let (change_count, additions, deletions, active_operation, unresolved_conflict_count) = git
         .status
         .as_ref()
         .map(|status| {
@@ -1460,7 +1507,18 @@ fn right_rail_git_projection(
                             summary.1.saturating_add(change.deletions),
                         )
                     });
-            (status.changes.len(), additions, deletions)
+            let unresolved_conflict_count = status
+                .changes
+                .iter()
+                .filter(|change| change.kind == GitChangeKind::Unmerged)
+                .count();
+            (
+                status.changes.len(),
+                additions,
+                deletions,
+                status.active_operation.clone(),
+                unresolved_conflict_count,
+            )
         })
         .unwrap_or_default();
     let (branches, remotes) = git
@@ -1515,6 +1573,8 @@ fn right_rail_git_projection(
         change_count,
         additions,
         deletions,
+        active_operation,
+        unresolved_conflict_count,
         change_rows: Arc::new(change_rows),
         history: Arc::new(git.history.clone()),
         history_has_more: git.history_has_more,
@@ -1692,6 +1752,7 @@ pub(crate) fn remote_terminal_surface_transport(
 /// handle so the same code path runs against a local runtime or a paired
 /// remote authority.
 enum GitMutationOperation {
+    Stage(GitStageRequest),
     Revert(GitStageRequest),
     Commit {
         request: GitCommitRequest,
@@ -1701,6 +1762,25 @@ enum GitMutationOperation {
         request: GitRemoteActionRequest,
         status_workspace: WorkspaceId,
     },
+    Merge {
+        request: GitMergeRequest,
+        status_workspace: WorkspaceId,
+    },
+    Rebase {
+        request: GitRebaseRequest,
+        status_workspace: WorkspaceId,
+    },
+}
+
+struct ActiveGitConflictNotice {
+    operation: &'static str,
+    conflict_count: usize,
+    summary: String,
+}
+
+struct GitMutationOutcome {
+    status: Option<GitStatusSummary>,
+    conflict_notice: Option<ActiveGitConflictNotice>,
 }
 
 pub struct CodeWorkbench {
@@ -2298,6 +2378,7 @@ impl CodeWorkbench {
                 unstaged_count: 1,
                 untracked_count: 0,
                 changes,
+                active_operation: None,
                 captured_at_ms: 1,
             },
         ));
@@ -13267,6 +13348,152 @@ impl CodeWorkbench {
         );
     }
 
+    pub(crate) fn stage_git_conflict_path(
+        &mut self,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.clone() else {
+            return;
+        };
+        let request = GitStageRequest {
+            workspace_id: workspace.id,
+            paths: vec![path.clone()],
+        };
+        self.run_git_mutation(
+            mutation_scope(
+                RequestId::new().as_str(),
+                GitMutationKind::Stage,
+                vec![path],
+                None,
+            ),
+            GitMutationOperation::Stage(request),
+            Some(window),
+            cx,
+        );
+    }
+
+    pub(crate) fn continue_active_git_operation(
+        &mut self,
+        operation: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.clone() else {
+            return;
+        };
+        let status_workspace = workspace.id.clone();
+        match operation {
+            "rebase" => {
+                let request = GitRebaseRequest {
+                    workspace_id: workspace.id,
+                    action: GitRebaseAction::Continue,
+                    onto_ref: None,
+                };
+                self.run_git_mutation(
+                    mutation_scope(
+                        RequestId::new().as_str(),
+                        GitMutationKind::RebaseContinue,
+                        Vec::new(),
+                        None,
+                    ),
+                    GitMutationOperation::Rebase {
+                        request,
+                        status_workspace,
+                    },
+                    Some(window),
+                    cx,
+                );
+            }
+            "merge" => {
+                let request = GitMergeRequest {
+                    workspace_id: workspace.id,
+                    action: GitMergeAction::Continue,
+                    source_ref: None,
+                    no_ff: false,
+                    squash: false,
+                    message: None,
+                };
+                self.run_git_mutation(
+                    mutation_scope(
+                        RequestId::new().as_str(),
+                        GitMutationKind::MergeContinue,
+                        Vec::new(),
+                        None,
+                    ),
+                    GitMutationOperation::Merge {
+                        request,
+                        status_workspace,
+                    },
+                    Some(window),
+                    cx,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn abort_active_git_operation(
+        &mut self,
+        operation: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.clone() else {
+            return;
+        };
+        let status_workspace = workspace.id.clone();
+        match operation {
+            "rebase" => {
+                let request = GitRebaseRequest {
+                    workspace_id: workspace.id,
+                    action: GitRebaseAction::Abort,
+                    onto_ref: None,
+                };
+                self.run_git_mutation(
+                    mutation_scope(
+                        RequestId::new().as_str(),
+                        GitMutationKind::RebaseAbort,
+                        Vec::new(),
+                        None,
+                    ),
+                    GitMutationOperation::Rebase {
+                        request,
+                        status_workspace,
+                    },
+                    Some(window),
+                    cx,
+                );
+            }
+            "merge" => {
+                let request = GitMergeRequest {
+                    workspace_id: workspace.id,
+                    action: GitMergeAction::Abort,
+                    source_ref: None,
+                    no_ff: false,
+                    squash: false,
+                    message: None,
+                };
+                self.run_git_mutation(
+                    mutation_scope(
+                        RequestId::new().as_str(),
+                        GitMutationKind::MergeAbort,
+                        Vec::new(),
+                        None,
+                    ),
+                    GitMutationOperation::Merge {
+                        request,
+                        status_workspace,
+                    },
+                    Some(window),
+                    cx,
+                );
+            }
+            _ => {}
+        }
+    }
+
     fn run_git_mutation(
         &mut self,
         scope: vibex_desktop_model::GitMutationScope,
@@ -13294,26 +13521,83 @@ impl CodeWorkbench {
         let git = backend.git().clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             match operation {
+                GitMutationOperation::Stage(request) => git
+                    .stage(MutationRequest::new(request))
+                    .await
+                    .map(|status| GitMutationOutcome {
+                        status: Some(status),
+                        conflict_notice: None,
+                    }),
                 GitMutationOperation::Revert(request) => git
                     .git_revert(MutationRequest::new(request))
                     .await
-                    .map(Some),
+                    .map(|status| GitMutationOutcome {
+                        status: Some(status),
+                        conflict_notice: None,
+                    }),
                 GitMutationOperation::Commit {
                     request,
                     status_workspace,
                 } => {
                     git.commit(MutationRequest::new(request)).await?;
-                    git.git_status(status_workspace).await.map(Some)
+                    git.git_status(status_workspace)
+                        .await
+                        .map(|status| GitMutationOutcome {
+                            status: Some(status),
+                            conflict_notice: None,
+                        })
                 }
                 GitMutationOperation::RemoteAction {
                     request,
                     status_workspace,
                 } => {
                     let result = git.git_remote_action(MutationRequest::new(request)).await?;
-                    match result.status_after {
-                        Some(status) => Ok(Some(status)),
-                        None => git.git_status(status_workspace).await.map(Some),
-                    }
+                    let status = match result.status_after {
+                        Some(status) => Some(status),
+                        None => Some(git.git_status(status_workspace).await?),
+                    };
+                    Ok(GitMutationOutcome {
+                        status,
+                        conflict_notice: None,
+                    })
+                }
+                GitMutationOperation::Merge {
+                    request,
+                    status_workspace,
+                } => {
+                    let result = git.git_merge(MutationRequest::new(request)).await?;
+                    let conflict_notice = result.conflicted.then(|| ActiveGitConflictNotice {
+                        operation: "merge",
+                        conflict_count: result.conflicts.len(),
+                        summary: result.summary,
+                    });
+                    let status = match result.status_after {
+                        Some(status) => Some(status),
+                        None => Some(git.git_status(status_workspace).await?),
+                    };
+                    Ok(GitMutationOutcome {
+                        status,
+                        conflict_notice,
+                    })
+                }
+                GitMutationOperation::Rebase {
+                    request,
+                    status_workspace,
+                } => {
+                    let result = git.git_rebase(MutationRequest::new(request)).await?;
+                    let conflict_notice = result.conflicted.then(|| ActiveGitConflictNotice {
+                        operation: "rebase",
+                        conflict_count: result.conflicts.len(),
+                        summary: result.summary,
+                    });
+                    let status = match result.status_after {
+                        Some(status) => Some(status),
+                        None => Some(git.git_status(status_workspace).await?),
+                    };
+                    Ok(GitMutationOutcome {
+                        status,
+                        conflict_notice,
+                    })
                 }
             }
         });
@@ -13321,7 +13605,8 @@ impl CodeWorkbench {
             let outcome = runner.await;
             let _ = entity.update(cx, |this, cx| {
                 match outcome {
-                    Ok(Ok(status)) => {
+                    Ok(Ok(outcome)) => {
+                        let status = outcome.status;
                         this.git.finish_mutation(&operation_id, status.clone());
                         if reset_commit_form {
                             this.amend_commit = false;
@@ -13336,9 +13621,20 @@ impl CodeWorkbench {
                             this.file_tree.set_git_changes(&status.changes);
                         }
                         if let Some(window_handle) = notification_window {
-                            let _ = cx.update_window(window_handle, |_, window, cx| {
-                                push_git_mutation_result_notice(mutation_kind, window, cx);
-                            });
+                            if let Some(conflict_notice) = outcome.conflict_notice {
+                                let message = localized_active_git_conflict_notice(
+                                    conflict_notice.operation,
+                                    conflict_notice.conflict_count,
+                                    &conflict_notice.summary,
+                                );
+                                let _ = cx.update_window(window_handle, |_, window, cx| {
+                                    push_git_mutation_warning_notice(message, window, cx);
+                                });
+                            } else {
+                                let _ = cx.update_window(window_handle, |_, window, cx| {
+                                    push_git_mutation_result_notice(mutation_kind, window, cx);
+                                });
+                            }
                         }
                         this.load_git_status(cx);
                         this.load_branches(cx);
@@ -13356,10 +13652,17 @@ impl CodeWorkbench {
                             this.commit_reset_window = None;
                         }
                         this.git.fail_mutation(&operation_id, &error.code);
-                        if mutation_kind == GitMutationKind::Pull {
-                            // `pull` fetches before checking divergence and may leave
-                            // conflict markers when rebase/merge stops, so refresh status
-                            // and ahead/behind counts even on failure.
+                        if matches!(
+                            mutation_kind,
+                            GitMutationKind::Pull
+                                | GitMutationKind::MergeContinue
+                                | GitMutationKind::MergeAbort
+                                | GitMutationKind::RebaseContinue
+                                | GitMutationKind::RebaseAbort
+                        ) {
+                            // Pull, merge, and rebase mutations can leave or resolve
+                            // conflict state even when git exits non-zero, so refresh
+                            // status and ahead/behind counts on failure.
                             this.load_git_status(cx);
                             this.load_branches(cx);
                         }
@@ -24421,6 +24724,177 @@ impl CodeRightRail {
             .into_any_element()
     }
 
+    fn render_active_git_operation_banner(
+        &mut self,
+        operation: &str,
+        unresolved: usize,
+        pending: bool,
+        pending_kind: Option<GitMutationKind>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_rebase = operation == "rebase";
+        let op_owned = operation.to_string();
+        let continue_op = op_owned.clone();
+        let abort_op = op_owned;
+        let abort_loading = if is_rebase {
+            pending_kind == Some(GitMutationKind::RebaseAbort)
+        } else {
+            pending_kind == Some(GitMutationKind::MergeAbort)
+        };
+        let continue_loading = if is_rebase {
+            pending_kind == Some(GitMutationKind::RebaseContinue)
+        } else {
+            pending_kind == Some(GitMutationKind::MergeContinue)
+        };
+
+        v_flex()
+            .id("git-active-operation-banner")
+            .w_full()
+            .flex_none()
+            .min_w_0()
+            .gap_2()
+            .px_3()
+            .py_2p5()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().warning.opacity(0.10))
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        Icon::default()
+                            .path("icons/vibex/shield-alert.svg")
+                            .size(px(15.0))
+                            .mt(px(2.0))
+                            .flex_none()
+                            .text_color(cx.theme().warning),
+                    )
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .child(if is_rebase {
+                                        locale::text(
+                                            "Rebase in progress",
+                                            "正在进行变基 (Rebase)",
+                                            "正在進行變基 (Rebase)",
+                                        )
+                                    } else {
+                                        locale::text(
+                                            "Merge in progress",
+                                            "正在进行合并 (Merge)",
+                                            "正在進行合併 (Merge)",
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(if unresolved > 0 {
+                                        localized_conflict_count(unresolved)
+                                    } else {
+                                        locale::text(
+                                            "All conflicts resolved. Continue to finish.",
+                                            "冲突已解决，点击继续以完成操作。",
+                                            "衝突已解決，點擊繼續以完成操作。",
+                                        )
+                                        .to_string()
+                                    }),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("git-abort-active-operation")
+                            .small()
+                            .danger()
+                            .label(if is_rebase {
+                                locale::text("Abort rebase", "中止变基", "中止變基")
+                            } else {
+                                locale::text("Abort merge", "中止合并", "中止合併")
+                            })
+                            .loading(abort_loading)
+                            .disabled(pending)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let operation = abort_op.clone();
+                                let (title, message) = if is_rebase {
+                                    (
+                                        locale::text(
+                                            "Abort rebase?",
+                                            "中止变基？",
+                                            "中止變基？",
+                                        ),
+                                        locale::text(
+                                            "This discards in-progress conflict resolution and restores the branch to its state before rebase.",
+                                            "这将放弃当前冲突解决进度，并将分支恢复到变基前的状态。",
+                                            "這將放棄目前衝突解決進度，並將分支恢復到變基前的狀態。",
+                                        ),
+                                    )
+                                } else {
+                                    (
+                                        locale::text(
+                                            "Abort merge?",
+                                            "中止合并？",
+                                            "中止合併？",
+                                        ),
+                                        locale::text(
+                                            "This discards in-progress conflict resolution and restores the branch to its state before merge.",
+                                            "这将放弃当前冲突解决进度，并将分支恢复到合并前的状态。",
+                                            "這將放棄目前衝突解決進度，並將分支恢復到合併前的狀態。",
+                                        ),
+                                    )
+                                };
+                                this.confirm_git_action(
+                                    title,
+                                    message,
+                                    move |workbench, window, cx| {
+                                        workbench.abort_active_git_operation(
+                                            &operation, window, cx,
+                                        )
+                                    },
+                                    window,
+                                    cx,
+                                )
+                            })),
+                    )
+                    .child(
+                        Button::new("git-continue-active-operation")
+                            .small()
+                            .primary()
+                            .label(if is_rebase {
+                                locale::text("Continue rebase", "继续变基", "繼續變基")
+                            } else {
+                                locale::text("Continue merge", "继续合并", "繼續合併")
+                            })
+                            .loading(continue_loading)
+                            .disabled(pending || unresolved > 0)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let operation = continue_op.clone();
+                                this.update_workbench(cx, |workbench, cx| {
+                                    workbench.continue_active_git_operation(&operation, window, cx)
+                                })
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_git(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let git = &self.projection.git;
         let (
@@ -24435,6 +24909,8 @@ impl CodeRightRail {
             root_selection,
             has_directories,
             all_directories_expanded,
+            active_operation,
+            unresolved_conflict_count,
             workspace_name,
             lifecycle_view,
             lifecycle_confirmation,
@@ -24453,6 +24929,8 @@ impl CodeRightRail {
             git.root_selection,
             git.has_directories,
             git.all_directories_expanded,
+            git.active_operation.clone(),
+            git.unresolved_conflict_count,
             self.projection.workspace_name.clone(),
             self.projection.lifecycle_view.clone(),
             self.projection.lifecycle_confirmation.clone(),
@@ -24505,6 +24983,11 @@ impl CodeRightRail {
                     )
                 })
         });
+        let active_banner_operation = active_operation
+            .as_deref()
+            .filter(|op| matches!(*op, "rebase" | "merge"))
+            .filter(|_| !(changes_active && lifecycle_fenced))
+            .map(str::to_string);
         let additions = git.additions;
         let deletions = git.deletions;
         let change_count = git.change_count;
@@ -24614,6 +25097,15 @@ impl CodeRightRail {
                         cx,
                     ))
                 })
+            })
+            .when_some(active_banner_operation, |this, operation| {
+                this.child(self.render_active_git_operation_banner(
+                    &operation,
+                    unresolved_conflict_count,
+                    pending,
+                    pending_kind,
+                    cx,
+                ))
             })
             .child(
                 h_flex()
@@ -25533,12 +26025,20 @@ impl CodeRightRail {
                             .justify_center()
                             .rounded(px(3.0))
                             .border_1()
-                            .border_color(cx.theme().border.opacity(0.70))
+                            .border_color(if change.kind == GitChangeKind::Unmerged {
+                                cx.theme().warning.opacity(0.75)
+                            } else {
+                                cx.theme().border.opacity(0.70)
+                            })
                             .px_1()
                             .font_family(cx.theme().mono_font_family.clone())
                             .font_weight(code_font_weight(cx))
                             .text_xs()
-                            .text_color(cx.theme().sidebar_foreground.opacity(0.50))
+                            .text_color(if change.kind == GitChangeKind::Unmerged {
+                                cx.theme().warning
+                            } else {
+                                cx.theme().sidebar_foreground.opacity(0.50)
+                            })
                             .child(git_change_label(change.kind)),
                     )
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -25586,6 +26086,46 @@ impl CodeRightRail {
                         });
                         cx.stop_propagation();
                     })),
+            )
+            .when(
+                matches!(interaction, GitTreeInteraction::Changes)
+                    && change.kind == GitChangeKind::Unmerged,
+                |this| {
+                    let stage_path = path.clone();
+                    let pending = self.projection.git.pending;
+                    this.child(
+                        div()
+                            .id(format!("stage-git-conflict-wrapper:{path}"))
+                            .ml_1()
+                            .flex_none()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                Button::new(format!("stage-git-conflict-file:{path}"))
+                                    .small()
+                                    .ghost()
+                                    .compact()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .p_0()
+                                    .icon(Icon::new(IconName::Check))
+                                    .text_color(cx.theme().warning)
+                                    .tooltip(locale::text(
+                                        "Mark conflict resolved (git add)",
+                                        "标记冲突已解决 (git add)",
+                                        "標記衝突已解決 (git add)",
+                                    ))
+                                    .disabled(pending)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let stage_path = stage_path.clone();
+                                        this.update_workbench(cx, |workbench, cx| {
+                                            workbench
+                                                .stage_git_conflict_path(stage_path, window, cx)
+                                        });
+                                        cx.stop_propagation();
+                                    })),
+                            ),
+                    )
+                },
             )
             .into_any_element()
     }
@@ -30141,6 +30681,46 @@ fn localized_conflict_count(count: usize) -> String {
     }
 }
 
+fn localized_active_git_conflict_notice(
+    operation: &str,
+    conflict_count: usize,
+    summary: &str,
+) -> String {
+    if conflict_count > 0 {
+        let count_text = localized_conflict_count(conflict_count);
+        return match (operation, locale::current_locale()) {
+            ("rebase", locale::ResolvedLocale::ZhCn) => {
+                format!("变基暂停，仍有 {count_text}")
+            }
+            ("rebase", locale::ResolvedLocale::ZhTw) => {
+                format!("變基暫停，仍有 {count_text}")
+            }
+            ("rebase", _) => format!("Rebase paused with {count_text}"),
+            (_, locale::ResolvedLocale::ZhCn) => format!("合并暂停，仍有 {count_text}"),
+            (_, locale::ResolvedLocale::ZhTw) => format!("合併暫停，仍有 {count_text}"),
+            _ => format!("Merge paused with {count_text}"),
+        };
+    }
+    let detail = summary.trim();
+    if !detail.is_empty() {
+        return locale::localize_error_message(detail);
+    }
+    match operation {
+        "rebase" => locale::text(
+            "Rebase is still in progress. Resolve remaining changes before continuing.",
+            "变基仍在进行中，请先处理剩余更改后再继续。",
+            "變基仍在進行中，請先處理剩餘變更後再繼續。",
+        )
+        .to_string(),
+        _ => locale::text(
+            "Merge is still in progress. Resolve remaining changes before continuing.",
+            "合并仍在进行中，请先处理剩余更改后再继续。",
+            "合併仍在進行中，請先處理剩餘變更後再繼續。",
+        )
+        .to_string(),
+    }
+}
+
 fn localized_source_delta(count: u32) -> String {
     match locale::current_locale() {
         locale::ResolvedLocale::En => {
@@ -30994,6 +31574,7 @@ mod tests {
                 unstaged_count: 1,
                 untracked_count: 1,
                 changes,
+                active_operation: None,
                 captured_at_ms: 1,
             },
         ));
@@ -31050,6 +31631,7 @@ mod tests {
                 unstaged_count: 2,
                 untracked_count: 0,
                 changes,
+                active_operation: None,
                 captured_at_ms: 1,
             },
         ));
@@ -31063,6 +31645,96 @@ mod tests {
             projection.selection_state("src"),
             GitPathSelectionState::Checked
         );
+        assert_eq!(projection.active_operation, None);
+        assert_eq!(projection.unresolved_conflict_count, 0);
+    }
+
+    #[test]
+    fn active_git_operation_projects_conflicts_and_has_continue_abort_controls() {
+        let workspace_id = WorkspaceId::new();
+        let mut git = GitWorkbenchState::default();
+        git.reset_workspace(workspace_id.clone());
+        let ticket = git.begin_query(GitQueryKind::Status, "status").unwrap();
+        assert!(git.apply_status(
+            &ticket,
+            GitStatusSummary {
+                workspace_id,
+                repo_path: ".".to_string(),
+                branch: None,
+                short_commit: Some("abc123".to_string()),
+                detached: true,
+                dirty: true,
+                staged_count: 1,
+                unstaged_count: 1,
+                untracked_count: 0,
+                changes: vec![
+                    GitChange {
+                        path: "src/conflict.rs".to_string(),
+                        original_path: None,
+                        kind: GitChangeKind::Unmerged,
+                        staged: true,
+                        unstaged: true,
+                        additions: 0,
+                        deletions: 0,
+                    },
+                    GitChange {
+                        path: "src/other.rs".to_string(),
+                        original_path: None,
+                        kind: GitChangeKind::Modified,
+                        staged: false,
+                        unstaged: true,
+                        additions: 2,
+                        deletions: 1,
+                    },
+                ],
+                active_operation: Some("rebase".to_string()),
+                captured_at_ms: 1,
+            },
+        ));
+
+        let projection =
+            right_rail_git_projection(&git, false, false, UniformListScrollHandle::new());
+        assert_eq!(projection.active_operation.as_deref(), Some("rebase"));
+        assert_eq!(projection.unresolved_conflict_count, 1);
+
+        assert_eq!(
+            git_mutation_result_notice(GitMutationKind::RebaseContinue),
+            Some("Rebase completed")
+        );
+        assert_eq!(
+            git_mutation_result_notice(GitMutationKind::RebaseAbort),
+            Some("Rebase aborted")
+        );
+        assert_eq!(
+            git_mutation_result_notice(GitMutationKind::MergeContinue),
+            Some("Merge completed")
+        );
+        assert_eq!(
+            git_mutation_result_notice(GitMutationKind::MergeAbort),
+            Some("Merge aborted")
+        );
+        assert_eq!(
+            git_mutation_failure_label(GitMutationKind::RebaseContinue),
+            Some("Continue rebase failed")
+        );
+        assert_eq!(
+            git_mutation_failure_label(GitMutationKind::RebaseAbort),
+            Some("Abort rebase failed")
+        );
+        assert_eq!(
+            git_mutation_failure_label(GitMutationKind::MergeContinue),
+            Some("Continue merge failed")
+        );
+        assert_eq!(
+            git_mutation_failure_label(GitMutationKind::MergeAbort),
+            Some("Abort merge failed")
+        );
+
+        let source = include_str!("code_workbench.rs");
+        assert!(source.contains("git-active-operation-banner"));
+        assert!(source.contains("git-continue-active-operation"));
+        assert!(source.contains("git-abort-active-operation"));
+        assert!(source.contains("stage-git-conflict-file:"));
     }
 
     #[test]

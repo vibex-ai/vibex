@@ -1,8 +1,9 @@
 use vibex_core::{
     GitBranchListResponse, GitCommitDetail, GitCommitDetailRequest, GitCommitRequest,
     GitCommitResult, GitDiffRequest, GitDiffResponse, GitHistoryRequest, GitHistoryResponse,
-    GitProjectEligibility, GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest,
-    GitStatusSummary, GitWorktreeArchiveRequest, GitWorktreeAssistanceSessionRequest,
+    GitMergeRequest, GitMergeResult, GitProjectEligibility, GitRebaseRequest, GitRebaseResult,
+    GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest, GitStatusSummary,
+    GitWorktreeArchiveRequest, GitWorktreeAssistanceSessionRequest,
     GitWorktreeConflictResolveRequest, GitWorktreeConflictStageRequest, GitWorktreeCreateRequest,
     GitWorktreeCreateResult, GitWorktreeDestructivePreflight, GitWorktreeDiscardRequest,
     GitWorktreeLifecycleSnapshot, GitWorktreeMergePlan, GitWorktreeMergeRequest,
@@ -169,4 +170,30 @@ pub trait GitBackend: BackendBound {
         &self,
         request: MutationRequest<GitRemoteActionRequest>,
     ) -> BackendFuture<'_, GitRemoteActionResult>;
+
+    fn git_merge(
+        &self,
+        request: MutationRequest<GitMergeRequest>,
+    ) -> BackendFuture<'_, GitMergeResult> {
+        let _ = request;
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "git_merge_unavailable",
+                "Git merge is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn git_rebase(
+        &self,
+        request: MutationRequest<GitRebaseRequest>,
+    ) -> BackendFuture<'_, GitRebaseResult> {
+        let _ = request;
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "git_rebase_unavailable",
+                "Git rebase is unavailable on this backend",
+            ))
+        })
+    }
 }

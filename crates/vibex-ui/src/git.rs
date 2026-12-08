@@ -1096,6 +1096,7 @@ mod tests {
             unstaged_count: 0,
             untracked_count: 0,
             changes: Vec::new(),
+            active_operation: None,
             captured_at_ms: 1,
         }
     }

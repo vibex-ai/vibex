@@ -974,6 +974,7 @@ mod tests {
                 unstaged_count: 0,
                 untracked_count: 0,
                 changes: vec![],
+                active_operation: None,
                 captured_at_ms: 1_000,
             })
         }
@@ -1020,6 +1021,7 @@ mod tests {
                 unstaged_count: 0,
                 untracked_count: 0,
                 changes: vec![],
+                active_operation: None,
                 captured_at_ms: 1_000,
             })
         }
@@ -1039,6 +1041,7 @@ mod tests {
                 unstaged_count: 0,
                 untracked_count: 0,
                 changes: vec![],
+                active_operation: None,
                 captured_at_ms: 1_000,
             })
         }

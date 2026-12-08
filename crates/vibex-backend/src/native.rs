@@ -40,8 +40,9 @@ use vibex_core::{
     GatewayCapabilitySuggestion, GatewayRequestSummary, GatewaySettingsUpdateRequest,
     GatewaySnapshot, GetMessageSubmissionRequest, GitBranchListResponse, GitCommitDetail,
     GitCommitDetailRequest, GitCommitRequest, GitCommitResult, GitDiffRequest, GitDiffResponse,
-    GitHistoryRequest, GitHistoryResponse, GitProjectEligibility, GitRemoteActionRequest,
-    GitRemoteActionResult, GitStageRequest, GitStatusSummary, GitWorktreeArchiveRequest,
+    GitHistoryRequest, GitHistoryResponse, GitMergeRequest, GitMergeResult, GitProjectEligibility,
+    GitRebaseRequest, GitRebaseResult, GitRemoteActionRequest, GitRemoteActionResult,
+    GitStageRequest, GitStatusSummary, GitWorktreeArchiveRequest,
     GitWorktreeAssistanceSessionRequest, GitWorktreeConflictResolveRequest,
     GitWorktreeConflictStageRequest, GitWorktreeCreateRequest, GitWorktreeCreateResult,
     GitWorktreeDestructivePreflight, GitWorktreeDiscardRequest, GitWorktreeLifecycleSnapshot,
@@ -2441,6 +2442,30 @@ impl GitBackend for NativeBackend {
                 .git()
                 .remote_action(&request.payload)
                 .map_err(Into::into)
+        })
+    }
+
+    fn git_merge(
+        &self,
+        request: MutationRequest<GitMergeRequest>,
+    ) -> BackendFuture<'_, GitMergeResult> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime.git().merge(&request.payload).map_err(Into::into)
+        })
+    }
+
+    fn git_rebase(
+        &self,
+        request: MutationRequest<GitRebaseRequest>,
+    ) -> BackendFuture<'_, GitRebaseResult> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime.git().rebase(&request.payload).map_err(Into::into)
         })
     }
 }
