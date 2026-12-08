@@ -7,12 +7,15 @@ use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_core::{
     BotAutonomyPreset, BotAvatar, BotAvatarColor, BotAvatarKind, BotExecutionPolicy,
-    BotExpressionState, BotId, BotMascotSpecies, BotReplyStyle, BotRoomRecord, BotStatusSnapshot,
-    ScheduledTaskStatus,
+    BotExpressionState, BotId, BotMascotSpecies, BotReplyStyle, BotRoomRecord, BotSilhouetteSpec,
+    BotStatusSnapshot, ScheduledTaskStatus,
+};
+use vibex_ui::bot_avatar::{
+    gallery_silhouettes, mascot_silhouette, parse_silhouette_json, to_silhouette_json,
 };
 
 use crate::{
-    avatar::{bot_avatar_circle, bot_group_avatar},
+    avatar::{AvatarLiveClock, bot_avatar_circle, bot_avatar_live, bot_group_avatar},
     bridge::{BotRoutinePreset, BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot},
     controls::{
         badge_pill, choice_pill, format_bytes, format_schedule_label, gradient_button, icon_btn,
@@ -37,6 +40,10 @@ pub struct BotInspectorSignals {
     pub profile_name: Signal<String>,
     pub profile_desc: Signal<String>,
     pub profile_species: Signal<BotMascotSpecies>,
+    pub profile_custom_silhouette: Signal<Option<BotSilhouetteSpec>>,
+    pub profile_json_open: Signal<bool>,
+    pub profile_json_text: Signal<String>,
+    pub profile_json_error: Signal<Option<String>>,
     pub profile_color: Signal<BotAvatarColor>,
     pub profile_reply: Signal<BotReplyStyle>,
     pub profile_autonomy: Signal<BotAutonomyPreset>,
@@ -59,6 +66,10 @@ impl BotInspectorSignals {
             profile_name: signal(String::new()),
             profile_desc: signal(String::new()),
             profile_species: signal(BotMascotSpecies::Fox),
+            profile_custom_silhouette: signal(None),
+            profile_json_open: signal(false),
+            profile_json_text: signal(String::new()),
+            profile_json_error: signal(None),
             profile_color: signal(BotAvatarColor::Sky),
             profile_reply: signal(BotReplyStyle::WarmDetailed),
             profile_autonomy: signal(BotAutonomyPreset::StandardEngineering),
@@ -75,13 +86,25 @@ impl BotInspectorSignals {
             self.profile_synced_bot.set(Some(status.bot.id.clone()));
             self.profile_name.set(status.bot.name.clone());
             self.profile_desc.set(status.bot.description.clone());
-            let sp = match &status.bot.avatar.kind {
-                BotAvatarKind::Mascot { species } => *species,
-                BotAvatarKind::CustomImage { .. } | BotAvatarKind::Emoji { .. } => {
-                    BotMascotSpecies::Fox
+            match &status.bot.avatar.kind {
+                BotAvatarKind::Mascot { species } => {
+                    self.profile_species.set(*species);
+                    self.profile_custom_silhouette.set(None);
+                    self.profile_json_text.set(String::new());
                 }
-            };
-            self.profile_species.set(sp);
+                BotAvatarKind::Silhouette { spec } => {
+                    self.profile_species.set(BotMascotSpecies::Fox);
+                    self.profile_custom_silhouette.set(Some(spec.clone()));
+                    self.profile_json_text.set(to_silhouette_json(spec));
+                }
+                BotAvatarKind::CustomImage { .. } | BotAvatarKind::Emoji { .. } => {
+                    self.profile_species.set(BotMascotSpecies::Fox);
+                    self.profile_custom_silhouette.set(None);
+                    self.profile_json_text.set(String::new());
+                }
+            }
+            self.profile_json_open.set(false);
+            self.profile_json_error.set(None);
             self.profile_color.set(status.bot.avatar.tile_color);
             self.profile_reply.set(status.bot.reply_style);
             self.profile_autonomy.set(status.bot.autonomy_preset);
@@ -110,13 +133,34 @@ pub fn render_bot_inspector(
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
     sig: BotInspectorSignals,
+    avatar_clock: AvatarLiveClock,
 ) -> impl IntoElement {
     sig.sync_for_bot(status);
 
     let locale = snap.locale;
     let bot = &status.bot;
-    let pal = bot_palette(bot.avatar.tile_color, theme.dark);
+    let preview_color = sig.profile_color.get();
+    let preview_species = sig.profile_species.get();
+    let preview_custom = sig.profile_custom_silhouette.get();
+    let pal = bot_palette(preview_color, theme.dark);
     let active_tab = sig.tab.get().min(2);
+
+    let hero_avatar = BotAvatar {
+        kind: match preview_custom {
+            Some(spec) => BotAvatarKind::Silhouette { spec },
+            None => match &bot.avatar.kind {
+                BotAvatarKind::Emoji { emoji } => BotAvatarKind::Emoji {
+                    emoji: emoji.clone(),
+                },
+                _ => BotAvatarKind::Mascot {
+                    species: preview_species,
+                },
+            },
+        },
+        tile_color: preview_color,
+        outfit: bot.avatar.outfit,
+        revision: bot.avatar.revision,
+    };
 
     // Hero avatar + segmented tabs
     let hero = view()
@@ -133,12 +177,14 @@ pub fn render_bot_inspector(
                 .p(px(6.0))
                 .rounded_full()
                 .bg(pal.soft_tint)
-                .child(bot_avatar_circle(
-                    &bot.avatar,
+                .child(bot_avatar_live(
+                    bot.id.as_str(),
+                    &hero_avatar,
                     status.expression,
-                    72.0,
+                    76.0,
                     theme.dark,
                     true,
+                    avatar_clock,
                 )),
         )
         .child(
@@ -458,6 +504,10 @@ fn render_bot_details_tab(
     let cur_name = sig.profile_name.get();
     let cur_desc = sig.profile_desc.get();
     let cur_species = sig.profile_species.get();
+    let cur_custom = sig.profile_custom_silhouette.get();
+    let cur_json_open = sig.profile_json_open.get();
+    let cur_json_text = sig.profile_json_text.get();
+    let cur_json_err = sig.profile_json_error.get();
     let cur_color = sig.profile_color.get();
     let cur_reply = sig.profile_reply.get();
     let cur_autonomy = sig.profile_autonomy.get();
@@ -491,15 +541,132 @@ fn render_bot_details_tab(
 
     let mut species_row = view().w_full().flex_row().flex_wrap().gap(px(5.0));
     for sp in ALL_MASCOT_SPECIES {
+        let active = cur_custom.is_none() && cur_species == sp;
         species_row = species_row.child(choice_pill(
             species_label(sp, locale),
-            cur_species == sp,
+            active,
             pal.accent,
             pal.soft_tint,
             theme,
-            move || sig.profile_species.set(sp),
+            move || {
+                sig.profile_species.set(sp);
+                sig.profile_custom_silhouette.set(None);
+                sig.profile_json_error.set(None);
+            },
         ));
     }
+
+    let mut gallery_row = view().w_full().flex_row().flex_wrap().gap(px(5.0));
+    for preset in gallery_silhouettes() {
+        let active = cur_custom.as_ref().is_some_and(|c| c.id == preset.id);
+        let preset_name = preset.name.clone();
+        let preset_clone = preset.clone();
+        gallery_row = gallery_row.child(choice_pill(
+            &preset_name,
+            active,
+            pal.accent,
+            pal.soft_tint,
+            theme,
+            move || {
+                sig.profile_custom_silhouette
+                    .set(Some(preset_clone.clone()));
+                sig.profile_json_error.set(None);
+            },
+        ));
+    }
+
+    let template_source = cur_custom
+        .clone()
+        .unwrap_or_else(|| mascot_silhouette(cur_species));
+    let template_json = to_silhouette_json(&template_source);
+    let custom_silhouette_section = {
+        let mut wrap = view().w_full().gap(px(6.0));
+        wrap = wrap.child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text(locale.tr("Geometric & Custom", "几何与自定义剪影", "幾何與自訂剪影"))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg_muted),
+                )
+                .child(pill_button(
+                    if cur_json_open {
+                        locale.tr("Hide JSON", "收起", "收合")
+                    } else {
+                        locale.tr("JSON", "自定义 JSON", "自訂 JSON")
+                    },
+                    None,
+                    theme.surface_subtle,
+                    theme.surface_hover,
+                    pal.accent,
+                    Some(theme.border_subtle),
+                    move || {
+                        let next_open = !sig.profile_json_open.get();
+                        if next_open && sig.profile_json_text.get().trim().is_empty() {
+                            sig.profile_json_text.set(template_json.clone());
+                        }
+                        sig.profile_json_open.set(next_open);
+                    },
+                )),
+        );
+        wrap = wrap.child(gallery_row);
+
+        if cur_json_open {
+            let mut panel = view()
+                .w_full()
+                .p(px(8.0))
+                .rounded(px(10.0))
+                .bg(theme.surface_subtle)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .gap(px(6.0))
+                .child(styled_input(
+                    cur_json_text,
+                    "{ \"version\": 1, \"id\": \"custom-bot\", ... }",
+                    pal.accent,
+                    theme,
+                    true,
+                    move |raw| {
+                        sig.profile_json_text.set(raw.clone());
+                        if raw.trim().is_empty() {
+                            sig.profile_json_error.set(None);
+                            sig.profile_custom_silhouette.set(None);
+                        } else {
+                            match parse_silhouette_json(&raw) {
+                                Ok(valid) => {
+                                    sig.profile_custom_silhouette.set(Some(valid.spec));
+                                    sig.profile_json_error.set(None);
+                                }
+                                Err(errs) => {
+                                    sig.profile_json_error.set(errs.into_iter().next());
+                                }
+                            }
+                        }
+                    },
+                ));
+            if let Some(err) = cur_json_err {
+                panel = panel.child(text(err).text_size(px(10.5)).text_color(theme.danger));
+            } else if let Some(spec) = &cur_custom {
+                panel = panel.child(
+                    text(format!(
+                        "{}: {}",
+                        locale.tr("Active", "已生效", "已生效"),
+                        spec.name
+                    ))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.accent),
+                );
+            }
+            wrap = wrap.child(panel);
+        }
+
+        wrap
+    };
 
     let mut reply_row = view().w_full().flex_row().flex_wrap().gap(px(5.0));
     for rs in [
@@ -537,6 +704,7 @@ fn render_bot_details_tab(
     let bid_save = bot.id.clone();
     let save_name = cur_name.clone();
     let save_desc = cur_desc.clone();
+    let save_custom = cur_custom.clone();
     let b_soul = bridge.clone();
     let bid_soul = bot.id.clone();
 
@@ -563,6 +731,7 @@ fn render_bot_details_tab(
         ))
         .child(color_row)
         .child(species_row)
+        .child(custom_silhouette_section)
         .child(
             view()
                 .w_full()
@@ -633,6 +802,7 @@ fn render_bot_details_tab(
                             name: save_name.trim().to_string(),
                             description: save_desc.trim().to_string(),
                             species: cur_species,
+                            custom_silhouette: save_custom.clone(),
                             tile_color: cur_color,
                             reply_style: cur_reply,
                             autonomy_preset: cur_autonomy,

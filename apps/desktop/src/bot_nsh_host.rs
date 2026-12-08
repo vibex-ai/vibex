@@ -460,6 +460,7 @@ impl VibexWorkbench {
                 name,
                 description,
                 species,
+                custom_silhouette,
                 tile_color,
                 reply_style,
                 autonomy_preset,
@@ -470,6 +471,7 @@ impl VibexWorkbench {
                     name,
                     description,
                     species,
+                    custom_silhouette,
                     tile_color,
                     reply_style,
                     autonomy_preset,
@@ -483,6 +485,7 @@ impl VibexWorkbench {
                 name,
                 description,
                 species,
+                custom_silhouette,
                 tile_color,
                 reply_style,
                 autonomy_preset,
@@ -493,6 +496,7 @@ impl VibexWorkbench {
                     name,
                     description,
                     species,
+                    custom_silhouette,
                     tile_color,
                     reply_style,
                     autonomy_preset,
@@ -771,6 +775,7 @@ impl VibexWorkbench {
         name: String,
         description: String,
         species: vibex_core::BotMascotSpecies,
+        custom_silhouette: Option<vibex_core::BotSilhouetteSpec>,
         tile_color: vibex_core::BotAvatarColor,
         reply_style: vibex_core::BotReplyStyle,
         autonomy_preset: vibex_core::BotAutonomyPreset,
@@ -820,13 +825,25 @@ impl VibexWorkbench {
             return;
         };
 
+        let avatar_kind = match custom_silhouette {
+            Some(spec) => match vibex_ui::bot_avatar::validate_silhouette(&spec) {
+                Ok(valid) => BotAvatarKind::Silhouette { spec: valid.spec },
+                Err(errs) => {
+                    self.bot_shell.action_error = errs.into_iter().next();
+                    cx.notify();
+                    return;
+                }
+            },
+            None => BotAvatarKind::Mascot { species },
+        };
+
         let trimmed_desc = description.trim().to_string();
         let request = CreateBotRequest {
             name: trimmed_name,
             description: (!trimmed_desc.is_empty()).then_some(trimmed_desc),
             template_id: None,
             avatar: Some(BotAvatar {
-                kind: BotAvatarKind::Mascot { species },
+                kind: avatar_kind,
                 outfit: None,
                 tile_color,
                 revision: 1,
@@ -888,6 +905,7 @@ impl VibexWorkbench {
         name: String,
         description: String,
         species: vibex_core::BotMascotSpecies,
+        custom_silhouette: Option<vibex_core::BotSilhouetteSpec>,
         tile_color: vibex_core::BotAvatarColor,
         reply_style: vibex_core::BotReplyStyle,
         autonomy_preset: vibex_core::BotAutonomyPreset,
@@ -910,6 +928,17 @@ impl VibexWorkbench {
             cx.notify();
             return;
         }
+        let avatar_kind = match custom_silhouette {
+            Some(spec) => match vibex_ui::bot_avatar::validate_silhouette(&spec) {
+                Ok(valid) => BotAvatarKind::Silhouette { spec: valid.spec },
+                Err(errs) => {
+                    self.bot_shell.action_error = errs.into_iter().next();
+                    cx.notify();
+                    return;
+                }
+            },
+            None => BotAvatarKind::Mascot { species },
+        };
         let fallback_project_id = self.projects_for_bot_ui().first().map(|p| p.id.clone());
         let current_bot = self.bot_shell.bots.iter().find(|b| b.id == bot_id).cloned();
         let outfit = current_bot.as_ref().and_then(|b| b.avatar.outfit);
@@ -918,7 +947,7 @@ impl VibexWorkbench {
             .map(|b| b.avatar.revision.saturating_add(1))
             .unwrap_or(1);
         let avatar = BotAvatar {
-            kind: BotAvatarKind::Mascot { species },
+            kind: avatar_kind,
             outfit,
             tile_color,
             revision,

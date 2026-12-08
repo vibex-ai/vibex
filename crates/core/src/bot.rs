@@ -171,12 +171,53 @@ impl Default for BotAvatarCrop {
     }
 }
 
+/// Parametric eye pair placement in a normalized `0..100` avatar canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotSilhouetteEyes {
+    pub x: f32,
+    pub y: f32,
+    pub spacing: f32,
+    #[serde(default = "default_silhouette_eye_scale")]
+    pub scale: f32,
+}
+
+fn default_silhouette_eye_scale() -> f32 {
+    1.0
+}
+
+impl Default for BotSilhouetteEyes {
+    fn default() -> Self {
+        Self {
+            x: 50.0,
+            y: 50.0,
+            spacing: 16.0,
+            scale: 1.0,
+        }
+    }
+}
+
+/// Geometry-only monochrome silhouette specification in a `0 0 100 100` viewBox.
+/// Color, inferred 3D volume, blinking, gaze, and state animations are controlled
+/// deterministically by the avatar renderer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotSilhouetteSpec {
+    pub id: String,
+    pub name: String,
+    pub body_path: String,
+    pub eyes: BotSilhouetteEyes,
+}
+
 /// Visual source for a Bot avatar.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BotAvatarKind {
     Mascot {
         species: BotMascotSpecies,
+    },
+    Silhouette {
+        spec: BotSilhouetteSpec,
     },
     CustomImage {
         asset_path: String,

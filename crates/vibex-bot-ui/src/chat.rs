@@ -15,7 +15,7 @@ use vibex_core::{
 };
 
 use crate::{
-    avatar::{bot_avatar_circle, bot_group_avatar},
+    avatar::{AvatarLiveClock, bot_avatar_circle, bot_avatar_live, bot_group_avatar},
     bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot},
     controls::{badge_pill, format_time_hm, gradient_button, icon_btn, pill_button},
     icons,
@@ -32,6 +32,7 @@ pub fn render_direct_chat(
     composer_text: Signal<String>,
     inspector_open: Signal<bool>,
     inspector_tab: Signal<usize>,
+    avatar_clock: AvatarLiveClock,
 ) -> impl IntoElement {
     let locale = snap.locale;
     let bot = &status.bot;
@@ -79,12 +80,14 @@ pub fn render_direct_chat(
                 .items_center()
                 .justify_center()
                 .gap(px(10.0))
-                .child(bot_avatar_circle(
+                .child(bot_avatar_live(
+                    bot.id.as_str(),
                     &bot.avatar,
                     status.expression,
-                    36.0,
+                    38.0,
                     theme.dark,
                     true,
+                    avatar_clock,
                 ))
                 .child(
                     view()

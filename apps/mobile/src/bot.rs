@@ -1023,13 +1023,21 @@ fn now_utc_ms() -> i64 {
     Utc::now().timestamp_millis()
 }
 
-/// Composes the Bot's layered mascot SVG markup for native mobile image rendering.
+/// Renders the Bot's volumetric SVG markup for native mobile image rendering.
 pub(crate) fn bot_avatar_svg(avatar: &BotAvatar, expression: BotExpressionState) -> String {
-    let species = match &avatar.kind {
-        BotAvatarKind::Mascot { species } => *species,
-        BotAvatarKind::CustomImage { .. } | BotAvatarKind::Emoji { .. } => BotMascotSpecies::Fox,
-    };
-    bot_composite_svg_markup(species, avatar.outfit, expression, avatar.tile_color)
+    match &avatar.kind {
+        BotAvatarKind::Silhouette { .. } | BotAvatarKind::Mascot { .. } => {
+            vibex_ui::bot_avatar::render_bot_avatar_svg(avatar, expression, false, 96)
+        }
+        BotAvatarKind::CustomImage { .. } | BotAvatarKind::Emoji { .. } => {
+            bot_composite_svg_markup(
+                BotMascotSpecies::Fox,
+                avatar.outfit,
+                expression,
+                avatar.tile_color,
+            )
+        }
+    }
 }
 
 /// Extracts the `ProjectId` from an `authorize_project:<project_id>` offer key.

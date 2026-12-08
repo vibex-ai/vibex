@@ -1,0 +1,297 @@
+//! Procedural volumetric Bot avatar engine.
+//!
+//! Takes any single monochrome SVG silhouette in a `0 0 100 100` viewBox plus
+//! parametric eye placement, infers a cached 3D cross-section volume, drives
+//! deterministic state/mood/blink/gaze/ribbon animations, and emits either a
+//! platform-neutral [`AvatarFrame`] for native canvases or standalone SVG
+//! markup for compact badges and remote surfaces.
+
+pub mod motion;
+pub mod path;
+pub mod render;
+pub mod spec;
+pub mod volume;
+
+pub use motion::{
+    AvatarAnimator, AvatarMood, AvatarMotionState, AvatarPose, EyeLook, GazeTarget, OrbitRibbon,
+    StateMarkPose, blend_poses, compute_blink, compute_pose, compute_static_pose, hash_noise,
+    hash_seed,
+};
+pub use path::{
+    Bounds2D, Pt, edge_distance, extract_level_contours, inside_distance, is_inside_nonzero,
+    loops_to_svg_path, parse_svg_path_to_polygons, polygons_bounds, signed_area,
+};
+pub use render::{
+    AvatarFrame, AvatarRenderPalette, AvatarRgba, ProjectedEye, ProjectedRibbon, ProjectedSlice,
+    project_frame, render_frame_svg,
+};
+pub use spec::{
+    AVATAR_VIEWBOX_SIZE, BASE_EYE_RADIUS, BotSilhouetteBodyJson, BotSilhouetteJson,
+    MIN_EYE_EDGE_CLEARANCE, ValidatedSilhouette, gallery_silhouette_by_id, gallery_silhouettes,
+    mascot_silhouette, parse_silhouette_json, to_silhouette_json, validate_silhouette,
+};
+pub use volume::{
+    AvatarVolume, DEFAULT_AVATAR_DEPTH, EyePlane, SliceFillRule, VolumeSlice, build_volume,
+    get_or_build_volume,
+};
+
+use vibex_core::{
+    BotAvatar, BotAvatarKind, BotExpressionState, BotMascotSpecies, BotSilhouetteSpec,
+};
+
+/// Resolves a [`BotAvatar`] to its procedural silhouette specification.
+///
+/// - `Mascot` resolves to the built-in species silhouette.
+/// - `Silhouette` uses the validated custom silhouette (falling back to Fox if malformed).
+/// - `Emoji` / `CustomImage` fall back to Fox if a procedural silhouette is requested.
+pub fn resolve_bot_silhouette(avatar: &BotAvatar) -> BotSilhouetteSpec {
+    match &avatar.kind {
+        BotAvatarKind::Mascot { species } => mascot_silhouette(*species),
+        BotAvatarKind::Silhouette { spec } => {
+            if validate_silhouette(spec).is_ok() {
+                spec.clone()
+            } else {
+                mascot_silhouette(BotMascotSpecies::Fox)
+            }
+        }
+        BotAvatarKind::CustomImage { .. } | BotAvatarKind::Emoji { .. } => {
+            mascot_silhouette(BotMascotSpecies::Fox)
+        }
+    }
+}
+
+/// Projects a single frame for a [`BotAvatar`] at a specific expression & time.
+pub fn project_bot_avatar_frame(
+    avatar: &BotAvatar,
+    expression: BotExpressionState,
+    time_secs: f32,
+    seed: u32,
+    mood: AvatarMood,
+    gaze: Option<GazeTarget>,
+    dark: bool,
+    reduced_motion: bool,
+) -> AvatarFrame {
+    let spec = resolve_bot_silhouette(avatar);
+    let volume = get_or_build_volume(&spec, DEFAULT_AVATAR_DEPTH);
+    let state = AvatarMotionState::from(expression);
+    let pose = compute_pose(state, time_secs, seed, mood, gaze, reduced_motion);
+    let palette = AvatarRenderPalette::from_bot_color(avatar.tile_color, dark);
+    project_frame(&volume, &pose, palette)
+}
+
+/// Renders a crisp static standalone SVG for a [`BotAvatar`] at the given expression state.
+///
+/// For `Emoji` avatars, renders a clean circular badge with the emoji glyph;
+/// for `Mascot` and `Silhouette` avatars, renders the volumetric 3D avatar frame.
+pub fn render_bot_avatar_svg(
+    avatar: &BotAvatar,
+    expression: BotExpressionState,
+    dark: bool,
+    size_px: u32,
+) -> String {
+    if let BotAvatarKind::Emoji { emoji } = &avatar.kind {
+        let palette = AvatarRenderPalette::from_bot_color(avatar.tile_color, dark);
+        let size = size_px.max(16);
+        let escaped = escape_xml_text(emoji);
+        return format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{size}\" height=\"{size}\" viewBox=\"0 0 100 100\" fill=\"none\">\
+             <circle cx=\"50\" cy=\"50\" r=\"48\" fill=\"{}\" stroke=\"{}\" stroke-opacity=\"{:.2}\" stroke-width=\"1.8\"/>\
+             <text x=\"50\" y=\"52\" text-anchor=\"middle\" dominant-baseline=\"central\" font-size=\"44\">{escaped}</text>\
+             </svg>",
+            palette.badge_bg.to_hex(),
+            palette.badge_border.to_hex(),
+            palette.badge_border.a,
+        );
+    }
+
+    let spec = resolve_bot_silhouette(avatar);
+    let volume = get_or_build_volume(&spec, DEFAULT_AVATAR_DEPTH);
+    let state = AvatarMotionState::from(expression);
+    let pose = compute_static_pose(state, AvatarMood::Neutral, None);
+    let palette = AvatarRenderPalette::from_bot_color(avatar.tile_color, dark);
+    let frame = project_frame(&volume, &pose, palette);
+    render_frame_svg(&frame, size_px, true)
+}
+
+fn escape_xml_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vibex_core::{BotAvatarColor, BotSilhouetteEyes};
+
+    #[test]
+    fn all_mascot_species_silhouettes_pass_strict_validation() {
+        for species in BotMascotSpecies::ALL {
+            let spec = mascot_silhouette(species);
+            let validated = validate_silhouette(&spec).unwrap_or_else(|errs| {
+                panic!("species {species:?} failed validation: {errs:?}");
+            });
+            assert!(validated.net_area > 500.0, "{species:?} area too small");
+            let vol = build_volume(&validated.spec, DEFAULT_AVATAR_DEPTH);
+            assert!(
+                vol.z_slices.len() >= 5,
+                "{species:?} produced too few z-slices"
+            );
+            assert!(!vol.x_slices.is_empty(), "{species:?} produced no x-slices");
+        }
+    }
+
+    #[test]
+    fn all_gallery_presets_pass_strict_validation() {
+        let presets = gallery_silhouettes();
+        assert!(presets.len() >= 6);
+        for spec in presets {
+            let validated = validate_silhouette(&spec).unwrap_or_else(|errs| {
+                panic!("gallery preset {} failed validation: {errs:?}", spec.id);
+            });
+            assert!(validated.net_area > 500.0, "{} area too small", spec.id);
+        }
+    }
+
+    #[test]
+    fn mug_preset_preserves_handle_cutout_hole() {
+        let mug = gallery_silhouette_by_id("preset-mug").expect("mug preset exists");
+        let polys = parse_svg_path_to_polygons(&mug.body_path).expect("parses cleanly");
+        assert_eq!(
+            polys.len(),
+            2,
+            "mug should have outer contour + handle hole"
+        );
+        // Point inside the handle cutout should test outside via non-zero winding
+        assert!(
+            !is_inside_nonzero(&polys, 78.0, 52.0),
+            "handle hole interior should be outside the silhouette"
+        );
+        // Point inside the mug body should test inside
+        assert!(is_inside_nonzero(&polys, 43.0, 54.0));
+    }
+
+    #[test]
+    fn custom_silhouette_json_roundtrip_and_rejection() {
+        let fox = mascot_silhouette(BotMascotSpecies::Fox);
+        let json = to_silhouette_json(&fox);
+        let parsed = parse_silhouette_json(&json).expect("roundtrip parses");
+        assert_eq!(parsed.spec.id, fox.id);
+        assert_eq!(parsed.spec.eyes, fox.eyes);
+
+        // Reject eyes placed outside the silhouette
+        let bad = BotSilhouetteSpec {
+            id: "bad-eyes".to_string(),
+            name: "Bad Eyes".to_string(),
+            body_path: "M 30 30 L 70 30 L 70 70 L 30 70 Z".to_string(),
+            eyes: BotSilhouetteEyes {
+                x: 50.0,
+                y: 12.0,
+                spacing: 16.0,
+                scale: 1.0,
+            },
+        };
+        let errs = validate_silhouette(&bad).expect_err("eyes outside must fail");
+        assert!(errs.iter().any(|e| e.contains("outside")));
+
+        // Reject raw SVG markup tags
+        let bad_markup = BotSilhouetteSpec {
+            id: "bad-markup".to_string(),
+            name: "Bad Markup".to_string(),
+            body_path: "<svg><path d='M0 0'/></svg>".to_string(),
+            eyes: BotSilhouetteEyes::default(),
+        };
+        assert!(validate_silhouette(&bad_markup).is_err());
+    }
+
+    #[test]
+    fn poses_are_deterministic_and_reduced_motion_is_time_invariant() {
+        let seed = hash_seed("bot-alpha");
+        let p1 = compute_pose(
+            AvatarMotionState::Working,
+            1.75,
+            seed,
+            AvatarMood::Neutral,
+            None,
+            false,
+        );
+        let p2 = compute_pose(
+            AvatarMotionState::Working,
+            1.75,
+            seed,
+            AvatarMood::Neutral,
+            None,
+            false,
+        );
+        assert_eq!(p1, p2);
+
+        let r1 = compute_pose(
+            AvatarMotionState::Idle,
+            0.0,
+            seed,
+            AvatarMood::Neutral,
+            None,
+            true,
+        );
+        let r2 = compute_pose(
+            AvatarMotionState::Idle,
+            42.5,
+            seed,
+            AvatarMood::Neutral,
+            None,
+            true,
+        );
+        assert_eq!(r1, r2);
+    }
+
+    #[test]
+    fn all_expression_states_render_valid_svg_markup() {
+        let avatar = BotAvatar {
+            kind: BotAvatarKind::Mascot {
+                species: BotMascotSpecies::Owl,
+            },
+            tile_color: BotAvatarColor::Indigo,
+            outfit: None,
+            revision: 1,
+        };
+        for expr in [
+            BotExpressionState::Idle,
+            BotExpressionState::Working,
+            BotExpressionState::NeedsYou,
+            BotExpressionState::Waiting,
+            BotExpressionState::Paused,
+            BotExpressionState::Celebration,
+        ] {
+            let svg = render_bot_avatar_svg(&avatar, expr, true, 64);
+            assert!(svg.starts_with("<svg "), "expr {expr:?} missing <svg");
+            assert!(svg.ends_with("</svg>"), "expr {expr:?} missing </svg>");
+            assert!(svg.contains("<path "), "expr {expr:?} has no vector paths");
+        }
+    }
+
+    #[test]
+    fn animator_blends_smoothly_across_state_transitions() {
+        let mut anim = AvatarAnimator::new(hash_seed("bot-beta"), AvatarMotionState::Idle);
+        let p0 = anim.advance(0.1, None, false);
+        assert!((p0.body_presence - 1.0).abs() < 1e-4);
+
+        anim.set_state(AvatarMotionState::Blocked);
+        assert!(anim.is_transitioning());
+        let mid = anim.advance(0.17, None, false);
+        assert!(mid.body_presence > 0.0 && mid.body_presence < 1.0);
+
+        let done = anim.advance(0.25, None, false);
+        assert!(!anim.is_transitioning());
+        assert!(done.body_presence < 0.01);
+        assert!(matches!(done.mark, StateMarkPose::Exclamation { .. }));
+    }
+}

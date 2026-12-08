@@ -10,7 +10,7 @@ use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use vibex_core::{
     BotAutonomyPreset, BotAvatarColor, BotDreamReport, BotId, BotItemId, BotMascotSpecies,
     BotMemorySnapshot, BotOfferCard, BotReplyStyle, BotRoomMessage, BotRoomRecord,
-    BotSoulDriftResolution, BotStatusSnapshot, ProjectId, ScheduledTask,
+    BotSilhouetteSpec, BotSoulDriftResolution, BotStatusSnapshot, ProjectId, ScheduledTask,
     ScheduledTaskDailySchedule, ScheduledTaskId, ScheduledTaskIntervalSchedule,
     ScheduledTaskOneShotSchedule, ScheduledTaskSchedule, TimelineItem, VibexSessionId,
 };
@@ -267,6 +267,7 @@ pub enum BotSpaceCommand {
         name: String,
         description: String,
         species: BotMascotSpecies,
+        custom_silhouette: Option<BotSilhouetteSpec>,
         tile_color: BotAvatarColor,
         reply_style: BotReplyStyle,
         autonomy_preset: BotAutonomyPreset,
@@ -278,6 +279,7 @@ pub enum BotSpaceCommand {
         name: String,
         description: String,
         species: BotMascotSpecies,
+        custom_silhouette: Option<BotSilhouetteSpec>,
         tile_color: BotAvatarColor,
         reply_style: BotReplyStyle,
         autonomy_preset: BotAutonomyPreset,

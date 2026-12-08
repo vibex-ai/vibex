@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod async_state;
 pub mod bot;
+pub mod bot_avatar;
 pub mod component_model;
 #[cfg(feature = "gpui-component")]
 pub mod component_palette;

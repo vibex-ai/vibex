@@ -7,11 +7,14 @@ use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_core::{
     BotAutonomyPreset, BotAvatar, BotAvatarColor, BotAvatarKind, BotExpressionState, BotId,
-    BotMascotSpecies, BotReplyStyle, ProjectId,
+    BotMascotSpecies, BotReplyStyle, BotSilhouetteSpec, ProjectId,
+};
+use vibex_ui::bot_avatar::{
+    gallery_silhouettes, mascot_silhouette, parse_silhouette_json, to_silhouette_json,
 };
 
 use crate::{
-    avatar::bot_avatar_circle,
+    avatar::{AvatarLiveClock, bot_avatar_live},
     bridge::{
         BotDocEditorSnapshot, BotDocTarget, BotFilePreviewSnapshot, BotSpaceBridge,
         BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
@@ -33,6 +36,11 @@ pub struct BotCreateSignals {
     pub name: Signal<String>,
     pub description: Signal<String>,
     pub species: Signal<BotMascotSpecies>,
+    pub custom_silhouette: Signal<Option<BotSilhouetteSpec>>,
+    pub custom_json_open: Signal<bool>,
+    pub custom_json_text: Signal<String>,
+    pub custom_json_error: Signal<Option<String>>,
+    pub preview_expression: Signal<BotExpressionState>,
     pub color: Signal<BotAvatarColor>,
     pub reply_style: Signal<BotReplyStyle>,
     pub autonomy: Signal<BotAutonomyPreset>,
@@ -46,6 +54,11 @@ impl BotCreateSignals {
             name: signal(String::new()),
             description: signal(String::new()),
             species: signal(BotMascotSpecies::Fox),
+            custom_silhouette: signal(None),
+            custom_json_open: signal(false),
+            custom_json_text: signal(String::new()),
+            custom_json_error: signal(None),
+            preview_expression: signal(BotExpressionState::Idle),
             color: signal(BotAvatarColor::Indigo),
             reply_style: signal(BotReplyStyle::WarmDetailed),
             autonomy: signal(BotAutonomyPreset::StandardEngineering),
@@ -58,6 +71,11 @@ impl BotCreateSignals {
         self.name.set(String::new());
         self.description.set(String::new());
         self.species.set(BotMascotSpecies::Fox);
+        self.custom_silhouette.set(None);
+        self.custom_json_open.set(false);
+        self.custom_json_text.set(String::new());
+        self.custom_json_error.set(None);
+        self.preview_expression.set(BotExpressionState::Idle);
         self.color.set(BotAvatarColor::Indigo);
         self.reply_style.set(BotReplyStyle::WarmDetailed);
         self.autonomy.set(BotAutonomyPreset::StandardEngineering);
@@ -98,11 +116,17 @@ pub fn render_create_bot_studio(
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
     sig: BotCreateSignals,
+    avatar_clock: AvatarLiveClock,
 ) -> impl IntoElement {
     let locale = snap.locale;
     let cur_name = sig.name.get();
     let cur_desc = sig.description.get();
     let cur_species = sig.species.get();
+    let cur_custom = sig.custom_silhouette.get();
+    let cur_json_open = sig.custom_json_open.get();
+    let cur_json_text = sig.custom_json_text.get();
+    let cur_json_err = sig.custom_json_error.get();
+    let cur_preview_expr = sig.preview_expression.get();
     let cur_color = sig.color.get();
     let cur_reply = sig.reply_style.get();
     let cur_autonomy = sig.autonomy.get();
@@ -111,8 +135,11 @@ pub fn render_create_bot_studio(
 
     let pal = bot_palette(cur_color, theme.dark);
     let preview_avatar = BotAvatar {
-        kind: BotAvatarKind::Mascot {
-            species: cur_species,
+        kind: match &cur_custom {
+            Some(spec) => BotAvatarKind::Silhouette { spec: spec.clone() },
+            None => BotAvatarKind::Mascot {
+                species: cur_species,
+            },
         },
         tile_color: cur_color,
         outfit: None,
@@ -172,6 +199,8 @@ pub fn render_create_bot_studio(
                     sig.name.set(p_name.to_string());
                     sig.description.set(p_desc.to_string());
                     sig.species.set(p_sp);
+                    sig.custom_silhouette.set(None);
+                    sig.custom_json_error.set(None);
                     sig.color.set(p_col);
                     sig.reply_style.set(p_rs);
                     sig.autonomy.set(p_au);
@@ -227,15 +256,187 @@ pub fn render_create_bot_studio(
 
     let mut species_pills = view().w_full().flex_row().flex_wrap().gap(px(6.0));
     for sp in ALL_MASCOT_SPECIES {
+        let active = cur_custom.is_none() && cur_species == sp;
         species_pills = species_pills.child(choice_pill(
             species_label(sp, locale),
-            cur_species == sp,
+            active,
             pal.accent,
             pal.soft_tint,
             theme,
-            move || sig.species.set(sp),
+            move || {
+                sig.species.set(sp);
+                sig.custom_silhouette.set(None);
+                sig.custom_json_error.set(None);
+            },
         ));
     }
+
+    let mut gallery_pills = view().w_full().flex_row().flex_wrap().gap(px(6.0));
+    for preset in gallery_silhouettes() {
+        let active = cur_custom.as_ref().is_some_and(|c| c.id == preset.id);
+        let preset_name = preset.name.clone();
+        let preset_clone = preset.clone();
+        gallery_pills = gallery_pills.child(choice_pill(
+            &preset_name,
+            active,
+            pal.accent,
+            pal.soft_tint,
+            theme,
+            move || {
+                sig.custom_silhouette.set(Some(preset_clone.clone()));
+                sig.custom_json_error.set(None);
+            },
+        ));
+    }
+
+    // Interactive state preview selector strip so users can watch every 3D animation live
+    let mut state_strip = view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .justify_center()
+        .gap(px(5.0));
+    let preview_states = [
+        (BotExpressionState::Idle, locale.tr("Idle", "待机", "待機")),
+        (
+            BotExpressionState::Working,
+            locale.tr("Working", "工作中", "工作中"),
+        ),
+        (
+            BotExpressionState::NeedsYou,
+            locale.tr("Needs you", "待确认", "待確認"),
+        ),
+        (
+            BotExpressionState::Waiting,
+            locale.tr("Waiting", "等待中", "等待中"),
+        ),
+        (
+            BotExpressionState::Paused,
+            locale.tr("Paused", "已暂停", "已暫停"),
+        ),
+        (
+            BotExpressionState::Celebration,
+            locale.tr("Done", "完成", "完成"),
+        ),
+    ];
+    for (expr, lbl) in preview_states {
+        state_strip = state_strip.child(choice_pill(
+            lbl,
+            cur_preview_expr == expr,
+            pal.accent,
+            pal.soft_tint,
+            theme,
+            move || sig.preview_expression.set(expr),
+        ));
+    }
+
+    let template_source = cur_custom
+        .clone()
+        .unwrap_or_else(|| mascot_silhouette(cur_species));
+    let template_json = to_silhouette_json(&template_source);
+    let custom_json_drawer = {
+        let mut box_el = view().w_full().gap(px(8.0));
+        box_el = box_el.child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text(locale.tr(
+                        "Geometric Presets & Custom Silhouette",
+                        "几何剪影预设与自定义导入",
+                        "幾何剪影預設與自訂匯入",
+                    ))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg_muted),
+                )
+                .child(pill_button(
+                    if cur_json_open {
+                        locale.tr("Hide JSON", "收起 JSON", "收合 JSON")
+                    } else {
+                        locale.tr("Custom JSON", "导入自定义 JSON", "匯入自訂 JSON")
+                    },
+                    None,
+                    theme.surface_subtle,
+                    theme.surface_hover,
+                    pal.accent,
+                    Some(theme.border_subtle),
+                    move || {
+                        let next_open = !sig.custom_json_open.get();
+                        if next_open && sig.custom_json_text.get().trim().is_empty() {
+                            sig.custom_json_text.set(template_json.clone());
+                        }
+                        sig.custom_json_open.set(next_open);
+                    },
+                )),
+        );
+        box_el = box_el.child(gallery_pills);
+
+        if cur_json_open {
+            let mut panel = view()
+                .w_full()
+                .p(px(10.0))
+                .rounded(px(12.0))
+                .bg(theme.surface_subtle)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .gap(px(8.0))
+                .child(
+                    text(locale.tr(
+                        "Paste a 0..100 monochrome SVG silhouette JSON ({ version: 1, id, name, body: { path }, eyes: { x, y, spacing, scale } }).",
+                        "粘贴 0..100 单色 SVG 剪影 JSON（含 id、name、body.path 与 eyes 参数），自动生成 3D 体积与状态动效。",
+                        "貼上 0..100 單色 SVG 剪影 JSON（含 id、name、body.path 與 eyes 參數），自動生成 3D 體積與狀態動效。",
+                    ))
+                    .text_size(px(11.0))
+                    .text_color(theme.fg_muted),
+                )
+                .child(styled_input(
+                    cur_json_text,
+                    "{ \"version\": 1, \"id\": \"custom-bot\", ... }",
+                    pal.accent,
+                    theme,
+                    true,
+                    move |raw| {
+                        sig.custom_json_text.set(raw.clone());
+                        if raw.trim().is_empty() {
+                            sig.custom_json_error.set(None);
+                            sig.custom_silhouette.set(None);
+                        } else {
+                            match parse_silhouette_json(&raw) {
+                                Ok(valid) => {
+                                    sig.custom_silhouette.set(Some(valid.spec));
+                                    sig.custom_json_error.set(None);
+                                }
+                                Err(errs) => {
+                                    sig.custom_json_error.set(errs.into_iter().next());
+                                }
+                            }
+                        }
+                    },
+                ));
+
+            if let Some(err) = cur_json_err {
+                panel = panel.child(text(err).text_size(px(11.0)).text_color(theme.danger));
+            } else if let Some(active_spec) = &cur_custom {
+                panel = panel.child(
+                    text(format!(
+                        "{}: {}",
+                        locale.tr("Active silhouette", "当前剪影", "目前剪影"),
+                        active_spec.name
+                    ))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.accent),
+                );
+            }
+
+            box_el = box_el.child(panel);
+        }
+
+        box_el
+    };
 
     let mut reply_pills = view().w_full().flex_row().flex_wrap().gap(px(6.0));
     for rs in [
@@ -326,6 +527,7 @@ pub fn render_create_bot_studio(
     let name_submit = cur_name.clone();
     let desc_submit = cur_desc.clone();
     let projects_submit = cur_projects.clone();
+    let custom_submit = cur_custom.clone();
 
     view()
         .flex_1()
@@ -369,7 +571,7 @@ pub fn render_create_bot_studio(
                         .px(px(24.0))
                         .py(px(24.0))
                         .gap(px(18.0))
-                        // Live glowing mascot preview
+                        // Live volumetric 3D animated avatar preview
                         .child(
                             view()
                                 .w_full()
@@ -383,12 +585,14 @@ pub fn render_create_bot_studio(
                                 .items_center()
                                 .gap(px(10.0))
                                 .child(view().p(px(8.0)).rounded_full().bg(pal.soft_tint).child(
-                                    bot_avatar_circle(
+                                    bot_avatar_live(
+                                        "studio-preview",
                                         &preview_avatar,
-                                        BotExpressionState::Celebration,
-                                        84.0,
+                                        cur_preview_expr,
+                                        88.0,
                                         theme.dark,
-                                        false,
+                                        true,
+                                        avatar_clock,
                                     ),
                                 ))
                                 .child(
@@ -403,6 +607,7 @@ pub fn render_create_bot_studio(
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(theme.fg),
                                 )
+                                .child(state_strip)
                                 .child(presets_row),
                         )
                         // Identity fields
@@ -444,7 +649,8 @@ pub fn render_create_bot_studio(
                                     move |v| sig.description.set(v),
                                 ))
                                 .child(color_swatches)
-                                .child(species_pills),
+                                .child(species_pills)
+                                .child(custom_json_drawer),
                         )
                         // Behavior & permissions
                         .child(
@@ -499,6 +705,7 @@ pub fn render_create_bot_studio(
                                         name: name_submit.trim().to_string(),
                                         description: desc_submit.trim().to_string(),
                                         species: cur_species,
+                                        custom_silhouette: custom_submit.clone(),
                                         tile_color: cur_color,
                                         reply_style: cur_reply,
                                         autonomy_preset: cur_autonomy,

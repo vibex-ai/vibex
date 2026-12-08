@@ -1,139 +1,339 @@
-//! Luminous illustrated circular Bot mascot avatars & overlapping group avatars.
+//! Procedural volumetric Bot avatars rendered via Native Shell (`nsh`) Canvas
+//! for live animated focal views and standalone SVG for compact badges & groups.
 
-use nsh_core::{element::ImageSrc, prelude::*};
-use vibex_core::{BotAvatar, BotAvatarKind, BotExpressionState, BotMascotSpecies};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
+
+use nsh_core::{
+    canvas::{CanvasGradient, FillRule, LineCap, LineJoin},
+    element::ImageSrc,
+    prelude::*,
+};
+use vibex_core::{BotAvatar, BotAvatarKind, BotExpressionState};
+use vibex_ui::bot_avatar::{
+    AvatarFrame, AvatarMood, AvatarMotionState, AvatarRenderPalette, AvatarRgba,
+    DEFAULT_AVATAR_DEPTH, ProjectedEye, ProjectedRibbon, SliceFillRule, blend_poses, compute_pose,
+    get_or_build_volume, hash_seed, project_frame, render_bot_avatar_svg, resolve_bot_silhouette,
+};
 
 use crate::theme::bot_palette;
 
-/// Builds a rich, luminous circular SVG avatar for a Bot with soft lighting,
-/// specular highlight, expressive eyes, and custom mascot silhouette.
-pub fn bot_avatar_svg(avatar: &BotAvatar, expression: BotExpressionState, dark: bool) -> String {
-    let pal = bot_palette(avatar.tile_color, dark);
-
-    if let BotAvatarKind::Emoji { emoji } = &avatar.kind {
-        return format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
-  <defs>
-    <linearGradient id="bg" x1="12%" y1="8%" x2="88%" y2="92%">
-      <stop offset="0%" stop-color="{from}"/>
-      <stop offset="100%" stop-color="{to}"/>
-    </linearGradient>
-    <radialGradient id="shine" cx="30%" cy="22%" r="60%">
-      <stop offset="0%" stop-color="{hi}" stop-opacity="0.55"/>
-      <stop offset="100%" stop-color="{hi}" stop-opacity="0"/>
-    </radialGradient>
-  </defs>
-  <circle cx="50" cy="50" r="49" fill="url(#bg)"/>
-  <circle cx="50" cy="50" r="49" fill="url(#shine)"/>
-  <text x="50" y="64" text-anchor="middle" font-size="44">{emoji}</text>
-</svg>"##,
-            from = pal.hex_from,
-            to = pal.hex_to,
-            hi = pal.hex_highlight,
-        );
-    }
-
-    let species = match &avatar.kind {
-        BotAvatarKind::Mascot { species } => *species,
-        BotAvatarKind::CustomImage { .. } | BotAvatarKind::Emoji { .. } => BotMascotSpecies::Fox,
-    };
-
-    let ears_and_back = match species {
-        BotMascotSpecies::Fox => {
-            r##"<polygon points="24,42 30,16 48,30" fill="#FFF7ED" opacity="0.96"/><polygon points="29,36 33,22 43,30" fill="#FDBA74"/><polygon points="76,42 70,16 52,30" fill="#FFF7ED" opacity="0.96"/><polygon points="71,36 67,22 57,30" fill="#FDBA74"/>"##
-        }
-        BotMascotSpecies::Cat => {
-            r##"<polygon points="26,44 28,18 48,32" fill="#FFFFFF" opacity="0.96"/><polygon points="31,38 32,24 43,32" fill="#FDA4AF"/><polygon points="74,44 72,18 52,32" fill="#FFFFFF" opacity="0.96"/><polygon points="69,38 68,24 57,32" fill="#FDA4AF"/>"##
-        }
-        BotMascotSpecies::Bear | BotMascotSpecies::Otter => {
-            r##"<circle cx="30" cy="30" r="11" fill="#FFFBEB" opacity="0.95"/><circle cx="30" cy="30" r="6" fill="#FDE68A"/><circle cx="70" cy="30" r="11" fill="#FFFBEB" opacity="0.95"/><circle cx="70" cy="30" r="6" fill="#FDE68A"/>"##
-        }
-        BotMascotSpecies::Owl => {
-            r##"<polygon points="27,36 25,20 42,29" fill="#FFFFFF" opacity="0.92"/><polygon points="73,36 75,20 58,29" fill="#FFFFFF" opacity="0.92"/>"##
-        }
-        BotMascotSpecies::Robot => {
-            r##"<line x1="50" y1="22" x2="50" y2="33" stroke="#E2E8F0" stroke-width="3.5" stroke-linecap="round"/><circle cx="50" cy="19" r="5" fill="#FDE047"/><rect x="20" y="47" width="8" height="16" rx="4" fill="#E2E8F0"/><rect x="72" y="47" width="8" height="16" rx="4" fill="#E2E8F0"/>"##
-        }
-    };
-
-    let head_shape = if species == BotMascotSpecies::Robot {
-        r##"<rect x="25" y="32" width="50" height="44" rx="14" fill="#F8FAFC" opacity="0.97"/><rect x="31" y="41" width="38" height="22" rx="8" fill="#0F172A" opacity="0.92"/>"##
-    } else {
-        let head_fill = match species {
-            BotMascotSpecies::Fox => "#FFF7ED",
-            _ => "#FFFFFF",
-        };
-        if head_fill == "#FFF7ED" {
-            r##"<ellipse cx="50" cy="55" rx="26" ry="23.5" fill="#FFF7ED" opacity="0.97"/>"##
-        } else {
-            r##"<ellipse cx="50" cy="55" rx="26" ry="23.5" fill="#FFFFFF" opacity="0.97"/>"##
-        }
-    };
-
-    let eye_ink = if species == BotMascotSpecies::Robot {
-        "#38BDF8"
-    } else {
-        "#1E293B"
-    };
-
-    let eyes = match expression {
-        BotExpressionState::Paused => format!(
-            r##"<path d="M34,52 Q39,55 44,52" stroke="{eye_ink}" stroke-width="2.8" fill="none" stroke-linecap="round"/><path d="M56,52 Q61,55 66,52" stroke="{eye_ink}" stroke-width="2.8" fill="none" stroke-linecap="round"/>"##
-        ),
-        BotExpressionState::Celebration => format!(
-            r##"<path d="M34,53 Q39,46 44,53" stroke="{eye_ink}" stroke-width="3" fill="none" stroke-linecap="round"/><path d="M56,53 Q61,46 66,53" stroke="{eye_ink}" stroke-width="3" fill="none" stroke-linecap="round"/>"##
-        ),
-        BotExpressionState::Working => format!(
-            r##"<circle cx="39" cy="51" r="4.3" fill="{eye_ink}"/><circle cx="61" cy="51" r="4.3" fill="{eye_ink}"/><circle cx="40.5" cy="49.5" r="1.5" fill="#FFFFFF"/><circle cx="62.5" cy="49.5" r="1.5" fill="#FFFFFF"/><path d="M34,44 L44,46" stroke="{eye_ink}" stroke-width="2" stroke-linecap="round" opacity="0.7"/><path d="M66,44 L56,46" stroke="{eye_ink}" stroke-width="2" stroke-linecap="round" opacity="0.7"/>"##
-        ),
-        _ => format!(
-            r##"<circle cx="39" cy="51" r="4.3" fill="{eye_ink}"/><circle cx="61" cy="51" r="4.3" fill="{eye_ink}"/><circle cx="40.6" cy="49.3" r="1.6" fill="#FFFFFF"/><circle cx="62.6" cy="49.3" r="1.6" fill="#FFFFFF"/>"##
-        ),
-    };
-
-    let mouth_and_beak = match species {
-        BotMascotSpecies::Owl => r##"<polygon points="46,56 54,56 50,63" fill="#F59E0B"/>"##,
-        BotMascotSpecies::Robot => {
-            r##"<rect x="42" y="67" width="16" height="3.2" rx="1.6" fill="#64748B" opacity="0.8"/>"##
-        }
-        _ => {
-            r##"<ellipse cx="50" cy="58" rx="3.2" ry="2.2" fill="#1E293B" opacity="0.88"/><path d="M45,62 Q50,66.5 55,62" stroke="#1E293B" stroke-width="2.2" fill="none" stroke-linecap="round" opacity="0.78"/>"##
-        }
-    };
-
-    let cheeks = if species == BotMascotSpecies::Robot {
-        ""
-    } else {
-        r##"<ellipse cx="32" cy="58" rx="4.5" ry="2.6" fill="#FB7185" opacity="0.34"/><ellipse cx="68" cy="58" rx="4.5" ry="2.6" fill="#FB7185" opacity="0.34"/>"##
-    };
-
-    format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
-  <defs>
-    <linearGradient id="bg" x1="12%" y1="8%" x2="88%" y2="92%">
-      <stop offset="0%" stop-color="{from}"/>
-      <stop offset="100%" stop-color="{to}"/>
-    </linearGradient>
-    <radialGradient id="shine" cx="30%" cy="22%" r="60%">
-      <stop offset="0%" stop-color="{hi}" stop-opacity="0.55"/>
-      <stop offset="100%" stop-color="{hi}" stop-opacity="0"/>
-    </radialGradient>
-  </defs>
-  <circle cx="50" cy="50" r="49" fill="url(#bg)"/>
-  <circle cx="50" cy="50" r="49" fill="url(#shine)"/>
-  {ears_and_back}
-  {head_shape}
-  {cheeks}
-  {eyes}
-  {mouth_and_beak}
-</svg>"##,
-        from = pal.hex_from,
-        to = pal.hex_to,
-        hi = pal.hex_highlight,
-    )
+/// Shared lightweight 30fps animation clock owned by `BotMainRoot` so focal
+/// volumetric avatars animate smoothly without resetting across snapshot pushes.
+#[derive(Clone, Copy)]
+pub struct AvatarLiveClock {
+    time_secs: Signal<f32>,
+    happy_until: Signal<f32>,
 }
 
-/// Renders a crisp circular Bot avatar with optional active ring and working pulse halo.
+impl AvatarLiveClock {
+    /// Triggers a short joyful jump & arched-eye reaction on click/tap.
+    pub fn trigger_happy(&self) {
+        let now = self.time_secs.get();
+        self.happy_until.set(now + 1.15);
+    }
+}
+
+/// Spawns a single background 30fps animation ticker scoped to the calling NSH
+/// component (automatically cancelled on unmount, pauses under reduced motion).
+pub fn use_avatar_clock() -> AvatarLiveClock {
+    let time_secs = signal(0.0_f32);
+    let happy_until = signal(0.0_f32);
+
+    spawn(async move {
+        let mut elapsed = 0.0_f32;
+        loop {
+            timer(Duration::from_millis(33)).await;
+            if !reduce_motion() {
+                elapsed += 0.033;
+                time_secs.set(elapsed);
+            }
+        }
+    });
+
+    AvatarLiveClock {
+        time_secs,
+        happy_until,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LiveTransition {
+    prev: AvatarMotionState,
+    curr: AvatarMotionState,
+    changed_at: f32,
+}
+
+fn transition_store() -> &'static Mutex<HashMap<String, LiveTransition>> {
+    static STORE: OnceLock<Mutex<HashMap<String, LiveTransition>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn evaluate_blended_transition(
+    key: &str,
+    target: AvatarMotionState,
+    now_secs: f32,
+) -> (Option<AvatarMotionState>, f32) {
+    const BLEND_DURATION: f32 = 0.34;
+    let Ok(mut map) = transition_store().lock() else {
+        return (None, 1.0);
+    };
+    if map.len() > 64 {
+        map.clear();
+    }
+    let entry = map.entry(key.to_string()).or_insert(LiveTransition {
+        prev: target,
+        curr: target,
+        changed_at: now_secs - BLEND_DURATION,
+    });
+    if entry.curr != target {
+        entry.prev = entry.curr;
+        entry.curr = target;
+        entry.changed_at = now_secs;
+    }
+    let dt = (now_secs - entry.changed_at).max(0.0);
+    if entry.prev != entry.curr && dt < BLEND_DURATION {
+        (Some(entry.prev), (dt / BLEND_DURATION).clamp(0.0, 1.0))
+    } else {
+        (None, 1.0)
+    }
+}
+
+#[inline]
+fn avatar_rgba_to_hsla(c: AvatarRgba) -> Hsla {
+    let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let packed = ((c.r as u32) << 24) | ((c.g as u32) << 16) | ((c.b as u32) << 8) | a;
+    rgba(packed).into()
+}
+
+/// Translates a projected [`AvatarFrame`] into direct NSH Canvas [`Painter`]
+/// commands with zero string allocations per frame.
+pub fn paint_avatar_frame(frame: &AvatarFrame, size_px: f32, include_badge: bool) -> Painter {
+    let scale = (size_px / 100.0).max(0.1);
+    let mut p = Painter::new().save().scale(scale, scale);
+
+    if include_badge {
+        p = p
+            .begin_path()
+            .arc(50.0, 50.0, 48.0, 0.0, std::f32::consts::TAU)
+            .close_path()
+            .fill_color(avatar_rgba_to_hsla(frame.palette.badge_bg))
+            .fill()
+            .stroke_color(avatar_rgba_to_hsla(frame.palette.badge_border))
+            .line_width(1.8)
+            .stroke();
+    }
+
+    for ribbon in &frame.back_ribbons {
+        p = paint_ribbon(p, ribbon);
+    }
+
+    for slice in &frame.slices {
+        if slice.loops.is_empty() {
+            continue;
+        }
+        p = p.begin_path();
+        for poly in &slice.loops {
+            if poly.len() < 3 {
+                continue;
+            }
+            p = p.move_to(poly[0][0], poly[0][1]);
+            for pt in &poly[1..] {
+                p = p.line_to(pt[0], pt[1]);
+            }
+            p = p.close_path();
+        }
+        let rule = match slice.fill_rule {
+            SliceFillRule::NonZero => FillRule::NonZero,
+            SliceFillRule::EvenOdd => FillRule::EvenOdd,
+        };
+        p = p
+            .fill_color(avatar_rgba_to_hsla(slice.fill))
+            .fill_with(rule);
+    }
+
+    for eye in &frame.eyes {
+        match eye {
+            ProjectedEye::Filled {
+                polygon,
+                fill,
+                catchlight,
+            } => {
+                if polygon.len() >= 3 {
+                    p = p.begin_path().move_to(polygon[0][0], polygon[0][1]);
+                    for pt in &polygon[1..] {
+                        p = p.line_to(pt[0], pt[1]);
+                    }
+                    p = p.close_path().fill_color(avatar_rgba_to_hsla(*fill)).fill();
+                }
+                if let Some((cp, cr, col)) = catchlight {
+                    p = p
+                        .begin_path()
+                        .arc(cp[0], cp[1], *cr, 0.0, std::f32::consts::TAU)
+                        .close_path()
+                        .fill_color(avatar_rgba_to_hsla(*col))
+                        .fill();
+                }
+            }
+            ProjectedEye::Stroked {
+                points,
+                stroke_width,
+                stroke,
+            } => {
+                if points.len() >= 2 {
+                    p = p.begin_path().move_to(points[0][0], points[0][1]);
+                    for pt in &points[1..] {
+                        p = p.line_to(pt[0], pt[1]);
+                    }
+                    p = p
+                        .stroke_color(avatar_rgba_to_hsla(*stroke))
+                        .line_width(*stroke_width)
+                        .line_cap(LineCap::Round)
+                        .line_join(LineJoin::Round)
+                        .stroke();
+                }
+            }
+        }
+    }
+
+    for ribbon in &frame.front_ribbons {
+        p = paint_ribbon(p, ribbon);
+    }
+
+    p.restore()
+}
+
+fn paint_ribbon(mut p: Painter, ribbon: &ProjectedRibbon) -> Painter {
+    if ribbon.points.len() < 2 {
+        return p;
+    }
+    let p0 = ribbon.points[0];
+    let p1 = ribbon.points[ribbon.points.len() - 1];
+    let grad = CanvasGradient::linear(point(px(p0[0]), px(p0[1])), point(px(p1[0]), px(p1[1])))
+        .add_color_stop(
+            percentage(0.0),
+            avatar_rgba_to_hsla(ribbon.start_color.with_alpha(ribbon.opacity)),
+        )
+        .add_color_stop(
+            percentage(1.0),
+            avatar_rgba_to_hsla(ribbon.end_color.with_alpha(ribbon.opacity)),
+        );
+
+    p = p.begin_path().move_to(p0[0], p0[1]);
+    for pt in &ribbon.points[1..] {
+        p = p.line_to(pt[0], pt[1]);
+    }
+    p.stroke_style(grad)
+        .line_width(ribbon.stroke_width)
+        .line_cap(LineCap::Round)
+        .line_join(LineJoin::Round)
+        .stroke()
+}
+
+/// Builds standalone volumetric SVG markup for compact avatars, message bubbles,
+/// and clustered group avatars.
+pub fn bot_avatar_svg(avatar: &BotAvatar, expression: BotExpressionState, dark: bool) -> String {
+    render_bot_avatar_svg(avatar, expression, dark, 96)
+}
+
+/// Renders a live 30fps animated volumetric Bot avatar on a native NSH `canvas`.
+///
+/// Clicking the avatar triggers a brief joyful jump & arched-eye reaction.
+/// Smoothly cross-fades across state changes (`Idle`, `Working`, `NeedsYou`,
+/// `Waiting`, `Paused`, `Celebration`) and automatically honors `reduce_motion()`.
+pub fn bot_avatar_live(
+    seed_key: &str,
+    avatar: &BotAvatar,
+    expression: BotExpressionState,
+    size_px: f32,
+    dark: bool,
+    show_working_halo: bool,
+    clock: AvatarLiveClock,
+) -> impl IntoElement {
+    let mut root = view()
+        .relative()
+        .size(px(size_px))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center();
+
+    if matches!(avatar.kind, BotAvatarKind::Emoji { .. }) {
+        return root.child(bot_avatar_circle(
+            avatar,
+            expression,
+            size_px,
+            dark,
+            show_working_halo,
+        ));
+    }
+
+    let spec = resolve_bot_silhouette(avatar);
+    let volume = get_or_build_volume(&spec, DEFAULT_AVATAR_DEPTH);
+    let palette = AvatarRenderPalette::from_bot_color(avatar.tile_color, dark);
+    let pal = bot_palette(avatar.tile_color, dark);
+    let target_state = AvatarMotionState::from(expression);
+    let seed = hash_seed(seed_key);
+    let transition_key = format!("{seed_key}:{}", spec.id);
+    let is_working = show_working_halo && matches!(expression, BotExpressionState::Working);
+
+    root = root
+        .cursor_pointer()
+        .on_press(move || clock.trigger_happy())
+        .child(when(
+            move || is_working,
+            move || {
+                view()
+                    .absolute()
+                    .inset(px(-3.0))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(pal.accent)
+                    .opacity(0.6)
+                    .animate_ping()
+            },
+        ))
+        .child(
+            view()
+                .size(px(size_px))
+                .rounded_full()
+                .overflow_hidden()
+                .shadow_xs()
+                .child(
+                    canvas(move || {
+                        let reduced = reduce_motion();
+                        let t = clock.time_secs.get();
+                        let mood = if !reduced && t < clock.happy_until.get() {
+                            AvatarMood::Happy
+                        } else {
+                            AvatarMood::Neutral
+                        };
+                        let (prev_state, progress) = if reduced {
+                            (None, 1.0)
+                        } else {
+                            evaluate_blended_transition(&transition_key, target_state, t)
+                        };
+                        let curr_pose = compute_pose(target_state, t, seed, mood, None, reduced);
+                        let pose = if let Some(prev) = prev_state {
+                            let prev_pose = compute_pose(prev, t, seed, mood, None, reduced);
+                            blend_poses(&prev_pose, &curr_pose, progress)
+                        } else {
+                            curr_pose
+                        };
+                        let frame = project_frame(&volume, &pose, palette);
+                        paint_avatar_frame(&frame, size_px, true)
+                    })
+                    .size(px(size_px)),
+                ),
+        );
+
+    root
+}
+
+/// Renders a crisp static volumetric circular Bot avatar (for lists, message
+/// bubbles, and emoji badges) with optional working pulse halo.
 pub fn bot_avatar_circle(
     avatar: &BotAvatar,
     expression: BotExpressionState,

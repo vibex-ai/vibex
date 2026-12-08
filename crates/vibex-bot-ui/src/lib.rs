@@ -87,6 +87,7 @@ pub fn BotMainRoot() -> impl IntoElement {
     let new_group_filter = signal(String::new());
     let new_group_title = signal(String::new());
     let selected_idle_bots = signal(Vec::<BotId>::new());
+    let avatar_clock = avatar::use_avatar_clock();
 
     let bridge_render = bridge.clone();
 
@@ -110,6 +111,7 @@ pub fn BotMainRoot() -> impl IntoElement {
                         composer_text,
                         inspector_open,
                         inspector_signals.tab,
+                        avatar_clock,
                     ));
                     if show_inspector {
                         workspace_row = workspace_row.child(render_bot_inspector(
@@ -118,6 +120,7 @@ pub fn BotMainRoot() -> impl IntoElement {
                             theme,
                             b.clone(),
                             inspector_signals,
+                            avatar_clock,
                         ));
                     }
                 } else {
@@ -165,6 +168,7 @@ pub fn BotMainRoot() -> impl IntoElement {
                     theme,
                     b.clone(),
                     create_signals,
+                    avatar_clock,
                 ));
             }
             BotSpaceViewTarget::MemoryDoc => {

@@ -1,0 +1,929 @@
+//! Platform-neutral 3D-to-2D frame projection and standalone SVG rendering for
+//! volumetric bot avatars.
+//!
+//! Produces a lightweight [`AvatarFrame`] that can be painted directly onto
+//! native canvases (Desktop GPUI / NSH `tiny-skia`, iOS CoreGraphics, Android
+//! Skia) or serialized to crisp standalone SVG markup for compact badges and
+//! remote clients.
+
+use std::fmt::Write as _;
+
+use vibex_core::BotAvatarColor;
+
+use crate::bot::bot_color_palette;
+
+use super::motion::{AvatarPose, EyeLook, OrbitRibbon, StateMarkPose};
+use super::path::{Pt, loops_to_svg_path};
+use super::spec::BASE_EYE_RADIUS;
+use super::volume::{AvatarVolume, SliceFillRule};
+
+/// RGBA color with floating-point alpha (`0.0..=1.0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AvatarRgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: f32,
+}
+
+impl AvatarRgba {
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b, a: 1.0 }
+    }
+
+    pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Self {
+        Self { r, g, b, a }
+    }
+
+    pub fn with_alpha(self, a: f32) -> Self {
+        Self {
+            a: (self.a * a).clamp(0.0, 1.0),
+            ..self
+        }
+    }
+
+    pub fn mix(self, other: Self, t: f32) -> Self {
+        let u = t.clamp(0.0, 1.0);
+        let lerp_u8 = |a: u8, b: u8| -> u8 {
+            (a as f32 + (b as f32 - a as f32) * u)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        Self {
+            r: lerp_u8(self.r, other.r),
+            g: lerp_u8(self.g, other.g),
+            b: lerp_u8(self.b, other.b),
+            a: self.a + (other.a - self.a) * u,
+        }
+    }
+
+    pub fn to_hex(self) -> String {
+        format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
+    }
+}
+
+/// Harmonized volumetric shading palette derived from a Bot's semantic color.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AvatarRenderPalette {
+    /// Deepest rear slice shade (ambient-occluded back shell).
+    pub body_back: AvatarRgba,
+    /// Midplane silhouette shade.
+    pub body_mid: AvatarRgba,
+    /// Front convex face shade.
+    pub body_front: AvatarRgba,
+    /// Soft front-crown specular tint.
+    pub body_crown: AvatarRgba,
+    /// High-contrast eye fill/stroke color.
+    pub eye_ink: AvatarRgba,
+    /// Subtle eye catchlight reflection color.
+    pub eye_catchlight: AvatarRgba,
+    /// Three-band gradient tones for orbiting ribbons (`Working` / `Celebration`).
+    pub ribbon_bands: [(AvatarRgba, AvatarRgba); 3],
+    /// Volumetric mark shading (`NeedsYou` exclamation / `Thinking` dots).
+    pub mark_back: AvatarRgba,
+    pub mark_front: AvatarRgba,
+    /// Soft circular avatar backing surface and rim stroke.
+    pub badge_bg: AvatarRgba,
+    pub badge_border: AvatarRgba,
+}
+
+impl AvatarRenderPalette {
+    pub fn from_bot_color(color: BotAvatarColor, dark: bool) -> Self {
+        let p = bot_color_palette(color);
+        let tile = AvatarRgba::rgb(p.tile_rgb.0, p.tile_rgb.1, p.tile_rgb.2);
+        let accent = AvatarRgba::rgb(p.accent_rgb.0, p.accent_rgb.1, p.accent_rgb.2);
+        let white = AvatarRgba::rgb(255, 255, 255);
+        let black = AvatarRgba::rgb(10, 14, 22);
+        let dark_ink = AvatarRgba::rgb(15, 23, 42);
+        let light_ink = AvatarRgba::rgb(248, 250, 252);
+
+        // Obsidian and Slate need brighter bevel lift in dark mode so their 3D
+        // silhouette reads crisply against dark surfaces.
+        let (body_back, body_mid, body_front, body_crown, eye_ink, eye_catchlight) = match color {
+            BotAvatarColor::Obsidian => {
+                let mid = if dark {
+                    AvatarRgba::rgb(51, 65, 85)
+                } else {
+                    AvatarRgba::rgb(30, 41, 59)
+                };
+                (
+                    mid.mix(black, 0.45),
+                    mid,
+                    mid.mix(AvatarRgba::rgb(100, 116, 139), 0.35),
+                    mid.mix(white, 0.28),
+                    light_ink,
+                    white.with_alpha(0.35),
+                )
+            }
+            BotAvatarColor::Slate => (
+                tile.mix(black, 0.42),
+                tile,
+                tile.mix(accent, 0.55),
+                accent.mix(white, 0.28),
+                light_ink,
+                white.with_alpha(0.35),
+            ),
+            BotAvatarColor::Amber => (
+                tile.mix(black, 0.34),
+                tile,
+                accent,
+                accent.mix(white, 0.34),
+                dark_ink,
+                white.with_alpha(0.75),
+            ),
+            _ => {
+                let front = tile.mix(accent, 0.62);
+                let crown = accent.mix(white, 0.26);
+                let lum =
+                    0.2126 * front.r as f32 + 0.7152 * front.g as f32 + 0.0722 * front.b as f32;
+                let (ink, catch) = if lum > 152.0 {
+                    (dark_ink, white.with_alpha(0.72))
+                } else {
+                    (light_ink, white.with_alpha(0.32))
+                };
+                (tile.mix(black, 0.38), tile, front, crown, ink, catch)
+            }
+        };
+
+        let ribbon_bands = [
+            (accent.mix(white, 0.35), tile.mix(accent, 0.4)),
+            (white.mix(accent, 0.45), accent),
+            (tile.mix(white, 0.22), accent.mix(white, 0.5)),
+        ];
+
+        let badge_bg = if dark {
+            tile.mix(AvatarRgba::rgb(18, 22, 30), 0.76)
+        } else {
+            tile.mix(AvatarRgba::rgb(246, 248, 252), 0.84)
+        };
+        let badge_border = if dark {
+            accent.mix(white, 0.22).with_alpha(0.28)
+        } else {
+            tile.with_alpha(0.22)
+        };
+
+        Self {
+            body_back,
+            body_mid,
+            body_front,
+            body_crown,
+            eye_ink,
+            eye_catchlight,
+            ribbon_bands,
+            mark_back: body_back,
+            mark_front: body_crown,
+            badge_bg,
+            badge_border,
+        }
+    }
+}
+
+/// Single projected closed slice ready to fill on any 2D renderer.
+#[derive(Debug, Clone)]
+pub struct ProjectedSlice {
+    /// Camera-space sort depth (smaller = farther back, larger = closer to viewer).
+    pub depth_z: f32,
+    pub fill: AvatarRgba,
+    pub fill_rule: SliceFillRule,
+    pub loops: Vec<Vec<Pt>>,
+}
+
+/// Projected 3D ribbon stroke segmented into back or front pass.
+#[derive(Debug, Clone)]
+pub struct ProjectedRibbon {
+    pub points: Vec<Pt>,
+    pub stroke_width: f32,
+    pub start_color: AvatarRgba,
+    pub end_color: AvatarRgba,
+    pub opacity: f32,
+}
+
+/// Projected eye vector command (either a filled pill/oval or a rounded stroke curve).
+#[derive(Debug, Clone)]
+pub enum ProjectedEye {
+    /// Filled rounded ellipse/pill polygon with optional subtle catchlight dot.
+    Filled {
+        polygon: Vec<Pt>,
+        fill: AvatarRgba,
+        catchlight: Option<(Pt, f32, AvatarRgba)>,
+    },
+    /// Stroked curve polyline (for happy arched eyes `^` or calm closed curves `u`).
+    Stroked {
+        points: Vec<Pt>,
+        stroke_width: f32,
+        stroke: AvatarRgba,
+    },
+}
+
+/// Complete platform-neutral frame in `0..100` viewBox space.
+#[derive(Debug, Clone)]
+pub struct AvatarFrame {
+    pub palette: AvatarRenderPalette,
+    pub back_ribbons: Vec<ProjectedRibbon>,
+    pub slices: Vec<ProjectedSlice>,
+    pub eyes: Vec<ProjectedEye>,
+    pub front_ribbons: Vec<ProjectedRibbon>,
+}
+
+/// 3x3 rotation matrix applied around the avatar pivot.
+#[derive(Debug, Clone, Copy)]
+struct Rot3 {
+    m: [[f32; 3]; 3],
+}
+
+impl Rot3 {
+    /// Composes `Rz(roll) * Rx(pitch) * Ry(yaw)`.
+    fn from_euler(yaw: f32, pitch: f32, roll: f32) -> Self {
+        let (sy, cy) = yaw.sin_cos();
+        let (sx, cx) = pitch.sin_cos();
+        let (sz, cz) = roll.sin_cos();
+
+        // Ry then Rx
+        let a00 = cy;
+        let a01 = 0.0;
+        let a02 = sy;
+        let a10 = sx * sy;
+        let a11 = cx;
+        let a12 = -sx * cy;
+        let a20 = -cx * sy;
+        let a21 = sx;
+        let a22 = cx * cy;
+
+        // Then Rz
+        Self {
+            m: [
+                [
+                    cz * a00 - sz * a10,
+                    cz * a01 - sz * a11,
+                    cz * a02 - sz * a12,
+                ],
+                [
+                    sz * a00 + cz * a10,
+                    sz * a01 + cz * a11,
+                    sz * a02 + cz * a12,
+                ],
+                [a20, a21, a22],
+            ],
+        }
+    }
+
+    #[inline]
+    fn apply(&self, p: [f32; 3]) -> [f32; 3] {
+        [
+            self.m[0][0] * p[0] + self.m[0][1] * p[1] + self.m[0][2] * p[2],
+            self.m[1][0] * p[0] + self.m[1][1] * p[1] + self.m[1][2] * p[2],
+            self.m[2][0] * p[0] + self.m[2][1] * p[1] + self.m[2][2] * p[2],
+        ]
+    }
+}
+
+/// Subtle perspective projection from 3D pivot-centered coordinates to `0..100` viewBox.
+#[inline]
+fn project_point(
+    p: [f32; 3],
+    rot: &Rot3,
+    pivot: Pt,
+    scale_x: f32,
+    scale_y: f32,
+    offset_x: f32,
+    offset_y: f32,
+    body_scale: f32,
+) -> (Pt, f32) {
+    let r = rot.apply([p[0] * scale_x, p[1] * scale_y, p[2]]);
+    let focal = 260.0_f32;
+    let persp = (focal / (focal - r[2])).clamp(0.75, 1.35) * body_scale;
+    let sx = pivot[0] + r[0] * persp + offset_x;
+    let sy = pivot[1] + r[1] * persp + offset_y;
+    ([sx, sy], r[2])
+}
+
+/// Projects a 3D [`AvatarVolume`] at the given [`AvatarPose`] into a 2D [`AvatarFrame`].
+pub fn project_frame(
+    volume: &AvatarVolume,
+    pose: &AvatarPose,
+    palette: AvatarRenderPalette,
+) -> AvatarFrame {
+    let mut back_ribbons = Vec::new();
+    let mut front_ribbons = Vec::new();
+    let mut slices = Vec::new();
+    let mut eyes = Vec::new();
+
+    let pivot = [50.0, 50.0];
+    let vol_pivot = volume.pivot;
+    let rot = Rot3::from_euler(pose.yaw, pose.pitch, pose.roll);
+
+    // 1. Project body volume slices when body is visible.
+    if pose.body_presence > 0.03 {
+        let body_scale = 0.84 * (0.35 + 0.65 * pose.body_presence);
+        let alpha = pose.body_presence.clamp(0.0, 1.0);
+
+        // Choose X-slices when turned nearly sideways (e.g. during celebration 360 spin)
+        // so the volume never flattens to a razor line.
+        let use_x_slices = pose.yaw.sin().abs() > 0.82 && !volume.x_slices.is_empty();
+
+        if use_x_slices {
+            for slice in &volume.x_slices {
+                let mut proj_loops = Vec::with_capacity(slice.loops.len());
+                let mut z_sum = 0.0_f32;
+                let mut count = 0_usize;
+                for lp in &slice.loops {
+                    let mut out_lp = Vec::with_capacity(lp.len());
+                    for &pt in lp {
+                        let local = [slice.coord, pt[0] - vol_pivot[1], pt[1]];
+                        let (sp, rz) = project_point(
+                            local,
+                            &rot,
+                            pivot,
+                            pose.scale_x,
+                            pose.scale_y,
+                            pose.offset_x,
+                            pose.offset_y,
+                            body_scale,
+                        );
+                        out_lp.push(sp);
+                        z_sum += rz;
+                        count += 1;
+                    }
+                    proj_loops.push(out_lp);
+                }
+                if count > 0 {
+                    let avg_z = z_sum / count as f32;
+                    let shade_t = ((avg_z / volume.depth.max(1.0)) * 0.5 + 0.5).clamp(0.0, 1.0);
+                    slices.push(ProjectedSlice {
+                        depth_z: avg_z,
+                        fill: shade_body(palette, shade_t).with_alpha(alpha),
+                        fill_rule: slice.fill_rule,
+                        loops: proj_loops,
+                    });
+                }
+            }
+        } else {
+            for slice in &volume.z_slices {
+                let mut proj_loops = Vec::with_capacity(slice.loops.len());
+                let mut z_sum = 0.0_f32;
+                let mut count = 0_usize;
+                for lp in &slice.loops {
+                    let mut out_lp = Vec::with_capacity(lp.len());
+                    for &pt in lp {
+                        let local = [pt[0] - vol_pivot[0], pt[1] - vol_pivot[1], slice.coord];
+                        let (sp, rz) = project_point(
+                            local,
+                            &rot,
+                            pivot,
+                            pose.scale_x,
+                            pose.scale_y,
+                            pose.offset_x,
+                            pose.offset_y,
+                            body_scale,
+                        );
+                        out_lp.push(sp);
+                        z_sum += rz;
+                        count += 1;
+                    }
+                    proj_loops.push(out_lp);
+                }
+                if count > 0 {
+                    let avg_z = z_sum / count as f32;
+                    let shade_t = ((avg_z / volume.depth.max(1.0)) * 0.5 + 0.5).clamp(0.0, 1.0);
+                    slices.push(ProjectedSlice {
+                        depth_z: avg_z,
+                        fill: shade_body(palette, shade_t).with_alpha(alpha),
+                        fill_rule: slice.fill_rule,
+                        loops: proj_loops,
+                    });
+                }
+            }
+        }
+
+        // 2. Project eyes on the front surface when facing the camera.
+        // The front normal in world space is rot.apply([0, 0, 1]).
+        let front_normal = rot.apply([0.0, 0.0, 1.0]);
+        if front_normal[2] > 0.22 {
+            let eye_alpha = (((front_normal[2] - 0.22) / 0.35).clamp(0.0, 1.0)) * alpha;
+            project_eyes(
+                volume, pose, &rot, pivot, body_scale, palette, eye_alpha, &mut eyes,
+            );
+        }
+    }
+
+    // 3. Project volumetric state marks (`Thinking` dots or `NeedsYou` exclamation).
+    match pose.mark {
+        StateMarkPose::None => {}
+        StateMarkPose::Dots {
+            opacity,
+            hop_y,
+            scales,
+        } if opacity > 0.02 => {
+            project_thinking_dots(opacity, hop_y, scales, palette, &mut slices);
+        }
+        StateMarkPose::Exclamation {
+            opacity,
+            hop_y,
+            shake_x,
+            roll,
+            scale,
+        } if opacity > 0.02 => {
+            project_exclamation_mark(opacity, hop_y, shake_x, roll, scale, palette, &mut slices);
+        }
+        _ => {}
+    }
+
+    // Sort all volumetric slices back-to-front by camera-space Z.
+    slices.sort_by(|a, b| a.depth_z.total_cmp(&b.depth_z));
+
+    // 4. Project orbiting ribbons into back (z < 0) and front (z >= 0) passes.
+    for ribbon in &pose.ribbons {
+        if ribbon.opacity <= 0.02 {
+            continue;
+        }
+        project_orbit_ribbon(
+            ribbon,
+            pivot,
+            pose.offset_x,
+            pose.offset_y,
+            palette,
+            &mut back_ribbons,
+            &mut front_ribbons,
+        );
+    }
+
+    AvatarFrame {
+        palette,
+        back_ribbons,
+        slices,
+        eyes,
+        front_ribbons,
+    }
+}
+
+/// Evaluates the 4-stop tactile volumetric shade ramp (`t = 0` back, `t = 1` front crown).
+fn shade_body(palette: AvatarRenderPalette, t: f32) -> AvatarRgba {
+    let u = t.clamp(0.0, 1.0);
+    if u < 0.38 {
+        palette.body_back.mix(palette.body_mid, u / 0.38)
+    } else if u < 0.78 {
+        palette.body_mid.mix(palette.body_front, (u - 0.38) / 0.40)
+    } else {
+        palette
+            .body_front
+            .mix(palette.body_crown, (u - 0.78) / 0.22)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_eyes(
+    volume: &AvatarVolume,
+    pose: &AvatarPose,
+    rot: &Rot3,
+    pivot: Pt,
+    body_scale: f32,
+    palette: AvatarRenderPalette,
+    alpha: f32,
+    out: &mut Vec<ProjectedEye>,
+) {
+    let ep = volume.eye_plane;
+    let gaze_dx = pose.gaze[0].clamp(-1.0, 1.0) * ep.gaze_range[0];
+    let gaze_dy = pose.gaze[1].clamp(-1.0, 1.0) * ep.gaze_range[1];
+    let half_sep = ep.spacing * 0.5;
+    let r_base = BASE_EYE_RADIUS * ep.scale;
+    let look: EyeLook = pose.eyes;
+    let ink = palette.eye_ink.with_alpha(alpha);
+    let catchlight_col = palette.eye_catchlight.with_alpha(alpha);
+
+    for side in [-1.0_f32, 1.0_f32] {
+        let ex = ep.center[0] + side * half_sep + gaze_dx;
+        let ey = ep.center[1] + gaze_dy;
+        let ez = ep.surface_z + (side * half_sep) * ep.slope_x * 0.25 + gaze_dy * ep.slope_y * 0.2;
+
+        // Happy arc (`^`) or calm closed curve (`u`)
+        if look.arc > 0.55 || look.closed > 0.55 {
+            let is_arc = look.arc >= look.closed;
+            let strength = if is_arc { look.arc } else { look.closed };
+            let arch_sign = if is_arc { -1.0 } else { 1.0 };
+            let width = r_base * 1.18;
+            let height = r_base * 0.72 * strength;
+            let mut pts = Vec::with_capacity(9);
+            for i in 0..=8 {
+                let u = i as f32 / 8.0; // 0..1
+                let lx = (u * 2.0 - 1.0) * width;
+                let ly = arch_sign * (1.0 - (u * 2.0 - 1.0).powi(2)) * height;
+                let local = [
+                    ex + lx - volume.pivot[0],
+                    ey + ly - volume.pivot[1],
+                    ez + 0.3,
+                ];
+                let (sp, _) = project_point(
+                    local,
+                    rot,
+                    pivot,
+                    pose.scale_x,
+                    pose.scale_y,
+                    pose.offset_x,
+                    pose.offset_y,
+                    body_scale,
+                );
+                pts.push(sp);
+            }
+            out.push(ProjectedEye::Stroked {
+                points: pts,
+                stroke_width: (r_base * 0.52 * body_scale).max(1.8),
+                stroke: ink,
+            });
+            continue;
+        }
+
+        // Open / blinking / slit pill eye
+        let rx = r_base * (0.94 + look.slit * 0.16);
+        let open_ry = r_base * 1.24 * (1.0 - look.slit * 0.58);
+        let ry = (open_ry * (1.0 - look.blink * 0.88)).max(r_base * 0.18);
+
+        let steps = 14_usize;
+        let mut poly = Vec::with_capacity(steps);
+        for i in 0..steps {
+            let theta = (i as f32 / steps as f32) * std::f32::consts::TAU;
+            let lx = theta.cos() * rx;
+            let ly = theta.sin() * ry;
+            let local = [
+                ex + lx - volume.pivot[0],
+                ey + ly - volume.pivot[1],
+                ez + 0.3,
+            ];
+            let (sp, _) = project_point(
+                local,
+                rot,
+                pivot,
+                pose.scale_x,
+                pose.scale_y,
+                pose.offset_x,
+                pose.offset_y,
+                body_scale,
+            );
+            poly.push(sp);
+        }
+
+        let catchlight = if look.blink < 0.35 && look.slit < 0.55 {
+            let local = [
+                ex - rx * 0.28 - volume.pivot[0],
+                ey - ry * 0.32 - volume.pivot[1],
+                ez + 0.5,
+            ];
+            let (cp, _) = project_point(
+                local,
+                rot,
+                pivot,
+                pose.scale_x,
+                pose.scale_y,
+                pose.offset_x,
+                pose.offset_y,
+                body_scale,
+            );
+            Some((cp, (r_base * 0.28 * body_scale).max(0.85), catchlight_col))
+        } else {
+            None
+        };
+
+        out.push(ProjectedEye::Filled {
+            polygon: poly,
+            fill: ink,
+            catchlight,
+        });
+    }
+}
+
+fn project_thinking_dots(
+    opacity: f32,
+    hop_y: [f32; 3],
+    scales: [f32; 3],
+    palette: AvatarRenderPalette,
+    slices: &mut Vec<ProjectedSlice>,
+) {
+    let xs = [30.0_f32, 50.0, 70.0];
+    let base_r = 7.6_f32;
+    let layers: [(f32, f32, f32); 4] = [
+        (-2.2, 1.0, 0.08),
+        (-0.6, 0.96, 0.42),
+        (1.0, 0.86, 0.76),
+        (2.4, 0.64, 1.0),
+    ];
+
+    for i in 0..3 {
+        let cx = xs[i];
+        let cy = 53.0 + hop_y[i];
+        let r = base_r * scales[i];
+        for &(z, rad_mul, shade_t) in &layers {
+            let poly = circle_polygon(cx, cy - z * 0.35, r * rad_mul, 16);
+            slices.push(ProjectedSlice {
+                depth_z: z,
+                fill: palette
+                    .mark_back
+                    .mix(palette.mark_front, shade_t)
+                    .with_alpha(opacity),
+                fill_rule: SliceFillRule::NonZero,
+                loops: vec![poly],
+            });
+        }
+    }
+}
+
+fn project_exclamation_mark(
+    opacity: f32,
+    hop_y: f32,
+    shake_x: f32,
+    roll: f32,
+    scale: f32,
+    palette: AvatarRenderPalette,
+    slices: &mut Vec<ProjectedSlice>,
+) {
+    let (sr, cr) = roll.sin_cos();
+    let transform = |pt: Pt, z_shift_y: f32| -> Pt {
+        let dx = (pt[0] - 50.0) * scale;
+        let dy = (pt[1] - 50.0) * scale;
+        let rx = dx * cr - dy * sr;
+        let ry = dx * sr + dy * cr;
+        [50.0 + rx + shake_x, 50.0 + ry + hop_y + z_shift_y]
+    };
+
+    // High-salience volumetric stacked exclamation mark (`!`)
+    let layers: [(f32, f32, f32); 5] = [
+        (-3.2, 1.0, 0.06),
+        (-1.4, 0.97, 0.34),
+        (0.4, 0.91, 0.62),
+        (2.0, 0.80, 0.84),
+        (3.2, 0.62, 1.0),
+    ];
+
+    for &(z, inset_scale, shade_t) in &layers {
+        let stem = rounded_capsule_polygon(50.0, 38.0, 7.6 * inset_scale, 20.0 * inset_scale)
+            .into_iter()
+            .map(|p| transform(p, -z * 0.45))
+            .collect::<Vec<_>>();
+        let dot = circle_polygon(50.0, 72.0, 7.2 * inset_scale, 16)
+            .into_iter()
+            .map(|p| transform(p, -z * 0.45))
+            .collect::<Vec<_>>();
+
+        let fill = palette
+            .mark_back
+            .mix(palette.mark_front, shade_t)
+            .with_alpha(opacity);
+        slices.push(ProjectedSlice {
+            depth_z: z,
+            fill,
+            fill_rule: SliceFillRule::NonZero,
+            loops: vec![stem, dot],
+        });
+    }
+}
+
+fn project_orbit_ribbon(
+    ribbon: &OrbitRibbon,
+    pivot: Pt,
+    offset_x: f32,
+    offset_y: f32,
+    palette: AvatarRenderPalette,
+    back_out: &mut Vec<ProjectedRibbon>,
+    front_out: &mut Vec<ProjectedRibbon>,
+) {
+    let steps = 18_usize;
+    let rot = Rot3::from_euler(0.0, ribbon.tilt_x, ribbon.tilt_z);
+    let band = (ribbon.color_band as usize) % palette.ribbon_bands.len();
+    let (start_color, end_color) = palette.ribbon_bands[band];
+
+    let mut samples: Vec<(Pt, f32)> = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let u = i as f32 / steps as f32;
+        let angle = ribbon.start_angle + ribbon.sweep_angle * u;
+        let local = [
+            angle.cos() * ribbon.radius,
+            0.0,
+            angle.sin() * ribbon.radius,
+        ];
+        let r = rot.apply(local);
+        let focal = 260.0_f32;
+        let persp = (focal / (focal - r[2])).clamp(0.78, 1.3);
+        let sx = pivot[0] + r[0] * persp + offset_x;
+        let sy = pivot[1] + r[1] * persp + offset_y;
+        samples.push(([sx, sy], r[2]));
+    }
+
+    // Split contiguous sub-runs by sign of Z so rear arcs pass cleanly behind the
+    // body and front arcs sweep in front of it.
+    let mut run: Vec<Pt> = Vec::new();
+    let mut run_front = samples.first().is_some_and(|s| s.1 >= 0.0);
+
+    let flush = |pts: &mut Vec<Pt>,
+                 is_front: bool,
+                 back: &mut Vec<ProjectedRibbon>,
+                 front: &mut Vec<ProjectedRibbon>| {
+        if pts.len() >= 2 {
+            let item = ProjectedRibbon {
+                points: std::mem::take(pts),
+                stroke_width: ribbon.thickness,
+                start_color,
+                end_color,
+                opacity: ribbon.opacity,
+            };
+            if is_front {
+                front.push(item);
+            } else {
+                back.push(item);
+            }
+        } else {
+            pts.clear();
+        }
+    };
+
+    for (pt, z) in samples {
+        let is_front = z >= 0.0;
+        if is_front != run_front && !run.is_empty() {
+            let bridge = *run.last().unwrap();
+            flush(&mut run, run_front, back_out, front_out);
+            run.push(bridge);
+            run_front = is_front;
+        }
+        run.push(pt);
+    }
+    flush(&mut run, run_front, back_out, front_out);
+}
+
+fn circle_polygon(cx: f32, cy: f32, r: f32, segments: usize) -> Vec<Pt> {
+    let n = segments.max(8);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = (i as f32 / n as f32) * std::f32::consts::TAU;
+        out.push([cx + a.cos() * r, cy + a.sin() * r]);
+    }
+    out
+}
+
+fn rounded_capsule_polygon(cx: f32, cy: f32, half_w: f32, half_h: f32) -> Vec<Pt> {
+    let r = half_w.min(half_h);
+    let straight = (half_h - r).max(0.0);
+    let mut out = Vec::with_capacity(18);
+    // Top semicircle
+    for i in 0..=8 {
+        let a = std::f32::consts::PI + (i as f32 / 8.0) * std::f32::consts::PI;
+        out.push([cx + a.cos() * r, (cy - straight) + a.sin() * r]);
+    }
+    // Bottom semicircle
+    for i in 0..=8 {
+        let a = (i as f32 / 8.0) * std::f32::consts::PI;
+        out.push([cx + a.cos() * r, (cy + straight) + a.sin() * r]);
+    }
+    out
+}
+
+/// Serializes a projected [`AvatarFrame`] into standalone `0 0 100 100` SVG markup.
+pub fn render_frame_svg(frame: &AvatarFrame, size_px: u32, include_badge: bool) -> String {
+    let size = size_px.max(16);
+    let mut svg = String::with_capacity(4096);
+    let _ = write!(
+        svg,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{size}\" height=\"{size}\" viewBox=\"0 0 100 100\" fill=\"none\">"
+    );
+
+    // Emit linear gradients for any projected ribbons.
+    let total_ribbons = frame.back_ribbons.len() + frame.front_ribbons.len();
+    if total_ribbons > 0 {
+        svg.push_str("<defs>");
+        for (idx, r) in frame
+            .back_ribbons
+            .iter()
+            .chain(frame.front_ribbons.iter())
+            .enumerate()
+        {
+            let p0 = r.points.first().copied().unwrap_or([0.0, 50.0]);
+            let p1 = r.points.last().copied().unwrap_or([100.0, 50.0]);
+            let _ = write!(
+                svg,
+                "<linearGradient id=\"vr{idx}\" gradientUnits=\"userSpaceOnUse\" x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\">\
+                 <stop offset=\"0%\" stop-color=\"{}\" stop-opacity=\"{:.2}\"/>\
+                 <stop offset=\"100%\" stop-color=\"{}\" stop-opacity=\"{:.2}\"/>\
+                 </linearGradient>",
+                p0[0],
+                p0[1],
+                p1[0],
+                p1[1],
+                r.start_color.to_hex(),
+                (r.start_color.a * r.opacity).clamp(0.0, 1.0),
+                r.end_color.to_hex(),
+                (r.end_color.a * r.opacity).clamp(0.0, 1.0),
+            );
+        }
+        svg.push_str("</defs>");
+    }
+
+    if include_badge {
+        let _ = write!(
+            svg,
+            "<circle cx=\"50\" cy=\"50\" r=\"48\" fill=\"{}\" stroke=\"{}\" stroke-opacity=\"{:.2}\" stroke-width=\"1.8\"/>",
+            frame.palette.badge_bg.to_hex(),
+            frame.palette.badge_border.to_hex(),
+            frame.palette.badge_border.a,
+        );
+    }
+
+    // Back ribbons
+    for (idx, r) in frame.back_ribbons.iter().enumerate() {
+        write_ribbon_svg(&mut svg, r, idx);
+    }
+
+    // Volumetric slices (already sorted back-to-front)
+    for slice in &frame.slices {
+        let d = loops_to_svg_path(&slice.loops);
+        if d.is_empty() {
+            continue;
+        }
+        let rule = match slice.fill_rule {
+            SliceFillRule::NonZero => "nonzero",
+            SliceFillRule::EvenOdd => "evenodd",
+        };
+        let _ = write!(
+            svg,
+            "<path d=\"{d}\" fill=\"{}\" fill-opacity=\"{:.2}\" fill-rule=\"{rule}\"/>",
+            slice.fill.to_hex(),
+            slice.fill.a,
+        );
+    }
+
+    // Eyes
+    for eye in &frame.eyes {
+        match eye {
+            ProjectedEye::Filled {
+                polygon,
+                fill,
+                catchlight,
+            } => {
+                let d = loops_to_svg_path(std::slice::from_ref(polygon));
+                if !d.is_empty() {
+                    let _ = write!(
+                        svg,
+                        "<path d=\"{d}\" fill=\"{}\" fill-opacity=\"{:.2}\"/>",
+                        fill.to_hex(),
+                        fill.a,
+                    );
+                }
+                if let Some((cp, cr, col)) = catchlight {
+                    let _ = write!(
+                        svg,
+                        "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"{:.2}\" fill=\"{}\" fill-opacity=\"{:.2}\"/>",
+                        cp[0],
+                        cp[1],
+                        cr,
+                        col.to_hex(),
+                        col.a,
+                    );
+                }
+            }
+            ProjectedEye::Stroked {
+                points,
+                stroke_width,
+                stroke,
+            } => {
+                if points.len() >= 2 {
+                    let d = polyline_to_svg_path(points);
+                    let _ = write!(
+                        svg,
+                        "<path d=\"{d}\" stroke=\"{}\" stroke-opacity=\"{:.2}\" stroke-width=\"{:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" fill=\"none\"/>",
+                        stroke.to_hex(),
+                        stroke.a,
+                        stroke_width,
+                    );
+                }
+            }
+        }
+    }
+
+    // Front ribbons
+    let offset = frame.back_ribbons.len();
+    for (i, r) in frame.front_ribbons.iter().enumerate() {
+        write_ribbon_svg(&mut svg, r, offset + i);
+    }
+
+    svg.push_str("</svg>");
+    svg
+}
+
+fn write_ribbon_svg(svg: &mut String, r: &ProjectedRibbon, grad_idx: usize) {
+    if r.points.len() < 2 {
+        return;
+    }
+    let d = polyline_to_svg_path(&r.points);
+    let _ = write!(
+        svg,
+        "<path d=\"{d}\" stroke=\"url(#vr{grad_idx})\" stroke-width=\"{:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" fill=\"none\"/>",
+        r.stroke_width,
+    );
+}
+
+fn polyline_to_svg_path(points: &[Pt]) -> String {
+    let mut d = String::with_capacity(points.len() * 14);
+    for (i, p) in points.iter().enumerate() {
+        if i == 0 {
+            let _ = write!(d, "M{:.1} {:.1}", p[0], p[1]);
+        } else {
+            let _ = write!(d, "L{:.1} {:.1}", p[0], p[1]);
+        }
+    }
+    d
+}
