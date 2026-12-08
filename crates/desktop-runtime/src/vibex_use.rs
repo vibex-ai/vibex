@@ -5830,10 +5830,13 @@ impl VibexUseService {
         let name = required_string(arguments, "name", 80)?;
         let description = optional_string(arguments, "description", 512);
         let soul = optional_string(arguments, "soul", 16 * 1024);
-        let avatar_color = optional_string(arguments, "avatarColor", 32)
-            .and_then(|raw| serde_json::from_value::<vibex_core::BotAvatarColor>(serde_json::Value::String(raw)).ok());
-        let reply_style = optional_string(arguments, "replyStyle", 32)
-            .and_then(|raw| serde_json::from_value::<vibex_core::BotReplyStyle>(serde_json::Value::String(raw)).ok());
+        let avatar_color = optional_string(arguments, "avatarColor", 32).and_then(|raw| {
+            serde_json::from_value::<vibex_core::BotAvatarColor>(serde_json::Value::String(raw))
+                .ok()
+        });
+        let reply_style = optional_string(arguments, "replyStyle", 32).and_then(|raw| {
+            serde_json::from_value::<vibex_core::BotReplyStyle>(serde_json::Value::String(raw)).ok()
+        });
         let initial_message = optional_string(arguments, "initialMessage", 4096);
 
         let avatar = avatar_color.map(|tile_color| vibex_core::BotAvatar {
@@ -5999,8 +6002,8 @@ impl VibexUseService {
             None => caller_bot.clone(),
         };
         let now_ms = unix_timestamp_ms();
-        let schedule_kind = optional_string(arguments, "scheduleKind", 32)
-            .unwrap_or_else(|| "daily".to_string());
+        let schedule_kind =
+            optional_string(arguments, "scheduleKind", 32).unwrap_or_else(|| "daily".to_string());
         let schedule = match schedule_kind.as_str() {
             "interval" => {
                 let mins = arguments
@@ -6039,8 +6042,8 @@ impl VibexUseService {
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0)
                     .min(59) as u16;
-                let timezone = optional_string(arguments, "timezone", 64)
-                    .unwrap_or_else(|| "UTC".to_string());
+                let timezone =
+                    optional_string(arguments, "timezone", 64).unwrap_or_else(|| "UTC".to_string());
                 vibex_core::ScheduledTaskSchedule::Daily(vibex_core::ScheduledTaskDailySchedule {
                     local_time_minutes: hour * 60 + minute,
                     timezone,
