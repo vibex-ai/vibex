@@ -93,6 +93,12 @@ impl BotHomeFs {
         BotHomePaths::for_slug(&self.vibex_home, slug)
     }
 
+    /// Returns `true` when `path` is an isolated Bot home directory managed
+    /// under `<vibex-home>/bots/<slug>/home`.
+    pub fn is_bot_home_dir(&self, path: &Path) -> bool {
+        vibex_core::is_bot_home_dir_under(path, &self.vibex_home)
+    }
+
     /// Ensures the full directory hierarchy exists and initializes `SOUL.md`,
     /// `AGENTS.md`, and an empty `memory/MEMORY.md` if missing.
     pub fn ensure_bot_layout(

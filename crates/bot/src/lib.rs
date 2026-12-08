@@ -82,4 +82,5 @@ pub use tidy_up::{
 pub use today::{
     BOT_TODAY_DEFAULT_WINDOW_HOURS, build_bot_today_digest, build_smart_snooze_presets,
 };
+pub use vibex_core::is_bot_home_root_path;
 pub use watch_pr::{BOT_WATCH_PR_DEFAULT_MAX_ATTEMPTS, PrWatchDecision, evaluate_pr_watch_signal};

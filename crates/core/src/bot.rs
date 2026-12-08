@@ -1317,10 +1317,7 @@ pub struct BotTimelineEventPayload {
 }
 
 impl BotTimelineEventPayload {
-    pub fn try_parse_from_notice(
-        correlation: Option<&str>,
-        message: &str,
-    ) -> Option<Self> {
+    pub fn try_parse_from_notice(correlation: Option<&str>, message: &str) -> Option<Self> {
         let corr = correlation?;
         if !corr.starts_with(BOT_TIMELINE_EVENT_CORRELATION_PREFIX) {
             return None;
@@ -1598,6 +1595,67 @@ fn default_bot_safety() -> AgentSessionSafety {
     AgentSessionSafety::workspace_write_ask_on_risk()
 }
 
+/// Returns `true` when `path` is strictly `<vibex_home>/bots/<slug>/home`.
+pub fn is_bot_home_dir_under(path: &std::path::Path, vibex_home: &std::path::Path) -> bool {
+    let bots_root = vibex_home.join("bots");
+    let Ok(relative) = path.strip_prefix(&bots_root) else {
+        return false;
+    };
+    let mut parts = relative.components();
+    let Some(std::path::Component::Normal(slug)) = parts.next() else {
+        return false;
+    };
+    let Some(std::path::Component::Normal(leaf)) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none() && !slug.is_empty() && leaf == "home"
+}
+
+/// Returns `true` when `raw_path` points to a Bot's isolated home directory
+/// (`<vibex-home>/bots/<slug>/home`).
+///
+/// Checks exact containment under `vibex_home` when provided (covering custom
+/// or test homes), and also recognizes standard `.vibex[/<channel>]/bots/<slug>/home`
+/// layouts across Unix and Windows paths so remote runtimes and pre-sync UI
+/// states reliably hide Bot home projects without relying on Bot metadata.
+pub fn is_bot_home_root_path(raw_path: &str, vibex_home: Option<&std::path::Path>) -> bool {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(home) = vibex_home
+        && is_bot_home_dir_under(std::path::Path::new(trimmed), home)
+    {
+        return true;
+    }
+    let segments: Vec<&str> = trimmed
+        .split(['/', '\\'])
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect();
+    let len = segments.len();
+    if len >= 4
+        && segments[len - 1] == "home"
+        && !segments[len - 2].is_empty()
+        && segments[len - 2] != ".."
+        && segments[len - 3] == "bots"
+        && segments[len - 4].eq_ignore_ascii_case(".vibex")
+    {
+        return true;
+    }
+    if len >= 5
+        && segments[len - 1] == "home"
+        && !segments[len - 2].is_empty()
+        && segments[len - 2] != ".."
+        && segments[len - 3] == "bots"
+        && !segments[len - 4].is_empty()
+        && segments[len - 4] != ".."
+        && segments[len - 5].eq_ignore_ascii_case(".vibex")
+    {
+        return true;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1678,5 +1736,56 @@ mod tests {
             }
             .is_mutation()
         );
+    }
+
+    #[test]
+    fn bot_home_path_detection_matches_standard_and_custom_homes_only() {
+        let custom_home = std::path::Path::new("/tmp/custom-vibex-runtime");
+        assert!(is_bot_home_dir_under(
+            std::path::Path::new("/tmp/custom-vibex-runtime/bots/nova/home"),
+            custom_home,
+        ));
+        assert!(!is_bot_home_dir_under(
+            std::path::Path::new("/tmp/custom-vibex-runtime/bots/nova/home/scratch"),
+            custom_home,
+        ));
+        assert!(!is_bot_home_dir_under(
+            std::path::Path::new("/tmp/custom-vibex-runtime/bots/nova/meta"),
+            custom_home,
+        ));
+
+        assert!(is_bot_home_root_path(
+            "/tmp/custom-vibex-runtime/bots/nova/home",
+            Some(custom_home),
+        ));
+        assert!(is_bot_home_root_path(
+            "/home/peatboy/.vibex/desktop-preview/bots/nova/home",
+            None,
+        ));
+        assert!(is_bot_home_root_path(
+            "/home/peatboy/.vibex/bots/nova/home",
+            None,
+        ));
+        assert!(is_bot_home_root_path(
+            r"C:\Users\dev\.vibex\desktop-stable\bots\nova\home",
+            None,
+        ));
+        assert!(is_bot_home_root_path(
+            r"C:\Users\dev\.vibex\bots\nova\home\",
+            None,
+        ));
+
+        assert!(!is_bot_home_root_path(
+            "/home/peatboy/code/bots/nova/home",
+            Some(custom_home),
+        ));
+        assert!(!is_bot_home_root_path(
+            "/home/peatboy/.vibex/desktop-preview/bots/nova/home/scratch",
+            None,
+        ));
+        assert!(!is_bot_home_root_path(
+            "/home/peatboy/.vibex/desktop-preview/worktrees/my-repo",
+            None,
+        ));
     }
 }

@@ -17411,6 +17411,9 @@ impl VibexWorkbench {
         // mobile long-press reorder any visible sibling without falling back to
         // an id-sorted position after the next snapshot.
         for (project, workspace) in &self.workspaces {
+            if self.is_bot_home_workspace_record(workspace) {
+                continue;
+            }
             let order = view
                 .workspace_order
                 .entry(project.id.as_str().to_string())
@@ -26683,6 +26686,7 @@ impl VibexWorkbench {
         let valid_project_ids = self
             .workspaces
             .iter()
+            .filter(|(_, workspace)| !self.is_bot_home_workspace_record(workspace))
             .map(|(project, _)| project.id.as_str().to_string())
             .collect::<BTreeSet<_>>();
         self.auto_continue_default_project_ids
@@ -26705,6 +26709,7 @@ impl VibexWorkbench {
         let valid_workspace_ids = self
             .workspaces
             .iter()
+            .filter(|(_, workspace)| !self.is_bot_home_workspace_record(workspace))
             .map(|(_, workspace)| workspace.id.as_str().to_string())
             .collect::<BTreeSet<_>>();
         self.ui_state
@@ -26725,6 +26730,7 @@ impl VibexWorkbench {
         ordered_project_ids.extend(
             self.workspaces
                 .iter()
+                .filter(|(_, workspace)| !self.is_bot_home_workspace_record(workspace))
                 .map(|(project, _)| project.id.as_str().to_string()),
         );
         complete_string_order(
@@ -28496,9 +28502,10 @@ impl VibexWorkbench {
             return cache.groups.clone();
         }
 
+        let (workspaces, sessions) = self.sidebar_visible_workspaces_and_sessions();
         let groups = Rc::new(sidebar_project_projections_with_workspace_order_and_sort(
-            &self.workspaces,
-            &self.sessions,
+            &workspaces,
+            &sessions,
             &self.workspace_contexts,
             &self.ui_state.sidebar.project_order,
             &self.sidebar_state.row_order,
@@ -28705,9 +28712,10 @@ impl VibexWorkbench {
         &self,
         session_sort: SidebarSessionSort,
     ) -> Vec<(String, String)> {
+        let (workspaces, sessions) = self.sidebar_visible_workspaces_and_sessions();
         let projected = sidebar_project_projections_with_workspace_order_and_sort(
-            &self.workspaces,
-            &self.sessions,
+            &workspaces,
+            &sessions,
             &self.workspace_contexts,
             &self.ui_state.sidebar.project_order,
             &self.sidebar_state.row_order,
@@ -28732,7 +28740,7 @@ impl VibexWorkbench {
                 }
             }
         }
-        ordered.extend(self.sessions.iter().filter_map(|session| {
+        ordered.extend(sessions.iter().filter_map(|session| {
             let session_id = session.id.as_str().to_string();
             seen.insert(session_id.clone()).then(|| {
                 let project_id = projected_scopes
@@ -30372,9 +30380,10 @@ impl VibexWorkbench {
 
     fn sidebar_session_project_scopes(&self) -> BTreeMap<String, String> {
         let mut projects = BTreeMap::new();
+        let (workspaces, sessions) = self.sidebar_visible_workspaces_and_sessions();
         for group in sidebar_project_projections_with_workspace_order_and_sort(
-            &self.workspaces,
-            &self.sessions,
+            &workspaces,
+            &sessions,
             &self.workspace_contexts,
             &self.ui_state.sidebar.project_order,
             &self.sidebar_state.row_order,
@@ -44457,6 +44466,9 @@ impl VibexWorkbench {
             });
         }
         for session in &self.sessions {
+            if self.is_bot_session_record(session) {
+                continue;
+            }
             let title = session.title.trim();
             if title.is_empty() {
                 continue;
@@ -48611,19 +48623,26 @@ impl VibexWorkbench {
 
     fn inferred_new_session_target(&self) -> Option<NewSessionOpenTarget> {
         self.selected_session()
+            .filter(|session| !self.is_bot_session_record(session))
             .map(|session| NewSessionOpenTarget::Project(session.project_id.clone()))
             .or_else(|| {
                 let selected_workspace_id =
                     self.ui_state.workbench.selected_workspace_id.as_deref()?;
                 self.workspaces
                     .iter()
-                    .find(|(_, workspace)| workspace.id.as_str() == selected_workspace_id)
+                    .find(|(_, workspace)| {
+                        workspace.id.as_str() == selected_workspace_id
+                            && !self.is_bot_home_workspace_record(workspace)
+                    })
                     .map(|(project, _)| NewSessionOpenTarget::Project(project.id.clone()))
             })
             .or_else(|| {
                 self.workspaces
                     .iter()
-                    .find(|(_, workspace)| workspace.mode == WorkspaceMode::CurrentCheckout)
+                    .find(|(_, workspace)| {
+                        workspace.mode == WorkspaceMode::CurrentCheckout
+                            && !self.is_bot_home_workspace_record(workspace)
+                    })
                     .map(|(project, _)| NewSessionOpenTarget::Project(project.id.clone()))
             })
     }
@@ -54435,9 +54454,17 @@ impl VibexWorkbench {
                             // read issued before a deletion still carries the
                             // row, and a deleted session must not come back
                             // through the archived surface either.
-                            let filtered = this.filter_hidden_sessions(page.sessions);
-                            this.archived_sessions_total_count =
-                                page.total_count.max(filtered.len());
+                            let hidden_sessions = this.filter_hidden_sessions(page.sessions);
+                            let pre_bot_count = hidden_sessions.len();
+                            let filtered = hidden_sessions
+                                .into_iter()
+                                .filter(|session| !this.is_bot_session_record(session))
+                                .collect::<Vec<_>>();
+                            let dropped_bot_count = pre_bot_count.saturating_sub(filtered.len());
+                            this.archived_sessions_total_count = page
+                                .total_count
+                                .saturating_sub(dropped_bot_count)
+                                .max(filtered.len());
                             this.archived_sessions_has_more = page.has_more;
                             this.archived_sessions = Some(filtered);
                             this.archived_sessions_error = None;
@@ -54490,7 +54517,11 @@ impl VibexWorkbench {
                     this.archived_sessions_loading_more = false;
                     match outcome {
                         Ok(Ok(page)) => {
-                            let filtered = this.filter_hidden_sessions(page.sessions);
+                            let filtered = this
+                                .filter_hidden_sessions(page.sessions)
+                                .into_iter()
+                                .filter(|session| !this.is_bot_session_record(session))
+                                .collect::<Vec<_>>();
                             let list = this.archived_sessions.get_or_insert_with(Vec::new);
                             let mut existing = list
                                 .iter()
@@ -54529,6 +54560,7 @@ impl VibexWorkbench {
     fn auto_archive_eligible_sessions(&self) -> impl Iterator<Item = &AgentSession> {
         self.sessions
             .iter()
+            .filter(|session| !self.is_bot_session_record(session))
             .filter(|session| session.archived_at_ms.is_none() && session.deleted_at_ms.is_none())
             .filter(|session| {
                 matches!(
@@ -54888,6 +54920,7 @@ impl VibexWorkbench {
         let live_session_ids = self
             .sessions
             .iter()
+            .filter(|session| !self.is_bot_session_record(session))
             .map(|session| session.id.as_str().to_string())
             .collect::<BTreeSet<_>>();
         self.session_search_index
@@ -54895,6 +54928,7 @@ impl VibexWorkbench {
         let mut stale_sessions = self
             .sessions
             .iter()
+            .filter(|session| !self.is_bot_session_record(session))
             .filter(|session| {
                 self.session_search_index
                     .get(session.id.as_str())
@@ -54988,7 +55022,11 @@ impl VibexWorkbench {
     /// This is the only part that has to stay on the UI thread; the scan
     /// itself is [`session_search_scan`] over the returned snapshot.
     fn session_search_scan_sessions(&self) -> Vec<SessionSearchScanSession> {
-        let mut sessions = self.sessions.iter().collect::<Vec<_>>();
+        let mut sessions = self
+            .sessions
+            .iter()
+            .filter(|session| !self.is_bot_session_record(session))
+            .collect::<Vec<_>>();
         sessions.sort_by_key(|session| std::cmp::Reverse(session.last_message_at_ms));
         sessions
             .into_iter()
@@ -61478,7 +61516,12 @@ impl VibexWorkbench {
                                         sidebar_icon("icons/vibex/chevrons-right-left.svg")
                                     })
                                     .tooltip(collapse_label)
-                                    .disabled(self.workspaces.is_empty())
+                                    .disabled(
+                                        !self
+                                            .workspaces
+                                            .iter()
+                                            .any(|(_, ws)| !self.is_bot_home_workspace_record(ws)),
+                                    )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_collapse_all_projects(cx)
                                     })),
@@ -71172,7 +71215,9 @@ impl VibexWorkbench {
             .and_then(|project_id| {
                 self.workspaces
                     .iter()
-                    .find(|(project, _)| project.id == *project_id)
+                    .find(|(project, workspace)| {
+                        project.id == *project_id && !self.is_bot_home_workspace_record(workspace)
+                    })
                     .map(|(project, _)| self.sidebar_project_display_name(project))
             })
             .unwrap_or_else(|| strings.new_session_working_in.to_string());

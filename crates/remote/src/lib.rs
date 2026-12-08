@@ -7479,8 +7479,20 @@ async fn dispatch_workbench_request(
                 correlation_id,
             )?;
             let mut conn = open_migrated_database(&runtime.db_path)?;
+            let bot_home_workspace_ids: std::collections::HashSet<vibex_core::WorkspaceId> =
+                vibex_db::BotRepository::list(&conn, true)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|bot| bot.home_workspace_id)
+                    .collect();
+            let home_dir = runtime.db_path.parent();
             let mut workspaces = Vec::new();
             for (project, workspace) in WorkspaceRepository::list(&conn)? {
+                if bot_home_workspace_ids.contains(&workspace.id)
+                    || vibex_core::is_bot_home_root_path(&workspace.root_path, home_dir)
+                {
+                    continue;
+                }
                 workspaces.push(workspace_summary(
                     &mut conn,
                     &runtime.terminals,

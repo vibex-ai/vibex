@@ -1080,6 +1080,7 @@ impl RemoteAgentRuntimeProbeSource for ProviderHandle {
 #[derive(Clone)]
 pub struct WorkspaceHandle {
     db_path: PathBuf,
+    home_dir: PathBuf,
 }
 
 impl WorkspaceHandle {
@@ -1089,7 +1090,23 @@ impl WorkspaceHandle {
 
     pub fn list(&self) -> VibexResult<Vec<(ProjectRecord, WorkspaceRecord)>> {
         let connection = open_database(&self.db_path)?;
-        WorkspaceRepository::list(&connection)
+        let bot_home_workspace_ids: std::collections::HashSet<WorkspaceId> =
+            vibex_db::BotRepository::list(&connection, true)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|bot| bot.home_workspace_id)
+                .collect();
+        let workspaces = WorkspaceRepository::list(&connection)?;
+        Ok(workspaces
+            .into_iter()
+            .filter(|(_, workspace)| {
+                !bot_home_workspace_ids.contains(&workspace.id)
+                    && !vibex_core::is_bot_home_root_path(
+                        &workspace.root_path,
+                        Some(&self.home_dir),
+                    )
+            })
+            .collect())
     }
 
     pub fn open(
@@ -3750,6 +3767,7 @@ impl DesktopRuntime {
         );
         let workspace_handle = WorkspaceHandle {
             db_path: db_path.clone(),
+            home_dir: config.home_dir.clone(),
         };
         let scheduled_handle = ScheduledHandle {
             db_path: db_path.clone(),

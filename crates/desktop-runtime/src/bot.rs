@@ -30,25 +30,24 @@ use vibex_core::{
     AgentDelegation, AgentDelegationId, AgentId, AgentSession, AgentSessionState,
     BOT_CHECK_BACK_MAX_MS, BOT_CHECK_BACK_MAX_PER_BOT, BOT_CHECK_BACK_MAX_PER_SESSION,
     BOT_CHECK_BACK_MIN_MS, BOT_TIMELINE_EVENT_CORRELATION_PREFIX, BotAutonomyPreset,
-    BotBtwForkRequest, BotBtwRequest, BotBtwResponse, BotDreamReport, BotEvent,
-    BotExecutionPolicy, BotExportBundleResult, BotExpressionState, BotId, BotInboxMark,
-    BotInboxMarkState, BotInputAuthority, BotItem, BotItemId, BotItemQuestion, BotItemStatus,
-    BotMemoryJournalEntry, BotMemoryScope, BotMemorySnapshot, BotNeedsYouEntry,
-    BotPeerCollaborationOutcome, BotPeerCollaborationRequest, BotPeerMessageKind, BotPrRef,
-    BotPrWatchSignal, BotPrWatchTrigger, BotQuotaSuspension, BotRecord, BotReplyStyle,
-    BotRoomMessage, BotRoomRecord, BotRoomRouteOutcome, BotRoomSenderKind, BotSessionKind,
-    BotSessionLink, BotSoulDriftResolution, BotStallReason, BotStatusSnapshot,
-    BotSuggestionStatus, BotTemplateId, BotTidyUpOutcome, BotTidyUpProposal,
-    BotTimelineEventKind, BotTimelineEventPayload, BotTodayDigest, BotUpNextSuggestion, BotWait,
-    BotWaitId, BotWaitKind, BotWaitStatus, BotWorkerSummary, CreateAgentSessionRequest,
-    CreateBotRequest, CreateBotRoomRequest, CreateBotRoutineRequest, DelegationWakeMode,
-    HandOverTarget, HandOverWorkspaceRequest, HandOverWorkspaceResult, MessageAttachment,
-    MessageProvenance, ProjectId, ProviderKind, RuntimeOptionAvailability, ScheduledTask,
-    ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskSchedule, ScheduledTaskTarget,
-    SendAgentMessageRequest, SendBotMessageRequest, SessionRuntimeSelection, SessionToolSettings,
-    SystemNoticeLevel, SystemNoticePayload, TimelineItem, TimelinePayload, TimelineRedactionState,
-    TimelineSource, UpdateBotRequest, UpdateBotRoomRequest, UserMessageDelivery, VibexError,
-    VibexResult, VibexSessionId, WorkspaceMode, unix_timestamp_ms,
+    BotBtwForkRequest, BotBtwRequest, BotBtwResponse, BotDreamReport, BotEvent, BotExecutionPolicy,
+    BotExportBundleResult, BotExpressionState, BotId, BotInboxMark, BotInboxMarkState,
+    BotInputAuthority, BotItem, BotItemId, BotItemQuestion, BotItemStatus, BotMemoryJournalEntry,
+    BotMemoryScope, BotMemorySnapshot, BotNeedsYouEntry, BotPeerCollaborationOutcome,
+    BotPeerCollaborationRequest, BotPeerMessageKind, BotPrRef, BotPrWatchSignal, BotPrWatchTrigger,
+    BotQuotaSuspension, BotRecord, BotReplyStyle, BotRoomMessage, BotRoomRecord,
+    BotRoomRouteOutcome, BotRoomSenderKind, BotSessionKind, BotSessionLink, BotSoulDriftResolution,
+    BotStallReason, BotStatusSnapshot, BotSuggestionStatus, BotTemplateId, BotTidyUpOutcome,
+    BotTidyUpProposal, BotTimelineEventKind, BotTimelineEventPayload, BotTodayDigest,
+    BotUpNextSuggestion, BotWait, BotWaitId, BotWaitKind, BotWaitStatus, BotWorkerSummary,
+    CreateAgentSessionRequest, CreateBotRequest, CreateBotRoomRequest, CreateBotRoutineRequest,
+    DelegationWakeMode, HandOverTarget, HandOverWorkspaceRequest, HandOverWorkspaceResult,
+    MessageAttachment, MessageProvenance, ProjectId, ProviderKind, RuntimeOptionAvailability,
+    ScheduledTask, ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskSchedule,
+    ScheduledTaskTarget, SendAgentMessageRequest, SendBotMessageRequest, SessionRuntimeSelection,
+    SessionToolSettings, SystemNoticeLevel, SystemNoticePayload, TimelineItem, TimelinePayload,
+    TimelineRedactionState, TimelineSource, UpdateBotRequest, UpdateBotRoomRequest,
+    UserMessageDelivery, VibexError, VibexResult, VibexSessionId, WorkspaceMode, unix_timestamp_ms,
 };
 use vibex_db::{
     AgentDelegationRepository, BotInboxMarkRepository, BotItemRepository, BotRepository,
@@ -1002,6 +1001,49 @@ impl BotService {
                     .ensure_bot_layout(&bot.slug, &bot.name, &bot.soul);
             }
         }
+        drop(conn);
+        self.cleanup_orphaned_bot_home_projects();
+    }
+
+    /// Soft-deletes any active Bot `home` project/workspace/sessions under
+    /// `<home_dir>/bots/<slug>/home` whose owning Bot no longer exists (for
+    /// example Bots deleted before cascaded home cleanup was introduced).
+    /// Archived Bots remain in `BotRepository::list(&conn, true)` and keep
+    /// their home projects intact while hidden from user project lists.
+    fn cleanup_orphaned_bot_home_projects(&self) {
+        let Ok(mut conn) = self.open() else {
+            return;
+        };
+        let Ok(all_bots) = BotRepository::list(&conn, true) else {
+            return;
+        };
+        let live_home_workspace_ids: HashSet<vibex_core::WorkspaceId> = all_bots
+            .into_iter()
+            .map(|bot| bot.home_workspace_id)
+            .collect();
+        let Ok(workspaces) = WorkspaceRepository::list(&conn) else {
+            return;
+        };
+        for (project, workspace) in workspaces {
+            if !self
+                .home_fs
+                .is_bot_home_dir(std::path::Path::new(&workspace.root_path))
+            {
+                continue;
+            }
+            if live_home_workspace_ids.contains(&workspace.id) {
+                continue;
+            }
+            if let Err(err) = WorkspaceRepository::delete_project(&mut conn, &project.id) {
+                tracing::warn!(
+                    project_id = %project.id,
+                    workspace_id = %workspace.id,
+                    root_path = %workspace.root_path,
+                    error = %err,
+                    "failed to clean up orphaned bot home project"
+                );
+            }
+        }
     }
 
     async fn resolve_runtime_selection(
@@ -1283,10 +1325,39 @@ impl BotService {
     }
 
     fn delete_bot(&self, bot_id: &BotId) -> VibexResult<bool> {
-        let conn = self.open()?;
+        let mut conn = self.open()?;
+        let existing = BotRepository::get(&conn, bot_id)?;
         let deleted = BotRepository::delete(&conn, bot_id)?;
         if deleted {
+            if let Some(bot) = existing {
+                if let Ok(Some((project, workspace))) =
+                    WorkspaceRepository::get(&conn, &bot.home_workspace_id)
+                    && self
+                        .home_fs
+                        .is_bot_home_dir(std::path::Path::new(&workspace.root_path))
+                    && let Err(err) = WorkspaceRepository::delete_project(&mut conn, &project.id)
+                {
+                    tracing::warn!(
+                        bot_id = %bot.id,
+                        project_id = %project.id,
+                        workspace_id = %workspace.id,
+                        error = %err,
+                        "failed to soft-delete bot home project during bot deletion"
+                    );
+                }
+                if let Err(err) = self.home_fs.remove_bot_home(&bot.slug) {
+                    tracing::warn!(
+                        bot_id = %bot.id,
+                        slug = %bot.slug,
+                        error = %err,
+                        "failed to remove bot home directory during bot deletion"
+                    );
+                }
+            }
             if let Ok(mut map) = self.first_look.lock() {
+                map.remove(bot_id);
+            }
+            if let Ok(mut map) = self.pending_paused_wakes.lock() {
                 map.remove(bot_id);
             }
             self.emit(BotEvent::BotDeleted {
@@ -1532,7 +1603,8 @@ impl BotService {
             Some(&correlation),
             TimelineRedactionState::None,
         )?;
-        self.manager.publish_external_timeline_item(notice.clone())?;
+        self.manager
+            .publish_external_timeline_item(notice.clone())?;
         Ok(notice)
     }
 
@@ -3762,15 +3834,12 @@ impl BotService {
                 .await;
 
             if let Ok(items) = dispatch_result {
-                let immediate_reply = items
-                    .iter()
-                    .rev()
-                    .find_map(|item| match &item.payload {
-                        TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
-                            Some(msg.text.clone())
-                        }
-                        _ => None,
-                    });
+                let immediate_reply = items.iter().rev().find_map(|item| match &item.payload {
+                    TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
+                        Some(msg.text.clone())
+                    }
+                    _ => None,
+                });
                 if let Some(reply_text) = immediate_reply {
                     if let Ok(conn) = self.open() {
                         let _ = BotRoomMessageRepository::insert(
@@ -3799,8 +3868,7 @@ impl BotService {
                     let target_bot_clone = target_bot.clone();
                     tokio::spawn(async move {
                         let mut rx = manager.subscribe_session_updates();
-                        let deadline =
-                            tokio::time::Instant::now() + Duration::from_secs(180);
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
                         loop {
                             let wait = tokio::time::timeout_at(deadline, rx.recv()).await;
                             match wait {
@@ -3845,9 +3913,7 @@ impl BotService {
                                                         sender_bot_id: Some(
                                                             target_bot_clone.id.clone(),
                                                         ),
-                                                        sender_label: target_bot_clone
-                                                            .name
-                                                            .clone(),
+                                                        sender_label: target_bot_clone.name.clone(),
                                                         text: reply_text,
                                                         routed_bot_ids: Vec::new(),
                                                         created_at_ms: unix_timestamp_ms(),
@@ -4980,6 +5046,263 @@ mod tests {
         let mem = bots.memory_snapshot(&lead.id, None).expect("lead memory");
         assert!(mem.global_markdown.contains("CARGO_BUILD_JOBS=2"));
         assert!(!mem.global_markdown.contains("auto-deploy nightly"));
+
+        let _ = runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn delete_bot_cleans_up_home_project_sessions_and_directory_and_hides_home_from_workspace_list()
+     {
+        let home = test_tempdir();
+        let user_repo = home.path().join("user-repo");
+        std::fs::create_dir_all(&user_repo).expect("create user repo dir");
+
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let bots = runtime.bots();
+
+        let (user_project, user_workspace) = runtime
+            .workspace()
+            .open(&vibex_core::OpenWorkspaceRequest {
+                root_path: user_repo.to_string_lossy().to_string(),
+                mode: Some(WorkspaceMode::CurrentCheckout),
+            })
+            .expect("open user workspace");
+
+        let bot = bots
+            .create_bot(CreateBotRequest {
+                name: "Nova".to_string(),
+                description: Some("Personal helper".to_string()),
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create bot");
+
+        // WorkspaceHandle::list must never expose the Bot's isolated home workspace.
+        let visible_workspaces = runtime.workspace().list().expect("list workspaces");
+        assert_eq!(visible_workspaces.len(), 1);
+        assert_eq!(visible_workspaces[0].0.id, user_project.id);
+        assert_eq!(visible_workspaces[0].1.id, user_workspace.id);
+
+        let bot_root_dir = home.path().join("bots").join(&bot.slug);
+        assert!(bot_root_dir.exists(), "bot home directory should exist");
+
+        let home_session_id = match bot.home_session_id.clone() {
+            Some(id) => id,
+            None => {
+                let mut conn = bots.service.open().expect("open db");
+                let (bot_project, bot_workspace) =
+                    WorkspaceRepository::get(&conn, &bot.home_workspace_id)
+                        .expect("query bot workspace")
+                        .expect("bot workspace exists");
+                let sid = VibexSessionId::new();
+                let now = unix_timestamp_ms();
+                let seeded = AgentSession {
+                    id: sid.clone(),
+                    title: "Nova Home".to_string(),
+                    project_id: bot_project.id,
+                    workspace_id: bot_workspace.id,
+                    workspace_root: bot_workspace.root_path,
+                    workspace_mode: WorkspaceMode::CurrentCheckout,
+                    agent_id: AgentId::parse("codex").expect("agent id"),
+                    transport: vibex_core::SessionTransport::Acp,
+                    terminal: None,
+                    tools: SessionToolSettings::default(),
+                    state: AgentSessionState::Idle,
+                    safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                    last_message_at_ms: now,
+                    archived_at_ms: None,
+                    deleted_at_ms: None,
+                };
+                TimelineRepository::insert_session_and_append_many(&mut conn, &seeded, &[])
+                    .expect("seed bot home session");
+                sid
+            }
+        };
+        assert!(bots.delete_bot(&bot.id).expect("delete bot"));
+        assert!(
+            !bot_root_dir.exists(),
+            "bot root directory should be removed after delete_bot"
+        );
+
+        let all_sessions = runtime
+            .agent()
+            .list_sessions(true)
+            .await
+            .expect("list sessions");
+        assert!(
+            all_sessions.iter().all(|s| s.id != home_session_id),
+            "bot home session must be soft-deleted"
+        );
+        let conn = bots.service.open().expect("open db");
+        assert!(
+            WorkspaceRepository::get(&conn, &bot.home_workspace_id)
+                .expect("query bot workspace")
+                .is_none(),
+            "bot home workspace/project must be soft-deleted"
+        );
+        // User project stays intact.
+        assert!(
+            WorkspaceRepository::get(&conn, &user_workspace.id)
+                .expect("query user workspace")
+                .is_some()
+        );
+        drop(conn);
+
+        let _ = runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_cleans_orphaned_bot_home_projects_while_preserving_active_archived_and_user_projects()
+     {
+        let home = test_tempdir();
+        let user_repo = home.path().join("real-project");
+        let orphan_home = home.path().join("bots").join("legacy-deleted").join("home");
+        std::fs::create_dir_all(&user_repo).expect("create user repo dir");
+        std::fs::create_dir_all(&orphan_home).expect("create orphan bot home dir");
+
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let bots = runtime.bots();
+
+        let (_user_project, user_workspace) = runtime
+            .workspace()
+            .open(&vibex_core::OpenWorkspaceRequest {
+                root_path: user_repo.to_string_lossy().to_string(),
+                mode: Some(WorkspaceMode::CurrentCheckout),
+            })
+            .expect("open user workspace");
+
+        let active_bot = bots
+            .create_bot(CreateBotRequest {
+                name: "Active Bot".to_string(),
+                description: None,
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create active bot");
+
+        let mut archived_bot = bots
+            .create_bot(CreateBotRequest {
+                name: "Archived Bot".to_string(),
+                description: None,
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create archived bot");
+
+        // Mark second bot archived and seed an orphaned Bot home project + session
+        // (simulating a Bot deleted before cascaded home cleanup existed).
+        let (orphan_workspace_id, orphan_session_id) = {
+            let mut conn = bots.service.open().expect("open db");
+            archived_bot.archived_at_ms = Some(unix_timestamp_ms());
+            BotRepository::update(&conn, &archived_bot).expect("archive bot");
+
+            let (orphan_project, orphan_workspace) =
+                WorkspaceRepository::ensure(&conn, &orphan_home, WorkspaceMode::CurrentCheckout)
+                    .expect("seed orphan bot home workspace");
+            let sid = VibexSessionId::new();
+            let now = unix_timestamp_ms();
+            let orphan_session = AgentSession {
+                id: sid.clone(),
+                title: "Legacy Deleted Home".to_string(),
+                project_id: orphan_project.id,
+                workspace_id: orphan_workspace.id.clone(),
+                workspace_root: orphan_workspace.root_path.clone(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                agent_id: AgentId::parse("codex").expect("agent id"),
+                transport: vibex_core::SessionTransport::Acp,
+                terminal: None,
+                tools: SessionToolSettings::default(),
+                state: AgentSessionState::Idle,
+                safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+                created_at_ms: now,
+                updated_at_ms: now,
+                last_message_at_ms: now,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+            };
+            TimelineRepository::insert_session_and_append_many(&mut conn, &orphan_session, &[])
+                .expect("seed orphan session");
+            (orphan_workspace.id, sid)
+        };
+
+        // Trigger recovery sweep as happens on runtime startup.
+        bots.service.recover_interrupted_state();
+
+        let all_sessions = runtime
+            .agent()
+            .list_sessions(true)
+            .await
+            .expect("list sessions");
+        assert!(
+            all_sessions.iter().all(|s| s.id != orphan_session_id),
+            "orphaned bot home session should be soft-deleted"
+        );
+        let conn = bots.service.open().expect("open db");
+        assert!(
+            WorkspaceRepository::get(&conn, &orphan_workspace_id)
+                .expect("query orphan workspace")
+                .is_none(),
+            "orphaned bot home project should be soft-deleted"
+        );
+        assert!(
+            WorkspaceRepository::get(&conn, &active_bot.home_workspace_id)
+                .expect("query active bot home")
+                .is_some(),
+            "active bot home must remain"
+        );
+        assert!(
+            WorkspaceRepository::get(&conn, &archived_bot.home_workspace_id)
+                .expect("query archived bot home")
+                .is_some(),
+            "archived bot home must remain intact in DB"
+        );
+        assert!(
+            WorkspaceRepository::get(&conn, &user_workspace.id)
+                .expect("query user workspace")
+                .is_some(),
+            "user workspace must remain"
+        );
+
+        // User-facing workspace list must hide both active and archived Bot homes.
+        let visible = runtime.workspace().list().expect("list workspaces");
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].1.id, user_workspace.id);
 
         let _ = runtime.shutdown().await;
     }

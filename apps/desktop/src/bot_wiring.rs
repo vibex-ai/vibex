@@ -17,10 +17,11 @@ use gpui_component::{
 };
 use vibex_bot::BotOfferSpec;
 use vibex_core::{
-    BotDreamReport, BotId, BotItemId, BotMemorySnapshot, BotNeedsYouEntry, BotOfferCard, BotRecord,
-    BotRoomMessage, BotRoomRecord, BotRoomSenderKind, BotSessionLink, BotSoulDriftResolution,
-    BotStatusSnapshot, MessageAttachment, ProjectId, ProjectRecord, ScheduledTask, ScheduledTaskId,
-    SendBotMessageRequest, SessionRuntimeSelection, UpdateBotRequest, VibexSessionId, WorkspaceId,
+    AgentSession, BotDreamReport, BotId, BotItemId, BotMemorySnapshot, BotNeedsYouEntry,
+    BotOfferCard, BotRecord, BotRoomMessage, BotRoomRecord, BotRoomSenderKind, BotSessionLink,
+    BotSoulDriftResolution, BotStatusSnapshot, MessageAttachment, ProjectId, ProjectRecord,
+    ScheduledTask, ScheduledTaskId, SendBotMessageRequest, SessionRuntimeSelection,
+    UpdateBotRequest, VibexSessionId, WorkspaceId, WorkspaceRecord,
 };
 use vibex_desktop_model::should_hide_bot_worktree;
 use vibex_remote_client::RemoteConnectionState;
@@ -98,7 +99,7 @@ impl VibexWorkbench {
             return;
         };
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let bots = backend.bot().list_bots(false).await?;
+            let bots = backend.bot().list_bots(true).await?;
             let statuses = backend.bot().list_bot_statuses().await?;
             let needs_you = backend.bot().list_needs_you(None).await?;
             let rooms = backend.bot().list_bot_rooms().await.unwrap_or_default();
@@ -140,12 +141,20 @@ impl VibexWorkbench {
                 }
             }
         }
-        self.bot_shell.bots = bots;
+        let workspace_sets_changed = self.bot_shell.bot_owned_workspace_ids != owned_workspaces
+            || self.bot_shell.bot_home_workspace_ids != home_workspaces;
+        self.bot_shell.bots = bots
+            .into_iter()
+            .filter(|bot| bot.archived_at_ms.is_none())
+            .collect();
         self.bot_shell.statuses = statuses;
         self.bot_shell.needs_you = needs_you;
         self.bot_shell.bot_rooms = rooms;
         self.bot_shell.bot_owned_workspace_ids = owned_workspaces;
         self.bot_shell.bot_home_workspace_ids = home_workspaces;
+        if workspace_sets_changed {
+            self.invalidate_sidebar_projection_cache();
+        }
 
         if self.bot_shell.bot_mode {
             let valid = match &self.bot_shell.space_target {
@@ -274,6 +283,66 @@ impl VibexWorkbench {
         }
     }
 
+    /// Returns `true` when `root_path` points to an isolated Bot home directory
+    /// (`<vibex-home>/bots/<slug>/home`).
+    pub(super) fn is_bot_home_root_path(&self, root_path: &str) -> bool {
+        vibex_core::is_bot_home_root_path(
+            root_path,
+            self.config.as_ref().map(|config| config.home_dir.as_path()),
+        )
+    }
+
+    /// Returns `true` when `workspace` is any Bot's isolated home workspace
+    /// (active, archived, or not yet synced from the Bot snapshot).
+    pub(super) fn is_bot_home_workspace_record(&self, workspace: &WorkspaceRecord) -> bool {
+        self.bot_shell
+            .bot_home_workspace_ids
+            .contains(&workspace.id)
+            || self.is_bot_home_root_path(&workspace.root_path)
+    }
+
+    /// Returns `true` when `workspace_id` refers to any Bot's isolated home
+    /// workspace.
+    pub(super) fn is_bot_home_workspace_id(&self, workspace_id: &WorkspaceId) -> bool {
+        if self.bot_shell.bot_home_workspace_ids.contains(workspace_id) {
+            return true;
+        }
+        self.workspaces
+            .iter()
+            .find(|(_, ws)| &ws.id == workspace_id)
+            .is_some_and(|(_, ws)| self.is_bot_home_root_path(&ws.root_path))
+    }
+
+    /// Returns `true` when `session` belongs to a Bot (directly, via a Bot
+    /// home workspace id, or via an isolated Bot home `workspace_root`).
+    pub(super) fn is_bot_session_record(&self, session: &AgentSession) -> bool {
+        self.bot_for_session(&session.id).is_some()
+            || self.bot_shell.session_to_bot.contains_key(&session.id)
+            || self.is_bot_home_workspace_id(&session.workspace_id)
+            || self.is_bot_home_root_path(&session.workspace_root)
+    }
+
+    /// Returns workspaces and sessions with all Bot isolated `home` workspaces
+    /// and Bot home sessions removed, for project lists, sidebar projections,
+    /// and project pickers.
+    pub(super) fn sidebar_visible_workspaces_and_sessions(
+        &self,
+    ) -> (Vec<(ProjectRecord, WorkspaceRecord)>, Vec<AgentSession>) {
+        let workspaces = self
+            .workspaces
+            .iter()
+            .filter(|(_, workspace)| !self.is_bot_home_workspace_record(workspace))
+            .cloned()
+            .collect();
+        let sessions = self
+            .sessions
+            .iter()
+            .filter(|session| !self.is_bot_session_record(session))
+            .cloned()
+            .collect();
+        (workspaces, sessions)
+    }
+
     /// Returns `true` when `session_id` belongs to a Bot (directly or via a
     /// Bot home workspace).
     pub(super) fn is_bot_session(&self, session_id: &VibexSessionId) -> bool {
@@ -285,11 +354,7 @@ impl VibexWorkbench {
         self.sessions
             .iter()
             .find(|s| &s.id == session_id)
-            .is_some_and(|s| {
-                self.bot_shell
-                    .bot_home_workspace_ids
-                    .contains(&s.workspace_id)
-            })
+            .is_some_and(|s| self.is_bot_session_record(s))
     }
 
     pub(super) fn bot_host_is_offline(&self) -> bool {
@@ -346,7 +411,7 @@ impl VibexWorkbench {
     /// workspace or a Bot-created worktree while `hide_bot_created_worktrees`
     /// is enabled.
     pub(super) fn should_hide_sidebar_workspace(&self, workspace_id: &WorkspaceId) -> bool {
-        if self.bot_shell.bot_home_workspace_ids.contains(workspace_id) {
+        if self.is_bot_home_workspace_id(workspace_id) {
             return true;
         }
         let hide_worktrees = self
@@ -424,11 +489,7 @@ impl VibexWorkbench {
         let mut cards = Vec::new();
         if bot.allowed_project_ids.is_empty() {
             for (project, workspace) in &self.workspaces {
-                if self
-                    .bot_shell
-                    .bot_home_workspace_ids
-                    .contains(&workspace.id)
-                {
+                if self.is_bot_home_workspace_record(workspace) {
                     continue;
                 }
                 let spec = BotOfferSpec::AuthorizeProject {
@@ -789,11 +850,7 @@ impl VibexWorkbench {
     pub(super) fn projects_for_bot_ui(&self) -> Vec<ProjectRecord> {
         let mut projects: Vec<ProjectRecord> = Vec::new();
         for (project, workspace) in &self.workspaces {
-            if self
-                .bot_shell
-                .bot_home_workspace_ids
-                .contains(&workspace.id)
-            {
+            if self.is_bot_home_workspace_record(workspace) {
                 continue;
             }
             if !projects.iter().any(|p| p.id == project.id) {
@@ -912,7 +969,7 @@ impl VibexWorkbench {
         let restore_id = remembered.or_else(|| {
             self.sessions
                 .iter()
-                .find(|s| !self.is_bot_session(&s.id))
+                .find(|s| !self.is_bot_session_record(s))
                 .map(|s| s.id.clone())
         });
         if let Some(session_id) = restore_id {
