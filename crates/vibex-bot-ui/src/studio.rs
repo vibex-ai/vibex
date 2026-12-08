@@ -784,7 +784,6 @@ pub fn render_idle_cleanup_modal(
     snap: &BotSpaceSnapshot,
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
-    modal_open: Signal<bool>,
     selected_idle: Signal<Vec<BotId>>,
 ) -> impl IntoElement {
     let locale = snap.locale;
@@ -843,8 +842,11 @@ pub fn render_idle_cleanup_modal(
         );
     }
 
-    let b_archive = bridge.clone();
-    let to_archive = selected.clone();
+    let b_close_bg = bridge.clone();
+    let b_close_x = bridge.clone();
+    let b_close_btn = bridge.clone();
+    let b_archive = bridge;
+    let to_archive = selected;
 
     view()
         .absolute()
@@ -853,7 +855,7 @@ pub fn render_idle_cleanup_modal(
         .items_center()
         .justify_center()
         .p(px(32.0))
-        .on_press(move || modal_open.set(false))
+        .on_press(move || b_close_bg.send(BotSpaceCommand::CloseIdleReview))
         .child(
             view()
                 .w_full()
@@ -885,7 +887,7 @@ pub fn render_idle_cleanup_modal(
                             theme.fg_muted,
                             theme.surface_hover,
                             None,
-                            move || modal_open.set(false),
+                            move || b_close_x.send(BotSpaceCommand::CloseIdleReview),
                         )),
                 )
                 .child(
@@ -911,7 +913,7 @@ pub fn render_idle_cleanup_modal(
                             theme.surface_hover,
                             theme.fg_secondary,
                             Some(theme.border_subtle),
-                            move || modal_open.set(false),
+                            move || b_close_btn.send(BotSpaceCommand::CloseIdleReview),
                         ))
                         .child(gradient_button(
                             locale.tr("Archive Selected", "归档所选", "封存所選"),
@@ -923,7 +925,7 @@ pub fn render_idle_cleanup_modal(
                                 b_archive
                                     .send(BotSpaceCommand::ArchiveIdleBots(to_archive.clone()));
                                 selected_idle.set(Vec::new());
-                                modal_open.set(false);
+                                b_archive.send(BotSpaceCommand::CloseIdleReview);
                             },
                         )),
                 ),

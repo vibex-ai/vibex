@@ -142,11 +142,13 @@ struct TeamSidebarHost {
 }
 
 impl Render for TeamSidebarHost {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div().w_80().h_full().child(
-            self.workbench
-                .update(cx, |workbench, cx| workbench.render_agent_sidebar(cx)),
-        )
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w_80()
+            .h_full()
+            .child(self.workbench.update(cx, |workbench, cx| {
+                workbench.render_agent_sidebar(window, cx)
+            }))
     }
 }
 

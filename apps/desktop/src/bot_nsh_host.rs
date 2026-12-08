@@ -1,40 +1,41 @@
-//! Embedded Native Shell (`nsh`) host for the desktop Bot Space.
+//! Embedded Native Shell (`nsh`) host for the desktop Bot workspace.
 //!
-//! Mounts [`vibex_bot_ui::BotSpaceRoot`] inside a [`nsh_platform_gpui::AppView`]
-//! GPUI entity, streams immutable [`BotSpaceSnapshot`] updates whenever desktop
-//! runtime state changes, and dispatches [`BotSpaceCommand`] messages back into
-//! [`VibexWorkbench`] controller methods.
+//! Mounts [`vibex_bot_ui::BotSidebarRoot`] inside the existing desktop left
+//! sidebar and [`vibex_bot_ui::BotMainRoot`] inside the existing desktop center
+//! stage, sharing one [`BotSpaceBridge`] so immutable [`BotSpaceSnapshot`]
+//! updates stream to both roots and typed [`BotSpaceCommand`] actions dispatch
+//! back into [`VibexWorkbench`].
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures_util::StreamExt as _;
 use gpui::{
     AnyElement, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, Styled as _, Task, Window, div, px,
+    IntoElement as _, ParentElement as _, Styled as _, Task, Window, div,
 };
 use gpui_component::ActiveTheme as _;
+use vibex_bot::redact_secrets;
 use vibex_bot_ui::{
-    BotDocEditorSnapshot, BotDocTarget, BotFilePreviewSnapshot, BotIdleCandidate, BotProjectChoice,
-    BotRoutinePreset, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceRoot,
-    BotSpaceSnapshot, BotSpaceViewTarget, BotWorkspaceFileItem,
+    BotDocEditorSnapshot, BotDocTarget, BotFilePreviewSnapshot, BotIdleCandidate, BotMainRoot,
+    BotProjectChoice, BotRoutinePreset, BotSidebarRoot, BotSpaceBridge, BotSpaceCommand,
+    BotSpaceLocale, BotSpaceSnapshot, BotSpaceViewTarget, BotWorkspaceFileItem,
 };
 use vibex_core::{
-    BotAvatar, BotAvatarKind, BotExecutionPolicy, BotId, BotMemoryScope, CreateBotRequest,
-    CreateBotRoomRequest, CreateBotRoutineRequest, ProjectId, SaveBotMemoryRequest,
-    ScheduledTaskBotRoutineMode, ScheduledTaskPrecheckKind, SendBotMessageRequest, TimelinePayload,
-    UpdateBotRequest, UpdateBotRoomRequest,
+    BotAvatar, BotAvatarKind, BotExecutionPolicy, BotExpressionState, BotId, BotMemoryScope,
+    BotRecord, BotStatusSnapshot, CreateBotRequest, CreateBotRoomRequest, CreateBotRoutineRequest,
+    ProjectId, SaveBotMemoryRequest, ScheduledTaskBotRoutineMode, ScheduledTaskPrecheckKind,
+    SendBotMessageRequest, TimelinePayload, UpdateBotRequest, UpdateBotRoomRequest,
 };
 
-use crate::bot_memory_doc::{
-    BotMemoryDocTarget, resolve_bot_memory_doc_path, write_bot_memory_doc_file,
-};
 use crate::locale::{ResolvedLocale, current_locale, text, text_filled};
 
 use super::bot_wiring::BotSpaceTarget;
-use super::{TITLE_BAR_HEIGHT, VibexWorkbench, unix_timestamp_ms};
+use super::{VibexWorkbench, unix_timestamp_ms};
 
 const MAX_PREVIEW_BYTES: usize = 64 * 1024;
+const BOT_IDLE_THRESHOLD_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
 
 /// Active full-canvas NSH sub-view layered over the Bot Space center stage.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,7 +46,8 @@ pub(super) enum BotNshSubView {
 
 /// Live embedded `nsh_platform_gpui::AppView` state owned by `BotShellState`.
 pub(super) struct BotNshHostState {
-    pub view: Entity<nsh_platform_gpui::AppView>,
+    pub sidebar_view: Entity<nsh_platform_gpui::AppView>,
+    pub main_view: Entity<nsh_platform_gpui::AppView>,
     pub bridge: Arc<BotSpaceBridge>,
     pub _command_task: Task<()>,
     pub last_dark: bool,
@@ -54,13 +56,9 @@ pub(super) struct BotNshHostState {
 }
 
 impl VibexWorkbench {
-    /// Renders the entire desktop Bot Space inside an embedded Native Shell
-    /// (`nsh`) [`nsh_platform_gpui::AppView`] below the desktop title bar.
-    pub(super) fn render_bot_nsh_space_shell(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// Initializes (once) and synchronizes both embedded NSH views (`sidebar_view`
+    /// and `main_view`) against the latest workbench state and theme mode.
+    fn ensure_bot_nsh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Keep the active Direct Bot preview aligned with the loaded session timeline.
         if let Some(BotSpaceTarget::Bot(bot_id)) = self.bot_shell.space_target.clone() {
             let home_sid = self
@@ -122,18 +120,36 @@ impl VibexWorkbench {
             } else {
                 nsh_platform_gpui::Appearance::Light
             };
-            let options = nsh_platform_gpui::AppOptions {
+
+            let sidebar_options = nsh_platform_gpui::AppOptions {
                 inline_root: true,
-                app_id: "ai.vibex.bot-space".to_owned(),
+                app_id: "ai.vibex.bot-sidebar".to_owned(),
                 appearance,
                 context: nsh_core::element::EngineContext::default().with(bridge.clone()),
                 ..Default::default()
             };
-
-            let view = cx.new(|cx| {
-                let view = nsh_platform_gpui::AppView::new(options, window, cx);
+            let sidebar_view = cx.new(|cx| {
+                let view = nsh_platform_gpui::AppView::new(sidebar_options, window, cx);
                 let mut root =
-                    nsh_platform_gpui::Root::of::<BotSpaceRoot>().app_id("ai.vibex.bot-space");
+                    nsh_platform_gpui::Root::of::<BotSidebarRoot>().app_id("ai.vibex.bot-sidebar");
+                if let Ok(tokens) = nsh_base::tokens_of(None) {
+                    root = root.tokens(tokens);
+                }
+                view.load(nsh_platform_gpui::App::Rust(root));
+                view
+            });
+
+            let main_options = nsh_platform_gpui::AppOptions {
+                inline_root: true,
+                app_id: "ai.vibex.bot-main".to_owned(),
+                appearance,
+                context: nsh_core::element::EngineContext::default().with(bridge.clone()),
+                ..Default::default()
+            };
+            let main_view = cx.new(|cx| {
+                let view = nsh_platform_gpui::AppView::new(main_options, window, cx);
+                let mut root =
+                    nsh_platform_gpui::Root::of::<BotMainRoot>().app_id("ai.vibex.bot-main");
                 if let Ok(tokens) = nsh_base::tokens_of(None) {
                     root = root.tokens(tokens);
                 }
@@ -153,7 +169,8 @@ impl VibexWorkbench {
             });
 
             self.bot_shell.nsh_host = Some(BotNshHostState {
-                view,
+                sidebar_view,
+                main_view,
                 bridge,
                 _command_task: command_task,
                 last_dark: is_dark,
@@ -168,7 +185,10 @@ impl VibexWorkbench {
                 } else {
                     nsh_platform_gpui::Appearance::Light
                 };
-                host.view.update(cx, |v, cx| {
+                host.sidebar_view.update(cx, |v, cx| {
+                    v.set_appearance(appearance, cx);
+                });
+                host.main_view.update(cx, |v, cx| {
                     v.set_appearance(appearance, cx);
                 });
             }
@@ -181,23 +201,59 @@ impl VibexWorkbench {
                 host.bridge.push_snapshot(next_snap);
             }
         }
+    }
 
-        let view = self
+    /// Renders the NSH Bot sidebar inside the desktop's existing left sidebar,
+    /// directly beneath the `Projects | Bots` tab bar.
+    pub(super) fn render_bot_nsh_sidebar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.ensure_bot_nsh_host(window, cx);
+        let sidebar_view = self
             .bot_shell
             .nsh_host
             .as_ref()
             .expect("nsh_host initialized")
-            .view
+            .sidebar_view
             .clone();
 
         div()
-            .id("bot-nsh-space-shell")
+            .id("bot-nsh-sidebar")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .child(sidebar_view)
+            .into_any_element()
+    }
+
+    /// Renders the NSH Bot main stage (`Chat / Group / Studio / Editor` + optional
+    /// right inspector, without any duplicate left sidebar) inside the desktop's
+    /// center workbench column.
+    pub(super) fn render_bot_nsh_main(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.ensure_bot_nsh_host(window, cx);
+        let main_view = self
+            .bot_shell
+            .nsh_host
+            .as_ref()
+            .expect("nsh_host initialized")
+            .main_view
+            .clone();
+
+        div()
+            .id("bot-nsh-main")
             .size_full()
             .min_w_0()
             .min_h_0()
-            .pt(px(TITLE_BAR_HEIGHT))
+            .overflow_hidden()
             .bg(cx.theme().background)
-            .child(view)
+            .child(main_view)
             .into_any_element()
     }
 
@@ -293,15 +349,12 @@ impl VibexWorkbench {
             })
             .collect();
 
-        let idle_bots = self
-            .collect_active_idle_bots()
-            .into_iter()
-            .map(|entry| BotIdleCandidate {
-                bot_id: entry.bot_id,
-                name: entry.name,
-                idle_days: entry.idle_days,
-            })
-            .collect();
+        let idle_bots = collect_idle_bot_candidates(
+            &self.bot_shell.bots,
+            &self.bot_shell.statuses,
+            &self.bot_shell.dismissed_idle_bot_ids,
+            unix_timestamp_ms(),
+        );
 
         BotSpaceSnapshot {
             revision: 0,
@@ -331,6 +384,7 @@ impl VibexWorkbench {
             room_messages: self.bot_shell.selected_room_messages.clone(),
             projects,
             idle_bots,
+            idle_review_open: self.bot_shell.nsh_idle_review_open,
             doc_editor,
         }
     }
@@ -559,7 +613,16 @@ impl VibexWorkbench {
             BotSpaceCommand::DeleteRoom(room_id) => {
                 self.delete_bot_room_from_ui(room_id, cx);
             }
+            BotSpaceCommand::OpenIdleReview => {
+                self.bot_shell.nsh_idle_review_open = true;
+                cx.notify();
+            }
+            BotSpaceCommand::CloseIdleReview => {
+                self.bot_shell.nsh_idle_review_open = false;
+                cx.notify();
+            }
             BotSpaceCommand::ArchiveIdleBots(bot_ids) => {
+                self.bot_shell.nsh_idle_review_open = false;
                 self.delete_idle_bots_from_ui(bot_ids, cx);
             }
             BotSpaceCommand::CopyText(value) => {
@@ -998,15 +1061,7 @@ impl VibexWorkbench {
             BotDocTarget::Topic { slug } => {
                 let title = title_override.unwrap_or_else(|| format!("{slug}.md"));
                 let content = mem
-                    .and_then(|m| {
-                        resolve_bot_memory_doc_path(
-                            &m.home_dir,
-                            &BotMemoryDocTarget::Topic {
-                                slug: slug.clone(),
-                                title: title.clone(),
-                            },
-                        )
-                    })
+                    .and_then(|m| resolve_bot_doc_path(&m.home_dir, &target))
                     .and_then(|p| std::fs::read_to_string(p).ok())
                     .unwrap_or_default();
                 (title, content, 200, 16 * 1024)
@@ -1126,15 +1181,7 @@ impl VibexWorkbench {
                     );
                     return;
                 };
-                let doc_target = match &target {
-                    BotDocTarget::GlobalMemory => BotMemoryDocTarget::GlobalMemory,
-                    BotDocTarget::Topic { slug } => BotMemoryDocTarget::Topic {
-                        slug: slug.clone(),
-                        title: title.clone(),
-                    },
-                    _ => unreachable!(),
-                };
-                let Some(path) = resolve_bot_memory_doc_path(&home_dir, &doc_target) else {
+                let Some(path) = resolve_bot_doc_path(&home_dir, &target) else {
                     self.set_nsh_doc_error(
                         text(
                             "Unable to resolve local memory file path.",
@@ -1146,7 +1193,7 @@ impl VibexWorkbench {
                     );
                     return;
                 };
-                match write_bot_memory_doc_file(&path, &content) {
+                match write_bot_doc_file(&path, &content) {
                     Ok(redacted_count) => {
                         let written = std::fs::read_to_string(&path).unwrap_or(content);
                         if let Some(BotNshSubView::MemoryDoc(doc)) =
@@ -1539,4 +1586,74 @@ fn list_nsh_workspace_dir(dir: &str) -> Vec<BotWorkspaceFileItem> {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     items
+}
+
+fn collect_idle_bot_candidates(
+    bots: &[BotRecord],
+    statuses: &[BotStatusSnapshot],
+    dismissed: &HashSet<BotId>,
+    now_ms: i64,
+) -> Vec<BotIdleCandidate> {
+    let mut entries = Vec::new();
+    for bot in bots {
+        if bot.archived_at_ms.is_some() || dismissed.contains(&bot.id) {
+            continue;
+        }
+        if let Some(st) = statuses.iter().find(|s| s.bot.id == bot.id)
+            && (!st.active_workers.is_empty()
+                || !st.needs_you.is_empty()
+                || st.expression == BotExpressionState::Working)
+        {
+            continue;
+        }
+        let last_activity_ms = bot.updated_at_ms.max(bot.created_at_ms);
+        let idle_ms = now_ms.saturating_sub(last_activity_ms);
+        if idle_ms < BOT_IDLE_THRESHOLD_MS {
+            continue;
+        }
+        let idle_days = (idle_ms / (24 * 60 * 60 * 1_000)).max(30) as u64;
+        entries.push(BotIdleCandidate {
+            bot_id: bot.id.clone(),
+            name: bot.name.clone(),
+            idle_days,
+        });
+    }
+    entries.sort_by(|a, b| b.idle_days.cmp(&a.idle_days).then(a.name.cmp(&b.name)));
+    entries
+}
+
+fn resolve_bot_doc_path(home_dir: &str, target: &BotDocTarget) -> Option<PathBuf> {
+    if home_dir.trim().is_empty() {
+        return None;
+    }
+    let home = Path::new(home_dir);
+    let memory_dir = home.join("memory");
+    match target {
+        BotDocTarget::GlobalMemory => Some(memory_dir.join("MEMORY.md")),
+        BotDocTarget::Soul => home.parent().map(|root| root.join("meta").join("SOUL.md")),
+        BotDocTarget::Topic { slug } => {
+            let trimmed = slug.trim();
+            if trimmed.is_empty()
+                || trimmed.contains('/')
+                || trimmed.contains('\\')
+                || trimmed.contains("..")
+            {
+                return None;
+            }
+            Some(memory_dir.join(format!("{trimmed}.md")))
+        }
+        BotDocTarget::NewTopic => None,
+    }
+}
+
+fn write_bot_doc_file(path: &Path, raw_content: &str) -> Result<usize, String> {
+    let redacted = redact_secrets(raw_content);
+    let normalized = redacted.sanitized.replace('\r', "");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    let tmp_path = path.with_extension("md.tmp");
+    std::fs::write(&tmp_path, normalized.as_bytes()).map_err(|err| err.to_string())?;
+    std::fs::rename(&tmp_path, path).map_err(|err| err.to_string())?;
+    Ok(redacted.redaction_count)
 }

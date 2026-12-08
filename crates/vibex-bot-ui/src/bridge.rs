@@ -198,10 +198,11 @@ pub struct BotSpaceSnapshot {
 
     pub projects: Vec<BotProjectChoice>,
     pub idle_bots: Vec<BotIdleCandidate>,
+    pub idle_review_open: bool,
     pub doc_editor: Option<BotDocEditorSnapshot>,
 }
 
-/// Commands emitted from NSH (`BotSpaceRoot`) to the GPUI host (`VibexWorkbench`).
+/// Commands emitted from NSH Bot roots to the GPUI host (`VibexWorkbench`).
 #[derive(Debug, Clone)]
 pub enum BotSpaceCommand {
     SelectBot(BotId),
@@ -332,29 +333,29 @@ pub enum BotSpaceCommand {
     },
     DeleteRoom(String),
 
+    OpenIdleReview,
+    CloseIdleReview,
     ArchiveIdleBots(Vec<BotId>),
     CopyText(String),
     ClearNotice,
 }
 
-/// Shared handle placed into `nsh_engine::EngineContext` so `BotSpaceRoot` can
-/// stream live snapshots from the GPUI host and dispatch typed commands back.
+/// Shared handle placed into `nsh_engine::EngineContext` so [`crate::BotSidebarRoot`]
+/// and [`crate::BotMainRoot`] can both stream live snapshots from the GPUI host
+/// and dispatch typed commands back.
 pub struct BotSpaceBridge {
     latest: Mutex<BotSpaceSnapshot>,
-    snapshot_tx: UnboundedSender<BotSpaceSnapshot>,
-    snapshot_rx: Mutex<Option<UnboundedReceiver<BotSpaceSnapshot>>>,
+    snapshot_subs: Mutex<Vec<UnboundedSender<BotSpaceSnapshot>>>,
     command_tx: UnboundedSender<BotSpaceCommand>,
 }
 
 impl BotSpaceBridge {
     /// Creates a new bridge and returns `(bridge_for_nsh, command_rx_for_gpui)`.
     pub fn new(initial: BotSpaceSnapshot) -> (Arc<Self>, UnboundedReceiver<BotSpaceCommand>) {
-        let (snapshot_tx, snapshot_rx) = mpsc::unbounded();
         let (command_tx, command_rx) = mpsc::unbounded();
         let bridge = Arc::new(Self {
             latest: Mutex::new(initial),
-            snapshot_tx,
-            snapshot_rx: Mutex::new(Some(snapshot_rx)),
+            snapshot_subs: Mutex::new(Vec::new()),
             command_tx,
         });
         (bridge, command_rx)
@@ -365,7 +366,9 @@ impl BotSpaceBridge {
         if let Ok(mut guard) = self.latest.lock() {
             *guard = snapshot.clone();
         }
-        let _ = self.snapshot_tx.unbounded_send(snapshot);
+        if let Ok(mut subs) = self.snapshot_subs.lock() {
+            subs.retain(|tx| tx.unbounded_send(snapshot.clone()).is_ok());
+        }
     }
 
     /// Returns the most recent snapshot for immediate first-frame mount.
@@ -373,9 +376,13 @@ impl BotSpaceBridge {
         self.latest.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
-    /// Takes the snapshot receiver once when the NSH root mounts.
-    pub fn take_snapshot_rx(&self) -> Option<UnboundedReceiver<BotSpaceSnapshot>> {
-        self.snapshot_rx.lock().ok().and_then(|mut g| g.take())
+    /// Subscribes an NSH root view to subsequent snapshot updates.
+    pub fn subscribe_snapshots(&self) -> UnboundedReceiver<BotSpaceSnapshot> {
+        let (tx, rx) = mpsc::unbounded();
+        if let Ok(mut subs) = self.snapshot_subs.lock() {
+            subs.push(tx);
+        }
+        rx
     }
 
     /// Called by NSH components to send a command back to the GPUI host.

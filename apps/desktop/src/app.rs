@@ -16,10 +16,10 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-#[path = "bot_wiring.rs"]
-mod bot_wiring;
 #[path = "bot_nsh_host.rs"]
 mod bot_nsh_host;
+#[path = "bot_wiring.rs"]
+mod bot_wiring;
 #[path = "inline_tokens.rs"]
 mod inline_tokens;
 #[path = "message_schedule.rs"]
@@ -11849,13 +11849,13 @@ impl SidebarView {
 }
 
 impl Render for SidebarView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(workbench) = self.workbench.upgrade() else {
             return Empty.into_any_element();
         };
         let owner = cx.entity_id();
         motion::with_hover_owner(owner, || {
-            workbench.update(cx, |this, cx| this.render_agent_sidebar(cx))
+            workbench.update(cx, |this, cx| this.render_agent_sidebar(window, cx))
         })
     }
 }
@@ -35605,6 +35605,18 @@ impl VibexWorkbench {
     }
 
     fn select_session(&mut self, session_id: VibexSessionId, cx: &mut Context<Self>) {
+        if !self.bot_shell.bot_mode
+            && let Some(bot_id) = self.bot_for_session(&session_id).map(|b| b.id.clone())
+        {
+            self.select_bot_by_id(bot_id, cx);
+            return;
+        }
+        if self.bot_shell.bot_mode && !self.is_bot_session(&session_id) {
+            self.bot_shell.bot_mode = false;
+            self.bot_shell.nsh_subview = None;
+            self.bot_shell.nsh_file_preview = None;
+            self.bot_shell.nsh_idle_review_open = false;
+        }
         self.dismiss_sidebar_for_navigation();
         // Selecting a delegated session from anywhere — a result, search, a
         // pane, a notification — reveals it in the ownership tree. A branch the
@@ -35633,9 +35645,6 @@ impl VibexWorkbench {
         {
             self.session_terminal_focus_request = Some(session_id.as_str().to_string());
         }
-        self.bot_shell.create_draft = None;
-        self.bot_shell.memory_doc = None;
-        self.sync_selected_bot_from_active_session(cx);
         cx.notify();
     }
 
@@ -44470,12 +44479,11 @@ impl VibexWorkbench {
     ) -> inline_tokens::InlineTokenMarkdownPlugin {
         let known = Arc::new(self.known_inline_entities());
         let locale = self.resolved_locale();
-        let on_activate: inline_tokens::InlineTokenActivate =
-            Arc::new(move |token, window, cx| {
-                let _ = entity.update(cx, |this, cx| {
-                    this.activate_inline_token(token, window, cx);
-                });
+        let on_activate: inline_tokens::InlineTokenActivate = Arc::new(move |token, window, cx| {
+            let _ = entity.update(cx, |this, cx| {
+                this.activate_inline_token(token, window, cx);
             });
+        });
         inline_tokens::InlineTokenMarkdownPlugin::new(
             known,
             attachment_kinds,
@@ -48267,6 +48275,12 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.bot_shell.bot_mode {
+            self.bot_shell.bot_mode = false;
+            self.bot_shell.nsh_subview = None;
+            self.bot_shell.nsh_file_preview = None;
+            self.bot_shell.nsh_idle_review_open = false;
+        }
         self.home_arena.update(cx, |arena, cx| arena.close(cx));
         self.cancel_inline_user_message_edit(cx);
         self.reset_new_session_project_menu(window, cx);
@@ -56697,7 +56711,6 @@ impl VibexWorkbench {
         self.ui_state.workbench.right_rail_visible = false;
         self.right_rail_overlay_open = false;
         self.child_agent_panel_active = false;
-        self.bot_shell.inspector_open = false;
         if visibility_changed {
             self.queue_ui_state();
         }
@@ -56726,7 +56739,6 @@ impl VibexWorkbench {
             self.child_agent_active_tab = Some(child_session_id.clone());
             self.ensure_child_agent_timeline(child_session_id, false, cx);
         }
-        self.bot_shell.inspector_open = false;
         self.child_agent_panel_active = true;
         let visibility_changed = !self.ui_state.workbench.right_rail_visible;
         self.ui_state.workbench.right_rail_visible = true;
@@ -56795,7 +56807,6 @@ impl VibexWorkbench {
         if mode == RightRailMode::Git && !self.selected_session_supports_git() {
             return;
         }
-        self.bot_shell.inspector_open = false;
         self.child_agent_panel_active = false;
         let activity_id = right_rail_activity_id(mode).to_string();
         let mode_changed =
@@ -56829,11 +56840,7 @@ impl VibexWorkbench {
         } else {
             self.right_rail_overlay_open
         };
-        if panel_open
-            && !self.child_agent_panel_active
-            && !self.bot_inspector_panel_active()
-            && current_mode == mode
-        {
+        if panel_open && !self.child_agent_panel_active && current_mode == mode {
             self.close_right_rail(cx);
         } else {
             self.open_right_rail_mode(mode, cx);
@@ -56850,10 +56857,6 @@ impl VibexWorkbench {
             self.close_right_rail(cx);
             return;
         }
-        if self.bot_inspector_panel_active() {
-            self.open_bot_inspector_tab(self.bot_shell.inspector_tab, cx);
-            return;
-        }
         if self.child_agent_panel_active {
             self.open_child_agent_panel(cx);
             return;
@@ -56863,7 +56866,7 @@ impl VibexWorkbench {
     }
 
     fn right_rail_panel_open(&self) -> bool {
-        if self.child_agent_panel_active || self.bot_inspector_panel_active() {
+        if self.child_agent_panel_active {
             return if self.last_visibility.right_rail_docked {
                 self.ui_state.workbench.right_rail_visible
             } else {
@@ -56904,9 +56907,6 @@ impl VibexWorkbench {
     /// the workbench's render pass — the panel that owns an element tree also
     /// owns its frame requests. See [`ChildAgentRailView`].
     fn render_right_rail_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(panel) = self.render_active_bot_right_panel(cx) {
-            return panel;
-        }
         if self.child_agent_panel_active {
             // The rail owns its element tree: see [`ChildAgentRailView`]. It is
             // embedded here rather than built inline because everything the rail
@@ -57024,7 +57024,6 @@ impl VibexWorkbench {
                 .selected(
                     panel_open
                         && !self.child_agent_panel_active
-                        && !self.bot_inspector_panel_active()
                         && active_mode == RightRailMode::Files,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -57040,7 +57039,6 @@ impl VibexWorkbench {
                     .selected(
                         panel_open
                             && !self.child_agent_panel_active
-                            && !self.bot_inspector_panel_active()
                             && active_mode == RightRailMode::Git,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -57113,56 +57111,6 @@ impl VibexWorkbench {
             );
         }
 
-        let mut bot_activities: Vec<AnyElement> = Vec::new();
-        if self.active_bot_status().is_some() {
-            let bot_active = panel_open && self.bot_inspector_panel_active();
-            let active_bot_tab = self.bot_shell.inspector_tab;
-            bot_activities.push(
-                div()
-                    .w(px(18.0))
-                    .h(px(1.0))
-                    .my_1()
-                    .bg(cx.theme().border)
-                    .into_any_element(),
-            );
-            for (id, icon, tooltip, tab) in [
-                (
-                    "activity-bot-activity",
-                    IconName::Inbox,
-                    locale::text("Activity", "动态", "動態"),
-                    crate::bot_right_panel::BotInspectorTab::Activity,
-                ),
-                (
-                    "activity-bot-memory",
-                    IconName::BookOpen,
-                    locale::text("Memory", "记忆", "記憶"),
-                    crate::bot_right_panel::BotInspectorTab::Memory,
-                ),
-                (
-                    "activity-bot-workspace",
-                    IconName::Folder,
-                    locale::text("Workspace", "工作区", "工作區"),
-                    crate::bot_right_panel::BotInspectorTab::Workspace,
-                ),
-                (
-                    "activity-bot-automation",
-                    IconName::Settings2,
-                    locale::text("Automation", "自动化", "自動化"),
-                    crate::bot_right_panel::BotInspectorTab::Automation,
-                ),
-            ] {
-                bot_activities.push(
-                    right_rail_activity_button(id, Icon::new(icon))
-                        .tooltip(tooltip)
-                        .selected(bot_active && active_bot_tab == tab)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_bot_inspector_tab(tab, cx);
-                        }))
-                        .into_any_element(),
-                );
-            }
-        }
-
         // The bar starts below the floating chrome rather than painting behind
         // it. Its column reaches the window's top edge, and a surface there
         // would be a second layer under the title bar's own right-hand cluster:
@@ -57191,13 +57139,19 @@ impl VibexWorkbench {
                     .pt(px(RIGHT_ACTIVITY_BAR_VERTICAL_PADDING))
                     .pb(px(RIGHT_ACTIVITY_BAR_VERTICAL_PADDING))
                     .children(activities)
-                    .children(bot_activities)
                     .child(div().flex_1()),
             )
             .into_any_element()
     }
 
     fn open_management(&mut self, cx: &mut Context<Self>) {
+        let exited_bot_mode = self.bot_shell.bot_mode;
+        if exited_bot_mode {
+            self.bot_shell.bot_mode = false;
+            self.bot_shell.nsh_subview = None;
+            self.bot_shell.nsh_file_preview = None;
+            self.bot_shell.nsh_idle_review_open = false;
+        }
         let sidebar_was_open = self.sidebar_overlay_open || self.sidebar_hover_preview_open;
         self.dismiss_sidebar_for_navigation();
         self.home_arena.update(cx, |arena, cx| arena.close(cx));
@@ -57205,7 +57159,7 @@ impl VibexWorkbench {
         self.new_session_error = None;
         self.clear_suggestions();
         if self.ui_state.workbench.active_tab == "management" {
-            if sidebar_was_open {
+            if sidebar_was_open || exited_bot_mode {
                 cx.notify();
             }
             return;
@@ -57233,6 +57187,13 @@ impl VibexWorkbench {
     }
 
     fn open_usage(&mut self, session_filter: Option<VibexSessionId>, cx: &mut Context<Self>) {
+        let exited_bot_mode = self.bot_shell.bot_mode;
+        if exited_bot_mode {
+            self.bot_shell.bot_mode = false;
+            self.bot_shell.nsh_subview = None;
+            self.bot_shell.nsh_file_preview = None;
+            self.bot_shell.nsh_idle_review_open = false;
+        }
         let sidebar_was_open = self.sidebar_overlay_open || self.sidebar_hover_preview_open;
         self.dismiss_sidebar_for_navigation();
         self.home_arena.update(cx, |arena, cx| arena.close(cx));
@@ -57242,7 +57203,7 @@ impl VibexWorkbench {
         if self.ui_state.workbench.active_tab == "usage"
             && self.usage_session_filter == session_filter
         {
-            if sidebar_was_open {
+            if sidebar_was_open || exited_bot_mode {
                 cx.notify();
             }
             return;
@@ -60398,11 +60359,9 @@ impl VibexWorkbench {
         } else {
             self.sidebar_overlay_open
         };
-        let sidebar_inline_open = bot_mode
-            || (self.last_visibility.sidebar_docked && self.ui_state.workbench.sidebar_visible);
-        let sidebar_width = if bot_mode {
-            284.0
-        } else if sidebar_inline_open {
+        let sidebar_inline_open =
+            self.last_visibility.sidebar_docked && self.ui_state.workbench.sidebar_visible;
+        let sidebar_width = if sidebar_inline_open {
             self.sidebar_panel_width(self.last_visibility)
         } else {
             TITLE_BAR_COLLAPSED_SIDEBAR_WIDTH
@@ -60539,85 +60498,83 @@ impl VibexWorkbench {
                             .when(!sidebar_inline_open, |this| this.bg(cx.theme().background))
                             .px(px(TITLE_BAR_CLUSTER_PAD))
                             .when(cfg!(target_os = "macos"), |this| this.pl(px(80.0)))
-                            .when(!bot_mode, |this| {
-                                this.child(
-                                    h_flex()
-                                        .items_center()
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                        .child(
-                                            div()
-                                                .id("toggle-sidebar-hover-trigger")
-                                                .on_hover(cx.listener(|this, hovered, _, cx| {
-                                                    this.handle_sidebar_hover(*hovered, cx)
-                                                }))
-                                                .child(
-                                                    Button::new("toggle-sidebar")
-                                                        .small()
-                                                        .ghost()
-                                                        .compact()
-                                                        .size(px(TITLE_BAR_CONTROL_SIZE))
-                                                        .px_0()
-                                                        .tooltip(sidebar_tooltip)
-                                                        .child(
-                                                            sidebar_toggle_icon.size(px(
-                                                                TITLE_BAR_CONTROL_ICON_SIZE,
-                                                            )),
-                                                        )
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.toggle_sidebar(cx)
-                                                        })),
-                                                ),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .items_center()
-                                                .gap(px(TITLE_BAR_CONTROL_GAP))
-                                                .ml(px(TITLE_BAR_GROUP_GAP))
-                                                .child(
-                                                    Button::new("navigate-back")
-                                                        .small()
-                                                        .ghost()
-                                                        .compact()
-                                                        .size(px(TITLE_BAR_CONTROL_SIZE))
-                                                        .px_0()
-                                                        .tooltip(strings.go_back)
-                                                        .disabled(!can_go_back)
-                                                        .child(
-                                                            Icon::new(IconName::ArrowLeft).size(
-                                                                px(TITLE_BAR_CONTROL_ICON_SIZE),
-                                                            ),
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.navigate_back(window, cx);
-                                                            },
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .child(
+                                        div()
+                                            .id("toggle-sidebar-hover-trigger")
+                                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                                this.handle_sidebar_hover(*hovered, cx)
+                                            }))
+                                            .child(
+                                                Button::new("toggle-sidebar")
+                                                    .small()
+                                                    .ghost()
+                                                    .compact()
+                                                    .size(px(TITLE_BAR_CONTROL_SIZE))
+                                                    .px_0()
+                                                    .tooltip(sidebar_tooltip)
+                                                    .child(
+                                                        sidebar_toggle_icon.size(px(
+                                                            TITLE_BAR_CONTROL_ICON_SIZE,
                                                         )),
-                                                )
-                                                .child(
-                                                    Button::new("navigate-forward")
-                                                        .small()
-                                                        .ghost()
-                                                        .compact()
-                                                        .size(px(TITLE_BAR_CONTROL_SIZE))
-                                                        .px_0()
-                                                        .tooltip(strings.go_forward)
-                                                        .disabled(!can_go_forward)
-                                                        .child(
-                                                            Icon::new(IconName::ArrowRight).size(
-                                                                px(TITLE_BAR_CONTROL_ICON_SIZE),
-                                                            ),
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.navigate_forward(window, cx);
-                                                            },
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.toggle_sidebar(cx)
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(TITLE_BAR_CONTROL_GAP))
+                                            .ml(px(TITLE_BAR_GROUP_GAP))
+                                            .child(
+                                                Button::new("navigate-back")
+                                                    .small()
+                                                    .ghost()
+                                                    .compact()
+                                                    .size(px(TITLE_BAR_CONTROL_SIZE))
+                                                    .px_0()
+                                                    .tooltip(strings.go_back)
+                                                    .disabled(!can_go_back)
+                                                    .child(
+                                                        Icon::new(IconName::ArrowLeft).size(px(
+                                                            TITLE_BAR_CONTROL_ICON_SIZE,
                                                         )),
-                                                ),
-                                        ),
-                                )
-                            }),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.navigate_back(window, cx);
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("navigate-forward")
+                                                    .small()
+                                                    .ghost()
+                                                    .compact()
+                                                    .size(px(TITLE_BAR_CONTROL_SIZE))
+                                                    .px_0()
+                                                    .tooltip(strings.go_forward)
+                                                    .disabled(!can_go_forward)
+                                                    .child(
+                                                        Icon::new(IconName::ArrowRight).size(px(
+                                                            TITLE_BAR_CONTROL_ICON_SIZE,
+                                                        )),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.navigate_forward(window, cx);
+                                                        },
+                                                    )),
+                                            ),
+                                    ),
+                            ),
                     )
                     .child(
                         v_flex()
@@ -60907,7 +60864,6 @@ impl VibexWorkbench {
                             // the rail beneath cannot bleed into the band.
                             .bg(cx.theme().background)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(self.render_bot_mode_switch_pill(cx))
                             .when_some(update_entry, |this, entry| this.child(entry))
                             .child(
                                 Button::new("open-command-palette")
@@ -61282,7 +61238,25 @@ impl VibexWorkbench {
             .into_any_element()
     }
 
-    fn render_agent_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_agent_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let mode_tabs = div()
+            .flex_none()
+            .px_3()
+            .pt_2()
+            .pb_1()
+            .child(self.render_sidebar_mode_tabs(cx));
+        if self.bot_shell.bot_mode {
+            return v_flex()
+                .id("agent-sidebar")
+                .size_full()
+                .min_w_0()
+                .overflow_hidden()
+                .bg(cx.theme().sidebar)
+                .text_color(cx.theme().sidebar_foreground)
+                .child(mode_tabs)
+                .child(self.render_bot_nsh_sidebar(window, cx))
+                .into_any_element();
+        }
         self.sidebar_visible_session_ids.clear();
         // The selection index answers questions the rows ask while they are
         // painted, so it belongs to this pass: the next one resolves the
@@ -61380,12 +61354,13 @@ impl VibexWorkbench {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.finish_sidebar_rename_on_blur(cx)),
             )
+            .child(mode_tabs)
             .child(
                 v_flex()
                     .flex_none()
                     .gap_1()
                     .px_4()
-                    .pt_3()
+                    .pt_1()
                     .child(
                         Button::new("sidebar-new-session")
                             .small()
@@ -61443,7 +61418,6 @@ impl VibexWorkbench {
                     .flex_none()
                     .bg(cx.theme().sidebar_border.opacity(0.70)),
             )
-            .child(self.render_sidebar_bots_nav_item(cx))
             .child(
                 h_flex()
                     .min_h(px(24.0))
@@ -73778,7 +73752,6 @@ impl VibexWorkbench {
             None
         };
         let pinned_ui_strip = self.render_pinned_ui_surfaces_strip(cx);
-        let bot_chat_chrome = self.render_active_bot_chat_chrome(cx);
         v_flex()
             .id("agent-workbench")
             .size_full()
@@ -73795,7 +73768,6 @@ impl VibexWorkbench {
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
-                    .when_some(bot_chat_chrome, |this, chrome| this.child(chrome))
                     .when_some(pinned_ui_strip, |this, strip| this.child(strip))
                     .child(runtime_controls)
                     .when(pending_permission, |this| {
@@ -86655,8 +86627,8 @@ impl VibexWorkbench {
                     });
                     return;
                 }
-                let _ = link_view
-                    .update(cx, |this, cx| this.open_markdown_link(url, "", window, cx));
+                let _ =
+                    link_view.update(cx, |this, cx| this.open_markdown_link(url, "", window, cx));
             },
         )
         .markdown_extensions(
@@ -88616,12 +88588,6 @@ impl VibexWorkbench {
         );
         let auto_continue_toggle_session_id = self.view_session_id.clone();
         let session_running = agent_turn_is_active(self.agent_turn_pending, session_state);
-        let bot_pending_permission = !self.timeline.pending_permission_ids().is_empty();
-        if let Some(locked_composer) =
-            self.render_locked_bot_composer(session_running, bot_pending_permission, cx)
-        {
-            return locked_composer;
-        }
         let generation_status = self.render_agent_generation_status(session_running, cx);
         let failover_prompt = self.render_failover_prompt(cx);
         let failover_notices = self.render_failover_notices(cx);
@@ -91638,14 +91604,12 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.bot_shell.bot_mode {
-            return self.render_bot_space_shell(window, cx);
-        }
-        let management_open = self.ui_state.workbench.active_tab == "management";
-        let usage_open = self.ui_state.workbench.active_tab == "usage";
-        let agent_open = self.ui_state.workbench.active_tab == "agent";
+        let bot_mode = self.bot_shell.bot_mode;
+        let management_open = !bot_mode && self.ui_state.workbench.active_tab == "management";
+        let usage_open = !bot_mode && self.ui_state.workbench.active_tab == "usage";
+        let agent_open = !bot_mode && self.ui_state.workbench.active_tab == "agent";
         let sidebar_docked = visibility.sidebar_docked && self.ui_state.workbench.sidebar_visible;
-        let new_session_open = self.new_session_open;
+        let new_session_open = !bot_mode && self.new_session_open;
         let placement = preview_panel_placement(
             self.preview_window.is_some(),
             agent_open,
@@ -91761,7 +91725,9 @@ impl VibexWorkbench {
         if management_open || usage_open || !new_session_open {
             self.new_session_agent_tabs_revealed = None;
         }
-        let center_content: AnyElement = if management_open {
+        let center_content: AnyElement = if bot_mode {
+            self.render_bot_nsh_main(window, cx)
+        } else if management_open {
             div()
                 .id("management-shell")
                 .size_full()
@@ -91787,10 +91753,6 @@ impl VibexWorkbench {
                 .into_any_element()
         } else if new_session_open {
             self.render_new_session_panel(strings, window, cx)
-        } else if let Some(bot_create_page) = self.render_bot_create_stage(cx) {
-            bot_create_page
-        } else if let Some(bot_memory_page) = self.render_bot_memory_doc_stage(cx) {
-            bot_memory_page
         } else if preview_fullscreen && !preview_docked {
             // A shell that docks no panels has no slot to widen — the compact
             // sheet draws its panel over the column — so the column hosts the
@@ -118482,14 +118444,6 @@ impl Render for VibexWorkbench {
                 {
                     this.close_attachment_preview(cx);
                     cx.stop_propagation();
-                } else if this.bot_shell.create_draft.is_some() && event.keystroke.key == "escape" {
-                    this.bot_shell.create_draft = None;
-                    cx.notify();
-                    cx.stop_propagation();
-                } else if this.bot_shell.memory_doc.is_some() && event.keystroke.key == "escape" {
-                    this.bot_shell.memory_doc = None;
-                    cx.notify();
-                    cx.stop_propagation();
                 } else if this.bot_shell.nsh_file_preview.is_some()
                     && event.keystroke.key == "escape"
                 {
@@ -118500,8 +118454,8 @@ impl Render for VibexWorkbench {
                     this.bot_shell.nsh_subview = None;
                     cx.notify();
                     cx.stop_propagation();
-                } else if this.bot_shell.idle_review_open && event.keystroke.key == "escape" {
-                    this.bot_shell.idle_review_open = false;
+                } else if this.bot_shell.nsh_idle_review_open && event.keystroke.key == "escape" {
+                    this.bot_shell.nsh_idle_review_open = false;
                     cx.notify();
                     cx.stop_propagation();
                 } else if this.bot_shell.space_target == Some(bot_wiring::BotSpaceTarget::NewGroup)
@@ -118512,16 +118466,6 @@ impl Render for VibexWorkbench {
                         .statuses
                         .first()
                         .map(|s| bot_wiring::BotSpaceTarget::Bot(s.bot.id.clone()));
-                    cx.notify();
-                    cx.stop_propagation();
-                } else if this.bot_shell.active_btw.is_some() && event.keystroke.key == "escape" {
-                    this.bot_shell.active_btw = None;
-                    cx.notify();
-                    cx.stop_propagation();
-                } else if this.bot_shell.selected_item_detail_id.is_some()
-                    && event.keystroke.key == "escape"
-                {
-                    this.bot_shell.selected_item_detail_id = None;
                     cx.notify();
                     cx.stop_propagation();
                 }
@@ -118602,9 +118546,6 @@ impl Render for VibexWorkbench {
                 this.child(preview)
             })
             .when_some(command_palette_overlay, |this, overlay| this.child(overlay))
-            .when_some(self.render_bot_idle_review_overlay(cx), |this, overlay| {
-                this.child(overlay)
-            })
             .when_some(onboarding_overlay, |this, overlay| this.child(overlay))
             .when_some(startup_loading, |this, overlay| this.child(overlay))
     }
@@ -121244,9 +121185,7 @@ fn user_message_inline_document_with_mentions(
                     continue;
                 }
                 let rendered = vibex_ui::inline_token::render_escaped_markdown_with_tokens(
-                    value,
-                    mentions,
-                    known,
+                    value, mentions, known,
                 );
                 source.push_str(&rendered);
             }

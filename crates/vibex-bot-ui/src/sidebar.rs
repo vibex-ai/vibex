@@ -49,8 +49,7 @@ pub fn render_sidebar(
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
     search_query: Signal<String>,
-    idle_modal_open: Signal<bool>,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let locale = snap.locale;
     let query_raw = search_query.get();
     let query = query_raw.trim().to_ascii_lowercase();
@@ -92,8 +91,8 @@ pub fn render_sidebar(
 
     let header = view()
         .w_full()
-        .px(px(14.0))
-        .pt(px(14.0))
+        .px(px(12.0))
+        .pt(px(8.0))
         .pb(px(10.0))
         .gap(px(10.0))
         .child(
@@ -611,7 +610,8 @@ pub fn render_sidebar(
     }
 
     // Footer: Host status + Idle review + Pause/Resume all
-    let b_pause_all = bridge.clone();
+    let b_idle = bridge.clone();
+    let b_pause_all = bridge;
     let idle_count = snap.idle_bots.len();
     let footer = view()
         .w_full()
@@ -624,13 +624,14 @@ pub fn render_sidebar(
         .child(when(
             move || idle_count > 0,
             move || {
+                let b_open_idle = b_idle.clone();
                 let label = match locale {
                     BotSpaceLocale::En => format!("{idle_count} idle bots — Review"),
                     BotSpaceLocale::ZhCn => format!("{idle_count} 个闲置 Bot · 清理"),
                     BotSpaceLocale::ZhTw => format!("{idle_count} 個閒置 Bot · 清理"),
                 };
                 button()
-                    .on_press(move || idle_modal_open.set(true))
+                    .on_press(move || b_open_idle.send(BotSpaceCommand::OpenIdleReview))
                     .w_full()
                     .px(px(10.0))
                     .py(px(6.0))
@@ -714,12 +715,9 @@ pub fn render_sidebar(
         );
 
     view()
-        .w(px(288.0))
+        .w_full()
         .h_full()
-        .flex_shrink_0()
         .bg(theme.sidebar_bg)
-        .border_r_1()
-        .border_color(theme.border_subtle)
         .child(header)
         .child(
             scroll()

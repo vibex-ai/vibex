@@ -35,10 +35,7 @@ use crate::{
     theme::SpaceTheme,
 };
 
-/// Root Native Shell component rendered inside the GPUI desktop window when
-/// `Bots` mode is active.
-#[component]
-pub fn BotSpaceRoot() -> impl IntoElement {
+fn use_bridge_snapshot() -> (Arc<BotSpaceBridge>, Signal<BotSpaceSnapshot>) {
     let bridge: Arc<BotSpaceBridge> = engine_context::<Arc<BotSpaceBridge>>()
         .map(|ctx| (*ctx).clone())
         .unwrap_or_else(|| BotSpaceBridge::new(BotSpaceSnapshot::default()).0);
@@ -47,18 +44,40 @@ pub fn BotSpaceRoot() -> impl IntoElement {
 
     // Stream snapshot updates from the GPUI host with coalescing so bursty
     // streaming tokens never stall the NSH UI thread.
-    if let Some(mut rx) = bridge.take_snapshot_rx() {
-        spawn(async move {
-            while let Some(mut next) = rx.next().await {
-                while let Ok(newer) = rx.try_recv() {
-                    next = newer;
-                }
-                snapshot.set(next);
+    let mut rx = bridge.subscribe_snapshots();
+    spawn(async move {
+        while let Some(mut next) = rx.next().await {
+            while let Ok(newer) = rx.try_recv() {
+                next = newer;
             }
-        });
-    }
+            snapshot.set(next);
+        }
+    });
 
+    (bridge, snapshot)
+}
+
+/// Embedded Native Shell sidebar root mounted inside the desktop's existing
+/// left sidebar directly below the `Projects | Bots` tab bar.
+#[component]
+pub fn BotSidebarRoot() -> impl IntoElement {
+    let (bridge, snapshot) = use_bridge_snapshot();
     let search_query = signal(String::new());
+    let bridge_render = bridge.clone();
+
+    view().size_full().child(dynamic(move || {
+        let snap = snapshot.get();
+        let theme = SpaceTheme::for_mode(snap.dark_mode);
+        sidebar::render_sidebar(&snap, theme, bridge_render.clone(), search_query)
+    }))
+}
+
+/// Embedded Native Shell main workspace root mounted inside the desktop's
+/// center stage when `Bots` tab is active (no duplicate left sidebar).
+#[component]
+pub fn BotMainRoot() -> impl IntoElement {
+    let (bridge, snapshot) = use_bridge_snapshot();
+
     let composer_text = signal(String::new());
     let inspector_open = signal(true);
     let inspector_signals = BotInspectorSignals::new();
@@ -67,7 +86,6 @@ pub fn BotSpaceRoot() -> impl IntoElement {
     let new_group_selected = signal(Vec::<BotId>::new());
     let new_group_filter = signal(String::new());
     let new_group_title = signal(String::new());
-    let idle_modal_open = signal(false);
     let selected_idle_bots = signal(Vec::<BotId>::new());
 
     let bridge_render = bridge.clone();
@@ -76,18 +94,10 @@ pub fn BotSpaceRoot() -> impl IntoElement {
         let snap = snapshot.get();
         let theme = SpaceTheme::for_mode(snap.dark_mode);
         let b = bridge_render.clone();
-
-        let left_sidebar =
-            sidebar::render_sidebar(&snap, theme, b.clone(), search_query, idle_modal_open);
-
         let show_inspector = inspector_open.get();
 
-        // Main center + optional right inspector
-        let mut workspace_row = view()
-            .size_full()
-            .flex_row()
-            .bg(theme.canvas_bg)
-            .child(left_sidebar);
+        // Main center + optional right inspector (sidebar lives in the desktop left sidebar)
+        let mut workspace_row = view().size_full().flex_row().bg(theme.canvas_bg);
 
         match &snap.target {
             BotSpaceViewTarget::Bot(bot_id) => {
@@ -246,13 +256,12 @@ pub fn BotSpaceRoot() -> impl IntoElement {
             ));
         }
 
-        // Idle Bots cleanup review modal
-        if idle_modal_open.get() && !snap.idle_bots.is_empty() {
+        // Idle Bots cleanup review modal (triggered from BotSidebarRoot)
+        if snap.idle_review_open && !snap.idle_bots.is_empty() {
             root = root.child(render_idle_cleanup_modal(
                 &snap,
                 theme,
                 b.clone(),
-                idle_modal_open,
                 selected_idle_bots,
             ));
         }
