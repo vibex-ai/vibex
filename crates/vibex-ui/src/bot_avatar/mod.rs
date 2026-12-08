@@ -13,9 +13,10 @@ pub mod spec;
 pub mod volume;
 
 pub use motion::{
-    AvatarAnimator, AvatarMood, AvatarMotionState, AvatarPose, BotIdlePersonality, EyeLook,
-    GazeTarget, OrbitRibbon, StateMarkPose, blend_poses, compute_blink, compute_pose,
-    compute_pose_with_personality, compute_static_pose, hash_noise, hash_seed,
+    AvatarAnimator, AvatarMood, AvatarMotionState, AvatarPose, BotIdlePersonality,
+    CHEER_REACTION_COUNT, EyeLook, GazeTarget, OrbitRibbon, StateMarkPose, blend_poses,
+    compute_blink, compute_pose, compute_pose_with_personality, compute_static_pose, hash_noise,
+    hash_seed,
 };
 pub use path::{
     Bounds2D, Pt, edge_distance, extract_level_contours, inside_distance, is_inside_nonzero,
@@ -438,19 +439,60 @@ mod tests {
         assert!(eager.eyes.perk > 0.9, "eager mood should brighten eyes");
         assert!(eager.offset_y < -2.0, "eager mood should perk upward");
 
-        let cheering = compute_pose(
-            AvatarMotionState::Idle,
-            0.42,
-            seed,
-            AvatarMood::Cheering,
-            None,
-            false,
-        );
-        assert!(cheering.eyes.arc > 0.9, "cheering mood should arch eyes");
-        assert!(
-            !cheering.ribbons.is_empty(),
-            "cheering mood should emit celebratory sparkle ribbons"
-        );
+        let mut saw_star = false;
+        let mut saw_twirl = false;
+        let mut saw_laugh = false;
+        let mut saw_heart = false;
+        let mut saw_wink = false;
+        let mut saw_proud = false;
+        for variant in 0..CHEER_REACTION_COUNT {
+            let static_cheer =
+                compute_static_pose(AvatarMotionState::Idle, AvatarMood::Cheering, None);
+            assert!(
+                static_cheer.ribbons.is_empty(),
+                "static cheering mood should not emit orbiting ribbons"
+            );
+
+            for step in 0..19 {
+                let t = step as f32 * 0.1;
+                let cheering = compute_pose(
+                    AvatarMotionState::Idle,
+                    t,
+                    variant,
+                    AvatarMood::Cheering,
+                    None,
+                    false,
+                );
+                assert!(
+                    cheering.ribbons.is_empty(),
+                    "cheering variant {variant} should not emit orbiting ribbons"
+                );
+                if cheering.eyes.star > 0.7 {
+                    saw_star = true;
+                }
+                if cheering.yaw.abs() > 2.5 {
+                    saw_twirl = true;
+                }
+                if cheering.eyes.laugh > 0.7 {
+                    saw_laugh = true;
+                }
+                if cheering.eyes.heart > 0.7 {
+                    saw_heart = true;
+                }
+                if cheering.eyes.wink.abs() > 0.7 {
+                    saw_wink = true;
+                }
+                if cheering.eyes.lower_lid > 0.7 {
+                    saw_proud = true;
+                }
+            }
+        }
+        assert!(saw_star, "cheering variants should include starry hops");
+        assert!(saw_twirl, "cheering variants should include 360 twirl");
+        assert!(saw_laugh, "cheering variants should include > < giggle");
+        assert!(saw_heart, "cheering variants should include heart float");
+        assert!(saw_wink, "cheering variants should include cheeky wink");
+        assert!(saw_proud, "cheering variants should include proud nod");
     }
 
     #[test]

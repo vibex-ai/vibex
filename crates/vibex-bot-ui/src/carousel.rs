@@ -23,9 +23,9 @@ use std::sync::Arc;
 use nsh_core::{canvas::CanvasGradient, prelude::*};
 use vibex_core::{BotAvatarColor, BotSilhouetteSpec};
 use vibex_ui::bot_avatar::{
-    AvatarMood, AvatarMotionState, AvatarRenderPalette, AvatarVolume, DEFAULT_AVATAR_DEPTH,
-    GazeTarget, PresetAvatarSpec, compute_pose_with_personality, gallery_presets,
-    get_or_build_volume, hash_seed, project_frame,
+    AvatarMood, AvatarMotionState, AvatarRenderPalette, AvatarVolume, CHEER_REACTION_COUNT,
+    DEFAULT_AVATAR_DEPTH, GazeTarget, PresetAvatarSpec, compute_pose_with_personality,
+    gallery_presets, get_or_build_volume, hash_seed, project_frame,
 };
 
 use crate::{
@@ -44,6 +44,28 @@ const ADOPTION_SLOT_STEP: f32 = 148.0;
 const ADOPTION_BASE_AVATAR_SIZE: f32 = 102.0;
 const ADOPTION_SCROLL_SPEED: f32 = 40.0;
 
+fn pick_next_cheer_seed(prev_seed: u32, salt: u32, now_secs: f32) -> u32 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let mut mixed = prev_seed.wrapping_mul(0x9E37_79B9)
+        ^ salt.wrapping_mul(0x85EB_CA6B)
+        ^ now_secs.to_bits()
+        ^ nanos;
+    mixed ^= mixed >> 16;
+    mixed = mixed.wrapping_mul(0x7FEB_352D);
+    mixed ^= mixed >> 15;
+    let prev_var = prev_seed % CHEER_REACTION_COUNT;
+    let mut next_var = mixed % CHEER_REACTION_COUNT;
+    if next_var == prev_var {
+        next_var =
+            (next_var + 1 + ((mixed >> 4) % (CHEER_REACTION_COUNT - 1))) % CHEER_REACTION_COUNT;
+    }
+    let dir_bit = (mixed >> 3) & 1;
+    dir_bit * CHEER_REACTION_COUNT + next_var
+}
+
 #[derive(Debug, Clone)]
 struct CarouselRuntime {
     scroll_offset: f32,
@@ -58,7 +80,9 @@ struct CarouselRuntime {
     last_ptr_seen: Option<(f32, f32)>,
     last_ptr_move_time: f32,
     celebrate_id: Option<String>,
+    celebrate_start: f32,
     celebrate_until: f32,
+    celebrate_seed: u32,
     nod_until: f32,
     cta_hovered: bool,
     last_time: f32,
@@ -83,7 +107,9 @@ impl Default for CarouselRuntime {
             last_ptr_seen: None,
             last_ptr_move_time: -10.0,
             celebrate_id: None,
+            celebrate_start: 0.0,
             celebrate_until: 0.0,
+            celebrate_seed: 0,
             nod_until: 0.0,
             cta_hovered: false,
             last_time: -1.0,
@@ -124,6 +150,7 @@ impl AvatarCarouselSignals {
             rt.cursor_pos = None;
             rt.global_cursor = None;
             rt.celebrate_id = None;
+            rt.celebrate_start = 0.0;
             rt.celebrate_until = 0.0;
             rt.nod_until = 0.0;
             rt.cta_hovered = false;
@@ -198,11 +225,14 @@ impl AvatarCarouselSignals {
         });
     }
 
-    /// Triggers a joyful cheering reaction on a specific preset ID (e.g. on pick or pet).
+    /// Triggers a randomized, non-repeating celebratory reaction on a preset ID (on pick or pet).
     pub fn trigger_celebrate(&self, preset_id: &str, now_secs: f32, duration_secs: f32) {
+        let salt = hash_seed(preset_id);
         self.runtime.with(|rt| {
             rt.celebrate_id = Some(preset_id.to_string());
+            rt.celebrate_start = now_secs;
             rt.celebrate_until = now_secs + duration_secs;
+            rt.celebrate_seed = pick_next_cheer_seed(rt.celebrate_seed, salt, now_secs);
         });
         self.trigger_repaint();
     }
@@ -566,6 +596,8 @@ pub fn bot_adoption_stage(
                     hovered_idx,
                     celebrate_id,
                     celebrate_active,
+                    celebrate_start,
+                    celebrate_seed,
                     nod_active,
                     cta_hovered,
                     slot_scales,
@@ -683,6 +715,8 @@ pub fn bot_adoption_stage(
                         hit,
                         rt.celebrate_id.clone(),
                         cel_active,
+                        rt.celebrate_start,
+                        rt.celebrate_seed,
                         nod_on,
                         rt.cta_hovered,
                         rt.slot_scales.clone(),
@@ -808,10 +842,15 @@ pub fn bot_adoption_stage(
                         None
                     };
 
+                    let (pose_t, pose_seed) = if is_celebrating {
+                        ((now - celebrate_start).max(0.0), celebrate_seed)
+                    } else {
+                        (now, *seed)
+                    };
                     let mut pose = compute_pose_with_personality(
                         motion_state,
-                        now,
-                        *seed,
+                        pose_t,
+                        pose_seed,
                         mood,
                         gaze,
                         preset.personality,
@@ -1225,8 +1264,11 @@ pub fn avatar_preset_carousel(
             let chosen = carousel.runtime.with(|rt| {
                 let idx = hit_test_slot(mx, rt.scroll_offset, slot_step, preset_count)?;
                 let preset = presets_press.get(idx)?.clone();
+                let salt = hash_seed(&preset.spec.id);
                 rt.celebrate_id = Some(preset.spec.id.clone());
-                rt.celebrate_until = now + 2.4;
+                rt.celebrate_start = now;
+                rt.celebrate_until = now + 1.85;
+                rt.celebrate_seed = pick_next_cheer_seed(rt.celebrate_seed, salt, now);
                 Some((idx, preset))
             });
             if let Some((idx, preset)) = chosen {
@@ -1250,6 +1292,8 @@ pub fn avatar_preset_carousel(
                     hovered_idx,
                     celebrate_id,
                     celebrate_active,
+                    celebrate_start,
+                    celebrate_seed,
                     slot_scales,
                 ) = carousel.runtime.with(|rt| {
                     let dt = if rt.last_time < 0.0 {
@@ -1298,6 +1342,8 @@ pub fn avatar_preset_carousel(
                         hit,
                         rt.celebrate_id.clone(),
                         cel_active,
+                        rt.celebrate_start,
+                        rt.celebrate_seed,
                         rt.slot_scales.clone(),
                     )
                 });
@@ -1312,7 +1358,7 @@ pub fn avatar_preset_carousel(
                     ((scroll_offset + viewport_width + slot_step) / slot_step).ceil() as i32;
 
                 // Paint non-hovered/non-celebrating figurines first, then hovered/celebrating on top
-                // so excited jumps and ribbons never clip behind neighbors.
+                // so excited jumps never clip behind neighbors.
                 let mut visible: Vec<(usize, f32, bool, bool, bool)> =
                     Vec::with_capacity((end_slot - start_slot + 1).max(0) as usize);
 
@@ -1387,10 +1433,15 @@ pub fn avatar_preset_carousel(
                         None
                     };
 
+                    let (pose_t, pose_seed) = if is_celebrating {
+                        ((now - celebrate_start).max(0.0), celebrate_seed)
+                    } else {
+                        (now, *seed)
+                    };
                     let pose = compute_pose_with_personality(
                         AvatarMotionState::Idle,
-                        now,
-                        *seed,
+                        pose_t,
+                        pose_seed,
                         mood,
                         gaze,
                         preset.personality,
@@ -1563,5 +1614,25 @@ mod tests {
         assert!(edge_dissolve_alpha(-12.0, vw) <= 0.01);
         assert!(edge_dissolve_alpha(vw + 12.0, vw) <= 0.01);
         assert!((edge_dissolve_alpha(vw * 0.5, vw) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn pick_next_cheer_seed_varies_without_consecutive_repeats() {
+        let mut seen = std::collections::HashSet::new();
+        let mut seed = 0u32;
+        for step in 0..32 {
+            let next = super::pick_next_cheer_seed(seed, 0x1234 + step, step as f32 * 0.37);
+            assert_ne!(
+                next % super::CHEER_REACTION_COUNT,
+                seed % super::CHEER_REACTION_COUNT,
+                "consecutive selections should never repeat the exact same reaction"
+            );
+            seen.insert(next % super::CHEER_REACTION_COUNT);
+            seed = next;
+        }
+        assert!(
+            seen.len() >= 4,
+            "randomized cheer picker should explore multiple distinct reactions"
+        );
     }
 }

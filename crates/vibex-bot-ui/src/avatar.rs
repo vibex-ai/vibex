@@ -15,8 +15,9 @@ use nsh_core::{
 use vibex_core::{BotAvatar, BotAvatarKind, BotExpressionState};
 use vibex_ui::bot_avatar::{
     AvatarFrame, AvatarMood, AvatarMotionState, AvatarRenderPalette, AvatarRgba,
-    DEFAULT_AVATAR_DEPTH, ProjectedEye, ProjectedRibbon, SliceFillRule, blend_poses, compute_pose,
-    get_or_build_volume, hash_seed, project_frame, render_bot_avatar_svg, resolve_bot_silhouette,
+    CHEER_REACTION_COUNT, DEFAULT_AVATAR_DEPTH, ProjectedEye, ProjectedRibbon, SliceFillRule,
+    blend_poses, compute_pose, get_or_build_volume, hash_seed, project_frame,
+    render_bot_avatar_svg, resolve_bot_silhouette,
 };
 
 use crate::theme::bot_palette;
@@ -27,7 +28,9 @@ use crate::theme::bot_palette;
 pub struct AvatarLiveClock {
     time_secs: Signal<f32>,
     happy_until: Signal<f32>,
+    cheering_started_at: Signal<f32>,
     cheering_until: Signal<f32>,
+    cheering_seed: Signal<u32>,
 }
 
 impl AvatarLiveClock {
@@ -47,10 +50,29 @@ impl AvatarLiveClock {
         self.happy_until.set(now + 1.15);
     }
 
-    /// Triggers a celebratory cheering bounce (e.g. when selecting a new avatar preset).
+    /// Triggers a randomized, non-repeating celebratory reaction (e.g. on Bot pick or pet).
     pub fn trigger_cheering(&self) {
         let now = self.peek_time_secs();
-        self.cheering_until.set(now + 2.2);
+        let prev = self.cheering_seed.with_untracked(|v| *v);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let mut mixed = prev.wrapping_mul(0x9E37_79B9) ^ now.to_bits() ^ nanos;
+        mixed ^= mixed >> 16;
+        mixed = mixed.wrapping_mul(0x7FEB_352D);
+        mixed ^= mixed >> 15;
+        let prev_var = prev % CHEER_REACTION_COUNT;
+        let mut next_var = mixed % CHEER_REACTION_COUNT;
+        if next_var == prev_var {
+            next_var =
+                (next_var + 1 + ((mixed >> 4) % (CHEER_REACTION_COUNT - 1))) % CHEER_REACTION_COUNT;
+        }
+        let dir_bit = (mixed >> 3) & 1;
+        self.cheering_seed
+            .set(dir_bit * CHEER_REACTION_COUNT + next_var);
+        self.cheering_started_at.set(now);
+        self.cheering_until.set(now + 1.85);
     }
 }
 
@@ -59,7 +81,9 @@ impl AvatarLiveClock {
 pub fn use_avatar_clock() -> AvatarLiveClock {
     let time_secs = signal(0.0_f32);
     let happy_until = signal(0.0_f32);
+    let cheering_started_at = signal(0.0_f32);
     let cheering_until = signal(0.0_f32);
+    let cheering_seed = signal(0_u32);
 
     spawn(async move {
         let mut elapsed = 0.0_f32;
@@ -75,7 +99,9 @@ pub fn use_avatar_clock() -> AvatarLiveClock {
     AvatarLiveClock {
         time_secs,
         happy_until,
+        cheering_started_at,
         cheering_until,
+        cheering_seed,
     }
 }
 
@@ -344,14 +370,24 @@ pub fn bot_avatar_live(
                         } else {
                             AvatarMood::Neutral
                         };
+                        let (pose_t, pose_seed) = if mood == AvatarMood::Cheering {
+                            (
+                                (t - clock.cheering_started_at.get()).max(0.0),
+                                clock.cheering_seed.get(),
+                            )
+                        } else {
+                            (t, seed)
+                        };
                         let (prev_state, progress) = if reduced {
                             (None, 1.0)
                         } else {
                             evaluate_blended_transition(&transition_key, target_state, t)
                         };
-                        let curr_pose = compute_pose(target_state, t, seed, mood, None, reduced);
+                        let curr_pose =
+                            compute_pose(target_state, pose_t, pose_seed, mood, None, reduced);
                         let pose = if let Some(prev) = prev_state {
-                            let prev_pose = compute_pose(prev, t, seed, mood, None, reduced);
+                            let prev_pose =
+                                compute_pose(prev, pose_t, pose_seed, mood, None, reduced);
                             blend_poses(&prev_pose, &curr_pose, progress)
                         } else {
                             curr_pose

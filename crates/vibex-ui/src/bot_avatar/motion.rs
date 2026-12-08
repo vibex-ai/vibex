@@ -389,24 +389,8 @@ pub fn compute_pose_with_personality(
                 };
             }
             AvatarMood::Cheering => {
-                // Joyful rhythmic cheering hops, happy arched eyes alternating with starry sparkle,
-                // celebratory twist & sparkle ribbons
-                let hop = (t * 8.4 + phase * 0.35).sin().abs().powf(0.75);
-                let star_phase = (t.rem_euclid(1.8)) > 0.92;
-                pose.offset_y = -1.2 - hop * 8.4;
-                pose.yaw = (t * 5.4 + phase * 0.35).sin() * 0.44;
-                pose.pitch = -0.11 - hop * 0.05;
-                pose.roll = (t * 7.8 + phase * 0.35).cos() * 0.14;
-                pose.scale_x = 1.04 - hop * 0.085;
-                pose.scale_y = 0.94 + hop * 0.125;
-                pose.eyes = EyeLook {
-                    arc: 1.0,
-                    star: if star_phase { 0.95 } else { 0.0 },
-                    ..EyeLook::default()
-                };
-                if pose.ribbons.is_empty() {
-                    pose.ribbons = build_cheer_ribbons(t * 4.4 + phase * 0.3, 0.92);
-                }
+                // Ribbon-free varied celebratory greeting selected from `seed`.
+                apply_cheering_reaction(&mut pose, t, seed);
             }
         }
     }
@@ -559,9 +543,6 @@ pub fn compute_static_pose(
                 pose.roll = 0.07;
                 pose.eyes.arc = 1.0;
                 pose.eyes.slit = 0.0;
-                if pose.ribbons.is_empty() {
-                    pose.ribbons = build_cheer_ribbons(0.45, 0.88);
-                }
             }
         }
     }
@@ -1684,27 +1665,164 @@ fn build_celebration_cage(angle: f32, opacity: f32) -> Vec<OrbitRibbon> {
     ribbons
 }
 
-/// Builds a lightweight, festive 3-ribbon sparkle orbit for the `Cheering` mood.
-fn build_cheer_ribbons(angle: f32, opacity: f32) -> Vec<OrbitRibbon> {
-    let configs: [(f32, f32, f32, f32, f32, u8); 3] = [
-        (42.5, 0.52, -0.32, 0.0, 1.05, 0),
-        (44.5, -0.46, 0.38, TAU / 3.0, 0.95, 1),
-        (40.5, 0.24, 0.58, 2.0 * TAU / 3.0, 0.90, 2),
-    ];
-    let mut ribbons = Vec::with_capacity(3);
-    for &(radius, tilt_x, tilt_z, offset, sweep, band) in &configs {
-        ribbons.push(OrbitRibbon {
-            radius,
-            tilt_x,
-            tilt_z,
-            start_angle: angle + offset,
-            sweep_angle: sweep,
-            thickness: 2.7,
-            opacity,
-            color_band: band,
-        });
+/// Number of distinct ribbon-free celebratory reactions available for [`AvatarMood::Cheering`].
+pub const CHEER_REACTION_COUNT: u32 = 8;
+
+/// Applies one of [`CHEER_REACTION_COUNT`] clean, ribbon-free celebratory greeting
+/// reactions selected from `seed`.
+///
+/// Designed around a smooth `1.85s` beat starting cleanly at `t = 0.0` (while
+/// remaining periodic if held longer), so every selection or pet interaction can
+/// play a distinct, lively reaction without orbiting rings or visual clutter.
+fn apply_cheering_reaction(pose: &mut AvatarPose, t: f32, seed: u32) {
+    let variant = seed % CHEER_REACTION_COUNT;
+    let dir = if ((seed / CHEER_REACTION_COUNT) & 1) == 0 {
+        1.0_f32
+    } else {
+        -1.0_f32
+    };
+    let cycle = 1.85_f32;
+    let u = (t / cycle).rem_euclid(1.0);
+    let env = band(u, 0.0, 0.09, 0.90, 1.0);
+
+    // Clear ambient idle eye overlays so the chosen reaction reads crisply.
+    pose.eyes = EyeLook::default();
+    pose.gaze = [0.0, -0.06];
+
+    match variant {
+        // 0: StarryHop — joyful double hop with bright ✦ ✦ starry eyes & happy ^ ^ landing.
+        0 => {
+            let hop1 = hump(u, 0.04, 0.44);
+            let hop2 = hump(u, 0.46, 0.86);
+            let lift = hop1 * 9.2 + hop2 * 6.8;
+            let squash = hump(u, 0.40, 0.50) * 0.9 + hump(u, 0.82, 0.94) * 0.55;
+
+            pose.offset_x = (hop1 - hop2) * 1.6 * dir;
+            pose.offset_y = -lift + squash * 2.2;
+            pose.yaw = (hop1 * 0.34 - hop2 * 0.32) * dir;
+            pose.pitch = -0.10 * env - (hop1 + hop2) * 0.05;
+            pose.roll = (hop1 * 0.14 - hop2 * 0.13) * dir;
+            pose.scale_x = 1.0 - (hop1 * 0.08 + hop2 * 0.06) + squash * 0.09;
+            pose.scale_y = 1.0 + (hop1 * 0.12 + hop2 * 0.09) - squash * 0.09;
+            pose.eyes.star = band(u, 0.08, 0.16, 0.50, 0.60);
+            pose.eyes.arc = band(u, 0.46, 0.56, 0.92, 1.0).max(0.95 * (1.0 - pose.eyes.star));
+        }
+        // 1: TwirlSalute — airy 360° celebratory spin with joyful landing bounce.
+        1 => {
+            let spin_u = smoothstep(0.05, 0.66, u);
+            let spin_lift = hump(u, 0.05, 0.66);
+            let land_hop = hump(u, 0.68, 0.94);
+
+            pose.offset_x = 0.0;
+            pose.offset_y = -(spin_lift * 8.2 + land_hop * 3.6);
+            pose.yaw = spin_u * TAU * dir;
+            pose.pitch = -(spin_lift * 0.11 + land_hop * 0.07);
+            pose.roll = spin_lift * 0.15 * dir;
+            pose.scale_x = 1.0 - spin_lift * 0.06 + land_hop * 0.04;
+            pose.scale_y = 1.0 + spin_lift * 0.095 - land_hop * 0.03;
+            pose.eyes.perk = hump(u, 0.03, 0.30) * 0.9;
+            pose.eyes.arc = band(u, 0.52, 0.64, 0.92, 1.0);
+        }
+        // 2: GiggleShimmy — squeezed `> <` laughing chevrons + rapid playful shimmy & mini-hops.
+        2 => {
+            let giggle = (u * 4.0 * PI).sin().abs() * env;
+            let shimmy = (u * 4.0 * TAU).sin() * env;
+
+            pose.offset_x = shimmy * 2.4 * dir;
+            pose.offset_y = -giggle * 5.8;
+            pose.yaw = shimmy * 0.26 * dir;
+            pose.pitch = -0.09 * giggle;
+            pose.roll = shimmy * 0.16 * dir;
+            pose.scale_x = 1.0 + (0.045 - giggle * 0.085) * env;
+            pose.scale_y = 1.0 + (-0.04 + giggle * 0.105) * env;
+            pose.eyes.laugh = band(u, 0.04, 0.14, 0.86, 0.96);
+            pose.eyes.arc = (1.0 - pose.eyes.laugh) * env * 0.85;
+        }
+        // 3: HeartFloat — plump ♥ ♥ heart eyes with double heartbeat pulse & affectionate sway.
+        3 => {
+            let sway = (u * 2.0 * TAU).sin() * env;
+            let pulse = (u * 3.0 * PI).sin().abs().powi(2) * env;
+
+            pose.offset_x = sway * 1.9 * dir;
+            pose.offset_y = -(env * 3.2 + pulse * 3.4);
+            pose.yaw = sway * 0.20 * dir;
+            pose.pitch = -0.09 * env;
+            pose.roll = sway * 0.15 * dir;
+            pose.scale_x = 1.0 + pulse * 0.075;
+            pose.scale_y = 1.0 + pulse * 0.075;
+            pose.gaze = [sway * 0.24 * dir, -0.14];
+            pose.eyes.heart = band(u, 0.06, 0.16, 0.84, 0.96);
+            pose.eyes.arc = (1.0 - pose.eyes.heart) * env * 0.8;
+        }
+        // 4: WinkBow — cheeky single-eye wink + wide sparkling opposite eye + jaunty head tilt & bob.
+        4 => {
+            let hold = band(u, 0.06, 0.18, 0.78, 0.94);
+            let pop = hump(u, 0.06, 0.34);
+            let bob = hump(u, 0.42, 0.76);
+
+            pose.offset_x = hold * 1.4 * dir;
+            pose.offset_y = -(pop * 5.2 + hold * 2.0 - bob * 1.4);
+            pose.yaw = -hold * 0.24 * dir;
+            pose.pitch = -pop * 0.09 + bob * 0.14;
+            pose.roll = hold * 0.22 * dir;
+            pose.scale_x = 1.0 - pop * 0.055 + bob * 0.04;
+            pose.scale_y = 1.0 + pop * 0.08 - bob * 0.045;
+            pose.gaze = [-0.24 * dir, -0.10];
+            pose.eyes.wink = dir * hold;
+            pose.eyes.perk = hold * 0.95;
+        }
+        // 5: JellyBoing — elastic anticipation crouch -> high springy boing -> squishy rebound!
+        5 => {
+            let crouch = hump(u, 0.0, 0.20);
+            let boing = hump(u, 0.18, 0.62);
+            let squish = hump(u, 0.58, 0.76);
+            let rebound = hump(u, 0.74, 0.96);
+
+            pose.offset_x = (boing * 1.2 - rebound * 1.0) * dir;
+            pose.offset_y = crouch * 3.0 - boing * 10.6 + squish * 2.8 - rebound * 4.4;
+            pose.yaw = (boing * 0.20 - rebound * 0.18) * dir;
+            pose.pitch = crouch * 0.11 - boing * 0.12 - rebound * 0.06;
+            pose.roll = (boing * 0.10 - rebound * 0.09) * dir;
+            pose.scale_x = 1.0 + crouch * 0.13 - boing * 0.10 + squish * 0.12 - rebound * 0.05;
+            pose.scale_y = 1.0 - crouch * 0.13 + boing * 0.15 - squish * 0.12 + rebound * 0.07;
+            pose.eyes.perk = (crouch * 0.6 + hump(u, 0.16, 0.42) * 1.15).min(1.25);
+            pose.eyes.arc = band(u, 0.36, 0.48, 0.92, 1.0);
+        }
+        // 6: ProudNod — chin-up proud crescent smile (`◠ ◠`) + confident swagger double nod.
+        6 => {
+            let nod1 = hump(u, 0.12, 0.44);
+            let nod2 = hump(u, 0.48, 0.80);
+            let sway = (u * 2.0 * TAU).sin() * env;
+
+            pose.offset_x = sway * 1.8 * dir;
+            pose.offset_y = -(env * 2.4 + nod1 * 2.6 + nod2 * 2.0);
+            pose.yaw = (0.20 * env + sway * 0.14) * dir;
+            pose.pitch = -0.14 * env + (nod1 + nod2) * 0.16;
+            pose.roll = (0.10 * env + sway * 0.08) * dir;
+            pose.scale_x = 1.0 - (nod1 + nod2) * 0.02;
+            pose.scale_y = 1.0 + env * 0.045 + (nod1 + nod2) * 0.025;
+            pose.gaze = [-0.26 * dir, 0.12];
+            pose.eyes.lower_lid = band(u, 0.06, 0.18, 0.84, 0.96) * 0.94;
+        }
+        // 7: CuriousGreeting — playful alternating head-tilt wave with wide eager -> happy eyes!
+        _ => {
+            let tilt_a = band(u, 0.04, 0.16, 0.42, 0.52);
+            let tilt_b = band(u, 0.48, 0.60, 0.82, 0.94);
+            let hop_a = hump(u, 0.06, 0.34);
+            let hop_b = hump(u, 0.50, 0.78);
+
+            pose.offset_x = (tilt_a - tilt_b) * 2.1 * dir;
+            pose.offset_y = -(hop_a * 4.4 + hop_b * 3.8 + env * 1.4);
+            pose.yaw = (tilt_a * 0.24 - tilt_b * 0.24) * dir;
+            pose.pitch = -0.09 * env;
+            pose.roll = (tilt_a * 0.22 - tilt_b * 0.22) * dir;
+            pose.scale_x = 1.0 + env * 0.04 - (hop_a + hop_b) * 0.045;
+            pose.scale_y = 1.0 + env * 0.05 + (hop_a + hop_b) * 0.065;
+            pose.gaze = [(tilt_a * 0.35 - tilt_b * 0.35) * dir, -0.12];
+            pose.eyes.perk = tilt_a * 1.1;
+            pose.eyes.arc = tilt_b * 0.98;
+        }
     }
-    ribbons
 }
 
 /// Smoothly blends two poses during a state transition (`t` in `0.0..=1.0`).
