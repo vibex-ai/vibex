@@ -12494,6 +12494,7 @@ impl SessionService {
                         kind,
                         remote: None,
                         branch: None,
+                        pull_strategy: None,
                     }))
                     .await
                 })

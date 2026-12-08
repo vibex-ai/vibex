@@ -73,9 +73,9 @@ use vibex_core::{
     FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry,
     FileTreeRequest, FileWriteRequest, GitBranchSummary, GitChange, GitChangeKind,
     GitCommitDetailRequest, GitCommitRequest, GitCommitSummary, GitDiffRequest, GitDiffResponse,
-    GitHistoryAuthor, GitHistoryRequest, GitManagedWorktreeStatus, GitRemoteActionKind,
-    GitRemoteActionRequest, GitRemoteSummary, GitStageRequest, GitStatusSummary,
-    GitWorktreeArchiveRequest, GitWorktreeConflictFile, GitWorktreeConflictKind,
+    GitHistoryAuthor, GitHistoryRequest, GitManagedWorktreeStatus, GitPullStrategy,
+    GitRemoteActionKind, GitRemoteActionRequest, GitRemoteSummary, GitStageRequest,
+    GitStatusSummary, GitWorktreeArchiveRequest, GitWorktreeConflictFile, GitWorktreeConflictKind,
     GitWorktreeConflictResolveRequest, GitWorktreeConflictStageRequest, GitWorktreeConflictVersion,
     GitWorktreeDestructivePreflight, GitWorktreeDiscardRequest, GitWorktreeLifecycleSnapshot,
     GitWorktreeMergePlan, GitWorktreeMergeRequest, GitWorktreeMergeStrategy,
@@ -13212,6 +13212,30 @@ impl CodeWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.remote_action_with_pull_strategy(kind, None, window, cx);
+    }
+
+    pub(crate) fn pull_with_strategy(
+        &mut self,
+        strategy: GitPullStrategy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.remote_action_with_pull_strategy(
+            GitRemoteActionKind::Pull,
+            Some(strategy),
+            window,
+            cx,
+        );
+    }
+
+    fn remote_action_with_pull_strategy(
+        &mut self,
+        kind: GitRemoteActionKind,
+        pull_strategy: Option<GitPullStrategy>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(workspace) = self.workspace.clone() else {
             return;
         };
@@ -13220,6 +13244,11 @@ impl CodeWorkbench {
             kind,
             remote: None,
             branch: None,
+            pull_strategy: if kind == GitRemoteActionKind::Pull {
+                pull_strategy
+            } else {
+                None
+            },
         };
         let mutation_kind = match kind {
             GitRemoteActionKind::Fetch => GitMutationKind::Fetch,
@@ -13259,6 +13288,7 @@ impl CodeWorkbench {
             return;
         }
         let notification_window = window.map(|window| window.window_handle());
+        let workspace_generation = self.workspace_generation;
         let mutation_kind = scope.kind;
         let operation_id = scope.operation_id;
         let git = backend.git().clone();
@@ -13326,14 +13356,46 @@ impl CodeWorkbench {
                             this.commit_reset_window = None;
                         }
                         this.git.fail_mutation(&operation_id, &error.code);
-                        let message = format!("{}: {}", error.code, error.message);
-                        if !push_git_mutation_failure_hint(
-                            notification_window,
-                            mutation_kind,
-                            &message,
-                            cx,
-                        ) {
-                            this.pending_error = Some(message);
+                        if mutation_kind == GitMutationKind::Pull {
+                            // `pull` fetches before checking divergence and may leave
+                            // conflict markers when rebase/merge stops, so refresh status
+                            // and ahead/behind counts even on failure.
+                            this.load_git_status(cx);
+                            this.load_branches(cx);
+                        }
+                        let opened_diverged_dialog = mutation_kind == GitMutationKind::Pull
+                            && error.code == "git_pull_diverged"
+                            && this.workspace_generation == workspace_generation
+                            && notification_window.is_some_and(|window_handle| {
+                                let workbench = cx.weak_entity();
+                                let diverged = diverged_pull_details(
+                                    &error,
+                                    this.git
+                                        .branches
+                                        .as_ref()
+                                        .map(|list| list.branches.as_slice()),
+                                );
+                                cx.update_window(window_handle, |_, window, cx| {
+                                    open_diverged_pull_dialog(
+                                        workbench.clone(),
+                                        workspace_generation,
+                                        diverged.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .is_ok()
+                            });
+                        if !opened_diverged_dialog {
+                            let message = format!("{}: {}", error.code, error.message);
+                            if !push_git_mutation_failure_hint(
+                                notification_window,
+                                mutation_kind,
+                                &message,
+                                cx,
+                            ) {
+                                this.pending_error = Some(message);
+                            }
                         }
                     }
                     Err(error) => {
@@ -24565,31 +24627,103 @@ impl CodeRightRail {
                     } else {
                         cx.theme().border.opacity(0.70)
                     })
-                    .child(
-                        h_flex().flex_none().items_center().gap_1().child(
-                            Button::new("git-pull")
-                                .small()
-                                .ghost()
-                                .compact()
-                                .w(px(20.0))
-                                .h(px(20.0))
-                                .p_0()
-                                .icon(Icon::default().path("icons/vibex/download.svg"))
-                                .text_color(cx.theme().sidebar_foreground.opacity(0.48))
-                                .tooltip(locale::text("Pull", "拉取", "拉取"))
-                                .loading(pending_kind == Some(GitMutationKind::Pull))
-                                .disabled(pending)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.update_workbench(cx, |workbench, cx| {
-                                        workbench.remote_action(
-                                            GitRemoteActionKind::Pull,
-                                            window,
-                                            cx,
-                                        )
-                                    })
-                                })),
-                        ),
-                    )
+                    .child({
+                        let pull_menu_workbench = self.workbench.downgrade();
+                        h_flex()
+                            .id("git-pull-action")
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("git-pull")
+                                    .small()
+                                    .ghost()
+                                    .compact()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .p_0()
+                                    .icon(Icon::default().path("icons/vibex/download.svg"))
+                                    .text_color(cx.theme().sidebar_foreground.opacity(0.48))
+                                    .tooltip(locale::text(
+                                        "Pull (right-click for Rebase / Merge)",
+                                        "拉取（右键可选变基 / 合并）",
+                                        "拉取（右鍵可選變基 / 合併）",
+                                    ))
+                                    .loading(pending_kind == Some(GitMutationKind::Pull))
+                                    .disabled(pending)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.update_workbench(cx, |workbench, cx| {
+                                            workbench.remote_action(
+                                                GitRemoteActionKind::Pull,
+                                                window,
+                                                cx,
+                                            )
+                                        })
+                                    })),
+                            )
+                            .context_menu(move |menu, _, _| {
+                                let wb_ff = pull_menu_workbench.clone();
+                                let wb_rebase = pull_menu_workbench.clone();
+                                let wb_merge = pull_menu_workbench.clone();
+                                menu.item(
+                                    PopupMenuItem::new(locale::text(
+                                        "Pull (Fast-forward only)",
+                                        "拉取（仅快进）",
+                                        "拉取（僅快進）",
+                                    ))
+                                    .disabled(pending)
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            let _ = wb_ff.update(cx, |workbench, cx| {
+                                                workbench.pull_with_strategy(
+                                                    GitPullStrategy::FastForwardOnly,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ),
+                                )
+                                .item(
+                                    PopupMenuItem::new(locale::text(
+                                        "Pull with Rebase",
+                                        "变基拉取 (Rebase)",
+                                        "變基拉取 (Rebase)",
+                                    ))
+                                    .disabled(pending)
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            let _ = wb_rebase.update(cx, |workbench, cx| {
+                                                workbench.pull_with_strategy(
+                                                    GitPullStrategy::Rebase,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ),
+                                )
+                                .item(
+                                    PopupMenuItem::new(locale::text(
+                                        "Pull with Merge",
+                                        "合并拉取 (Merge)",
+                                        "合併拉取 (Merge)",
+                                    ))
+                                    .disabled(pending)
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            let _ = wb_merge.update(cx, |workbench, cx| {
+                                                workbench.pull_with_strategy(
+                                                    GitPullStrategy::Merge,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ),
+                                )
+                            })
+                    })
                     .child(
                         h_flex().flex_none().items_center().gap_1().child(
                             Button::new("git-push")
@@ -26989,6 +27123,219 @@ fn git_sync_counts(branches: &[GitBranchSummary]) -> (u32, u32) {
         .find(|branch| branch.current && branch.upstream.is_some())
         .map(|branch| (branch.behind, branch.ahead))
         .unwrap_or_default()
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DivergedPullDetails {
+    branch: Option<String>,
+    upstream: Option<String>,
+    ahead: Option<u32>,
+    behind: Option<u32>,
+}
+
+fn diverged_pull_details(
+    error: &BackendError,
+    branches: Option<&[GitBranchSummary]>,
+) -> DivergedPullDetails {
+    let diag = |key: &str| {
+        error
+            .diagnostics
+            .iter()
+            .find(|entry| entry.key == key && !entry.value.trim().is_empty())
+            .map(|entry| entry.value.trim().to_string())
+    };
+    let current_branch = branches.and_then(|list| list.iter().find(|branch| branch.current));
+    DivergedPullDetails {
+        branch: diag("branch").or_else(|| current_branch.map(|branch| branch.name.clone())),
+        upstream: diag("upstream")
+            .or_else(|| current_branch.and_then(|branch| branch.upstream.clone())),
+        ahead: diag("ahead")
+            .and_then(|value| value.parse::<u32>().ok())
+            .or_else(|| current_branch.map(|branch| branch.ahead)),
+        behind: diag("behind")
+            .and_then(|value| value.parse::<u32>().ok())
+            .or_else(|| current_branch.map(|branch| branch.behind)),
+    }
+}
+
+fn format_diverged_pull_summary(
+    locale: locale::ResolvedLocale,
+    details: &DivergedPullDetails,
+) -> String {
+    let branch_pair = match (&details.branch, &details.upstream) {
+        (Some(branch), Some(upstream)) => Some((branch.as_str(), upstream.as_str())),
+        _ => None,
+    };
+    let counts = match (details.ahead, details.behind) {
+        (Some(ahead), Some(behind)) if ahead > 0 || behind > 0 => Some((ahead, behind)),
+        _ => None,
+    };
+    match locale {
+        locale::ResolvedLocale::ZhCn => match (branch_pair, counts) {
+            (Some((branch, upstream)), Some((ahead, behind))) => format!(
+                "本地分支 {branch} 与远端 {upstream} 已分叉（本地领先 {ahead} 个提交，落后 {behind} 个提交），无法直接快进拉取。请选择整合方式："
+            ),
+            (Some((branch, upstream)), None) => format!(
+                "本地分支 {branch} 与远端 {upstream} 已分叉，无法直接快进拉取。请选择整合方式："
+            ),
+            (None, Some((ahead, behind))) => format!(
+                "当前分支与远端上游分支已分叉（本地领先 {ahead} 个提交，落后 {behind} 个提交），无法直接快进拉取。请选择整合方式："
+            ),
+            (None, None) => {
+                "本地分支与远端上游分支已分叉，无法直接快进拉取。请选择整合方式：".to_string()
+            }
+        },
+        locale::ResolvedLocale::ZhTw => match (branch_pair, counts) {
+            (Some((branch, upstream)), Some((ahead, behind))) => format!(
+                "本地分支 {branch} 與遠端 {upstream} 已分岔（本地領先 {ahead} 個提交，落後 {behind} 個提交），無法直接快進拉取。請選擇整合方式："
+            ),
+            (Some((branch, upstream)), None) => format!(
+                "本地分支 {branch} 與遠端 {upstream} 已分岔，無法直接快進拉取。請選擇整合方式："
+            ),
+            (None, Some((ahead, behind))) => format!(
+                "目前分支與遠端上游分支已分岔（本地領先 {ahead} 個提交，落後 {behind} 個提交），無法直接快進拉取。請選擇整合方式："
+            ),
+            (None, None) => {
+                "本地分支與遠端上游分支已分岔，無法直接快進拉取。請選擇整合方式：".to_string()
+            }
+        },
+        _ => match (branch_pair, counts) {
+            (Some((branch, upstream)), Some((ahead, behind))) => format!(
+                "Local branch {branch} and {upstream} have diverged ({ahead} ahead, {behind} behind) and cannot fast-forward. Choose how to integrate:"
+            ),
+            (Some((branch, upstream)), None) => format!(
+                "Local branch {branch} and {upstream} have diverged and cannot fast-forward. Choose how to integrate:"
+            ),
+            (None, Some((ahead, behind))) => format!(
+                "Your branch and its upstream have diverged ({ahead} ahead, {behind} behind) and cannot fast-forward. Choose how to integrate:"
+            ),
+            (None, None) => {
+                "Your branch and its upstream have diverged and cannot fast-forward. Choose how to integrate:"
+                    .to_string()
+            }
+        },
+    }
+}
+
+fn open_diverged_pull_dialog(
+    workbench: WeakEntity<CodeWorkbench>,
+    workspace_generation: u64,
+    details: DivergedPullDetails,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let summary = format_diverged_pull_summary(locale::current_locale(), &details);
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let workbench_merge = workbench.clone();
+        let workbench_rebase = workbench.clone();
+        let summary_text = summary.clone();
+        dialog
+            .title(locale::text(
+                "Branch has diverged",
+                "本地与远端分支已分叉",
+                "本地與遠端分支已分岔",
+            ))
+            .child(
+                v_flex()
+                    .gap_2p5()
+                    .child(div().text_sm().child(summary_text))
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .p_2p5()
+                            .rounded(cx.theme().radius)
+                            .bg(cx.theme().secondary.opacity(0.45))
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .font_medium()
+                                            .text_color(cx.theme().foreground)
+                                            .child(locale::text(
+                                                "Pull with Rebase (Recommended)",
+                                                "变基拉取 (Rebase，推荐)",
+                                                "變基拉取 (Rebase，推薦)",
+                                            )),
+                                    )
+                                    .child(locale::text(
+                                        "Replays local commits on top of upstream for linear history (autostashes uncommitted changes).",
+                                        "将本地提交重放到远端最新提交之上，保持历史线性（未提交改动会自动暂存并在完成后恢复）。",
+                                        "將本地提交重放到遠端最新提交之上，保持歷史線性（未提交改動會自動暫存並在完成後恢復）。",
+                                    )),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .font_medium()
+                                            .text_color(cx.theme().foreground)
+                                            .child(locale::text(
+                                                "Pull with Merge",
+                                                "合并拉取 (Merge)",
+                                                "合併拉取 (Merge)",
+                                            )),
+                                    )
+                                    .child(locale::text(
+                                        "Keeps both branch histories intact and creates a merge commit.",
+                                        "保留双方分支历史，自动创建一个合并提交。",
+                                        "保留雙方分支歷史，自動建立一個合併提交。",
+                                    )),
+                            ),
+                    ),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(DialogClose::new().child(
+                        Button::new("cancel-git-pull-diverged")
+                            .secondary()
+                            .label(locale::text("Cancel", "取消", "取消")),
+                    ))
+                    .child(
+                        Button::new("confirm-git-pull-merge")
+                            .outline()
+                            .label(locale::text(
+                                "Pull with Merge",
+                                "合并拉取 (Merge)",
+                                "合併拉取 (Merge)",
+                            ))
+                            .on_click(move |_, window, cx| {
+                                let _ = workbench_merge.update(cx, |workbench, cx| {
+                                    if workbench.workspace_generation == workspace_generation {
+                                        workbench.pull_with_strategy(
+                                            GitPullStrategy::Merge,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                });
+                                window.close_dialog(cx);
+                            }),
+                    )
+                    .child(DialogAction::new().child(
+                        Button::new("confirm-git-pull-rebase")
+                            .primary()
+                            .label(locale::text(
+                                "Pull with Rebase",
+                                "变基拉取 (Rebase)",
+                                "變基拉取 (Rebase)",
+                            )),
+                    )),
+            )
+            .on_ok(move |_, window, cx| {
+                let _ = workbench_rebase.update(cx, |workbench, cx| {
+                    if workbench.workspace_generation == workspace_generation {
+                        workbench.pull_with_strategy(GitPullStrategy::Rebase, window, cx);
+                    }
+                });
+                true
+            })
+    });
 }
 
 fn git_sync_badge(count: u32, arrow: &'static str, color: Hsla, cx: &App) -> AnyElement {
@@ -30572,6 +30919,51 @@ mod tests {
 
         assert_eq!(git_sync_counts(&[branch]), (8, 3));
         assert_eq!(git_sync_counts(&[]), (0, 0));
+    }
+
+    #[test]
+    fn diverged_pull_details_reads_diagnostics_and_falls_back_to_branch_summary() {
+        let diag_error = BackendError::from(
+            VibexError::conflict("git_pull_diverged", "diverged")
+                .with_diagnostic("branch", "main")
+                .with_diagnostic("upstream", "origin/main")
+                .with_diagnostic("ahead", "2")
+                .with_diagnostic("behind", "3"),
+        );
+        let details = diverged_pull_details(&diag_error, None);
+        assert_eq!(
+            details,
+            DivergedPullDetails {
+                branch: Some("main".to_string()),
+                upstream: Some("origin/main".to_string()),
+                ahead: Some(2),
+                behind: Some(3),
+            }
+        );
+        let zh = format_diverged_pull_summary(locale::ResolvedLocale::ZhCn, &details);
+        assert!(
+            zh.contains("main")
+                && zh.contains("origin/main")
+                && zh.contains("2")
+                && zh.contains("3")
+        );
+
+        let fallback_error =
+            BackendError::from(VibexError::conflict("git_pull_diverged", "diverged"));
+        let branch = GitBranchSummary {
+            name: "feat/pull".to_string(),
+            current: true,
+            upstream: Some("origin/feat/pull".to_string()),
+            ahead: 1,
+            behind: 4,
+            current_ahead: 0,
+            current_behind: 0,
+            detached: false,
+        };
+        let fallback = diverged_pull_details(&fallback_error, Some(&[branch]));
+        assert_eq!(fallback.branch.as_deref(), Some("feat/pull"));
+        assert_eq!(fallback.upstream.as_deref(), Some("origin/feat/pull"));
+        assert_eq!((fallback.ahead, fallback.behind), (Some(1), Some(4)));
     }
 
     #[test]

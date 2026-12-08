@@ -271,6 +271,15 @@ pub enum GitRemoteActionKind {
     Push,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitPullStrategy {
+    #[default]
+    FastForwardOnly,
+    Rebase,
+    Merge,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitRemoteActionRequest {
@@ -278,6 +287,8 @@ pub struct GitRemoteActionRequest {
     pub kind: GitRemoteActionKind,
     pub remote: Option<String>,
     pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_strategy: Option<GitPullStrategy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

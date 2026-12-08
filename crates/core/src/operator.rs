@@ -5251,6 +5251,11 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                     "kind": { "type": "string", "enum": ["fetch", "pull", "push"], "description": "Remote action kind." },
                     "remote": { "type": ["string", "null"], "description": "Optional remote name (defaults to upstream or origin)." },
                     "branch": { "type": ["string", "null"], "description": "Optional branch name." },
+                    "pullStrategy": {
+                        "type": ["string", "null"],
+                        "enum": ["fast_forward_only", "rebase", "merge", null],
+                        "description": "Optional pull strategy when `kind` is `pull` (defaults to `fast_forward_only`)."
+                    },
                     "idempotencyKey": { "type": ["string", "null"] }
                 }
             }),
@@ -7778,6 +7783,17 @@ mod tests {
                 "kind": kind
             }))
             .expect("git_remote_action kind enum matches DTO");
+        }
+        for strategy in remote_desc.input_schema["properties"]["pullStrategy"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let _: OperatorGitRemoteActionToolRequest = serde_json::from_value(serde_json::json!({
+                "workspaceId": workspace_id,
+                "kind": "pull",
+                "pullStrategy": strategy
+            }))
+            .expect("git_remote_action pullStrategy enum matches DTO");
         }
 
         let merge_desc = operator_tool_descriptor(tool_names::GIT_MERGE).unwrap();

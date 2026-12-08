@@ -12,7 +12,7 @@ use vibex_core::{
     GitCommitDetail, GitCommitDetailRequest, GitCommitFileChange, GitCommitRequest,
     GitCommitResult, GitCommitSummary, GitDiffRequest, GitDiffResponse, GitHistoryAuthor,
     GitHistoryRequest, GitHistoryResponse, GitMergeAction, GitMergeRequest, GitMergeResult,
-    GitRebaseAction, GitRebaseRequest, GitRebaseResult, GitRemoteActionKind,
+    GitPullStrategy, GitRebaseAction, GitRebaseRequest, GitRebaseResult, GitRemoteActionKind,
     GitRemoteActionRequest, GitRemoteActionResult, GitRemoteSummary, GitStageRequest,
     GitStashAction, GitStashEntry, GitStashRequest, GitStashResult, GitStatusSummary,
     GitWorktreeChangeSummary, GitWorktreeConflictFile, GitWorktreeConflictKind,
@@ -1511,6 +1511,7 @@ pub fn commit(
             kind: GitRemoteActionKind::Push,
             remote: None,
             branch: None,
+            pull_strategy: None,
         };
         Some(remote_action_inner(
             workspace_id.clone(),
@@ -2433,29 +2434,38 @@ fn fetch_output(root: &Path, request: &GitRemoteActionRequest) -> VibexResult<St
     run_git_owned(root, &fetch_args(request)?)
 }
 
-/// Fetch, then advance the checked-out branch to its upstream.
+/// Fetch, then integrate the checked-out branch with its upstream using the
+/// requested [`GitPullStrategy`].
 ///
-/// The panel's fetch control is how a developer picks up commits a teammate
-/// pushed, so the pull finishes the move instead of leaving the branch behind.
-/// The move is a `--ff-only` merge: it cannot invent a merge commit or a
-/// conflict. A branch that is mid-merge/rebase is left where the fetch found
-/// it; a branch with no upstream, or one that has diverged from its upstream,
-/// is reported instead of pretending the pull happened. The request's optional
-/// remote and branch select what to fetch; the branch that advances is the
-/// checked-out one.
+/// The default strategy (`FastForwardOnly`) performs a `--ff-only` merge so it
+/// never silently invents a merge commit or enters a conflict state; when the
+/// branch has diverged, it returns `git_pull_diverged` with `upstream`,
+/// `ahead`, `behind`, and `branch` diagnostics so the caller can prompt for
+/// `Rebase` or `Merge`. Explicit `Rebase` (`--autostash`) and `Merge`
+/// (`--no-edit`) strategies integrate diverged branches non-interactively and
+/// report conflict states with dedicated error codes.
 fn pull_output(root: &Path, request: &GitRemoteActionRequest) -> VibexResult<String> {
     fetch_output(root, request)?;
-    // When the branch moves, the fast-forward is the answer the caller asked
-    // for; the ref plumbing the fetch printed is already implied by it.
-    Ok(fast_forward_upstream(root)?.unwrap_or_default())
+    // When the branch moves, the integration output is the answer the caller
+    // asked for; the ref plumbing the fetch printed is already implied by it.
+    let strategy = request.pull_strategy.unwrap_or_default();
+    Ok(sync_with_upstream(root, strategy)?.unwrap_or_default())
 }
 
-/// Move the checked-out branch to its upstream when it is strictly behind and
-/// the move is a fast-forward.
+/// Integrate the checked-out branch with its upstream according to `strategy`.
 ///
-/// Returns the merge output when the branch moved and `None` when there was
+/// Returns the git output when the branch moved and `None` when there was
 /// nothing to do.
-fn fast_forward_upstream(root: &Path) -> VibexResult<Option<String>> {
+fn sync_with_upstream(root: &Path, strategy: GitPullStrategy) -> VibexResult<Option<String>> {
+    if !matches!(strategy, GitPullStrategy::FastForwardOnly)
+        && let Some(operation) = active_git_operation(root)?
+    {
+        return Err(VibexError::conflict(
+            "git_pull_operation_in_progress",
+            format!("cannot pull while a git {operation} is already in progress"),
+        )
+        .with_diagnostic("operation", operation));
+    }
     let Some(upstream) = current_upstream(root)? else {
         return Err(VibexError::conflict(
             "git_pull_no_upstream",
@@ -2466,34 +2476,108 @@ fn fast_forward_upstream(root: &Path) -> VibexResult<Option<String>> {
     if behind == 0 {
         return Ok(None);
     }
-    if ahead > 0 {
-        return Err(VibexError::conflict(
-            "git_pull_diverged",
-            "the branch and its upstream have diverged; pull cannot fast-forward",
-        )
-        .with_diagnostic("upstream", &upstream));
+
+    match strategy {
+        GitPullStrategy::FastForwardOnly => {
+            if ahead > 0 {
+                let mut error = VibexError::conflict(
+                    "git_pull_diverged",
+                    "the branch and its upstream have diverged; pull cannot fast-forward",
+                )
+                .with_diagnostic("upstream", &upstream)
+                .with_diagnostic("ahead", ahead.to_string())
+                .with_diagnostic("behind", behind.to_string());
+                if let Some(branch) = current_branch(root).ok().flatten() {
+                    error = error.with_diagnostic("branch", branch);
+                }
+                return Err(error);
+            }
+            // A merge, rebase or cherry-pick in progress owns the working tree;
+            // keep the default pull from failing on an operation the developer
+            // is already resolving.
+            if active_git_operation(root)?.is_some() {
+                return Ok(None);
+            }
+            let output = run_git_owned(
+                root,
+                &[
+                    "merge".to_string(),
+                    "--ff-only".to_string(),
+                    "--no-edit".to_string(),
+                    upstream.clone(),
+                ],
+            )?;
+            if resolve_head(root)? != resolve_ref_head(root, &upstream)? {
+                return Err(VibexError::conflict(
+                    "git_pull_fast_forward_unproven",
+                    "the fetch did not advance the local branch to its upstream",
+                ));
+            }
+            Ok(Some(output))
+        }
+        GitPullStrategy::Rebase => {
+            let output = run_git_non_interactive(
+                root,
+                &[
+                    "rebase".to_string(),
+                    "--autostash".to_string(),
+                    upstream.clone(),
+                ],
+            )?;
+            if !output.status.success() {
+                let conflicts = worktree_conflicts(root).unwrap_or_default();
+                let active_rebase = active_git_operation(root)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|op| op == "rebase");
+                if !conflicts.is_empty() || active_rebase {
+                    return Err(VibexError::conflict(
+                        "git_pull_rebase_conflicts",
+                        "pull with rebase stopped with conflicts; resolve conflicts and continue or abort rebase",
+                    )
+                    .with_diagnostic("upstream", &upstream)
+                    .with_diagnostic("conflict_count", conflicts.len().to_string()));
+                }
+                return Err(git_command_error(
+                    "git_pull_rebase_failed",
+                    "git pull with rebase failed",
+                    &output,
+                ));
+            }
+            Ok(Some(combine_git_output(&output)))
+        }
+        GitPullStrategy::Merge => {
+            let output = run_git_non_interactive(
+                root,
+                &[
+                    "merge".to_string(),
+                    "--no-edit".to_string(),
+                    upstream.clone(),
+                ],
+            )?;
+            if !output.status.success() {
+                let conflicts = worktree_conflicts(root).unwrap_or_default();
+                let active_merge = active_git_operation(root)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|op| op == "merge");
+                if !conflicts.is_empty() || active_merge {
+                    return Err(VibexError::conflict(
+                        "git_pull_merge_conflicts",
+                        "pull with merge stopped with conflicts; resolve conflicts and commit or abort merge",
+                    )
+                    .with_diagnostic("upstream", &upstream)
+                    .with_diagnostic("conflict_count", conflicts.len().to_string()));
+                }
+                return Err(git_command_error(
+                    "git_pull_merge_failed",
+                    "git pull with merge failed",
+                    &output,
+                ));
+            }
+            Ok(Some(combine_git_output(&output)))
+        }
     }
-    // A merge, rebase or cherry-pick in progress owns the working tree; keep
-    // the pull from failing on an operation the developer is already resolving.
-    if active_git_operation(root)?.is_some() {
-        return Ok(None);
-    }
-    let output = run_git_owned(
-        root,
-        &[
-            "merge".to_string(),
-            "--ff-only".to_string(),
-            "--no-edit".to_string(),
-            upstream.clone(),
-        ],
-    )?;
-    if resolve_head(root)? != resolve_ref_head(root, &upstream)? {
-        return Err(VibexError::conflict(
-            "git_pull_fast_forward_unproven",
-            "the fetch did not advance the local branch to its upstream",
-        ));
-    }
-    Ok(Some(output))
 }
 
 fn push_output(root: &Path, request: &GitRemoteActionRequest) -> VibexResult<String> {
@@ -3995,6 +4079,7 @@ mod tests {
                 kind: GitRemoteActionKind::Fetch,
                 remote: Some("origin".to_string()),
                 branch: None,
+                pull_strategy: None,
             },
         )
         .unwrap();
@@ -4044,6 +4129,7 @@ mod tests {
                 kind: GitRemoteActionKind::Fetch,
                 remote: None,
                 branch: None,
+                pull_strategy: None,
             },
         )
         .unwrap();
@@ -4082,6 +4168,7 @@ mod tests {
                 kind: GitRemoteActionKind::Fetch,
                 remote: None,
                 branch: None,
+                pull_strategy: None,
             },
         )
         .unwrap();
@@ -4105,6 +4192,7 @@ mod tests {
                 kind: GitRemoteActionKind::Pull,
                 remote: None,
                 branch: None,
+                pull_strategy: None,
             },
         )
         .unwrap_err();
@@ -4148,6 +4236,7 @@ mod tests {
                 kind: GitRemoteActionKind::Pull,
                 remote: None,
                 branch: None,
+                pull_strategy: None,
             },
         )
         .unwrap();
@@ -4199,11 +4288,30 @@ mod tests {
                 kind: GitRemoteActionKind::Pull,
                 remote: None,
                 branch: None,
+                pull_strategy: None,
             },
         )
         .unwrap_err();
 
         assert_eq!(error.code, "git_pull_diverged");
+        assert!(
+            error
+                .diagnostics
+                .iter()
+                .any(|diag| diag.key == "ahead" && diag.value == "1")
+        );
+        assert!(
+            error
+                .diagnostics
+                .iter()
+                .any(|diag| diag.key == "behind" && diag.value == "1")
+        );
+        assert!(
+            error
+                .diagnostics
+                .iter()
+                .any(|diag| diag.key == "upstream" && diag.value == format!("origin/{branch}"))
+        );
         assert_eq!(resolve_head(&root).unwrap(), local_head);
         assert!(!root.join("remote.txt").exists());
         let branches = branch_list(WorkspaceId::new(), &root).unwrap();
@@ -4214,6 +4322,207 @@ mod tests {
             .unwrap();
         assert_eq!((current.ahead, current.behind), (1, 1));
 
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(bare);
+    }
+
+    #[test]
+    fn pull_with_rebase_replays_local_commits_and_autostashes_dirty_files() {
+        let root = temp_repo("pull-rebase");
+        std::fs::create_dir_all(&root).unwrap();
+        init_repo_with_commit(&root, "README.md", "hello\n", "initial");
+        let bare = temp_repo("pull-rebase-bare");
+        run_raw(&root, &["init", "--bare", bare.to_str().unwrap()]).unwrap();
+        run_raw(&root, &["remote", "add", "origin", bare.to_str().unwrap()]).unwrap();
+        let branch = current_branch(&root).unwrap().unwrap();
+        run_raw(&root, &["push", "-u", "origin", &branch]).unwrap();
+
+        commit_file_at(
+            &root,
+            "remote.txt",
+            "remote\n",
+            "remote commit",
+            1_700_000_100,
+        );
+        run_raw(&root, &["push", "origin", &branch]).unwrap();
+        run_raw(&root, &["reset", "--hard", "HEAD~1"]).unwrap();
+        commit_file_at(&root, "local.txt", "local\n", "local commit", 1_700_000_200);
+        // Dirty an unrelated tracked file to verify --autostash preserves it.
+        std::fs::write(root.join("README.md"), "hello\nlocal edit\n").unwrap();
+
+        let workspace_id = WorkspaceId::new();
+        let result = remote_action(
+            workspace_id.clone(),
+            &root,
+            &GitRemoteActionRequest {
+                workspace_id,
+                kind: GitRemoteActionKind::Pull,
+                remote: None,
+                branch: None,
+                pull_strategy: Some(GitPullStrategy::Rebase),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(result.kind, GitRemoteActionKind::Pull);
+        assert!(root.join("remote.txt").exists());
+        assert!(root.join("local.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("README.md")).unwrap(),
+            "hello\nlocal edit\n"
+        );
+        // Linear history: HEAD has a single parent (no merge commit) and is 1 ahead, 0 behind.
+        let parents = run_git(&root, &["rev-list", "--parents", "-n", "1", "HEAD"]).unwrap();
+        assert_eq!(parents.split_whitespace().count(), 2);
+        let branches = branch_list(WorkspaceId::new(), &root).unwrap();
+        let current = branches
+            .branches
+            .iter()
+            .find(|branch| branch.current)
+            .unwrap();
+        assert_eq!((current.ahead, current.behind), (1, 0));
+
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(bare);
+    }
+
+    #[test]
+    fn pull_with_merge_creates_a_merge_commit_for_diverged_branch() {
+        let root = temp_repo("pull-merge");
+        std::fs::create_dir_all(&root).unwrap();
+        init_repo_with_commit(&root, "README.md", "hello\n", "initial");
+        let bare = temp_repo("pull-merge-bare");
+        run_raw(&root, &["init", "--bare", bare.to_str().unwrap()]).unwrap();
+        run_raw(&root, &["remote", "add", "origin", bare.to_str().unwrap()]).unwrap();
+        let branch = current_branch(&root).unwrap().unwrap();
+        run_raw(&root, &["push", "-u", "origin", &branch]).unwrap();
+
+        commit_file_at(
+            &root,
+            "remote.txt",
+            "remote\n",
+            "remote commit",
+            1_700_000_100,
+        );
+        run_raw(&root, &["push", "origin", &branch]).unwrap();
+        run_raw(&root, &["reset", "--hard", "HEAD~1"]).unwrap();
+        commit_file_at(&root, "local.txt", "local\n", "local commit", 1_700_000_200);
+
+        let workspace_id = WorkspaceId::new();
+        let result = remote_action(
+            workspace_id.clone(),
+            &root,
+            &GitRemoteActionRequest {
+                workspace_id,
+                kind: GitRemoteActionKind::Pull,
+                remote: None,
+                branch: None,
+                pull_strategy: Some(GitPullStrategy::Merge),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(result.kind, GitRemoteActionKind::Pull);
+        assert!(root.join("remote.txt").exists());
+        assert!(root.join("local.txt").exists());
+        // Merge commit has two parents (HEAD + two parent hashes = 3 tokens).
+        let parents = run_git(&root, &["rev-list", "--parents", "-n", "1", "HEAD"]).unwrap();
+        assert_eq!(parents.split_whitespace().count(), 3);
+        let branches = branch_list(WorkspaceId::new(), &root).unwrap();
+        let current = branches
+            .branches
+            .iter()
+            .find(|branch| branch.current)
+            .unwrap();
+        assert_eq!((current.ahead, current.behind), (2, 0));
+
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(bare);
+    }
+
+    #[test]
+    fn pull_with_rebase_and_merge_report_conflicts_cleanly() {
+        let root = temp_repo("pull-conflicts");
+        std::fs::create_dir_all(&root).unwrap();
+        init_repo_with_commit(&root, "shared.txt", "base\n", "initial");
+        let bare = temp_repo("pull-conflicts-bare");
+        run_raw(&root, &["init", "--bare", bare.to_str().unwrap()]).unwrap();
+        run_raw(&root, &["remote", "add", "origin", bare.to_str().unwrap()]).unwrap();
+        let branch = current_branch(&root).unwrap().unwrap();
+        run_raw(&root, &["push", "-u", "origin", &branch]).unwrap();
+
+        commit_file_at(
+            &root,
+            "shared.txt",
+            "remote change\n",
+            "remote change",
+            1_700_000_100,
+        );
+        run_raw(&root, &["push", "origin", &branch]).unwrap();
+        run_raw(&root, &["reset", "--hard", "HEAD~1"]).unwrap();
+        commit_file_at(
+            &root,
+            "shared.txt",
+            "local change\n",
+            "local change",
+            1_700_000_200,
+        );
+
+        let workspace_id = WorkspaceId::new();
+        let rebase_err = remote_action(
+            workspace_id.clone(),
+            &root,
+            &GitRemoteActionRequest {
+                workspace_id: workspace_id.clone(),
+                kind: GitRemoteActionKind::Pull,
+                remote: None,
+                branch: None,
+                pull_strategy: Some(GitPullStrategy::Rebase),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(rebase_err.code, "git_pull_rebase_conflicts");
+        assert_eq!(
+            active_git_operation(&root).unwrap().as_deref(),
+            Some("rebase")
+        );
+
+        // Attempting another strategy pull while rebase is active reports in-progress.
+        let in_progress_err = remote_action(
+            workspace_id.clone(),
+            &root,
+            &GitRemoteActionRequest {
+                workspace_id: workspace_id.clone(),
+                kind: GitRemoteActionKind::Pull,
+                remote: None,
+                branch: None,
+                pull_strategy: Some(GitPullStrategy::Merge),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(in_progress_err.code, "git_pull_operation_in_progress");
+
+        run_raw(&root, &["rebase", "--abort"]).unwrap();
+
+        let merge_err = remote_action(
+            workspace_id.clone(),
+            &root,
+            &GitRemoteActionRequest {
+                workspace_id,
+                kind: GitRemoteActionKind::Pull,
+                remote: None,
+                branch: None,
+                pull_strategy: Some(GitPullStrategy::Merge),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(merge_err.code, "git_pull_merge_conflicts");
+        assert_eq!(
+            active_git_operation(&root).unwrap().as_deref(),
+            Some("merge")
+        );
+
+        run_raw(&root, &["merge", "--abort"]).unwrap();
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(bare);
     }
@@ -4236,6 +4545,7 @@ mod tests {
                 kind: GitRemoteActionKind::Push,
                 remote: None,
                 branch: None,
+                pull_strategy: None,
             },
         )
         .unwrap();
@@ -4255,6 +4565,7 @@ mod tests {
                 kind: GitRemoteActionKind::Push,
                 remote: None,
                 branch: None,
+                pull_strategy: None,
             },
         )
         .unwrap_err();
@@ -4283,6 +4594,7 @@ mod tests {
                 kind: GitRemoteActionKind::Push,
                 remote: None,
                 branch: None,
+                pull_strategy: None,
             },
         )
         .unwrap_err();

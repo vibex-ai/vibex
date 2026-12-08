@@ -3418,6 +3418,24 @@ fn error_code_summary(locale: ResolvedLocale, code: &str) -> &'static str {
             "缺少必填信息",
             "缺少必填資訊",
         )
+    } else if code == "git_pull_rebase_conflicts" {
+        (
+            "Pull with rebase stopped due to conflicts; resolve them and continue or abort rebase",
+            "变基拉取遇到冲突，请解决冲突后继续或中止变基",
+            "變基拉取遇到衝突，請解決衝突後繼續或中止變基",
+        )
+    } else if code == "git_pull_merge_conflicts" {
+        (
+            "Pull with merge stopped due to conflicts; resolve them and commit or abort merge",
+            "合并拉取遇到冲突，请解决冲突后提交或中止合并",
+            "合併拉取遇到衝突，請解決衝突後提交或中止合併",
+        )
+    } else if code == "git_pull_operation_in_progress" {
+        (
+            "Another Git merge or rebase is already in progress",
+            "当前已有进行中的 Git 合并或变基操作，请先完成或中止",
+            "目前已有進行中的 Git 合併或變基操作，請先完成或中止",
+        )
     } else if code.contains("conflict") || code.contains("revision_changed") {
         (
             "The current state conflicts with this operation",
@@ -3870,6 +3888,20 @@ mod tests {
                 "git_pull_diverged: the branch and its upstream have diverged; pull cannot fast-forward",
             ),
             "git_pull_diverged: 本地分支无法快进到远端"
+        );
+        assert_eq!(
+            localize_error_message_for(
+                ResolvedLocale::ZhCn,
+                "git_pull_rebase_conflicts: pull with rebase stopped with conflicts",
+            ),
+            "git_pull_rebase_conflicts: 变基拉取遇到冲突，请解决冲突后继续或中止变基"
+        );
+        assert_eq!(
+            localize_error_message_for(
+                ResolvedLocale::ZhCn,
+                "git_pull_merge_conflicts: pull with merge stopped with conflicts",
+            ),
+            "git_pull_merge_conflicts: 合并拉取遇到冲突，请解决冲突后提交或中止合并"
         );
         assert_eq!(
             localize_error_message_for(
