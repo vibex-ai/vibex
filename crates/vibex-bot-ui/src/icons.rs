@@ -148,3 +148,23 @@ pub fn refresh_cw() -> ImageSrc {
         r#"<path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/>"#,
     )
 }
+
+pub fn reply() -> ImageSrc {
+    make(r#"<polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/>"#)
+}
+
+pub fn sliders() -> ImageSrc {
+    make(
+        r#"<line x1="4" x2="20" y1="7" y2="7"/><circle cx="9" cy="7" r="2"/><line x1="4" x2="20" y1="17" y2="17"/><circle cx="15" cy="17" r="2"/>"#,
+    )
+}
+
+pub fn message_plus() -> ImageSrc {
+    make(
+        r#"<path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5"/><path d="M16 5h6"/><path d="M19 2v6"/>"#,
+    )
+}
+
+pub fn chevron_down() -> ImageSrc {
+    make(r#"<path d="m6 9 6 6 6-6"/>"#)
+}

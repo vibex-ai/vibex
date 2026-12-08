@@ -64,13 +64,31 @@ fn use_bridge_snapshot() -> (Arc<BotSpaceBridge>, Signal<BotSpaceSnapshot>) {
 pub fn BotSidebarRoot() -> impl IntoElement {
     let (bridge, snapshot) = use_bridge_snapshot();
     let search_query = signal(String::new());
+    let filter_tab = signal(0usize);
     let bridge_render = bridge.clone();
 
     view().size_full().child(dynamic(move || {
         let snap = snapshot.get();
         let theme = SpaceTheme::from_snapshot(&snap);
-        sidebar::render_sidebar(&snap, theme, bridge_render.clone(), search_query)
+        sidebar::render_sidebar(
+            &snap,
+            theme,
+            bridge_render.clone(),
+            search_query,
+            filter_tab,
+        )
     }))
+}
+
+fn target_scope_key(target: &BotSpaceViewTarget) -> String {
+    match target {
+        BotSpaceViewTarget::Bot(id) => format!("bot:{}", id.as_str()),
+        BotSpaceViewTarget::Room(id) => format!("room:{id}"),
+        BotSpaceViewTarget::NewGroup => "new-group".to_string(),
+        BotSpaceViewTarget::CreateBot => "create-bot".to_string(),
+        BotSpaceViewTarget::MemoryDoc => "memory-doc".to_string(),
+        BotSpaceViewTarget::None => "none".to_string(),
+    }
 }
 
 /// Embedded Native Shell main workspace root mounted inside the desktop's
@@ -80,7 +98,10 @@ pub fn BotMainRoot() -> impl IntoElement {
     let (bridge, snapshot) = use_bridge_snapshot();
 
     let composer_text = signal(String::new());
-    let inspector_open = signal(true);
+    let reply_quote = signal(Option::<(String, String)>::None);
+    let quick_menu_open = signal(false);
+    let last_target_key = signal(String::new());
+    let inspector_open = signal(false);
     let inspector_signals = BotInspectorSignals::new();
     let create_signals = BotCreateSignals::new();
     let doc_signals = BotDocEditorSignals::new();
@@ -96,6 +117,15 @@ pub fn BotMainRoot() -> impl IntoElement {
         let snap = snapshot.get();
         let theme = SpaceTheme::from_snapshot(&snap);
         let b = bridge_render.clone();
+
+        // Reset transient composer overlays when switching Bot or Group conversations.
+        let scope_key = target_scope_key(&snap.target);
+        if last_target_key.with_untracked(|k| k != &scope_key) {
+            last_target_key.set(scope_key);
+            reply_quote.set(None);
+            quick_menu_open.set(false);
+        }
+
         let show_inspector = inspector_open.get();
 
         // Main center + optional right inspector (sidebar lives in the desktop left sidebar)
@@ -111,6 +141,8 @@ pub fn BotMainRoot() -> impl IntoElement {
                         theme,
                         b.clone(),
                         composer_text,
+                        reply_quote,
+                        quick_menu_open,
                         inspector_open,
                         inspector_signals.tab,
                         avatar_clock,
@@ -144,7 +176,9 @@ pub fn BotMainRoot() -> impl IntoElement {
                         theme,
                         b.clone(),
                         composer_text,
+                        reply_quote,
                         inspector_open,
+                        inspector_signals.tab,
                     ));
                     if show_inspector {
                         workspace_row = workspace_row.child(render_room_inspector(
