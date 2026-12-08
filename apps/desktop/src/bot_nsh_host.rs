@@ -1,0 +1,1542 @@
+//! Embedded Native Shell (`nsh`) host for the desktop Bot Space.
+//!
+//! Mounts [`vibex_bot_ui::BotSpaceRoot`] inside a [`nsh_platform_gpui::AppView`]
+//! GPUI entity, streams immutable [`BotSpaceSnapshot`] updates whenever desktop
+//! runtime state changes, and dispatches [`BotSpaceCommand`] messages back into
+//! [`VibexWorkbench`] controller methods.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use futures_util::StreamExt as _;
+use gpui::{
+    AnyElement, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
+    IntoElement as _, ParentElement as _, Styled as _, Task, Window, div, px,
+};
+use gpui_component::ActiveTheme as _;
+use vibex_bot_ui::{
+    BotDocEditorSnapshot, BotDocTarget, BotFilePreviewSnapshot, BotIdleCandidate, BotProjectChoice,
+    BotRoutinePreset, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceRoot,
+    BotSpaceSnapshot, BotSpaceViewTarget, BotWorkspaceFileItem,
+};
+use vibex_core::{
+    BotAvatar, BotAvatarKind, BotExecutionPolicy, BotId, BotMemoryScope, CreateBotRequest,
+    CreateBotRoomRequest, CreateBotRoutineRequest, ProjectId, SaveBotMemoryRequest,
+    ScheduledTaskBotRoutineMode, ScheduledTaskPrecheckKind, SendBotMessageRequest, TimelinePayload,
+    UpdateBotRequest, UpdateBotRoomRequest,
+};
+
+use crate::bot_memory_doc::{
+    BotMemoryDocTarget, resolve_bot_memory_doc_path, write_bot_memory_doc_file,
+};
+use crate::locale::{ResolvedLocale, current_locale, text, text_filled};
+
+use super::bot_wiring::BotSpaceTarget;
+use super::{TITLE_BAR_HEIGHT, VibexWorkbench, unix_timestamp_ms};
+
+const MAX_PREVIEW_BYTES: usize = 64 * 1024;
+
+/// Active full-canvas NSH sub-view layered over the Bot Space center stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum BotNshSubView {
+    CreateBot,
+    MemoryDoc(BotDocEditorSnapshot),
+}
+
+/// Live embedded `nsh_platform_gpui::AppView` state owned by `BotShellState`.
+pub(super) struct BotNshHostState {
+    pub view: Entity<nsh_platform_gpui::AppView>,
+    pub bridge: Arc<BotSpaceBridge>,
+    pub _command_task: Task<()>,
+    pub last_dark: bool,
+    pub last_snapshot: Option<BotSpaceSnapshot>,
+    pub revision: u64,
+}
+
+impl VibexWorkbench {
+    /// Renders the entire desktop Bot Space inside an embedded Native Shell
+    /// (`nsh`) [`nsh_platform_gpui::AppView`] below the desktop title bar.
+    pub(super) fn render_bot_nsh_space_shell(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // Keep the active Direct Bot preview aligned with the loaded session timeline.
+        if let Some(BotSpaceTarget::Bot(bot_id)) = self.bot_shell.space_target.clone() {
+            let home_sid = self
+                .bot_shell
+                .bots
+                .iter()
+                .find(|b| b.id == bot_id)
+                .and_then(|b| b.home_session_id.as_ref());
+            if home_sid.is_some() && self.view_session_id.as_ref() == home_sid {
+                for item in self.timeline.items.iter().rev() {
+                    match &item.payload {
+                        TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
+                            self.bot_shell
+                                .bot_previews
+                                .insert(bot_id.clone(), msg.text.trim().to_string());
+                            break;
+                        }
+                        TimelinePayload::UserMessage(msg) if !msg.text.trim().is_empty() => {
+                            self.bot_shell
+                                .bot_previews
+                                .insert(bot_id.clone(), msg.text.trim().to_string());
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // Auto-populate the NSH workspace file browser when a Bot's home_dir arrives.
+            if let Some(home_dir) = self
+                .bot_shell
+                .selected_memory
+                .as_ref()
+                .filter(|m| m.bot_id == bot_id)
+                .map(|m| m.home_dir.clone())
+                .filter(|dir| !dir.trim().is_empty())
+            {
+                let needs_scan = self.bot_shell.nsh_workspace_bot_id.as_ref() != Some(&bot_id)
+                    || self.bot_shell.nsh_workspace_dir.is_empty();
+                if needs_scan {
+                    self.bot_shell.nsh_workspace_bot_id = Some(bot_id);
+                    self.bot_shell.nsh_workspace_dir = home_dir.clone();
+                    self.bot_shell.nsh_workspace_files = list_nsh_workspace_dir(&home_dir);
+                    self.bot_shell.nsh_file_preview = None;
+                }
+            }
+        }
+
+        let is_dark = cx.theme().is_dark();
+        let snapshot = self.build_bot_space_snapshot(cx);
+
+        if self.bot_shell.nsh_host.is_none() {
+            let mut initial = snapshot.clone();
+            initial.revision = 1;
+            let (bridge, mut command_rx) = BotSpaceBridge::new(initial);
+
+            let appearance = if is_dark {
+                nsh_platform_gpui::Appearance::Dark
+            } else {
+                nsh_platform_gpui::Appearance::Light
+            };
+            let options = nsh_platform_gpui::AppOptions {
+                inline_root: true,
+                app_id: "ai.vibex.bot-space".to_owned(),
+                appearance,
+                context: nsh_core::element::EngineContext::default().with(bridge.clone()),
+                ..Default::default()
+            };
+
+            let view = cx.new(|cx| {
+                let view = nsh_platform_gpui::AppView::new(options, window, cx);
+                let mut root =
+                    nsh_platform_gpui::Root::of::<BotSpaceRoot>().app_id("ai.vibex.bot-space");
+                if let Ok(tokens) = nsh_base::tokens_of(None) {
+                    root = root.tokens(tokens);
+                }
+                view.load(nsh_platform_gpui::App::Rust(root));
+                view
+            });
+
+            let command_task = cx.spawn(async move |this, cx| {
+                while let Some(cmd) = command_rx.next().await {
+                    let alive = this.update(cx, |this, cx| {
+                        this.handle_bot_nsh_command(cmd, cx);
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            self.bot_shell.nsh_host = Some(BotNshHostState {
+                view,
+                bridge,
+                _command_task: command_task,
+                last_dark: is_dark,
+                last_snapshot: Some(snapshot),
+                revision: 1,
+            });
+        } else if let Some(host) = self.bot_shell.nsh_host.as_mut() {
+            if host.last_dark != is_dark {
+                host.last_dark = is_dark;
+                let appearance = if is_dark {
+                    nsh_platform_gpui::Appearance::Dark
+                } else {
+                    nsh_platform_gpui::Appearance::Light
+                };
+                host.view.update(cx, |v, cx| {
+                    v.set_appearance(appearance, cx);
+                });
+            }
+
+            if host.last_snapshot.as_ref() != Some(&snapshot) {
+                host.last_snapshot = Some(snapshot.clone());
+                host.revision = host.revision.saturating_add(1);
+                let mut next_snap = snapshot;
+                next_snap.revision = host.revision;
+                host.bridge.push_snapshot(next_snap);
+            }
+        }
+
+        let view = self
+            .bot_shell
+            .nsh_host
+            .as_ref()
+            .expect("nsh_host initialized")
+            .view
+            .clone();
+
+        div()
+            .id("bot-nsh-space-shell")
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .pt(px(TITLE_BAR_HEIGHT))
+            .bg(cx.theme().background)
+            .child(view)
+            .into_any_element()
+    }
+
+    fn build_bot_space_snapshot(&self, cx: &Context<Self>) -> BotSpaceSnapshot {
+        let locale = match current_locale() {
+            ResolvedLocale::ZhCn => BotSpaceLocale::ZhCn,
+            ResolvedLocale::ZhTw => BotSpaceLocale::ZhTw,
+            _ => BotSpaceLocale::En,
+        };
+        let dark_mode = cx.theme().is_dark();
+        let host_label = self.bot_host_label();
+        let host_offline = self.bot_host_is_offline();
+        let all_paused = !self.bot_shell.bots.is_empty()
+            && self
+                .bot_shell
+                .bots
+                .iter()
+                .filter(|b| b.archived_at_ms.is_none())
+                .all(|b| b.paused);
+
+        let mut pinned_keys: Vec<String> = self.bot_shell.pinned_keys.iter().cloned().collect();
+        pinned_keys.sort();
+
+        let (target, doc_editor) = match self.bot_shell.nsh_subview.as_ref() {
+            Some(BotNshSubView::CreateBot) => (BotSpaceViewTarget::CreateBot, None),
+            Some(BotNshSubView::MemoryDoc(editor)) => {
+                (BotSpaceViewTarget::MemoryDoc, Some(editor.clone()))
+            }
+            None => {
+                let t = match self.bot_shell.space_target.as_ref() {
+                    Some(BotSpaceTarget::Bot(id)) => BotSpaceViewTarget::Bot(id.clone()),
+                    Some(BotSpaceTarget::Room(id)) => BotSpaceViewTarget::Room(id.clone()),
+                    Some(BotSpaceTarget::NewGroup) => BotSpaceViewTarget::NewGroup,
+                    None => BotSpaceViewTarget::None,
+                };
+                (t, None)
+            }
+        };
+
+        let active_bot_id = match &self.bot_shell.space_target {
+            Some(BotSpaceTarget::Bot(id)) => Some(id.clone()),
+            _ => self.bot_shell.selected_bot_id.clone(),
+        };
+
+        let active_bot = active_bot_id
+            .as_ref()
+            .and_then(|id| self.bot_shell.bots.iter().find(|b| &b.id == id));
+
+        let direct_timeline = if let Some(bot) = active_bot {
+            if bot.home_session_id.is_some()
+                && self.view_session_id.as_ref() == bot.home_session_id.as_ref()
+            {
+                self.timeline.items.clone()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        let direct_offers = active_bot
+            .map(|bot| self.build_inline_offer_cards(bot))
+            .unwrap_or_default();
+
+        let direct_memory = self
+            .bot_shell
+            .selected_memory
+            .as_ref()
+            .filter(|m| active_bot_id.as_ref() == Some(&m.bot_id))
+            .cloned();
+
+        let direct_routines =
+            if active_bot_id.is_some() && self.bot_shell.selected_bot_id == active_bot_id {
+                self.bot_shell.selected_routines.clone()
+            } else {
+                Vec::new()
+            };
+
+        let direct_dream_report = self
+            .bot_shell
+            .selected_dream_report
+            .as_ref()
+            .filter(|r| active_bot_id.as_ref() == Some(&r.bot_id))
+            .cloned();
+
+        let projects = self
+            .projects_for_bot_ui()
+            .into_iter()
+            .map(|p| BotProjectChoice {
+                id: p.id,
+                name: p.name,
+                root_path: p.root_path,
+            })
+            .collect();
+
+        let idle_bots = self
+            .collect_active_idle_bots()
+            .into_iter()
+            .map(|entry| BotIdleCandidate {
+                bot_id: entry.bot_id,
+                name: entry.name,
+                idle_days: entry.idle_days,
+            })
+            .collect();
+
+        BotSpaceSnapshot {
+            revision: 0,
+            locale,
+            dark_mode,
+            host_label,
+            host_offline,
+            all_paused,
+            is_sending: self.bot_shell.is_sending,
+            action_error: self.bot_shell.action_error.clone(),
+            copy_notice: self.bot_shell.copy_notice.clone(),
+            export_notice: self.bot_shell.export_notice.clone(),
+            statuses: self.bot_shell.statuses.clone(),
+            rooms: self.bot_shell.bot_rooms.clone(),
+            pinned_keys,
+            bot_previews: self.bot_shell.bot_previews.clone(),
+            room_previews: self.bot_shell.room_previews.clone(),
+            target,
+            direct_timeline,
+            direct_offers,
+            direct_memory,
+            direct_routines,
+            direct_dream_report,
+            workspace_dir: self.bot_shell.nsh_workspace_dir.clone(),
+            workspace_files: self.bot_shell.nsh_workspace_files.clone(),
+            file_preview: self.bot_shell.nsh_file_preview.clone(),
+            room_messages: self.bot_shell.selected_room_messages.clone(),
+            projects,
+            idle_bots,
+            doc_editor,
+        }
+    }
+
+    fn handle_bot_nsh_command(&mut self, cmd: BotSpaceCommand, cx: &mut Context<Self>) {
+        match cmd {
+            BotSpaceCommand::SelectBot(bot_id) => {
+                self.bot_shell.nsh_subview = None;
+                self.bot_shell.nsh_file_preview = None;
+                self.select_bot_space_bot(bot_id, cx);
+            }
+            BotSpaceCommand::SelectRoom(room_id) => {
+                self.bot_shell.nsh_subview = None;
+                self.bot_shell.nsh_file_preview = None;
+                self.select_bot_space_room(room_id, cx);
+            }
+            BotSpaceCommand::OpenNewGroup => {
+                self.bot_shell.nsh_subview = None;
+                self.bot_shell.nsh_file_preview = None;
+                self.bot_shell.action_error = None;
+                self.bot_shell.space_target = Some(BotSpaceTarget::NewGroup);
+                cx.notify();
+            }
+            BotSpaceCommand::OpenCreateBot => {
+                self.bot_shell.action_error = None;
+                self.bot_shell.nsh_subview = Some(BotNshSubView::CreateBot);
+                cx.notify();
+            }
+            BotSpaceCommand::CloseSubView => {
+                self.bot_shell.nsh_subview = None;
+                self.bot_shell.action_error = None;
+                if matches!(
+                    self.bot_shell.space_target,
+                    None | Some(BotSpaceTarget::NewGroup)
+                ) {
+                    if let Some(bot_id) = self
+                        .bot_shell
+                        .selected_bot_id
+                        .clone()
+                        .filter(|id| self.bot_shell.statuses.iter().any(|s| &s.bot.id == id))
+                        .or_else(|| self.bot_shell.statuses.first().map(|s| s.bot.id.clone()))
+                    {
+                        self.select_bot_space_bot(bot_id, cx);
+                        return;
+                    }
+                    self.bot_shell.space_target = None;
+                }
+                cx.notify();
+            }
+            BotSpaceCommand::TogglePin(key) => {
+                self.toggle_bot_space_pin(key, cx);
+            }
+            BotSpaceCommand::OpenWorkerSession(session_id) => {
+                self.bot_shell.nsh_subview = None;
+                self.exit_bot_mode(cx);
+                if self.ui_state.workbench.active_tab != "agent" {
+                    self.ui_state.workbench.active_tab = "agent".to_string();
+                }
+                self.select_session(session_id, cx);
+            }
+            BotSpaceCommand::SendDirectMessage { bot_id, text } => {
+                self.send_direct_bot_nsh_message(bot_id, text, cx);
+            }
+            BotSpaceCommand::StartFreshChat(bot_id) => {
+                self.start_fresh_bot_chat_from_ui(bot_id, cx);
+            }
+            BotSpaceCommand::SendRoomMessage { room_id, text } => {
+                self.send_room_bot_nsh_message(room_id, text, cx);
+            }
+            BotSpaceCommand::CreateBot {
+                name,
+                description,
+                species,
+                tile_color,
+                reply_style,
+                autonomy_preset,
+                delegate_code_work,
+                allowed_project_ids,
+            } => {
+                self.create_bot_from_nsh(
+                    name,
+                    description,
+                    species,
+                    tile_color,
+                    reply_style,
+                    autonomy_preset,
+                    delegate_code_work,
+                    allowed_project_ids,
+                    cx,
+                );
+            }
+            BotSpaceCommand::UpdateBotProfile {
+                bot_id,
+                name,
+                description,
+                species,
+                tile_color,
+                reply_style,
+                autonomy_preset,
+                delegate_code_work,
+            } => {
+                self.update_bot_profile_from_nsh(
+                    bot_id,
+                    name,
+                    description,
+                    species,
+                    tile_color,
+                    reply_style,
+                    autonomy_preset,
+                    delegate_code_work,
+                    cx,
+                );
+            }
+            BotSpaceCommand::SetBotPaused { bot_id, paused } => {
+                self.set_bot_paused_from_ui(bot_id, paused, cx);
+            }
+            BotSpaceCommand::TogglePauseAll => {
+                self.pause_all_bots_from_ui(cx);
+            }
+            BotSpaceCommand::DeleteBot(bot_id) => {
+                self.bot_shell.nsh_subview = None;
+                self.bot_shell.nsh_file_preview = None;
+                self.delete_single_bot_from_ui(bot_id, cx);
+            }
+            BotSpaceCommand::ExportBundle(bot_id) => {
+                self.export_bot_bundle_from_ui(bot_id, cx);
+            }
+            BotSpaceCommand::ResolveSoulDrift { bot_id, resolution } => {
+                self.resolve_bot_soul_drift_from_ui(bot_id, resolution, cx);
+            }
+            BotSpaceCommand::AcceptOffer {
+                bot_id,
+                offer_id,
+                grant_project_id,
+            } => {
+                self.accept_bot_offer_from_ui(bot_id, offer_id, grant_project_id, cx);
+            }
+            BotSpaceCommand::DismissNeedsYou { bot_id, item_id } => {
+                self.dismiss_bot_item_from_ui(bot_id, item_id, cx);
+            }
+            BotSpaceCommand::CreateRoutine {
+                bot_id,
+                title,
+                prompt,
+                preset,
+            } => {
+                self.create_bot_routine_from_nsh(bot_id, title, prompt, preset, cx);
+            }
+            BotSpaceCommand::SetRoutinePaused {
+                bot_id,
+                task_id,
+                paused,
+            } => {
+                self.set_bot_routine_paused_from_ui(bot_id, task_id, paused, cx);
+            }
+            BotSpaceCommand::DeleteRoutine { bot_id, task_id } => {
+                self.delete_bot_routine_from_ui(bot_id, task_id, cx);
+            }
+            BotSpaceCommand::SetLookAround { bot_id, enabled } => {
+                self.toggle_bot_look_around_from_ui(bot_id, enabled, cx);
+            }
+            BotSpaceCommand::OpenGlobalMemory(bot_id) => {
+                self.open_nsh_doc_editor(bot_id, BotDocTarget::GlobalMemory, None, cx);
+            }
+            BotSpaceCommand::OpenSoulDoc(bot_id) => {
+                self.open_nsh_doc_editor(bot_id, BotDocTarget::Soul, None, cx);
+            }
+            BotSpaceCommand::OpenTopicMemory {
+                bot_id,
+                slug,
+                title,
+            } => {
+                self.open_nsh_doc_editor(bot_id, BotDocTarget::Topic { slug }, Some(title), cx);
+            }
+            BotSpaceCommand::NewTopicNote(bot_id) => {
+                self.open_nsh_doc_editor(bot_id, BotDocTarget::NewTopic, None, cx);
+            }
+            BotSpaceCommand::SaveDocEditor {
+                bot_id,
+                target,
+                title,
+                content,
+            } => {
+                self.save_nsh_doc_editor(bot_id, target, title, content, cx);
+            }
+            BotSpaceCommand::CloseDocEditor => {
+                self.bot_shell.nsh_subview = None;
+                cx.notify();
+            }
+            BotSpaceCommand::RunDream { bot_id, dry_run } => {
+                self.run_bot_dream_from_ui(bot_id, !dry_run, cx);
+            }
+            BotSpaceCommand::ToggleProjectAccess {
+                bot_id,
+                project_id,
+                grant,
+            } => {
+                self.set_bot_project_access_from_nsh(bot_id, project_id, grant, cx);
+            }
+            BotSpaceCommand::BrowseWorkspaceDir { bot_id, path } => {
+                self.browse_nsh_workspace_dir(bot_id, path, cx);
+            }
+            BotSpaceCommand::PreviewWorkspaceFile { bot_id, path } => {
+                self.preview_nsh_workspace_file(bot_id, path, cx);
+            }
+            BotSpaceCommand::CloseFilePreview => {
+                self.bot_shell.nsh_file_preview = None;
+                cx.notify();
+            }
+            BotSpaceCommand::CreateRoom {
+                title,
+                member_bot_ids,
+                lead_bot_id,
+            } => {
+                self.create_bot_room_from_nsh(title, member_bot_ids, lead_bot_id, cx);
+            }
+            BotSpaceCommand::UpdateRoom {
+                room_id,
+                title,
+                lead_bot_id,
+                sticky_bot_id: _,
+                member_bot_ids,
+            } => {
+                self.update_bot_room_from_nsh(room_id, title, lead_bot_id, member_bot_ids, cx);
+            }
+            BotSpaceCommand::DeleteRoom(room_id) => {
+                self.delete_bot_room_from_ui(room_id, cx);
+            }
+            BotSpaceCommand::ArchiveIdleBots(bot_ids) => {
+                self.delete_idle_bots_from_ui(bot_ids, cx);
+            }
+            BotSpaceCommand::CopyText(value) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(value));
+                self.bot_shell.copy_notice =
+                    Some(text("Copied.", "已复制。", "已複製。").to_string());
+                cx.notify();
+            }
+            BotSpaceCommand::ClearNotice => {
+                self.bot_shell.action_error = None;
+                self.bot_shell.copy_notice = None;
+                self.bot_shell.export_notice = None;
+                cx.notify();
+            }
+        }
+    }
+
+    fn send_direct_bot_nsh_message(
+        &mut self,
+        bot_id: BotId,
+        text_msg: String,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = text_msg.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.bot_shell
+            .bot_previews
+            .insert(bot_id.clone(), trimmed.clone());
+
+        let home_session_id = self
+            .bot_shell
+            .bots
+            .iter()
+            .find(|b| b.id == bot_id)
+            .and_then(|b| b.home_session_id.clone());
+
+        if let Some(sid) = home_session_id.as_ref()
+            && self.try_dispatch_bot_composer_message(sid, &trimmed, &[], None, cx)
+        {
+            cx.notify();
+            return;
+        }
+
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bot_shell.is_sending = true;
+        self.bot_shell.action_error = None;
+        cx.notify();
+
+        let request = SendBotMessageRequest {
+            bot_id: bot_id.clone(),
+            session_id: home_session_id,
+            text: trimmed,
+            attachments: Vec::new(),
+            sender_label: Some("Owner (Desktop)".to_string()),
+            desired_runtime: None,
+        };
+        let runner =
+            gpui_tokio::Tokio::spawn(
+                cx,
+                async move { backend.bot().send_bot_message(request).await },
+            );
+        self.bot_shell.send_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                this.bot_shell.is_sending = false;
+                match result {
+                    Ok(Ok(items)) => {
+                        this.refresh_bots_snapshot(cx);
+                        this.refresh_bot_detail(bot_id, cx);
+                        if let Some(sid) = items.first().map(|item| item.session_id.clone())
+                            && this.view_session_id.as_ref() != Some(&sid)
+                        {
+                            this.select_session(sid, cx);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn send_room_bot_nsh_message(
+        &mut self,
+        room_id: String,
+        text_msg: String,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = text_msg.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bot_shell.is_sending = true;
+        self.bot_shell.action_error = None;
+        self.bot_shell
+            .room_previews
+            .insert(room_id.clone(), trimmed.clone());
+        cx.notify();
+
+        let rid = room_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .route_bot_room_message(room_id, "Owner (Desktop)".to_string(), trimmed, Vec::new())
+                .await
+        });
+        self.bot_shell.send_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                this.bot_shell.is_sending = false;
+                match result {
+                    Ok(Ok(_)) => {
+                        this.refresh_bots_snapshot(cx);
+                        this.refresh_bot_room_messages(rid, cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_bot_from_nsh(
+        &mut self,
+        name: String,
+        description: String,
+        species: vibex_core::BotMascotSpecies,
+        tile_color: vibex_core::BotAvatarColor,
+        reply_style: vibex_core::BotReplyStyle,
+        autonomy_preset: vibex_core::BotAutonomyPreset,
+        delegate_code_work: bool,
+        allowed_project_ids: Vec<ProjectId>,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed_name = name.trim().to_string();
+        if trimmed_name.is_empty() {
+            self.bot_shell.action_error = Some(
+                text(
+                    "Bot name cannot be empty.",
+                    "Bot 名称不能为空。",
+                    "Bot 名稱不能為空。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let execution_policy = if delegate_code_work {
+            BotExecutionPolicy::DelegateCodeWork
+        } else if let Some(project_id) = allowed_project_ids.first().cloned() {
+            BotExecutionPolicy::DirectInWorkspace { project_id }
+        } else {
+            self.bot_shell.action_error = Some(
+                text(
+                    "Select at least one project for direct workspace mode.",
+                    "直接工作区模式至少需要选择一个项目。",
+                    "直接工作區模式至少需要選擇一個專案。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        let Some(backend) = self.backend.clone() else {
+            self.bot_shell.action_error = Some(
+                text(
+                    "Runtime backend is not ready.",
+                    "运行时后端尚未就绪。",
+                    "執行階段後端尚未就緒。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+
+        let trimmed_desc = description.trim().to_string();
+        let request = CreateBotRequest {
+            name: trimmed_name,
+            description: (!trimmed_desc.is_empty()).then_some(trimmed_desc),
+            template_id: None,
+            avatar: Some(BotAvatar {
+                kind: BotAvatarKind::Mascot { species },
+                outfit: None,
+                tile_color,
+                revision: 1,
+            }),
+            reply_style: Some(reply_style),
+            soul: None,
+            default_runtime: None,
+            autonomy_preset: Some(autonomy_preset),
+            execution_policy: Some(execution_policy),
+            allowed_project_ids: allowed_project_ids.clone(),
+            skill_project_ids: allowed_project_ids,
+            memory_config: None,
+            look_around: None,
+        };
+        self.bot_shell.action_error = None;
+        cx.notify();
+
+        let runner =
+            gpui_tokio::Tokio::spawn(cx, async move { backend.bot().create_bot(request).await });
+        self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(Ok(bot)) => {
+                    this.bot_shell.nsh_subview = None;
+                    this.bot_shell.nsh_file_preview = None;
+                    this.bot_shell.selected_bot_id = Some(bot.id.clone());
+                    this.bot_shell.space_target = Some(BotSpaceTarget::Bot(bot.id.clone()));
+                    this.refresh_bots_snapshot(cx);
+                    this.load_agent_overview(cx);
+                    if let Some(session_id) = bot.home_session_id.clone() {
+                        this.select_session(session_id, cx);
+                    }
+                    this.refresh_bot_detail(bot.id, cx);
+                    cx.notify();
+                }
+                Ok(Err(err)) => {
+                    this.bot_shell.action_error = Some(err.message);
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.bot_shell.action_error = Some(err.to_string());
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_bot_profile_from_nsh(
+        &mut self,
+        bot_id: BotId,
+        name: String,
+        description: String,
+        species: vibex_core::BotMascotSpecies,
+        tile_color: vibex_core::BotAvatarColor,
+        reply_style: vibex_core::BotReplyStyle,
+        autonomy_preset: vibex_core::BotAutonomyPreset,
+        delegate_code_work: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let trimmed_name = name.trim().to_string();
+        if trimmed_name.is_empty() {
+            self.bot_shell.action_error = Some(
+                text(
+                    "Bot name cannot be empty.",
+                    "Bot 名称不能为空。",
+                    "Bot 名稱不能為空。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let fallback_project_id = self.projects_for_bot_ui().first().map(|p| p.id.clone());
+        let current_bot = self.bot_shell.bots.iter().find(|b| b.id == bot_id).cloned();
+        let outfit = current_bot.as_ref().and_then(|b| b.avatar.outfit);
+        let revision = current_bot
+            .as_ref()
+            .map(|b| b.avatar.revision.saturating_add(1))
+            .unwrap_or(1);
+        let avatar = BotAvatar {
+            kind: BotAvatarKind::Mascot { species },
+            outfit,
+            tile_color,
+            revision,
+        };
+        let execution_policy = if delegate_code_work {
+            Some(BotExecutionPolicy::DelegateCodeWork)
+        } else {
+            current_bot
+                .as_ref()
+                .and_then(|b| b.allowed_project_ids.first().cloned())
+                .or(fallback_project_id)
+                .map(|project_id| BotExecutionPolicy::DirectInWorkspace { project_id })
+        };
+
+        let bid = bot_id.clone();
+        let request = UpdateBotRequest {
+            bot_id: bot_id.clone(),
+            name: Some(trimmed_name),
+            description: Some(description.trim().to_string()),
+            avatar: Some(avatar),
+            reply_style: Some(reply_style),
+            soul: None,
+            default_runtime: None,
+            autonomy_preset: Some(autonomy_preset),
+            execution_policy,
+            allowed_project_ids: None,
+            skill_project_ids: None,
+            memory_config: None,
+            look_around: None,
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.bot().update_bot(bot_id, request).await
+        });
+        self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(_)) => {
+                        this.bot_shell.copy_notice = Some(
+                            text("Profile saved.", "已保存设置。", "已儲存設定。").to_string(),
+                        );
+                        this.refresh_bots_snapshot(cx);
+                        this.refresh_bot_detail(bid, cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn create_bot_routine_from_nsh(
+        &mut self,
+        bot_id: BotId,
+        title: String,
+        prompt: String,
+        preset: BotRoutinePreset,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let title = title.trim().to_string();
+        let prompt = prompt.trim().to_string();
+        if title.is_empty() || prompt.is_empty() {
+            self.bot_shell.action_error = Some(
+                text(
+                    "Enter both a routine title and instructions.",
+                    "请填写例行任务标题与执行说明。",
+                    "請填寫例行任務標題與執行說明。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let request = CreateBotRoutineRequest {
+            bot_id: bot_id.clone(),
+            title,
+            prompt,
+            schedule: preset.to_schedule(unix_timestamp_ms()),
+            mode: ScheduledTaskBotRoutineMode::HomeSession,
+            precheck: ScheduledTaskPrecheckKind::None,
+        };
+        self.bot_shell.action_error = None;
+        cx.notify();
+
+        let bid = bot_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.bot().create_bot_routine(request).await
+        });
+        self.bot_shell.routine_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(_)) => {
+                        this.bot_shell.copy_notice = Some(
+                            text("Routine created.", "已创建例行任务。", "已建立例行任務。")
+                                .to_string(),
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                this.refresh_bot_detail(bid, cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn open_nsh_doc_editor(
+        &mut self,
+        bot_id: BotId,
+        target: BotDocTarget,
+        title_override: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let bot = self.bot_shell.bots.iter().find(|b| b.id == bot_id);
+        let bot_name = bot
+            .map(|b| b.name.clone())
+            .unwrap_or_else(|| "Bot".to_string());
+        let mem = self
+            .bot_shell
+            .selected_memory
+            .as_ref()
+            .filter(|m| m.bot_id == bot_id);
+
+        let (title, content, max_lines, max_bytes) = match &target {
+            BotDocTarget::GlobalMemory => (
+                "MEMORY.md".to_string(),
+                mem.map(|m| m.global_markdown.clone()).unwrap_or_default(),
+                mem.map(|m| m.global_max_lines).unwrap_or(200),
+                mem.map(|m| m.global_max_bytes).unwrap_or(16 * 1024),
+            ),
+            BotDocTarget::Soul => (
+                "SOUL.md".to_string(),
+                bot.map(|b| b.soul.clone()).unwrap_or_default(),
+                400,
+                32 * 1024,
+            ),
+            BotDocTarget::Topic { slug } => {
+                let title = title_override.unwrap_or_else(|| format!("{slug}.md"));
+                let content = mem
+                    .and_then(|m| {
+                        resolve_bot_memory_doc_path(
+                            &m.home_dir,
+                            &BotMemoryDocTarget::Topic {
+                                slug: slug.clone(),
+                                title: title.clone(),
+                            },
+                        )
+                    })
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .unwrap_or_default();
+                (title, content, 200, 16 * 1024)
+            }
+            BotDocTarget::NewTopic => (String::new(), String::new(), 200, 16 * 1024),
+        };
+
+        self.bot_shell.nsh_subview = Some(BotNshSubView::MemoryDoc(BotDocEditorSnapshot {
+            bot_id,
+            bot_name,
+            target,
+            title,
+            content,
+            max_lines,
+            max_bytes,
+            saving: false,
+            error: None,
+        }));
+        cx.notify();
+    }
+
+    fn save_nsh_doc_editor(
+        &mut self,
+        bot_id: BotId,
+        target: BotDocTarget,
+        title: String,
+        content: String,
+        cx: &mut Context<Self>,
+    ) {
+        match target.clone() {
+            BotDocTarget::Soul => {
+                let Some(backend) = self.backend.clone() else {
+                    self.set_nsh_doc_error(
+                        text(
+                            "Runtime backend is not ready.",
+                            "运行时后端尚未就绪。",
+                            "執行階段後端尚未就緒。",
+                        )
+                        .to_string(),
+                        cx,
+                    );
+                    return;
+                };
+                if let Some(BotNshSubView::MemoryDoc(doc)) = self.bot_shell.nsh_subview.as_mut() {
+                    doc.saving = true;
+                    doc.error = None;
+                }
+                cx.notify();
+
+                let bid = bot_id.clone();
+                let saved_content = content.clone();
+                let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                    backend
+                        .bot()
+                        .update_bot(
+                            bot_id.clone(),
+                            UpdateBotRequest {
+                                bot_id,
+                                name: None,
+                                description: None,
+                                avatar: None,
+                                reply_style: None,
+                                soul: Some(content),
+                                default_runtime: None,
+                                autonomy_preset: None,
+                                execution_policy: None,
+                                allowed_project_ids: None,
+                                skill_project_ids: None,
+                                memory_config: None,
+                                look_around: None,
+                            },
+                        )
+                        .await
+                });
+                self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
+                    let result = runner.await;
+                    let _ = this.update(cx, |this, cx| match result {
+                        Ok(Ok(_)) => {
+                            if let Some(BotNshSubView::MemoryDoc(doc)) =
+                                this.bot_shell.nsh_subview.as_mut()
+                            {
+                                doc.saving = false;
+                                doc.content = saved_content;
+                                doc.error = None;
+                            }
+                            this.bot_shell.copy_notice =
+                                Some(text("Saved.", "已保存。", "已儲存。").to_string());
+                            this.refresh_bots_snapshot(cx);
+                            this.refresh_bot_detail(bid, cx);
+                            cx.notify();
+                        }
+                        Ok(Err(err)) => {
+                            this.set_nsh_doc_error(err.message, cx);
+                        }
+                        Err(err) => {
+                            this.set_nsh_doc_error(err.to_string(), cx);
+                        }
+                    });
+                }));
+            }
+            BotDocTarget::GlobalMemory | BotDocTarget::Topic { .. } => {
+                let Some(home_dir) = self
+                    .bot_shell
+                    .selected_memory
+                    .as_ref()
+                    .filter(|m| m.bot_id == bot_id)
+                    .map(|m| m.home_dir.clone())
+                else {
+                    self.set_nsh_doc_error(
+                        text(
+                            "Unable to resolve local memory file path.",
+                            "无法解析本地记忆文件路径。",
+                            "無法解析本機記憶檔案路徑。",
+                        )
+                        .to_string(),
+                        cx,
+                    );
+                    return;
+                };
+                let doc_target = match &target {
+                    BotDocTarget::GlobalMemory => BotMemoryDocTarget::GlobalMemory,
+                    BotDocTarget::Topic { slug } => BotMemoryDocTarget::Topic {
+                        slug: slug.clone(),
+                        title: title.clone(),
+                    },
+                    _ => unreachable!(),
+                };
+                let Some(path) = resolve_bot_memory_doc_path(&home_dir, &doc_target) else {
+                    self.set_nsh_doc_error(
+                        text(
+                            "Unable to resolve local memory file path.",
+                            "无法解析本地记忆文件路径。",
+                            "無法解析本機記憶檔案路徑。",
+                        )
+                        .to_string(),
+                        cx,
+                    );
+                    return;
+                };
+                match write_bot_memory_doc_file(&path, &content) {
+                    Ok(redacted_count) => {
+                        let written = std::fs::read_to_string(&path).unwrap_or(content);
+                        if let Some(BotNshSubView::MemoryDoc(doc)) =
+                            self.bot_shell.nsh_subview.as_mut()
+                        {
+                            doc.saving = false;
+                            doc.content = written;
+                            doc.error = None;
+                        }
+                        self.bot_shell.copy_notice = Some(if redacted_count > 0 {
+                            text_filled(
+                                "Saved ({count} secret(s) scrubbed).",
+                                "已保存（已脱敏 {count} 处密钥）。",
+                                "已儲存（已脫敏 {count} 處金鑰）。",
+                                &[("count", redacted_count.to_string())],
+                            )
+                        } else {
+                            text("Saved.", "已保存。", "已儲存。").to_string()
+                        });
+                        self.refresh_bot_detail(bot_id, cx);
+                        if !self.bot_shell.nsh_workspace_dir.is_empty() {
+                            self.bot_shell.nsh_workspace_files =
+                                list_nsh_workspace_dir(&self.bot_shell.nsh_workspace_dir);
+                        }
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        self.set_nsh_doc_error(err, cx);
+                    }
+                }
+            }
+            BotDocTarget::NewTopic => {
+                let trimmed = content.trim().to_string();
+                if trimmed.is_empty() {
+                    self.set_nsh_doc_error(
+                        text(
+                            "Memory note cannot be empty.",
+                            "记忆内容不能为空。",
+                            "記憶內容不能為空。",
+                        )
+                        .to_string(),
+                        cx,
+                    );
+                    return;
+                }
+                let Some(backend) = self.backend.clone() else {
+                    self.set_nsh_doc_error(
+                        text(
+                            "Runtime backend is not ready.",
+                            "运行时后端尚未就绪。",
+                            "執行階段後端尚未就緒。",
+                        )
+                        .to_string(),
+                        cx,
+                    );
+                    return;
+                };
+                if let Some(BotNshSubView::MemoryDoc(doc)) = self.bot_shell.nsh_subview.as_mut() {
+                    doc.saving = true;
+                    doc.error = None;
+                }
+                cx.notify();
+
+                let topic_name = {
+                    let t = title.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                };
+                let scope = if topic_name.is_some() {
+                    BotMemoryScope::Topic
+                } else {
+                    BotMemoryScope::Global
+                };
+                let request = SaveBotMemoryRequest {
+                    bot_id: bot_id.clone(),
+                    scope,
+                    topic: topic_name,
+                    note: trimmed,
+                };
+                let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                    backend.bot().save_memory(request).await
+                });
+                self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
+                    let result = runner.await;
+                    let _ = this.update(cx, |this, cx| match result {
+                        Ok(Ok(_)) => {
+                            this.bot_shell.nsh_subview = None;
+                            this.bot_shell.copy_notice =
+                                Some(text("Saved.", "已保存。", "已儲存。").to_string());
+                            this.refresh_bot_detail(bot_id, cx);
+                            cx.notify();
+                        }
+                        Ok(Err(err)) => {
+                            this.set_nsh_doc_error(err.message, cx);
+                        }
+                        Err(err) => {
+                            this.set_nsh_doc_error(err.to_string(), cx);
+                        }
+                    });
+                }));
+            }
+        }
+    }
+
+    fn set_nsh_doc_error(&mut self, message: String, cx: &mut Context<Self>) {
+        if let Some(BotNshSubView::MemoryDoc(doc)) = self.bot_shell.nsh_subview.as_mut() {
+            doc.saving = false;
+            doc.error = Some(message);
+        } else {
+            self.bot_shell.action_error = Some(message);
+        }
+        cx.notify();
+    }
+
+    fn set_bot_project_access_from_nsh(
+        &mut self,
+        bot_id: BotId,
+        project_id: ProjectId,
+        grant: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(bot) = self.bot_shell.bots.iter().find(|b| b.id == bot_id) else {
+            return;
+        };
+        let mut allowed = bot.allowed_project_ids.clone();
+        if grant {
+            if !allowed.contains(&project_id) {
+                allowed.push(project_id);
+            }
+        } else {
+            allowed.retain(|p| p != &project_id);
+        }
+        let bid = bot_id.clone();
+        let request = UpdateBotRequest {
+            bot_id: bot_id.clone(),
+            name: None,
+            description: None,
+            avatar: None,
+            reply_style: None,
+            soul: None,
+            default_runtime: None,
+            autonomy_preset: None,
+            execution_policy: None,
+            allowed_project_ids: Some(allowed),
+            skill_project_ids: None,
+            memory_config: None,
+            look_around: None,
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.bot().update_bot(bot_id, request).await
+        });
+        self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(Err(err)) = result {
+                    this.bot_shell.action_error = Some(err.message);
+                }
+                this.refresh_bots_snapshot(cx);
+                this.refresh_bot_detail(bid, cx);
+            });
+        }));
+    }
+
+    fn browse_nsh_workspace_dir(&mut self, bot_id: BotId, path: String, cx: &mut Context<Self>) {
+        let Some(home_dir) = self
+            .bot_shell
+            .selected_memory
+            .as_ref()
+            .filter(|m| m.bot_id == bot_id)
+            .map(|m| m.home_dir.clone())
+        else {
+            return;
+        };
+        let target_dir = if path.trim().is_empty() {
+            PathBuf::from(&home_dir)
+        } else {
+            match confine_path_to_home(&home_dir, &path) {
+                Some(p) if p.is_dir() => p,
+                _ => PathBuf::from(&home_dir),
+            }
+        };
+        let dir_str = target_dir.to_string_lossy().to_string();
+        self.bot_shell.nsh_workspace_bot_id = Some(bot_id);
+        self.bot_shell.nsh_workspace_dir = dir_str.clone();
+        self.bot_shell.nsh_workspace_files = list_nsh_workspace_dir(&dir_str);
+        self.bot_shell.nsh_file_preview = None;
+        cx.notify();
+    }
+
+    fn preview_nsh_workspace_file(&mut self, bot_id: BotId, path: String, cx: &mut Context<Self>) {
+        let Some(home_dir) = self
+            .bot_shell
+            .selected_memory
+            .as_ref()
+            .filter(|m| m.bot_id == bot_id)
+            .map(|m| m.home_dir.clone())
+        else {
+            return;
+        };
+        let Some(resolved) = confine_path_to_home(&home_dir, &path) else {
+            return;
+        };
+        if !resolved.is_file() {
+            return;
+        }
+        let name = resolved
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.clone());
+        match std::fs::read(&resolved) {
+            Ok(bytes) => {
+                let truncated = bytes.len() > MAX_PREVIEW_BYTES;
+                let slice = if truncated {
+                    &bytes[..MAX_PREVIEW_BYTES]
+                } else {
+                    &bytes[..]
+                };
+                let content = String::from_utf8_lossy(slice).to_string();
+                self.bot_shell.nsh_file_preview = Some(BotFilePreviewSnapshot {
+                    name,
+                    path: resolved.to_string_lossy().to_string(),
+                    content,
+                    truncated,
+                });
+                cx.notify();
+            }
+            Err(err) => {
+                self.bot_shell.action_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn create_bot_room_from_nsh(
+        &mut self,
+        raw_title: String,
+        member_bot_ids: Vec<BotId>,
+        lead_bot_id: Option<BotId>,
+        cx: &mut Context<Self>,
+    ) {
+        if member_bot_ids.is_empty() {
+            self.bot_shell.action_error = Some(
+                text(
+                    "Select at least one Bot.",
+                    "请至少选择一个 Bot。",
+                    "請至少選擇一個 Bot。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let trimmed = raw_title.trim().to_string();
+        let title = if trimmed.is_empty() {
+            let names: Vec<String> = member_bot_ids
+                .iter()
+                .filter_map(|id| {
+                    self.bot_shell
+                        .statuses
+                        .iter()
+                        .find(|s| &s.bot.id == id)
+                        .map(|s| s.bot.name.clone())
+                })
+                .take(3)
+                .collect();
+            if names.is_empty() {
+                text("Bot Group", "Bot 群组", "Bot 群組").to_string()
+            } else {
+                names.join(", ")
+            }
+        } else {
+            trimmed
+        };
+        let lead = lead_bot_id.or_else(|| member_bot_ids.first().cloned());
+        let request = CreateBotRoomRequest {
+            title,
+            member_bot_ids,
+            lead_bot_id: lead,
+            group_id: None,
+        };
+        self.bot_shell.action_error = None;
+        cx.notify();
+
+        let runner =
+            gpui_tokio::Tokio::spawn(
+                cx,
+                async move { backend.bot().create_bot_room(request).await },
+            );
+        self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(Ok(room)) => {
+                    this.refresh_bots_snapshot(cx);
+                    this.select_bot_space_room(room.id, cx);
+                }
+                Ok(Err(err)) => {
+                    this.bot_shell.action_error = Some(err.message);
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.bot_shell.action_error = Some(err.to_string());
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn update_bot_room_from_nsh(
+        &mut self,
+        room_id: String,
+        title: Option<String>,
+        lead_bot_id: Option<BotId>,
+        member_bot_ids: Option<Vec<BotId>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let cleaned_title = title.and_then(|t| {
+            let s = t.trim().to_string();
+            (!s.is_empty()).then_some(s)
+        });
+        let request = UpdateBotRoomRequest {
+            room_id,
+            title: cleaned_title,
+            member_bot_ids,
+            lead_bot_id,
+        };
+        let runner =
+            gpui_tokio::Tokio::spawn(
+                cx,
+                async move { backend.bot().update_bot_room(request).await },
+            );
+        self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(Err(err)) = result {
+                    this.bot_shell.action_error = Some(err.message);
+                }
+                this.refresh_bots_snapshot(cx);
+                cx.notify();
+            });
+        }));
+    }
+}
+
+fn confine_path_to_home(home_dir: &str, candidate: &str) -> Option<PathBuf> {
+    let root = std::fs::canonicalize(Path::new(home_dir)).ok()?;
+    let target = std::fs::canonicalize(Path::new(candidate)).ok()?;
+    if target.starts_with(&root) {
+        Some(target)
+    } else {
+        None
+    }
+}
+
+fn list_nsh_workspace_dir(dir: &str) -> Vec<BotWorkspaceFileItem> {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".DS_Store" {
+            continue;
+        }
+        let path = entry.path();
+        let meta = entry.metadata().ok();
+        let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+        let size_bytes = if is_dir {
+            0
+        } else {
+            meta.as_ref().map(|m| m.len()).unwrap_or(0)
+        };
+        items.push(BotWorkspaceFileItem {
+            name,
+            path: path.to_string_lossy().to_string(),
+            is_dir,
+            size_bytes,
+        });
+    }
+    items.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    items
+}

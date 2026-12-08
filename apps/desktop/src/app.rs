@@ -18,6 +18,8 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 #[path = "bot_wiring.rs"]
 mod bot_wiring;
+#[path = "bot_nsh_host.rs"]
+mod bot_nsh_host;
 #[path = "inline_tokens.rs"]
 mod inline_tokens;
 #[path = "message_schedule.rs"]
@@ -118488,27 +118490,28 @@ impl Render for VibexWorkbench {
                     this.bot_shell.memory_doc = None;
                     cx.notify();
                     cx.stop_propagation();
+                } else if this.bot_shell.nsh_file_preview.is_some()
+                    && event.keystroke.key == "escape"
+                {
+                    this.bot_shell.nsh_file_preview = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                } else if this.bot_shell.nsh_subview.is_some() && event.keystroke.key == "escape" {
+                    this.bot_shell.nsh_subview = None;
+                    cx.notify();
+                    cx.stop_propagation();
                 } else if this.bot_shell.idle_review_open && event.keystroke.key == "escape" {
                     this.bot_shell.idle_review_open = false;
                     cx.notify();
                     cx.stop_propagation();
-                } else if this.bot_shell.new_group_draft.is_some()
+                } else if this.bot_shell.space_target == Some(bot_wiring::BotSpaceTarget::NewGroup)
                     && event.keystroke.key == "escape"
                 {
-                    this.bot_shell.new_group_draft = None;
                     this.bot_shell.space_target = this
                         .bot_shell
                         .statuses
                         .first()
-                        .map(|s| crate::bot_space_sidebar::BotSpaceTarget::Bot(s.bot.id.clone()));
-                    cx.notify();
-                    cx.stop_propagation();
-                } else if (this.bot_shell.delete_confirm_bot_id.is_some()
-                    || this.bot_shell.delete_confirm_room_id.is_some())
-                    && event.keystroke.key == "escape"
-                {
-                    this.bot_shell.delete_confirm_bot_id = None;
-                    this.bot_shell.delete_confirm_room_id = None;
+                        .map(|s| bot_wiring::BotSpaceTarget::Bot(s.bot.id.clone()));
                     cx.notify();
                     cx.stop_propagation();
                 } else if this.bot_shell.active_btw.is_some() && event.keystroke.key == "escape" {

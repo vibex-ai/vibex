@@ -1,0 +1,385 @@
+//! Typed bidirectional bridge between the GPUI desktop host and the embedded
+//! Native Shell (`nsh`) Bot Space root component.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use vibex_core::{
+    BotAutonomyPreset, BotAvatarColor, BotDreamReport, BotId, BotItemId, BotMascotSpecies,
+    BotMemorySnapshot, BotOfferCard, BotReplyStyle, BotRoomMessage, BotRoomRecord,
+    BotSoulDriftResolution, BotStatusSnapshot, ProjectId, ScheduledTask,
+    ScheduledTaskDailySchedule, ScheduledTaskId, ScheduledTaskIntervalSchedule,
+    ScheduledTaskOneShotSchedule, ScheduledTaskSchedule, TimelineItem, VibexSessionId,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BotSpaceLocale {
+    #[default]
+    En,
+    ZhCn,
+    ZhTw,
+}
+
+impl BotSpaceLocale {
+    pub fn tr<'a>(self, en: &'a str, zh_cn: &'a str, zh_tw: &'a str) -> &'a str {
+        match self {
+            Self::En => en,
+            Self::ZhCn => zh_cn,
+            Self::ZhTw => zh_tw,
+        }
+    }
+}
+
+/// Active view target in the Bot Space center stage.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum BotSpaceViewTarget {
+    #[default]
+    None,
+    Bot(BotId),
+    Room(String),
+    NewGroup,
+    CreateBot,
+    MemoryDoc,
+}
+
+/// Preset schedules for quick Routine creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BotRoutinePreset {
+    EveryHour,
+    Every6Hours,
+    #[default]
+    DailyMorning,
+    DailyEvening,
+    OnceInOneHour,
+}
+
+impl BotRoutinePreset {
+    pub const ALL: [Self; 5] = [
+        Self::EveryHour,
+        Self::Every6Hours,
+        Self::DailyMorning,
+        Self::DailyEvening,
+        Self::OnceInOneHour,
+    ];
+
+    pub fn label(self, locale: BotSpaceLocale) -> &'static str {
+        match self {
+            Self::EveryHour => locale.tr("Hourly", "每小时", "每小時"),
+            Self::Every6Hours => locale.tr("Every 6h", "每 6 小时", "每 6 小時"),
+            Self::DailyMorning => locale.tr("Daily 09:00", "每天 09:00", "每天 09:00"),
+            Self::DailyEvening => locale.tr("Daily 18:00", "每天 18:00", "每天 18:00"),
+            Self::OnceInOneHour => locale.tr("In 1 hour", "1 小时后", "1 小時後"),
+        }
+    }
+
+    pub fn to_schedule(self, now_ms: i64) -> ScheduledTaskSchedule {
+        match self {
+            Self::EveryHour => ScheduledTaskSchedule::Interval(ScheduledTaskIntervalSchedule {
+                every_seconds: 3600,
+                start_at_ms: now_ms,
+                end_at_ms: None,
+            }),
+            Self::Every6Hours => ScheduledTaskSchedule::Interval(ScheduledTaskIntervalSchedule {
+                every_seconds: 6 * 3600,
+                start_at_ms: now_ms,
+                end_at_ms: None,
+            }),
+            Self::DailyMorning => ScheduledTaskSchedule::Daily(ScheduledTaskDailySchedule {
+                local_time_minutes: 9 * 60,
+                timezone: "UTC".to_string(),
+                start_at_ms: now_ms,
+                end_at_ms: None,
+            }),
+            Self::DailyEvening => ScheduledTaskSchedule::Daily(ScheduledTaskDailySchedule {
+                local_time_minutes: 18 * 60,
+                timezone: "UTC".to_string(),
+                start_at_ms: now_ms,
+                end_at_ms: None,
+            }),
+            Self::OnceInOneHour => ScheduledTaskSchedule::OneShot(ScheduledTaskOneShotSchedule {
+                run_at_ms: now_ms + 3_600_000,
+            }),
+        }
+    }
+}
+
+/// Which Bot document is open in the full-canvas NSH editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotDocTarget {
+    GlobalMemory,
+    Soul,
+    Topic { slug: String },
+    NewTopic,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotDocEditorSnapshot {
+    pub bot_id: BotId,
+    pub bot_name: String,
+    pub target: BotDocTarget,
+    pub title: String,
+    pub content: String,
+    pub max_lines: usize,
+    pub max_bytes: usize,
+    pub saving: bool,
+    pub error: Option<String>,
+}
+
+/// Real user project (excluding internal Bot home workspaces).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotProjectChoice {
+    pub id: ProjectId,
+    pub name: String,
+    pub root_path: String,
+}
+
+/// One entry in the Bot's Computer workspace file browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotWorkspaceFileItem {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+}
+
+/// Inline file preview snapshot in the Bot's Computer tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotFilePreviewSnapshot {
+    pub name: String,
+    pub path: String,
+    pub content: String,
+    pub truncated: bool,
+}
+
+/// Idle Bot candidate for cleanup review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotIdleCandidate {
+    pub bot_id: BotId,
+    pub name: String,
+    pub idle_days: u64,
+}
+
+/// Immutable state snapshot pushed from GPUI (`VibexWorkbench`) to NSH (`BotSpaceRoot`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BotSpaceSnapshot {
+    pub revision: u64,
+    pub locale: BotSpaceLocale,
+    pub dark_mode: bool,
+    pub host_label: String,
+    pub host_offline: bool,
+    pub all_paused: bool,
+    pub is_sending: bool,
+    pub action_error: Option<String>,
+    pub copy_notice: Option<String>,
+    pub export_notice: Option<String>,
+
+    pub statuses: Vec<BotStatusSnapshot>,
+    pub rooms: Vec<BotRoomRecord>,
+    pub pinned_keys: Vec<String>,
+    pub bot_previews: HashMap<BotId, String>,
+    pub room_previews: HashMap<String, String>,
+
+    pub target: BotSpaceViewTarget,
+
+    pub direct_timeline: Vec<TimelineItem>,
+    pub direct_offers: Vec<BotOfferCard>,
+    pub direct_memory: Option<BotMemorySnapshot>,
+    pub direct_routines: Vec<ScheduledTask>,
+    pub direct_dream_report: Option<BotDreamReport>,
+
+    pub workspace_dir: String,
+    pub workspace_files: Vec<BotWorkspaceFileItem>,
+    pub file_preview: Option<BotFilePreviewSnapshot>,
+
+    pub room_messages: Vec<BotRoomMessage>,
+
+    pub projects: Vec<BotProjectChoice>,
+    pub idle_bots: Vec<BotIdleCandidate>,
+    pub doc_editor: Option<BotDocEditorSnapshot>,
+}
+
+/// Commands emitted from NSH (`BotSpaceRoot`) to the GPUI host (`VibexWorkbench`).
+#[derive(Debug, Clone)]
+pub enum BotSpaceCommand {
+    SelectBot(BotId),
+    SelectRoom(String),
+    OpenNewGroup,
+    OpenCreateBot,
+    CloseSubView,
+    TogglePin(String),
+    OpenWorkerSession(VibexSessionId),
+
+    SendDirectMessage {
+        bot_id: BotId,
+        text: String,
+    },
+    StartFreshChat(BotId),
+    SendRoomMessage {
+        room_id: String,
+        text: String,
+    },
+
+    CreateBot {
+        name: String,
+        description: String,
+        species: BotMascotSpecies,
+        tile_color: BotAvatarColor,
+        reply_style: BotReplyStyle,
+        autonomy_preset: BotAutonomyPreset,
+        delegate_code_work: bool,
+        allowed_project_ids: Vec<ProjectId>,
+    },
+    UpdateBotProfile {
+        bot_id: BotId,
+        name: String,
+        description: String,
+        species: BotMascotSpecies,
+        tile_color: BotAvatarColor,
+        reply_style: BotReplyStyle,
+        autonomy_preset: BotAutonomyPreset,
+        delegate_code_work: bool,
+    },
+    SetBotPaused {
+        bot_id: BotId,
+        paused: bool,
+    },
+    TogglePauseAll,
+    DeleteBot(BotId),
+    ExportBundle(BotId),
+    ResolveSoulDrift {
+        bot_id: BotId,
+        resolution: BotSoulDriftResolution,
+    },
+    AcceptOffer {
+        bot_id: BotId,
+        offer_id: String,
+        grant_project_id: Option<ProjectId>,
+    },
+    DismissNeedsYou {
+        bot_id: BotId,
+        item_id: BotItemId,
+    },
+
+    CreateRoutine {
+        bot_id: BotId,
+        title: String,
+        prompt: String,
+        preset: BotRoutinePreset,
+    },
+    SetRoutinePaused {
+        bot_id: BotId,
+        task_id: ScheduledTaskId,
+        paused: bool,
+    },
+    DeleteRoutine {
+        bot_id: BotId,
+        task_id: ScheduledTaskId,
+    },
+    SetLookAround {
+        bot_id: BotId,
+        enabled: bool,
+    },
+
+    OpenGlobalMemory(BotId),
+    OpenSoulDoc(BotId),
+    OpenTopicMemory {
+        bot_id: BotId,
+        slug: String,
+        title: String,
+    },
+    NewTopicNote(BotId),
+    SaveDocEditor {
+        bot_id: BotId,
+        target: BotDocTarget,
+        title: String,
+        content: String,
+    },
+    CloseDocEditor,
+    RunDream {
+        bot_id: BotId,
+        dry_run: bool,
+    },
+
+    ToggleProjectAccess {
+        bot_id: BotId,
+        project_id: ProjectId,
+        grant: bool,
+    },
+    BrowseWorkspaceDir {
+        bot_id: BotId,
+        path: String,
+    },
+    PreviewWorkspaceFile {
+        bot_id: BotId,
+        path: String,
+    },
+    CloseFilePreview,
+
+    CreateRoom {
+        title: String,
+        member_bot_ids: Vec<BotId>,
+        lead_bot_id: Option<BotId>,
+    },
+    UpdateRoom {
+        room_id: String,
+        title: Option<String>,
+        lead_bot_id: Option<BotId>,
+        sticky_bot_id: Option<Option<BotId>>,
+        member_bot_ids: Option<Vec<BotId>>,
+    },
+    DeleteRoom(String),
+
+    ArchiveIdleBots(Vec<BotId>),
+    CopyText(String),
+    ClearNotice,
+}
+
+/// Shared handle placed into `nsh_engine::EngineContext` so `BotSpaceRoot` can
+/// stream live snapshots from the GPUI host and dispatch typed commands back.
+pub struct BotSpaceBridge {
+    latest: Mutex<BotSpaceSnapshot>,
+    snapshot_tx: UnboundedSender<BotSpaceSnapshot>,
+    snapshot_rx: Mutex<Option<UnboundedReceiver<BotSpaceSnapshot>>>,
+    command_tx: UnboundedSender<BotSpaceCommand>,
+}
+
+impl BotSpaceBridge {
+    /// Creates a new bridge and returns `(bridge_for_nsh, command_rx_for_gpui)`.
+    pub fn new(initial: BotSpaceSnapshot) -> (Arc<Self>, UnboundedReceiver<BotSpaceCommand>) {
+        let (snapshot_tx, snapshot_rx) = mpsc::unbounded();
+        let (command_tx, command_rx) = mpsc::unbounded();
+        let bridge = Arc::new(Self {
+            latest: Mutex::new(initial),
+            snapshot_tx,
+            snapshot_rx: Mutex::new(Some(snapshot_rx)),
+            command_tx,
+        });
+        (bridge, command_rx)
+    }
+
+    /// Called by the GPUI host whenever Bot Space state changes.
+    pub fn push_snapshot(&self, snapshot: BotSpaceSnapshot) {
+        if let Ok(mut guard) = self.latest.lock() {
+            *guard = snapshot.clone();
+        }
+        let _ = self.snapshot_tx.unbounded_send(snapshot);
+    }
+
+    /// Returns the most recent snapshot for immediate first-frame mount.
+    pub fn latest_snapshot(&self) -> BotSpaceSnapshot {
+        self.latest.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Takes the snapshot receiver once when the NSH root mounts.
+    pub fn take_snapshot_rx(&self) -> Option<UnboundedReceiver<BotSpaceSnapshot>> {
+        self.snapshot_rx.lock().ok().and_then(|mut g| g.take())
+    }
+
+    /// Called by NSH components to send a command back to the GPUI host.
+    pub fn send(&self, cmd: BotSpaceCommand) {
+        let _ = self.command_tx.unbounded_send(cmd);
+    }
+}

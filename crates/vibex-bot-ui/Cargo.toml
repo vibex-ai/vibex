@@ -1,0 +1,18 @@
+[package]
+name = "vibex-bot-ui"
+version = "0.1.14"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native Shell (nsh) UI layer for the Vibex Bot workspace."
+
+[dependencies]
+chrono = "0.4.45"
+futures-channel.workspace = true
+futures-util = { workspace = true, features = ["std"] }
+nsh-base.workspace = true
+nsh-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+vibex-core = { path = "../core" }

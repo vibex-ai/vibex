@@ -1,0 +1,144 @@
+//! Crisp monochrome SVG icons for the NSH Bot Space (rendered natively via `svg`).
+
+use nsh_core::element::ImageSrc;
+
+fn make(body: &str) -> ImageSrc {
+    let markup = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">{body}</svg>"#
+    );
+    ImageSrc::svg_markup(&markup)
+}
+
+pub fn search() -> ImageSrc {
+    make(r#"<circle cx="11" cy="11" r="7.5"/><path d="m20 20-3.8-3.8"/>"#)
+}
+
+pub fn plus() -> ImageSrc {
+    make(r#"<path d="M12 5v14"/><path d="M5 12h14"/>"#)
+}
+
+pub fn users() -> ImageSrc {
+    make(
+        r#"<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>"#,
+    )
+}
+
+pub fn star(filled: bool) -> ImageSrc {
+    if filled {
+        ImageSrc::svg_markup(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>"#,
+        )
+    } else {
+        make(
+            r#"<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>"#,
+        )
+    }
+}
+
+pub fn panel_right() -> ImageSrc {
+    make(r#"<rect width="18" height="18" x="3" y="3" rx="3"/><path d="M15 3v18"/>"#)
+}
+
+pub fn arrow_up() -> ImageSrc {
+    make(r#"<path d="M12 19V5"/><path d="m6 11 6-6 6 6"/>"#)
+}
+
+pub fn copy() -> ImageSrc {
+    make(
+        r#"<rect width="13" height="13" x="9" y="9" rx="2.5"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>"#,
+    )
+}
+
+pub fn check() -> ImageSrc {
+    make(r#"<path d="M20 6 9 17l-5-5"/>"#)
+}
+
+pub fn x_mark() -> ImageSrc {
+    make(r#"<path d="M18 6 6 18"/><path d="m6 6 12 12"/>"#)
+}
+
+pub fn play() -> ImageSrc {
+    make(r#"<polygon points="6 4 20 12 6 20 6 4"/>"#)
+}
+
+pub fn pause() -> ImageSrc {
+    make(
+        r#"<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>"#,
+    )
+}
+
+pub fn trash() -> ImageSrc {
+    make(
+        r#"<path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>"#,
+    )
+}
+
+pub fn clock() -> ImageSrc {
+    make(r#"<circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/>"#)
+}
+
+pub fn sparkles() -> ImageSrc {
+    make(
+        r#"<path d="M12 3 13.8 8.2 19 10 13.8 11.8 12 17 10.2 11.8 5 10 10.2 8.2 12 3Z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15Z"/>"#,
+    )
+}
+
+pub fn book_open() -> ImageSrc {
+    make(
+        r#"<path d="M2 4h6a4 4 0 0 1 4 4v13a3 3 0 0 0-3-3H2z"/><path d="M22 4h-6a4 4 0 0 0-4 4v13a3 3 0 0 1 3-3h7z"/>"#,
+    )
+}
+
+pub fn file_text() -> ImageSrc {
+    make(
+        r#"<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v5h5"/><path d="M9 13h6"/><path d="M9 17h4"/>"#,
+    )
+}
+
+pub fn folder() -> ImageSrc {
+    make(
+        r#"<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>"#,
+    )
+}
+
+pub fn laptop() -> ImageSrc {
+    make(r#"<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/>"#)
+}
+
+pub fn terminal() -> ImageSrc {
+    make(r#"<polyline points="5 8 10 13 5 18"/><line x1="12" x2="19" y1="18" y2="18"/>"#)
+}
+
+pub fn message_circle() -> ImageSrc {
+    make(r#"<path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/>"#)
+}
+
+pub fn share_export() -> ImageSrc {
+    make(
+        r#"<path d="M12 3v12"/><path d="m7 8 5-5 5 5"/><path d="M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/>"#,
+    )
+}
+
+pub fn chevron_right() -> ImageSrc {
+    make(r#"<path d="m9 18 6-6-6-6"/>"#)
+}
+
+pub fn chevron_left() -> ImageSrc {
+    make(r#"<path d="m15 18-6-6 6-6"/>"#)
+}
+
+pub fn edit_pencil() -> ImageSrc {
+    make(r#"<path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/>"#)
+}
+
+pub fn alert_triangle() -> ImageSrc {
+    make(
+        r#"<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/>"#,
+    )
+}
+
+pub fn eye() -> ImageSrc {
+    make(
+        r#"<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>"#,
+    )
+}
