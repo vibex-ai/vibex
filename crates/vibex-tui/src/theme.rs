@@ -529,6 +529,10 @@ pub struct SyntaxPalette {
     pub attribute: Option<Color>,
     /// `title`: a symbol definition or a heading inside code.
     pub title: Option<Color>,
+    /// `link_text`: primary interactive link / entity reference accent.
+    pub link_text: Option<Color>,
+    /// `constant`: theme-specific warm / constant accent.
+    pub constant: Option<Color>,
 }
 
 impl SyntaxPalette {
@@ -558,6 +562,8 @@ impl SyntaxPalette {
             code: lookup("text.code.span"),
             attribute: lookup("attribute"),
             title: lookup("title"),
+            link_text: lookup("link_text"),
+            constant: lookup("constant"),
         }
     }
 }

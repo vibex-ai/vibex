@@ -76157,6 +76157,13 @@ impl VibexWorkbench {
                     vibex_ui::inline_token::InlineTokenKind::File
                 };
                 let chip_color = inline_tokens::inline_token_color(chip_kind, cx);
+                let chip_bg = inline_tokens::inline_token_opaque_chip_bg(chip_color, 0.14, cx);
+                let chip_hover_bg =
+                    inline_tokens::inline_token_opaque_chip_bg(chip_color, 0.22, cx);
+                let chip_border =
+                    inline_tokens::inline_token_opaque_chip_bg(chip_color, 0.34, cx);
+                let chip_hover_border =
+                    inline_tokens::inline_token_opaque_chip_bg(chip_color, 0.55, cx);
                 let preview_attachment = attachment.clone();
                 let tab_attachment = attachment.clone();
                 let tab_path = (!is_image)
@@ -76179,9 +76186,9 @@ impl VibexWorkbench {
                     h_flex()
                         .id(format!("inline-composer-attachment-{attachment_id}"))
                         .absolute()
-                        .left(bounds.origin.x)
+                        .left(bounds.origin.x - px(1.0))
                         .top(bounds.origin.y)
-                        .w(px(token_width))
+                        .w(px(token_width + 2.0))
                         .h(bounds.size.height)
                         .min_w_0()
                         .items_center()
@@ -76189,8 +76196,8 @@ impl VibexWorkbench {
                         .overflow_hidden()
                         .rounded(px(6.0))
                         .border_1()
-                        .border_color(chip_color.opacity(0.26))
-                        .bg(chip_color.opacity(0.11))
+                        .border_color(chip_border)
+                        .bg(chip_bg)
                         .px(px(7.0))
                         .text_sm()
                         .font_weight(FontWeight(500.0))
@@ -76199,8 +76206,8 @@ impl VibexWorkbench {
                         .aria_label(action_label)
                         .hover(move |style| {
                             style
-                                .bg(chip_color.opacity(0.18))
-                                .border_color(chip_color.opacity(0.45))
+                                .bg(chip_hover_bg)
+                                .border_color(chip_hover_border)
                                 .text_color(chip_color)
                         })
                         .child(inline_tokens::inline_token_icon(

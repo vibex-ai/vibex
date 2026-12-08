@@ -36,25 +36,65 @@ use crate::locale::{ResolvedLocale, text_for};
 const PLUGIN_NAME: &str = "vibex-inline-token";
 
 /// Invoked when the user clicks an inline token inside a rendered message.
-pub(super) type InlineTokenActivate =
-    Arc<dyn Fn(InlineToken, &mut Window, &mut App) + Send + Sync>;
+pub(super) type InlineTokenActivate = Arc<dyn Fn(InlineToken, &mut Window, &mut App) + Send + Sync>;
 
 /// Invoked when the user clicks an inline attachment link (`vibex-attachment:N`).
-pub(super) type InlineAttachmentActivate =
-    Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>;
+pub(super) type InlineAttachmentActivate = Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>;
 
-/// Distinct semantic foreground color for each inline token category.
+fn syntax_color(style: Option<gpui_component::highlighter::ThemeStyle>) -> Option<Hsla> {
+    style.and_then(|entry| gpui::HighlightStyle::from(entry).color)
+}
+
+fn is_chromatic(color: Hsla) -> bool {
+    color.s >= 0.08
+}
+
+/// Distinct semantic foreground color for each inline token category, derived
+/// from the user's active theme palette so icons and labels change harmoniously
+/// whenever the theme switches (built-in or custom).
 pub(super) fn inline_token_color(kind: InlineTokenKind, cx: &App) -> Hsla {
     let theme = cx.theme();
+    let syntax = &theme.highlight_theme.style.syntax;
     match kind {
-        InlineTokenKind::Agent | InlineTokenKind::Bot => theme.blue,
-        InlineTokenKind::Session | InlineTokenKind::Skill => theme.magenta,
-        InlineTokenKind::File => theme.cyan,
-        InlineTokenKind::Image => theme.green,
-        InlineTokenKind::Paste => theme.yellow,
+        InlineTokenKind::Agent | InlineTokenKind::Bot => {
+            let link = syntax_color(syntax.link_text);
+            let image = syntax_color(syntax.string);
+            let keyword = syntax_color(syntax.keyword).filter(|c| is_chromatic(*c));
+            let function = syntax_color(syntax.function).filter(|c| is_chromatic(*c));
+            match link {
+                Some(color) if Some(color) != image => color,
+                _ => keyword.or(function).or(link).unwrap_or(theme.blue),
+            }
+        }
+        InlineTokenKind::Session | InlineTokenKind::Skill => syntax_color(syntax.type_)
+            .or_else(|| syntax_color(syntax.constructor))
+            .unwrap_or(theme.magenta),
+        InlineTokenKind::File => syntax_color(syntax.attribute)
+            .or_else(|| syntax_color(syntax.link_uri))
+            .unwrap_or(theme.cyan),
+        InlineTokenKind::Image => syntax_color(syntax.string)
+            .or_else(|| syntax_color(syntax.string_escape))
+            .unwrap_or(theme.green),
+        InlineTokenKind::Paste => syntax_color(syntax.constant)
+            .or_else(|| syntax_color(syntax.number))
+            .unwrap_or(theme.warning),
         InlineTokenKind::Command => theme.warning,
-        InlineTokenKind::UiSurface | InlineTokenKind::Task => theme.info,
+        InlineTokenKind::UiSurface | InlineTokenKind::Task => syntax_color(syntax.function)
+            .or_else(|| syntax_color(syntax.keyword).filter(|c| is_chromatic(*c)))
+            .unwrap_or(theme.info),
     }
+}
+
+/// Fully opaque (`alpha == 1.0`) tinted chip surface over the active composer
+/// plate.
+///
+/// Composer attachment overlays and atomic tokens are painted directly over the
+/// input's text layout; keeping the composited surface strictly opaque prevents
+/// underlying marker text (such as `attachment_…_vbx`) from bleeding through in
+/// any theme or wallpaper mode.
+pub(super) fn inline_token_opaque_chip_bg(color: Hsla, tint_opacity: f32, cx: &App) -> Hsla {
+    let base = crate::theme::semantic_color("composer-surface", cx.theme().is_dark()).alpha(1.0);
+    base.blend(color.opacity(tint_opacity)).alpha(1.0)
 }
 
 /// Renders the icon paired with an inline token at `size` and tinted with `color`.
@@ -165,14 +205,15 @@ pub(super) fn render_styled_composer_token(
         context.is_selected()
     };
     let bg = if selected {
-        theme.selection
+        let base = crate::theme::semantic_color("composer-surface", theme.is_dark()).alpha(1.0);
+        base.blend(theme.selection).alpha(1.0)
     } else {
-        color.opacity(0.11)
+        inline_token_opaque_chip_bg(color, 0.14, cx)
     };
     let border = if selected {
         theme.selection.alpha(1.0)
     } else {
-        color.opacity(0.24)
+        inline_token_opaque_chip_bg(color, 0.32, cx)
     };
     let text_color = if selected { theme.foreground } else { color };
     let icon_color = if selected { theme.foreground } else { color };
@@ -205,12 +246,7 @@ pub(super) fn render_styled_composer_token(
                     icon_color,
                 )),
         )
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .child(token.label().clone()),
-        )
+        .child(div().min_w_0().truncate().child(token.label().clone()))
         .into_any_element()
 }
 

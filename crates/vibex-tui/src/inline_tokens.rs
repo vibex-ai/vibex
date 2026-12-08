@@ -65,16 +65,45 @@ pub const fn token_kind_label(kind: InlineTokenKind) -> &'static str {
 }
 
 /// Distinct semantic foreground color for each inline token category, derived
-/// from the active [`TuiTheme`] so truecolor / 256 / 16 / NO_COLOR degradation
-/// works automatically.
+/// from the active [`TuiTheme`]'s syntax palette so icons and labels follow the
+/// user's chosen theme while degrading cleanly through truecolor / 256 / 16 /
+/// `NO_COLOR`.
 pub fn token_color(kind: InlineTokenKind, theme: &TuiTheme) -> Color {
     match kind {
-        InlineTokenKind::Agent | InlineTokenKind::Bot => theme.roles.link,
-        InlineTokenKind::Session | InlineTokenKind::Skill => theme.markdown.special,
-        InlineTokenKind::File => theme.markdown.code_path,
-        InlineTokenKind::Image => theme.roles.success,
-        InlineTokenKind::Paste | InlineTokenKind::Command => theme.roles.warning,
-        InlineTokenKind::UiSurface | InlineTokenKind::Task => theme.roles.accent_agent,
+        InlineTokenKind::Agent | InlineTokenKind::Bot => match theme.syntax.link_text {
+            Some(color) if Some(color) != theme.syntax.string => color,
+            link => theme
+                .syntax
+                .keyword
+                .filter(|c| is_chromatic_tui_color(*c))
+                .or_else(|| theme.syntax.function.filter(|c| is_chromatic_tui_color(*c)))
+                .or(link)
+                .unwrap_or(theme.roles.link),
+        },
+        InlineTokenKind::Session | InlineTokenKind::Skill => {
+            theme.syntax.type_name.unwrap_or(theme.markdown.special)
+        }
+        InlineTokenKind::File => theme.syntax.attribute.unwrap_or(theme.markdown.code_path),
+        InlineTokenKind::Image => theme.syntax.string.unwrap_or(theme.roles.success),
+        InlineTokenKind::Paste => theme
+            .syntax
+            .constant
+            .or(theme.syntax.number)
+            .unwrap_or(theme.roles.warning),
+        InlineTokenKind::Command => theme.roles.warning,
+        InlineTokenKind::UiSurface | InlineTokenKind::Task => theme
+            .syntax
+            .function
+            .or_else(|| theme.syntax.keyword.filter(|c| is_chromatic_tui_color(*c)))
+            .unwrap_or(theme.roles.link),
+    }
+}
+
+fn is_chromatic_tui_color(color: Color) -> bool {
+    match color {
+        Color::Rgb(r, g, b) => r.max(g).max(b).saturating_sub(r.min(g).min(b)) >= 18,
+        Color::Reset | Color::Black | Color::White | Color::Gray | Color::DarkGray => false,
+        _ => true,
     }
 }
 
@@ -499,10 +528,39 @@ mod tests {
         assert!(text.contains("▣ Image #1"), "rendered: {text}");
         assert!(text.contains("▤ src/app.rs"), "rendered: {text}");
         assert!(text.contains("◉ 记忆管理员"), "rendered: {text}");
+        let bot_color = token_color(InlineTokenKind::Bot, &theme);
         let has_colored_bold = rendered.lines.iter().flat_map(|l| l.spans.iter()).any(|s| {
-            s.style.fg == Some(theme.roles.link) && s.style.add_modifier.contains(Modifier::BOLD)
+            s.style.fg == Some(bot_color) && s.style.add_modifier.contains(Modifier::BOLD)
         });
         assert!(has_colored_bold);
+    }
+
+    #[test]
+    fn token_colors_adapt_to_selected_theme() {
+        let cap = ColorCapability {
+            mode: ColorMode::TrueColor,
+            glyphs: GlyphMode::Unicode,
+        };
+        let vibex = TuiTheme::resolve(Some("vibex-dark"), GpuiThemeMode::Dark, cap);
+        let rose = TuiTheme::resolve(Some("rose-pine"), GpuiThemeMode::Dark, cap);
+        let gruvbox = TuiTheme::resolve(Some("gruvbox-dark"), GpuiThemeMode::Dark, cap);
+
+        assert_ne!(
+            token_color(InlineTokenKind::Bot, &vibex),
+            token_color(InlineTokenKind::Bot, &rose)
+        );
+        assert_ne!(
+            token_color(InlineTokenKind::Bot, &rose),
+            token_color(InlineTokenKind::Bot, &gruvbox)
+        );
+        assert_ne!(
+            token_color(InlineTokenKind::Image, &vibex),
+            token_color(InlineTokenKind::Image, &gruvbox)
+        );
+        assert_ne!(
+            token_color(InlineTokenKind::Bot, &rose),
+            token_color(InlineTokenKind::Image, &rose)
+        );
     }
 
     #[test]
