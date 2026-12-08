@@ -15226,17 +15226,16 @@ impl VibexWorkbench {
                 }
             },
         ));
-        agent_subscriptions.push(cx.subscribe_in(
+        agent_subscriptions.push(cx.subscribe(
             &management_view,
-            window,
-            |this, _, event: &ManagementEvent, window, cx| match event {
+            |this, _, event: &ManagementEvent, cx| match event {
                 ManagementEvent::AgentRegistryChanged => this.load_agent_overview(cx),
                 ManagementEvent::AgentToolToggled {
                     agent_id,
                     tool,
                     enabled,
                 } => this.set_agent_tool_enabled(agent_id.clone(), *tool, *enabled, cx),
-                ManagementEvent::OpenComputerSettings => this.open_computer_settings(window, cx),
+                ManagementEvent::OpenComputerSettings => {}
                 ManagementEvent::RouteGroupOrderChanged {
                     agent_id,
                     ordered_route_ids,
@@ -15253,8 +15252,17 @@ impl VibexWorkbench {
                 ManagementEvent::RouteGroupRecommendationsDismissed => {
                     if !this.ui_state.route_group_recommendations_dismissed {
                         this.ui_state.route_group_recommendations_dismissed = true;
-                        this.queue_ui_state();
+                        this.flush_ui_state_now();
                     }
+                }
+            },
+        ));
+        agent_subscriptions.push(cx.subscribe_in(
+            &management_view,
+            window,
+            |this, _, event: &ManagementEvent, window, cx| {
+                if matches!(event, ManagementEvent::OpenComputerSettings) {
+                    this.open_computer_settings(window, cx);
                 }
             },
         ));
@@ -15968,6 +15976,12 @@ impl VibexWorkbench {
         }
         if window.has_active_sheet(cx) {
             window.close_sheet(cx);
+        }
+        if let Some(writer) = self.ui_writer.as_mut()
+            && writer.has_pending_write()
+            && let Err(error) = writer.flush()
+        {
+            self.persistence_note = Some(format!("UI state flush failed: {error}"));
         }
         self.settings_open = false;
         self.appearance_subscription = None;
@@ -18124,6 +18138,11 @@ impl VibexWorkbench {
         {
             eprintln!("vibex-fonts: {error}");
         }
+        let early_recommendations_dismissed = self.ui_state.route_group_recommendations_dismissed
+            && !state.route_group_recommendations_dismissed;
+        if early_recommendations_dismissed {
+            state.route_group_recommendations_dismissed = true;
+        }
         self.ui_state = state;
         if !self.onboarding.reentry {
             if !self.ui_state.onboarding.should_show_on_launch() {
@@ -18209,6 +18228,18 @@ impl VibexWorkbench {
         self.code_right_rail.update(cx, |right_rail, cx| {
             right_rail.set_mode(right_rail_mode, cx)
         });
+        let agent_tools = self.ui_state.agent_tools.clone();
+        let route_group_order = self.ui_state.composer.route_group_order.clone();
+        let recommendations_dismissed = self.ui_state.route_group_recommendations_dismissed;
+        let local_ready = self.local_authority().is_some();
+        self.management_view.update(cx, |management, cx| {
+            management.set_agent_tools(agent_tools, local_ready, cx);
+            management.set_route_group_order(route_group_order, cx);
+            management.set_route_group_recommendations_dismissed(recommendations_dismissed, cx);
+        });
+        if early_recommendations_dismissed {
+            self.flush_ui_state_now();
+        }
     }
 
     fn attach_update_status(&mut self, runtime: Arc<DesktopRuntime>, cx: &mut Context<Self>) {
@@ -55706,6 +55737,15 @@ impl VibexWorkbench {
         }
     }
 
+    fn flush_ui_state_now(&mut self) {
+        if let Some(writer) = self.ui_writer.as_mut() {
+            writer.queue(self.ui_state.clone(), unix_timestamp_ms());
+            if let Err(error) = writer.flush() {
+                self.persistence_note = Some(format!("UI state flush failed: {error}"));
+            }
+        }
+    }
+
     fn queue_agent_ui_state(&mut self) {
         self.ui_state.workbench.selected_session_id = self
             .selected_session_id
@@ -59500,6 +59540,15 @@ impl VibexWorkbench {
         });
         self.code_right_rail.update(cx, |right_rail, cx| {
             right_rail.set_mode(right_rail_mode, cx)
+        });
+        let agent_tools = self.ui_state.agent_tools.clone();
+        let route_group_order = self.ui_state.composer.route_group_order.clone();
+        let recommendations_dismissed = self.ui_state.route_group_recommendations_dismissed;
+        let local_ready = self.local_authority().is_some();
+        self.management_view.update(cx, |management, cx| {
+            management.set_agent_tools(agent_tools, local_ready, cx);
+            management.set_route_group_order(route_group_order, cx);
+            management.set_route_group_recommendations_dismissed(recommendations_dismissed, cx);
         });
         let backdrop = self.backdrop();
         theme::apply_appearance(&self.ui_state.appearance, backdrop, Some(window), cx);

@@ -29738,6 +29738,21 @@ impl ManagementCenter {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn route_group_recommendations_dismissed(&self) -> bool {
+        self.route_group_recommendations_dismissed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn route_group_recommendations_open(&self) -> bool {
+        self.route_group_recommendations_open
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dismiss_route_group_recommendations_for_test(&mut self, cx: &mut Context<Self>) {
+        self.close_route_group_recommendations(cx);
+    }
+
     fn set_route_group_recommendations_height(&mut self, height: f32, cx: &mut Context<Self>) {
         let max_height = self
             .route_group_recommendations_body_height

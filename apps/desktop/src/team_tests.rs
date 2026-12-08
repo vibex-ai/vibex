@@ -4471,3 +4471,136 @@ fn remote_enqueue_resolves_runtime_for_unopened_running_session(cx: &mut TestApp
         });
     });
 }
+
+#[gpui::test]
+fn route_group_recommendations_dismissal_persists_across_relaunch(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("tempdir should exist");
+    let ui_state_path = dir.path().join("desktop-ui-state.json");
+
+    let (workbench, cx, _) = fixture(cx, 1);
+    let management_view = cx.update(|_, cx| {
+        workbench.update(cx, |workbench, cx| {
+            // Use a long throttle window and seed an initial write so a subsequent
+            // throttled `queue_ui_state()` call would stay buffered without flushing.
+            workbench.ui_writer = Some(ThrottledUiStateWriter::new(
+                UiStateStore::new(&ui_state_path),
+                60_000,
+            ));
+            workbench.queue_ui_state();
+            assert!(
+                !workbench
+                    .management_view
+                    .read(cx)
+                    .route_group_recommendations_dismissed()
+            );
+            assert!(
+                workbench
+                    .management_view
+                    .read(cx)
+                    .route_group_recommendations_open()
+            );
+            workbench.management_view.clone()
+        })
+    });
+    cx.update(|_, cx| {
+        management_view.update(cx, |management, cx| {
+            management.dismiss_route_group_recommendations_for_test(cx);
+        });
+    });
+
+    // The dismissal must be flushed to disk immediately without waiting for
+    // another UI mutation or window close.
+    assert!(
+        ui_state_path.exists(),
+        "dismissing recommendations must write desktop-ui-state.json"
+    );
+    let persisted = UiStateStore::new(&ui_state_path)
+        .load_read_only()
+        .expect("persisted ui state should load")
+        .state;
+    assert!(
+        persisted.route_group_recommendations_dismissed,
+        "dismissing recommendations must immediately persist to desktop-ui-state.json"
+    );
+
+    // On relaunch, the workbench boots with default UI state (dismissed = false)
+    // and then hydrates asynchronously via `apply_loaded_ui_state`.
+    let (restarted, cx, _) = fixture(cx, 1);
+    cx.update(|_, cx| {
+        restarted.update(cx, |workbench, cx| {
+            assert!(
+                !workbench
+                    .management_view
+                    .read(cx)
+                    .route_group_recommendations_dismissed(),
+                "fresh boot starts with default state before async hydration"
+            );
+            workbench.apply_loaded_ui_state(persisted.clone(), cx);
+            assert!(workbench.ui_state.route_group_recommendations_dismissed);
+            assert!(
+                workbench
+                    .management_view
+                    .read(cx)
+                    .route_group_recommendations_dismissed(),
+                "async UI state hydration must sync dismissed flag into ManagementCenter"
+            );
+            assert!(
+                !workbench
+                    .management_view
+                    .read(cx)
+                    .route_group_recommendations_open(),
+                "relaunch must keep recommendations collapsed once dismissed"
+            );
+        });
+    });
+
+    // If the user dismisses recommendations before async UI state finishes loading
+    // a stale `false` from disk, hydration must preserve `true` and flush it.
+    let early_path = dir.path().join("desktop-ui-state-early.json");
+    let (early_workbench, cx, _) = fixture(cx, 1);
+    let early_management_view = cx.update(|_, cx| early_workbench.read(cx).management_view.clone());
+    cx.update(|_, cx| {
+        early_management_view.update(cx, |management, cx| {
+            management.dismiss_route_group_recommendations_for_test(cx);
+        });
+    });
+    cx.update(|_, cx| {
+        early_workbench.update(cx, |workbench, cx| {
+            assert!(workbench.ui_state.route_group_recommendations_dismissed);
+
+            workbench.ui_writer = Some(ThrottledUiStateWriter::new(
+                UiStateStore::new(&early_path),
+                60_000,
+            ));
+            let stale_loaded = DesktopUiStateV1::default();
+            assert!(!stale_loaded.route_group_recommendations_dismissed);
+            workbench.apply_loaded_ui_state(stale_loaded, cx);
+
+            assert!(workbench.ui_state.route_group_recommendations_dismissed);
+            assert!(
+                workbench
+                    .management_view
+                    .read(cx)
+                    .route_group_recommendations_dismissed()
+            );
+            assert!(
+                !workbench
+                    .management_view
+                    .read(cx)
+                    .route_group_recommendations_open()
+            );
+        });
+    });
+    assert!(
+        early_path.exists(),
+        "an early dismissal before async hydration must write desktop-ui-state.json"
+    );
+    let early_persisted = UiStateStore::new(&early_path)
+        .load_read_only()
+        .expect("early ui state should load")
+        .state;
+    assert!(
+        early_persisted.route_group_recommendations_dismissed,
+        "an early dismissal before async hydration must be flushed once ui_writer attaches"
+    );
+}
