@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use vibex_core::DEFAULT_OPERATOR_PORT;
 
 use super::command::SshCommand;
 use super::launch::{
@@ -21,7 +22,8 @@ const START_DEADLINE: Duration = Duration::from_secs(10);
 const LOCK_STARTUP_GRACE: Duration = Duration::from_secs(3);
 const STOP_DEADLINE: Duration = Duration::from_secs(10);
 const STATUS_POLL: Duration = Duration::from_millis(100);
-const MAX_PORT_ATTEMPTS: u16 = 10;
+pub const DEFAULT_REMOTE_PORT: u16 = 8765;
+pub const MAX_PORT_ATTEMPTS: u16 = 10;
 pub const STATUS_SCHEMA_VERSION: &str = "vibex-server-status.v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -203,7 +205,31 @@ pub fn stop(command: &SshCommand, config: &LaunchConfig) -> Result<StopOutcome, 
     }
 }
 
-/// Picks the first port in `preferred..preferred+10` that `ss` reports free.
+/// Builds up to `attempts` (clamped to `1..=MAX_PORT_ATTEMPTS`) candidate
+/// remote runtime ports starting at `preferred`.
+///
+/// `DEFAULT_OPERATOR_PORT` (8766) is skipped because `vibex-server` shares the
+/// desktop runtime and binds Operator Access there before `RemoteGateway`
+/// binds `VIBEX_BIND_ADDR`: falling back from a busy 8765 onto 8766 passes
+/// preflight while the server is stopped, then self-collides with `AddrInUse`
+/// as soon as Operator Access is enabled.
+pub fn candidate_remote_ports(preferred: u16, attempts: u16) -> Vec<u16> {
+    let limit = usize::from(attempts.clamp(1, MAX_PORT_ATTEMPTS));
+    let mut ports = Vec::with_capacity(limit);
+    let mut port = preferred.max(1);
+    while ports.len() < limit {
+        if port != DEFAULT_OPERATOR_PORT {
+            ports.push(port);
+        }
+        let Some(next) = port.checked_add(1) else {
+            break;
+        };
+        port = next;
+    }
+    ports
+}
+
+/// Picks the first port from [`candidate_remote_ports`] that `ss` reports free.
 /// `unknown` is an error: the caller can still attempt a start and handle the
 /// race through the launcher.
 pub fn select_free_port(
@@ -211,11 +237,7 @@ pub fn select_free_port(
     preferred: u16,
     attempts: u16,
 ) -> Result<u16, SupervisorError> {
-    let attempts = attempts.clamp(1, MAX_PORT_ATTEMPTS);
-    for offset in 0..attempts {
-        let Some(port) = preferred.checked_add(offset) else {
-            break;
-        };
+    for port in candidate_remote_ports(preferred, attempts) {
         let output = run_script(command, PORT_SCRIPT, &[port.to_string()], STATUS_TIMEOUT)?;
         let stdout = output.stdout_lossy();
         if stdout.contains("free") {
@@ -501,23 +523,50 @@ mod tests {
         assert!(!outcome.already_stopped);
     }
 
+    #[test]
+    fn candidate_remote_ports_skips_default_operator_port() {
+        assert_eq!(
+            candidate_remote_ports(DEFAULT_REMOTE_PORT, 3),
+            vec![8765, 8767, 8768]
+        );
+        let full = candidate_remote_ports(DEFAULT_REMOTE_PORT, MAX_PORT_ATTEMPTS);
+        assert_eq!(full.len(), usize::from(MAX_PORT_ATTEMPTS));
+        assert_eq!(full.first(), Some(&8765));
+        assert_eq!(full.last(), Some(&8775));
+        assert!(!full.contains(&DEFAULT_OPERATOR_PORT));
+        assert_eq!(
+            candidate_remote_ports(DEFAULT_OPERATOR_PORT, 2),
+            vec![8767, 8768]
+        );
+        assert_eq!(candidate_remote_ports(u16::MAX, 3), vec![u16::MAX]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn select_free_port_reports_busy_then_free() {
         let dir = tempfile::tempdir().unwrap();
-        let count = dir.path().join("count");
+        let probed = dir.path().join("probed");
         let ssh = fake_ssh(
             dir.path(),
             &format!(
-                "n=$(cat {count} 2>/dev/null || echo 0)\n\
-                 n=$((n+1))\n\
-                 echo $n > {count}\n\
-                 if [ $n -eq 1 ]; then echo busy; else echo free; fi",
-                count = count.display()
+                "cat >/dev/null\n\
+                 printf '%s\\n' \"$*\" >> {probed}\n\
+                 case \"$*\" in\n\
+                   *'8765'*) echo busy ;;\n\
+                   *) echo free ;;\n\
+                 esac",
+                probed = probed.display()
             ),
         );
         let command = SshCommand::new(&ssh);
-        assert_eq!(select_free_port(&command, 8765, 3).unwrap(), 8766);
+        assert_eq!(
+            select_free_port(&command, DEFAULT_REMOTE_PORT, 3).unwrap(),
+            8767
+        );
+        let args_log = std::fs::read_to_string(&probed).unwrap();
+        assert!(args_log.contains("8765"));
+        assert!(args_log.contains("8767"));
+        assert!(!args_log.contains(&DEFAULT_OPERATOR_PORT.to_string()));
     }
 
     #[cfg(unix)]

@@ -109496,18 +109496,32 @@ impl FoundationSettings {
                 };
             let command = SshCommand::for_destination("ssh", &destination, config_path.as_deref())
                 .map_err(|error| format!("{}: {}", error.code, error.message))?;
-            let mut remote_port = 8765u16;
-            let environment = loop {
-                match probe(&command, remote_port, MIN_FREE_KB) {
-                    Ok(environment) => break environment,
-                    Err(error)
-                        if error.code() == "ssh_environment_port_busy" && remote_port < 8775 =>
-                    {
-                        remote_port += 1;
+            let mut remote_port = supervisor::DEFAULT_REMOTE_PORT;
+            let mut last_port_error = None;
+            let mut probed_environment = None;
+            for candidate_port in supervisor::candidate_remote_ports(
+                supervisor::DEFAULT_REMOTE_PORT,
+                supervisor::MAX_PORT_ATTEMPTS,
+            ) {
+                match probe(&command, candidate_port, MIN_FREE_KB) {
+                    Ok(environment) => {
+                        remote_port = candidate_port;
+                        probed_environment = Some(environment);
+                        break;
+                    }
+                    Err(error) if error.code() == "ssh_environment_port_busy" => {
+                        last_port_error = Some(error);
                     }
                     Err(error) => {
                         return Err(format!("{}: {}", error.code(), error.message()));
                     }
+                }
+            }
+            let environment = match probed_environment {
+                Some(environment) => environment,
+                None => {
+                    let error = last_port_error.expect("candidate_remote_ports is non-empty");
+                    return Err(format!("{}: {}", error.code(), error.message()));
                 }
             };
             let local_tunnel_port = select_local_port(0, 1)

@@ -78,8 +78,9 @@ pub use reconnect::{
 };
 pub use service::{ProvisioningService, ProvisioningServiceError, ProvisioningServiceEvent};
 pub use supervisor::{
-    PORT_SCRIPT, ServerStatus, StopOutcome, SupervisorError, ensure_started, ensure_stopped,
-    parse_status, select_free_port, status, stop,
+    DEFAULT_REMOTE_PORT, MAX_PORT_ATTEMPTS, PORT_SCRIPT, ServerStatus, StopOutcome,
+    SupervisorError, candidate_remote_ports, ensure_started, ensure_stopped, parse_status,
+    select_free_port, status, stop,
 };
 pub use tunnel::{
     TunnelBackoff, TunnelError, TunnelProcess, TunnelSpec, TunnelState, TunnelSupervisor,
