@@ -314,29 +314,32 @@ pub fn format_schedule_label(schedule: &ScheduledTaskSchedule, locale: BotSpaceL
                 if h == 1 {
                     locale.tr("Every hour", "每小时", "每小時").to_string()
                 } else {
-                    match locale {
-                        BotSpaceLocale::En => format!("Every {h}h"),
-                        BotSpaceLocale::ZhCn => format!("每 {h} 小时"),
-                        BotSpaceLocale::ZhTw => format!("每 {h} 小時"),
-                    }
+                    locale.tr_fmt(
+                        "Every {hours}h",
+                        "每 {hours} 小时",
+                        "每 {hours} 小時",
+                        &[("hours", h.to_string())],
+                    )
                 }
             } else {
                 let m = (iv.every_seconds / 60).max(1);
-                match locale {
-                    BotSpaceLocale::En => format!("Every {m}m"),
-                    BotSpaceLocale::ZhCn => format!("每 {m} 分钟"),
-                    BotSpaceLocale::ZhTw => format!("每 {m} 分鐘"),
-                }
+                locale.tr_fmt(
+                    "Every {minutes}m",
+                    "每 {minutes} 分钟",
+                    "每 {minutes} 分鐘",
+                    &[("minutes", m.to_string())],
+                )
             }
         }
         ScheduledTaskSchedule::Daily(d) => {
             let h = d.local_time_minutes / 60;
             let m = d.local_time_minutes % 60;
-            match locale {
-                BotSpaceLocale::En => format!("Daily {h:02}:{m:02}"),
-                BotSpaceLocale::ZhCn => format!("每天 {h:02}:{m:02}"),
-                BotSpaceLocale::ZhTw => format!("每天 {h:02}:{m:02}"),
-            }
+            locale.tr_fmt(
+                "Daily {time}",
+                "每天 {time}",
+                "每天 {time}",
+                &[("time", format!("{h:02}:{m:02}"))],
+            )
         }
         ScheduledTaskSchedule::OneShot(_) => {
             locale.tr("One-shot", "单次执行", "單次執行").to_string()

@@ -60,6 +60,8 @@ pub struct SpaceTheme {
     pub danger_fg: Hsla,
     pub bot_bubble_bg: Hsla,
     pub bot_bubble_border: Hsla,
+    pub user_bubble_bg: Hsla,
+    pub user_bubble_fg: Hsla,
     pub scrim: Hsla,
 }
 
@@ -101,6 +103,8 @@ impl SpaceTheme {
             danger_fg: to_hsla(p.danger_fg),
             bot_bubble_bg: to_hsla(p.bot_bubble_bg),
             bot_bubble_border: to_hsla(p.bot_bubble_border),
+            user_bubble_bg: to_hsla(p.user_bubble_bg),
+            user_bubble_fg: to_hsla(p.user_bubble_fg),
             scrim: to_hsla(p.scrim),
         }
     }
@@ -135,6 +139,8 @@ impl SpaceTheme {
                 danger_fg: rgb(0xFFFFFF).into(),
                 bot_bubble_bg: rgb(0x181A20).into(),
                 bot_bubble_border: rgba(0xFFFFFF14).into(),
+                user_bubble_bg: rgb(0x27272A).into(),
+                user_bubble_fg: rgb(0xF5F6F8).into(),
                 scrim: rgba(0x000000A8).into(),
             }
         } else {
@@ -166,6 +172,8 @@ impl SpaceTheme {
                 danger_fg: rgb(0xFFFFFF).into(),
                 bot_bubble_bg: rgb(0xF3F4F7).into(),
                 bot_bubble_border: rgba(0x0F172A0F).into(),
+                user_bubble_bg: rgb(0xF1F2F5).into(),
+                user_bubble_fg: rgb(0x111318).into(),
                 scrim: rgba(0x0F172A66).into(),
             }
         }

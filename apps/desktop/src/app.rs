@@ -38887,10 +38887,11 @@ impl VibexWorkbench {
         events: Vec<TimelineLiveEvent>,
         cx: &mut Context<Self>,
     ) -> RuntimeUiRepaint {
-        let defer_streaming_work = should_defer_timeline_streaming_work(
-            &self.ui_state.workbench.active_tab,
-            self.new_session_open,
-        );
+        let defer_streaming_work = !self.bot_shell.bot_mode
+            && should_defer_timeline_streaming_work(
+                &self.ui_state.workbench.active_tab,
+                self.new_session_open,
+            );
         let mut sidebar_changed = false;
         for event in &events {
             if timeline_live_event_updates_sidebar_timestamp(event)
@@ -38920,12 +38921,22 @@ impl VibexWorkbench {
                 self.note_turn_activity(session_key);
             }
         }
-        let unread_changed = update_unread_agent_completions(
+        // Keep Projects and Bots unread state completely independent: Bot
+        // replies increment Bot/Room unread badges on the `Bots` tab instead of
+        // polluting Projects unread completion dots.
+        let project_events: Vec<TimelineLiveEvent> = events
+            .iter()
+            .filter(|event| !self.is_bot_session(&event.session_id))
+            .cloned()
+            .collect();
+        let project_unread_changed = update_unread_agent_completions(
             &mut self.unread_agent_completion_session_ids,
             &mut self.unread_completion_watermarks,
             self.selected_session_id.as_ref(),
-            &events,
+            &project_events,
         );
+        let bot_unread_changed = self.update_unread_bot_replies(&events);
+        let unread_changed = project_unread_changed || bot_unread_changed;
         // The pending-request index feeds the sidebar rows directly, so it only
         // needs a repaint and an invalidation broadcast, not a projection
         // rebuild.
@@ -38973,7 +38984,7 @@ impl VibexWorkbench {
                     .flat_map(|batch| batch.iter().cloned())
                     .collect::<Vec<_>>(),
             );
-            return timeline_batch_repaint(
+            let mut repaint = timeline_batch_repaint(
                 &self.ui_state.workbench.active_tab,
                 unread_changed,
                 sidebar_changed,
@@ -38981,6 +38992,11 @@ impl VibexWorkbench {
                 false,
                 false,
             );
+            if bot_unread_changed {
+                repaint.dirty = true;
+                repaint.sidebar = true;
+            }
+            return repaint;
         }
         let child_timeline_changed =
             self.apply_child_agent_timeline_events(selected_session_id.as_ref(), &batches, cx);
@@ -39046,14 +39062,25 @@ impl VibexWorkbench {
                 self.refresh_session_view_timeline(&session_id, cx);
             }
         }
-        timeline_batch_repaint(
+        // Embedded NSH Bot Space renders from `VibexWorkbench::render` ->
+        // `ensure_bot_nsh_host`, so streaming timeline updates in Bot mode must
+        // request a shell repaint to push live chunks into the NSH bridge.
+        if self.bot_shell.bot_mode && (timeline_changed || refetch_pending || bot_unread_changed) {
+            return RuntimeUiRepaint::shell();
+        }
+        let mut repaint = timeline_batch_repaint(
             &self.ui_state.workbench.active_tab,
             unread_changed,
             sidebar_changed,
             child_timeline_changed,
             timeline_changed,
             refetch_pending,
-        )
+        );
+        if bot_unread_changed {
+            repaint.dirty = true;
+            repaint.sidebar = true;
+        }
+        repaint
     }
 
     /// Applies one session's live events to the view currently borrowed.
@@ -39305,6 +39332,9 @@ impl VibexWorkbench {
         detail: String,
         autohide: bool,
     ) {
+        if self.is_bot_session(session_id) {
+            return;
+        }
         let agent_label = self.session_agent_label(session_id.as_str());
         self.pending_agent_failure_hints
             .push(agent_failure_hint(session_id.as_str(), &agent_label, detail).autohide(autohide));
@@ -39356,6 +39386,15 @@ impl VibexWorkbench {
         if let Some(watermark) = watermark {
             self.notified_timeline_sequences
                 .insert(session_id.clone(), watermark);
+        }
+        // Bot Space is independent from the Projects workbench: Bot replies
+        // surface via the unread badge on the `Bots` tab rather than Projects
+        // completion/failure hint banners.
+        if VibexSessionId::parse(&session_id)
+            .ok()
+            .is_some_and(|sid| self.is_bot_session(&sid))
+        {
+            return;
         }
         if fresh.is_empty()
             || !self.ui_state.desktop_behavior.notifications_enabled
@@ -69610,6 +69649,9 @@ impl VibexWorkbench {
         let selected = self.selected_session_id.clone();
         let mut changed = false;
         for session in sessions {
+            if self.is_bot_session_record(session) {
+                continue;
+            }
             let Some(completed_at_ms) = session
                 .terminal
                 .as_deref()
@@ -93556,7 +93598,7 @@ impl VibexWorkbench {
         if !repaint.dirty {
             return;
         }
-        if repaint.shell {
+        if repaint.shell || (self.bot_shell.bot_mode && repaint.timeline) {
             cx.notify();
             return;
         }

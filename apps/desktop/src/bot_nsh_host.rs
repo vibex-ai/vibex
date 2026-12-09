@@ -19,8 +19,8 @@ use gpui_component::ActiveTheme as _;
 use vibex_bot::redact_secrets;
 use vibex_bot_ui::{
     BotDocEditorSnapshot, BotDocTarget, BotFilePreviewSnapshot, BotIdleCandidate, BotMainRoot,
-    BotProjectChoice, BotRoutinePreset, BotSidebarRoot, BotSpaceBridge, BotSpaceCommand,
-    BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
+    BotProjectChoice, BotRoomStreamingReply, BotRoutinePreset, BotSidebarRoot, BotSpaceBridge,
+    BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
     BotWorkspaceFileItem, ThemeRgba,
 };
 use vibex_core::{
@@ -32,10 +32,25 @@ use vibex_core::{
     UpdateBotRoomRequest,
 };
 
-use crate::locale::{ResolvedLocale, current_locale, text, text_filled};
-
 use super::bot_wiring::BotSpaceTarget;
 use super::{VibexWorkbench, unix_timestamp_ms};
+
+fn current_bot_locale() -> BotSpaceLocale {
+    BotSpaceLocale::from_shared(crate::locale::shared_locale())
+}
+
+fn text(en: &'static str, zh_cn: &'static str, zh_tw: &'static str) -> &'static str {
+    current_bot_locale().tr(en, zh_cn, zh_tw)
+}
+
+fn text_filled(
+    en: &'static str,
+    zh_cn: &'static str,
+    zh_tw: &'static str,
+    args: &[(&str, String)],
+) -> String {
+    current_bot_locale().tr_fmt(en, zh_cn, zh_tw, args)
+}
 
 const MAX_PREVIEW_BYTES: usize = 64 * 1024;
 const BOT_IDLE_THRESHOLD_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
@@ -301,11 +316,7 @@ impl VibexWorkbench {
     }
 
     fn build_bot_space_snapshot(&self, cx: &Context<Self>) -> BotSpaceSnapshot {
-        let locale = match current_locale() {
-            ResolvedLocale::ZhCn => BotSpaceLocale::ZhCn,
-            ResolvedLocale::ZhTw => BotSpaceLocale::ZhTw,
-            _ => BotSpaceLocale::En,
-        };
+        let locale = current_bot_locale();
         let dark_mode = cx.theme().is_dark();
         let theme_palette = Some(build_bot_theme_palette(cx));
         let host_label = self.bot_host_label();
@@ -402,9 +413,35 @@ impl VibexWorkbench {
 
         let runtime_catalog = self.runtime_catalog.as_ref().map(|c| (**c).clone());
         let default_new_bot_runtime = self.default_new_bot_runtime_fallback();
-        let active_bot_runtime = active_bot.and_then(|bot| self.resolve_active_bot_runtime(&bot.id));
+        let active_bot_runtime =
+            active_bot.and_then(|bot| self.resolve_active_bot_runtime(&bot.id));
         let active_bot_runtime_state =
             active_bot.and_then(|bot| self.active_bot_runtime_state_for(bot));
+
+        let mut statuses = self.bot_shell.statuses.clone();
+        for status in &mut statuses {
+            if let Some(&extra) = self.bot_shell.unread_bot_counts.get(&status.bot.id) {
+                status.unread_count = status.unread_count.saturating_add(extra);
+            }
+        }
+        let mut room_streaming_replies: Vec<BotRoomStreamingReply> = self
+            .bot_shell
+            .room_streaming_replies
+            .iter()
+            .map(
+                |((room_id, bot_id), (sender_label, text))| BotRoomStreamingReply {
+                    room_id: room_id.clone(),
+                    bot_id: bot_id.clone(),
+                    sender_label: sender_label.clone(),
+                    text: text.clone(),
+                },
+            )
+            .collect();
+        room_streaming_replies.sort_by(|a, b| {
+            a.room_id
+                .cmp(&b.room_id)
+                .then_with(|| a.bot_id.as_str().cmp(b.bot_id.as_str()))
+        });
 
         BotSpaceSnapshot {
             revision: 0,
@@ -419,11 +456,12 @@ impl VibexWorkbench {
             action_error: self.bot_shell.action_error.clone(),
             copy_notice: self.bot_shell.copy_notice.clone(),
             export_notice: self.bot_shell.export_notice.clone(),
-            statuses: self.bot_shell.statuses.clone(),
+            statuses,
             rooms: self.bot_shell.bot_rooms.clone(),
             pinned_keys,
             bot_previews: self.bot_shell.bot_previews.clone(),
             room_previews: self.bot_shell.room_previews.clone(),
+            room_unread_counts: self.bot_shell.unread_room_counts.clone(),
             target,
             direct_timeline,
             direct_offers,
@@ -434,6 +472,7 @@ impl VibexWorkbench {
             workspace_files: self.bot_shell.nsh_workspace_files.clone(),
             file_preview: self.bot_shell.nsh_file_preview.clone(),
             room_messages: self.bot_shell.selected_room_messages.clone(),
+            room_streaming_replies,
             projects,
             idle_bots,
             idle_review_open: self.bot_shell.nsh_idle_review_open,
@@ -1939,6 +1978,8 @@ fn build_bot_theme_palette<T>(cx: &Context<T>) -> BotSpaceThemePalette {
         danger_fg: hsla_to_theme_rgba(t.danger_foreground),
         bot_bubble_bg: hsla_to_theme_rgba(crate::theme::module_surface(is_dark)),
         bot_bubble_border: hsla_to_theme_rgba(t.border.opacity(0.75)),
+        user_bubble_bg: hsla_to_theme_rgba(t.muted),
+        user_bubble_fg: hsla_to_theme_rgba(t.foreground),
         scrim: hsla_to_theme_rgba(t.overlay),
     }
 }

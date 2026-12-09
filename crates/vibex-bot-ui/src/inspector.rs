@@ -219,6 +219,7 @@ pub fn render_bot_inspector(
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
     sig: BotInspectorSignals,
+    inspector_open: Signal<bool>,
     avatar_clock: AvatarLiveClock,
 ) -> impl IntoElement {
     sig.sync_for_bot(status);
@@ -284,9 +285,14 @@ pub fn render_bot_inspector(
         )
     };
 
+    let pin_key = format!("bot:{}", bot.id.as_str());
+    let is_pinned = snap.pinned_keys.iter().any(|k| k == &pin_key);
+    let b_pin = bridge.clone();
+
     // Contact-Sheet Hero: borderless live avatar + identity + 4-tile action strip + tabs
     let hero = view()
         .w_full()
+        .relative()
         .px(px(16.0))
         .pt(px(16.0))
         .pb(px(12.0))
@@ -294,6 +300,37 @@ pub fn render_bot_inspector(
         .gap(px(10.0))
         .border_b_1()
         .border_color(theme.border_subtle)
+        .child(
+            view()
+                .absolute()
+                .top(px(10.0))
+                .right(px(10.0))
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .child(icon_btn(
+                    icons::star(is_pinned),
+                    26.0,
+                    13.5,
+                    if is_pinned {
+                        theme.warning
+                    } else {
+                        theme.fg_muted
+                    },
+                    theme.surface_hover,
+                    None,
+                    move || b_pin.send(BotSpaceCommand::TogglePin(pin_key.clone())),
+                ))
+                .child(icon_btn(
+                    icons::x_mark(),
+                    26.0,
+                    13.5,
+                    theme.fg_muted,
+                    theme.surface_hover,
+                    None,
+                    move || inspector_open.set(false),
+                )),
+        )
         .child(
             view()
                 .p(px(2.0))
@@ -535,11 +572,7 @@ fn render_bot_details_tab(
                 .bg(with_alpha(theme.danger, 0.08))
                 .border_1()
                 .border_color(with_alpha(theme.danger, 0.22))
-                .child(
-                    text(msg)
-                        .text_size(px(11.0))
-                        .text_color(theme.danger),
-                ),
+                .child(text(msg).text_size(px(11.0)).text_color(theme.danger)),
         );
     }
 
@@ -1958,6 +1991,7 @@ pub fn render_room_inspector(
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
     sig: BotInspectorSignals,
+    inspector_open: Signal<bool>,
 ) -> impl IntoElement {
     sig.sync_for_room(room);
 
@@ -1974,8 +2008,13 @@ pub fn render_room_inspector(
         .map(|s| (s.bot.avatar.clone(), s.expression))
         .collect();
 
+    let pin_key = format!("room:{}", room.id);
+    let is_pinned = snap.pinned_keys.iter().any(|k| k == &pin_key);
+    let b_pin = bridge.clone();
+
     let hero = view()
         .w_full()
+        .relative()
         .px(px(16.0))
         .pt(px(18.0))
         .pb(px(12.0))
@@ -1983,6 +2022,37 @@ pub fn render_room_inspector(
         .gap(px(10.0))
         .border_b_1()
         .border_color(theme.border_subtle)
+        .child(
+            view()
+                .absolute()
+                .top(px(10.0))
+                .right(px(10.0))
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .child(icon_btn(
+                    icons::star(is_pinned),
+                    26.0,
+                    13.5,
+                    if is_pinned {
+                        theme.warning
+                    } else {
+                        theme.fg_muted
+                    },
+                    theme.surface_hover,
+                    None,
+                    move || b_pin.send(BotSpaceCommand::TogglePin(pin_key.clone())),
+                ))
+                .child(icon_btn(
+                    icons::x_mark(),
+                    26.0,
+                    13.5,
+                    theme.fg_muted,
+                    theme.surface_hover,
+                    None,
+                    move || inspector_open.set(false),
+                )),
+        )
         .child(bot_group_avatar(
             &hero_members,
             66.0,

@@ -27,28 +27,29 @@ use vibex_bot::{
     templates::{default_execution_policy, safety_for_autonomy_preset},
 };
 use vibex_core::{
-    AgentDelegation, AgentDelegationId, AgentId, AgentSession, AgentSessionState,
-    BOT_CHECK_BACK_MAX_MS, BOT_CHECK_BACK_MAX_PER_BOT, BOT_CHECK_BACK_MAX_PER_SESSION,
-    BOT_CHECK_BACK_MIN_MS, BOT_TIMELINE_EVENT_CORRELATION_PREFIX, BotAutonomyPreset,
-    BotBtwForkRequest, BotBtwRequest, BotBtwResponse, BotDreamReport, BotEvent, BotExecutionPolicy,
-    BotExportBundleResult, BotExpressionState, BotId, BotInboxMark, BotInboxMarkState,
-    BotInputAuthority, BotItem, BotItemId, BotItemQuestion, BotItemStatus, BotMemoryJournalEntry,
-    BotMemoryScope, BotMemorySnapshot, BotNeedsYouEntry, BotPeerCollaborationOutcome,
-    BotPeerCollaborationRequest, BotPeerMessageKind, BotPrRef, BotPrWatchSignal, BotPrWatchTrigger,
-    BotQuotaSuspension, BotRecord, BotReplyStyle, BotRoomMessage, BotRoomRecord,
-    BotRoomRouteOutcome, BotRoomSenderKind, BotSessionKind, BotSessionLink, BotSoulDriftResolution,
-    BotStallReason, BotStatusSnapshot, BotSuggestionStatus, BotTemplateId, BotTidyUpOutcome,
-    BotTidyUpProposal, BotTimelineEventKind, BotTimelineEventPayload, BotTodayDigest,
-    BotUpNextSuggestion, BotWait, BotWaitId, BotWaitKind, BotWaitStatus, BotWorkerSummary,
-    CreateAgentSessionRequest, CreateBotRequest, CreateBotRoomRequest, CreateBotRoutineRequest,
-    DelegationWakeMode, HandOverTarget, HandOverWorkspaceRequest, HandOverWorkspaceResult,
-    MessageAttachment, MessageProvenance, ProjectId, ProviderKind, RuntimeOptionAvailability,
-    RuntimeSelectionInteraction, ScheduledTask, ScheduledTaskCreateRequest, ScheduledTaskId,
-    ScheduledTaskSchedule, ScheduledTaskTarget, SendAgentMessageRequest, SendBotMessageRequest,
-    SessionRuntimeSelection, SessionToolSettings, SetDesiredAgentSessionRuntimeRequest,
-    SystemNoticeLevel, SystemNoticePayload, TimelineItem, TimelinePayload, TimelineRedactionState,
-    TimelineSource, UpdateBotRequest, UpdateBotRoomRequest, UserMessageDelivery, VibexError,
-    VibexResult, VibexSessionId, WorkspaceMode, unix_timestamp_ms,
+    AgentDelegation, AgentDelegationId, AgentId, AgentMessagePhase, AgentSession,
+    AgentSessionState, BOT_CHECK_BACK_MAX_MS, BOT_CHECK_BACK_MAX_PER_BOT,
+    BOT_CHECK_BACK_MAX_PER_SESSION, BOT_CHECK_BACK_MIN_MS, BOT_TIMELINE_EVENT_CORRELATION_PREFIX,
+    BotAutonomyPreset, BotBtwForkRequest, BotBtwRequest, BotBtwResponse, BotDreamReport, BotEvent,
+    BotExecutionPolicy, BotExportBundleResult, BotExpressionState, BotId, BotInboxMark,
+    BotInboxMarkState, BotInputAuthority, BotItem, BotItemId, BotItemQuestion, BotItemStatus,
+    BotMemoryJournalEntry, BotMemoryScope, BotMemorySnapshot, BotNeedsYouEntry,
+    BotPeerCollaborationOutcome, BotPeerCollaborationRequest, BotPeerMessageKind, BotPrRef,
+    BotPrWatchSignal, BotPrWatchTrigger, BotQuotaSuspension, BotRecord, BotReplyStyle,
+    BotRoomMessage, BotRoomRecord, BotRoomRouteOutcome, BotRoomSenderKind, BotSessionKind,
+    BotSessionLink, BotSoulDriftResolution, BotStallReason, BotStatusSnapshot, BotSuggestionStatus,
+    BotTemplateId, BotTidyUpOutcome, BotTidyUpProposal, BotTimelineEventKind,
+    BotTimelineEventPayload, BotTodayDigest, BotUpNextSuggestion, BotWait, BotWaitId, BotWaitKind,
+    BotWaitStatus, BotWorkerSummary, CreateAgentSessionRequest, CreateBotRequest,
+    CreateBotRoomRequest, CreateBotRoutineRequest, DelegationWakeMode, HandOverTarget,
+    HandOverWorkspaceRequest, HandOverWorkspaceResult, MessageAttachment, MessageProvenance,
+    ProjectId, ProviderKind, RuntimeOptionAvailability, RuntimeSelectionInteraction, ScheduledTask,
+    ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskSchedule, ScheduledTaskTarget,
+    SendAgentMessageRequest, SendBotMessageRequest, SessionRuntimeSelection, SessionToolSettings,
+    SetDesiredAgentSessionRuntimeRequest, SystemNoticeLevel, SystemNoticePayload, TimelineItem,
+    TimelinePayload, TimelineRedactionState, TimelineSource, UpdateBotRequest,
+    UpdateBotRoomRequest, UserMessageDelivery, VibexError, VibexResult, VibexSessionId,
+    WorkspaceMode, unix_timestamp_ms,
 };
 use vibex_db::{
     AgentDelegationRepository, BotInboxMarkRepository, BotItemRepository, BotRepository,
@@ -721,9 +722,7 @@ impl BotHandle {
                 mut request,
             } => {
                 request.bot_id = bot_id;
-                encode(serde_json::to_value(
-                    self.update_bot_async(*request).await?,
-                ))
+                encode(serde_json::to_value(self.update_bot_async(*request).await?))
             }
             RemoteBotAction::DeleteBot { bot_id } => {
                 encode(serde_json::to_value(self.delete_bot(&bot_id)?))
@@ -1372,18 +1371,16 @@ impl BotService {
         home_session_id: &VibexSessionId,
         desired: SessionRuntimeSelection,
     ) -> Option<SessionRuntimeSelection> {
-        let (expected_revision, expected_selection_revision) = match self
-            .runtime_selection
-            .get_selection_state(home_session_id)
-        {
-            Ok(state) => {
-                if state.desired == desired {
-                    return Some(state.desired);
+        let (expected_revision, expected_selection_revision) =
+            match self.runtime_selection.get_selection_state(home_session_id) {
+                Ok(state) => {
+                    if state.desired == desired {
+                        return Some(state.desired);
+                    }
+                    (state.session_revision, state.selection_revision)
                 }
-                (state.session_revision, state.selection_revision)
-            }
-            Err(_) => (0, 0),
-        };
+                Err(_) => (0, 0),
+            };
         let request = SetDesiredAgentSessionRuntimeRequest {
             session_id: home_session_id.clone(),
             idempotency_key: format!("bot-runtime:{}:{}", bot_id.as_str(), unix_timestamp_ms()),
@@ -3876,7 +3873,10 @@ impl BotService {
             .collect::<Vec<_>>()
             .join(", ");
 
-        // Dispatch best-effort ONLY to routed non-deduped target Bots and capture replies back into the room.
+        // Dispatch best-effort ONLY to routed non-deduped target Bots using an
+        // isolated per-(bot, room) thread session so group chat messages never
+        // leak into a Bot's 1:1 home DM session, and stream replies back live.
+        let room_external_ref = format!("bot_room:{}", room.id);
         for target_bot_id in &outcome.target_bot_ids {
             let Ok(target_bot) = self.get_bot(target_bot_id) else {
                 continue;
@@ -3884,9 +3884,31 @@ impl BotService {
             if target_bot.paused || target_bot.archived_at_ms.is_some() {
                 continue;
             }
-            let target_session_id = match target_bot.home_session_id.clone() {
-                Some(id) => id,
-                None => match self.start_fresh_home_chat(target_bot_id).await {
+            let existing_room_session = self
+                .open()
+                .ok()
+                .and_then(|conn| {
+                    BotSessionRepository::find_by_kind_and_external_ref(
+                        &conn,
+                        target_bot_id,
+                        BotSessionKind::Thread,
+                        &room_external_ref,
+                    )
+                    .ok()
+                    .flatten()
+                })
+                .map(|link| link.session_id);
+            let target_session_id = match existing_room_session {
+                Some(id) if self.manager.get_session(&id).await.is_ok() => id,
+                _ => match self
+                    .create_bot_thread(
+                        target_bot_id,
+                        BotSessionKind::Thread,
+                        Some(format!("{} · {}", target_bot.name, room.title)),
+                        Some(room_external_ref.clone()),
+                    )
+                    .await
+                {
                     Ok(session) => session.id,
                     Err(_) => continue,
                 },
@@ -3900,6 +3922,10 @@ impl BotService {
                         .and_then(|page| page.items.last().map(|item| item.sequence))
                 })
                 .unwrap_or(0);
+
+            // Subscribe before dispatching so early streaming chunks are never missed.
+            let mut timeline_rx = self.manager.subscribe();
+            let mut session_rx = self.manager.subscribe_session_updates();
 
             let room_text = format!(
                 "[Group Chat: {} · Members: {}]\n{}",
@@ -3940,39 +3966,103 @@ impl BotService {
                             },
                         );
                     }
+                    self.emit(BotEvent::RoomReplyCompleted {
+                        room_id: room.id.clone(),
+                        bot_id: target_bot.id.clone(),
+                    });
                     self.emit(BotEvent::BotUpdated {
                         bot: target_bot.clone(),
                     });
                 } else {
-                    // Capture the streaming assistant reply once the turn settles.
-                    let manager = self.manager.clone();
+                    // Stream assistant deltas live into the room and persist once the turn settles.
                     let db_path = self.db_path.clone();
                     let events = self.events.clone();
                     let room_id_owned = room.id.clone();
                     let target_bot_clone = target_bot.clone();
                     tokio::spawn(async move {
-                        let mut rx = manager.subscribe_session_updates();
                         let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+                        let mut streamed_text = String::new();
+                        let mut saw_final_answer_phase = false;
+                        let mut captured_final: Option<String> = None;
+                        let mut timeline_open = true;
+                        let mut session_open = true;
                         loop {
-                            let wait = tokio::time::timeout_at(deadline, rx.recv()).await;
-                            match wait {
-                                Ok(Ok(session)) if session.id == target_session_id => {
-                                    if matches!(
-                                        session.state,
-                                        AgentSessionState::Idle
-                                            | AgentSessionState::Error
-                                            | AgentSessionState::Closed
-                                    ) {
-                                        if let Ok(conn) = open_database(&db_path)
-                                            && let Ok(page) = TimelineRepository::fetch_before(
+                            if !timeline_open && !session_open {
+                                break;
+                            }
+                            let settled = tokio::select! {
+                                res = tokio::time::timeout_at(deadline, timeline_rx.recv()), if timeline_open => {
+                                    match res {
+                                        Ok(Ok(live)) if live.session_id == target_session_id && live.sequence > seq_before => {
+                                            match &live.item.payload {
+                                                TimelinePayload::AgentMessageDelta(delta) => {
+                                                    if delta.phase != Some(AgentMessagePhase::Commentary) {
+                                                        if delta.phase == Some(AgentMessagePhase::FinalAnswer) && !saw_final_answer_phase {
+                                                            saw_final_answer_phase = true;
+                                                            streamed_text.clear();
+                                                        }
+                                                        streamed_text.push_str(&delta.text_delta);
+                                                        if !streamed_text.trim().is_empty() {
+                                                            let _ = events.send(BotEvent::RoomReplyStreaming {
+                                                                room_id: room_id_owned.clone(),
+                                                                bot_id: target_bot_clone.id.clone(),
+                                                                sender_label: target_bot_clone.name.clone(),
+                                                                text: streamed_text.clone(),
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                                TimelinePayload::AgentMessage(msg)
+                                                    if msg.is_final && !msg.text.trim().is_empty() =>
+                                                {
+                                                    captured_final = Some(msg.text.clone());
+                                                }
+                                                _ => {}
+                                            }
+                                            false
+                                        }
+                                        Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => false,
+                                        Ok(Err(broadcast::error::RecvError::Closed)) => {
+                                            timeline_open = false;
+                                            false
+                                        }
+                                        Err(_) => true,
+                                    }
+                                }
+                                res = tokio::time::timeout_at(deadline, session_rx.recv()), if session_open => {
+                                    match res {
+                                        Ok(Ok(session)) if session.id == target_session_id => {
+                                            matches!(
+                                                session.state,
+                                                AgentSessionState::Idle
+                                                    | AgentSessionState::Error
+                                                    | AgentSessionState::Closed
+                                            )
+                                        }
+                                        Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => false,
+                                        Ok(Err(broadcast::error::RecvError::Closed)) => {
+                                            session_open = false;
+                                            true
+                                        }
+                                        Err(_) => true,
+                                    }
+                                }
+                            };
+                            if settled {
+                                let reply = captured_final.or_else(|| {
+                                    open_database(&db_path)
+                                        .ok()
+                                        .and_then(|conn| {
+                                            TimelineRepository::fetch_before(
                                                 &conn,
                                                 &target_session_id,
                                                 None,
                                                 30,
                                             )
-                                        {
-                                            let reply = page
-                                                .items
+                                            .ok()
+                                        })
+                                        .and_then(|page| {
+                                            page.items
                                                 .iter()
                                                 .rev()
                                                 .filter(|item| item.sequence > seq_before)
@@ -3983,37 +4073,42 @@ impl BotService {
                                                         Some(msg.text.clone())
                                                     }
                                                     _ => None,
-                                                });
-                                            if let Some(reply_text) = reply {
-                                                let _ = BotRoomMessageRepository::insert(
-                                                    &conn,
-                                                    &BotRoomMessage {
-                                                        id: format!(
-                                                            "rmsg-{}",
-                                                            BotWaitId::new().as_str()
-                                                        ),
-                                                        room_id: room_id_owned.clone(),
-                                                        sender_kind: BotRoomSenderKind::Bot,
-                                                        sender_bot_id: Some(
-                                                            target_bot_clone.id.clone(),
-                                                        ),
-                                                        sender_label: target_bot_clone.name.clone(),
-                                                        text: reply_text,
-                                                        routed_bot_ids: Vec::new(),
-                                                        created_at_ms: unix_timestamp_ms(),
-                                                    },
-                                                );
-                                                let _ = events.send(BotEvent::BotUpdated {
-                                                    bot: target_bot_clone.clone(),
-                                                });
+                                                })
+                                        })
+                                        .or_else(|| {
+                                            let trimmed = streamed_text.trim();
+                                            if trimmed.is_empty() {
+                                                None
+                                            } else {
+                                                Some(streamed_text.clone())
                                             }
-                                        }
-                                        break;
-                                    }
+                                        })
+                                });
+                                if let Some(reply_text) = reply
+                                    && let Ok(conn) = open_database(&db_path)
+                                {
+                                    let _ = BotRoomMessageRepository::insert(
+                                        &conn,
+                                        &BotRoomMessage {
+                                            id: format!("rmsg-{}", BotWaitId::new().as_str()),
+                                            room_id: room_id_owned.clone(),
+                                            sender_kind: BotRoomSenderKind::Bot,
+                                            sender_bot_id: Some(target_bot_clone.id.clone()),
+                                            sender_label: target_bot_clone.name.clone(),
+                                            text: reply_text,
+                                            routed_bot_ids: Vec::new(),
+                                            created_at_ms: unix_timestamp_ms(),
+                                        },
+                                    );
                                 }
-                                Ok(Ok(_)) => continue,
-                                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-                                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => break,
+                                let _ = events.send(BotEvent::RoomReplyCompleted {
+                                    room_id: room_id_owned.clone(),
+                                    bot_id: target_bot_clone.id.clone(),
+                                });
+                                let _ = events.send(BotEvent::BotUpdated {
+                                    bot: target_bot_clone.clone(),
+                                });
+                                break;
                             }
                         }
                     });
@@ -5411,7 +5506,8 @@ mod tests {
                 .id
         };
 
-        let mut initial = SessionRuntimeSelection::agent_default(claude_id.clone(), auth_ctx_id.clone());
+        let mut initial =
+            SessionRuntimeSelection::agent_default(claude_id.clone(), auth_ctx_id.clone());
         initial.reasoning_effort = Some("high".to_string());
         initial.mode_id = Some("plan".to_string());
         initial
@@ -5476,4 +5572,3 @@ mod tests {
         let _ = runtime.shutdown().await;
     }
 }
-

@@ -11,9 +11,9 @@ use vibex_core::{
     AgentDelegationId, AgentSessionSafety, BotAutonomyPreset, BotExecutionPolicy, BotId,
     BotInboxMark, BotInboxMarkState, BotItem, BotItemId, BotItemQuestion, BotItemStatus,
     BotLookAroundConfig, BotMemoryConfig, BotPrRef, BotRecord, BotRoomMessage, BotRoomRecord,
-    BotRoomSenderKind, BotSessionLink, BotTemplateId, BotWait, BotWaitId, BotWaitStatus,
-    DelegationCollaborationKind, DelegationWakeMode, ImBindingId, ProjectId, ScheduledTask,
-    ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskTarget, SessionGroupId,
+    BotRoomSenderKind, BotSessionKind, BotSessionLink, BotTemplateId, BotWait, BotWaitId,
+    BotWaitStatus, DelegationCollaborationKind, DelegationWakeMode, ImBindingId, ProjectId,
+    ScheduledTask, ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskTarget, SessionGroupId,
     SessionRuntimeSelection, SessionToolSettings, VibexError, VibexResult, VibexSessionId,
     WorkspaceId, unix_timestamp_ms,
 };
@@ -731,15 +731,25 @@ impl BotSessionRepository {
         bot_id: &BotId,
         external_ref: &str,
     ) -> VibexResult<Option<BotSessionLink>> {
+        Self::find_by_kind_and_external_ref(conn, bot_id, BotSessionKind::ImThread, external_ref)
+    }
+
+    pub fn find_by_kind_and_external_ref(
+        conn: &Connection,
+        bot_id: &BotId,
+        kind: BotSessionKind,
+        external_ref: &str,
+    ) -> VibexResult<Option<BotSessionLink>> {
+        let kind_db = enum_to_db(&kind)?;
         conn.query_row(
-            "SELECT * FROM bot_sessions WHERE bot_id = ?1 AND kind = 'im_thread' AND external_ref = ?2",
-            params![bot_id.as_str(), external_ref],
+            "SELECT * FROM bot_sessions WHERE bot_id = ?1 AND kind = ?2 AND external_ref = ?3",
+            params![bot_id.as_str(), kind_db, external_ref],
             map_bot_session_row,
         )
         .optional()
         .map_err(storage_err(
-            "bot_im_thread_lookup_failed",
-            "failed to lookup bot IM thread session",
+            "bot_session_lookup_failed",
+            "failed to lookup bot session by kind and external_ref",
         ))
     }
 }

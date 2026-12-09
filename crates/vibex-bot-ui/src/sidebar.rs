@@ -8,9 +8,7 @@ use vibex_core::{BotAvatar, BotExpressionState, BotId, BotRoomRecord, BotStatusS
 
 use crate::{
     avatar::{AvatarLiveClock, bot_avatar_live_passive, bot_group_avatar},
-    bridge::{
-        BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceViewTarget,
-    },
+    bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot, BotSpaceViewTarget},
     controls::{format_time_hm, icon_btn, pill_button, section_header, segmented_tabs},
     icons,
     theme::{SpaceTheme, bot_palette, contrast_fg, with_alpha},
@@ -260,7 +258,13 @@ pub fn render_sidebar(
                             pal.soft_tint,
                         )
                     }
-                    SidebarEntry::Room(_) => (0, false, false, theme.primary, theme.surface_active),
+                    SidebarEntry::Room(r) => (
+                        snap.room_unread_counts.get(&r.id).copied().unwrap_or(0),
+                        false,
+                        false,
+                        theme.primary,
+                        theme.surface_active,
+                    ),
                 };
 
                 let avatar_node = match entry {
@@ -487,11 +491,12 @@ pub fn render_sidebar(
                     let pal = bot_palette(s.bot.avatar.tile_color, theme.dark);
                     let needs_item = s.needs_you.first();
                     let (preview, is_attn) = if let Some(n) = needs_item {
-                        let label = match locale {
-                            BotSpaceLocale::En => format!("Needs you · {}", n.title),
-                            BotSpaceLocale::ZhCn => format!("待确认 · {}", n.title),
-                            BotSpaceLocale::ZhTw => format!("待確認 · {}", n.title),
-                        };
+                        let label = locale.tr_fmt(
+                            "Needs you · {title}",
+                            "待确认 · {title}",
+                            "待確認 · {title}",
+                            &[("title", n.title.clone())],
+                        );
                         (label, true)
                     } else {
                         let txt = snap
@@ -573,24 +578,22 @@ pub fn render_sidebar(
                         .get(&r.id)
                         .cloned()
                         .filter(|p| !p.trim().is_empty())
-                        .unwrap_or_else(|| match locale {
-                            BotSpaceLocale::En => {
-                                format!("{} bots in group", r.member_bot_ids.len())
-                            }
-                            BotSpaceLocale::ZhCn => {
-                                format!("{} 个 Bot 群聊", r.member_bot_ids.len())
-                            }
-                            BotSpaceLocale::ZhTw => {
-                                format!("{} 個 Bot 群聊", r.member_bot_ids.len())
-                            }
+                        .unwrap_or_else(|| {
+                            locale.tr_fmt(
+                                "{count} bots in group",
+                                "{count} 个 Bot 群聊",
+                                "{count} 個 Bot 群聊",
+                                &[("count", r.member_bot_ids.len().to_string())],
+                            )
                         });
+                    let room_unread = snap.room_unread_counts.get(&r.id).copied().unwrap_or(0);
                     (
                         view()
                             .flex_shrink_0()
                             .child(bot_group_avatar(&members, 38.0, row_bg, theme.dark)),
                         preview,
                         false,
-                        0usize,
+                        room_unread,
                         false,
                         false,
                         theme.primary,
@@ -741,11 +744,12 @@ pub fn render_sidebar(
             move || idle_count > 0,
             move || {
                 let b_open_idle = b_idle.clone();
-                let label = match locale {
-                    BotSpaceLocale::En => format!("{idle_count} idle bots — Review"),
-                    BotSpaceLocale::ZhCn => format!("{idle_count} 个闲置 Bot · 清理"),
-                    BotSpaceLocale::ZhTw => format!("{idle_count} 個閒置 Bot · 清理"),
-                };
+                let label = locale.tr_fmt(
+                    "{count} idle bots — Review",
+                    "{count} 个闲置 Bot · 清理",
+                    "{count} 個閒置 Bot · 清理",
+                    &[("count", idle_count.to_string())],
+                );
                 button()
                     .on_press(move || b_open_idle.send(BotSpaceCommand::OpenIdleReview))
                     .w_full()

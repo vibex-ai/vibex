@@ -1,0 +1,2951 @@
+//! Complete 10-locale translations for Vibex Bot Space UI and desktop Bot shell copy.
+//!
+//! Covers every locale shipped by Vibex (`En`, `ZhCn`, `ZhTw`, `Ja`, `Ko`,
+//! `De`, `Fr`, `Es`, `PtBr`, `Ru`). `En`, `ZhCn`, and `ZhTw` are supplied
+//! inline at call sites via [`BotSpaceLocale::tr`]; the remaining seven
+//! locales resolve through this table first, falling back to the shared
+//! `vibex_ui::locale_copy` catalog.
+
+use crate::bridge::BotSpaceLocale;
+
+struct TranslationRow {
+    en: &'static str,
+    ja: &'static str,
+    ko: &'static str,
+    de: &'static str,
+    fr: &'static str,
+    es: &'static str,
+    pt_br: &'static str,
+    ru: &'static str,
+}
+
+macro_rules! row {
+    ($en:expr, $ja:expr, $ko:expr, $de:expr, $fr:expr, $es:expr, $pt:expr, $ru:expr $(,)?) => {
+        TranslationRow {
+            en: $en,
+            ja: $ja,
+            ko: $ko,
+            de: $de,
+            fr: $fr,
+            es: $es,
+            pt_br: $pt,
+            ru: $ru,
+        }
+    };
+}
+
+const ROWS: &[TranslationRow] = &[
+    row!(
+        "#FF6B9D or rgb(255, 107, 157)",
+        "#FF6B9D または rgb(255, 107, 157)",
+        "#FF6B9D 또는 rgb(255, 107, 157)",
+        "#FF6B9D oder rgb(255, 107, 157)",
+        "#FF6B9D ou rgb(255, 107, 157)",
+        "#FF6B9D o rgb(255, 107, 157)",
+        "#FF6B9D ou rgb(255, 107, 157)",
+        "#FF6B9D или rgb(255, 107, 157)"
+    ),
+    row!(
+        "3D Silhouette",
+        "3D シルエット",
+        "3D 실루엣",
+        "3D-Silhouette",
+        "Silhouette 3D",
+        "Silueta 3D",
+        "Silhueta 3D",
+        "3D-силуэт"
+    ),
+    row!(
+        "Active",
+        "アクティブ",
+        "활성",
+        "Aktiv",
+        "Actif",
+        "Activo",
+        "Ativo",
+        "Активен"
+    ),
+    row!(
+        "Active Reply Target",
+        "現在の返信対象",
+        "현재 응답 대상",
+        "Aktives Antwortziel",
+        "Cible de réponse active",
+        "Destino de respuesta activo",
+        "Alvo de resposta ativo",
+        "Активная цель ответа"
+    ),
+    row!(
+        "Active Workers",
+        "稼働中のワーカー",
+        "활성 워커",
+        "Aktive Worker",
+        "Workers actifs",
+        "Workers activos",
+        "Workers ativos",
+        "Активные воркеры"
+    ),
+    row!(
+        "Add",
+        "追加",
+        "추가",
+        "Hinzufügen",
+        "Ajouter",
+        "Añadir",
+        "Adicionar",
+        "Добавить"
+    ),
+    row!(
+        "Add Bot",
+        "Bot を追加",
+        "Bot 추가",
+        "Bot hinzufügen",
+        "Ajouter un Bot",
+        "Añadir Bot",
+        "Adicionar Bot",
+        "Добавить Bot"
+    ),
+    row!(
+        "Adopt your first Bot",
+        "最初の Bot を迎える",
+        "첫 번째 Bot 입양하기",
+        "Adoptiere deinen ersten Bot",
+        "Adoptez votre premier Bot",
+        "Adopta tu primer Bot",
+        "Adote seu primeiro Bot",
+        "Заведите своего первого Bot"
+    ),
+    row!(
+        "Agent",
+        "エージェント",
+        "에이전트",
+        "Agent",
+        "Agent",
+        "Agente",
+        "Agente",
+        "Агент"
+    ),
+    row!(
+        "Agent & Model",
+        "エージェントとモデル",
+        "에이전트 및 모델",
+        "Agent & Modell",
+        "Agent et modèle",
+        "Agente y modelo",
+        "Agente e modelo",
+        "Агент и модель"
+    ),
+    row!(
+        "Agent account",
+        "エージェントアカウント",
+        "에이전트 계정",
+        "Agent-Konto",
+        "Compte Agent",
+        "Cuenta de agente",
+        "Conta de agente",
+        "Аккаунт агента"
+    ),
+    row!(
+        "Agent default",
+        "エージェント既定",
+        "에이전트 기본값",
+        "Agent-Standard",
+        "Défaut de l'agent",
+        "Predeterminado del agente",
+        "Padrão do agente",
+        "По умолчанию агента"
+    ),
+    row!(
+        "Agent, Provider & Runtime Options",
+        "エージェント・プロバイダー・実行オプション",
+        "에이전트, 프로바이더 및 런타임 옵션",
+        "Agent, Anbieter & Laufzeitoptionen",
+        "Agent, fournisseur et options d'exécution",
+        "Agente, proveedor y opciones de ejecución",
+        "Agente, provedor e opções de execução",
+        "Агент, провайдер и параметры запуска"
+    ),
+    row!(
+        "All",
+        "すべて",
+        "전체",
+        "Alle",
+        "Tous",
+        "Todos",
+        "Todos",
+        "Все"
+    ),
+    row!(
+        "All Bots are already in this group.",
+        "すべての Bot がすでにこのグループに参加しています。",
+        "모든 Bot이 이미 이 그룹에 참여하고 있습니다.",
+        "Alle Bots sind bereits in dieser Gruppe.",
+        "Tous les Bots sont déjà dans ce groupe.",
+        "Todos los Bots ya están en este grupo.",
+        "Todos os Bots já estão neste grupo.",
+        "Все Bot уже состоят в этой группе."
+    ),
+    row!(
+        "Amber",
+        "アンバー",
+        "앰버",
+        "Bernstein",
+        "Ambre",
+        "Ámbar",
+        "Âmbar",
+        "Янтарь"
+    ),
+    row!(
+        "Apply",
+        "適用",
+        "적용",
+        "Anwenden",
+        "Appliquer",
+        "Aplicar",
+        "Aplicar",
+        "Применить"
+    ),
+    row!(
+        "Apply disk",
+        "ディスク内容を適用",
+        "디스크 버전 적용",
+        "Disk-Version übernehmen",
+        "Appliquer le disque",
+        "Aplicar disco",
+        "Aplicar do disco",
+        "Применить с диска"
+    ),
+    row!(
+        "Archive Selected",
+        "選択項目をアーカイブ",
+        "선택 항목 보관",
+        "Auswahl archivieren",
+        "Archiver la sélection",
+        "Archivar selección",
+        "Arquivar selecionados",
+        "Архивировать выбранные"
+    ),
+    row!(
+        "Ask this Bot to spin up a teammate",
+        "この Bot に協力する仲間を作成してもらう",
+        "이 Bot에게 협업할 새 Bot 생성 요청하기",
+        "Diesen Bot bitten, einen Teamkollegen zu erstellen",
+        "Demander à ce Bot de créer un coéquipier",
+        "Pide a este Bot que cree un compañero",
+        "Peça a este Bot para criar um colega",
+        "Попросите этого Bot создать помощника"
+    ),
+    row!(
+        "Authorized Projects",
+        "許可されたプロジェクト",
+        "권한이 부여된 프로젝트",
+        "Autorisierte Projekte",
+        "Projets autorisés",
+        "Proyectos autorizados",
+        "Projetos autorizados",
+        "Разрешённые проекты"
+    ),
+    row!(
+        "Auto (Lead)",
+        "自動（リード）",
+        "자동 (리드)",
+        "Auto (Leitung)",
+        "Auto (Principal)",
+        "Auto (Líder)",
+        "Auto (Líder)",
+        "Авто (Ведущий)"
+    ),
+    row!(
+        "Auto (default)",
+        "自動（既定）",
+        "자동 (기본값)",
+        "Auto (Standard)",
+        "Auto (par défaut)",
+        "Auto (predeterminado)",
+        "Auto (padrão)",
+        "Авто (по умолчанию)"
+    ),
+    row!(
+        "Autonomy",
+        "自律性",
+        "자율성",
+        "Autonomie",
+        "Autonomie",
+        "Autonomía",
+        "Autonomia",
+        "Автономность"
+    ),
+    row!(
+        "Bear",
+        "クマ",
+        "곰",
+        "Bär",
+        "Ours",
+        "Oso",
+        "Urso",
+        "Медведь"
+    ),
+    row!(
+        "Begin a clean thread while keeping memory",
+        "記憶を保ったまま新しい会話を開始",
+        "기억을 유지한 채 새 대화 시작",
+        "Neuen Thread starten und Erinnerungen behalten",
+        "Démarrer un nouveau fil en gardant la mémoire",
+        "Iniciar un nuevo hilo manteniendo la memoria",
+        "Iniciar uma nova conversa mantendo a memória",
+        "Начать новый диалог, сохранив память"
+    ),
+    row!(
+        "Bot Group",
+        "Bot グループ",
+        "Bot 그룹",
+        "Bot-Gruppe",
+        "Groupe de Bots",
+        "Grupo de Bots",
+        "Grupo de Bots",
+        "Группа Bot"
+    ),
+    row!(
+        "Bot name",
+        "Bot 名",
+        "Bot 이름",
+        "Bot-Name",
+        "Nom du Bot",
+        "Nombre del Bot",
+        "Nome do Bot",
+        "Имя Bot"
+    ),
+    row!(
+        "Bot name cannot be empty.",
+        "Bot 名を入力してください。",
+        "Bot 이름은 비워 둘 수 없습니다.",
+        "Der Bot-Name darf nicht leer sein.",
+        "Le nom du Bot ne peut pas être vide.",
+        "El nombre del Bot no puede estar vacío.",
+        "O nome do Bot não pode ficar vazio.",
+        "Имя Bot не может быть пустым."
+    ),
+    row!(
+        "Bots", "Bots", "Bots", "Bots", "Bots", "Bots", "Bots", "Боты"
+    ),
+    row!(
+        "Browse home files & project permissions",
+        "ホームファイルとプロジェクト権限を確認",
+        "홈 파일 및 프로젝트 권한 탐색",
+        "Home-Dateien & Projektberechtigungen durchsuchen",
+        "Parcourir les fichiers et permissions de projet",
+        "Explorar archivos locales y permisos de proyectos",
+        "Explorar arquivos locais e permissões de projetos",
+        "Просмотр файлов и прав проектов"
+    ),
+    row!(
+        "Bullet Points",
+        "箇条書き",
+        "글머리 기호",
+        "Stichpunkte",
+        "Points clés",
+        "Viñetas",
+        "Tópicos",
+        "Списком"
+    ),
+    row!(
+        "Cancel",
+        "キャンセル",
+        "취소",
+        "Abbrechen",
+        "Annuler",
+        "Cancelar",
+        "Cancelar",
+        "Отмена"
+    ),
+    row!(
+        "Cat",
+        "ネコ",
+        "고양이",
+        "Katze",
+        "Chat",
+        "Gato",
+        "Gato",
+        "Кот"
+    ),
+    row!(
+        "Cautious",
+        "慎重",
+        "신중함",
+        "Vorsichtig",
+        "Prudent",
+        "Cauteloso",
+        "Cauteloso",
+        "Осторожный"
+    ),
+    row!(
+        "Click any Bot above to bring it to center and make it yours, or jump straight into a classic shape.",
+        "上の Bot をクリックして中央に選び自分用にカスタマイズするか、定番スタイルから始めましょう。",
+        "위의 Bot을 클릭해 중앙으로 가져와 나만의 Bot으로 만들거나, 기본 형태로 바로 시작하세요.",
+        "Klicke oben auf einen Bot, um ihn auszuwählen und anzupassen, oder starte direkt mit einer klassischen Form.",
+        "Cliquez sur un Bot ci-dessus pour le sélectionner et le personnaliser, ou commencez avec une forme classique.",
+        "Haz clic en cualquier Bot de arriba para personalizarlo, o empieza directamente con una forma clásica.",
+        "Clique em qualquer Bot acima para personalizá-lo ou comece direto com um formato clássico.",
+        "Нажмите на любого Bot выше, чтобы выбрать и настроить его, или начните с классического образа."
+    ),
+    row!(
+        "Close",
+        "閉じる",
+        "닫기",
+        "Schließen",
+        "Fermer",
+        "Cerrar",
+        "Fechar",
+        "Закрыть"
+    ),
+    row!(
+        "Code Worker · Off",
+        "コードワーカー · オフ",
+        "코드 워커 · 끔",
+        "Code-Worker · Aus",
+        "Worker code · Désactivé",
+        "Worker de código · Desactivado",
+        "Worker de código · Desligado",
+        "Воркер кода · Выкл"
+    ),
+    row!(
+        "Code Worker · On",
+        "コードワーカー · オン",
+        "코드 워커 · 켬",
+        "Code-Worker · Ein",
+        "Worker code · Activé",
+        "Worker de código · Activado",
+        "Worker de código · Ligado",
+        "Воркер кода · Вкл"
+    ),
+    row!(
+        "Code workers",
+        "コードワーカー",
+        "코드 워커",
+        "Code-Worker",
+        "Workers de code",
+        "Workers de código",
+        "Workers de código",
+        "Воркеры кода"
+    ),
+    row!(
+        "Computer",
+        "コンピューター",
+        "컴퓨터",
+        "Computer",
+        "Ordinateur",
+        "Equipo",
+        "Computador",
+        "Компьютер"
+    ),
+    row!(
+        "Computer & workspace",
+        "コンピューターとワークスペース",
+        "컴퓨터 및 워크스페이스",
+        "Computer & Arbeitsbereich",
+        "Ordinateur et espace de travail",
+        "Equipo y espacio de trabajo",
+        "Computador e espaço de trabalho",
+        "Компьютер и рабочая область"
+    ),
+    row!(
+        "Concise",
+        "簡潔",
+        "간결함",
+        "Knapp",
+        "Concis",
+        "Conciso",
+        "Conciso",
+        "Кратко"
+    ),
+    row!(
+        "Configure",
+        "設定",
+        "설정",
+        "Konfigurieren",
+        "Configurer",
+        "Configurar",
+        "Configurar",
+        "Настроить"
+    ),
+    row!(
+        "Configure provider in Settings",
+        "設定でプロバイダーを構成してください",
+        "설정에서 프로바이더를 구성하세요",
+        "Anbieter in den Einstellungen konfigurieren",
+        "Configurer le fournisseur dans les paramètres",
+        "Configura el proveedor en Ajustes",
+        "Configure o provedor em Configurações",
+        "Настройте провайдера в Настройках"
+    ),
+    row!(
+        "Confirm delete",
+        "削除を確認",
+        "삭제 확인",
+        "Löschen bestätigen",
+        "Confirmer la suppression",
+        "Confirmar eliminación",
+        "Confirmar exclusão",
+        "Подтвердить удаление"
+    ),
+    row!(
+        "Controls when the Bot asks before running tools or routines.",
+        "ツールやルーチンを実行する前に Bot が確認するタイミングを制御します。",
+        "도구나 루틴을 실행하기 전에 Bot이 확인을 요청하는 기준을 제어합니다.",
+        "Steuert, wann der Bot vor dem Ausführen von Tools oder Routinen nachfragt.",
+        "Contrôle quand le Bot demande confirmation avant d'exécuter des outils ou routines.",
+        "Controla cuándo el Bot pregunta antes de ejecutar herramientas o rutinas.",
+        "Controla quando o Bot pergunta antes de executar ferramentas ou rotinas.",
+        "Определяет, когда Bot запрашивает подтверждение перед запуском инструментов или задач."
+    ),
+    row!(
+        "Copied.",
+        "コピーしました。",
+        "복사되었습니다.",
+        "Kopiert.",
+        "Copié.",
+        "Copiado.",
+        "Copiado.",
+        "Скопировано."
+    ),
+    row!(
+        "Copy",
+        "コピー",
+        "복사",
+        "Kopieren",
+        "Copier",
+        "Copiar",
+        "Copiar",
+        "Копировать"
+    ),
+    row!(
+        "Coral",
+        "コーラル",
+        "코랄",
+        "Koralle",
+        "Corail",
+        "Coral",
+        "Coral",
+        "Коралловый"
+    ),
+    row!(
+        "Create Group",
+        "グループを作成",
+        "그룹 만들기",
+        "Gruppe erstellen",
+        "Créer un groupe",
+        "Crear grupo",
+        "Criar grupo",
+        "Создать группу"
+    ),
+    row!(
+        "Create a routine: every morning at 9:00, ",
+        "ルーチンを作成：毎朝 9:00 に、",
+        "루틴 생성: 매일 오전 9:00에 ",
+        "Routine erstellen: jeden Morgen um 9:00 Uhr, ",
+        "Créer une routine : chaque matin à 9h00, ",
+        "Crear una rutina: cada mañana a las 9:00, ",
+        "Criar uma rotina: todas as manhãs às 9:00, ",
+        "Создать задачу: каждое утро в 9:00, "
+    ),
+    row!(
+        "Create a specialist Bot responsible for ",
+        "次の領域を担当する専門 Bot を作成して：",
+        "다음 업무를 담당할 전문 Bot을 만들어 줘: ",
+        "Erstelle einen Spezialisten-Bot zuständig für ",
+        "Créer un Bot spécialiste chargé de ",
+        "Crear un Bot especialista encargado de ",
+        "Criar um Bot especialista responsável por ",
+        "Создай специализированного Bot, отвечающего за "
+    ),
+    row!(
+        "Create a specialist research Bot to collaborate with you",
+        "あなたと協力するリサーチ専門 Bot を作成して",
+        "함께 협업할 리서치 전문 Bot을 만들어 줘",
+        "Erstelle einen spezialisierten Recherche-Bot für die Zusammenarbeit",
+        "Crée un Bot de recherche spécialisé pour collaborer avec toi",
+        "Crea un Bot de investigación especializado para colaborar contigo",
+        "Crie um Bot especialista em pesquisa para colaborar com você",
+        "Создай специализированного Bot-исследователя для совместной работы"
+    ),
+    row!(
+        "Create routine",
+        "ルーチンを作成",
+        "루틴 만들기",
+        "Routine erstellen",
+        "Créer la routine",
+        "Crear rutina",
+        "Criar rotina",
+        "Создать задачу"
+    ),
+    row!(
+        "Create your first Bot",
+        "最初の Bot を作成",
+        "첫 번째 Bot 만들기",
+        "Ersten Bot erstellen",
+        "Créer votre premier Bot",
+        "Crea tu primer Bot",
+        "Crie seu primeiro Bot",
+        "Создайте первого Bot"
+    ),
+    row!(
+        "Cross-Session DREAM",
+        "セッション横断 DREAM",
+        "크로스 세션 DREAM",
+        "Sitzungsübergreifendes DREAM",
+        "DREAM inter-sessions",
+        "DREAM entre sesiones",
+        "DREAM entre sessões",
+        "Межсессионный DREAM"
+    ),
+    row!(
+        "Custom",
+        "カスタム",
+        "사용자 지정",
+        "Benutzerdefiniert",
+        "Personnalisé",
+        "Personalizado",
+        "Personalizado",
+        "Свой"
+    ),
+    row!(
+        "Custom Silhouette",
+        "カスタムシルエット",
+        "사용자 지정 실루엣",
+        "Eigene Silhouette",
+        "Silhouette personnalisée",
+        "Silueta personalizada",
+        "Silhueta personalizada",
+        "Свой силуэт"
+    ),
+    row!(
+        "Custom image",
+        "カスタム画像",
+        "사용자 지정 이미지",
+        "Eigenes Bild",
+        "Image personnalisée",
+        "Imagen personalizada",
+        "Imagem personalizada",
+        "Своё изображение"
+    ),
+    row!(
+        "Customize",
+        "カスタマイズ",
+        "사용자 지정",
+        "Anpassen",
+        "Personnaliser",
+        "Personalizar",
+        "Personalizar",
+        "Настроить"
+    ),
+    row!(
+        "Daily 09:00",
+        "毎日 09:00",
+        "매일 09:00",
+        "Täglich 09:00",
+        "Quotidien 09:00",
+        "Diario 09:00",
+        "Diário 09:00",
+        "Ежедневно 09:00"
+    ),
+    row!(
+        "Daily 18:00",
+        "毎日 18:00",
+        "매일 18:00",
+        "Täglich 18:00",
+        "Quotidien 18:00",
+        "Diario 18:00",
+        "Diário 18:00",
+        "Ежедневно 18:00"
+    ),
+    row!(
+        "Daily Chief of Staff",
+        "日々の秘書長",
+        "데일리 비서실장",
+        "Täglicher Stabschef",
+        "Chef de cabinet quotidien",
+        "Jefe de gabinete diario",
+        "Chefe de gabinete diário",
+        "Ежедневный ассистент"
+    ),
+    row!(
+        "Default",
+        "既定",
+        "기본값",
+        "Standard",
+        "Par défaut",
+        "Predeterminado",
+        "Padrão",
+        "По умолчанию"
+    ),
+    row!(
+        "Delegate code work",
+        "コード作業を委任",
+        "코드 작업 위임",
+        "Code-Arbeit delegieren",
+        "Déléguer le travail de code",
+        "Delegar trabajo de código",
+        "Delegar trabalho de código",
+        "Делегировать работу с кодом"
+    ),
+    row!(
+        "Delete Bot",
+        "Bot を削除",
+        "Bot 삭제",
+        "Bot löschen",
+        "Supprimer le Bot",
+        "Eliminar Bot",
+        "Excluir Bot",
+        "Удалить Bot"
+    ),
+    row!(
+        "Delete Group",
+        "グループを削除",
+        "그룹 삭제",
+        "Gruppe löschen",
+        "Supprimer le groupe",
+        "Eliminar grupo",
+        "Excluir grupo",
+        "Удалить группу"
+    ),
+    row!(
+        "Delete this group chat?",
+        "このグループチャットを削除しますか？",
+        "이 그룹 채팅을 삭제하시겠습니까?",
+        "Diesen Gruppenchat löschen?",
+        "Supprimer cette discussion de groupe ?",
+        "¿Eliminar este chat grupal?",
+        "Excluir este chat em grupo?",
+        "Удалить этот групповой чат?"
+    ),
+    row!(
+        "Details",
+        "詳細",
+        "세부 정보",
+        "Details",
+        "Détails",
+        "Detalles",
+        "Detalhes",
+        "Детали"
+    ),
+    row!(
+        "Discovering models…",
+        "モデルを検出中…",
+        "모델 검색 중…",
+        "Modelle werden gesucht…",
+        "Découverte des modèles…",
+        "Descubriendo modelos…",
+        "Descobrindo modelos…",
+        "Поиск моделей…"
+    ),
+    row!(
+        "Distill & Apply",
+        "抽出して適用",
+        "추출 및 적용",
+        "Extrahieren & anwenden",
+        "Distiller et appliquer",
+        "Destilar y aplicar",
+        "Destilar e aplicar",
+        "Извлечь и применить"
+    ),
+    row!(
+        "Distill durable facts from past human-authored sessions.",
+        "過去の会話セッションから長期的に役立つ事実を抽出します。",
+        "과거 대화 세션에서 오래 유지할 핵심 정보를 추출합니다.",
+        "Extrahiere dauerhafte Fakten aus vergangenen Sitzungen.",
+        "Extrayez les faits durables des sessions passées.",
+        "Destila hechos duraderos de sesiones pasadas.",
+        "Extraia fatos duradouros de sessões anteriores.",
+        "Извлеките важные факты из прошлых диалогов."
+    ),
+    row!(
+        "Done",
+        "完了",
+        "완료",
+        "Fertig",
+        "Terminé",
+        "Listo",
+        "Concluído",
+        "Готово"
+    ),
+    row!(
+        "Drag 3D · Scroll · Click",
+        "3D ドラッグ · スクロール · クリック",
+        "3D 드래그 · 스크롤 · 클릭",
+        "3D ziehen · Scrollen · Klicken",
+        "Glisser 3D · Défiler · Cliquer",
+        "Arrastra 3D · Desplaza · Haz clic",
+        "Arraste 3D · Role · Clique",
+        "Вращайте 3D · Прокрутка · Клик"
+    ),
+    row!(
+        "Drag to rotate 3D · Scroll to browse · Click any Bot to adopt",
+        "ドラッグで 3D 回転 · スクロールで閲覧 · Bot をクリックして迎える",
+        "드래그하여 3D 회전 · 스크롤하여 탐색 · Bot을 클릭해 입양",
+        "Ziehen zum 3D-Drehen · Scrollen zum Stöbern · Bot anklicken zum Adoptieren",
+        "Glisser pour pivoter en 3D · Défiler · Cliquer sur un Bot pour l'adopter",
+        "Arrastra para rotar en 3D · Desplaza · Haz clic en un Bot para adoptarlo",
+        "Arraste para girar em 3D · Role · Clique em um Bot para adotar",
+        "Перетащите для вращения 3D · Прокрутите · Нажмите на Bot, чтобы выбрать"
+    ),
+    row!(
+        "Drag to rotate 3D · Scroll · Click to pick",
+        "ドラッグで 3D 回転 · スクロール · クリックで選択",
+        "드래그하여 3D 회전 · 스크롤 · 클릭하여 선택",
+        "Ziehen zum 3D-Drehen · Scrollen · Klicken zum Auswählen",
+        "Glisser pour pivoter en 3D · Défiler · Cliquer pour choisir",
+        "Arrastra para rotar en 3D · Desplaza · Haz clic para elegir",
+        "Arraste para girar em 3D · Role · Clique para escolher",
+        "Вращайте 3D · Прокрутите · Нажмите для выбора"
+    ),
+    row!(
+        "Drifted",
+        "差分あり",
+        "변경 감지됨",
+        "Abgewichen",
+        "Modifié",
+        "Desincronizado",
+        "Alterado",
+        "Изменён"
+    ),
+    row!(
+        "Edit",
+        "編集",
+        "편집",
+        "Bearbeiten",
+        "Modifier",
+        "Editar",
+        "Editar",
+        "Изменить"
+    ),
+    row!(
+        "Emerald",
+        "エメラルド",
+        "에메랄드",
+        "Smaragd",
+        "Émeraude",
+        "Esmeralda",
+        "Esmeralda",
+        "Изумрудный"
+    ),
+    row!(
+        "Emoji",
+        "絵文字",
+        "이모지",
+        "Emoji",
+        "Émoji",
+        "Emoji",
+        "Emoji",
+        "Эмодзи"
+    ),
+    row!(
+        "Empty folder",
+        "空のフォルダー",
+        "빈 폴더",
+        "Leerer Ordner",
+        "Dossier vide",
+        "Carpeta vacía",
+        "Pasta vazia",
+        "Пустая папка"
+    ),
+    row!(
+        "Enabled",
+        "有効",
+        "활성화됨",
+        "Aktiviert",
+        "Activé",
+        "Activado",
+        "Ativado",
+        "Включено"
+    ),
+    row!(
+        "Engineering Partner",
+        "エンジニアリングパートナー",
+        "엔지니어링 파트너",
+        "Engineering-Partner",
+        "Partenaire d'ingénierie",
+        "Compañero de ingeniería",
+        "Parceiro de engenharia",
+        "Инженерный партнёр"
+    ),
+    row!(
+        "Enter both a routine title and instructions.",
+        "ルーチン名と指示内容の両方を入力してください。",
+        "루틴 제목과 지시 내용을 모두 입력하세요.",
+        "Gib sowohl einen Routinetitel als auch Anweisungen ein.",
+        "Veuillez saisir un titre et des instructions pour la routine.",
+        "Introduce tanto el título como las instrucciones de la rutina.",
+        "Informe o título e as instruções da rotina.",
+        "Укажите название задачи и инструкции."
+    ),
+    row!(
+        "Every 6h",
+        "6時間ごと",
+        "6시간마다",
+        "Alle 6 Std.",
+        "Toutes les 6h",
+        "Cada 6 h",
+        "A cada 6h",
+        "Каждые 6 ч"
+    ),
+    row!(
+        "Every hour",
+        "毎時",
+        "매시간",
+        "Stündlich",
+        "Chaque heure",
+        "Cada hora",
+        "A cada hora",
+        "Каждый час"
+    ),
+    row!(
+        "Export",
+        "エクスポート",
+        "내보내기",
+        "Exportieren",
+        "Exporter",
+        "Exportar",
+        "Exportar",
+        "Экспорт"
+    ),
+    row!(
+        "Filter bots to add…",
+        "追加する Bot を検索…",
+        "추가할 Bot 필터링…",
+        "Bots zum Hinzufügen filtern…",
+        "Filtrer les Bots à ajouter…",
+        "Filtrar Bots para añadir…",
+        "Filtrar Bots para adicionar…",
+        "Фильтр Bot для добавления…"
+    ),
+    row!(
+        "Filter models…",
+        "モデルを検索…",
+        "모델 필터링…",
+        "Modelle filtern…",
+        "Filtrer les modèles…",
+        "Filtrar modelos…",
+        "Filtrar modelos…",
+        "Фильтр моделей…"
+    ),
+    row!(
+        "Fox",
+        "キツネ",
+        "여우",
+        "Fuchs",
+        "Renard",
+        "Zorro",
+        "Raposa",
+        "Лиса"
+    ),
+    row!(
+        "Group Members",
+        "グループメンバー",
+        "그룹 멤버",
+        "Gruppenmitglieder",
+        "Membres du groupe",
+        "Miembros del grupo",
+        "Membros do grupo",
+        "Участники группы"
+    ),
+    row!(
+        "Group Settings",
+        "グループ設定",
+        "그룹 설정",
+        "Gruppeneinstellungen",
+        "Paramètres du groupe",
+        "Ajustes del grupo",
+        "Configurações do grupo",
+        "Настройки группы"
+    ),
+    row!(
+        "Group name",
+        "グループ名",
+        "그룹 이름",
+        "Gruppenname",
+        "Nom du groupe",
+        "Nombre del grupo",
+        "Nome do grupo",
+        "Название группы"
+    ),
+    row!(
+        "Groups",
+        "グループ",
+        "그룹",
+        "Gruppen",
+        "Groupes",
+        "Grupos",
+        "Grupos",
+        "Группы"
+    ),
+    row!(
+        "Hide JSON",
+        "JSON を隠す",
+        "JSON 숨기기",
+        "JSON ausblenden",
+        "Masquer le JSON",
+        "Ocultar JSON",
+        "Ocultar JSON",
+        "Скрыть JSON"
+    ),
+    row!(
+        "High Autonomy",
+        "高自律",
+        "높은 자율성",
+        "Hohe Autonomie",
+        "Haute autonomie",
+        "Alta autonomía",
+        "Alta autonomia",
+        "Высокая автономность"
+    ),
+    row!(
+        "Home Workspace",
+        "ホームワークスペース",
+        "홈 워크스페이스",
+        "Home-Arbeitsbereich",
+        "Espace personnel",
+        "Espacio principal",
+        "Espaço principal",
+        "Домашняя папка"
+    ),
+    row!(
+        "Hourly",
+        "毎時",
+        "매시간",
+        "Stündlich",
+        "Toutes les heures",
+        "Cada hora",
+        "De hora em hora",
+        "Ежечасно"
+    ),
+    row!(
+        "Identity & Behavior",
+        "アイデンティティと振る舞い",
+        "정체성 및 동작",
+        "Identität & Verhalten",
+        "Identité et comportement",
+        "Identidad y comportamiento",
+        "Identidade e comportamento",
+        "Личность и поведение"
+    ),
+    row!(
+        "Idle",
+        "待機中",
+        "유휴",
+        "Inaktiv",
+        "Inactif",
+        "Inactivo",
+        "Ocioso",
+        "Ожидание"
+    ),
+    row!(
+        "Idle Bots Cleanup",
+        "休眠 Bot の整理",
+        "유휴 Bot 정리",
+        "Inaktive Bots aufräumen",
+        "Nettoyage des Bots inactifs",
+        "Limpieza de Bots inactivos",
+        "Limpeza de Bots ociosos",
+        "Очистка неактивных Bot"
+    ),
+    row!(
+        "Image",
+        "画像",
+        "이미지",
+        "Bild",
+        "Image",
+        "Imagen",
+        "Imagem",
+        "Изображение"
+    ),
+    row!(
+        "In 1 hour",
+        "1時間後",
+        "1시간 후",
+        "In 1 Stunde",
+        "Dans 1 heure",
+        "En 1 hora",
+        "Em 1 hora",
+        "Через 1 час"
+    ),
+    row!(
+        "Indigo",
+        "インディゴ",
+        "인디고",
+        "Indigo",
+        "Indigo",
+        "Índigo",
+        "Índigo",
+        "Индиго"
+    ),
+    row!(
+        "Initializing workspace and memory",
+        "ワークスペースとメモリを初期化中",
+        "워크스페이스 및 메모리 초기화 중",
+        "Arbeitsbereich und Speicher werden initialisiert",
+        "Initialisation de l'espace de travail et de la mémoire",
+        "Inicializando espacio de trabajo y memoria",
+        "Inicializando espaço de trabalho e memória",
+        "Инициализация рабочей области и памяти"
+    ),
+    row!(
+        "Inspect MEMORY.md, SOUL.md & topic notes",
+        "MEMORY.md・SOUL.md・トピックノートを確認",
+        "MEMORY.md, SOUL.md 및 주제 노트 확인",
+        "MEMORY.md, SOUL.md & Themennotizen ansehen",
+        "Consulter MEMORY.md, SOUL.md et les notes",
+        "Explorar MEMORY.md, SOUL.md y notas de tema",
+        "Inspecionar MEMORY.md, SOUL.md e notas de tópico",
+        "Просмотр MEMORY.md, SOUL.md и заметок"
+    ),
+    row!(
+        "JSON", "JSON", "JSON", "JSON", "JSON", "JSON", "JSON", "JSON"
+    ),
+    row!(
+        "Keep saved",
+        "保存済みを維持",
+        "저장본 유지",
+        "Gespeicherte behalten",
+        "Garder la sauvegarde",
+        "Mantener guardado",
+        "Manter salvo",
+        "Оставить сохранённое"
+    ),
+    row!(
+        "Lead",
+        "リード",
+        "리드",
+        "Leitung",
+        "Principal",
+        "Líder",
+        "Líder",
+        "Ведущий"
+    ),
+    row!(
+        "Lead Bot",
+        "リード Bot",
+        "리드 Bot",
+        "Leitender Bot",
+        "Bot principal",
+        "Bot líder",
+        "Bot líder",
+        "Ведущий Bot"
+    ),
+    row!(
+        "Leave all unchecked to allow workspace access as needed, or pick specific projects.",
+        "すべて未選択のままにすると必要に応じてアクセスを許可します。特定のプロジェクトを選ぶこともできます。",
+        "모두 선택 해제하면 필요에 따라 접근을 허용하며, 특정 프로젝트만 지정할 수도 있습니다.",
+        "Lasse alle abgewählt für bedarfsweisen Zugriff oder wähle bestimmte Projekte aus.",
+        "Laissez tout décoché pour autoriser l'accès selon les besoins, ou choisissez des projets précis.",
+        "Deja todo sin marcar para permitir acceso según sea necesario, o elige proyectos específicos.",
+        "Deixe tudo desmarcado para permitir acesso conforme necessário, ou escolha projetos específicos.",
+        "Оставьте всё неотмеченным для доступа по необходимости или выберите конкретные проекты."
+    ),
+    row!(
+        "Library",
+        "ライブラリ",
+        "라이브러리",
+        "Bibliothek",
+        "Bibliothèque",
+        "Biblioteca",
+        "Biblioteca",
+        "Библиотека"
+    ),
+    row!(
+        "Loading available Agents & models…",
+        "利用可能なエージェントとモデルを読み込み中…",
+        "사용 가능한 에이전트 및 모델 불러오는 중…",
+        "Verfügbare Agenten & Modelle werden geladen…",
+        "Chargement des agents et modèles disponibles…",
+        "Cargando agentes y modelos disponibles…",
+        "Carregando agentes e modelos disponíveis…",
+        "Загрузка доступных агентов и моделей…"
+    ),
+    row!(
+        "Local",
+        "ローカル",
+        "로컬",
+        "Lokal",
+        "Local",
+        "Local",
+        "Local",
+        "Локально"
+    ),
+    row!(
+        "Look Around",
+        "定期見回り",
+        "주변 살피기",
+        "Umschauen",
+        "Veille proactive",
+        "Exploración",
+        "Olhar ao redor",
+        "Обзор"
+    ),
+    row!(
+        "Make Lead",
+        "リードに設定",
+        "리드로 지정",
+        "Als Leitung festlegen",
+        "Définir comme principal",
+        "Hacer líder",
+        "Tornar líder",
+        "Сделать ведущим"
+    ),
+    row!(
+        "Mark resolved",
+        "解決済みにする",
+        "해결됨으로 표시",
+        "Als gelöst markieren",
+        "Marquer comme résolu",
+        "Marcar como resuelto",
+        "Marcar como resolvido",
+        "Отметить решённым"
+    ),
+    row!(
+        "Mascot",
+        "マスコット",
+        "마스코트",
+        "Maskottchen",
+        "Mascotte",
+        "Mascota",
+        "Mascote",
+        "Маскот"
+    ),
+    row!(
+        "Member Libraries",
+        "メンバーのライブラリ",
+        "멤버 라이브러리",
+        "Mitglieder-Bibliotheken",
+        "Bibliothèques des membres",
+        "Bibliotecas de miembros",
+        "Bibliotecas dos membros",
+        "Библиотеки участников"
+    ),
+    row!(
+        "Members",
+        "メンバー",
+        "멤버",
+        "Mitglieder",
+        "Membres",
+        "Miembros",
+        "Membros",
+        "Участники"
+    ),
+    row!(
+        "Memory & DREAM",
+        "メモリと DREAM",
+        "메모리 및 DREAM",
+        "Speicher & DREAM",
+        "Mémoire et DREAM",
+        "Memoria y DREAM",
+        "Memória e DREAM",
+        "Память и DREAM"
+    ),
+    row!(
+        "Memory note cannot be empty.",
+        "メモリノートを入力してください。",
+        "메모리 노트는 비워 둘 수 없습니다.",
+        "Die Speichernotiz darf nicht leer sein.",
+        "La note de mémoire ne peut pas être vide.",
+        "La nota de memoria no puede estar vacía.",
+        "A nota de memória não pode ficar vazia.",
+        "Заметка памяти не может быть пустой."
+    ),
+    row!(
+        "Mention @Bot to address a specialist, or @everyone to collaborate together.",
+        "@Bot で特定の担当に呼びかけるか、@everyone で全員と協力できます。",
+        "@Bot으로 특정 전문가를 호출하거나 @everyone으로 함께 협업하세요.",
+        "Erwähne @Bot für einen Spezialisten oder @everyone für gemeinsame Zusammenarbeit.",
+        "Mentionnez @Bot pour solliciter un spécialiste, ou @everyone pour collaborer ensemble.",
+        "Menciona @Bot para dirigirte a un especialista, o @everyone para colaborar juntos.",
+        "Mencione @Bot para falar com um especialista ou @everyone para colaborar juntos.",
+        "Упомяните @Bot для обращения к специалисту или @everyone для совместной работы."
+    ),
+    row!(
+        "Message group (use @Bot or @everyone)…",
+        "グループに送信（@Bot または @everyone を使用）…",
+        "그룹에 메시지 보내기 (@Bot 또는 @everyone 사용)…",
+        "Nachricht an Gruppe (@Bot oder @everyone verwenden)…",
+        "Message au groupe (@Bot ou @everyone)…",
+        "Mensaje al grupo (usa @Bot o @everyone)…",
+        "Mensagem ao grupo (use @Bot ou @everyone)…",
+        "Сообщение в группу (@Bot или @everyone)…"
+    ),
+    row!(
+        "Mode",
+        "モード",
+        "모드",
+        "Modus",
+        "Mode",
+        "Modo",
+        "Modo",
+        "Режим"
+    ),
+    row!(
+        "Model",
+        "モデル",
+        "모델",
+        "Modell",
+        "Modèle",
+        "Modelo",
+        "Modelo",
+        "Модель"
+    ),
+    row!(
+        "Name your companion",
+        "相棒に名前を付ける",
+        "동반자 이름 짓기",
+        "Gib deinem Begleiter einen Namen",
+        "Nommez votre compagnon",
+        "Nombra a tu compañero",
+        "Dê um nome ao seu companheiro",
+        "Назовите своего помощника"
+    ),
+    row!(
+        "Needs you",
+        "確認待ち",
+        "확인 필요",
+        "Braucht dich",
+        "Action requise",
+        "Te necesita",
+        "Precisa de você",
+        "Требует внимания"
+    ),
+    row!(
+        "New",
+        "新規",
+        "새로 만들기",
+        "Neu",
+        "Nouveau",
+        "Nuevo",
+        "Novo",
+        "Новый"
+    ),
+    row!(
+        "New Bot",
+        "新しい Bot",
+        "새 Bot",
+        "Neuer Bot",
+        "Nouveau Bot",
+        "Nuevo Bot",
+        "Novo Bot",
+        "Новый Bot"
+    ),
+    row!(
+        "New Group",
+        "新規グループ",
+        "새 그룹",
+        "Neue Gruppe",
+        "Nouveau groupe",
+        "Nuevo grupo",
+        "Novo grupo",
+        "Новая группа"
+    ),
+    row!(
+        "New Group Chat",
+        "新しいグループチャット",
+        "새 그룹 채팅",
+        "Neuer Gruppenchat",
+        "Nouveau groupe de discussion",
+        "Nuevo chat grupal",
+        "Novo chat em grupo",
+        "Новый групповой чат"
+    ),
+    row!(
+        "New Topic Note",
+        "新しいトピックノート",
+        "새 주제 노트",
+        "Neue Themennotiz",
+        "Nouvelle note de sujet",
+        "Nueva nota de tema",
+        "Nova nota de tópico",
+        "Новая заметка по теме"
+    ),
+    row!(
+        "New chat",
+        "新しいチャット",
+        "새 대화",
+        "Neuer Chat",
+        "Nouveau chat",
+        "Nuevo chat",
+        "Novo chat",
+        "Новый чат"
+    ),
+    row!(
+        "New routine prompt",
+        "新しいルーチンを作成",
+        "새 루틴 프롬프트",
+        "Neue Routine-Anweisung",
+        "Nouvelle consigne de routine",
+        "Nueva instrucción de rutina",
+        "Novo prompt de rotina",
+        "Новая регулярная задача"
+    ),
+    row!(
+        "No Agents or model providers configured yet. Configure a provider or sign in to an Agent in Settings.",
+        "エージェントやモデルプロバイダーが未設定です。設定でプロバイダーを構成するか、エージェントにサインインしてください。",
+        "설정된 에이전트나 모델 프로바이더가 아직 없습니다. 설정에서 프로바이더를 구성하거나 에이전트에 로그인하세요.",
+        "Noch keine Agenten oder Modellanbieter konfiguriert. Konfiguriere einen Anbieter oder melde dich in den Einstellungen bei einem Agenten an.",
+        "Aucun agent ni fournisseur de modèle configuré. Configurez un fournisseur ou connectez-vous à un agent dans les paramètres.",
+        "Aún no hay agentes ni proveedores de modelos configurados. Configura un proveedor o inicia sesión en un agente en Ajustes.",
+        "Nenhum agente ou provedor de modelo configurado ainda. Configure um provedor ou entre em um agente nas Configurações.",
+        "Агенты и провайдеры моделей ещё не настроены. Настройте провайдера или войдите в агента в Настройках."
+    ),
+    row!(
+        "No Bots yet",
+        "まだ Bot がありません",
+        "아직 Bot이 없습니다",
+        "Noch keine Bots",
+        "Aucun Bot pour le moment",
+        "Aún no hay Bots",
+        "Ainda não há Bots",
+        "Пока нет Bot"
+    ),
+    row!(
+        "No groups yet",
+        "まだグループがありません",
+        "아직 그룹이 없습니다",
+        "Noch keine Gruppen",
+        "Aucun groupe pour le moment",
+        "Aún no hay grupos",
+        "Ainda não há grupos",
+        "Пока нет групп"
+    ),
+    row!(
+        "No matches",
+        "一致する項目がありません",
+        "일치하는 항목이 없습니다",
+        "Keine Treffer",
+        "Aucun résultat",
+        "Sin coincidencias",
+        "Nenhum resultado",
+        "Нет совпадений"
+    ),
+    row!(
+        "No matching models under this provider.",
+        "このプロバイダーに一致するモデルがありません。",
+        "이 프로바이더에서 일치하는 모델이 없습니다.",
+        "Keine passenden Modelle bei diesem Anbieter.",
+        "Aucun modèle correspondant pour ce fournisseur.",
+        "No hay modelos coincidentes en este proveedor.",
+        "Nenhum modelo correspondente neste provedor.",
+        "Нет подходящих моделей у этого провайдера."
+    ),
+    row!(
+        "No repositories added yet.",
+        "リポジトリがまだ追加されていません。",
+        "아직 추가된 저장소가 없습니다.",
+        "Noch keine Repositories hinzugefügt.",
+        "Aucun dépôt ajouté pour le moment.",
+        "Aún no se han añadido repositorios.",
+        "Nenhum repositório adicionado ainda.",
+        "Репозитории ещё не добавлены."
+    ),
+    row!(
+        "No routines yet. Add one here or ask the Bot in chat.",
+        "ルーチンはまだありません。ここで追加するか、チャットで Bot に依頼してください。",
+        "아직 루틴이 없습니다. 여기에서 추가하거나 채팅에서 Bot에게 요청하세요.",
+        "Noch keine Routinen. Füge hier eine hinzu oder bitte den Bot im Chat.",
+        "Aucune routine pour le moment. Ajoutez-en une ici ou demandez au Bot dans le chat.",
+        "Aún no hay rutinas. Añade una aquí o pídeselo al Bot en el chat.",
+        "Ainda não há rotinas. Adicione uma aqui ou peça ao Bot no chat.",
+        "Регулярных задач пока нет. Добавьте здесь или попросите Bot в чате."
+    ),
+    row!(
+        "No topic notes yet.",
+        "トピックノートはまだありません。",
+        "아직 주제 노트가 없습니다.",
+        "Noch keine Themennotizen.",
+        "Aucune note de sujet pour le moment.",
+        "Aún no hay notas de tema.",
+        "Ainda não há notas de tópico.",
+        "Заметок по темам пока нет."
+    ),
+    row!(
+        "Obsidian",
+        "オブシディアン",
+        "옵시디언",
+        "Obsidian",
+        "Obsidienne",
+        "Obsidiana",
+        "Obsidiana",
+        "Обсидиан"
+    ),
+    row!(
+        "Off",
+        "オフ",
+        "끔",
+        "Aus",
+        "Désactivé",
+        "Desactivado",
+        "Desligado",
+        "Выкл"
+    ),
+    row!(
+        "On", "オン", "켬", "Ein", "Activé", "Activado", "Ligado", "Вкл"
+    ),
+    row!(
+        "One line on what it helps you with (optional)",
+        "手伝ってほしい内容を一言で（任意）",
+        "도움을 받을 내용을 한 줄로 입력 (선택)",
+        "Kurzbeschreibung, wobei er dir hilft (optional)",
+        "Une ligne sur ce qu'il vous aide à faire (facultatif)",
+        "Una línea sobre en qué te ayuda (opcional)",
+        "Uma linha sobre no que ele ajuda você (opcional)",
+        "В одной строке: чем он помогает (необязательно)"
+    ),
+    row!(
+        "One-shot",
+        "1回のみ",
+        "1회 실행",
+        "Einmalig",
+        "Une seule fois",
+        "Una vez",
+        "Uma vez",
+        "Однократно"
+    ),
+    row!(
+        "Online",
+        "オンライン",
+        "온라인",
+        "Online",
+        "En ligne",
+        "En línea",
+        "Online",
+        "В сети"
+    ),
+    row!(
+        "Optional group name (auto-named from members if blank)",
+        "グループ名（任意・空欄ならメンバー名から自動命名）",
+        "그룹 이름 (선택 · 비워 두면 멤버 이름으로 자동 생성)",
+        "Optionaler Gruppenname (leer = automatisch aus Mitgliedern)",
+        "Nom du groupe facultatif (nommé automatiquement si vide)",
+        "Nombre de grupo opcional (se genera con los miembros si está vacío)",
+        "Nome do grupo opcional (gerado dos membros se vazio)",
+        "Название группы (необязательно, по умолчанию из участников)"
+    ),
+    row!(
+        "Options",
+        "オプション",
+        "옵션",
+        "Optionen",
+        "Options",
+        "Opciones",
+        "Opções",
+        "Параметры"
+    ),
+    row!(
+        "Or start from a role",
+        "または役割テンプレートから開始",
+        "또는 역할 템플릿으로 시작",
+        "Oder mit einer Rolle starten",
+        "Ou commencer par un rôle",
+        "O empieza desde un rol",
+        "Ou comece por um papel",
+        "Или начните с роли"
+    ),
+    row!(
+        "Otter",
+        "カワウソ",
+        "수달",
+        "Otter",
+        "Loutre",
+        "Nutria",
+        "Lontra",
+        "Выдра"
+    ),
+    row!(
+        "Owl",
+        "フクロウ",
+        "부엉이",
+        "Eule",
+        "Hibou",
+        "Búho",
+        "Coruja",
+        "Сова"
+    ),
+    row!(
+        "Pause",
+        "一時停止",
+        "일시 중지",
+        "Pausieren",
+        "Mettre en pause",
+        "Pausar",
+        "Pausar",
+        "Пауза"
+    ),
+    row!(
+        "Pause all",
+        "すべて一時停止",
+        "모두 일시 중지",
+        "Alle pausieren",
+        "Tout mettre en pause",
+        "Pausar todo",
+        "Pausar tudo",
+        "Приостановить всех"
+    ),
+    row!(
+        "Paused",
+        "一時停止中",
+        "일시 중지됨",
+        "Pausiert",
+        "En pause",
+        "En pausa",
+        "Pausado",
+        "На паузе"
+    ),
+    row!(
+        "Pending next turn",
+        "次のターンから適用",
+        "다음 턴에 적용 예정",
+        "Ab dem nächsten Zug aktiv",
+        "Actif au prochain tour",
+        "Pendiente para el próximo turno",
+        "Pendente para o próximo turno",
+        "Применится со следующего хода"
+    ),
+    row!(
+        "Periodically checks workspace signals and surfaces highlights.",
+        "ワークスペースの変化を定期的に確認し、重要な動きを知らせます。",
+        "워크스페이스 신호를 주기적으로 확인하고 주요 변경 사항을 알려줍니다.",
+        "Prüft regelmäßig Arbeitsbereich-Signale und hebt Wichtiges hervor.",
+        "Vérifie périodiquement les signaux de l'espace de travail et remonte l'essentiel.",
+        "Revisa periódicamente las señales del espacio de trabajo y destaca lo importante.",
+        "Verifica periodicamente sinais do espaço de trabalho e destaca novidades.",
+        "Периодически проверяет рабочую область и выделяет важное."
+    ),
+    row!(
+        "Permanently delete this Bot and its memory?",
+        "この Bot とその記憶を完全に削除しますか？",
+        "이 Bot과 메모리를 영구적으로 삭제하시겠습니까?",
+        "Diesen Bot und seinen Speicher dauerhaft löschen?",
+        "Supprimer définitivement ce Bot et sa mémoire ?",
+        "¿Eliminar permanentemente este Bot y su memoria?",
+        "Excluir permanentemente este Bot e sua memória?",
+        "Удалить этого Bot и его память навсегда?"
+    ),
+    row!(
+        "Persistent specialist AI teammates with long-term memory, routines, and group collaboration. Click any Bot above to begin.",
+        "長期記憶・ルーチン・グループ協働を備えた専門 AI チームメイト。上の Bot をクリックして始めましょう。",
+        "장기 기억, 루틴, 그룹 협업 기능을 갖춘 전문 AI 팀원입니다. 위의 Bot을 클릭해 시작하세요.",
+        "Dauerhafte spezialisierte KI-Teamkollegen mit Langzeitgedächtnis, Routinen und Gruppenarbeit. Klicke oben auf einen Bot, um zu starten.",
+        "Coéquipiers IA spécialisés avec mémoire longue durée, routines et collaboration de groupe. Cliquez sur un Bot ci-dessus pour commencer.",
+        "Compañeros de IA especializados con memoria a largo plazo, rutinas y colaboración grupal. Haz clic en cualquier Bot arriba para empezar.",
+        "Colegas de IA especializados com memória de longo prazo, rotinas e colaboração em grupo. Clique em qualquer Bot acima para começar.",
+        "Постоянные ИИ-помощники с долгосрочной памятью, регулярными задачами и групповой работой. Нажмите на любого Bot выше, чтобы начать."
+    ),
+    row!(
+        "Pick a companion",
+        "相棒を選ぶ",
+        "동반자 선택",
+        "Wähle einen Begleiter",
+        "Choisissez un compagnon",
+        "Elige un compañero",
+        "Escolha um companheiro",
+        "Выберите помощника"
+    ),
+    row!(
+        "Pin",
+        "ピン留め",
+        "고정",
+        "Anheften",
+        "Épingler",
+        "Fijar",
+        "Fixar",
+        "Закрепить"
+    ),
+    row!(
+        "Pinned",
+        "ピン留め",
+        "고정됨",
+        "Angeheftet",
+        "Épinglés",
+        "Fijados",
+        "Fixados",
+        "Закреплённые"
+    ),
+    row!(
+        "Plum",
+        "プラム",
+        "플럼",
+        "Pflaume",
+        "Prune",
+        "Ciruela",
+        "Ameixa",
+        "Сливовый"
+    ),
+    row!(
+        "Preset Avatars",
+        "プリセットアバター",
+        "프리셋 아바타",
+        "Voreingestellte Avatare",
+        "Avatars prédéfinis",
+        "Avatares predefinidos",
+        "Avatares predefinidos",
+        "Готовые аватары"
+    ),
+    row!(
+        "Preview",
+        "プレビュー",
+        "미리보기",
+        "Vorschau",
+        "Aperçu",
+        "Vista previa",
+        "Pré-visualizar",
+        "Предпросмотр"
+    ),
+    row!(
+        "Profile saved.",
+        "プロフィールを保存しました。",
+        "프로필이 저장되었습니다.",
+        "Profil gespeichert.",
+        "Profil enregistré.",
+        "Perfil guardado.",
+        "Perfil salvo.",
+        "Профиль сохранён."
+    ),
+    row!(
+        "Projects",
+        "プロジェクト",
+        "프로젝트",
+        "Projekte",
+        "Projets",
+        "Proyectos",
+        "Projetos",
+        "Проекты"
+    ),
+    row!(
+        "Projects · All",
+        "プロジェクト · すべて",
+        "프로젝트 · 전체",
+        "Projekte · Alle",
+        "Projets · Tous",
+        "Proyectos · Todos",
+        "Projetos · Todos",
+        "Проекты · Все"
+    ),
+    row!(
+        "Provider",
+        "プロバイダー",
+        "프로바이더",
+        "Anbieter",
+        "Fournisseur",
+        "Proveedor",
+        "Provedor",
+        "Провайдер"
+    ),
+    row!(
+        "Provider / Auth",
+        "プロバイダー / 認証",
+        "프로바이더 / 인증",
+        "Anbieter / Auth",
+        "Fournisseur / Auth",
+        "Proveedor / Auth",
+        "Provedor / Auth",
+        "Провайдер / Вход"
+    ),
+    row!(
+        "Ready to chat",
+        "チャットできます",
+        "대화 준비 완료",
+        "Bereit zum Chatten",
+        "Prêt à discuter",
+        "Listo para chatear",
+        "Pronto para conversar",
+        "Готов к чату"
+    ),
+    row!(
+        "Refresh",
+        "更新",
+        "새로고침",
+        "Aktualisieren",
+        "Actualiser",
+        "Actualizar",
+        "Atualizar",
+        "Обновить"
+    ),
+    row!(
+        "Reply style",
+        "返信スタイル",
+        "응답 스타일",
+        "Antwortstil",
+        "Style de réponse",
+        "Estilo de respuesta",
+        "Estilo de resposta",
+        "Стиль ответов"
+    ),
+    row!(
+        "Research Analyst",
+        "リサーチアナリスト",
+        "리서치 애널리스트",
+        "Recherche-Analyst",
+        "Analyste de recherche",
+        "Analista de investigación",
+        "Analista de pesquisa",
+        "Аналитик-исследователь"
+    ),
+    row!(
+        "Resume",
+        "再開",
+        "재개",
+        "Fortsetzen",
+        "Reprendre",
+        "Reanudar",
+        "Retomar",
+        "Возобновить"
+    ),
+    row!(
+        "Review your current memory and suggest what we should remember",
+        "現在の長期記憶を確認し、覚えておくべきことを提案して",
+        "현재 장기 메모리를 검토하고 기억해 둘 내용을 제안해 줘",
+        "Prüfe deinen aktuellen Speicher und schlage vor, was wir uns merken sollten",
+        "Examine ta mémoire actuelle et suggère ce que nous devrions retenir",
+        "Revisa tu memoria actual y sugiere qué deberíamos recordar",
+        "Revise sua memória atual e sugira o que devemos lembrar",
+        "Просмотри текущую память и предложи, что стоит запомнить"
+    ),
+    row!(
+        "Robot",
+        "ロボット",
+        "로봇",
+        "Roboter",
+        "Robot",
+        "Robot",
+        "Robô",
+        "Робот"
+    ),
+    row!(
+        "Rose",
+        "ローズ",
+        "로즈",
+        "Rose",
+        "Rose",
+        "Rosa",
+        "Rosa",
+        "Розовый"
+    ),
+    row!(
+        "Routine created.",
+        "ルーチンを作成しました。",
+        "루틴이 생성되었습니다.",
+        "Routine erstellt.",
+        "Routine créée.",
+        "Rutina creada.",
+        "Rotina criada.",
+        "Задача создана."
+    ),
+    row!(
+        "Routine name (e.g. Morning briefing)",
+        "ルーチン名（例：朝のブリーフィング）",
+        "루틴 이름 (예: 아침 브리핑)",
+        "Routinename (z. B. Morgen-Briefing)",
+        "Nom de la routine (ex. Briefing matinal)",
+        "Nombre de la rutina (ej. Resumen matutino)",
+        "Nome da rotina (ex.: Resumo matinal)",
+        "Название задачи (напр., Утренний брифинг)"
+    ),
+    row!(
+        "Routines",
+        "ルーチン",
+        "루틴",
+        "Routinen",
+        "Routines",
+        "Rutinas",
+        "Rotinas",
+        "Регулярные задачи"
+    ),
+    row!(
+        "Routing",
+        "ルーティング",
+        "라우팅",
+        "Routing",
+        "Routage",
+        "Enrutamiento",
+        "Roteamento",
+        "Маршрутизация"
+    ),
+    row!(
+        "Runs morning briefings, coordinates fellow Bots, and keeps priorities clear.",
+        "朝のブリーフィングを実行し、仲間の Bot と連携して優先事項を整理します。",
+        "아침 브리핑을 진행하고 동료 Bot과 협업하며 우선순위를 명확히 유지합니다.",
+        "Erstellt Morgen-Briefings, koordiniert andere Bots und hält Prioritäten klar.",
+        "Prépare les briefings matinaux, coordonne les autres Bots et clarifie les priorités.",
+        "Prepara resúmenes matutinos, coordina a otros Bots y mantiene claras las prioridades.",
+        "Conduz resumos matinais, coordena outros Bots e mantém as prioridades claras.",
+        "Проводит утренние брифинги, координирует других Bot и держит приоритеты в фокусе."
+    ),
+    row!(
+        "Runtime backend is not ready.",
+        "ランタイムバックエンドの準備ができていません。",
+        "런타임 백엔드가 아직 준비되지 않았습니다.",
+        "Das Laufzeit-Backend ist noch nicht bereit.",
+        "Le backend d'exécution n'est pas prêt.",
+        "El backend de ejecución no está listo.",
+        "O backend de execução não está pronto.",
+        "Бэкенд выполнения ещё не готов."
+    ),
+    row!(
+        "Runtime options",
+        "実行オプション",
+        "런타임 옵션",
+        "Laufzeitoptionen",
+        "Options d'exécution",
+        "Opciones de ejecución",
+        "Opções de execução",
+        "Параметры запуска"
+    ),
+    row!(
+        "SOUL.md was modified on disk.",
+        "SOUL.md がディスク上で変更されました。",
+        "디스크에서 SOUL.md가 수정되었습니다.",
+        "SOUL.md wurde auf dem Datenträger geändert.",
+        "SOUL.md a été modifié sur le disque.",
+        "SOUL.md se modificó en el disco.",
+        "SOUL.md foi modificado no disco.",
+        "Файл SOUL.md был изменён на диске."
+    ),
+    row!(
+        "Save",
+        "保存",
+        "저장",
+        "Speichern",
+        "Enregistrer",
+        "Guardar",
+        "Salvar",
+        "Сохранить"
+    ),
+    row!(
+        "Save name",
+        "名前を保存",
+        "이름 저장",
+        "Namen speichern",
+        "Enregistrer le nom",
+        "Guardar nombre",
+        "Salvar nome",
+        "Сохранить имя"
+    ),
+    row!(
+        "Saved.",
+        "保存しました。",
+        "저장되었습니다.",
+        "Gespeichert.",
+        "Enregistré.",
+        "Guardado.",
+        "Salvo.",
+        "Сохранено."
+    ),
+    row!(
+        "Saving…",
+        "保存中…",
+        "저장 중…",
+        "Speichern…",
+        "Enregistrement…",
+        "Guardando…",
+        "Salvando…",
+        "Сохранение…"
+    ),
+    row!(
+        "Say hi, delegate a task, or ask me to create routines and fellow Bots.",
+        "気軽に挨拶したり、タスクを任せたり、ルーチンや仲間の Bot 作成を頼んでみてください。",
+        "인사를 건네거나 작업을 맡기고, 루틴이나 동료 Bot 생성을 요청해 보세요.",
+        "Sag Hallo, delegiere eine Aufgabe oder bitte mich, Routinen und weitere Bots zu erstellen.",
+        "Dites bonjour, déléguez une tâche ou demandez-moi de créer des routines et d'autres Bots.",
+        "Saluda, delega una tarea o pídeme que cree rutinas y otros Bots.",
+        "Diga oi, delegue uma tarefa ou peça para criar rotinas e outros Bots.",
+        "Поздоровайтесь, делегируйте задачу или попросите создать регулярные задачи и других Bot."
+    ),
+    row!(
+        "Schedule a recurring check-in in chat",
+        "チャットで定期チェックインを予約",
+        "채팅에서 정기 체크인 예약",
+        "Wiederkehrenden Check-in im Chat planen",
+        "Planifier un point régulier dans le chat",
+        "Programar una revisión recurrente en el chat",
+        "Agendar um acompanhamento recorrente no chat",
+        "Запланировать регулярную проверку в чате"
+    ),
+    row!(
+        "Search bots & groups…",
+        "Bot とグループを検索…",
+        "Bot 및 그룹 검색…",
+        "Bots & Gruppen suchen…",
+        "Rechercher Bots et groupes…",
+        "Buscar Bots y grupos…",
+        "Pesquisar Bots e grupos…",
+        "Поиск Bot и групп…"
+    ),
+    row!(
+        "Select at least one Bot.",
+        "少なくとも 1 つの Bot を選択してください。",
+        "최소 한 개의 Bot을 선택하세요.",
+        "Wähle mindestens einen Bot aus.",
+        "Sélectionnez au moins un Bot.",
+        "Selecciona al menos un Bot.",
+        "Selecione pelo menos um Bot.",
+        "Выберите хотя бы одного Bot."
+    ),
+    row!(
+        "Select at least one project for direct workspace mode.",
+        "直接ワークスペースモードでは少なくとも 1 つのプロジェクトを選択してください。",
+        "직접 워크스페이스 모드에서는 프로젝트를 하나 이상 선택해야 합니다.",
+        "Wähle mindestens ein Projekt für den direkten Arbeitsbereichsmodus aus.",
+        "Sélectionnez au moins un projet pour le mode espace de travail direct.",
+        "Selecciona al menos un proyecto para el modo de espacio de trabajo directo.",
+        "Selecione pelo menos um projeto para o modo de espaço de trabalho direto.",
+        "Выберите хотя бы один проект для прямого режима рабочей области."
+    ),
+    row!(
+        "Select inactive Bots to archive. Their files remain untouched on disk.",
+        "アーカイブする休眠 Bot を選択してください。ディスク上のファイルはそのまま残ります。",
+        "보관할 유휴 Bot을 선택하세요. 디스크의 파일은 그대로 유지됩니다.",
+        "Wähle inaktive Bots zum Archivieren. Ihre Dateien bleiben auf der Festplatte erhalten.",
+        "Sélectionnez les Bots inactifs à archiver. Leurs fichiers restent intacts sur le disque.",
+        "Selecciona Bots inactivos para archivar. Sus archivos permanecen intactos en el disco.",
+        "Selecione Bots ociosos para arquivar. Seus arquivos permanecem intactos no disco.",
+        "Выберите неактивных Bot для архивации. Их файлы на диске останутся нетронутыми."
+    ),
+    row!(
+        "Set up a daily morning briefing routine for me",
+        "毎朝のブリーフィング用ルーチンを設定して",
+        "매일 아침 브리핑 루틴을 설정해 줘",
+        "Richte mir eine tägliche Morgen-Briefing-Routine ein",
+        "Configure-moi une routine de briefing matinal quotidienne",
+        "Configúrame una rutina diaria de resumen matutino",
+        "Configure para mim uma rotina diária de resumo matinal",
+        "Настрой для меня ежедневную задачу утреннего брифинга"
+    ),
+    row!(
+        "Sets how this Bot structures replies and summaries.",
+        "この Bot の返信や要約の構成スタイルを設定します。",
+        "이 Bot이 응답과 요약을 구성하는 방식을 설정합니다.",
+        "Legt fest, wie dieser Bot Antworten und Zusammenfassungen gliedert.",
+        "Définit comment ce Bot structure ses réponses et résumés.",
+        "Define cómo este Bot estructura sus respuestas y resúmenes.",
+        "Define como este Bot estrutura respostas e resumos.",
+        "Задаёт стиль ответов и сводок этого Bot."
+    ),
+    row!(
+        "Setup",
+        "設定",
+        "설정",
+        "Einrichtung",
+        "Configuration",
+        "Configuración",
+        "Configuração",
+        "Настройка"
+    ),
+    row!(
+        "Short role description",
+        "短い役割の説明",
+        "간단한 역할 설명",
+        "Kurze Rollenbeschreibung",
+        "Courte description du rôle",
+        "Breve descripción del rol",
+        "Breve descrição do papel",
+        "Краткое описание роли"
+    ),
+    row!(
+        "Sign in required in Settings",
+        "設定でサインインが必要です",
+        "설정에서 로그인이 필요합니다",
+        "Anmeldung in den Einstellungen erforderlich",
+        "Connexion requise dans les paramètres",
+        "Inicio de sesión requerido en Ajustes",
+        "Login necessário em Configurações",
+        "Требуется вход в Настройках"
+    ),
+    row!(
+        "Sky",
+        "スカイ",
+        "스카이",
+        "Himmel",
+        "Ciel",
+        "Cielo",
+        "Céu",
+        "Небесный"
+    ),
+    row!(
+        "Slate",
+        "スレート",
+        "슬레이트",
+        "Schiefer",
+        "Ardoise",
+        "Pizarra",
+        "Ardósia",
+        "Грифельный"
+    ),
+    row!(
+        "Spawn specialist Bot",
+        "専門 Bot を作成",
+        "전문 Bot 생성",
+        "Spezialisten-Bot erstellen",
+        "Créer un Bot spécialiste",
+        "Crear Bot especialista",
+        "Criar Bot especialista",
+        "Создать Bot-специалиста"
+    ),
+    row!(
+        "Specialist Bot",
+        "専門 Bot",
+        "전문 Bot",
+        "Spezialisten-Bot",
+        "Bot spécialiste",
+        "Bot especialista",
+        "Bot especialista",
+        "Специализированный Bot"
+    ),
+    row!(
+        "Standard",
+        "標準",
+        "표준",
+        "Standard",
+        "Standard",
+        "Estándar",
+        "Padrão",
+        "Стандарт"
+    ),
+    row!(
+        "Start fresh chat",
+        "新しいチャットを開始",
+        "새 대화 시작",
+        "Neuen Chat starten",
+        "Démarrer un nouveau chat",
+        "Iniciar chat nuevo",
+        "Iniciar novo chat",
+        "Начать новый чат"
+    ),
+    row!(
+        "Switch failed",
+        "切替失敗",
+        "전환 실패",
+        "Wechsel fehlgeschlagen",
+        "Échec du changement",
+        "Error al cambiar",
+        "Falha ao trocar",
+        "Ошибка переключения"
+    ),
+    row!(
+        "Switching…",
+        "切替中…",
+        "전환 중…",
+        "Wechseln…",
+        "Changement…",
+        "Cambiando…",
+        "Trocando…",
+        "Переключение…"
+    ),
+    row!(
+        "Synthesizes technical docs, benchmarks alternatives, and maintains topic notes.",
+        "技術ドキュメントを整理し、代替案を比較してトピックノートを維持します。",
+        "기술 문서를 정리하고 대안을 비교하며 주제 노트를 관리합니다.",
+        "Fasst technische Dokumente zusammen, vergleicht Alternativen und pflegt Themennotizen.",
+        "Synthétise la documentation technique, compare les alternatives et maintient les notes.",
+        "Sintetiza documentación técnica, compara alternativas y mantiene notas de tema.",
+        "Sintetiza documentação técnica, compara alternativas e mantém notas de tópico.",
+        "Обобщает техническую документацию, сравнивает варианты и ведёт тематические заметки."
+    ),
+    row!(
+        "Teal",
+        "ティール",
+        "틸",
+        "Petrol",
+        "Sarcelle",
+        "Verde azulado",
+        "Verde-azulado",
+        "Бирюзовый"
+    ),
+    row!(
+        "Temporarily unavailable",
+        "一時的に利用できません",
+        "일시적으로 사용할 수 없음",
+        "Vorübergehend nicht verfügbar",
+        "Temporairement indisponible",
+        "Temporalmente no disponible",
+        "Temporariamente indisponível",
+        "Временно недоступно"
+    ),
+    row!(
+        "Thinking",
+        "思考",
+        "사고",
+        "Denken",
+        "Réflexion",
+        "Pensamiento",
+        "Pensamento",
+        "Размышление"
+    ),
+    row!(
+        "Thinking depth",
+        "思考の深さ",
+        "사고 깊이",
+        "Denktiefe",
+        "Profondeur de réflexion",
+        "Profundidad de pensamiento",
+        "Profundidade de pensamento",
+        "Глубина размышлений"
+    ),
+    row!(
+        "This Bot is paused and won't run routines or background tasks.",
+        "この Bot は一時停止中のため、ルーチンやバックグラウンドタスクを実行しません。",
+        "이 Bot은 일시 중지되어 루틴이나 백그라운드 작업을 실행하지 않습니다.",
+        "Dieser Bot ist pausiert und führt keine Routinen oder Hintergrundaufgaben aus.",
+        "Ce Bot est en pause et n'exécute ni routines ni tâches en arrière-plan.",
+        "Este Bot está en pausa y no ejecutará rutinas ni tareas en segundo plano.",
+        "Este Bot está pausado e não executará rotinas nem tarefas em segundo plano.",
+        "Этот Bot на паузе и не выполняет регулярные и фоновые задачи."
+    ),
+    row!(
+        "This computer",
+        "このコンピューター",
+        "이 컴퓨터",
+        "Dieser Computer",
+        "Cet ordinateur",
+        "Este equipo",
+        "Este computador",
+        "Этот компьютер"
+    ),
+    row!(
+        "To:",
+        "宛先:",
+        "받는 사람:",
+        "An:",
+        "À :",
+        "Para:",
+        "Para:",
+        "Кому:"
+    ),
+    row!("Tone", "トーン", "어조", "Ton", "Ton", "Tono", "Tom", "Тон"),
+    row!(
+        "Topic Notes",
+        "トピックノート",
+        "주제 노트",
+        "Themennotizen",
+        "Notes de sujet",
+        "Notas de tema",
+        "Notas de tópico",
+        "Заметки по темам"
+    ),
+    row!(
+        "Topic title (e.g. Architecture Decisions)",
+        "トピック名（例：アーキテクチャ決定）",
+        "주제 제목 (예: 아키텍처 결정)",
+        "Thementitel (z. B. Architekturentscheidungen)",
+        "Titre du sujet (ex. Décisions d'architecture)",
+        "Título del tema (ej. Decisiones de arquitectura)",
+        "Título do tópico (ex.: Decisões de arquitetura)",
+        "Название темы (напр., Архитектурные решения)"
+    ),
+    row!(
+        "Tracks PRs, delegates focused fixes, and summarizes codebase changes.",
+        "PR を追跡し、修正作業を委任してコードベースの変更点を要約します。",
+        "PR을 추적하고 집중 수정을 위임하며 코드베이스 변경 사항을 요약합니다.",
+        "Verfolgt PRs, delegiert gezielte Fixes und fasst Codebase-Änderungen zusammen.",
+        "Suit les PR, délègue les correctifs ciblés et résume les changements du code.",
+        "Sigue PRs, delega correcciones puntuales y resume cambios del código.",
+        "Acompanha PRs, delega correções focadas e resume mudanças na base de código.",
+        "Отслеживает PR, делегирует точечные исправления и резюмирует изменения в коде."
+    ),
+    row!(
+        "Unable to resolve local memory file path.",
+        "ローカルメモリファイルのパスを解決できませんでした。",
+        "로컬 메모리 파일 경로를 확인할 수 없습니다.",
+        "Lokaler Speicherdateipfad konnte nicht aufgelöst werden.",
+        "Impossible de résoudre le chemin du fichier mémoire local.",
+        "No se pudo resolver la ruta del archivo de memoria local.",
+        "Não foi possível resolver o caminho do arquivo de memória local.",
+        "Не удалось определить путь к локальному файлу памяти."
+    ),
+    row!(
+        "Unavailable",
+        "利用不可",
+        "사용 불가",
+        "Nicht verfügbar",
+        "Indisponible",
+        "No disponible",
+        "Indisponível",
+        "Недоступно"
+    ),
+    row!(
+        "Unpin",
+        "ピン解除",
+        "고정 해제",
+        "Lösen",
+        "Désépingler",
+        "Desfijar",
+        "Desafixar",
+        "Открепить"
+    ),
+    row!(
+        "Unsupported",
+        "非対応",
+        "지원되지 않음",
+        "Nicht unterstützt",
+        "Non pris en charge",
+        "No compatible",
+        "Não suportado",
+        "Не поддерживается"
+    ),
+    row!(
+        "Up",
+        "上へ",
+        "위로",
+        "Hoch",
+        "Haut",
+        "Subir",
+        "Subir",
+        "Вверх"
+    ),
+    row!(
+        "Updated avatar",
+        "アバターを更新しました",
+        "아바타 업데이트됨",
+        "Avatar aktualisiert",
+        "Avatar mis à jour",
+        "Avatar actualizado",
+        "Avatar atualizado",
+        "Аватар обновлён"
+    ),
+    row!(
+        "Verifying…",
+        "確認中…",
+        "확인 중…",
+        "Wird geprüft…",
+        "Vérification…",
+        "Verificando…",
+        "Verificando…",
+        "Проверка…"
+    ),
+    row!(
+        "Vibex Bots",
+        "Vibex Bots",
+        "Vibex Bots",
+        "Vibex Bots",
+        "Vibex Bots",
+        "Vibex Bots",
+        "Vibex Bots",
+        "Vibex Bots"
+    ),
+    row!(
+        "Waiting",
+        "待機中",
+        "대기 중",
+        "Wartend",
+        "En attente",
+        "Esperando",
+        "Aguardando",
+        "Ожидание"
+    ),
+    row!(
+        "Warm & Detailed",
+        "丁寧で詳細",
+        "친절하고 상세함",
+        "Freundlich & detailliert",
+        "Chaleureux et détaillé",
+        "Cálido y detallado",
+        "Caloroso e detalhado",
+        "Дружелюбно и подробно"
+    ),
+    row!(
+        "What projects and workspace files can you access right now?",
+        "現在アクセスできるプロジェクトとワークスペースファイルは何ですか？",
+        "지금 접근할 수 있는 프로젝트와 워크스페이스 파일은 무엇인가요?",
+        "Auf welche Projekte und Arbeitsbereichsdateien kannst du gerade zugreifen?",
+        "À quels projets et fichiers d'espace de travail as-tu accès en ce moment ?",
+        "¿A qué proyectos y archivos del espacio de trabajo puedes acceder ahora mismo?",
+        "A quais projetos e arquivos de trabalho você pode acessar agora?",
+        "К каким проектам и файлам рабочей области у тебя сейчас есть доступ?"
+    ),
+    row!(
+        "What should this Bot do on each run?",
+        "実行ごとにこの Bot に何をしてほしいですか？",
+        "매 실행마다 이 Bot이 무엇을 해야 하나요?",
+        "Was soll dieser Bot bei jedem Lauf tun?",
+        "Que doit faire ce Bot à chaque exécution ?",
+        "¿Qué debe hacer este Bot en cada ejecución?",
+        "O que este Bot deve fazer em cada execução?",
+        "Что этот Bot должен делать при каждом запуске?"
+    ),
+    row!(
+        "Working",
+        "作業中",
+        "작업 중",
+        "Arbeitet",
+        "En cours",
+        "Trabajando",
+        "Trabalhando",
+        "Работает"
+    ),
+    row!(
+        "Working…",
+        "処理中…",
+        "처리 중…",
+        "Arbeitet…",
+        "En cours…",
+        "Trabajando…",
+        "Trabalhando…",
+        "Работает…"
+    ),
+    row!(
+        "Write Markdown notes here…",
+        "ここに Markdown ノートを入力…",
+        "여기에 Markdown 노트를 작성하세요…",
+        "Markdown-Notizen hier schreiben…",
+        "Rédigez des notes Markdown ici…",
+        "Escribe notas en Markdown aquí…",
+        "Escreva notas em Markdown aqui…",
+        "Пишите заметки в Markdown здесь…"
+    ),
+    row!("You", "あなた", "나", "Du", "Vous", "Tú", "Você", "Вы"),
+    // Format templates (resolved via BotSpaceLocale::tr_fmt)
+    row!(
+        "Replying to {sender}",
+        "{sender} への返信",
+        "{sender}님에게 답장",
+        "Antwort an {sender}",
+        "Réponse à {sender}",
+        "Respondiendo a {sender}",
+        "Respondendo a {sender}",
+        "Ответ {sender}"
+    ),
+    row!(
+        "Message {name}…",
+        "{name} にメッセージを送信…",
+        "{name}에게 메시지 보내기…",
+        "Nachricht an {name}…",
+        "Message à {name}…",
+        "Mensaje a {name}…",
+        "Mensagem para {name}…",
+        "Сообщение для {name}…"
+    ),
+    row!(
+        "{count} bots · {working} working",
+        "{count} 体の Bot · {working} 体が処理中",
+        "Bot {count}개 · {working}개 작업 중",
+        "{count} Bots · {working} aktiv",
+        "{count} Bots · {working} en cours",
+        "{count} Bots · {working} trabajando",
+        "{count} Bots · {working} trabalhando",
+        "{count} Bot · {working} в работе"
+    ),
+    row!(
+        "{count} bots",
+        "{count} 体の Bot",
+        "Bot {count}개",
+        "{count} Bots",
+        "{count} Bots",
+        "{count} Bots",
+        "{count} Bots",
+        "{count} Bot"
+    ),
+    row!(
+        "{count} bots in group",
+        "グループ内の Bot {count} 体",
+        "그룹 내 Bot {count}개",
+        "{count} Bots in der Gruppe",
+        "{count} Bots dans le groupe",
+        "{count} Bots en el grupo",
+        "{count} Bots no grupo",
+        "{count} Bot в группе"
+    ),
+    row!(
+        "Needs you · {title}",
+        "確認待ち · {title}",
+        "확인 필요 · {title}",
+        "Braucht dich · {title}",
+        "Action requise · {title}",
+        "Te necesita · {title}",
+        "Precisa de você · {title}",
+        "Требует внимания · {title}"
+    ),
+    row!(
+        "{count} idle bots — Review",
+        "休眠中の Bot {count} 体 · 確認",
+        "유휴 Bot {count}개 · 정리",
+        "{count} inaktive Bots — Prüfen",
+        "{count} Bots inactifs — Vérifier",
+        "{count} Bots inactivos — Revisar",
+        "{count} Bots ociosos — Revisar",
+        "{count} неактивных Bot — Проверить"
+    ),
+    row!(
+        "Projects · {count}",
+        "プロジェクト · {count} 件",
+        "프로젝트 · {count}개",
+        "Projekte · {count}",
+        "Projets · {count}",
+        "Proyectos · {count}",
+        "Projetos · {count}",
+        "Проекты · {count}"
+    ),
+    row!(
+        "Adopt {name}",
+        "{name} を迎える",
+        "{name} 입양하기",
+        "{name} adoptieren",
+        "Adopter {name}",
+        "Adoptar a {name}",
+        "Adotar {name}",
+        "Выбрать {name}"
+    ),
+    row!(
+        "{days}d idle",
+        "{days} 日間休眠",
+        "{days}일 유휴",
+        "{days} T. inaktiv",
+        "Inactif depuis {days} j",
+        "{days} d inactivo",
+        "{days} d ocioso",
+        "Неактивен {days} дн."
+    ),
+    row!(
+        "Creating {name}...",
+        "{name} を作成中...",
+        "{name} 생성 중...",
+        "{name} wird erstellt...",
+        "Création de {name}...",
+        "Creando {name}...",
+        "Criando {name}...",
+        "Создание {name}..."
+    ),
+    row!(
+        "Every {hours}h",
+        "{hours}時間ごと",
+        "{hours}시간마다",
+        "Alle {hours} Std.",
+        "Toutes les {hours}h",
+        "Cada {hours} h",
+        "A cada {hours}h",
+        "Каждые {hours} ч"
+    ),
+    row!(
+        "Every {minutes}m",
+        "{minutes}分ごと",
+        "{minutes}분마다",
+        "Alle {minutes} Min.",
+        "Toutes les {minutes} min",
+        "Cada {minutes} min",
+        "A cada {minutes} min",
+        "Каждые {minutes} мин"
+    ),
+    row!(
+        "Daily {time}",
+        "毎日 {time}",
+        "매일 {time}",
+        "Täglich {time}",
+        "Quotidien {time}",
+        "Diario {time}",
+        "Diário {time}",
+        "Ежедневно {time}"
+    ),
+    row!(
+        "Created bot {name}",
+        "Bot {name} を作成しました",
+        "Bot {name} 생성됨",
+        "Bot {name} erstellt",
+        "Bot {name} créé",
+        "Bot {name} creado",
+        "Bot {name} criado",
+        "Создан Bot {name}"
+    ),
+    row!(
+        "Messaged {name}",
+        "{name} にメッセージを送信しました",
+        "{name}에게 메시지를 보냈습니다",
+        "Nachricht an {name} gesendet",
+        "Message envoyé à {name}",
+        "Mensaje enviado a {name}",
+        "Mensagem enviada para {name}",
+        "Отправлено сообщение {name}"
+    ),
+    row!(
+        "Message from {name}",
+        "{name} からメッセージを受信しました",
+        "{name}에게서 메시지가 도착했습니다",
+        "Nachricht von {name}",
+        "Message de {name}",
+        "Mensaje de {name}",
+        "Mensagem de {name}",
+        "Сообщение от {name}"
+    ),
+    row!(
+        "Created routine · {title}",
+        "ルーチンを作成 · {title}",
+        "루틴 생성됨 · {title}",
+        "Routine erstellt · {title}",
+        "Routine créée · {title}",
+        "Rutina creada · {title}",
+        "Rotina criada · {title}",
+        "Создана задача · {title}"
+    ),
+    row!(
+        "Running routine · {title}",
+        "ルーチンを実行中 · {title}",
+        "루틴 실행 중 · {title}",
+        "Routine läuft · {title}",
+        "Routine en cours · {title}",
+        "Ejecutando rutina · {title}",
+        "Executando rotina · {title}",
+        "Выполняется задача · {title}"
+    ),
+    row!(
+        "Updated {name}'s avatar",
+        "{name} のアバターを更新しました",
+        "{name}의 아바타를 업데이트했습니다",
+        "Avatar von {name} aktualisiert",
+        "Avatar de {name} mis à jour",
+        "Avatar de {name} actualizado",
+        "Avatar de {name} atualizado",
+        "Аватар {name} обновлён"
+    ),
+    row!(
+        "Bundle decode failed: {err}",
+        "バンドルのデコードに失敗しました: {err}",
+        "번들 디코딩 실패: {err}",
+        "Bundle-Dekodierung fehlgeschlagen: {err}",
+        "Échec du décodage du pack : {err}",
+        "Error al decodificar el paquete: {err}",
+        "Falha ao decodificar o pacote: {err}",
+        "Ошибка декодирования пакета: {err}"
+    ),
+    row!(
+        "Export write failed: {err}",
+        "エクスポートの書き込みに失敗しました: {err}",
+        "내보내기 저장 실패: {err}",
+        "Export-Schreibfehler: {err}",
+        "Échec de l'écriture de l'export : {err}",
+        "Error al guardar la exportación: {err}",
+        "Falha ao gravar exportação: {err}",
+        "Ошибка записи экспорта: {err}"
+    ),
+    row!(
+        "Exported to {path} ({count} secret(s) scrubbed).",
+        "{path} にエクスポートしました（{count} 件のシークレットを除去）。",
+        "{path}에 내보냈습니다 (민감 정보 {count}건 제거).",
+        "Nach {path} exportiert ({count} Geheimnis(se) entfernt).",
+        "Exporté vers {path} ({count} secret(s) nettoyé(s)).",
+        "Exportado a {path} ({count} secreto(s) ocultado(s)).",
+        "Exportado para {path} ({count} segredo(s) removido(s)).",
+        "Экспортировано в {path} (удалено секретов: {count})."
+    ),
+    row!(
+        "Saved ({count} secret(s) scrubbed).",
+        "保存しました（{count} 件のシークレットを除去）。",
+        "저장됨 (민감 정보 {count}건 제거).",
+        "Gespeichert ({count} Geheimnis(se) entfernt).",
+        "Enregistré ({count} secret(s) nettoyé(s)).",
+        "Guardado ({count} secreto(s) ocultado(s)).",
+        "Salvo ({count} segredo(s) removido(s)).",
+        "Сохранено (удалено секретов: {count})."
+    ),
+    // Studio avatar archetype localized names
+    row!(
+        "Fox Companion",
+        "キツネの相棒",
+        "여우 동반자",
+        "Fuchs-Begleiter",
+        "Compagnon Renard",
+        "Compañero Zorro",
+        "Companheiro Raposa",
+        "Лис-помощник"
+    ),
+    row!(
+        "Cat Companion",
+        "ネコの相棒",
+        "고양이 동반자",
+        "Katzen-Begleiter",
+        "Compagnon Chat",
+        "Compañero Gato",
+        "Companheiro Gato",
+        "Кот-помощник"
+    ),
+    row!(
+        "Owl Sage",
+        "フクロウの賢者",
+        "부엉이 현자",
+        "Eulen-Weiser",
+        "Hibou Sage",
+        "Búho Sabio",
+        "Coruja Sábia",
+        "Мудрая Сова"
+    ),
+    row!(
+        "Bear Guardian",
+        "クマの守護者",
+        "곰 수호자",
+        "Bären-Wächter",
+        "Ours Gardien",
+        "Oso Guardián",
+        "Urso Guardião",
+        "Медведь-хранитель"
+    ),
+    row!(
+        "Otter Explorer",
+        "カワウソの探検家",
+        "수달 탐험가",
+        "Otter-Entdecker",
+        "Loutre Exploratrice",
+        "Nutria Exploradora",
+        "Lontra Exploradora",
+        "Выдра-исследователь"
+    ),
+    row!(
+        "Robot Core",
+        "ロボットコア",
+        "로봇 코어",
+        "Roboter-Kern",
+        "Cœur Robot",
+        "Núcleo Robot",
+        "Núcleo Robô",
+        "Робот-ядро"
+    ),
+    row!(
+        "Mochi Spirit",
+        "もち精霊",
+        "모찌 정령",
+        "Mochi-Geist",
+        "Esprit Mochi",
+        "Espíritu Mochi",
+        "Espírito Mochi",
+        "Дух Моти"
+    ),
+    row!(
+        "Crystal Prism",
+        "クリスタルプリズム",
+        "크리스털 프리즘",
+        "Kristall-Prisma",
+        "Prisme de cristal",
+        "Prisma de cristal",
+        "Prisma de cristal",
+        "Кристальная призма"
+    ),
+    row!(
+        "Cloud Puff",
+        "クラウドパフ",
+        "구름 요정",
+        "Wolkenflocke",
+        "Nuage doux",
+        "Nube suave",
+        "Nuvem macia",
+        "Облачко"
+    ),
+    row!(
+        "Mecha Droid",
+        "メカドロイド",
+        "메카 드로이드",
+        "Mecha-Droide",
+        "Droïde Méca",
+        "Droide Meca",
+        "Droide Meca",
+        "Меха-дроид"
+    ),
+    row!(
+        "Star Sprite",
+        "スタースプライト",
+        "별빛 정령",
+        "Sternengeist",
+        "Lutin Stellaire",
+        "Duende Estelar",
+        "Espírito Estelar",
+        "Звёздный дух"
+    ),
+    row!(
+        "Pebble Buddy",
+        "ペブルバディ",
+        "조약돌 친구",
+        "Kiesel-Freund",
+        "Ami Galet",
+        "Amigo Guijarro",
+        "Amigo Pedrinha",
+        "Друг-камешек"
+    ),
+    // 3D silhouette gallery preset labels
+    row!(
+        "Orb",
+        "オーブ",
+        "오브",
+        "Kugel",
+        "Orbe",
+        "Orbe",
+        "Orbe",
+        "Сфера"
+    ),
+    row!(
+        "Capsule",
+        "カプセル",
+        "캡슐",
+        "Kapsel",
+        "Capsule",
+        "Cápsula",
+        "Cápsula",
+        "Капсула"
+    ),
+    row!(
+        "Kitty",
+        "キティ",
+        "키티",
+        "Kätzchen",
+        "Chaton",
+        "Gatito",
+        "Gatinho",
+        "Котёнок"
+    ),
+    row!(
+        "Puppy",
+        "パピー",
+        "퍼피",
+        "Welpe",
+        "Chiot",
+        "Cachorro",
+        "Filhote",
+        "Щенок"
+    ),
+    row!(
+        "Cloud",
+        "クラウド",
+        "구름",
+        "Wolke",
+        "Nuage",
+        "Nube",
+        "Nuvem",
+        "Облако"
+    ),
+    row!(
+        "Sprout",
+        "スプラウト",
+        "새싹",
+        "Spross",
+        "Pousse",
+        "Brote",
+        "Broto",
+        "Росток"
+    ),
+    row!(
+        "Star",
+        "スター",
+        "별",
+        "Stern",
+        "Étoile",
+        "Estrella",
+        "Estrela",
+        "Звезда"
+    ),
+    row!(
+        "Cube",
+        "キューブ",
+        "큐브",
+        "Würfel",
+        "Cube",
+        "Cubo",
+        "Cubo",
+        "Куб"
+    ),
+    row!(
+        "Heart",
+        "ハート",
+        "하트",
+        "Herz",
+        "Cœur",
+        "Corazón",
+        "Coração",
+        "Сердце"
+    ),
+    row!(
+        "Sprite",
+        "スプライト",
+        "스프라이트",
+        "Kobold",
+        "Lutin",
+        "Duende",
+        "Duende",
+        "Дух"
+    ),
+    row!(
+        "Drop",
+        "ドロップ",
+        "물방울",
+        "Tropfen",
+        "Goutte",
+        "Gota",
+        "Gota",
+        "Капля"
+    ),
+    row!(
+        "Clover",
+        "クローバー",
+        "클로버",
+        "Klee",
+        "Trèfle",
+        "Trébol",
+        "Trevo",
+        "Клевер"
+    ),
+    row!(
+        "Crown",
+        "クラウン",
+        "왕관",
+        "Krone",
+        "Couronne",
+        "Corona",
+        "Coroa",
+        "Корона"
+    ),
+    row!(
+        "Mug",
+        "マグ",
+        "머그",
+        "Becher",
+        "Tasse",
+        "Taza",
+        "Caneca",
+        "Кружка"
+    ),
+    row!(
+        "Crystal",
+        "クリスタル",
+        "크리스털",
+        "Kristall",
+        "Cristal",
+        "Cristal",
+        "Cristal",
+        "Кристалл"
+    ),
+];
+
+pub fn lookup(locale: BotSpaceLocale, en: &str) -> Option<&'static str> {
+    let row = ROWS.iter().find(|r| r.en == en)?;
+    match locale {
+        BotSpaceLocale::En | BotSpaceLocale::ZhCn | BotSpaceLocale::ZhTw => None,
+        BotSpaceLocale::Ja => Some(row.ja),
+        BotSpaceLocale::Ko => Some(row.ko),
+        BotSpaceLocale::De => Some(row.de),
+        BotSpaceLocale::Fr => Some(row.fr),
+        BotSpaceLocale::Es => Some(row.es),
+        BotSpaceLocale::PtBr => Some(row.pt_br),
+        BotSpaceLocale::Ru => Some(row.ru),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_i18n_row_is_non_empty_for_all_locales() {
+        for row in ROWS {
+            assert!(!row.en.is_empty());
+            for locale in [
+                BotSpaceLocale::Ja,
+                BotSpaceLocale::Ko,
+                BotSpaceLocale::De,
+                BotSpaceLocale::Fr,
+                BotSpaceLocale::Es,
+                BotSpaceLocale::PtBr,
+                BotSpaceLocale::Ru,
+            ] {
+                let translated = lookup(locale, row.en)
+                    .unwrap_or_else(|| panic!("missing {locale:?} for {:?}", row.en));
+                assert!(!translated.is_empty(), "{locale:?} empty for {:?}", row.en);
+            }
+        }
+    }
+}

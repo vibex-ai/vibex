@@ -1037,6 +1037,16 @@ pub enum BotEvent {
     FirstLookUpdated {
         snapshot: FirstLookSnapshot,
     },
+    RoomReplyStreaming {
+        room_id: String,
+        bot_id: BotId,
+        sender_label: String,
+        text: String,
+    },
+    RoomReplyCompleted {
+        room_id: String,
+        bot_id: BotId,
+    },
 }
 
 /// Request payload for sending a user message to a Bot conversation.

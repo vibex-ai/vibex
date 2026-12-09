@@ -9,6 +9,7 @@ pub mod carousel;
 pub mod chat;
 pub mod color_picker;
 pub mod controls;
+pub mod i18n;
 pub mod icons;
 pub mod inspector;
 pub mod runtime_picker;
@@ -24,8 +25,8 @@ use vibex_core::BotId;
 
 pub use crate::bridge::{
     BotCreatingSnapshot, BotDocEditorSnapshot, BotDocTarget, BotFilePreviewSnapshot,
-    BotIdleCandidate, BotProjectChoice, BotRoutinePreset, BotSpaceBridge, BotSpaceCommand,
-    BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
+    BotIdleCandidate, BotProjectChoice, BotRoomStreamingReply, BotRoutinePreset, BotSpaceBridge,
+    BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
     BotWorkspaceFileItem, ThemeRgba,
 };
 
@@ -185,6 +186,7 @@ pub fn BotMainRoot() -> impl IntoElement {
                                 theme,
                                 b.clone(),
                                 inspector_signals,
+                                inspector_open,
                                 avatar_clock,
                             ));
                         }
@@ -218,6 +220,7 @@ pub fn BotMainRoot() -> impl IntoElement {
                                 theme,
                                 b.clone(),
                                 inspector_signals,
+                                inspector_open,
                             ));
                         }
                     } else {

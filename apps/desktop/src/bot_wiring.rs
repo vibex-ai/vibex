@@ -5,30 +5,52 @@
 //! `Projects | Bots` mode switch, and actions dispatched from the embedded
 //! Native Shell (`nsh`) Bot host (`bot_nsh_host.rs`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use base64::Engine as _;
-use gpui::{AnyElement, Context, IntoElement as _, ParentElement as _, Styled as _, Task, px};
+use gpui::{
+    AnyElement, Context, FontWeight, IntoElement as _, ParentElement as _, Styled as _, Task, div,
+    px,
+};
 use gpui_component::{
-    Icon, Sizable as _, h_flex,
+    ActiveTheme as _, Icon, Sizable as _, h_flex,
     tab::{Tab, TabBar},
 };
 use vibex_bot::BotOfferSpec;
+use vibex_bot_ui::BotSpaceLocale;
 use vibex_core::{
-    AgentSession, BotDreamReport, BotId, BotItemId, BotMemorySnapshot, BotNeedsYouEntry,
+    AgentSession, BotDreamReport, BotEvent, BotId, BotItemId, BotMemorySnapshot, BotNeedsYouEntry,
     BotOfferCard, BotRecord, BotRoomMessage, BotRoomRecord, BotRoomSenderKind, BotSessionLink,
     BotSoulDriftResolution, BotStatusSnapshot, MessageAttachment, ProjectId, ProjectRecord,
     ScheduledTask, ScheduledTaskId, SendBotMessageRequest, SessionRuntimeSelection,
-    UpdateBotRequest, VibexSessionId, WorkspaceId, WorkspaceRecord,
+    TimelineLiveEvent, TimelinePayload, UpdateBotRequest, VibexSessionId, WorkspaceId,
+    WorkspaceRecord,
 };
 use vibex_desktop_model::should_hide_bot_worktree;
 use vibex_remote_client::RemoteConnectionState;
 
-use crate::locale::{text, text_filled};
+use crate::locale::text;
 
-use super::{TimelineModel, VibexWorkbench};
+use super::{TimelineModel, VibexWorkbench, timeline_live_event_is_well_formed};
+
+fn bot_locale() -> BotSpaceLocale {
+    BotSpaceLocale::from_shared(crate::locale::shared_locale())
+}
+
+fn bot_text(en: &'static str, zh_cn: &'static str, zh_tw: &'static str) -> &'static str {
+    bot_locale().tr(en, zh_cn, zh_tw)
+}
+
+fn bot_text_filled(
+    en: &'static str,
+    zh_cn: &'static str,
+    zh_tw: &'static str,
+    args: &[(&str, String)],
+) -> String {
+    bot_locale().tr_fmt(en, zh_cn, zh_tw, args)
+}
 
 /// Active conversation target in the embedded Bot workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +89,17 @@ pub(super) struct BotShellState {
     pub selected_room_messages: Vec<BotRoomMessage>,
     pub bot_previews: HashMap<BotId, String>,
     pub room_previews: HashMap<String, String>,
+    /// Unread reply counts per Bot direct chat (incremented when a Bot replies
+    /// while the user is on the Projects tab or viewing another Bot/Room).
+    pub unread_bot_counts: HashMap<BotId, usize>,
+    /// Unread reply counts per Group Room.
+    pub unread_room_counts: HashMap<String, usize>,
+    /// Highest timeline sequence already accounted for per Bot home session so
+    /// replayed events never double-count Bot unread badges.
+    pub bot_unread_watermarks: BTreeMap<String, i64>,
+    /// Live in-flight streaming replies inside group rooms:
+    /// `(room_id, bot_id) -> (sender_label, accumulated_text)`.
+    pub room_streaming_replies: HashMap<(String, BotId), (String, String)>,
     pub optimistic_bot_runtimes: HashMap<BotId, SessionRuntimeSelection>,
     pub session_to_bot: HashMap<VibexSessionId, BotId>,
     pub linked_sessions: Vec<BotSessionLink>,
@@ -87,6 +120,19 @@ pub(super) struct BotShellState {
     pub send_task: Option<Task<()>>,
     pub mutation_task: Option<Task<()>>,
     pub action_task: Option<Task<()>>,
+}
+
+impl BotShellState {
+    pub fn total_unread_count(&self) -> usize {
+        let direct_unread: usize = self.unread_bot_counts.values().copied().sum();
+        let room_unread: usize = self.unread_room_counts.values().copied().sum();
+        let backend_unread: usize = self
+            .statuses
+            .iter()
+            .map(|status| status.unread_count as usize)
+            .sum();
+        direct_unread + room_unread + backend_unread + self.needs_you.len()
+    }
 }
 
 impl VibexWorkbench {
@@ -157,13 +203,15 @@ impl VibexWorkbench {
             .into_iter()
             .filter(|bot| bot.archived_at_ms.is_none())
             .collect();
-        self.bot_shell.optimistic_bot_runtimes.retain(|bot_id, opt| {
-            self.bot_shell
-                .bots
-                .iter()
-                .find(|bot| &bot.id == bot_id)
-                .is_some_and(|bot| bot.default_runtime.as_ref() != Some(opt))
-        });
+        self.bot_shell
+            .optimistic_bot_runtimes
+            .retain(|bot_id, opt| {
+                self.bot_shell
+                    .bots
+                    .iter()
+                    .find(|bot| &bot.id == bot_id)
+                    .is_some_and(|bot| bot.default_runtime.as_ref() != Some(opt))
+            });
         self.bot_shell.statuses = statuses;
         self.bot_shell.needs_you = needs_you;
         self.bot_shell.bot_rooms = rooms;
@@ -234,17 +282,52 @@ impl VibexWorkbench {
                     break;
                 };
                 subscription = sub;
-                let Ok(Some(_event)) = event else {
+                let Ok(Some(event)) = event else {
                     break;
                 };
-                let alive = this.update(cx, |this, cx| {
-                    this.refresh_bots_snapshot(cx);
-                    if let Some(bot_id) = this.bot_shell.selected_bot_id.clone() {
-                        this.refresh_bot_detail(bot_id, cx);
+                let alive = this.update(cx, |this, cx| match event {
+                    BotEvent::RoomReplyStreaming {
+                        room_id,
+                        bot_id,
+                        sender_label,
+                        text,
+                    } => {
+                        this.bot_shell
+                            .room_streaming_replies
+                            .insert((room_id, bot_id), (sender_label, text));
+                        cx.notify();
                     }
-                    if let Some(BotSpaceTarget::Room(room_id)) = this.bot_shell.space_target.clone()
-                    {
-                        this.refresh_bot_room_messages(room_id, cx);
+                    BotEvent::RoomReplyCompleted { room_id, bot_id } => {
+                        this.bot_shell
+                            .room_streaming_replies
+                            .remove(&(room_id.clone(), bot_id));
+                        let viewing_room = this.bot_shell.bot_mode
+                            && this.bot_shell.space_target.as_ref()
+                                == Some(&BotSpaceTarget::Room(room_id.clone()));
+                        if !viewing_room {
+                            *this
+                                .bot_shell
+                                .unread_room_counts
+                                .entry(room_id.clone())
+                                .or_insert(0) += 1;
+                            this.notify_sidebar_surface(cx);
+                        }
+                        if viewing_room {
+                            this.refresh_bot_room_messages(room_id, cx);
+                        }
+                        this.refresh_bots_snapshot(cx);
+                        cx.notify();
+                    }
+                    _ => {
+                        this.refresh_bots_snapshot(cx);
+                        if let Some(bot_id) = this.bot_shell.selected_bot_id.clone() {
+                            this.refresh_bot_detail(bot_id, cx);
+                        }
+                        if let Some(BotSpaceTarget::Room(room_id)) =
+                            this.bot_shell.space_target.clone()
+                        {
+                            this.refresh_bot_room_messages(room_id, cx);
+                        }
                     }
                 });
                 if alive.is_err() {
@@ -252,6 +335,64 @@ impl VibexWorkbench {
                 }
             }
         }));
+    }
+
+    /// Tracks unseen final replies for Bot direct-chat home sessions so the
+    /// `Bots` tab displays an unread bubble without polluting Projects unread
+    /// badges or Projects-level completion banners.
+    pub(super) fn update_unread_bot_replies(&mut self, events: &[TimelineLiveEvent]) -> bool {
+        let mut changed = false;
+        for event in events {
+            if !timeline_live_event_is_well_formed(event) {
+                continue;
+            }
+            let TimelinePayload::AgentMessage(msg) = &event.item.payload else {
+                continue;
+            };
+            if !msg.is_final || msg.text.trim().is_empty() {
+                continue;
+            }
+            // Only Bot 1:1 home sessions trigger direct Bot unread counts;
+            // group room threads emit `BotEvent::RoomReplyCompleted` instead.
+            let Some(bot_id) = self
+                .bot_shell
+                .bots
+                .iter()
+                .find(|bot| bot.home_session_id.as_ref() == Some(&event.session_id))
+                .map(|bot| bot.id.clone())
+            else {
+                continue;
+            };
+            let key = event.session_id.as_str().to_string();
+            let watermark = self
+                .bot_shell
+                .bot_unread_watermarks
+                .get(&key)
+                .copied()
+                .unwrap_or(0);
+            if event.sequence <= watermark {
+                continue;
+            }
+            self.bot_shell
+                .bot_unread_watermarks
+                .insert(key, event.sequence);
+
+            let viewing_bot = self.bot_shell.bot_mode
+                && self.bot_shell.space_target.as_ref()
+                    == Some(&BotSpaceTarget::Bot(bot_id.clone()));
+            if !viewing_bot {
+                *self
+                    .bot_shell
+                    .unread_bot_counts
+                    .entry(bot_id.clone())
+                    .or_insert(0) += 1;
+                changed = true;
+            }
+            self.bot_shell
+                .bot_previews
+                .insert(bot_id, msg.text.trim().to_string());
+        }
+        changed
     }
 
     /// Returns the Bot owning `session_id` if it is a Bot home/thread/routine
@@ -378,9 +519,7 @@ impl VibexWorkbench {
         {
             return true;
         }
-        self.sessions
-            .iter()
-            .find(|s| &s.id == session_id)
+        self.registered_session(session_id.as_str())
             .is_some_and(|s| self.is_bot_session_record(s))
     }
 
@@ -715,7 +854,7 @@ impl VibexWorkbench {
                             }
                             match std::fs::write(&dest, raw) {
                                 Ok(()) => {
-                                    this.bot_shell.export_notice = Some(text_filled(
+                                    this.bot_shell.export_notice = Some(bot_text_filled(
                                         "Exported to {path} ({count} secret(s) scrubbed).",
                                         "已导出至 {path}（已脱敏 {count} 处密钥）。",
                                         "已匯出至 {path}（已脫敏 {count} 處金鑰）。",
@@ -726,7 +865,7 @@ impl VibexWorkbench {
                                     ));
                                 }
                                 Err(err) => {
-                                    this.bot_shell.export_notice = Some(text_filled(
+                                    this.bot_shell.export_notice = Some(bot_text_filled(
                                         "Export write failed: {err}",
                                         "导出写入失败：{err}",
                                         "匯出寫入失敗：{err}",
@@ -736,7 +875,7 @@ impl VibexWorkbench {
                             }
                         }
                         Err(err) => {
-                            this.bot_shell.export_notice = Some(text_filled(
+                            this.bot_shell.export_notice = Some(bot_text_filled(
                                 "Bundle decode failed: {err}",
                                 "迁移包解码失败：{err}",
                                 "遷移包解碼失敗：{err}",
@@ -900,18 +1039,54 @@ impl VibexWorkbench {
         std::env::var("HOSTNAME")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| text("This computer", "本机", "本機").to_string())
+            .unwrap_or_else(|| bot_text("This computer", "本机", "本機").to_string())
     }
 
     /// Renders the full-width `gpui-component` filling-space segmented `TabBar`
     /// at the top of the desktop left sidebar (`Projects | Bots`).
     pub(super) fn render_sidebar_mode_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
         let projects_label = text("Projects", "项目", "專案");
-        let bots_label = if self.bot_shell.needs_you.is_empty() {
-            "Bots".to_string()
+        let bots_label = bot_text("Bots", "Bots", "Bots");
+        let total_unread = self.bot_shell.total_unread_count();
+        let bots_aria = if total_unread > 0 {
+            format!("{bots_label} ({total_unread})")
         } else {
-            format!("Bots ({})", self.bot_shell.needs_you.len())
+            bots_label.to_string()
         };
+        let unread_badge = (total_unread > 0).then(|| {
+            let count_label = if total_unread > 99 {
+                "99+".to_string()
+            } else {
+                total_unread.to_string()
+            };
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .min_w(px(16.0))
+                .h(px(16.0))
+                .px(px(4.5))
+                .rounded_full()
+                .bg(cx.theme().primary)
+                .text_color(cx.theme().primary_foreground)
+                .text_size(px(10.0))
+                .line_height(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(count_label)
+        });
+        let mut bots_content = h_flex()
+            .items_center()
+            .justify_center()
+            .gap_1p5()
+            .child(
+                Icon::default()
+                    .path("icons/vibex/bot-circle-fill.svg")
+                    .small(),
+            )
+            .child(bots_label);
+        if let Some(badge) = unread_badge {
+            bots_content = bots_content.child(badge);
+        }
         TabBar::new("sidebar-mode-tabs")
             .segmented()
             .small()
@@ -930,18 +1105,10 @@ impl VibexWorkbench {
                         )
                         .child(projects_label),
                 ),
-                Tab::new().flex_1().aria_label(bots_label.clone()).child(
-                    h_flex()
-                        .items_center()
-                        .justify_center()
-                        .gap_1p5()
-                        .child(
-                            Icon::default()
-                                .path("icons/vibex/bot-circle-fill.svg")
-                                .small(),
-                        )
-                        .child(bots_label),
-                ),
+                Tab::new()
+                    .flex_1()
+                    .aria_label(bots_aria)
+                    .child(bots_content),
             ])
             .on_click(cx.listener(|this, index: &usize, _, cx| {
                 if *index == 1 {
@@ -1055,6 +1222,7 @@ impl VibexWorkbench {
         self.bot_shell.copy_notice = None;
         self.bot_shell.export_notice = None;
         self.bot_shell.selected_dream_report = None;
+        self.bot_shell.unread_bot_counts.remove(&bot_id);
         self.bot_shell.space_target = Some(BotSpaceTarget::Bot(bot_id.clone()));
         self.bot_shell.selected_bot_id = Some(bot_id.clone());
         self.refresh_bot_detail(bot_id.clone(), cx);
@@ -1067,13 +1235,16 @@ impl VibexWorkbench {
         {
             self.select_session(session_id, cx);
         }
+        self.notify_sidebar_surface(cx);
         cx.notify();
     }
 
     pub(super) fn select_bot_space_room(&mut self, room_id: String, cx: &mut Context<Self>) {
         self.bot_shell.action_error = None;
+        self.bot_shell.unread_room_counts.remove(&room_id);
         self.bot_shell.space_target = Some(BotSpaceTarget::Room(room_id.clone()));
         self.refresh_bot_room_messages(room_id, cx);
+        self.notify_sidebar_surface(cx);
         cx.notify();
     }
 

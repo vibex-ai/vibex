@@ -22,15 +22,83 @@ pub enum BotSpaceLocale {
     En,
     ZhCn,
     ZhTw,
+    Ja,
+    Ko,
+    De,
+    Fr,
+    Es,
+    PtBr,
+    Ru,
 }
 
 impl BotSpaceLocale {
-    pub fn tr<'a>(self, en: &'a str, zh_cn: &'a str, zh_tw: &'a str) -> &'a str {
+    pub const ALL: [Self; 10] = [
+        Self::En,
+        Self::ZhCn,
+        Self::ZhTw,
+        Self::Ja,
+        Self::Ko,
+        Self::De,
+        Self::Fr,
+        Self::Es,
+        Self::PtBr,
+        Self::Ru,
+    ];
+
+    pub const fn from_shared(locale: vibex_ui::locale::Locale) -> Self {
+        match locale {
+            vibex_ui::locale::Locale::En => Self::En,
+            vibex_ui::locale::Locale::ZhCn => Self::ZhCn,
+            vibex_ui::locale::Locale::ZhTw => Self::ZhTw,
+            vibex_ui::locale::Locale::Ja => Self::Ja,
+            vibex_ui::locale::Locale::Ko => Self::Ko,
+            vibex_ui::locale::Locale::De => Self::De,
+            vibex_ui::locale::Locale::Fr => Self::Fr,
+            vibex_ui::locale::Locale::Es => Self::Es,
+            vibex_ui::locale::Locale::PtBr => Self::PtBr,
+            vibex_ui::locale::Locale::Ru => Self::Ru,
+        }
+    }
+
+    pub const fn shared(self) -> vibex_ui::locale::Locale {
+        match self {
+            Self::En => vibex_ui::locale::Locale::En,
+            Self::ZhCn => vibex_ui::locale::Locale::ZhCn,
+            Self::ZhTw => vibex_ui::locale::Locale::ZhTw,
+            Self::Ja => vibex_ui::locale::Locale::Ja,
+            Self::Ko => vibex_ui::locale::Locale::Ko,
+            Self::De => vibex_ui::locale::Locale::De,
+            Self::Fr => vibex_ui::locale::Locale::Fr,
+            Self::Es => vibex_ui::locale::Locale::Es,
+            Self::PtBr => vibex_ui::locale::Locale::PtBr,
+            Self::Ru => vibex_ui::locale::Locale::Ru,
+        }
+    }
+
+    pub fn tr(self, en: &'static str, zh_cn: &'static str, zh_tw: &'static str) -> &'static str {
         match self {
             Self::En => en,
             Self::ZhCn => zh_cn,
             Self::ZhTw => zh_tw,
+            other => crate::i18n::lookup(other, en).unwrap_or_else(|| {
+                let shared = vibex_ui::locale_copy::localized(other.shared(), en);
+                if shared.is_empty() { en } else { shared }
+            }),
         }
+    }
+
+    pub fn tr_fmt(
+        self,
+        en: &'static str,
+        zh_cn: &'static str,
+        zh_tw: &'static str,
+        args: &[(&str, String)],
+    ) -> String {
+        let mut out = self.tr(en, zh_cn, zh_tw).to_string();
+        for (name, val) in args {
+            out = out.replace(&format!("{{{name}}}"), val);
+        }
+        out
     }
 }
 
@@ -199,7 +267,18 @@ pub struct BotSpaceThemePalette {
     pub danger_fg: ThemeRgba,
     pub bot_bubble_bg: ThemeRgba,
     pub bot_bubble_border: ThemeRgba,
+    pub user_bubble_bg: ThemeRgba,
+    pub user_bubble_fg: ThemeRgba,
     pub scrim: ThemeRgba,
+}
+
+/// Live streaming reply from a Bot inside a multi-Bot group room.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotRoomStreamingReply {
+    pub room_id: String,
+    pub bot_id: BotId,
+    pub sender_label: String,
+    pub text: String,
 }
 
 /// Active Bot creation progress snapshot shown while the backend initializes
@@ -231,6 +310,7 @@ pub struct BotSpaceSnapshot {
     pub pinned_keys: Vec<String>,
     pub bot_previews: HashMap<BotId, String>,
     pub room_previews: HashMap<String, String>,
+    pub room_unread_counts: HashMap<String, usize>,
 
     pub target: BotSpaceViewTarget,
 
@@ -245,6 +325,7 @@ pub struct BotSpaceSnapshot {
     pub file_preview: Option<BotFilePreviewSnapshot>,
 
     pub room_messages: Vec<BotRoomMessage>,
+    pub room_streaming_replies: Vec<BotRoomStreamingReply>,
 
     pub projects: Vec<BotProjectChoice>,
     pub idle_bots: Vec<BotIdleCandidate>,

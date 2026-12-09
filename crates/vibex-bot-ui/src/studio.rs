@@ -204,35 +204,69 @@ fn next_preview_motion(cur: AvatarMotionState) -> AvatarMotionState {
 }
 
 fn pet_reaction_text(step: usize, locale: BotSpaceLocale) -> &'static str {
-    match locale {
-        BotSpaceLocale::En => {
-            const LINES: [&str; 4] = [
-                "Happy to meet you!",
-                "Ready whenever you are.",
-                "Thanks for the pat!",
-                "Let's build something cool.",
-            ];
-            LINES[step % LINES.len()]
-        }
-        BotSpaceLocale::ZhCn => {
-            const LINES: [&str; 4] = [
-                "摸头收到，很开心认识你",
-                "随时准备出发",
-                "这个名字听起来不错",
-                "一起把事情做好吧",
-            ];
-            LINES[step % LINES.len()]
-        }
-        BotSpaceLocale::ZhTw => {
-            const LINES: [&str; 4] = [
-                "摸頭收到，很開心認識你",
-                "隨時準備出發",
-                "這個名字聽起來不錯",
-                "一起把事情做好吧",
-            ];
-            LINES[step % LINES.len()]
-        }
-    }
+    let lines: [&str; 4] = match locale {
+        BotSpaceLocale::En => [
+            "Happy to meet you!",
+            "Ready whenever you are.",
+            "Thanks for the pat!",
+            "Let's build something cool.",
+        ],
+        BotSpaceLocale::ZhCn => [
+            "摸头收到，很开心认识你",
+            "随时准备出发",
+            "这个名字听起来不错",
+            "一起把事情做好吧",
+        ],
+        BotSpaceLocale::ZhTw => [
+            "摸頭收到，很開心認識你",
+            "隨時準備出發",
+            "這個名字聽起來不錯",
+            "一起把事情做好吧",
+        ],
+        BotSpaceLocale::Ja => [
+            "はじめまして！よろしくね",
+            "いつでも出発できますよ",
+            "なでてくれてありがとう！",
+            "一緒にいいものを作ろうね",
+        ],
+        BotSpaceLocale::Ko => [
+            "만나서 반가워요!",
+            "언제든 준비돼 있어요.",
+            "쓰다듬어 줘서 고마워요!",
+            "함께 멋진 걸 만들어 봐요.",
+        ],
+        BotSpaceLocale::De => [
+            "Schön, dich kennenzulernen!",
+            "Bereit, wann immer du es bist.",
+            "Danke fürs Streicheln!",
+            "Lass uns etwas Tolles bauen.",
+        ],
+        BotSpaceLocale::Fr => [
+            "Ravi de te rencontrer !",
+            "Prêt quand tu veux.",
+            "Merci pour la caresse !",
+            "Construisons quelque chose de super.",
+        ],
+        BotSpaceLocale::Es => [
+            "¡Encantado de conocerte!",
+            "Listo cuando tú quieras.",
+            "¡Gracias por la caricia!",
+            "Construyamos algo genial.",
+        ],
+        BotSpaceLocale::PtBr => [
+            "Prazer em conhecer você!",
+            "Pronto quando você estiver.",
+            "Obrigado pelo carinho!",
+            "Vamos construir algo incrível.",
+        ],
+        BotSpaceLocale::Ru => [
+            "Рад знакомству!",
+            "Готов, когда скажешь.",
+            "Спасибо за поглаживание!",
+            "Давай сделаем что-то классное.",
+        ],
+    };
+    lines[step % lines.len()]
 }
 
 /// Minimal monochrome ghost chip used for topbar actions and inline preference triggers.
@@ -433,8 +467,8 @@ pub fn render_create_bot_studio(
 
         // Sample names for quick shuffle
         let sample_names: &'static [&'static str] = match locale {
-            BotSpaceLocale::En => active_preset.sample_names_en,
             BotSpaceLocale::ZhCn | BotSpaceLocale::ZhTw => active_preset.sample_names_zh,
+            _ => active_preset.sample_names_en,
         };
 
         // Borderless centered large name input with hairline underline & shuffle button.
@@ -733,11 +767,12 @@ pub fn render_create_bot_studio(
                     .tr("Projects · All", "授权项目 · 全部", "授權專案 · 全部")
                     .to_string()
             } else {
-                match locale {
-                    BotSpaceLocale::En => format!("Projects · {}", cur_projects.len()),
-                    BotSpaceLocale::ZhCn => format!("授权项目 · {} 个", cur_projects.len()),
-                    BotSpaceLocale::ZhTw => format!("授權專案 · {} 個", cur_projects.len()),
-                }
+                locale.tr_fmt(
+                    "Projects · {count}",
+                    "授权项目 · {count} 个",
+                    "授權專案 · {count} 個",
+                    &[("count", cur_projects.len().to_string())],
+                )
             };
             pref_bar = pref_bar.child(quiet_chip(
                 proj_label,
@@ -958,11 +993,12 @@ pub fn render_create_bot_studio(
         };
 
         // Stark monochrome Grok-style primary Adopt pill with small signature Bot dot
-        let adopt_label = match locale {
-            BotSpaceLocale::En => format!("Adopt {display_adopt_name}"),
-            BotSpaceLocale::ZhCn => format!("领养 {display_adopt_name}"),
-            BotSpaceLocale::ZhTw => format!("領養 {display_adopt_name}"),
-        };
+        let adopt_label = locale.tr_fmt(
+            "Adopt {name}",
+            "领养 {name}",
+            "領養 {name}",
+            &[("name", display_adopt_name.clone())],
+        );
         let submit_name = display_adopt_name;
         let submit_desc = cur_desc.trim().to_string();
         let submit_custom = cur_custom.or_else(|| Some(active_preset.spec.clone()));
@@ -1540,11 +1576,12 @@ pub fn render_idle_cleanup_modal(
     for cand in &snap.idle_bots {
         let is_sel = selected.contains(&cand.bot_id);
         let id_toggle = cand.bot_id.clone();
-        let days_label = match locale {
-            BotSpaceLocale::En => format!("{}d idle", cand.idle_days),
-            BotSpaceLocale::ZhCn => format!("已闲置 {} 天", cand.idle_days),
-            BotSpaceLocale::ZhTw => format!("已閒置 {} 天", cand.idle_days),
-        };
+        let days_label = locale.tr_fmt(
+            "{days}d idle",
+            "已闲置 {days} 天",
+            "已閒置 {days} 天",
+            &[("days", cand.idle_days.to_string())],
+        );
         list = list.child(
             button()
                 .on_press(move || {
@@ -1684,11 +1721,12 @@ pub fn render_idle_cleanup_modal(
 pub fn creating_bot_status_text(name: &str, locale: BotSpaceLocale) -> String {
     let trimmed = name.trim();
     let display = if trimmed.is_empty() { "Bot" } else { trimmed };
-    match locale {
-        BotSpaceLocale::En => format!("Creating {display}..."),
-        BotSpaceLocale::ZhCn => format!("正在创建 {display} 中..."),
-        BotSpaceLocale::ZhTw => format!("正在建立 {display} 中..."),
-    }
+    locale.tr_fmt(
+        "Creating {name}...",
+        "正在创建 {name} 中...",
+        "正在建立 {name} 中...",
+        &[("name", display.to_string())],
+    )
 }
 
 /// Full-canvas animated waiting view shown while a newly adopted Bot is being
