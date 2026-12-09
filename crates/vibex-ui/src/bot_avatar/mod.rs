@@ -723,4 +723,29 @@ mod tests {
             "RoundDot orb eyes should render as plump round dots"
         );
     }
+
+    #[test]
+    fn custom_avatar_color_renders_exact_front_face_and_contrasting_eyes() {
+        let light = AvatarRenderPalette::from_bot_color(
+            BotAvatarColor::Custom {
+                r: 255,
+                g: 232,
+                b: 120,
+            },
+            true,
+        );
+        assert_eq!(light.body_front, AvatarRgba::rgb(255, 232, 120));
+        assert_eq!(light.eye_ink, AvatarRgba::rgb(15, 23, 42));
+
+        let deep = AvatarRenderPalette::from_bot_color(
+            BotAvatarColor::Custom {
+                r: 42,
+                g: 24,
+                b: 108,
+            },
+            true,
+        );
+        assert_eq!(deep.body_front, AvatarRgba::rgb(42, 24, 108));
+        assert_eq!(deep.eye_ink, AvatarRgba::rgb(248, 250, 252));
+    }
 }

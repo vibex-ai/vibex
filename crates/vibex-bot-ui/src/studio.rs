@@ -4,15 +4,12 @@
 use std::sync::Arc;
 
 use nsh_base::{button, input};
-use nsh_core::prelude::*;
+use nsh_core::{element::PointerEvents, prelude::*};
 use vibex_core::{
     BotAutonomyPreset, BotAvatarColor, BotId, BotMascotSpecies, BotReplyStyle, BotSilhouetteSpec,
     ProjectId,
 };
-use vibex_ui::bot_avatar::{
-    AvatarMotionState, gallery_presets, mascot_silhouette, parse_silhouette_json,
-    to_silhouette_json,
-};
+use vibex_ui::bot_avatar::{AvatarMotionState, gallery_presets};
 
 use crate::{
     avatar::AvatarLiveClock,
@@ -21,6 +18,7 @@ use crate::{
         BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
     },
     carousel::{AvatarCarouselSignals, bot_adoption_stage, preset_label},
+    color_picker::{ColorPickerSignals, rainbow_color_trigger, render_color_picker_panel},
     controls::{badge_pill, format_bytes, gradient_button, icon_btn, pill_button, toggle_switch},
     icons,
     inspector::styled_input,
@@ -29,27 +27,29 @@ use crate::{
     },
 };
 
-/// Single shared progressive-disclosure tray below the quiet preference bar.
+/// Single shared progressive-disclosure tray below the quiet preference bar
+/// (or anchored below the color row for `ColorPicker`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdoptionTray {
+    ColorPicker,
     ReplyStyle,
     Autonomy,
     Projects,
-    CustomJson,
 }
 
 #[derive(Clone, Copy)]
 pub struct BotCreateSignals {
     pub name: Signal<String>,
+    pub name_focused: Signal<bool>,
     pub description: Signal<String>,
+    pub desc_focused: Signal<bool>,
     pub species: Signal<BotMascotSpecies>,
     /// `None` = Phase 0 browsing parade; `Some(idx)` = Phase 1 adoption sheet.
     pub selected_preset_idx: Signal<Option<usize>>,
     pub custom_silhouette: Signal<Option<BotSilhouetteSpec>>,
-    pub custom_json_text: Signal<String>,
-    pub custom_json_error: Signal<Option<String>>,
     pub preview_motion: Signal<AvatarMotionState>,
     pub color: Signal<BotAvatarColor>,
+    pub color_picker: ColorPickerSignals,
     pub reply_style: Signal<BotReplyStyle>,
     pub autonomy: Signal<BotAutonomyPreset>,
     pub delegate_code: Signal<bool>,
@@ -70,14 +70,15 @@ impl BotCreateSignals {
             .unwrap_or(BotAvatarColor::Coral);
         Self {
             name: signal(String::new()),
+            name_focused: signal(false),
             description: signal(String::new()),
+            desc_focused: signal(false),
             species: signal(BotMascotSpecies::Fox),
             selected_preset_idx: signal(None),
             custom_silhouette: signal(None),
-            custom_json_text: signal(String::new()),
-            custom_json_error: signal(None),
             preview_motion: signal(AvatarMotionState::Idle),
             color: signal(initial_color),
+            color_picker: ColorPickerSignals::new(),
             reply_style: signal(BotReplyStyle::WarmDetailed),
             autonomy: signal(BotAutonomyPreset::StandardEngineering),
             delegate_code: signal(true),
@@ -97,14 +98,15 @@ impl BotCreateSignals {
             .map(|p| p.default_color)
             .unwrap_or(BotAvatarColor::Coral);
         self.name.set(String::new());
+        self.name_focused.set(false);
         self.description.set(String::new());
+        self.desc_focused.set(false);
         self.species.set(BotMascotSpecies::Fox);
         self.selected_preset_idx.set(None);
         self.custom_silhouette.set(None);
-        self.custom_json_text.set(String::new());
-        self.custom_json_error.set(None);
         self.preview_motion.set(AvatarMotionState::Idle);
         self.color.set(initial_color);
+        self.color_picker.reset();
         self.reply_style.set(BotReplyStyle::WarmDetailed);
         self.autonomy.set(BotAutonomyPreset::StandardEngineering);
         self.delegate_code.set(true);
@@ -292,11 +294,11 @@ pub fn render_create_bot_studio(
 
     let cur_selected_idx = sig.selected_preset_idx.get();
     let cur_name = sig.name.get();
+    let cur_name_focused = sig.name_focused.get();
     let cur_desc = sig.description.get();
+    let cur_desc_focused = sig.desc_focused.get();
     let cur_species = sig.species.get();
     let cur_custom = sig.custom_silhouette.get();
-    let cur_json_text = sig.custom_json_text.get();
-    let cur_json_err = sig.custom_json_error.get();
     let cur_preview_motion = sig.preview_motion.get();
     let cur_color = sig.color.get();
     let cur_reply = sig.reply_style.get();
@@ -353,11 +355,6 @@ pub fn render_create_bot_studio(
     } else {
         locale.tr("Vibex Bots", "领养你的第一个 Bot", "領養你的第一個 Bot")
     };
-    let count_badge = match locale {
-        BotSpaceLocale::En => format!("{preset_count} companions"),
-        BotSpaceLocale::ZhCn => format!("{preset_count} 位可选"),
-        BotSpaceLocale::ZhTw => format!("{preset_count} 位可選"),
-    };
 
     let topbar = view()
         .w_full()
@@ -368,22 +365,10 @@ pub fn render_create_bot_studio(
         .justify_between()
         .on_press(|| {})
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    text(topbar_title)
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg_secondary),
-                )
-                .child(text("·").text_size(px(12.0)).text_color(theme.fg_muted))
-                .child(
-                    text(count_badge)
-                        .text_size(px(12.0))
-                        .text_color(theme.fg_muted),
-                ),
+            text(topbar_title)
+                .text_size(px(13.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg_secondary),
         )
         .child(topbar_right);
 
@@ -402,15 +387,8 @@ pub fn render_create_bot_studio(
             sig.selected_preset_idx.set(Some(idx));
             sig.custom_silhouette.set(Some(preset.spec.clone()));
             sig.color.set(preset.default_color);
-            sig.custom_json_error.set(None);
             sig.pet_whisper.set(None);
             sig.preview_motion.set(AvatarMotionState::Idle);
-            if sig
-                .open_tray
-                .with_untracked(|t| *t == Some(AdoptionTray::CustomJson))
-            {
-                sig.custom_json_text.set(to_silhouette_json(&preset.spec));
-            }
         },
         move |_idx, _preset| {
             let next_step = sig.pet_step.with_untracked(|v| v.wrapping_add(1));
@@ -441,39 +419,64 @@ pub fn render_create_bot_studio(
             BotSpaceLocale::ZhCn | BotSpaceLocale::ZhTw => active_preset.sample_names_zh,
         };
 
-        // Borderless centered large name input with hairline underline & shuffle button
-        let name_row = view()
-            .w_full()
-            .max_w(px(360.0))
-            .pb(px(6.0))
-            .border_b_1()
-            .border_color(if cur_name.trim().is_empty() {
-                theme.border
-            } else {
-                theme.border_strong
-            })
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .child(view().w(px(28.0))) // optical symmetry balance for shuffle button on right
+        // Borderless centered large name input with hairline underline & shuffle button.
+        // We render a true centered overlay placeholder that disappears immediately on focus
+        // so the blinking caret never appears parked after left-aligned placeholder text.
+        let mut name_input_wrap = view()
+            .relative()
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(34.0))
+            .justify_center()
             .child(
                 input()
-                    .flex_1()
-                    .min_w(px(0.0))
+                    .w_full()
                     .value(cur_name.clone())
-                    .placeholder(locale.tr("Name your companion", "给它起个名字", "幫它取個名字"))
-                    .placeholder_color(with_alpha(theme.fg_muted, 0.72))
                     .caret_color(theme.fg)
                     .text_size(px(24.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.fg)
                     .text_center()
+                    .on_focus(move || sig.name_focused.set(true))
+                    .on_blur(move || sig.name_focused.set(false))
                     .on_change(move |v: &str| {
                         sig.name.set(v.to_string());
                         sig.pet_whisper.set(None);
                         sig.carousel.trigger_nod(avatar_clock.peek_time_secs());
                     }),
-            )
+            );
+        if cur_name.is_empty() && !cur_name_focused {
+            name_input_wrap = name_input_wrap.child(
+                view()
+                    .absolute()
+                    .inset_0()
+                    .items_center()
+                    .justify_center()
+                    .pointer_events(PointerEvents::None)
+                    .child(
+                        text(locale.tr("Name your companion", "给它起个名字", "幫它取個名字"))
+                            .text_size(px(24.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(with_alpha(theme.fg_muted, 0.72)),
+                    ),
+            );
+        }
+
+        let name_row = view()
+            .w_full()
+            .max_w(px(360.0))
+            .pb(px(6.0))
+            .border_b_1()
+            .border_color(if cur_name_focused || !cur_name.trim().is_empty() {
+                theme.border_strong
+            } else {
+                theme.border
+            })
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(view().w(px(28.0))) // optical symmetry balance for shuffle button on right
+            .child(name_input_wrap)
             .child(icon_btn(
                 icons::refresh_cw(),
                 28.0,
@@ -493,25 +496,46 @@ pub fn render_create_bot_studio(
                 },
             ));
 
-        // Centered quiet single-line description input
-        let desc_row = view().w_full().max_w(px(400.0)).child(
-            input()
-                .w_full()
-                .value(cur_desc.clone())
-                .placeholder(locale.tr(
-                    "One line on what it helps you with (optional)",
-                    "一句话描述它擅长或负责什么（可选）",
-                    "一句話描述它擅長或負責什麼（可選）",
-                ))
-                .placeholder_color(with_alpha(theme.fg_muted, 0.65))
-                .caret_color(theme.fg)
-                .text_size(px(13.0))
-                .text_color(theme.fg_secondary)
-                .text_center()
-                .on_change(move |v: &str| sig.description.set(v.to_string())),
-        );
+        // Centered quiet single-line description input with matching focus-aware placeholder
+        let mut desc_input_wrap = view()
+            .relative()
+            .w_full()
+            .min_h(px(22.0))
+            .justify_center()
+            .child(
+                input()
+                    .w_full()
+                    .value(cur_desc.clone())
+                    .caret_color(theme.fg)
+                    .text_size(px(13.0))
+                    .text_color(theme.fg_secondary)
+                    .text_center()
+                    .on_focus(move || sig.desc_focused.set(true))
+                    .on_blur(move || sig.desc_focused.set(false))
+                    .on_change(move |v: &str| sig.description.set(v.to_string())),
+            );
+        if cur_desc.is_empty() && !cur_desc_focused {
+            desc_input_wrap = desc_input_wrap.child(
+                view()
+                    .absolute()
+                    .inset_0()
+                    .items_center()
+                    .justify_center()
+                    .pointer_events(PointerEvents::None)
+                    .child(
+                        text(locale.tr(
+                            "One line on what it helps you with (optional)",
+                            "一句话描述它擅长或负责什么（可选）",
+                            "一句話描述它擅長或負責什麼（可選）",
+                        ))
+                        .text_size(px(13.0))
+                        .text_color(with_alpha(theme.fg_muted, 0.65)),
+                    ),
+            );
+        }
+        let desc_row = view().w_full().max_w(px(400.0)).child(desc_input_wrap);
 
-        // 10 matte swatch dots + custom silhouette pill on one centered row
+        // 10 matte swatch dots + rainbow custom color wheel trigger on one centered row
         let mut color_row = view()
             .w_full()
             .flex_row()
@@ -544,33 +568,37 @@ pub fn render_create_bot_studio(
             );
         }
 
-        let template_source = cur_custom
-            .clone()
-            .unwrap_or_else(|| mascot_silhouette(cur_species));
-        let template_json = to_silhouette_json(&template_source);
-        let json_open = cur_tray == Some(AdoptionTray::CustomJson);
-        color_row = color_row
-            .child(view().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(theme.border))
-            .child(quiet_chip(
-                locale.tr("Custom silhouette", "自定义剪影", "自訂剪影"),
-                None,
-                None,
-                json_open,
+        let picker_open = cur_tray == Some(AdoptionTray::ColorPicker);
+        color_row = color_row.child(rainbow_color_trigger(
+            cur_color,
+            picker_open,
+            theme,
+            22.0,
+            15.0,
+            move || {
+                let was_open = sig
+                    .open_tray
+                    .with_untracked(|t| *t == Some(AdoptionTray::ColorPicker));
+                if was_open {
+                    sig.open_tray.set(None);
+                } else {
+                    sig.open_tray.set(Some(AdoptionTray::ColorPicker));
+                }
+            },
+        ));
+
+        let color_picker_el = if picker_open {
+            Some(render_color_picker_panel(
+                cur_color,
+                sig.color_picker,
+                locale,
                 theme,
-                move || {
-                    let was_open = sig
-                        .open_tray
-                        .with_untracked(|t| *t == Some(AdoptionTray::CustomJson));
-                    if was_open {
-                        sig.open_tray.set(None);
-                    } else {
-                        if sig.custom_json_text.with_untracked(|s| s.trim().is_empty()) {
-                            sig.custom_json_text.set(template_json.clone());
-                        }
-                        sig.open_tray.set(Some(AdoptionTray::CustomJson));
-                    }
-                },
-            ));
+                move |picked| sig.color.set(picked),
+                move || sig.open_tray.set(None),
+            ))
+        } else {
+            None
+        };
 
         // Single quiet inline preference bar
         let mut pref_bar = view()
@@ -838,73 +866,7 @@ pub fn render_create_bot_studio(
                         .child(scroll().w_full().max_h(px(176.0)).child(rows)),
                 )
             }
-            Some(AdoptionTray::CustomJson) => {
-                let reset_spec = active_preset.spec.clone();
-                let mut panel = view()
-                    .w_full()
-                    .p(px(14.0))
-                    .rounded(px(14.0))
-                    .bg(theme.surface_subtle)
-                    .border_1()
-                    .border_color(theme.border_subtle)
-                    .gap(px(8.0))
-                    .child(
-                        view()
-                            .w_full()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                text(locale.tr(
-                                    "Custom 0..100 SVG silhouette JSON",
-                                    "粘贴 0..100 单色 SVG 剪影 JSON，上方实时生成 3D 体积",
-                                    "貼上 0..100 單色 SVG 剪影 JSON，上方即時生成 3D 體積",
-                                ))
-                                .text_size(px(11.5))
-                                .text_color(theme.fg_muted),
-                            )
-                            .child(quiet_chip(
-                                locale.tr("Reset", "恢复预置", "恢復預置"),
-                                None,
-                                None,
-                                false,
-                                theme,
-                                move || {
-                                    sig.custom_silhouette.set(Some(reset_spec.clone()));
-                                    sig.custom_json_text.set(to_silhouette_json(&reset_spec));
-                                    sig.custom_json_error.set(None);
-                                },
-                            )),
-                    )
-                    .child(styled_input(
-                        cur_json_text,
-                        "{ \"version\": 1, \"id\": \"custom-bot\", ... }",
-                        theme.fg,
-                        theme,
-                        true,
-                        move |raw| {
-                            sig.custom_json_text.set(raw.clone());
-                            if raw.trim().is_empty() {
-                                sig.custom_json_error.set(None);
-                            } else {
-                                match parse_silhouette_json(&raw) {
-                                    Ok(valid) => {
-                                        sig.custom_silhouette.set(Some(valid.spec));
-                                        sig.custom_json_error.set(None);
-                                    }
-                                    Err(errs) => {
-                                        sig.custom_json_error.set(errs.into_iter().next());
-                                    }
-                                }
-                            }
-                        },
-                    ));
-
-                if let Some(err) = cur_json_err {
-                    panel = panel.child(text(err).text_size(px(11.0)).text_color(theme.danger));
-                }
-                Some(panel)
-            }
+            Some(AdoptionTray::ColorPicker) => None,
         };
 
         // Stark monochrome Grok-style primary Adopt pill with small signature Bot dot
@@ -973,8 +935,13 @@ pub fn render_create_bot_studio(
             .on_press(|| {})
             .child(name_row)
             .child(desc_row)
-            .child(view().pt(px(2.0)).w_full().child(color_row))
-            .child(pref_bar);
+            .child(view().pt(px(2.0)).w_full().child(color_row));
+
+        if let Some(picker) = color_picker_el {
+            sheet = sheet.child(picker);
+        }
+
+        sheet = sheet.child(pref_bar);
 
         if let Some(tray) = active_tray_el {
             sheet = sheet.child(tray);
@@ -1005,7 +972,6 @@ pub fn render_create_bot_studio(
                         sig.selected_preset_idx.set(Some(idx));
                         sig.custom_silhouette.set(Some(p_clone.spec.clone()));
                         sig.color.set(p_clone.default_color);
-                        sig.custom_json_error.set(None);
                         sig.pet_whisper.set(None);
                         sig.preview_motion.set(AvatarMotionState::Idle);
                         sig.carousel.center_preset(idx, preset_count, true);
@@ -1086,7 +1052,6 @@ pub fn render_create_bot_studio(
                     sig.color.set(a_col);
                     sig.reply_style.set(a_rs);
                     sig.autonomy.set(a_au);
-                    sig.custom_json_error.set(None);
                     sig.pet_whisper.set(None);
                     sig.preview_motion.set(AvatarMotionState::Idle);
                     if let Some((idx, preset)) = matched.clone() {

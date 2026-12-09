@@ -7,6 +7,7 @@ pub mod avatar;
 pub mod bridge;
 pub mod carousel;
 pub mod chat;
+pub mod color_picker;
 pub mod controls;
 pub mod icons;
 pub mod inspector;

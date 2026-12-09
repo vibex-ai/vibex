@@ -16,6 +16,7 @@ use crate::{
     avatar::{AvatarLiveClock, bot_avatar_circle, bot_avatar_live, bot_group_avatar},
     bridge::{BotRoutinePreset, BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot},
     carousel::{AvatarCarouselSignals, avatar_preset_carousel},
+    color_picker::{ColorPickerSignals, rainbow_color_trigger, render_color_picker_panel},
     controls::{
         badge_pill, choice_pill, format_bytes, format_schedule_label, gradient_button, icon_btn,
         pill_button, section_header, segmented_tabs, toggle_switch,
@@ -45,6 +46,8 @@ pub struct BotInspectorSignals {
     pub profile_json_text: Signal<String>,
     pub profile_json_error: Signal<Option<String>>,
     pub profile_color: Signal<BotAvatarColor>,
+    pub profile_color_picker_open: Signal<bool>,
+    pub color_picker: ColorPickerSignals,
     pub profile_reply: Signal<BotReplyStyle>,
     pub profile_autonomy: Signal<BotAutonomyPreset>,
     pub profile_delegate: Signal<bool>,
@@ -74,6 +77,8 @@ impl BotInspectorSignals {
             profile_json_text: signal(String::new()),
             profile_json_error: signal(None),
             profile_color: signal(BotAvatarColor::Sky),
+            profile_color_picker_open: signal(false),
+            color_picker: ColorPickerSignals::new(),
             profile_reply: signal(BotReplyStyle::WarmDetailed),
             profile_autonomy: signal(BotAutonomyPreset::StandardEngineering),
             profile_delegate: signal(true),
@@ -116,6 +121,8 @@ impl BotInspectorSignals {
             self.profile_desc.set(status.bot.description.clone());
             self.sync_avatar_fields(&status.bot.avatar);
             self.profile_json_open.set(false);
+            self.profile_color_picker_open.set(false);
+            self.color_picker.reset();
             self.profile_reply.set(status.bot.reply_style);
             self.profile_autonomy.set(status.bot.autonomy_preset);
             self.profile_delegate.set(matches!(
@@ -763,11 +770,17 @@ fn render_bot_details_tab(
         let cur_json_text = sig.profile_json_text.get();
         let cur_json_err = sig.profile_json_error.get();
         let cur_color = sig.profile_color.get();
+        let cur_color_picker_open = sig.profile_color_picker_open.get();
         let cur_reply = sig.profile_reply.get();
         let cur_autonomy = sig.profile_autonomy.get();
         let cur_delegate = sig.profile_delegate.get();
 
-        let mut color_row = view().w_full().flex_row().flex_wrap().gap(px(7.0));
+        let mut color_row = view()
+            .w_full()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(7.0));
         for c in ALL_AVATAR_COLORS {
             let p = bot_palette(c, theme.dark);
             let is_sel = cur_color == c;
@@ -791,6 +804,29 @@ fn render_bot_details_tab(
                     .hover(|s| s.scale(1.12))
                     .active(|s| s.scale(0.92)),
             );
+        }
+        color_row = color_row.child(rainbow_color_trigger(
+            cur_color,
+            cur_color_picker_open,
+            theme,
+            24.0,
+            18.0,
+            move || {
+                let next = !sig.profile_color_picker_open.with_untracked(|v| *v);
+                sig.profile_color_picker_open.set(next);
+            },
+        ));
+
+        let mut color_section = view().w_full().gap(px(8.0)).child(color_row);
+        if cur_color_picker_open {
+            color_section = color_section.child(render_color_picker_panel(
+                cur_color,
+                sig.color_picker,
+                locale,
+                theme,
+                move |picked| sig.profile_color.set(picked),
+                move || sig.profile_color_picker_open.set(false),
+            ));
         }
 
         let selected_preset_id = cur_custom.as_ref().map(|c| c.id.clone());
@@ -959,7 +995,7 @@ fn render_bot_details_tab(
                     move |v| sig.profile_desc.set(v),
                 ))
                 .child(preset_carousel)
-                .child(color_row)
+                .child(color_section)
                 .child(custom_silhouette_section)
                 .child(
                     view()
@@ -1021,6 +1057,7 @@ fn render_bot_details_tab(
                                 autonomy_preset: cur_autonomy,
                                 delegate_code_work: cur_delegate,
                             });
+                            sig.profile_color_picker_open.set(false);
                             sig.profile_edit_open.set(false);
                         },
                     ),

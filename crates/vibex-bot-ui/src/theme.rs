@@ -372,6 +372,39 @@ pub fn bot_palette(color: BotAvatarColor, dark: bool) -> BotPalette {
             hex_to: "#0F172A",
             hex_highlight: "#CBD5E1",
         },
+        BotAvatarColor::Custom { r, g, b } => {
+            let mix = |a: u8, b_val: u8, t: f32| -> u8 {
+                ((a as f32) * (1.0 - t) + (b_val as f32) * t)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            let pack_rgb = |rr: u8, gg: u8, bb: u8| -> u32 {
+                ((rr as u32) << 16) | ((gg as u32) << 8) | (bb as u32)
+            };
+            let pack_rgba = |rr: u8, gg: u8, bb: u8, aa: u8| -> u32 {
+                ((rr as u32) << 24) | ((gg as u32) << 16) | ((bb as u32) << 8) | (aa as u32)
+            };
+            let (lr, lg, lb) = (mix(r, 255, 0.22), mix(g, 255, 0.22), mix(b, 255, 0.22));
+            let (dr, dg, db) = (mix(r, 15, 0.24), mix(g, 23, 0.24), mix(b, 42, 0.24));
+            let lum = 0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32;
+            BotPalette {
+                accent: rgb(pack_rgb(r, g, b)).into(),
+                grad_from: rgb(pack_rgb(lr, lg, lb)).into(),
+                grad_to: rgb(pack_rgb(dr, dg, db)).into(),
+                bubble_from: rgb(pack_rgb(r, g, b)).into(),
+                bubble_to: rgb(pack_rgb(dr, dg, db)).into(),
+                bubble_fg: if lum > 165.0 {
+                    rgb(0x111827).into()
+                } else {
+                    rgb(0xFFFFFF).into()
+                },
+                soft_tint: rgba(pack_rgba(r, g, b, if dark { 0x26 } else { 0x18 })).into(),
+                ring_glow: rgba(pack_rgba(lr, lg, lb, 0x66)).into(),
+                hex_from: "#6366F1",
+                hex_to: "#4F46E5",
+                hex_highlight: "#C7D2FE",
+            }
+        }
     }
 }
 
@@ -413,6 +446,7 @@ pub fn avatar_color_label(color: BotAvatarColor, locale: BotSpaceLocale) -> &'st
         BotAvatarColor::Teal => locale.tr("Teal", "青碧", "青碧"),
         BotAvatarColor::Slate => locale.tr("Slate", "石板灰", "石板灰"),
         BotAvatarColor::Obsidian => locale.tr("Obsidian", "曜石黑", "曜石黑"),
+        BotAvatarColor::Custom { .. } => locale.tr("Custom", "自定义", "自訂"),
     }
 }
 

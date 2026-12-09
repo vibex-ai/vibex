@@ -6121,12 +6121,14 @@ impl VibexUseService {
             "rose" => Ok(vibex_core::BotAvatarColor::Rose),
             "plum" => Ok(vibex_core::BotAvatarColor::Plum),
             "obsidian" => Ok(vibex_core::BotAvatarColor::Obsidian),
-            other => Err(VibexError::validation(
-                use_codes::REQUEST_INVALID,
-                format!(
-                    "invalid tileColor '{other}'; expected one of: obsidian, indigo, slate, sky, teal, emerald, amber, coral, rose, plum"
-                ),
-            )),
+            other => vibex_core::BotAvatarColor::from_rgb_code(raw).ok_or_else(|| {
+                VibexError::validation(
+                    use_codes::REQUEST_INVALID,
+                    format!(
+                        "invalid tileColor '{other}'; expected one of: obsidian, indigo, slate, sky, teal, emerald, amber, coral, rose, plum, or a hex/RGB color (e.g. #FF6B9D or rgb(255, 107, 157))"
+                    ),
+                )
+            }),
         }
     }
 

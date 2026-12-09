@@ -115,9 +115,8 @@ impl BotOutfitId {
     ];
 }
 
-/// Semantic low-saturation tile palette used for a Bot's identity accent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// Semantic low-saturation tile palette or arbitrary custom sRGB color used for a Bot's identity accent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BotAvatarColor {
     Slate,
     Indigo,
@@ -129,6 +128,12 @@ pub enum BotAvatarColor {
     Rose,
     Plum,
     Obsidian,
+    /// User-selected arbitrary sRGB color (serialized as `"#RRGGBB"`).
+    Custom {
+        r: u8,
+        g: u8,
+        b: u8,
+    },
 }
 
 impl BotAvatarColor {
@@ -145,12 +150,155 @@ impl BotAvatarColor {
         Self::Obsidian,
     ];
 
+    /// Whether this color is a custom user-chosen sRGB value.
+    pub const fn is_custom(self) -> bool {
+        matches!(self, Self::Custom { .. })
+    }
+
+    /// Canonical RGB triplet representing this Bot color.
+    pub const fn rgb(self) -> (u8, u8, u8) {
+        match self {
+            Self::Slate => (0x64, 0x74, 0x8B),
+            Self::Indigo => (0x63, 0x66, 0xF1),
+            Self::Sky => (0x0E, 0xA5, 0xE9),
+            Self::Teal => (0x14, 0xB8, 0xA6),
+            Self::Emerald => (0x10, 0xB9, 0x81),
+            Self::Amber => (0xF5, 0x9E, 0x0B),
+            Self::Coral => (0xF9, 0x73, 0x16),
+            Self::Rose => (0xF4, 0x3F, 0x5E),
+            Self::Plum => (0xA8, 0x55, 0xF7),
+            Self::Obsidian => (0x1E, 0x29, 0x3B),
+            Self::Custom { r, g, b } => (r, g, b),
+        }
+    }
+
+    /// Uppercase `#RRGGBB` hex representation of this color.
+    pub fn to_hex(self) -> String {
+        let (r, g, b) = self.rgb();
+        format!("#{r:02X}{g:02X}{b:02X}")
+    }
+
+    /// Parses a user-entered hex or RGB color code into `(r, g, b)`.
+    ///
+    /// Accepts `#RRGGBB`, `RRGGBB`, `#RGB`, `RGB`, `rgb(R, G, B)`, `rgb(R G B)`,
+    /// and plain `R, G, B` or `R G B` triplets.
+    pub fn parse_rgb_code(raw: &str) -> Option<(u8, u8, u8)> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+
+        // 1. CSS `rgb(...)` wrapper
+        let lower = s.to_ascii_lowercase();
+        if let Some(inner) = lower.strip_prefix("rgb(").and_then(|t| t.strip_suffix(')')) {
+            return parse_rgb_triplet(inner);
+        }
+
+        // 2. Plain `R, G, B` or `R G B`
+        if s.contains(',') || s.contains(' ') {
+            return parse_rgb_triplet(s);
+        }
+
+        // 3. Hex `#RRGGBB`, `RRGGBB`, `#RGB`, `RGB`
+        let hex = s.strip_prefix('#').unwrap_or(s);
+        if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            return Some((r, g, b));
+        }
+        if hex.len() == 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
+            return Some((r * 17, g * 17, b * 17));
+        }
+
+        None
+    }
+
+    /// Constructs a [`Self::Custom`] color from a hex or RGB code string.
+    pub fn from_rgb_code(raw: &str) -> Option<Self> {
+        let (r, g, b) = Self::parse_rgb_code(raw)?;
+        Some(Self::Custom { r, g, b })
+    }
+
     /// Whether the tile color is dark enough to warrant a subtle light stroke on dark surfaces.
     pub const fn is_dark(self) -> bool {
-        matches!(
-            self,
-            Self::Slate | Self::Indigo | Self::Plum | Self::Obsidian
-        )
+        match self {
+            Self::Slate | Self::Indigo | Self::Plum | Self::Obsidian => true,
+            Self::Sky | Self::Teal | Self::Emerald | Self::Amber | Self::Coral | Self::Rose => {
+                false
+            }
+            Self::Custom { r, g, b } => {
+                // Integer Rec.709 luminance threshold (~110/255): 2126*r + 7152*g + 722*b < 1_100_000
+                (2126_u32 * r as u32 + 7152_u32 * g as u32 + 722_u32 * b as u32) < 1_100_000
+            }
+        }
+    }
+}
+
+fn parse_rgb_triplet(raw: &str) -> Option<(u8, u8, u8)> {
+    let parts: Vec<&str> = raw
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let r = parts[0].parse::<u8>().ok()?;
+    let g = parts[1].parse::<u8>().ok()?;
+    let b = parts[2].parse::<u8>().ok()?;
+    Some((r, g, b))
+}
+
+impl Serialize for BotAvatarColor {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match *self {
+            Self::Slate => serializer.serialize_str("slate"),
+            Self::Indigo => serializer.serialize_str("indigo"),
+            Self::Sky => serializer.serialize_str("sky"),
+            Self::Teal => serializer.serialize_str("teal"),
+            Self::Emerald => serializer.serialize_str("emerald"),
+            Self::Amber => serializer.serialize_str("amber"),
+            Self::Coral => serializer.serialize_str("coral"),
+            Self::Rose => serializer.serialize_str("rose"),
+            Self::Plum => serializer.serialize_str("plum"),
+            Self::Obsidian => serializer.serialize_str("obsidian"),
+            Self::Custom { r, g, b } => {
+                serializer.serialize_str(&format!("#{r:02X}{g:02X}{b:02X}"))
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BotAvatarColor {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        let normalized = raw.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "slate" => Ok(Self::Slate),
+            "indigo" => Ok(Self::Indigo),
+            "sky" => Ok(Self::Sky),
+            "teal" => Ok(Self::Teal),
+            "emerald" => Ok(Self::Emerald),
+            "amber" => Ok(Self::Amber),
+            "coral" => Ok(Self::Coral),
+            "rose" => Ok(Self::Rose),
+            "plum" => Ok(Self::Plum),
+            "obsidian" => Ok(Self::Obsidian),
+            _ => Self::from_rgb_code(&raw).ok_or_else(|| {
+                serde::de::Error::custom(format!(
+                    "unknown BotAvatarColor '{raw}': expected preset name or hex/rgb code"
+                ))
+            }),
+        }
     }
 }
 
@@ -1747,6 +1895,67 @@ mod tests {
         assert!(BotAvatarColor::Indigo.is_dark());
         assert!(!BotAvatarColor::Amber.is_dark());
         assert!(!BotAvatarColor::Sky.is_dark());
+        assert!(
+            BotAvatarColor::Custom {
+                r: 24,
+                g: 32,
+                b: 48
+            }
+            .is_dark()
+        );
+        assert!(
+            !BotAvatarColor::Custom {
+                r: 250,
+                g: 204,
+                b: 21
+            }
+            .is_dark()
+        );
+    }
+
+    #[test]
+    fn custom_avatar_color_parsing_and_serde_roundtrip() {
+        assert_eq!(
+            BotAvatarColor::parse_rgb_code("#ff6b6b"),
+            Some((255, 107, 107))
+        );
+        assert_eq!(
+            BotAvatarColor::parse_rgb_code("10b981"),
+            Some((16, 185, 129))
+        );
+        assert_eq!(BotAvatarColor::parse_rgb_code("#f0a"), Some((255, 0, 170)));
+        assert_eq!(
+            BotAvatarColor::parse_rgb_code("rgb(59, 130, 246)"),
+            Some((59, 130, 246))
+        );
+        assert_eq!(
+            BotAvatarColor::parse_rgb_code("59, 130, 246"),
+            Some((59, 130, 246))
+        );
+        assert_eq!(
+            BotAvatarColor::parse_rgb_code("59 130 246"),
+            Some((59, 130, 246))
+        );
+        assert_eq!(BotAvatarColor::parse_rgb_code("not-a-color"), None);
+        assert_eq!(BotAvatarColor::parse_rgb_code("300, 0, 0"), None);
+
+        // Built-in presets retain exact snake_case string representation
+        for preset in BotAvatarColor::ALL {
+            let json = serde_json::to_string(&preset).unwrap();
+            let decoded: BotAvatarColor = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, preset);
+        }
+
+        // Custom RGB serializes as "#RRGGBB" and deserializes back identically
+        let custom = BotAvatarColor::Custom {
+            r: 0x3B,
+            g: 0x82,
+            b: 0xF6,
+        };
+        let json = serde_json::to_string(&custom).unwrap();
+        assert_eq!(json, "\"#3B82F6\"");
+        let decoded: BotAvatarColor = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, custom);
     }
 
     #[test]

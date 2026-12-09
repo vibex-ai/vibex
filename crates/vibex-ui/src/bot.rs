@@ -124,6 +124,24 @@ pub const BOT_COLOR_PALETTES: [BotColorPalette; 10] = [
 ];
 
 pub fn bot_color_palette(color: BotAvatarColor) -> BotColorPalette {
+    if let BotAvatarColor::Custom { r, g, b } = color {
+        let dark = color.is_dark();
+        let tile_rgb = (
+            ((r as u16) * 82 / 100) as u8,
+            ((g as u16) * 82 / 100) as u8,
+            ((b as u16) * 82 / 100) as u8,
+        );
+        return BotColorPalette {
+            color,
+            label: "Custom",
+            tile_hex: "#6366F1",
+            tile_rgb,
+            accent_hex: "#6366F1",
+            accent_rgb: (r, g, b),
+            foreground_hex: if dark { "#FFFFFF" } else { "#111827" },
+            needs_light_stroke: dark,
+        };
+    }
     BOT_COLOR_PALETTES
         .iter()
         .copied()
@@ -399,6 +417,11 @@ pub fn build_ai_avatar_prompt(
     color: BotAvatarColor,
 ) -> String {
     let palette = bot_color_palette(color);
+    let tile_hex = if color.is_custom() {
+        color.to_hex()
+    } else {
+        palette.tile_hex.to_string()
+    };
     let species_label = bot_species_label(species).to_lowercase();
     let outfit_clause = outfit
         .map(|o| format!(" wearing a {}", bot_outfit_label(o).to_lowercase()))
@@ -407,7 +430,7 @@ pub fn build_ai_avatar_prompt(
         "Minimalist flat vector mascot portrait for an engineering assistant named {name}: \
          friendly {species_label}{outfit_clause}, crisp geometric shapes, centered on a rounded \
          {tile} tile, high contrast, zero text, legible at 20x20px.",
-        tile = palette.tile_hex
+        tile = tile_hex
     )
 }
 
@@ -519,6 +542,11 @@ pub fn bot_composite_svg_markup(
     color: BotAvatarColor,
 ) -> String {
     let palette = bot_color_palette(color);
+    let tile_hex = if color.is_custom() {
+        color.to_hex()
+    } else {
+        palette.tile_hex.to_string()
+    };
     let species_inner = bot_svg_markup(bot_species_svg_path(species))
         .map(strip_svg_wrapper)
         .unwrap_or_default();
@@ -536,7 +564,7 @@ pub fn bot_composite_svg_markup(
     };
     format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64"><rect x="1" y="1" width="62" height="62" rx="14" fill="{tile}"{stroke}/>{species_inner}{outfit_inner}{expr_inner}</svg>"#,
-        tile = palette.tile_hex,
+        tile = tile_hex,
     )
 }
 

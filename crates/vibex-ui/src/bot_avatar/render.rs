@@ -89,17 +89,49 @@ pub struct AvatarRenderPalette {
 
 impl AvatarRenderPalette {
     pub fn from_bot_color(color: BotAvatarColor, dark: bool) -> Self {
-        let p = bot_color_palette(color);
-        let tile = AvatarRgba::rgb(p.tile_rgb.0, p.tile_rgb.1, p.tile_rgb.2);
-        let accent = AvatarRgba::rgb(p.accent_rgb.0, p.accent_rgb.1, p.accent_rgb.2);
         let white = AvatarRgba::rgb(255, 255, 255);
         let black = AvatarRgba::rgb(10, 14, 22);
         let dark_ink = AvatarRgba::rgb(15, 23, 42);
         let light_ink = AvatarRgba::rgb(248, 250, 252);
+        let (tile, accent) = match color {
+            BotAvatarColor::Custom { r, g, b } => {
+                let exact = AvatarRgba::rgb(r, g, b);
+                (exact.mix(black, 0.22), exact)
+            }
+            _ => {
+                let p = bot_color_palette(color);
+                (
+                    AvatarRgba::rgb(p.tile_rgb.0, p.tile_rgb.1, p.tile_rgb.2),
+                    AvatarRgba::rgb(p.accent_rgb.0, p.accent_rgb.1, p.accent_rgb.2),
+                )
+            }
+        };
 
         // Obsidian and Slate need brighter bevel lift in dark mode so their 3D
         // silhouette reads crisply against dark surfaces.
         let (body_back, body_mid, body_front, body_crown, eye_ink, eye_catchlight) = match color {
+            BotAvatarColor::Custom { r, g, b } => {
+                let front = AvatarRgba::rgb(r, g, b);
+                let lum =
+                    0.2126 * front.r as f32 + 0.7152 * front.g as f32 + 0.0722 * front.b as f32;
+                let mid = if dark && lum < 36.0 {
+                    front.mix(AvatarRgba::rgb(64, 78, 102), 0.22)
+                } else {
+                    front.mix(black, 0.24)
+                };
+                let back = front.mix(black, 0.44);
+                let crown = if dark && lum < 36.0 {
+                    front.mix(white, 0.22)
+                } else {
+                    front.mix(white, 0.14)
+                };
+                let (ink, catch) = if lum > 152.0 {
+                    (dark_ink, white.with_alpha(0.76))
+                } else {
+                    (light_ink, white.with_alpha(0.38))
+                };
+                (back, mid, front, crown, ink, catch)
+            }
             BotAvatarColor::Obsidian => {
                 let mid = if dark {
                     AvatarRgba::rgb(52, 66, 88)
