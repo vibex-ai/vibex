@@ -32,6 +32,8 @@ const RELEASES_MANIFEST: &str =
 const RELEASES_API: &str = "https://api.github.com/repos/vibex-ai/vibex/releases/latest";
 /// Where a release with no package this phone can install is read about.
 const RELEASES_PAGE: &str = "https://github.com/vibex-ai/vibex/releases";
+/// Exact URL prefix every trusted Android release package must sit beneath.
+const RELEASES_DOWNLOAD_PREFIX: &str = "https://github.com/vibex-ai/vibex/releases/download/";
 /// How long an answer is trusted before the app asks again.
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 /// How long after a failed check the app may ask again, so a phone that
@@ -76,10 +78,11 @@ pub fn available() -> bool {
     matches!(status().get(), Availability::Available { .. })
 }
 
-/// The newer release's Android package, when the release has one.
+/// The newer release's Android package, when the release has one and this
+/// platform can install it.
 pub fn download() -> Option<String> {
     match status().get() {
-        Availability::Available { download, .. } => download,
+        Availability::Available { download, .. } => platform_download(download),
         _ => None,
     }
 }
@@ -163,7 +166,7 @@ pub fn install() {
     let Availability::Available { version, download } = status().get_untracked() else {
         return;
     };
-    let Some(url) = download else {
+    let Some(url) = platform_download(download) else {
         open_releases();
         return;
     };
@@ -221,6 +224,32 @@ fn control(floating: bool) -> ButtonElement {
     if floating { block.shadow_xs() } else { block }
 }
 
+fn platform_download(download: Option<String>) -> Option<String> {
+    platform_download_for_os(download, cfg!(target_os = "ios"))
+}
+
+fn platform_download_for_os(download: Option<String>, is_ios: bool) -> Option<String> {
+    if is_ios { None } else { download }
+}
+
+fn trusted_apk_url(raw: &str) -> Option<String> {
+    let url = raw.trim();
+    let rest = url.strip_prefix(RELEASES_DOWNLOAD_PREFIX)?;
+    if rest.is_empty()
+        || rest.contains("..")
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let (tag, asset) = rest.split_once('/')?;
+    if tag.is_empty() || asset.is_empty() || asset.contains('/') || !asset.ends_with(".apk") {
+        return None;
+    }
+    Some(url.to_owned())
+}
+
 fn availability_from_release(release: Release) -> Availability {
     if is_newer(&release.version, env!("CARGO_PKG_VERSION")) {
         // A newer release is a new thing to hand over, whatever was handed
@@ -228,7 +257,7 @@ fn availability_from_release(release: Release) -> Availability {
         HANDED_OFF.with(|slot| *slot.borrow_mut() = None);
         Availability::Available {
             version: release.version,
-            download: release.download,
+            download: platform_download(release.download),
         }
     } else {
         Availability::Current
@@ -337,13 +366,12 @@ fn release_from_manifest(body: &str) -> Option<Release> {
     let download = manifest
         .artifacts
         .iter()
-        .find(|artifact| {
+        .filter(|artifact| {
             artifact.os.eq_ignore_ascii_case("android")
                 && (artifact.package.eq_ignore_ascii_case("apk")
                     || artifact.url.trim().ends_with(".apk"))
         })
-        .map(|artifact| artifact.url.trim().to_owned())
-        .filter(|url| !url.is_empty());
+        .find_map(|artifact| trusted_apk_url(&artifact.url));
     Some(Release { version, download })
 }
 
@@ -356,9 +384,8 @@ fn release_from(body: &str) -> Option<Release> {
     let download = release
         .assets
         .iter()
-        .find(|asset| asset.name.ends_with(".apk"))
-        .map(|asset| asset.browser_download_url.trim().to_owned())
-        .filter(|url| !url.is_empty());
+        .filter(|asset| asset.name.ends_with(".apk"))
+        .find_map(|asset| trusted_apk_url(&asset.browser_download_url));
     Some(Release { version, download })
 }
 
@@ -412,9 +439,9 @@ mod tests {
         "tag_name": "v0.2.0",
         "assets": [
             {"name": "vibex-0.2.0-android-arm64.apk",
-             "browser_download_url": "https://example.com/vibex-0.2.0.apk"},
+             "browser_download_url": "https://github.com/vibex-ai/vibex/releases/download/v0.2.0/vibex-0.2.0-android-arm64.apk"},
             {"name": "vibex-0.2.0-source.tar.gz",
-             "browser_download_url": "https://example.com/vibex-0.2.0.tar.gz"}
+             "browser_download_url": "https://github.com/vibex-ai/vibex/releases/download/v0.2.0/vibex-0.2.0-source.tar.gz"}
         ]
     }"#;
 
@@ -457,7 +484,9 @@ mod tests {
         assert_eq!(release.version, "0.2.0");
         assert_eq!(
             release.download.as_deref(),
-            Some("https://example.com/vibex-0.2.0.apk")
+            Some(
+                "https://github.com/vibex-ai/vibex/releases/download/v0.2.0/vibex-0.2.0-android-arm64.apk"
+            )
         );
     }
 
@@ -466,6 +495,43 @@ mod tests {
         let release =
             release_from(r#"{"tag_name": "v0.2.0", "assets": []}"#).expect("the feed parses");
         assert!(release.download.is_none());
+    }
+
+    #[test]
+    fn untrusted_download_urls_are_rejected() {
+        for bad in [
+            "https://example.com/vibex-0.2.0.apk",
+            "http://github.com/vibex-ai/vibex/releases/download/v0.2.0/vibex-0.2.0.apk",
+            "https://github.com/other/vibex/releases/download/v0.2.0/vibex-0.2.0.apk",
+            "https://github.com/vibex-ai/vibex/releases/download/v0.2.0/../evil.apk",
+            "https://github.com/vibex-ai/vibex/releases/download/v0.2.0/vibex-0.2.0.apk?redirect=1",
+            "https://github.com/vibex-ai/vibex/releases/download/v0.2.0/vibex-0.2.0.dmg",
+        ] {
+            assert!(
+                trusted_apk_url(bad).is_none(),
+                "untrusted URL should be rejected: {bad}"
+            );
+        }
+
+        let manifest = r#"{
+            "version": "0.2.0",
+            "artifacts": [
+                {"os": "android", "package": "apk", "url": "https://example.com/evil.apk"}
+            ]
+        }"#;
+        let release = release_from_manifest(manifest).expect("version still parses");
+        assert_eq!(release.version, "0.2.0");
+        assert!(release.download.is_none());
+    }
+
+    #[test]
+    fn ios_clears_android_apk_download_so_install_opens_releases_page() {
+        let apk = Some(
+            "https://github.com/vibex-ai/vibex/releases/download/v0.2.0/vibex-0.2.0-android-arm64.apk"
+                .to_owned(),
+        );
+        assert!(platform_download_for_os(apk.clone(), true).is_none());
+        assert_eq!(platform_download_for_os(apk.clone(), false), apk);
     }
 
     #[test]
