@@ -10089,6 +10089,115 @@ impl OptimisticUserMessage {
     }
 }
 
+fn normalized_attachment_mime(mime: Option<&str>) -> Option<String> {
+    mime.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+fn attachment_uri_is_inlinable_local_image(attachment: &MessageAttachment) -> bool {
+    let Some(uri) = attachment.uri.as_deref().map(str::trim) else {
+        return false;
+    };
+    if uri.is_empty()
+        || uri.starts_with("data:")
+        || uri.starts_with("http://")
+        || uri.starts_with("https://")
+        || uri.starts_with(vibex_core::UI_SURFACE_QUOTE_URI_PREFIX)
+        || uri.starts_with(vibex_core::INLINE_ATTACHMENT_URI_PREFIX)
+    {
+        return false;
+    }
+    let path_str = if let Some(stripped) = uri.strip_prefix("file://") {
+        stripped
+    } else if std::path::Path::new(uri).is_absolute() {
+        uri
+    } else {
+        return false;
+    };
+    if attachment
+        .mime_type
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|mime| mime.to_ascii_lowercase().starts_with("image/"))
+    {
+        return true;
+    }
+    let path_without_query = path_str.split(['?', '#']).next().unwrap_or(path_str);
+    std::path::Path::new(path_without_query)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "svg"
+            )
+        })
+}
+
+/// Whether a local/optimistic attachment and an authoritative remote attachment
+/// describe the same attachment after `inline_local_image_attachments` (`file://`
+/// or local path -> `data:image/...`) and/or `TimelineItem::into_remote_summary`
+/// (`data:...` -> `vibex-inline-attachment://{index}`).
+fn attachment_matches_remote_authoritative(
+    index: usize,
+    local: &MessageAttachment,
+    remote: &MessageAttachment,
+) -> bool {
+    if local == remote {
+        return true;
+    }
+    if local.label != remote.label || local.inline_text_offset != remote.inline_text_offset {
+        return false;
+    }
+    let local_mime = normalized_attachment_mime(local.mime_type.as_deref());
+    let remote_mime = normalized_attachment_mime(remote.mime_type.as_deref());
+    let mime_compatible = local_mime == remote_mime
+        || (local_mime.is_none()
+            && remote_mime
+                .as_deref()
+                .is_some_and(|mime| mime.starts_with("image/")))
+        || (remote_mime.is_none()
+            && local_mime
+                .as_deref()
+                .is_some_and(|mime| mime.starts_with("image/")));
+    if !mime_compatible {
+        return false;
+    }
+    let local_uri = local.uri.as_deref().map(str::trim);
+    let remote_uri = remote.uri.as_deref().map(str::trim);
+    if local_uri == remote_uri {
+        return true;
+    }
+    let local_is_data = local_uri.is_some_and(|uri| uri.starts_with("data:"));
+    let remote_is_data = remote_uri.is_some_and(|uri| uri.starts_with("data:"));
+    let local_is_inline_marker =
+        local_uri.and_then(vibex_core::inline_attachment_index) == Some(index);
+    let remote_is_inline_marker =
+        remote_uri.and_then(vibex_core::inline_attachment_index) == Some(index);
+    let local_is_inlinable_image = attachment_uri_is_inlinable_local_image(local);
+    let remote_is_inlinable_image = attachment_uri_is_inlinable_local_image(remote);
+
+    (local_is_inlinable_image && (remote_is_data || remote_is_inline_marker))
+        || (local_is_data && remote_is_inline_marker)
+        || (remote_is_inlinable_image && (local_is_data || local_is_inline_marker))
+        || (remote_is_data && local_is_inline_marker)
+}
+
+fn attachments_match_remote_authoritative(
+    local: &[MessageAttachment],
+    remote: &[MessageAttachment],
+) -> bool {
+    local.len() == remote.len()
+        && local
+            .iter()
+            .zip(remote.iter())
+            .enumerate()
+            .all(|(index, (local, remote))| {
+                attachment_matches_remote_authoritative(index, local, remote)
+            })
+}
+
 /// The unsent rows `timeline` has already recorded, one authoritative row per
 /// unsent one.
 ///
@@ -10114,7 +10223,7 @@ fn confirmed_optimistic_rows(
             !confirmed.contains(&index)
                 && item.sequence > row.after_sequence
                 && message.text.trim() == row.text.trim()
-                && message.attachments == row.attachments
+                && attachments_match_remote_authoritative(&row.attachments, &message.attachments)
         }) else {
             continue;
         };
@@ -18154,7 +18263,10 @@ impl VibexWorkbench {
                         !old_synced.contains(&msg.id)
                             && msg.session_id == session_id
                             && msg.text == remote_entry.text
-                            && msg.attachments == remote_entry.attachments
+                            && attachments_match_remote_authoritative(
+                                &msg.attachments,
+                                &remote_entry.attachments,
+                            )
                             && msg.mentions == remote_entry.mentions
                             && msg.scheduled_at_ms == remote_entry.scheduled_at_ms
                     })
@@ -36539,7 +36651,13 @@ impl VibexWorkbench {
     }
 
     fn reconcile_optimistic_user_message(&mut self) -> bool {
-        let Some(session_id) = self.selected_session_id.clone() else {
+        let Some(session_id) = self
+            .timeline
+            .session_id
+            .clone()
+            .or_else(|| self.view_session_id.clone())
+            .or_else(|| self.selected_session_id.clone())
+        else {
             return false;
         };
         let Some(mut rows) = self.optimistic_user_messages.remove(session_id.as_str()) else {
@@ -36568,11 +36686,27 @@ impl VibexWorkbench {
         reconciled
     }
 
+    fn session_view_timeline(&self, session_id: &VibexSessionId) -> Option<&TimelineModel> {
+        if self.timeline.session_id.as_ref() == Some(session_id)
+            || self.view_session_id.as_ref() == Some(session_id)
+        {
+            return Some(&self.timeline);
+        }
+        self.session_views
+            .get(session_id.as_str())
+            .map(|view| &view.timeline)
+    }
+
     fn optimistic_user_message_attachments_for_row(
         &self,
         row: &TimelineRow,
     ) -> Option<Vec<MessageAttachment>> {
-        let session_id = self.selected_session_id.as_ref()?;
+        let session_id = self
+            .timeline
+            .session_id
+            .as_ref()
+            .or(self.view_session_id.as_ref())
+            .or(self.selected_session_id.as_ref())?;
         let rows = self.optimistic_user_messages.get(session_id.as_str())?;
         rows.iter()
             .find(|message| {
@@ -36634,19 +36768,27 @@ impl VibexWorkbench {
         let session_id = pending.session_id.clone();
         let session_key = session_id.as_str().to_string();
         let key = pending.message_idempotency_key.clone();
-        let prompt_title = session_title_from_first_message(&pending.text, &pending.attachments);
-        self.remote_pending_submission_keys
-            .insert(key.clone(), session_id.clone());
-        self.install_optimistic_user_message(OptimisticUserMessage {
+        let candidate = OptimisticUserMessage {
             session_id: session_id.clone(),
-            message_idempotency_key: Some(key),
+            message_idempotency_key: Some(key.clone()),
             item_id: TimelineItemId::new(),
             after_sequence: pending.after_sequence,
             submitted_at_ms: pending.submitted_at_ms,
             text: pending.text,
             attachments: pending.attachments,
             mentions: pending.mentions,
-        });
+        };
+        if self
+            .session_view_timeline(&session_id)
+            .is_some_and(|timeline| !confirmed_optimistic_rows(&[&candidate], timeline).is_empty())
+        {
+            return false;
+        }
+        let prompt_title =
+            session_title_from_first_message(&candidate.text, &candidate.attachments);
+        self.remote_pending_submission_keys
+            .insert(key, session_id.clone());
+        self.install_optimistic_user_message(candidate);
         let mut sidebar_changed = false;
         if let Some(title) = prompt_title {
             let needs_title = self.registered_session(&session_key).is_none_or(|session| {
@@ -43666,6 +43808,23 @@ impl VibexWorkbench {
                         .retain(|locator| locator.message_idempotency_key != submit_key);
                     this.composer_submission_states
                         .retain(|state| state.message_idempotency_key != submit_key);
+                    let active_for_optimistic = agent_turn_completion_is_active(
+                        this.session_generation,
+                        generation,
+                        this.selected_session_id.as_ref(),
+                        &submitted_session_id,
+                    );
+                    let window_paginated_past_send = this.timeline.session_id.as_ref()
+                        == Some(&submitted_session_id)
+                        && this.timeline_has_older
+                        && this
+                            .timeline
+                            .items
+                            .first()
+                            .is_some_and(|item| item.sequence > after_sequence);
+                    if !active_for_optimistic || window_paginated_past_send {
+                        this.discard_optimistic_user_message(&submitted_session_id, &submit_key);
+                    }
                 }
                 // A remote submission that never landed cannot produce the
                 // completion the pre-send queue is waiting on, so it releases the
@@ -163632,5 +163791,306 @@ mod route_picker_tests {
             !overview.contains("this.composer_queue_manual_session_ids.clear();"),
             "routine overview refreshes must not wipe per-session manual queue overrides"
         );
+    }
+
+    #[test]
+    fn optimistic_user_message_confirms_remote_inlined_and_summary_image_attachments() {
+        let user_item = |session_id: &VibexSessionId,
+                         sequence: i64,
+                         text: &str,
+                         attachments: Vec<MessageAttachment>| {
+            let payload = TimelinePayload::UserMessage(UserMessagePayload {
+                text: text.into(),
+                attachments,
+                ..Default::default()
+            });
+            TimelineItem {
+                id: TimelineItemId::new(),
+                session_id: session_id.clone(),
+                sequence,
+                timestamp_ms: sequence * 10,
+                source: TimelineSource::User,
+                kind: payload.kind(),
+                correlation_id: None,
+                provider_correlation_id: None,
+                redaction_state: TimelineRedactionState::None,
+                execution_attribution: None,
+                payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+                payload,
+            }
+        };
+        let session_id = VibexSessionId::parse("session_remote_image_optimistic").unwrap();
+        let local_attachment = MessageAttachment {
+            label: "粘贴的图片.png".into(),
+            mime_type: None,
+            uri: Some("file:///home/user/clipboard-attachments/pasted-1.png".into()),
+            inline_text_offset: Some(12),
+        };
+        let remote_inlined_attachment = MessageAttachment {
+            label: "粘贴的图片.png".into(),
+            mime_type: Some("image/png".into()),
+            uri: Some("data:image/png;base64,iVBORw0KGgo=".into()),
+            inline_text_offset: Some(12),
+        };
+        let remote_summary_attachment = MessageAttachment {
+            label: "粘贴的图片.png".into(),
+            mime_type: Some("image/png".into()),
+            uri: Some(format!("{}0", vibex_core::INLINE_ATTACHMENT_URI_PREFIX)),
+            inline_text_offset: Some(12),
+        };
+
+        let optimistic_local = OptimisticUserMessage {
+            mentions: Vec::new(),
+            session_id: session_id.clone(),
+            message_idempotency_key: Some("gpui:remote:img:1".into()),
+            item_id: TimelineItemId::new(),
+            after_sequence: 4,
+            submitted_at_ms: 100,
+            text: "请帮我看下这个问题".into(),
+            attachments: vec![local_attachment.clone()],
+        };
+
+        // Live event carries the `data:image/...` URI produced by
+        // `inline_local_image_attachments`.
+        let mut live_timeline = TimelineModel::default();
+        live_timeline.replace_authoritative(
+            session_id.clone(),
+            [user_item(
+                &session_id,
+                5,
+                "请帮我看下这个问题",
+                vec![remote_inlined_attachment.clone()],
+            )],
+        );
+        assert!(
+            optimistic_local.projected_items(&live_timeline).is_none(),
+            "remote live user message with inlined data URI must confirm local file:// optimistic row"
+        );
+
+        // `fetch_timeline_remote` rewrites `data:` URIs to `vibex-inline-attachment://{index}`.
+        let mut summary_timeline = TimelineModel::default();
+        summary_timeline.replace_authoritative(
+            session_id.clone(),
+            [user_item(
+                &session_id,
+                5,
+                "请帮我看下这个问题",
+                vec![remote_summary_attachment.clone()],
+            )],
+        );
+        assert!(
+            optimistic_local
+                .projected_items(&summary_timeline)
+                .is_none(),
+            "remote summary user message with inline marker URI must confirm local file:// optimistic row"
+        );
+
+        // Remote-originated `PendingMessageSubmission` carries `data:` while
+        // the summary page carries `vibex-inline-attachment://0`.
+        let optimistic_from_pending = OptimisticUserMessage {
+            attachments: vec![remote_inlined_attachment.clone()],
+            ..optimistic_local.clone()
+        };
+        assert!(
+            optimistic_from_pending
+                .projected_items(&summary_timeline)
+                .is_none(),
+            "remote summary marker URI must confirm pending submission with data URI"
+        );
+
+        // Non-image file attachments with different URIs must remain distinct.
+        let file_a = MessageAttachment {
+            label: "notes.txt".into(),
+            mime_type: Some("text/plain".into()),
+            uri: Some("file:///tmp/a/notes.txt".into()),
+            inline_text_offset: None,
+        };
+        let file_b = MessageAttachment {
+            label: "notes.txt".into(),
+            mime_type: Some("text/plain".into()),
+            uri: Some("file:///tmp/b/notes.txt".into()),
+            inline_text_offset: None,
+        };
+        assert!(!attachments_match_remote_authoritative(
+            &[file_a],
+            &[file_b]
+        ));
+
+        // Mismatched MIME or inline offset must not falsely match.
+        let wrong_mime = MessageAttachment {
+            mime_type: Some("image/jpeg".into()),
+            ..remote_summary_attachment.clone()
+        };
+        let local_png_typed = MessageAttachment {
+            mime_type: Some("image/png".into()),
+            ..local_attachment
+        };
+        assert!(!attachments_match_remote_authoritative(
+            &[local_png_typed],
+            &[wrong_mime]
+        ));
+    }
+
+    #[gpui::test]
+    fn reconcile_optimistic_user_message_and_remote_pending_submission_respect_borrowed_views(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(hint_layer::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let workbench = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let ui_state = DesktopUiStateV1::default();
+            let view =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        let selected_session = VibexSessionId::parse("session_selected_view").unwrap();
+        let background_session = VibexSessionId::parse("session_background_view").unwrap();
+        let runtime = SessionRuntimeSelection::agent_default(
+            AgentId::parse("codex").unwrap(),
+            vibex_core::AgentAuthContextId::new(),
+        );
+        let local_img = MessageAttachment {
+            label: "粘贴的图片.png".into(),
+            mime_type: Some("image/png".into()),
+            uri: Some("file:///home/user/clipboard-attachments/shot.png".into()),
+            inline_text_offset: Some(6),
+        };
+        let remote_data_img = MessageAttachment {
+            label: "粘贴的图片.png".into(),
+            mime_type: Some("image/png".into()),
+            uri: Some("data:image/png;base64,AAAA".into()),
+            inline_text_offset: Some(6),
+        };
+        let remote_summary_img = MessageAttachment {
+            label: "粘贴的图片.png".into(),
+            mime_type: Some("image/png".into()),
+            uri: Some(format!("{}0", vibex_core::INLINE_ATTACHMENT_URI_PREFIX)),
+            inline_text_offset: Some(6),
+        };
+
+        workbench.update(cx, |this, _cx| {
+            this.selected_session_id = Some(selected_session.clone());
+            this.install_optimistic_user_message(OptimisticUserMessage {
+                mentions: Vec::new(),
+                session_id: background_session.clone(),
+                message_idempotency_key: Some("gpui:bg:1".into()),
+                item_id: TimelineItemId::new(),
+                after_sequence: 1,
+                submitted_at_ms: 500,
+                text: "看下这张图".into(),
+                attachments: vec![local_img.clone()],
+            });
+            assert_eq!(
+                this.optimistic_user_messages
+                    .get(background_session.as_str())
+                    .map(Vec::len),
+                Some(1)
+            );
+
+            // Adopting the background session's authoritative timeline must
+            // reconcile that background session's optimistic row even though
+            // `selected_session_id` points elsewhere.
+            let payload = TimelinePayload::UserMessage(UserMessagePayload {
+                text: "看下这张图".into(),
+                attachments: vec![remote_summary_img.clone()],
+                ..Default::default()
+            });
+            this.adopt_session_view_timeline(
+                background_session.clone(),
+                vec![TimelineItem {
+                    id: TimelineItemId::new(),
+                    session_id: background_session.clone(),
+                    sequence: 2,
+                    timestamp_ms: 510,
+                    source: TimelineSource::User,
+                    kind: payload.kind(),
+                    correlation_id: None,
+                    provider_correlation_id: None,
+                    redaction_state: TimelineRedactionState::None,
+                    execution_attribution: None,
+                    payload_depth: vibex_core::TimelinePayloadDepth::Summary,
+                    payload,
+                }],
+            );
+            assert!(
+                !this
+                    .optimistic_user_messages
+                    .contains_key(background_session.as_str()),
+                "background view adoption must retire its confirmed optimistic row"
+            );
+
+            // A stale `PendingMessageSubmission` arriving after the authoritative
+            // row already landed must not re-install a duplicate optimistic row.
+            let installed = this.apply_remote_pending_message_submission(
+                vibex_core::PendingMessageSubmission {
+                    submission_id: vibex_core::MessageSubmissionId::new(),
+                    session_id: background_session.clone(),
+                    message_idempotency_key: "gpui:bg:1".into(),
+                    after_sequence: 1,
+                    submitted_at_ms: 500,
+                    text: "看下这张图".into(),
+                    attachments: vec![remote_data_img.clone()],
+                    mentions: Vec::new(),
+                },
+            );
+            assert!(
+                !installed,
+                "stale pending submission already confirmed in timeline must be ignored"
+            );
+            assert!(
+                !this
+                    .optimistic_user_messages
+                    .contains_key(background_session.as_str())
+            );
+            assert!(
+                !this
+                    .remote_pending_submission_keys
+                    .contains_key("gpui:bg:1")
+            );
+
+            // Unsynced remote composer queue entry with local `file://` image
+            // must pair with the server snapshot's `data:` image without duplicating.
+            this.composer_queue.push(ComposerQueueMessage {
+                id: 1,
+                session_id: background_session.clone(),
+                desired_runtime: runtime.clone(),
+                text: "排队带图消息".into(),
+                attachments: vec![local_img],
+                command_invocation: None,
+                scheduled_at_ms: None,
+                mentions: Vec::new(),
+                dispatch_key: "dispatch-img-1".into(),
+            });
+            let snapshot = vibex_core::RemoteSidebarOrganizationSnapshot {
+                revision: 2,
+                queued_sends: vec![vibex_core::RemoteQueuedSend {
+                    message_id: 42,
+                    session_id: background_session.as_str().to_string(),
+                    desired_runtime: Some(runtime),
+                    text: "排队带图消息".into(),
+                    attachments: vec![remote_data_img],
+                    mentions: Vec::new(),
+                    scheduled_at_ms: None,
+                }],
+                ..Default::default()
+            };
+            this.apply_remote_sidebar_organization_snapshot(&snapshot);
+            assert_eq!(
+                this.composer_queue.len(),
+                1,
+                "remote snapshot must pair local file:// image queue item instead of duplicating it"
+            );
+            assert_eq!(this.composer_queue[0].id, 42);
+            assert!(this.composer_queue_synced_remote_message_ids.contains(&42));
+        });
     }
 }
