@@ -859,6 +859,22 @@ const VIBEX_ASSETS: &[(&str, &[u8])] = &[
             "/assets/icons/key-tab.svg"
         )),
     ),
+    // Iconify `keyline-icons:message-lines-fill` and `keyline-icons:bot-circle-fill`
+    // marks shown on the left sidebar's `Projects | Bots` segmented tab switcher.
+    (
+        "icons/vibex/message-lines-fill.svg",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/icons/message-lines-fill.svg"
+        )),
+    ),
+    (
+        "icons/vibex/bot-circle-fill.svg",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/icons/bot-circle-fill.svg"
+        )),
+    ),
 ];
 
 macro_rules! bundled_icon_asset {
@@ -2777,6 +2793,7 @@ mod tests {
         let mut checked = 0;
         for (module, source) in [
             ("app.rs", include_str!("app.rs")),
+            ("bot_wiring.rs", include_str!("bot_wiring.rs")),
             ("code_workbench.rs", include_str!("code_workbench.rs")),
             ("management.rs", include_str!("management.rs")),
             (
@@ -2828,6 +2845,25 @@ mod tests {
             assert!(
                 svg.contains("stroke=\"currentColor\""),
                 "{path} should stroke with currentColor"
+            );
+            assert!(
+                !svg.contains("fill=\"#") && !svg.contains("stroke=\"#"),
+                "{path} should not carry a literal color"
+            );
+        }
+        for path in [
+            "icons/vibex/message-lines-fill.svg",
+            "icons/vibex/bot-circle-fill.svg",
+        ] {
+            let bytes = assets
+                .load(path)
+                .expect("asset lookup should not fail")
+                .expect("the sidebar mode tab glyph should be bundled");
+            let svg =
+                std::str::from_utf8(&bytes).expect("the sidebar mode tab glyph should be UTF-8");
+            assert!(
+                svg.contains("fill=\"currentColor\""),
+                "{path} should fill with currentColor"
             );
             assert!(
                 !svg.contains("fill=\"#") && !svg.contains("stroke=\"#"),

@@ -10,9 +10,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use base64::Engine as _;
-use gpui::{AnyElement, Context, IntoElement as _, Styled as _, Task, px};
+use gpui::{AnyElement, Context, IntoElement as _, ParentElement as _, Styled as _, Task, px};
 use gpui_component::{
-    Sizable as _,
+    Icon, Sizable as _, h_flex,
     tab::{Tab, TabBar},
 };
 use vibex_bot::BotOfferSpec;
@@ -898,6 +898,7 @@ impl VibexWorkbench {
     /// Renders the full-width `gpui-component` filling-space segmented `TabBar`
     /// at the top of the desktop left sidebar (`Projects | Bots`).
     pub(super) fn render_sidebar_mode_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+        let projects_label = text("Projects", "项目", "專案");
         let bots_label = if self.bot_shell.needs_you.is_empty() {
             "Bots".to_string()
         } else {
@@ -909,8 +910,30 @@ impl VibexWorkbench {
             .w_full()
             .selected_index(if self.bot_shell.bot_mode { 1 } else { 0 })
             .children([
-                Tab::new().flex_1().label(text("Projects", "项目", "專案")),
-                Tab::new().flex_1().label(bots_label),
+                Tab::new().flex_1().aria_label(projects_label).child(
+                    h_flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_1p5()
+                        .child(
+                            Icon::default()
+                                .path("icons/vibex/message-lines-fill.svg")
+                                .small(),
+                        )
+                        .child(projects_label),
+                ),
+                Tab::new().flex_1().aria_label(bots_label.clone()).child(
+                    h_flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_1p5()
+                        .child(
+                            Icon::default()
+                                .path("icons/vibex/bot-circle-fill.svg")
+                                .small(),
+                        )
+                        .child(bots_label),
+                ),
             ])
             .on_click(cx.listener(|this, index: &usize, _, cx| {
                 if *index == 1 {
