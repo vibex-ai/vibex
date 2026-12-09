@@ -5061,31 +5061,29 @@ impl CodeWorkbench {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let diff_keys = self
-            .preview
-            .tabs
-            .values()
-            .filter_map(|tab| match &tab.target {
-                PreviewTarget::GitDiff { path, staged } => Some(GitSelectionKey {
-                    path: path.clone(),
-                    staged: *staged,
-                }),
-                _ => None,
-            })
-            .filter(|key| !self.git.diffs.contains_key(key) && !self.diff_tasks.contains_key(key))
-            .collect::<BTreeSet<_>>();
-        let commit_hashes = self
-            .preview
-            .tabs
-            .values()
-            .filter_map(|tab| match &tab.target {
-                PreviewTarget::GitCommit { commit_hash, .. } => Some(commit_hash.clone()),
-                _ => None,
-            })
-            .filter(|hash| {
-                !self.git.commit_patch_ready(hash) && !self.commit_detail_tasks.contains_key(hash)
-            })
-            .collect::<BTreeSet<_>>();
+        let git_hydration_ready = self.backend.is_some()
+            && self.workspace_root_available
+            && self.git_repository_available;
+        let diff_keys = if git_hydration_ready {
+            diff_keys_pending_hydration(
+                &self.preview,
+                &self.git,
+                |key| self.diff_tasks.contains_key(key),
+                &self.git_preview_errors,
+            )
+        } else {
+            BTreeSet::new()
+        };
+        let commit_hashes = if git_hydration_ready {
+            commit_hashes_pending_hydration(
+                &self.preview,
+                &self.git,
+                |hash| self.commit_detail_tasks.contains_key(hash),
+                &self.git_preview_errors,
+            )
+        } else {
+            BTreeSet::new()
+        };
         if paths.is_empty()
             && terminal_ids.is_empty()
             && browser_tab_ids.is_empty()
@@ -5787,6 +5785,10 @@ impl CodeWorkbench {
         self.workspace
             .as_ref()
             .is_some_and(|workspace| &workspace.id == workspace_id)
+    }
+
+    pub(crate) fn git_repository_available(&self) -> bool {
+        self.git_repository_available
     }
 
     fn load_git_status(&mut self, cx: &mut Context<Self>) {
@@ -13329,6 +13331,9 @@ impl CodeWorkbench {
     }
 
     fn load_diff(&mut self, key: GitSelectionKey, cx: &mut Context<Self>) {
+        if !self.workspace_root_available || !self.git_repository_available {
+            return;
+        }
         let Some(path) = normalized_relative_path(&key.path) else {
             return;
         };
@@ -13370,6 +13375,24 @@ impl CodeWorkbench {
                         if this.git.apply_diff(&ticket, diff) {
                             this.git_preview_errors.remove(&tab_id);
                         }
+                    }
+                    Ok(Err(error)) if Self::is_missing_workspace(&error) => {
+                        this.git.fail_query(&ticket, &error.code);
+                        this.handle_missing_workspace(cx);
+                        return;
+                    }
+                    Ok(Err(error)) if Self::is_missing_workspace_root(&error) => {
+                        this.git.fail_query(&ticket, &error.code);
+                        this.git_preview_errors
+                            .insert(tab_id.clone(), format!("{}: {}", error.code, error.message));
+                        this.mark_workspace_root_unavailable(cx);
+                    }
+                    Ok(Err(error)) if Self::is_missing_repository(&error) => {
+                        this.git.fail_query(&ticket, &error.code);
+                        this.file_tree.set_git_changes(&[]);
+                        this.git_preview_errors
+                            .insert(tab_id.clone(), format!("{}: {}", error.code, error.message));
+                        this.disable_git_for_workspace(cx);
                     }
                     Ok(Err(error)) => {
                         this.git.fail_query(&ticket, &error.code);
@@ -13417,6 +13440,9 @@ impl CodeWorkbench {
     }
 
     fn load_commit_detail(&mut self, hash: String, cx: &mut Context<Self>) {
+        if !self.workspace_root_available || !self.git_repository_available {
+            return;
+        }
         let hash = hash.trim().to_string();
         if hash.is_empty() {
             return;
@@ -13460,6 +13486,24 @@ impl CodeWorkbench {
                         if this.git.apply_commit_detail(&ticket, detail) {
                             this.git_preview_errors.remove(&tab_id);
                         }
+                    }
+                    Ok(Err(error)) if Self::is_missing_workspace(&error) => {
+                        this.git.fail_query(&ticket, &error.code);
+                        this.handle_missing_workspace(cx);
+                        return;
+                    }
+                    Ok(Err(error)) if Self::is_missing_workspace_root(&error) => {
+                        this.git.fail_query(&ticket, &error.code);
+                        this.git_preview_errors
+                            .insert(tab_id.clone(), format!("{}: {}", error.code, error.message));
+                        this.mark_workspace_root_unavailable(cx);
+                    }
+                    Ok(Err(error)) if Self::is_missing_repository(&error) => {
+                        this.git.fail_query(&ticket, &error.code);
+                        this.file_tree.set_git_changes(&[]);
+                        this.git_preview_errors
+                            .insert(tab_id.clone(), format!("{}: {}", error.code, error.message));
+                        this.disable_git_for_workspace(cx);
                     }
                     Ok(Err(error)) => {
                         this.git.fail_query(&ticket, &error.code);
@@ -18774,6 +18818,9 @@ impl CodeWorkbench {
         key: GitSelectionKey,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(unavailable) = self.render_git_preview_unavailable(cx) {
+            return unavailable;
+        }
         let preview_error = self.git_preview_errors.get(tab_id).cloned();
         if let Some(error) = preview_error {
             return self.render_git_preview_error(&key.path, error, cx);
@@ -19162,6 +19209,9 @@ impl CodeWorkbench {
         focus_request_id: Option<u64>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(unavailable) = self.render_git_preview_unavailable(cx) {
+            return unavailable;
+        }
         let preview_error = self.git_preview_errors.get(tab_id).cloned();
         if let Some(error) = preview_error {
             return self.render_git_preview_error(&hash, error, cx);
@@ -19596,6 +19646,42 @@ impl CodeWorkbench {
                     })),
             )
             .into_any_element()
+    }
+
+    fn render_git_preview_unavailable(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if !self.workspace_root_available {
+            return Some(self.render_native_boundary(
+                IconName::Folder,
+                locale::text(
+                    "Workspace folder is no longer available",
+                    "工作区目录已不存在",
+                    "工作區目錄已不存在",
+                ),
+                locale::text(
+                    "This workspace directory cannot be found on disk.",
+                    "磁盘上已找不到此工作区目录。",
+                    "磁碟上已找不到此工作區目錄。",
+                ),
+                cx,
+            ));
+        }
+        if !self.git_repository_available {
+            return Some(self.render_native_boundary(
+                IconName::Folder,
+                locale::text(
+                    "This folder is not a Git repository",
+                    "此目录不是 Git 仓库",
+                    "此目錄不是 Git 儲存庫",
+                ),
+                locale::text(
+                    "Git diffs are unavailable here. Open the file from the Files panel to inspect it.",
+                    "当前目录无法查看 Git 差异。请从「文件」面板打开文件查看。",
+                    "目前目錄無法檢視 Git 差異。請從「檔案」面板開啟檔案檢視。",
+                ),
+                cx,
+            ));
+        }
+        None
     }
 
     fn render_git_preview_error(
@@ -29193,6 +29279,69 @@ fn git_commit_tab_id(hash: &str) -> String {
     format!("git-commit:{hash}")
 }
 
+fn diff_keys_pending_hydration(
+    preview: &PreviewState,
+    git: &GitWorkbenchState,
+    is_in_flight: impl Fn(&GitSelectionKey) -> bool,
+    preview_errors: &BTreeMap<String, String>,
+) -> BTreeSet<GitSelectionKey> {
+    preview
+        .tabs
+        .values()
+        .filter_map(|tab| match &tab.target {
+            PreviewTarget::GitDiff { path, staged } => {
+                let path = normalized_relative_path(path)?;
+                let key = GitSelectionKey {
+                    path,
+                    staged: *staged,
+                };
+                let tab_id = git_diff_tab_id(&key);
+                if git.diffs.contains_key(&key)
+                    || is_in_flight(&key)
+                    || preview_errors.contains_key(&tab.id)
+                    || preview_errors.contains_key(&tab_id)
+                {
+                    None
+                } else {
+                    Some(key)
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn commit_hashes_pending_hydration(
+    preview: &PreviewState,
+    git: &GitWorkbenchState,
+    is_in_flight: impl Fn(&str) -> bool,
+    preview_errors: &BTreeMap<String, String>,
+) -> BTreeSet<String> {
+    preview
+        .tabs
+        .values()
+        .filter_map(|tab| match &tab.target {
+            PreviewTarget::GitCommit { commit_hash, .. } => {
+                let hash = commit_hash.trim();
+                if hash.is_empty() {
+                    return None;
+                }
+                let tab_id = git_commit_tab_id(hash);
+                if git.commit_patch_ready(hash)
+                    || is_in_flight(hash)
+                    || preview_errors.contains_key(&tab.id)
+                    || preview_errors.contains_key(&tab_id)
+                {
+                    None
+                } else {
+                    Some(hash.to_string())
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn preview_target_icon(
     target: &PreviewTarget,
     browser_favicon: Option<Arc<RenderImage>>,
@@ -31615,6 +31764,8 @@ mod tests {
             "fn load_branches(",
             "fn load_worktree_lifecycle(",
             "pub(crate) fn load_history(",
+            "fn load_diff(",
+            "fn load_commit_detail(",
         ] {
             let (_, tail) = source
                 .split_once(loader)
@@ -36196,5 +36347,94 @@ mod tests {
             Some(620)
         );
         assert!(!guard.is_locked());
+    }
+
+    #[test]
+    fn failed_git_preview_tabs_do_not_retrigger_restore_hydration() {
+        let mut preview = PreviewState::default();
+        let failed_diff_key = GitSelectionKey {
+            path: "flex-work-ai/docs/sso.md".to_string(),
+            staged: false,
+        };
+        let pending_diff_key = GitSelectionKey {
+            path: "src/main.rs".to_string(),
+            staged: false,
+        };
+        let in_flight_diff_key = GitSelectionKey {
+            path: "src/lib.rs".to_string(),
+            staged: true,
+        };
+        let failed_diff_tab = preview
+            .open(
+                PreviewTarget::GitDiff {
+                    path: failed_diff_key.path.clone(),
+                    staged: failed_diff_key.staged,
+                },
+                None,
+                1,
+            )
+            .expect("failed diff tab");
+        preview.open(
+            PreviewTarget::GitDiff {
+                path: pending_diff_key.path.clone(),
+                staged: pending_diff_key.staged,
+            },
+            None,
+            2,
+        );
+        preview.open(
+            PreviewTarget::GitDiff {
+                path: in_flight_diff_key.path.clone(),
+                staged: in_flight_diff_key.staged,
+            },
+            None,
+            3,
+        );
+
+        let failed_commit_tab = preview
+            .open(
+                PreviewTarget::GitCommit {
+                    commit_hash: "deadbeef".to_string(),
+                    subject: Some("bad commit".to_string()),
+                    focus_path: None,
+                    focus_request_id: None,
+                },
+                None,
+                4,
+            )
+            .expect("failed commit tab");
+        preview.open(
+            PreviewTarget::GitCommit {
+                commit_hash: "cafebabe".to_string(),
+                subject: Some("pending commit".to_string()),
+                focus_path: None,
+                focus_request_id: None,
+            },
+            None,
+            5,
+        );
+
+        let git = GitWorkbenchState::default();
+        let mut preview_errors = BTreeMap::new();
+        preview_errors.insert(
+            failed_diff_tab,
+            "not_git_repository: path is not inside a Git work tree".to_string(),
+        );
+        preview_errors.insert(
+            failed_commit_tab,
+            "not_git_repository: path is not inside a Git work tree".to_string(),
+        );
+
+        let pending_diffs = diff_keys_pending_hydration(
+            &preview,
+            &git,
+            |key| key == &in_flight_diff_key,
+            &preview_errors,
+        );
+        assert_eq!(pending_diffs, BTreeSet::from([pending_diff_key]));
+
+        let pending_commits =
+            commit_hashes_pending_hydration(&preview, &git, |_| false, &preview_errors);
+        assert_eq!(pending_commits, BTreeSet::from(["cafebabe".to_string()]));
     }
 }

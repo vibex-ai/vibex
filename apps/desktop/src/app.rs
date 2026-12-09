@@ -79230,8 +79230,8 @@ impl VibexWorkbench {
                     .hover(|style| style.bg(cx.theme().muted.opacity(0.32)))
                     .focus_visible(|style| style.bg(cx.theme().muted.opacity(0.40)))
                     .tooltip(move |window, cx| Tooltip::new(tooltip_text).build(window, cx))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.review_turn_file_changes(path.clone(), staged, cx)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.review_turn_file_changes(path.clone(), staged, window, cx)
                     }));
             }
             rows = rows.child(row);
@@ -79284,9 +79284,9 @@ impl VibexWorkbench {
                 .icon(IconName::Eye)
                 .label(locale::text("Review", "审查", "檢閱"))
                 .disabled(review.is_none())
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     if let Some((path, staged)) = review.as_ref() {
-                        this.review_turn_file_changes(path.clone(), *staged, cx);
+                        this.review_turn_file_changes(path.clone(), *staged, window, cx);
                     }
                 }))
         };
@@ -79361,10 +79361,18 @@ impl VibexWorkbench {
         )
     }
 
-    fn review_turn_file_changes(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
+    fn review_turn_file_changes(
+        &mut self,
+        path: String,
+        staged: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self.selected_session().cloned() else {
             return;
         };
+        let git_available = self.selected_session_supports_git();
+        let mut opened_in_git = git_available;
         let review_ready = if let Some(backend) = self.backend.clone() {
             let workspace_id = session.workspace_id.clone();
             self.ui_state.workbench.selected_workspace_id = Some(workspace_id.as_str().to_string());
@@ -79381,8 +79389,14 @@ impl VibexWorkbench {
                 if !workbench.workspace_is_active(&workspace_id) {
                     return false;
                 }
-                workbench.set_git_mode(GitWorkbenchMode::Changes, cx);
-                workbench.open_diff(GitSelectionKey { path, staged }, cx);
+                let use_git = git_available && workbench.git_repository_available();
+                opened_in_git = use_git;
+                if use_git {
+                    workbench.set_git_mode(GitWorkbenchMode::Changes, cx);
+                    workbench.open_diff(GitSelectionKey { path, staged }, cx);
+                } else {
+                    workbench.open_file(path, false, window, cx);
+                }
                 true
             });
             self.queue_ui_state();
@@ -79390,7 +79404,14 @@ impl VibexWorkbench {
         } else {
             false
         };
-        self.open_right_rail_mode(RightRailMode::Git, cx);
+        self.open_right_rail_mode(
+            if opened_in_git {
+                RightRailMode::Git
+            } else {
+                RightRailMode::Files
+            },
+            cx,
+        );
         if review_ready {
             self.reveal_code_preview(cx);
         }
