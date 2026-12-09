@@ -3593,12 +3593,8 @@ mod tests {
         encode_protobuf_string_field(4, "subagent-spec", &mut original);
         encode_protobuf_string_field(5, "parent-uuid", &mut original);
         encode_protobuf_string_field(6, "96b7449b-4c6c-426d-9771-04b3f163888a", &mut original);
-        encode_protobuf_string_field(
-            7,
-            "file:///home/peatboy/code/peatboy/vibex-dev/vibex",
-            &mut original,
-        );
-        encode_protobuf_string_field(7, "file:///home/peatboy/other", &mut original);
+        encode_protobuf_string_field(7, "file:///home/dev/workspace/vibex", &mut original);
+        encode_protobuf_string_field(7, "file:///home/dev/other", &mut original);
         encode_protobuf_varint(17 << 3, &mut original);
         encode_protobuf_varint(1, &mut original);
 

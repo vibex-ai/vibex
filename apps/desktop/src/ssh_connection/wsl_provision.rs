@@ -437,8 +437,7 @@ mod windows_tests {
         };
         let distro =
             std::env::var("VIBEX_WSL_E2E_DISTRO").unwrap_or_else(|_| "archlinux".to_string());
-        let home =
-            std::env::var("VIBEX_WSL_E2E_HOME").unwrap_or_else(|_| "/home/peatboy".to_string());
+        let home = std::env::var("VIBEX_WSL_E2E_HOME").unwrap_or_else(|_| "/home/dev".to_string());
         let root = format!("{home}/.local/share/vibex/wsl-e2e-server");
         let bytes = std::fs::read(&artifact_path).unwrap();
         let artifact = LocalArtifact {
@@ -473,8 +472,7 @@ mod windows_tests {
         };
         let distro =
             std::env::var("VIBEX_WSL_E2E_DISTRO").unwrap_or_else(|_| "archlinux".to_string());
-        let home =
-            std::env::var("VIBEX_WSL_E2E_HOME").unwrap_or_else(|_| "/home/peatboy".to_string());
+        let home = std::env::var("VIBEX_WSL_E2E_HOME").unwrap_or_else(|_| "/home/dev".to_string());
         let bytes = std::fs::read(&artifact_path).unwrap();
         let artifact = LocalArtifact {
             path: PathBuf::from(artifact_path),
@@ -512,8 +510,7 @@ mod windows_tests {
         };
         let distro =
             std::env::var("VIBEX_WSL_E2E_DISTRO").unwrap_or_else(|_| "archlinux".to_string());
-        let home =
-            std::env::var("VIBEX_WSL_E2E_HOME").unwrap_or_else(|_| "/home/peatboy".to_string());
+        let home = std::env::var("VIBEX_WSL_E2E_HOME").unwrap_or_else(|_| "/home/dev".to_string());
         let desktop = tempfile::tempdir().unwrap();
         let bytes = std::fs::read(&artifact_path).unwrap();
         let artifact = LocalArtifact {

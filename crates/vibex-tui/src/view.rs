@@ -4139,7 +4139,7 @@ fn render_status_band(
 /// Shorten a path so the last components stay readable.
 ///
 /// The tail of a path is what identifies it; `/home/dev/…/net/upload.rs` is
-/// more useful than `/home/dev/code/peatboy/vibex-dev/vib…`. Before the head is
+/// more useful than `/home/dev/workspace/projects/vib…`. Before the head is
 /// dropped, its folders fold to their initials — `/h/d/c/v/c/vibex-tui` still
 /// says how deep the path is and which branch of it the reader is on, and the
 /// final name is never touched.

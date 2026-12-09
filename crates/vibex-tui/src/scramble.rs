@@ -381,17 +381,17 @@ mod tests {
     fn only_the_cells_that_changed_are_disturbed() {
         // A directory picked one level down: the path that led there is not
         // part of what changed, so it is not part of the effect.
-        let from = ["/home/peatboy/vibex-dev"];
-        let target = "/home/peatboy/vibex-dev/apps";
+        let from = ["/home/dev/workspace"];
+        let target = "/home/dev/workspace/apps";
         let first = drawn(&from, 0, target, 0, 0);
         assert!(
-            first.starts_with("/home/peatboy/vibex-dev"),
+            first.starts_with(from[0]),
             "the transition disturbed the path that did not change: {first}"
         );
         assert_ne!(first, target);
         // What did change is in flight, and the whole line is the width it
         // will settle at.
-        assert_ne!(&first[23..], "/apps");
+        assert_ne!(&first[from[0].len()..], "/apps");
         assert_eq!(first.chars().count(), target.chars().count());
 
         // Two texts with nothing in common are scrambled from the first cell,
@@ -467,16 +467,16 @@ mod tests {
         let mut transitions = Transitions::default();
         // The first look records: a page that has just been opened has nothing
         // to carry.
-        transitions.observe("Codex", "Work", "gpt-5", "/home/peatboy", 0, true);
+        transitions.observe("Codex", "Work", "gpt-5", "/home/dev", 0, true);
         assert!(!transitions.running(0));
 
         // A new workspace is a transition on the workspace line and not on the
         // Agent's.
-        transitions.observe("Codex", "Work", "gpt-5", "/home/peatboy/vibex", 3, true);
+        transitions.observe("Codex", "Work", "gpt-5", "/home/dev/vibex", 3, true);
         assert!(transitions.running(3));
         assert_ne!(
-            transitions.drawn(Slot::Workspace, 0, "/home/peatboy/vibex", 3),
-            "/home/peatboy/vibex"
+            transitions.drawn(Slot::Workspace, 0, "/home/dev/vibex", 3),
+            "/home/dev/vibex"
         );
         assert_eq!(transitions.drawn(Slot::Runtime, 0, "Codex", 3), "Codex");
         assert_eq!(transitions.drawn(Slot::Runtime, 1, "gpt-5", 3), "gpt-5");
@@ -486,28 +486,21 @@ mod tests {
         let settled = 3 + FRAMES;
         assert!(!transitions.running(settled));
         assert_eq!(
-            transitions.drawn(Slot::Workspace, 0, "/home/peatboy/vibex", settled),
-            "/home/peatboy/vibex"
+            transitions.drawn(Slot::Workspace, 0, "/home/dev/vibex", settled),
+            "/home/dev/vibex"
         );
 
         // The Agent changed: both of its parts arrive, and the workspace that
         // did not change is left alone.
-        transitions.observe(
-            "Claude",
-            "Work",
-            "opus",
-            "/home/peatboy/vibex",
-            settled,
-            true,
-        );
+        transitions.observe("Claude", "Work", "opus", "/home/dev/vibex", settled, true);
         assert!(transitions.running(settled));
         assert_ne!(
             transitions.drawn(Slot::Runtime, 0, "Claude", settled),
             "Claude"
         );
         assert_eq!(
-            transitions.drawn(Slot::Workspace, 0, "/home/peatboy/vibex", settled),
-            "/home/peatboy/vibex"
+            transitions.drawn(Slot::Workspace, 0, "/home/dev/vibex", settled),
+            "/home/dev/vibex"
         );
 
         // The next look finds the same text, and that is not the end of the
@@ -517,7 +510,7 @@ mod tests {
             "Claude",
             "Work",
             "opus",
-            "/home/peatboy/vibex",
+            "/home/dev/vibex",
             settled + 1,
             true,
         );
@@ -532,14 +525,7 @@ mod tests {
         let done = settled + FRAMES;
         assert!(!transitions.running(done));
         transitions.prune(done);
-        transitions.observe(
-            "Claude",
-            "Work",
-            "opus",
-            "/home/peatboy/vibex",
-            done + 1,
-            true,
-        );
+        transitions.observe("Claude", "Work", "opus", "/home/dev/vibex", done + 1, true);
         assert!(!transitions.running(done + 1));
         assert_eq!(
             transitions.drawn(Slot::Runtime, 0, "Claude", done + 1),
@@ -553,8 +539,8 @@ mod tests {
         // the account, and that is the whole of what the reader changed: the
         // line has to carry it rather than swap it under their eyes.
         let mut transitions = Transitions::default();
-        transitions.observe("Codex", "Work", "gpt-5", "/home/peatboy", 0, true);
-        transitions.observe("Codex", "Personal", "gpt-5", "/home/peatboy", 2, true);
+        transitions.observe("Codex", "Work", "gpt-5", "/home/dev", 0, true);
+        transitions.observe("Codex", "Personal", "gpt-5", "/home/dev", 2, true);
         assert!(transitions.running(2));
         assert_eq!(transitions.drawn(Slot::Runtime, 0, "Codex", 2), "Codex");
         assert_eq!(transitions.drawn(Slot::Runtime, 1, "gpt-5", 2), "gpt-5");
@@ -575,26 +561,26 @@ mod tests {
         // A reader who turns the effect off must not have it fire once, the
         // moment they turn it back on, for a change they never saw.
         let mut transitions = Transitions::default();
-        transitions.observe("Codex", "Work", "gpt-5", "/home/peatboy", 0, false);
-        transitions.observe("Claude", "Work", "opus", "/home/peatboy/vibex", 4, false);
+        transitions.observe("Codex", "Work", "gpt-5", "/home/dev", 0, false);
+        transitions.observe("Claude", "Work", "opus", "/home/dev/vibex", 4, false);
         assert!(!transitions.running(4));
 
-        transitions.observe("Claude", "Work", "opus", "/home/peatboy/vibex", 8, false);
+        transitions.observe("Claude", "Work", "opus", "/home/dev/vibex", 8, false);
         assert!(!transitions.running(8));
         // Turning it on is not itself a change: the lines settle as they are.
-        transitions.observe("Claude", "Work", "opus", "/home/peatboy/vibex", 9, true);
+        transitions.observe("Claude", "Work", "opus", "/home/dev/vibex", 9, true);
         assert!(!transitions.running(9));
 
         // And the next change is carried.
-        transitions.observe("Claude", "Work", "sonnet", "/home/peatboy/vibex", 12, true);
+        transitions.observe("Claude", "Work", "sonnet", "/home/dev/vibex", 12, true);
         assert!(transitions.running(12));
     }
 
     #[test]
     fn leaving_the_page_stops_the_transition() {
         let mut transitions = Transitions::default();
-        transitions.observe("Codex", "Work", "gpt-5", "/home/peatboy", 0, true);
-        transitions.observe("Claude", "Work", "opus", "/home/peatboy", 2, true);
+        transitions.observe("Codex", "Work", "gpt-5", "/home/dev", 0, true);
+        transitions.observe("Claude", "Work", "opus", "/home/dev", 2, true);
         assert!(transitions.running(2));
 
         // The reader leaves mid-transition: the frames nobody is looking at are
@@ -602,13 +588,13 @@ mod tests {
         // as the text it already is when the page comes back.
         transitions.cancel();
         assert!(!transitions.running(2));
-        transitions.observe("Claude", "Work", "opus", "/home/peatboy", 30, true);
+        transitions.observe("Claude", "Work", "opus", "/home/dev", 30, true);
         assert!(!transitions.running(30));
         assert_eq!(transitions.drawn(Slot::Runtime, 0, "Claude", 30), "Claude");
 
         // A finished transition is dropped rather than kept for the life of the
         // page, so the client can stop repainting.
-        transitions.observe("Claude", "Work", "sonnet", "/home/peatboy", 32, true);
+        transitions.observe("Claude", "Work", "sonnet", "/home/dev", 32, true);
         assert!(transitions.running(32));
         transitions.prune(32 + FRAMES);
         assert!(!transitions.running(32 + FRAMES));
@@ -621,12 +607,12 @@ mod tests {
     #[test]
     fn a_picture_slot_wears_the_transition_and_settles_on_its_last_frame() {
         let mut transitions = Transitions::default();
-        transitions.observe("Codex", "Work", "gpt-5", "/home/peatboy", 0, true);
+        transitions.observe("Codex", "Work", "gpt-5", "/home/dev", 0, true);
         // A page whose Agent has not changed wears nothing: there is no arrival
         // to draw, and a mark that flickered on every frame would be noise.
         assert_eq!(transitions.cells(Slot::Runtime, 2, 0), None);
 
-        transitions.observe("Claude", "Work", "opus", "/home/peatboy", 2, true);
+        transitions.observe("Claude", "Work", "opus", "/home/dev", 2, true);
         let cells = transition_cells(&transitions, 2);
         assert_eq!(cells.chars().count(), 2, "the slot keeps its own width");
         assert!(

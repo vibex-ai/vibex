@@ -10968,21 +10968,21 @@ mod tests {
         // which is what the key did not do: it re-entered its own handler until
         // the stack ran out.
         let mut app = capable_app();
-        app.workspace_path = Some("/home/peatboy/vibex-dev".to_string());
+        app.workspace_path = Some("/home/dev/workspace".to_string());
         app.perform(Intent::SwitchWorkspace);
         app.workspace_browse = Some(vibex_core::RemoteWorkspaceDirectoryListing {
             roots: vec![],
-            path: "/home/peatboy/vibex-dev".to_string(),
-            parent: Some("/home/peatboy".to_string()),
+            path: "/home/dev/workspace".to_string(),
+            parent: Some("/home/dev".to_string()),
             entries: vec![vibex_core::RemoteWorkspaceDirectoryEntry {
                 name: "vibex".to_string(),
-                path: "/home/peatboy/vibex-dev/vibex".to_string(),
+                path: "/home/dev/workspace/vibex".to_string(),
             }],
         });
         assert!(
             matches!(
                 app.workspace_picker_rows().first(),
-                Some(WorkspacePickerRow::Parent { path }) if path == "/home/peatboy"
+                Some(WorkspacePickerRow::Parent { path }) if path == "/home/dev"
             ),
             "the way up is not the first row: {:?}",
             app.workspace_picker_rows()
@@ -10993,7 +10993,7 @@ mod tests {
         assert!(
             climbed.effects.iter().any(|effect| matches!(
                 effect,
-                Effect::BrowseDirectories { path: Some(path) } if path == "/home/peatboy"
+                Effect::BrowseDirectories { path: Some(path) } if path == "/home/dev"
             )),
             "the `..` row did not ask for the parent directory: {climbed:?}"
         );
@@ -11008,7 +11008,7 @@ mod tests {
         assert!(
             keyed.effects.iter().any(|effect| matches!(
                 effect,
-                Effect::BrowseDirectories { path: Some(path) } if path == "/home/peatboy"
+                Effect::BrowseDirectories { path: Some(path) } if path == "/home/dev"
             )),
             "the key did not ask for the parent directory: {keyed:?}"
         );
@@ -11021,7 +11021,7 @@ mod tests {
             opened.effects.iter().any(|effect| matches!(
                 effect,
                 Effect::BrowseDirectories { path: Some(path) }
-                    if path == "/home/peatboy/vibex-dev/vibex"
+                    if path == "/home/dev/workspace/vibex"
             )),
             "the highlighted directory was not opened: {opened:?}"
         );
@@ -11039,7 +11039,7 @@ mod tests {
         assert!(app.overlay.is_none(), "the choice left the picker open");
         assert_eq!(
             app.workspace_path.as_deref(),
-            Some("/home/peatboy/vibex-dev/vibex"),
+            Some("/home/dev/workspace/vibex"),
             "the highlighted folder was not taken"
         );
 
@@ -11052,7 +11052,7 @@ mod tests {
         assert!(app.overlay.is_none(), "the choice left the picker open");
         assert_eq!(
             app.workspace_path.as_deref(),
-            Some("/home/peatboy/vibex-dev"),
+            Some("/home/dev/workspace"),
             "the directory being shown was not taken"
         );
     }
@@ -11417,12 +11417,12 @@ mod tests {
         app.runtime_options = Some(run_option_catalog());
         app.navigate_to(Page::Sessions);
         // What the picker stores when a directory is chosen from the list.
-        app.workspace_path = Some("/home/peatboy/notes".to_string());
+        app.workspace_path = Some("/home/dev/notes".to_string());
 
         app.perform(Intent::NewSession);
         assert_eq!(
             app.new_session_workspace(),
-            "/home/peatboy/notes",
+            "/home/dev/notes",
             "the page dropped the directory the reader chose for it"
         );
 
@@ -11435,7 +11435,7 @@ mod tests {
         else {
             panic!("no session was asked for: {created:?}");
         };
-        assert_eq!(workspace_root, "/home/peatboy/notes");
+        assert_eq!(workspace_root, "/home/dev/notes");
         assert!(
             app.workspace_path.is_none(),
             "the page kept a directory the session took"

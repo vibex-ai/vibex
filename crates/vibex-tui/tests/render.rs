@@ -7307,14 +7307,14 @@ fn a_changed_line_arrives_in_characters_rather_than_being_swapped() {
     // `Ctrl+W` picks a directory — the frame that draws the new one is the
     // first frame of the transition, so the reader never sees the text swapped
     // under them.
-    app.workspace_path = Some("/home/peatboy/vibex-dev".to_string());
+    app.workspace_path = Some("/home/dev/workspace".to_string());
     let arriving = text(&render(&mut app, 110, 30));
     assert!(
         app.transitions.running(app.animation_phase()),
         "the changed line was swapped rather than carried"
     );
     assert!(
-        !workspace_row(&arriving).contains("/home/peatboy/vibex-dev"),
+        !workspace_row(&arriving).contains("/home/dev/workspace"),
         "the new directory was already on screen:\n{arriving}"
     );
     // The composer's own line did not change, so it is left alone.
@@ -7335,11 +7335,11 @@ fn a_changed_line_arrives_in_characters_rather_than_being_swapped() {
         "the transition was over before it had run"
     );
     assert!(
-        workspace_row(&midway).contains("Workspace /home/peatboy/v"),
+        workspace_row(&midway).contains("Workspace /home/dev/w"),
         "the part that had arrived was lost:\n{midway}"
     );
     assert!(
-        !workspace_row(&midway).contains("/home/peatboy/vibex-dev"),
+        !workspace_row(&midway).contains("/home/dev/workspace"),
         "the line arrived all at once:\n{midway}"
     );
 
@@ -7349,7 +7349,7 @@ fn a_changed_line_arrives_in_characters_rather_than_being_swapped() {
     }
     let settled = text(&render(&mut app, 110, 30));
     assert!(
-        workspace_row(&settled).contains("/home/peatboy/vibex-dev"),
+        workspace_row(&settled).contains("/home/dev/workspace"),
         "the line never arrived:\n{settled}"
     );
     assert!(!app.transitions.running(app.animation_phase()));
@@ -7358,10 +7358,10 @@ fn a_changed_line_arrives_in_characters_rather_than_being_swapped() {
     // reader who turned it off does not get one last scramble for their
     // trouble.
     assert!(app.apply_setting_value(SettingRow::Transitions, "off"));
-    app.workspace_path = Some("/home/peatboy/vibex-dev/apps".to_string());
+    app.workspace_path = Some("/home/dev/workspace/apps".to_string());
     let plain = text(&render(&mut app, 110, 30));
     assert!(
-        workspace_row(&plain).contains("/home/peatboy/vibex-dev/apps"),
+        workspace_row(&plain).contains("/home/dev/workspace/apps"),
         "\n{plain}"
     );
     // Nothing was carried, so nothing is holding the clock on the reader's
@@ -8012,16 +8012,16 @@ fn the_composing_page_can_choose_the_directory_it_works_in() {
     // client cannot check for itself.
     app.workspace_browse = Some(vibex_core::RemoteWorkspaceDirectoryListing {
         roots: vec!["/home".to_string()],
-        path: "/home/peatboy".to_string(),
+        path: "/home/dev".to_string(),
         parent: Some("/home".to_string()),
         entries: vec![
             vibex_core::RemoteWorkspaceDirectoryEntry {
                 name: "code".to_string(),
-                path: "/home/peatboy/code".to_string(),
+                path: "/home/dev/code".to_string(),
             },
             vibex_core::RemoteWorkspaceDirectoryEntry {
                 name: "notes".to_string(),
-                path: "/home/peatboy/notes".to_string(),
+                path: "/home/dev/notes".to_string(),
             },
         ],
     });
@@ -8046,7 +8046,7 @@ fn the_composing_page_can_choose_the_directory_it_works_in() {
         opened.effects.iter().any(|effect| matches!(
             effect,
             vibex_tui::Effect::BrowseDirectories { path: Some(path) }
-                if path == "/home/peatboy/notes"
+                if path == "/home/dev/notes"
         )),
         "the highlighted directory was not opened: {opened:?}"
     );
@@ -8059,8 +8059,8 @@ fn the_composing_page_can_choose_the_directory_it_works_in() {
     );
     app.workspace_browse = Some(vibex_core::RemoteWorkspaceDirectoryListing {
         roots: vec!["/home".to_string()],
-        path: "/home/peatboy/notes".to_string(),
-        parent: Some("/home/peatboy".to_string()),
+        path: "/home/dev/notes".to_string(),
+        parent: Some("/home/dev".to_string()),
         entries: vec![],
     });
 
@@ -8069,7 +8069,7 @@ fn the_composing_page_can_choose_the_directory_it_works_in() {
     assert!(app.overlay.is_none(), "the picker stayed open");
     assert_eq!(
         app.workspace_path.as_deref(),
-        Some("/home/peatboy/notes"),
+        Some("/home/dev/notes"),
         "the directory being shown was not taken"
     );
     assert_eq!(app.page, vibex_tui::app::Page::NewSession);
@@ -8560,7 +8560,7 @@ fn a_running_session_reads_as_rows() {
             thought,
             tool(
                 3,
-                "cd /home/peatboy/code/peatboy/vibex-dev/vibex && git diff -- crates/vibex-tui/src/app.rs",
+                "cd /home/dev/workspace/vibex && git diff -- crates/vibex-tui/src/app.rs",
                 vibex_core::ToolCallStatus::Started,
             ),
             tool(
@@ -8598,7 +8598,7 @@ fn a_running_session_reads_as_rows() {
         "the tool's command is not on its row:\n{screen}"
     );
     assert!(
-        !screen.contains("cd /home/peatboy/code/peatboy/vibex-dev/vibex"),
+        !screen.contains("cd /home/dev/workspace/vibex"),
         "the row kept the `cd` prefix it shares with every other row:\n{screen}"
     );
     assert!(
@@ -9166,16 +9166,16 @@ fn the_workspace_key_on_the_new_session_page_picks_a_directory() {
     // The page is still readable behind the picker, with the draft intact.
     app.workspace_browse = Some(vibex_core::RemoteWorkspaceDirectoryListing {
         roots: vec!["/home".to_string()],
-        path: "/home/peatboy".to_string(),
+        path: "/home/dev".to_string(),
         parent: Some("/home".to_string()),
         entries: vec![vibex_core::RemoteWorkspaceDirectoryEntry {
-            name: "vibex-dev".to_string(),
-            path: "/home/peatboy/vibex-dev".to_string(),
+            name: "workspace".to_string(),
+            path: "/home/dev/workspace".to_string(),
         }],
     });
     let screen = text(&render(&mut app, 110, 30));
     assert!(
-        screen.contains("vibex-dev"),
+        screen.contains("workspace"),
         "the listing is not drawn:\n{screen}"
     );
 
@@ -9189,7 +9189,7 @@ fn the_workspace_key_on_the_new_session_page_picks_a_directory() {
         opened.effects.iter().any(|effect| matches!(
             effect,
             vibex_tui::Effect::BrowseDirectories { path: Some(path) }
-                if path == "/home/peatboy/vibex-dev"
+                if path == "/home/dev/workspace"
         )),
         "Enter did not open the directory: {opened:?}"
     );
@@ -9203,15 +9203,15 @@ fn the_workspace_key_on_the_new_session_page_picks_a_directory() {
     // The runtime answers with the listing of the directory that was opened.
     app.workspace_browse = Some(vibex_core::RemoteWorkspaceDirectoryListing {
         roots: vec!["/home".to_string()],
-        path: "/home/peatboy/vibex-dev".to_string(),
-        parent: Some("/home/peatboy".to_string()),
+        path: "/home/dev/workspace".to_string(),
+        parent: Some("/home/dev".to_string()),
         entries: vec![],
     });
     app.perform(Intent::WorkspaceBrowseSelect);
     assert!(app.overlay.is_none());
     assert_eq!(
         app.new_session_workspace(),
-        "/home/peatboy/vibex-dev",
+        "/home/dev/workspace",
         "the chosen directory was not kept"
     );
     assert_eq!(app.page, page);
@@ -9227,7 +9227,7 @@ fn the_workspace_key_on_the_new_session_page_picks_a_directory() {
             _ => None,
         })
         .expect("no session was asked for");
-    assert_eq!(created, "/home/peatboy/vibex-dev");
+    assert_eq!(created, "/home/dev/workspace");
 }
 
 #[test]
@@ -9243,11 +9243,11 @@ fn the_workspace_picker_draws_the_way_out_of_the_directory() {
     app.perform(Intent::SwitchWorkspace);
     app.workspace_browse = Some(vibex_core::RemoteWorkspaceDirectoryListing {
         roots: vec!["/home".to_string()],
-        path: "/home/peatboy".to_string(),
+        path: "/home/dev".to_string(),
         parent: Some("/home".to_string()),
         entries: vec![vibex_core::RemoteWorkspaceDirectoryEntry {
-            name: "vibex-dev".to_string(),
-            path: "/home/peatboy/vibex-dev".to_string(),
+            name: "workspace".to_string(),
+            path: "/home/dev/workspace".to_string(),
         }],
     });
     let lines = render(&mut app, 110, 30);
@@ -9258,7 +9258,7 @@ fn the_workspace_picker_draws_the_way_out_of_the_directory() {
         .expect("the way up is not drawn");
     let entry = lines
         .iter()
-        .position(|line| line.contains("vibex-dev"))
+        .position(|line| line.contains("workspace"))
         .expect("the listing is not drawn");
     assert!(up < entry, "the way up is below the listing:\n{screen}");
     // The footer says what the keys do: `Enter` opens the row under the
@@ -9293,8 +9293,8 @@ fn the_workspace_picker_draws_the_way_out_of_the_directory() {
     // An empty directory still offers the step out of it.
     app.workspace_browse = Some(vibex_core::RemoteWorkspaceDirectoryListing {
         roots: vec!["/home".to_string()],
-        path: "/home/peatboy/empty".to_string(),
-        parent: Some("/home/peatboy".to_string()),
+        path: "/home/dev/empty".to_string(),
+        parent: Some("/home/dev".to_string()),
         entries: vec![],
     });
     let screen = text(&render(&mut app, 110, 30));
@@ -9342,11 +9342,11 @@ fn the_workspace_key_from_the_session_list_does_not_move_the_reader() {
     app.perform(Intent::SwitchWorkspace);
     app.workspace_browse = Some(vibex_core::RemoteWorkspaceDirectoryListing {
         roots: vec!["/home".to_string()],
-        path: "/home/peatboy".to_string(),
+        path: "/home/dev".to_string(),
         parent: Some("/home".to_string()),
         entries: vec![vibex_core::RemoteWorkspaceDirectoryEntry {
             name: "notes".to_string(),
-            path: "/home/peatboy/notes".to_string(),
+            path: "/home/dev/notes".to_string(),
         }],
     });
     // Enter opens the highlighted directory, and the reader stays on the list
@@ -9357,7 +9357,7 @@ fn the_workspace_key_from_the_session_list_does_not_move_the_reader() {
         opened.effects.iter().any(|effect| matches!(
             effect,
             vibex_tui::Effect::BrowseDirectories { path: Some(path) }
-                if path == "/home/peatboy/notes"
+                if path == "/home/dev/notes"
         )),
         "Enter did not open the directory: {opened:?}"
     );
@@ -9370,8 +9370,8 @@ fn the_workspace_key_from_the_session_list_does_not_move_the_reader() {
     // `Space` takes it without moving the reader into a new session.
     app.workspace_browse = Some(vibex_core::RemoteWorkspaceDirectoryListing {
         roots: vec!["/home".to_string()],
-        path: "/home/peatboy/notes".to_string(),
-        parent: Some("/home/peatboy".to_string()),
+        path: "/home/dev/notes".to_string(),
+        parent: Some("/home/dev".to_string()),
         entries: vec![],
     });
     app.perform(Intent::WorkspaceBrowseSelect);
@@ -9380,7 +9380,7 @@ fn the_workspace_key_from_the_session_list_does_not_move_the_reader() {
         Page::Sessions,
         "the reader was moved to a new session"
     );
-    assert_eq!(app.workspace_path.as_deref(), Some("/home/peatboy/notes"));
+    assert_eq!(app.workspace_path.as_deref(), Some("/home/dev/notes"));
 }
 
 /// The mark the turn band is drawing, with the ink it wears.

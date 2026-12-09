@@ -3493,22 +3493,22 @@ mod tests {
     #[test]
     fn hashes_and_slugs_match_agent_conventions() {
         assert_eq!(
-            md5_hex(b"/home/peatboy/code/peatboy/vibex-dev/vibex"),
-            "811e5028fe164ee15e9e7814c3589800"
+            md5_hex(b"/home/dev/workspace/vibex"),
+            "ffc243f0e8621df7af0b10df004ba767"
         );
         assert_eq!(
-            percent_encode_cwd("/home/peatboy/code/vibex-dev/vibex"),
-            "%2Fhome%2Fpeatboy%2Fcode%2Fvibex-dev%2Fvibex"
+            percent_encode_cwd("/home/dev/workspace/vibex"),
+            "%2Fhome%2Fdev%2Fworkspace%2Fvibex"
         );
         assert_eq!(
-            dash_wrapped_cwd_slug("/home/peatboy/code/vibex"),
-            "--home-peatboy-code-vibex--"
+            dash_wrapped_cwd_slug("/home/dev/code/vibex"),
+            "--home-dev-code-vibex--"
         );
         assert_eq!(
-            kimi_workspace_dir_key("/home/peatboy/code/peatboy/vibex-dev/vibex"),
+            kimi_workspace_dir_key("/home/dev/workspace/vibex"),
             format!(
                 "wd_vibex_{}",
-                &sha256_hex("/home/peatboy/code/peatboy/vibex-dev/vibex")[..12]
+                &sha256_hex("/home/dev/workspace/vibex")[..12]
             )
         );
     }

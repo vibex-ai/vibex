@@ -1805,11 +1805,11 @@ mod tests {
             Some(custom_home),
         ));
         assert!(is_bot_home_root_path(
-            "/home/peatboy/.vibex/desktop-preview/bots/nova/home",
+            "/home/dev/.vibex/desktop-preview/bots/nova/home",
             None,
         ));
         assert!(is_bot_home_root_path(
-            "/home/peatboy/.vibex/bots/nova/home",
+            "/home/dev/.vibex/bots/nova/home",
             None,
         ));
         assert!(is_bot_home_root_path(
@@ -1822,15 +1822,15 @@ mod tests {
         ));
 
         assert!(!is_bot_home_root_path(
-            "/home/peatboy/code/bots/nova/home",
+            "/home/dev/code/bots/nova/home",
             Some(custom_home),
         ));
         assert!(!is_bot_home_root_path(
-            "/home/peatboy/.vibex/desktop-preview/bots/nova/home/scratch",
+            "/home/dev/.vibex/desktop-preview/bots/nova/home/scratch",
             None,
         ));
         assert!(!is_bot_home_root_path(
-            "/home/peatboy/.vibex/desktop-preview/worktrees/my-repo",
+            "/home/dev/.vibex/desktop-preview/worktrees/my-repo",
             None,
         ));
     }

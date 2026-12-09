@@ -4937,19 +4937,19 @@ mod tests {
     fn suggest_target_workspace_root_remaps_source_home_onto_target_home() {
         assert_eq!(
             suggest_target_workspace_root(
-                "/home/peatboy/code/peatboy/vibex-dev/vibex",
-                Some("/home/peatboy"),
+                "/home/alice/work/projects/vibex",
+                Some("/home/alice"),
                 "vibex",
                 Some("/home/ubuntu"),
                 &["/home/ubuntu".to_string()],
             ),
-            "/home/ubuntu/code/peatboy/vibex-dev/vibex"
+            "/home/ubuntu/work/projects/vibex"
         );
 
         assert_eq!(
             suggest_target_workspace_root(
-                "/home/peatboy/code/vibex",
-                Some("/home/peatboy"),
+                "/home/alice/code/vibex",
+                Some("/home/alice"),
                 "vibex",
                 Some("/Users/hyperman"),
                 &["/Users/hyperman".to_string()],
@@ -4996,7 +4996,7 @@ mod tests {
         assert_eq!(
             suggest_target_workspace_root(
                 "/data/shared/vibex",
-                Some("/home/peatboy"),
+                Some("/home/alice"),
                 "vibex",
                 Some("/home/ubuntu"),
                 &["/home/ubuntu".to_string(), "/data".to_string()],
@@ -5007,7 +5007,7 @@ mod tests {
         assert_eq!(
             suggest_target_workspace_root(
                 "/opt/custom/vibex",
-                Some("/home/peatboy"),
+                Some("/home/alice"),
                 "vibex",
                 Some("/home/ubuntu"),
                 &["/".to_string(), "/home/ubuntu".to_string()],
@@ -5041,11 +5041,11 @@ mod tests {
         let formatted = format_clone_import_error(
             &err.code,
             &err.message,
-            "/home/peatboy/code/vibex",
+            "/home/alice/code/vibex",
             Some("/home/ubuntu"),
         );
         assert!(formatted.contains("session_clone_target_workspace_create_failed"));
-        assert!(formatted.contains("/home/peatboy/code/vibex"));
+        assert!(formatted.contains("/home/alice/code/vibex"));
         assert!(formatted.contains("/home/ubuntu"));
     }
 

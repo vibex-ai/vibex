@@ -607,8 +607,8 @@ fn showcase_sessions(locale: Locale) -> Vec<vibex_core::AgentSession> {
     let title = |en: &'static str, zh_cn: &'static str, zh_tw: &'static str| {
         locale.text(en, zh_cn, zh_tw).to_string()
     };
-    let repo = "/home/peatboy/code/peatboy/vibex-dev/vibex";
-    let site = "/home/peatboy/code/peatboy/vibex-dev/vibex-site";
+    let repo = "/home/dev/workspace/vibex";
+    let site = "/home/dev/workspace/docs-site";
     // One workspace and project per group: the arrangement the client falls back
     // to is the tree the desktop publishes, and a fresh id per row would draw a
     // heading per row. The ids are the fixture's own rather than random ones,
