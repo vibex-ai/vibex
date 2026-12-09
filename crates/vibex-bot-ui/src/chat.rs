@@ -15,7 +15,7 @@ use vibex_core::{
 };
 
 use crate::{
-    avatar::{AvatarLiveClock, bot_avatar_circle, bot_avatar_live, bot_group_avatar},
+    avatar::{AvatarLiveClock, bot_avatar_circle, bot_avatar_live_passive, bot_group_avatar},
     bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot},
     controls::{badge_pill, format_time_hm, gradient_button, icon_btn, pill_button},
     icons,
@@ -251,11 +251,11 @@ pub fn render_direct_chat(
                 .duration(130.0)
                 .ease_out()
                 .hover(move |s| s.bg(theme.surface_hover))
-                .child(bot_avatar_live(
+                .child(bot_avatar_live_passive(
                     bot.id.as_str(),
                     &bot.avatar,
                     status.expression,
-                    36.0,
+                    40.0,
                     theme.dark,
                     false,
                     avatar_clock,
@@ -1168,16 +1168,15 @@ pub fn render_direct_chat(
                         .on_press(move || avatar_clock.trigger_happy())
                         .cursor_pointer()
                         .p(px(4.0))
-                        .rounded_full()
                         .transition_all()
                         .duration(150.0)
                         .hover(|s| s.scale(1.06))
                         .active(|s| s.scale(0.94))
-                        .child(bot_avatar_live(
+                        .child(bot_avatar_live_passive(
                             bot.id.as_str(),
                             &bot.avatar,
                             status.expression,
-                            88.0,
+                            96.0,
                             theme.dark,
                             false,
                             avatar_clock,
@@ -2782,22 +2781,15 @@ fn render_inline_avatar_updated_card(
                 .duration(140.0)
                 .ease_out()
                 .hover(move |s| s.bg(theme.surface_hover))
-                .child(
-                    view()
-                        .p(px(4.0))
-                        .rounded_full()
-                        .bg(pal.soft_tint)
-                        .flex_shrink_0()
-                        .child(bot_avatar_live(
-                            &live_key,
-                            &avatar,
-                            BotExpressionState::Idle,
-                            50.0,
-                            theme.dark,
-                            false,
-                            avatar_clock,
-                        )),
-                )
+                .child(bot_avatar_live_passive(
+                    &live_key,
+                    &avatar,
+                    BotExpressionState::Idle,
+                    56.0,
+                    theme.dark,
+                    false,
+                    avatar_clock,
+                ))
                 .child(
                     view()
                         .flex_1()

@@ -13,7 +13,7 @@ use vibex_core::{
 use vibex_ui::bot_avatar::{mascot_silhouette, parse_silhouette_json, to_silhouette_json};
 
 use crate::{
-    avatar::{AvatarLiveClock, bot_avatar_circle, bot_avatar_live, bot_group_avatar},
+    avatar::{AvatarLiveClock, bot_avatar_circle, bot_avatar_live_passive, bot_group_avatar},
     bridge::{BotRoutinePreset, BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot},
     carousel::{AvatarCarouselSignals, avatar_preset_carousel},
     color_picker::{ColorPickerSignals, rainbow_color_trigger, render_color_picker_panel},
@@ -289,16 +289,15 @@ pub fn render_bot_inspector(
                 .on_press(move || avatar_clock.trigger_happy())
                 .cursor_pointer()
                 .p(px(2.0))
-                .rounded_full()
                 .transition_all()
                 .duration(140.0)
                 .hover(|s| s.scale(1.05))
                 .active(|s| s.scale(0.95))
-                .child(bot_avatar_live(
+                .child(bot_avatar_live_passive(
                     bot.id.as_str(),
                     &hero_avatar,
                     status.expression,
-                    80.0,
+                    88.0,
                     theme.dark,
                     false,
                     avatar_clock,

@@ -9,15 +9,15 @@ use std::{
 
 use nsh_core::{
     canvas::{CanvasGradient, FillRule, LineCap, LineJoin},
-    element::ImageSrc,
+    element::{ImageSrc, PointerEvents},
     prelude::*,
 };
 use vibex_core::{BotAvatar, BotAvatarKind, BotExpressionState};
 use vibex_ui::bot_avatar::{
     AvatarFrame, AvatarMood, AvatarMotionState, AvatarRenderPalette, AvatarRgba,
-    CHEER_REACTION_COUNT, DEFAULT_AVATAR_DEPTH, ProjectedEye, ProjectedRibbon, SliceFillRule,
-    blend_poses, compute_pose, get_or_build_volume, hash_seed, project_frame,
-    render_bot_avatar_svg, resolve_bot_silhouette,
+    BotIdlePersonality, CHEER_REACTION_COUNT, DEFAULT_AVATAR_DEPTH, ProjectedEye, ProjectedRibbon,
+    SliceFillRule, blend_poses, compute_pose_with_personality, gallery_presets,
+    get_or_build_volume, hash_seed, project_frame, render_bot_avatar_svg, resolve_bot_silhouette,
 };
 
 use crate::theme::bot_palette;
@@ -297,7 +297,15 @@ pub fn bot_avatar_svg(avatar: &BotAvatar, expression: BotExpressionState, dark: 
     render_bot_avatar_svg(avatar, expression, dark, 96)
 }
 
-/// Renders a live 30fps animated volumetric Bot avatar on a native NSH `canvas`.
+fn resolve_idle_personality(silhouette_id: &str) -> BotIdlePersonality {
+    gallery_presets()
+        .into_iter()
+        .find(|p| p.spec.id == silhouette_id)
+        .map(|p| p.personality)
+        .unwrap_or_default()
+}
+
+/// Renders a live 30fps animated frameless volumetric Bot avatar on a native NSH `canvas`.
 ///
 /// Clicking the avatar triggers a brief joyful jump & arched-eye reaction.
 /// Smoothly cross-fades across state changes (`Idle`, `Working`, `NeedsYou`,
@@ -311,12 +319,62 @@ pub fn bot_avatar_live(
     show_working_halo: bool,
     clock: AvatarLiveClock,
 ) -> impl IntoElement {
+    render_bot_avatar_live(
+        seed_key,
+        avatar,
+        expression,
+        size_px,
+        dark,
+        show_working_halo,
+        clock,
+        true,
+    )
+}
+
+/// Renders a live 30fps animated frameless volumetric Bot avatar with pointer
+/// events disabled so an enclosing `button()` receives clicks cleanly.
+pub fn bot_avatar_live_passive(
+    seed_key: &str,
+    avatar: &BotAvatar,
+    expression: BotExpressionState,
+    size_px: f32,
+    dark: bool,
+    show_working_halo: bool,
+    clock: AvatarLiveClock,
+) -> impl IntoElement {
+    render_bot_avatar_live(
+        seed_key,
+        avatar,
+        expression,
+        size_px,
+        dark,
+        show_working_halo,
+        clock,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_bot_avatar_live(
+    seed_key: &str,
+    avatar: &BotAvatar,
+    expression: BotExpressionState,
+    size_px: f32,
+    dark: bool,
+    show_working_halo: bool,
+    clock: AvatarLiveClock,
+    interactive: bool,
+) -> impl IntoElement {
     let mut root = view()
         .relative()
         .size(px(size_px))
         .flex_shrink_0()
         .items_center()
         .justify_center();
+
+    if !interactive {
+        root = root.pointer_events(PointerEvents::None);
+    }
 
     if matches!(avatar.kind, BotAvatarKind::Emoji { .. }) {
         return root.child(bot_avatar_circle(
@@ -329,6 +387,7 @@ pub fn bot_avatar_live(
     }
 
     let spec = resolve_bot_silhouette(avatar);
+    let personality = resolve_idle_personality(&spec.id);
     let volume = get_or_build_volume(&spec, DEFAULT_AVATAR_DEPTH);
     let palette = AvatarRenderPalette::from_bot_color(avatar.tile_color, dark);
     let pal = bot_palette(avatar.tile_color, dark);
@@ -337,9 +396,13 @@ pub fn bot_avatar_live(
     let transition_key = format!("{seed_key}:{}", spec.id);
     let is_working = show_working_halo && matches!(expression, BotExpressionState::Working);
 
+    if interactive {
+        root = root
+            .cursor_pointer()
+            .on_press(move || clock.trigger_happy());
+    }
+
     root = root
-        .cursor_pointer()
-        .on_press(move || clock.trigger_happy())
         .child(when(
             move || is_working,
             move || {
@@ -354,55 +417,62 @@ pub fn bot_avatar_live(
             },
         ))
         .child(
-            view()
-                .size(px(size_px))
-                .rounded_full()
-                .overflow_hidden()
-                .shadow_xs()
-                .child(
-                    canvas(move || {
-                        let reduced = reduce_motion();
-                        let t = clock.time_secs.get();
-                        let mood = if !reduced && t < clock.cheering_until.get() {
-                            AvatarMood::Cheering
-                        } else if !reduced && t < clock.happy_until.get() {
-                            AvatarMood::Happy
-                        } else {
-                            AvatarMood::Neutral
-                        };
-                        let (pose_t, pose_seed) = if mood == AvatarMood::Cheering {
-                            (
-                                (t - clock.cheering_started_at.get()).max(0.0),
-                                clock.cheering_seed.get(),
-                            )
-                        } else {
-                            (t, seed)
-                        };
-                        let (prev_state, progress) = if reduced {
-                            (None, 1.0)
-                        } else {
-                            evaluate_blended_transition(&transition_key, target_state, t)
-                        };
-                        let curr_pose =
-                            compute_pose(target_state, pose_t, pose_seed, mood, None, reduced);
-                        let pose = if let Some(prev) = prev_state {
-                            let prev_pose =
-                                compute_pose(prev, pose_t, pose_seed, mood, None, reduced);
-                            blend_poses(&prev_pose, &curr_pose, progress)
-                        } else {
-                            curr_pose
-                        };
-                        let frame = project_frame(&volume, &pose, palette);
-                        paint_avatar_frame(&frame, size_px, true)
-                    })
-                    .size(px(size_px)),
-                ),
+            canvas(move || {
+                let reduced = reduce_motion();
+                let t = clock.time_secs.get();
+                let mood = if !reduced && t < clock.cheering_until.get() {
+                    AvatarMood::Cheering
+                } else if !reduced && t < clock.happy_until.get() {
+                    AvatarMood::Happy
+                } else {
+                    AvatarMood::Neutral
+                };
+                let (pose_t, pose_seed) = if mood == AvatarMood::Cheering {
+                    (
+                        (t - clock.cheering_started_at.get()).max(0.0),
+                        clock.cheering_seed.get(),
+                    )
+                } else {
+                    (t, seed)
+                };
+                let (prev_state, progress) = if reduced {
+                    (None, 1.0)
+                } else {
+                    evaluate_blended_transition(&transition_key, target_state, t)
+                };
+                let curr_pose = compute_pose_with_personality(
+                    target_state,
+                    pose_t,
+                    pose_seed,
+                    mood,
+                    None,
+                    personality,
+                    reduced,
+                );
+                let pose = if let Some(prev) = prev_state {
+                    let prev_pose = compute_pose_with_personality(
+                        prev,
+                        pose_t,
+                        pose_seed,
+                        mood,
+                        None,
+                        personality,
+                        reduced,
+                    );
+                    blend_poses(&prev_pose, &curr_pose, progress)
+                } else {
+                    curr_pose
+                };
+                let frame = project_frame(&volume, &pose, palette);
+                paint_avatar_frame(&frame, size_px, false)
+            })
+            .size(px(size_px)),
         );
 
     root
 }
 
-/// Renders a crisp static volumetric circular Bot avatar (for lists, message
+/// Renders a crisp static frameless volumetric Bot avatar (for lists, message
 /// bubbles, and emoji badges) with optional working pulse halo.
 pub fn bot_avatar_circle(
     avatar: &BotAvatar,
@@ -434,35 +504,21 @@ pub fn bot_avatar_circle(
                     .animate_ping()
             },
         ))
-        .child(
-            view()
-                .size(px(size_px))
-                .rounded_full()
-                .overflow_hidden()
-                .shadow_xs()
-                .child(
-                    image(ImageSrc::svg_markup(&svg_markup))
-                        .size(px(size_px))
-                        .rounded_full(),
-                ),
-        )
+        .child(image(ImageSrc::svg_markup(&svg_markup)).size(px(size_px)))
 }
 
 /// Renders a native-IM-style overlapping clustered group avatar (up to 3 member Bots).
 pub fn bot_group_avatar(
     members: &[(BotAvatar, BotExpressionState)],
     size_px: f32,
-    cutout_bg: Hsla,
+    _cutout_bg: Hsla,
     dark: bool,
 ) -> impl IntoElement {
-    let mut container = view()
-        .relative()
-        .size(px(size_px))
-        .flex_shrink_0()
-        .rounded_full();
+    let mut container = view().relative().size(px(size_px)).flex_shrink_0();
 
     if members.is_empty() {
         return container
+            .rounded_full()
             .bg_linear_to_br()
             .gradient_from(rgb(0x818CF8))
             .gradient_to(rgb(0x4F46E5))
@@ -500,16 +556,7 @@ pub fn bot_group_avatar(
                     .left(px(*x))
                     .top(px(*y))
                     .size(px(sub))
-                    .rounded_full()
-                    .border(px(1.5))
-                    .border_color(cutout_bg)
-                    .overflow_hidden()
-                    .shadow_2xs()
-                    .child(
-                        image(ImageSrc::svg_markup(&markup))
-                            .size(px(sub - 3.0))
-                            .rounded_full(),
-                    ),
+                    .child(image(ImageSrc::svg_markup(&markup)).size(px(sub))),
             );
         }
     }

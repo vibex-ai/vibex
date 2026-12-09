@@ -67,6 +67,7 @@ pub fn BotSidebarRoot() -> impl IntoElement {
     let (bridge, snapshot) = use_bridge_snapshot();
     let search_query = signal(String::new());
     let filter_tab = signal(0usize);
+    let avatar_clock = avatar::use_avatar_clock();
     let bridge_render = bridge.clone();
 
     view().size_full().child(dynamic(move || {
@@ -78,6 +79,7 @@ pub fn BotSidebarRoot() -> impl IntoElement {
             bridge_render.clone(),
             search_query,
             filter_tab,
+            avatar_clock,
         )
     }))
 }

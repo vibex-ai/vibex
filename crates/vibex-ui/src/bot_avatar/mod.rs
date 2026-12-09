@@ -112,7 +112,7 @@ pub fn render_bot_avatar_svg(
     let pose = compute_static_pose(state, AvatarMood::Neutral, None);
     let palette = AvatarRenderPalette::from_bot_color(avatar.tile_color, dark);
     let frame = project_frame(&volume, &pose, palette);
-    render_frame_svg(&frame, size_px, true)
+    render_frame_svg(&frame, size_px, false)
 }
 
 fn escape_xml_text(s: &str) -> String {
@@ -608,6 +608,10 @@ mod tests {
             assert!(svg.starts_with("<svg "), "expr {expr:?} missing <svg");
             assert!(svg.ends_with("</svg>"), "expr {expr:?} missing </svg>");
             assert!(svg.contains("<path "), "expr {expr:?} has no vector paths");
+            assert!(
+                !svg.contains("<circle cx=\"50\" cy=\"50\" r=\"48\""),
+                "expr {expr:?} should render frameless Bot silhouette without circular disc"
+            );
         }
     }
 

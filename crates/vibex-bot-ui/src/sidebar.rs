@@ -7,7 +7,7 @@ use nsh_core::prelude::*;
 use vibex_core::{BotAvatar, BotExpressionState, BotId, BotRoomRecord, BotStatusSnapshot};
 
 use crate::{
-    avatar::{bot_avatar_circle, bot_group_avatar},
+    avatar::{AvatarLiveClock, bot_avatar_live_passive, bot_group_avatar},
     bridge::{
         BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceViewTarget,
     },
@@ -50,6 +50,7 @@ pub fn render_sidebar(
     bridge: Arc<BotSpaceBridge>,
     search_query: Signal<String>,
     filter_tab: Signal<usize>,
+    avatar_clock: AvatarLiveClock,
 ) -> impl IntoElement + use<> {
     let locale = snap.locale;
     let query_raw = search_query.get();
@@ -263,12 +264,14 @@ pub fn render_sidebar(
                 };
 
                 let avatar_node = match entry {
-                    SidebarEntry::Bot(s) => view().child(bot_avatar_circle(
+                    SidebarEntry::Bot(s) => view().child(bot_avatar_live_passive(
+                        s.bot.id.as_str(),
                         &s.bot.avatar,
                         s.expression,
-                        48.0,
+                        52.0,
                         theme.dark,
                         false,
+                        avatar_clock,
                     )),
                     SidebarEntry::Room(r) => {
                         let members: Vec<(BotAvatar, BotExpressionState)> = r
@@ -307,17 +310,7 @@ pub fn render_sidebar(
                     tile = tile.bg(soft_tint);
                 }
 
-                let mut avatar_frame = view()
-                    .relative()
-                    .p(px(2.0))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(if is_selected {
-                        with_alpha(ring_col, 0.72)
-                    } else {
-                        rgba(0x00000000).into()
-                    })
-                    .child(avatar_node);
+                let mut avatar_frame = view().relative().child(avatar_node);
 
                 if unread > 0 {
                     avatar_frame = avatar_frame.child(
@@ -489,112 +482,121 @@ pub fn render_sidebar(
                 is_working,
                 is_paused,
                 accent_col,
-            ) =
-                match entry {
-                    SidebarEntry::Bot(s) => {
-                        let pal = bot_palette(s.bot.avatar.tile_color, theme.dark);
-                        let needs_item = s.needs_you.first();
-                        let (preview, is_attn) = if let Some(n) = needs_item {
-                            let label = match locale {
-                                BotSpaceLocale::En => format!("Needs you · {}", n.title),
-                                BotSpaceLocale::ZhCn => format!("待确认 · {}", n.title),
-                                BotSpaceLocale::ZhTw => format!("待確認 · {}", n.title),
-                            };
-                            (label, true)
-                        } else {
-                            let txt = snap
-                                .bot_previews
-                                .get(&s.bot.id)
-                                .cloned()
-                                .filter(|p| !p.trim().is_empty())
-                                .or_else(|| {
-                                    if s.bot.description.trim().is_empty() {
-                                        None
-                                    } else {
-                                        Some(s.bot.description.clone())
-                                    }
-                                })
-                                .unwrap_or_else(|| {
-                                    locale
-                                        .tr("Ready to chat", "随时可以对话", "隨時可以對話")
-                                        .to_string()
-                                });
-                            (txt, false)
+            ) = match entry {
+                SidebarEntry::Bot(s) => {
+                    let pal = bot_palette(s.bot.avatar.tile_color, theme.dark);
+                    let needs_item = s.needs_you.first();
+                    let (preview, is_attn) = if let Some(n) = needs_item {
+                        let label = match locale {
+                            BotSpaceLocale::En => format!("Needs you · {}", n.title),
+                            BotSpaceLocale::ZhCn => format!("待确认 · {}", n.title),
+                            BotSpaceLocale::ZhTw => format!("待確認 · {}", n.title),
                         };
-                        let working = matches!(s.expression, BotExpressionState::Working)
-                            || !s.active_workers.is_empty();
-                        let mut av_box = view().relative().flex_shrink_0().child(
-                            bot_avatar_circle(&s.bot.avatar, s.expression, 38.0, theme.dark, false),
-                        );
-                        if working || is_attn || s.bot.paused {
-                            let dot_color = if is_attn {
-                                theme.warning
-                            } else if working {
-                                pal.accent
-                            } else {
-                                theme.fg_muted
-                            };
-                            let mut dot = view()
-                                .absolute()
-                                .bottom(px(0.0))
-                                .right(px(0.0))
-                                .size(px(9.5))
-                                .rounded_full()
-                                .bg(dot_color)
-                                .border(px(1.8))
-                                .border_color(row_bg);
-                            if working || is_attn {
-                                dot = dot.animate_pulse();
-                            }
-                            av_box = av_box.child(dot);
-                        }
-                        (
-                            av_box,
-                            preview,
-                            is_attn,
-                            s.unread_count,
-                            working,
-                            s.bot.paused,
-                            pal.accent,
-                        )
-                    }
-                    SidebarEntry::Room(r) => {
-                        let members: Vec<(BotAvatar, BotExpressionState)> = r
-                            .member_bot_ids
-                            .iter()
-                            .filter_map(|id| status_by_id.get(id))
-                            .take(3)
-                            .map(|s| (s.bot.avatar.clone(), s.expression))
-                            .collect();
-                        let preview = snap
-                            .room_previews
-                            .get(&r.id)
+                        (label, true)
+                    } else {
+                        let txt = snap
+                            .bot_previews
+                            .get(&s.bot.id)
                             .cloned()
                             .filter(|p| !p.trim().is_empty())
-                            .unwrap_or_else(|| match locale {
-                                BotSpaceLocale::En => {
-                                    format!("{} bots in group", r.member_bot_ids.len())
+                            .or_else(|| {
+                                if s.bot.description.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(s.bot.description.clone())
                                 }
-                                BotSpaceLocale::ZhCn => {
-                                    format!("{} 个 Bot 群聊", r.member_bot_ids.len())
-                                }
-                                BotSpaceLocale::ZhTw => {
-                                    format!("{} 個 Bot 群聊", r.member_bot_ids.len())
-                                }
+                            })
+                            .unwrap_or_else(|| {
+                                locale
+                                    .tr("Ready to chat", "随时可以对话", "隨時可以對話")
+                                    .to_string()
                             });
-                        (
-                            view()
-                                .flex_shrink_0()
-                                .child(bot_group_avatar(&members, 38.0, row_bg, theme.dark)),
-                            preview,
-                            false,
-                            0usize,
-                            false,
-                            false,
-                            theme.primary,
-                        )
+                        (txt, false)
+                    };
+                    let working = matches!(s.expression, BotExpressionState::Working)
+                        || !s.active_workers.is_empty();
+                    let mut av_box =
+                        view()
+                            .relative()
+                            .flex_shrink_0()
+                            .child(bot_avatar_live_passive(
+                                s.bot.id.as_str(),
+                                &s.bot.avatar,
+                                s.expression,
+                                42.0,
+                                theme.dark,
+                                false,
+                                avatar_clock,
+                            ));
+                    if working || is_attn || s.bot.paused {
+                        let dot_color = if is_attn {
+                            theme.warning
+                        } else if working {
+                            pal.accent
+                        } else {
+                            theme.fg_muted
+                        };
+                        let mut dot = view()
+                            .absolute()
+                            .bottom(px(0.0))
+                            .right(px(0.0))
+                            .size(px(9.5))
+                            .rounded_full()
+                            .bg(dot_color)
+                            .border(px(1.8))
+                            .border_color(row_bg);
+                        if working || is_attn {
+                            dot = dot.animate_pulse();
+                        }
+                        av_box = av_box.child(dot);
                     }
-                };
+                    (
+                        av_box,
+                        preview,
+                        is_attn,
+                        s.unread_count,
+                        working,
+                        s.bot.paused,
+                        pal.accent,
+                    )
+                }
+                SidebarEntry::Room(r) => {
+                    let members: Vec<(BotAvatar, BotExpressionState)> = r
+                        .member_bot_ids
+                        .iter()
+                        .filter_map(|id| status_by_id.get(id))
+                        .take(3)
+                        .map(|s| (s.bot.avatar.clone(), s.expression))
+                        .collect();
+                    let preview = snap
+                        .room_previews
+                        .get(&r.id)
+                        .cloned()
+                        .filter(|p| !p.trim().is_empty())
+                        .unwrap_or_else(|| match locale {
+                            BotSpaceLocale::En => {
+                                format!("{} bots in group", r.member_bot_ids.len())
+                            }
+                            BotSpaceLocale::ZhCn => {
+                                format!("{} 个 Bot 群聊", r.member_bot_ids.len())
+                            }
+                            BotSpaceLocale::ZhTw => {
+                                format!("{} 個 Bot 群聊", r.member_bot_ids.len())
+                            }
+                        });
+                    (
+                        view()
+                            .flex_shrink_0()
+                            .child(bot_group_avatar(&members, 38.0, row_bg, theme.dark)),
+                        preview,
+                        false,
+                        0usize,
+                        false,
+                        false,
+                        theme.primary,
+                    )
+                }
+            };
 
             let ts_label = if entry.sort_ts() > 0 {
                 format_time_hm(entry.sort_ts())
