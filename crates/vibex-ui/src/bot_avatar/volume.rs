@@ -34,6 +34,37 @@ pub struct VolumeSlice {
     pub fill_rule: SliceFillRule,
 }
 
+/// Resting geometric silhouette of a Bot's eyes before dynamic expression morphs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum EyeShape {
+    /// Slender vertical rounded stadium bar (`| |`), crisp and modern.
+    TallBar,
+    /// Chunky tall vertical stadium pill (`❚ ❚`), bold and expressive.
+    BoldPill,
+    /// Friendly plump circular dot (`● ●`).
+    RoundDot,
+    /// Gentle upright oval (default for custom silhouettes).
+    #[default]
+    SoftOval,
+}
+
+/// Maps a built-in silhouette ID to its signature resting [`EyeShape`].
+///
+/// Adjacent presets in [`super::spec::gallery_presets`] intentionally alternate
+/// eye shapes (including across the circular wrap seam) so the roster reads with
+/// lively visual variety instead of every Bot sharing identical oval eyes.
+pub fn eye_shape_for_silhouette_id(id: &str) -> EyeShape {
+    match id {
+        "preset-capsule" | "preset-sprout" | "preset-cube" | "preset-drop" | "preset-gem"
+        | "mascot-robot" => EyeShape::TallBar,
+        "preset-kitty" | "preset-star" | "preset-ghost" | "preset-crown" | "mascot-cat"
+        | "mascot-fox" => EyeShape::BoldPill,
+        "preset-orb" | "preset-puppy" | "preset-heart" | "preset-clover" | "mascot-bear"
+        | "mascot-otter" => EyeShape::RoundDot,
+        _ => EyeShape::SoftOval,
+    }
+}
+
 /// Eye plane geometry inferred on the front surface of the 3D volume.
 #[derive(Debug, Clone, Copy)]
 pub struct EyePlane {
@@ -43,6 +74,8 @@ pub struct EyePlane {
     pub spacing: f32,
     /// Safe eye scale (may gently boost small silhouettes without clipping edges).
     pub scale: f32,
+    /// Signature resting eye geometry (tall bar, bold pill, round dot, or soft oval).
+    pub shape: EyeShape,
     /// Front surface Z coordinate where the eyes sit.
     pub surface_z: f32,
     /// Horizontal surface slope `dz/dx` for slight 3D tilt when turning.
@@ -75,6 +108,7 @@ pub struct AvatarVolume {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct VolumeCacheKey {
     body_path: String,
+    eye_shape: EyeShape,
     eye_x_bits: u32,
     eye_y_bits: u32,
     eye_spacing_bits: u32,
@@ -95,6 +129,7 @@ pub fn get_or_build_volume(spec: &BotSilhouetteSpec, depth: f32) -> Arc<AvatarVo
     let clamped_depth = depth.clamp(2.0, 14.0);
     let key = VolumeCacheKey {
         body_path: spec.body_path.clone(),
+        eye_shape: eye_shape_for_silhouette_id(&spec.id),
         eye_x_bits: spec.eyes.x.to_bits(),
         eye_y_bits: spec.eyes.y.to_bits(),
         eye_spacing_bits: spec.eyes.spacing.to_bits(),
@@ -198,7 +233,14 @@ pub fn build_volume(spec: &BotSilhouetteSpec, depth: f32) -> AvatarVolume {
         }
     }
 
-    let eye_plane = compute_eye_plane(&polygons, resolved_spec.eyes, extrude_half_d, &bounds);
+    let eye_shape = eye_shape_for_silhouette_id(&resolved_spec.id);
+    let eye_plane = compute_eye_plane(
+        &polygons,
+        resolved_spec.eyes,
+        eye_shape,
+        extrude_half_d,
+        &bounds,
+    );
 
     AvatarVolume {
         id: resolved_spec.id,
@@ -264,6 +306,7 @@ fn run_to_yz_loop(run: &[(f32, f32)]) -> Vec<Pt> {
 fn compute_eye_plane(
     polygons: &[Vec<Pt>],
     eyes: BotSilhouetteEyes,
+    shape: EyeShape,
     depth: f32,
     bounds: &Bounds2D,
 ) -> EyePlane {
@@ -285,14 +328,20 @@ fn compute_eye_plane(
     let effective_scale = (eyes.scale * safe_boost).clamp(0.5, 1.85);
 
     let eye_r = BASE_EYE_RADIUS * effective_scale;
-    let max_shift = (min_clearance - eye_r - MIN_EYE_EDGE_CLEARANCE * 0.25).clamp(1.6, 7.8);
-    let gaze_x = max_shift.min(bounds.width() * 0.115);
-    let gaze_y = (max_shift * 0.78).min(bounds.height() * 0.09);
+    let max_shift_x = (min_clearance - eye_r - MIN_EYE_EDGE_CLEARANCE * 0.25).clamp(1.6, 7.8);
+    let eye_r_v = match shape {
+        EyeShape::TallBar | EyeShape::BoldPill => eye_r * 1.45,
+        EyeShape::RoundDot | EyeShape::SoftOval => eye_r,
+    };
+    let max_shift_y = (min_clearance - eye_r_v - MIN_EYE_EDGE_CLEARANCE * 0.2).clamp(1.2, 7.0);
+    let gaze_x = max_shift_x.min(bounds.width() * 0.115);
+    let gaze_y = (max_shift_y * 0.78).min(bounds.height() * 0.085);
 
     EyePlane {
         center: [eyes.x, eyes.y],
         spacing: eyes.spacing,
         scale: effective_scale,
+        shape,
         surface_z,
         slope_x: 0.0,
         slope_y: 0.0,

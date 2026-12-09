@@ -15,7 +15,7 @@ use crate::bot::bot_color_palette;
 use super::motion::{AvatarPose, EyeLook, OrbitRibbon, StateMarkPose};
 use super::path::{Pt, loops_to_svg_path};
 use super::spec::BASE_EYE_RADIUS;
-use super::volume::{AvatarVolume, SliceFillRule};
+use super::volume::{AvatarVolume, EyeShape, SliceFillRule};
 
 /// RGBA color with floating-point alpha (`0.0..=1.0`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -675,17 +675,32 @@ fn project_eyes(
             continue;
         }
 
-        // 6. Continuous parametric pill eye supporting perk, asymmetric curiosity (`O o`),
-        //    slanted brow (`\ /` focused vs `/ \` shy/puppy), flat upper lid (suspicious/drowsy),
-        //    and raised lower crescent (`◠ ◠` proud/smug).
+        // 6. Continuous parametric eye supporting signature resting EyeShape
+        //    (crisp stadium TallBar / BoldPill, plump RoundDot, or SoftOval), plus
+        //    perk, asymmetric curiosity (`O o`), slanted brow (`\ /` vs `/ \`),
+        //    flat upper lid (suspicious/drowsy), and raised lower crescent (`◠ ◠`).
         let side_asym = (side * look.asym).clamp(-1.0, 1.0);
         let asym_wide = side_asym.max(0.0);
         let asym_squint = (-side_asym).max(0.0);
 
+        let (rx_mul, ry_mul, use_stadium, show_catchlight) = match ep.shape {
+            EyeShape::TallBar => (0.56_f32, 1.62_f32, true, false),
+            EyeShape::BoldPill => (0.72_f32, 1.66_f32, true, false),
+            EyeShape::RoundDot => (0.96_f32, 0.98_f32, false, true),
+            EyeShape::SoftOval => (0.92_f32, 1.24_f32, false, true),
+        };
+
         let perk = (look.perk + asym_wide * 0.42).clamp(0.0, 1.35);
-        let rx = r_base * (0.94 + look.slit * 0.16) * (1.0 + perk * 0.27);
-        let open_ry = r_base * 1.24 * (1.0 - look.slit * 0.58) * (1.0 + perk * 0.31);
         let blink_amt = look.blink.max(side_wink * 0.9).clamp(0.0, 1.0);
+        let slit_x_boost = 0.16 + (1.0 - rx_mul).max(0.0) * 0.55;
+        let blink_x_squash = if use_stadium {
+            1.0 + blink_amt * 0.14
+        } else {
+            1.0
+        };
+        let rx =
+            r_base * (rx_mul + look.slit * slit_x_boost) * (1.0 + perk * 0.24) * blink_x_squash;
+        let open_ry = r_base * ry_mul * (1.0 - look.slit * 0.62) * (1.0 + perk * 0.28);
         let ry = (open_ry * (1.0 - blink_amt * 0.88)).max(r_base * 0.18);
 
         let upper_lid = (look.upper_lid + asym_squint * 0.46).clamp(0.0, 0.92);
@@ -694,12 +709,9 @@ fn project_eyes(
         // Subtle vertical eyebrow-raise offset on asymmetric curious squints
         let eye_y_shift = (-asym_wide * 0.18 + asym_squint * 0.14) * r_base;
 
-        let steps = 20_usize;
-        let mut poly = Vec::with_capacity(steps);
-        for i in 0..steps {
-            let theta = (i as f32 / steps as f32) * std::f32::consts::TAU;
-            let ux = theta.cos();
-            let mut uy = theta.sin();
+        let shape_and_project = |sx: f32, sy: f32| -> Pt {
+            let ux = (sx / rx.max(1e-4)).clamp(-1.0, 1.0);
+            let mut uy = (sy / ry.max(1e-4)).clamp(-1.0, 1.0);
 
             // `inner` is +1 toward nose bridge, -1 toward outer temple
             let inner = -side * ux;
@@ -727,22 +739,76 @@ fn project_eyes(
 
             let lx = ux * rx;
             let ly = uy * ry + eye_y_shift;
-            poly.push(project_eye_pt(ex, ey, ez, lx, ly, 0.3));
+            project_eye_pt(ex, ey, ez, lx, ly, 0.3)
+        };
+
+        let mut poly = Vec::with_capacity(24);
+        if use_stadium {
+            // Exact stadium / rounded-bar contour: straight parallel sides + semicircular caps.
+            // Transitions smoothly from vertical bar (`ry >= rx`) to horizontal dash (`ry < rx`)
+            // when blinking or squinting.
+            let arc_steps = 10_usize;
+            if ry >= rx {
+                let straight = ry - rx;
+                // Bottom semicircle: right (+rx, +straight) -> bottom (0, +ry) -> left (-rx, +straight)
+                for i in 0..=arc_steps {
+                    let theta = (i as f32 / arc_steps as f32) * std::f32::consts::PI;
+                    poly.push(shape_and_project(
+                        rx * theta.cos(),
+                        straight + rx * theta.sin(),
+                    ));
+                }
+                // Top semicircle: left (-rx, -straight) -> top (0, -ry) -> right (+rx, -straight)
+                for i in 0..=arc_steps {
+                    let theta =
+                        std::f32::consts::PI + (i as f32 / arc_steps as f32) * std::f32::consts::PI;
+                    poly.push(shape_and_project(
+                        rx * theta.cos(),
+                        -straight + rx * theta.sin(),
+                    ));
+                }
+            } else {
+                let straight = rx - ry;
+                // Right semicircle: top (+straight, -ry) -> right (+rx, 0) -> bottom (+straight, +ry)
+                for i in 0..=arc_steps {
+                    let theta = -std::f32::consts::FRAC_PI_2
+                        + (i as f32 / arc_steps as f32) * std::f32::consts::PI;
+                    poly.push(shape_and_project(
+                        straight + ry * theta.cos(),
+                        ry * theta.sin(),
+                    ));
+                }
+                // Left semicircle: bottom (-straight, +ry) -> left (-rx, 0) -> top (-straight, -ry)
+                for i in 0..=arc_steps {
+                    let theta = std::f32::consts::FRAC_PI_2
+                        + (i as f32 / arc_steps as f32) * std::f32::consts::PI;
+                    poly.push(shape_and_project(
+                        -straight + ry * theta.cos(),
+                        ry * theta.sin(),
+                    ));
+                }
+            }
+        } else {
+            let steps = 20_usize;
+            for i in 0..steps {
+                let theta = (i as f32 / steps as f32) * std::f32::consts::TAU;
+                poly.push(shape_and_project(theta.cos() * rx, theta.sin() * ry));
+            }
         }
 
-        let catchlight = if blink_amt < 0.35 && look.slit < 0.55 && upper_lid < 0.82 {
-            // Keep catchlight nestled inside the visible pupil area even under lowered lids/brows.
-            let lid_push = (upper_lid * 0.42 + brow.abs() * 0.22).clamp(0.0, 0.52);
-            let cy_frac = (-0.32 + lid_push).min(0.10);
-            let cp = project_eye_pt(ex, ey, ez, -rx * 0.28, ry * cy_frac + eye_y_shift, 0.5);
-            Some((
-                cp,
-                (r_base * (0.28 + perk * 0.16) * (1.0 - upper_lid * 0.25) * body_scale).max(0.85),
-                catchlight_col,
-            ))
-        } else {
-            None
-        };
+        let catchlight =
+            if show_catchlight && blink_amt < 0.35 && look.slit < 0.55 && upper_lid < 0.82 {
+                // Keep catchlight nestled inside the visible pupil area even under lowered lids/brows.
+                let lid_push = (upper_lid * 0.42 + brow.abs() * 0.22).clamp(0.0, 0.52);
+                let cy_frac = (-0.32 + lid_push).min(0.10);
+                let cp = project_eye_pt(ex, ey, ez, -rx * 0.28, ry * cy_frac + eye_y_shift, 0.5);
+                let max_r = (rx * 0.36 * body_scale).max(0.85);
+                let cr = (r_base * (0.28 + perk * 0.16) * (1.0 - upper_lid * 0.25) * body_scale)
+                    .clamp(0.85, max_r);
+                Some((cp, cr, catchlight_col))
+            } else {
+                None
+            };
 
         out.push(ProjectedEye::Filled {
             polygon: poly,

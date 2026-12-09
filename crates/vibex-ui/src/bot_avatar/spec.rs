@@ -240,8 +240,8 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
                 eyes: BotSilhouetteEyes {
                     x: 50.0,
                     y: 50.0,
-                    spacing: 21.0,
-                    scale: 1.05,
+                    spacing: 19.0,
+                    scale: 1.04,
                 },
             },
             default_color: BotAvatarColor::Emerald,
@@ -342,7 +342,7 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
                 eyes: BotSilhouetteEyes {
                     x: 50.0,
                     y: 57.0,
-                    spacing: 23.0,
+                    spacing: 21.0,
                     scale: 1.04,
                 },
             },
@@ -392,7 +392,7 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
                 eyes: BotSilhouetteEyes {
                     x: 50.0,
                     y: 54.0,
-                    spacing: 23.0,
+                    spacing: 21.0,
                     scale: 1.04,
                 },
             },
@@ -442,8 +442,8 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
                 eyes: BotSilhouetteEyes {
                     x: 50.0,
                     y: 48.0,
-                    spacing: 22.0,
-                    scale: 1.05,
+                    spacing: 20.0,
+                    scale: 1.04,
                 },
             },
             default_color: BotAvatarColor::Indigo,
@@ -467,7 +467,7 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
                 eyes: BotSilhouetteEyes {
                     x: 50.0,
                     y: 58.0,
-                    spacing: 22.0,
+                    spacing: 20.0,
                     scale: 1.04,
                 },
             },
@@ -517,7 +517,7 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
                 eyes: BotSilhouetteEyes {
                     x: 50.0,
                     y: 58.0,
-                    spacing: 22.0,
+                    spacing: 20.5,
                     scale: 1.02,
                 },
             },
@@ -568,7 +568,7 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
                 eyes: BotSilhouetteEyes {
                     x: 50.0,
                     y: 52.0,
-                    spacing: 22.0,
+                    spacing: 20.0,
                     scale: 1.02,
                 },
             },

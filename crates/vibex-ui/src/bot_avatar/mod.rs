@@ -33,8 +33,8 @@ pub use spec::{
     to_silhouette_json, validate_silhouette,
 };
 pub use volume::{
-    AvatarVolume, DEFAULT_AVATAR_DEPTH, EyePlane, SliceFillRule, VolumeSlice, build_volume,
-    get_or_build_volume,
+    AvatarVolume, DEFAULT_AVATAR_DEPTH, EyePlane, EyeShape, SliceFillRule, VolumeSlice,
+    build_volume, eye_shape_for_silhouette_id, get_or_build_volume,
 };
 
 use vibex_core::{
@@ -664,5 +664,63 @@ mod tests {
                 "{preset_id} frontmost cap should render in uniform body_front without inner patches"
             );
         }
+    }
+
+    #[test]
+    fn gallery_presets_vary_eye_shapes_and_render_tall_bars() {
+        let presets = gallery_presets();
+        let shapes: Vec<EyeShape> = presets
+            .iter()
+            .map(|p| eye_shape_for_silhouette_id(&p.spec.id))
+            .collect();
+
+        // Roster must mix all four resting eye shapes rather than making every Bot identical.
+        for expected in [
+            EyeShape::TallBar,
+            EyeShape::BoldPill,
+            EyeShape::RoundDot,
+            EyeShape::SoftOval,
+        ] {
+            assert!(
+                shapes.contains(&expected),
+                "gallery presets should include {expected:?}"
+            );
+        }
+
+        // Adjacent carousel items (including across the wrap seam) should not repeat identical eye shapes.
+        for i in 0..shapes.len() {
+            let next = (i + 1) % shapes.len();
+            assert_ne!(
+                shapes[i], shapes[next],
+                "adjacent presets {} and {} should not share identical eye shapes",
+                presets[i].spec.id, presets[next].spec.id
+            );
+        }
+
+        let palette = AvatarRenderPalette::from_bot_color(BotAvatarColor::Emerald, true);
+        let pose = AvatarPose::default();
+        let eye_aspect_ratio = |preset_id: &str| -> f32 {
+            let spec = gallery_silhouette_by_id(preset_id).expect("preset exists");
+            let vol = build_volume(&spec, DEFAULT_AVATAR_DEPTH);
+            let frame = project_frame(&vol, &pose, palette);
+            let ProjectedEye::Filled { polygon, .. } = &frame.eyes[0] else {
+                panic!("{preset_id} default eye should be filled");
+            };
+            let bounds = polygons_bounds(std::slice::from_ref(polygon));
+            bounds.height() / bounds.width().max(1e-4)
+        };
+
+        assert!(
+            eye_aspect_ratio("preset-capsule") > 2.4,
+            "TallBar capsule eyes should render as crisp tall vertical bars"
+        );
+        assert!(
+            eye_aspect_ratio("preset-kitty") > 2.0,
+            "BoldPill kitty eyes should render as bold tall vertical pills"
+        );
+        assert!(
+            eye_aspect_ratio("preset-orb") < 1.15,
+            "RoundDot orb eyes should render as plump round dots"
+        );
     }
 }
