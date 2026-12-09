@@ -2050,7 +2050,7 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                     "properties": {
                         "id": string("Optional stable kebab-case identifier (for example 'cloud-cat')."),
                         "name": string("Short display label for this silhouette."),
-                        "bodyPath": string("Closed monochrome SVG path data in a 0 0 100 100 viewBox (M/L/H/V/C/S/Q/T/A/Z commands only; no <svg> tags, colors, shading, or eyes). Keep the main outline roughly inside 10..90 with solid body mass around the eye area."),
+                        "bodyPath": string("Closed monochrome SVG path data in a 0 0 100 100 viewBox (M/L/H/V/C/S/Q/T/A/Z only; no <svg> tags, colors, shading, or eyes). Multi-part figures can combine overlapping clockwise subpaths (M...Z M...Z) with optional counter-clockwise enclosed cutouts for see-through holes. Symmetric hole-free parts automatically revolve in 3D while asymmetric or holed parts smoothly inflate. Keep parts chunky within 8..92 with solid mass around the eyes."),
                         "eyes": {
                             "type": "object",
                             "description": "Parametric eye pair center and spacing. Both eyes must sit comfortably inside the silhouette with clear margin from edges and holes.",

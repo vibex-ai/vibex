@@ -1,20 +1,24 @@
-//! 3D volume inference from a 2D silhouette via distance-based elliptical
-//! cross-section slicing, with bounded in-memory caching for zero-allocation
-//! per-frame animation.
+//! Pure-geometry multi-part 3D volume inference from a 2D SVG silhouette.
+//!
+//! Decomposes any monochrome `0 0 100 100` SVG path into filled outline parts
+//! and enclosed cutout holes, automatically classifies each part as a solid of
+//! revolution (`RevolveY`, `RevolveX`) or smoothly filleted inflation
+//! (`Inflate`), and precomputes three orthogonal cross-section stacks (`Z`, `X`,
+//! `Y`) plus per-eye surface tangent planes for seamless 360° × ±85° rendering.
 
 use std::collections::HashMap;
+use std::f32::consts::FRAC_PI_2;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use vibex_core::{BotSilhouetteEyes, BotSilhouetteSpec};
 
 use super::path::{
-    Bounds2D, Pt, edge_distance, is_inside_nonzero, parse_svg_path_to_polygons, polygons_bounds,
-    signed_area,
+    Bounds2D, Pt, edge_distance, extract_level_contours, parse_svg_path_to_polygons, poly_winding,
+    polygons_bounds, seg_dist_sq, signed_area, simplify_closed_loop,
 };
-use super::sculpture::{AvatarSculpture, sculpture_for_id};
 use super::spec::{BASE_EYE_RADIUS, MIN_EYE_EDGE_CLEARANCE, mascot_silhouette};
 
-/// Default volumetric half-depth (in viewBox units) giving a plump, tactile 3D figurine form.
+/// Default depth reference passed by callers (maps to `depth_scale = 1.0`).
 pub const DEFAULT_AVATAR_DEPTH: f32 = 11.5;
 
 /// Fill rule for a rendered slice polygon set.
@@ -24,33 +28,158 @@ pub enum SliceFillRule {
     EvenOdd,
 }
 
-/// Single planar cross-section slice along either the Z (front-back) or X (side) axis.
+/// Automatically inferred 3D volumetric form for an individual silhouette part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumePartKind {
+    /// Solid of revolution around the part's vertical symmetry axis (`x = axis`).
+    RevolveY,
+    /// Solid of revolution around a shared horizontal symmetry axis (`y = axis`).
+    RevolveX,
+    /// Rounded pillow/pebble slab with an elliptical edge fillet.
+    Inflate,
+}
+
+/// Single planar cross-section slice along `Z`, `X`, or `Y` for a [`VolumePart`].
+#[derive(Debug, Clone)]
+pub struct PartSlice {
+    /// Plane coordinate along the stack normal axis (`z`, `x`, or `y` in viewBox space).
+    pub at: f32,
+    /// Conservative inward distance from the silhouette rim (used to cull hidden Z-slices).
+    pub inset: f32,
+    /// Closed polygon loops:
+    /// - `z_slices`: `(x, y)` in viewBox space at `z = at`
+    /// - `x_slices`: `(z, y)` at `x = at`
+    /// - `y_slices`: `(x, z)` at `y = at`
+    pub loops: Vec<Vec<Pt>>,
+    pub fill_rule: SliceFillRule,
+}
+
+/// Flattened cross-section slice exposed for summary inspection & tests.
 #[derive(Debug, Clone)]
 pub struct VolumeSlice {
     /// Coordinate along the slice normal axis (`z` for Z-slices, `x - cx` for X-slices).
     pub coord: f32,
     /// Normalized depth weight in `0.0..=1.0` (`0` = core/midplane, `1` = outermost cap).
     pub normalized: f32,
-    /// Closed polygon loops in `(x, y)` (for Z-slices) or `(y, z)` (for X-slices).
+    /// Closed polygon loops in `(x, y)` (for Z-slices) or `(z, y)` (for X-slices).
     pub loops: Vec<Vec<Pt>>,
     pub fill_rule: SliceFillRule,
 }
 
-/// Precomputed smooth 3-band beveled perimeter loop for exact 3D sidewall & bevel rendering.
-///
-/// Each loop pairs the full-silhouette equator (`outer`) with a safely inset cap contour (`cap`)
-/// having the exact same vertex count, plus verified outward 2D unit normals per edge (pointing
-/// outside the solid for outer contours and into empty cavities for cutout holes such as Mug's handle).
+/// Sampled 1D radius profile for a solid of revolution (`RevolveY` or `RevolveX`).
 #[derive(Debug, Clone)]
-pub struct SidewallLoop {
-    /// Full-silhouette equator loop at `z in [-mid_z, +mid_z]`.
-    pub outer: Vec<Pt>,
-    /// Safely inset beveled cap loop at `z = +/-depth` (same vertex count as `outer`).
-    pub cap: Vec<Pt>,
-    /// Verified outward 2D unit normal `[nx, ny]` for each edge `i -> (i + 1) % n`.
-    pub edge_normals_2d: Vec<[f32; 2]>,
-    /// Half-height of the central plump sidewall belt before front/back bevels taper inward.
-    pub mid_z: f32,
+struct RevolveProfile {
+    axis: f32,
+    t_min: f32,
+    t_max: f32,
+    max_radius: f32,
+    radii: Vec<f32>,
+}
+
+impl RevolveProfile {
+    #[inline]
+    fn radius_at(&self, t: f32) -> f32 {
+        if t < self.t_min || t > self.t_max || self.radii.is_empty() {
+            return 0.0;
+        }
+        let span = (self.t_max - self.t_min).max(1e-4);
+        let u = ((t - self.t_min) / span).clamp(0.0, 1.0);
+        let n = self.radii.len();
+        if n == 1 {
+            return self.radii[0];
+        }
+        let f = u * (n - 1) as f32;
+        let i0 = (f.floor() as usize).min(n - 1);
+        let i1 = (i0 + 1).min(n - 1);
+        let frac = f - i0 as f32;
+        self.radii[i0] + (self.radii[i1] - self.radii[i0]) * frac
+    }
+}
+
+/// Independent 3D volumetric component inferred from one outline subpath and its holes.
+#[derive(Debug, Clone)]
+pub struct VolumePart {
+    pub kind: VolumePartKind,
+    pub bounds: Bounds2D,
+    /// Maximum half-thickness along Z.
+    pub half_depth: f32,
+    /// Revolution axis (`x` for `RevolveY`, `y` for `RevolveX`, `0.0` for `Inflate`).
+    pub axis: f32,
+    pub outline: Vec<Pt>,
+    pub holes: Vec<Vec<Pt>>,
+    pub z_slices: Vec<PartSlice>,
+    pub x_slices: Vec<PartSlice>,
+    pub y_slices: Vec<PartSlice>,
+    depth_scale: f32,
+    profile: Option<RevolveProfile>,
+    grid_x0: f32,
+    grid_y0: f32,
+    grid_step: f32,
+    grid_nx: usize,
+    grid_ny: usize,
+    heights: Vec<f32>,
+}
+
+impl VolumePart {
+    /// Evaluates the front surface height `z >= 0` at viewBox point `(x, y)`.
+    pub fn height_at(&self, x: f32, y: f32) -> f32 {
+        if let Some(prof) = &self.profile {
+            let (r, offset) = match self.kind {
+                VolumePartKind::RevolveY => (prof.radius_at(y), x - prof.axis),
+                VolumePartKind::RevolveX => (prof.radius_at(x), y - prof.axis),
+                VolumePartKind::Inflate => (0.0, 0.0),
+            };
+            if r <= 0.0 || offset.abs() >= r {
+                return 0.0;
+            }
+            return (r * r - offset * offset).max(0.0).sqrt() * self.depth_scale;
+        }
+
+        self.sample_height_grid(x, y)
+    }
+
+    fn sample_height_grid(&self, x: f32, y: f32) -> f32 {
+        if self.grid_nx < 2 || self.grid_ny < 2 || self.heights.is_empty() {
+            return 0.0;
+        }
+        let fx = (x - self.grid_x0) / self.grid_step;
+        let fy = (y - self.grid_y0) / self.grid_step;
+        if fx < 0.0 || fy < 0.0 || fx > (self.grid_nx - 1) as f32 || fy > (self.grid_ny - 1) as f32
+        {
+            return 0.0;
+        }
+        let ix0 = (fx.floor() as usize).min(self.grid_nx - 2);
+        let iy0 = (fy.floor() as usize).min(self.grid_ny - 2);
+        let tx = (fx - ix0 as f32).clamp(0.0, 1.0);
+        let ty = (fy - iy0 as f32).clamp(0.0, 1.0);
+
+        let h00 = self.heights[iy0 * self.grid_nx + ix0];
+        let h10 = self.heights[iy0 * self.grid_nx + ix0 + 1];
+        let h01 = self.heights[(iy0 + 1) * self.grid_nx + ix0];
+        let h11 = self.heights[(iy0 + 1) * self.grid_nx + ix0 + 1];
+
+        let top = h00 + (h10 - h00) * tx;
+        let bot = h01 + (h11 - h01) * tx;
+        top + (bot - top) * ty
+    }
+
+    /// Evaluates `(z, dz/dx, dz/dy)` on this part's front surface at `(x, y)`.
+    pub fn surface_tangent(&self, x: f32, y: f32) -> (f32, f32, f32) {
+        let z = self.height_at(x, y);
+        let h = 0.85_f32;
+        let dzdx = (self.height_at(x + h, y) - self.height_at(x - h, y)) / (2.0 * h);
+        let dzdy = (self.height_at(x, y + h) - self.height_at(x, y - h)) / (2.0 * h);
+        (z, dzdx.clamp(-1.65, 1.65), dzdy.clamp(-1.65, 1.65))
+    }
+
+    /// Inward clearance from `(x, y)` to this part's outer boundary and any holes.
+    fn clearance_at(&self, x: f32, y: f32) -> f32 {
+        let mut best = single_poly_edge_distance(&self.outline, x, y);
+        for hole in &self.holes {
+            best = best.min(single_poly_edge_distance(hole, x, y));
+        }
+        best
+    }
 }
 
 /// Resting geometric silhouette of a Bot's eyes before dynamic expression morphs.
@@ -84,6 +213,16 @@ pub fn eye_shape_for_silhouette_id(id: &str) -> EyeShape {
     }
 }
 
+/// Per-eye tangent plane sampled on the curved 3D host surface.
+#[derive(Debug, Clone, Copy)]
+pub struct EyeAnchor {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub dzdx: f32,
+    pub dzdy: f32,
+}
+
 /// Eye plane geometry inferred on the front surface of the 3D volume.
 #[derive(Debug, Clone, Copy)]
 pub struct EyePlane {
@@ -95,39 +234,64 @@ pub struct EyePlane {
     pub scale: f32,
     /// Signature resting eye geometry (tall bar, bold pill, round dot, or soft oval).
     pub shape: EyeShape,
-    /// Front surface Z coordinate where the eyes sit.
+    /// Average front surface Z coordinate where the eyes sit.
     pub surface_z: f32,
-    /// Horizontal surface slope `dz/dx` for slight 3D tilt when turning.
+    /// Horizontal surface slope `dz/dx` at the midpoint.
     pub slope_x: f32,
-    /// Vertical surface slope `dz/dy`.
+    /// Vertical surface slope `dz/dy` at the midpoint.
     pub slope_y: f32,
     /// Maximum safe gaze offset in `(dx, dy)` before approaching the outline.
     pub gaze_range: [f32; 2],
+    /// Index into `AvatarVolume::parts` for the host part carrying the eyes.
+    pub host_part: usize,
+    /// Resting left-eye surface tangent anchor.
+    pub left: EyeAnchor,
+    /// Resting right-eye surface tangent anchor.
+    pub right: EyeAnchor,
 }
 
-/// Precomputed 3D volumetric representation of a silhouette.
+/// Precomputed 3D volumetric representation of any 2D silhouette.
 #[derive(Debug, Clone)]
 pub struct AvatarVolume {
     pub id: String,
     pub bounds: Bounds2D,
     /// Pivot point `(cx, cy)` around which 3D rotations occur.
     pub pivot: Pt,
-    /// Maximum half-thickness `max_z`.
+    /// Maximum half-thickness across all inferred parts.
     pub depth: f32,
-    /// Base silhouette polygons at `z = 0`.
+    /// Original parsed silhouette polygons at `z = 0`.
     pub base_polygons: Vec<Vec<Pt>>,
-    /// Beveled cap polygons at `z = +/-depth` (matching `sidewall_loops[i].cap`).
-    pub cap_polygons: Vec<Vec<Pt>>,
-    /// Precomputed 3-band beveled perimeter loops for smooth 360-degree 3D projection.
-    pub sidewall_loops: Vec<SidewallLoop>,
-    /// Cross-section slices stacked along Z (from `-depth` to `+depth`).
+    /// Decomposed, automatically classified 3D parts (purely geometry-driven).
+    pub parts: Vec<VolumePart>,
+    /// Summary Z-slices aggregated across parts.
     pub z_slices: Vec<VolumeSlice>,
-    /// Vertical cross-section profiles stacked along X (for steep side-yaw views).
+    /// Summary X-slices aggregated across parts.
     pub x_slices: Vec<VolumeSlice>,
-    /// Eye placement & front surface depth.
+    /// Eye placement & curved front surface tangent geometry.
     pub eye_plane: EyePlane,
-    /// Optional true-3D sculptural assembly for built-in presets and mascots.
-    pub sculpture: Option<AvatarSculpture>,
+}
+
+impl AvatarVolume {
+    /// Evaluates the front surface `(z, dz/dx, dz/dy)` under an eye at `(x, y)`,
+    /// preferring the host eye part and falling back to the tallest covering part.
+    pub fn sample_eye_surface(&self, x: f32, y: f32) -> (f32, f32, f32) {
+        if let Some(host) = self.parts.get(self.eye_plane.host_part) {
+            let (z, dzdx, dzdy) = host.surface_tangent(x, y);
+            if z > 0.25 {
+                return (z, dzdx, dzdy);
+            }
+        }
+        let mut best = (self.eye_plane.surface_z, 0.0_f32, 0.0_f32);
+        let mut best_z = 0.0_f32;
+        for part in &self.parts {
+            let (z, dzdx, dzdy) = part.surface_tangent(x, y);
+            if z > best_z {
+                best_z = z;
+                best = (z, dzdx, dzdy);
+            }
+        }
+        best
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -182,7 +346,14 @@ pub fn get_or_build_volume(spec: &BotSilhouetteSpec, depth: f32) -> Arc<AvatarVo
     built
 }
 
-/// Builds a 3D volumetric representation directly from a silhouette spec.
+struct RawPart {
+    outline: Vec<Pt>,
+    holes: Vec<Vec<Pt>>,
+    bounds: Bounds2D,
+    area: f32,
+}
+
+/// Builds a 3D volumetric representation purely from the silhouette's 2D path geometry.
 pub fn build_volume(spec: &BotSilhouetteSpec, depth: f32) -> AvatarVolume {
     let (resolved_spec, polygons) = match parse_svg_path_to_polygons(&spec.body_path) {
         Ok(polys) if !polys.is_empty() => (spec.clone(), polys),
@@ -193,407 +364,901 @@ pub fn build_volume(spec: &BotSilhouetteSpec, depth: f32) -> AvatarVolume {
         }
     };
 
+    let depth_scale = (depth / DEFAULT_AVATAR_DEPTH).clamp(0.4, 1.35);
     let bounds = polygons_bounds(&polygons);
     let pivot = bounds.center();
+    let raw_parts = decompose_parts(&polygons);
 
-    // Give compact, round silhouettes (like Orb or Capsule) extra sculptural heft so they
-    // read as plump 3D figurines rather than thin coins when rotated.
-    let bbox_area = (bounds.width() * bounds.height()).max(1.0);
-    let net_area = polygons.iter().map(|lp| signed_area(lp)).sum::<f32>().abs();
-    let fill_ratio = (net_area / bbox_area).clamp(0.25, 1.0);
-    let plump_boost = if fill_ratio > 0.70 {
-        1.0 + ((fill_ratio - 0.70) / 0.30) * 0.20
-    } else {
-        1.0
-    };
-    let extrude_half_d = (depth * 0.96 * plump_boost).clamp(3.0, 15.5);
-    let mid_z = extrude_half_d * 0.56;
-    let max_bevel = (extrude_half_d * 0.25).clamp(1.4, 3.0);
-
-    // Precompute smooth, non-self-intersecting 3-band beveled sidewall loops & matching caps.
-    let mut sidewall_loops = Vec::with_capacity(polygons.len());
-    let mut cap_polygons = Vec::with_capacity(polygons.len());
-    for raw_loop in &polygons {
-        let cleaned = clean_sidewall_loop(raw_loop, 1.45);
-        if cleaned.len() < 3 || signed_area(&cleaned).abs() < 2.0 {
-            continue;
-        }
-        let outward_sign = detect_outward_sign(&polygons, &cleaned);
-        let edge_normals_2d = compute_edge_normals(&cleaned, outward_sign);
-        let cap = build_safe_inset_loop(&polygons, &cleaned, &edge_normals_2d, max_bevel);
-        cap_polygons.push(cap.clone());
-        sidewall_loops.push(SidewallLoop {
-            outer: cleaned,
-            cap,
-            edge_normals_2d,
-            mid_z,
-        });
-    }
-    if cap_polygons.is_empty() {
-        cap_polygons = polygons.clone();
-    }
-
-    // Retain 9 full-contour Z-slices for compatibility & fallback queries.
-    const Z_SLICE_COUNT: usize = 9;
-    let mut z_slices = Vec::with_capacity(Z_SLICE_COUNT);
-    for i in 0..Z_SLICE_COUNT {
-        let t = (i as f32 / (Z_SLICE_COUNT - 1) as f32) * 2.0 - 1.0;
-        z_slices.push(VolumeSlice {
-            coord: extrude_half_d * t,
-            normalized: t.abs(),
-            loops: polygons.clone(),
-            fill_rule: SliceFillRule::NonZero,
-        });
-    }
-
-    // Sample vertical cross-section height field for compatibility queries.
-    let pad = 3.0_f32;
-    let x0 = bounds.min_x - pad;
-    let y0 = bounds.min_y - pad;
-    let span_x = (bounds.width() + pad * 2.0).max(1.0);
-    let span_y = (bounds.height() + pad * 2.0).max(1.0);
-    let nx = 44_usize;
-    let ny = 44_usize;
-    let step_x = span_x / (nx - 1) as f32;
-    let step_y = span_y / (ny - 1) as f32;
-    let mut field = vec![0.0_f32; nx * ny];
-
-    for iy in 0..ny {
-        let y = y0 + iy as f32 * step_y;
-        for ix in 0..nx {
-            let x = x0 + ix as f32 * step_x;
-            if is_inside_nonzero(&polygons, x, y) {
-                field[iy * nx + ix] = extrude_half_d;
+    // Check if the entire silhouette is a horizontal solid of revolution (e.g. a pill/capsule).
+    let body_w = bounds.width();
+    let body_h = bounds.height();
+    let shared_axis_y = (bounds.min_y + bounds.max_y) * 0.5;
+    let try_revolve_x = body_w >= body_h * 1.15 && raw_parts.iter().all(|p| p.holes.is_empty());
+    let revolve_x_profiles: Option<Vec<RevolveProfile>> = if try_revolve_x {
+        let mut profiles = Vec::with_capacity(raw_parts.len());
+        let mut all_ok = !raw_parts.is_empty();
+        for rp in &raw_parts {
+            if let Some(prof) = revolve_profile_x(&rp.outline, &rp.bounds, shared_axis_y) {
+                let bbox_area = (rp.bounds.width() * rp.bounds.height()).max(1.0);
+                let fill_ratio = (rp.area / bbox_area).clamp(0.0, 1.0);
+                // Exclude plain sharp-cornered horizontal rectangles; include rounded capsules & spindles.
+                if raw_parts.len() == 1 && fill_ratio > 0.94 {
+                    all_ok = false;
+                    break;
+                }
+                profiles.push(prof);
+            } else {
+                all_ok = false;
+                break;
             }
         }
+        if all_ok { Some(profiles) } else { None }
+    } else {
+        None
+    };
+
+    let mut parts = Vec::with_capacity(raw_parts.len());
+    for (idx, rp) in raw_parts.into_iter().enumerate() {
+        let part = if let Some(ref x_profiles) = revolve_x_profiles {
+            build_revolve_part(
+                rp,
+                VolumePartKind::RevolveX,
+                x_profiles[idx].clone(),
+                depth_scale,
+            )
+        } else if let Some(prof) = classify_revolve_y(&rp) {
+            build_revolve_part(rp, VolumePartKind::RevolveY, prof, depth_scale)
+        } else {
+            build_inflate_part(rp, depth_scale)
+        };
+        parts.push(part);
     }
 
-    let x_slice_count = 9_usize;
-    let mut x_slices = Vec::with_capacity(x_slice_count);
-    let min_x = bounds.min_x + bounds.width() * 0.08;
-    let max_x = bounds.max_x - bounds.width() * 0.08;
-    for i in 0..x_slice_count {
-        let t = if x_slice_count <= 1 {
-            0.5
-        } else {
-            i as f32 / (x_slice_count - 1) as f32
-        };
-        let sx = min_x + (max_x - min_x) * t;
-        let gx = ((sx - x0) / step_x).clamp(0.0, (nx - 1) as f32);
-        let loops = extract_x_profile_loops(&field, nx, ny, gx, y0, step_y);
-        if !loops.is_empty() {
-            x_slices.push(VolumeSlice {
-                coord: sx - pivot[0],
-                normalized: (t - 0.5).abs() * 2.0,
-                loops,
-                fill_rule: SliceFillRule::EvenOdd,
-            });
-        }
-    }
+    let max_depth = parts
+        .iter()
+        .map(|p| p.half_depth)
+        .fold(0.0_f32, f32::max)
+        .max(3.0);
+
+    // Aggregate summary Z/X slices for inspection and compatibility queries.
+    let z_slices: Vec<VolumeSlice> = parts
+        .iter()
+        .flat_map(|p| {
+            let denom = p.half_depth.max(1e-3);
+            p.z_slices.iter().map(move |s| VolumeSlice {
+                coord: s.at,
+                normalized: (s.at.abs() / denom).clamp(0.0, 1.0),
+                loops: s.loops.clone(),
+                fill_rule: s.fill_rule,
+            })
+        })
+        .collect();
+
+    let x_slices: Vec<VolumeSlice> = parts
+        .iter()
+        .flat_map(|p| {
+            let half_w = (p.bounds.width() * 0.5).max(1e-3);
+            let cx = p.bounds.center()[0];
+            p.x_slices.iter().map(move |s| VolumeSlice {
+                coord: s.at - pivot[0],
+                normalized: ((s.at - cx).abs() / half_w).clamp(0.0, 1.0),
+                loops: s.loops.clone(),
+                fill_rule: s.fill_rule,
+            })
+        })
+        .collect();
 
     let eye_shape = eye_shape_for_silhouette_id(&resolved_spec.id);
     let eye_plane = compute_eye_plane(
+        &parts,
         &polygons,
         resolved_spec.eyes,
         eye_shape,
-        extrude_half_d,
+        max_depth,
         &bounds,
     );
-    let sculpture = sculpture_for_id(&resolved_spec.id);
 
     AvatarVolume {
         id: resolved_spec.id,
         bounds,
         pivot,
-        depth: extrude_half_d,
+        depth: max_depth,
         base_polygons: polygons,
-        cap_polygons,
-        sidewall_loops,
+        parts,
         z_slices,
         x_slices,
         eye_plane,
-        sculpture,
     }
 }
 
-/// Decimates micro-segments along a closed loop while preserving crisp corners,
-/// yielding smooth ~40–72 vertex contours ideal for fast real-time 3D sidewall quads.
-fn clean_sidewall_loop(pts: &[Pt], min_edge_len: f32) -> Vec<Pt> {
-    if pts.len() <= 4 {
-        return pts.to_vec();
+/// Decomposes parsed SVG subpaths into filled outlines paired with any enclosed cutout holes.
+fn decompose_parts(polygons: &[Vec<Pt>]) -> Vec<RawPart> {
+    let mut valid: Vec<(Vec<Pt>, f32)> = polygons
+        .iter()
+        .filter_map(|p| {
+            let a = signed_area(p);
+            if p.len() >= 3 && a.abs() >= 1.5 {
+                Some((p.clone(), a))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if valid.is_empty() {
+        return Vec::new();
     }
-    let min_d2 = min_edge_len * min_edge_len;
-    let n = pts.len();
-    let mut out: Vec<Pt> = Vec::with_capacity(n);
 
-    for i in 0..n {
-        let prev = pts[(i + n - 1) % n];
-        let curr = pts[i];
-        let next = pts[(i + 1) % n];
+    let dominant_sign = valid
+        .iter()
+        .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        .map(|(_, a)| a.signum())
+        .unwrap_or(1.0);
 
-        // Always keep sharp corners (> ~22 deg bend) so crisp geometric presets stay sharp.
-        let v1 = [curr[0] - prev[0], curr[1] - prev[1]];
-        let v2 = [next[0] - curr[0], next[1] - curr[1]];
-        let l1 = v1[0].hypot(v1[1]);
-        let l2 = v2[0].hypot(v2[1]);
-        let is_corner = if l1 > 1e-4 && l2 > 1e-4 {
-            let dot = (v1[0] * v2[0] + v1[1] * v2[1]) / (l1 * l2);
-            dot < 0.925
+    let mut outlines: Vec<(Vec<Pt>, f32, Bounds2D)> = Vec::new();
+    let mut hole_candidates: Vec<(Vec<Pt>, f32)> = Vec::new();
+
+    for (poly, area) in valid.drain(..) {
+        if area.signum() == dominant_sign {
+            let b = polygons_bounds(std::slice::from_ref(&poly));
+            outlines.push((poly, area.abs(), b));
         } else {
-            false
-        };
+            hole_candidates.push((poly, area.abs()));
+        }
+    }
 
-        if let Some(&last) = out.last() {
-            let dx = curr[0] - last[0];
-            let dy = curr[1] - last[1];
-            if !is_corner && dx * dx + dy * dy < min_d2 {
+    let mut holes_for_outline: Vec<Vec<Vec<Pt>>> = vec![Vec::new(); outlines.len()];
+
+    for (cand, cand_area) in hole_candidates {
+        let probe = polygon_probe_point(&cand);
+        let mut best_owner: Option<(usize, f32)> = None;
+        for (idx, (outline, outline_area, ob)) in outlines.iter().enumerate() {
+            if *outline_area <= cand_area {
                 continue;
             }
-        }
-        out.push(curr);
-    }
-
-    // Avoid closing micro-edge back to first vertex.
-    while out.len() > 4 {
-        let first = out[0];
-        let last = *out.last().unwrap();
-        let dx = first[0] - last[0];
-        let dy = first[1] - last[1];
-        if dx * dx + dy * dy < min_d2 * 0.45 {
-            out.pop();
-        } else {
-            break;
-        }
-    }
-
-    if out.len() < 3 { pts.to_vec() } else { out }
-}
-
-/// Determines whether `(+dy, -dx)` (`+1.0`) or `(-dy, +dx)` (`-1.0`) points strictly outside
-/// the solid for this closed loop (works identically for CW/CCW outer loops and cutout holes).
-fn detect_outward_sign(all_polygons: &[Vec<Pt>], loop_pts: &[Pt]) -> f32 {
-    let n = loop_pts.len();
-    let mut pos_votes = 0_i32;
-    let mut neg_votes = 0_i32;
-
-    for i in 0..n {
-        let a = loop_pts[i];
-        let b = loop_pts[(i + 1) % n];
-        let dx = b[0] - a[0];
-        let dy = b[1] - a[1];
-        let len = dx.hypot(dy);
-        if len < 0.25 {
-            continue;
-        }
-        let nx = dy / len;
-        let ny = -dx / len;
-        let mx = (a[0] + b[0]) * 0.5;
-        let my = (a[1] + b[1]) * 0.5;
-        let eps = 0.35_f32;
-        let pos_inside = is_inside_nonzero(all_polygons, mx + nx * eps, my + ny * eps);
-        let neg_inside = is_inside_nonzero(all_polygons, mx - nx * eps, my - ny * eps);
-        if !pos_inside && neg_inside {
-            pos_votes += 1;
-        } else if pos_inside && !neg_inside {
-            neg_votes += 1;
-        }
-    }
-
-    if pos_votes >= neg_votes { 1.0 } else { -1.0 }
-}
-
-fn compute_edge_normals(loop_pts: &[Pt], outward_sign: f32) -> Vec<[f32; 2]> {
-    let n = loop_pts.len();
-    let mut normals = Vec::with_capacity(n);
-    for i in 0..n {
-        let a = loop_pts[i];
-        let b = loop_pts[(i + 1) % n];
-        let dx = b[0] - a[0];
-        let dy = b[1] - a[1];
-        let len = dx.hypot(dy);
-        if len > 1e-5 {
-            normals.push([(dy / len) * outward_sign, (-dx / len) * outward_sign]);
-        } else {
-            normals.push([0.0, -1.0]);
-        }
-    }
-    normals
-}
-
-/// Computes a smooth, guaranteed non-self-intersecting beveled cap loop shifted strictly
-/// into the solid interior from `loop_pts` (tapers gracefully on thin ears, tails, and handles).
-fn build_safe_inset_loop(
-    all_polygons: &[Vec<Pt>],
-    loop_pts: &[Pt],
-    edge_normals_2d: &[[f32; 2]],
-    max_bevel: f32,
-) -> Vec<Pt> {
-    let n = loop_pts.len();
-    if n < 3 || max_bevel <= 0.05 {
-        return loop_pts.to_vec();
-    }
-
-    let mut inward_dirs: Vec<[f32; 2]> = Vec::with_capacity(n);
-    let mut dists: Vec<f32> = Vec::with_capacity(n);
-
-    for i in 0..n {
-        let n_prev = edge_normals_2d[(i + n - 1) % n];
-        let n_next = edge_normals_2d[i];
-        // Inward direction is opposite the outward normal.
-        let ix = -(n_prev[0] + n_next[0]);
-        let iy = -(n_prev[1] + n_next[1]);
-        let ilen = ix.hypot(iy);
-        let dir = if ilen > 1e-4 {
-            [ix / ilen, iy / ilen]
-        } else {
-            [-n_next[0], -n_next[1]]
-        };
-        let dot = (dir[0] * (-n_next[0]) + dir[1] * (-n_next[1])).max(0.55);
-        let miter = (1.0 / dot).min(1.25);
-
-        let p = loop_pts[i];
-        let mut d = max_bevel * miter;
-        // Shrink inset until both the cap point and 2.3x clearance stay strictly inside the solid
-        // so opposite walls of thin handles/ears never cross.
-        let mut accepted = 0.0_f32;
-        for _ in 0..6 {
-            let p1 = [p[0] + dir[0] * d, p[1] + dir[1] * d];
-            let p2 = [p[0] + dir[0] * (d * 2.25), p[1] + dir[1] * (d * 2.25)];
-            if is_inside_nonzero(all_polygons, p1[0], p1[1])
-                && is_inside_nonzero(all_polygons, p2[0], p2[1])
+            if probe[0] < ob.min_x
+                || probe[0] > ob.max_x
+                || probe[1] < ob.min_y
+                || probe[1] > ob.max_y
             {
-                accepted = d;
-                break;
+                continue;
             }
-            d *= 0.55;
-        }
-        inward_dirs.push(dir);
-        dists.push(accepted);
-    }
-
-    // Two gentle smoothing passes keep bevel width transitions silky from wide bodies to thin tips.
-    for _ in 0..2 {
-        let prev = dists.clone();
-        for i in 0..n {
-            let a = prev[(i + n - 1) % n];
-            let b = prev[i];
-            let c = prev[(i + 1) % n];
-            dists[i] = (0.25 * a + 0.5 * b + 0.25 * c).min(prev[i] * 1.12);
-        }
-    }
-
-    // Prevent any inset edge from flipping direction relative to its original edge.
-    for _ in 0..4 {
-        let mut any_flipped = false;
-        for i in 0..n {
-            let j = (i + 1) % n;
-            let pa = loop_pts[i];
-            let pb = loop_pts[j];
-            let qa = [
-                pa[0] + inward_dirs[i][0] * dists[i],
-                pa[1] + inward_dirs[i][1] * dists[i],
-            ];
-            let qb = [
-                pb[0] + inward_dirs[j][0] * dists[j],
-                pb[1] + inward_dirs[j][1] * dists[j],
-            ];
-            let orig = [pb[0] - pa[0], pb[1] - pa[1]];
-            let inset = [qb[0] - qa[0], qb[1] - qa[1]];
-            let orig_len2 = orig[0] * orig[0] + orig[1] * orig[1];
-            if orig_len2 > 1e-4 && (orig[0] * inset[0] + orig[1] * inset[1]) <= orig_len2 * 0.12 {
-                dists[i] *= 0.45;
-                dists[j] *= 0.45;
-                any_flipped = true;
+            if poly_winding(outline, probe[0], probe[1]) != 0
+                && best_owner.is_none_or(|(_, ba)| *outline_area < ba)
+            {
+                best_owner = Some((idx, *outline_area));
             }
         }
-        if !any_flipped {
-            break;
+
+        if let Some((owner_idx, _)) = best_owner {
+            holes_for_outline[owner_idx].push(cand);
+        } else {
+            // Unenclosed opposite-winding subpath: treat as an additional filled part
+            // by reversing its winding to match the dominant outer orientation.
+            let mut flipped = cand;
+            flipped.reverse();
+            let b = polygons_bounds(std::slice::from_ref(&flipped));
+            outlines.push((flipped, cand_area, b));
+            holes_for_outline.push(Vec::new());
         }
     }
 
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let p = loop_pts[i];
-        out.push([
-            p[0] + inward_dirs[i][0] * dists[i],
-            p[1] + inward_dirs[i][1] * dists[i],
-        ]);
-    }
-
-    let orig_area = signed_area(loop_pts);
-    let inset_area = signed_area(&out);
-    if orig_area.signum() != inset_area.signum() || inset_area.abs() < 4.0 {
-        return loop_pts.to_vec();
-    }
-    out
+    outlines
+        .into_iter()
+        .zip(holes_for_outline)
+        .map(|((outline, area, bounds), holes)| {
+            let hole_area: f32 = holes.iter().map(|h| signed_area(h).abs()).sum();
+            RawPart {
+                outline,
+                holes,
+                bounds,
+                area: (area - hole_area).max(1.0),
+            }
+        })
+        .collect()
 }
 
-/// Samples a vertical `(y, z)` profile at column `gx` and builds closed loops
-/// spanning `[y, +z]` down the front and `[y, -z]` back up the rear.
-fn extract_x_profile_loops(
-    field: &[f32],
+/// Returns a [`RevolveProfile`] if `rp` qualifies purely geometrically as a vertical
+/// solid of revolution (`RevolveY`).
+fn classify_revolve_y(rp: &RawPart) -> Option<RevolveProfile> {
+    if !rp.holes.is_empty() {
+        return None;
+    }
+    let w = rp.bounds.width();
+    let h = rp.bounds.height();
+    if w < 3.0 || h < 3.0 {
+        return None;
+    }
+    let bbox_area = (w * h).max(1.0);
+    let fill_ratio = (rp.area / bbox_area).clamp(0.0, 1.0);
+
+    // Rounded/tapered shapes (spheres, oval heads, sitting torsos, teardrops, crystals)
+    // have fill_ratio <= 0.855, whereas vertical cylinders (mugs, bottles, stems) have h > w.
+    // Boxy squares/squircles (fill_ratio > 0.855 and h <= w) stay beveled Inflate blocks.
+    let shape_allows_revolve = fill_ratio <= 0.855 || h >= w * 1.02;
+    if !shape_allows_revolve {
+        return None;
+    }
+
+    let axis_x = (rp.bounds.min_x + rp.bounds.max_x) * 0.5;
+    revolve_profile_y(&rp.outline, &rp.bounds, axis_x)
+}
+
+fn revolve_profile_y(outline: &[Pt], bounds: &Bounds2D, axis_x: f32) -> Option<RevolveProfile> {
+    let w = bounds.width();
+    let h = bounds.height();
+    if w < 2.0 || h < 2.0 {
+        return None;
+    }
+    const SAMPLES: usize = 64;
+    let margin = h * 0.015;
+    let y_start = bounds.min_y + margin;
+    let y_end = bounds.max_y - margin;
+    let tol = (0.045 * w).max(0.95);
+
+    let mut radii = Vec::with_capacity(SAMPLES);
+    let mut max_radius = 0.0_f32;
+    let mut xs = Vec::with_capacity(8);
+
+    for i in 0..SAMPLES {
+        let u = (i as f32 + 0.5) / SAMPLES as f32;
+        let y = y_start + (y_end - y_start) * u;
+        xs.clear();
+        horizontal_crossings(outline, y, &mut xs);
+        if xs.len() != 2 {
+            return None;
+        }
+        let mid = (xs[0] + xs[1]) * 0.5;
+        if (mid - axis_x).abs() > tol {
+            return None;
+        }
+        let r = ((xs[1] - xs[0]) * 0.5).max(0.0);
+        max_radius = max_radius.max(r);
+        radii.push(r);
+    }
+
+    if max_radius < 1.5 {
+        return None;
+    }
+    Some(RevolveProfile {
+        axis: axis_x,
+        t_min: bounds.min_y,
+        t_max: bounds.max_y,
+        max_radius,
+        radii,
+    })
+}
+
+fn revolve_profile_x(outline: &[Pt], bounds: &Bounds2D, axis_y: f32) -> Option<RevolveProfile> {
+    let w = bounds.width();
+    let h = bounds.height();
+    if w < 2.0 || h < 2.0 {
+        return None;
+    }
+    const SAMPLES: usize = 64;
+    let margin = w * 0.015;
+    let x_start = bounds.min_x + margin;
+    let x_end = bounds.max_x - margin;
+    let tol = (0.045 * h).max(0.95);
+
+    let mut radii = Vec::with_capacity(SAMPLES);
+    let mut max_radius = 0.0_f32;
+    let mut ys = Vec::with_capacity(8);
+
+    for i in 0..SAMPLES {
+        let u = (i as f32 + 0.5) / SAMPLES as f32;
+        let x = x_start + (x_end - x_start) * u;
+        ys.clear();
+        vertical_crossings(outline, x, &mut ys);
+        if ys.len() != 2 {
+            return None;
+        }
+        let mid = (ys[0] + ys[1]) * 0.5;
+        if (mid - axis_y).abs() > tol {
+            return None;
+        }
+        let r = ((ys[1] - ys[0]) * 0.5).max(0.0);
+        max_radius = max_radius.max(r);
+        radii.push(r);
+    }
+
+    if max_radius < 1.5 {
+        return None;
+    }
+    Some(RevolveProfile {
+        axis: axis_y,
+        t_min: bounds.min_x,
+        t_max: bounds.max_x,
+        max_radius,
+        radii,
+    })
+}
+
+fn horizontal_crossings(poly: &[Pt], y: f32, out: &mut Vec<f32>) {
+    let n = poly.len();
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        if (a[1] <= y && b[1] > y) || (b[1] <= y && a[1] > y) {
+            let t = (y - a[1]) / (b[1] - a[1]);
+            out.push(a[0] + t * (b[0] - a[0]));
+        }
+    }
+    out.sort_by(|a, b| a.total_cmp(b));
+}
+
+fn vertical_crossings(poly: &[Pt], x: f32, out: &mut Vec<f32>) {
+    let n = poly.len();
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        if (a[0] <= x && b[0] > x) || (b[0] <= x && a[0] > x) {
+            let t = (x - a[0]) / (b[0] - a[0]);
+            out.push(a[1] + t * (b[1] - a[1]));
+        }
+    }
+    out.sort_by(|a, b| a.total_cmp(b));
+}
+
+fn part_grid_params(bounds: &Bounds2D) -> (f32, f32, f32, usize, usize) {
+    let min_dim = bounds.width().min(bounds.height()).max(6.0);
+    let step = (min_dim / 26.0).clamp(0.65, 1.25);
+    let pad = step * 2.0;
+    let x0 = bounds.min_x - pad;
+    let y0 = bounds.min_y - pad;
+    let nx = (((bounds.width() + pad * 2.0) / step).ceil() as usize + 1).clamp(12, 96);
+    let ny = (((bounds.height() + pad * 2.0) / step).ceil() as usize + 1).clamp(12, 96);
+    (x0, y0, step, nx, ny)
+}
+
+fn sample_part_signed_distance(
+    outline: &[Pt],
+    holes: &[Vec<Pt>],
+    x0: f32,
+    y0: f32,
+    step: f32,
     nx: usize,
     ny: usize,
-    gx: f32,
-    y0: f32,
-    step_y: f32,
-) -> Vec<Vec<Pt>> {
-    let ix0 = (gx.floor() as usize).min(nx - 1);
-    let ix1 = (ix0 + 1).min(nx - 1);
-    let frac = gx - ix0 as f32;
-
-    let mut loops = Vec::new();
-    let mut run: Vec<(f32, f32)> = Vec::new();
+) -> (Vec<f32>, f32) {
+    let mut sd = vec![0.0_f32; nx * ny];
+    let mut max_sd = 0.0_f32;
 
     for iy in 0..ny {
-        let z0 = field[iy * nx + ix0];
-        let z1 = field[iy * nx + ix1];
-        let z = z0 + (z1 - z0) * frac;
-        let y = y0 + iy as f32 * step_y;
-        if z > 0.35 {
-            run.push((y, z));
-        } else if run.len() >= 2 {
-            loops.push(run_to_yz_loop(&run));
-            run.clear();
-        } else {
-            run.clear();
+        let y = y0 + iy as f32 * step;
+        for ix in 0..nx {
+            let x = x0 + ix as f32 * step;
+            let in_outline = poly_winding(outline, x, y) != 0;
+            let in_hole = in_outline && holes.iter().any(|h| poly_winding(h, x, y) != 0);
+            let inside = in_outline && !in_hole;
+
+            let mut d = single_poly_edge_distance(outline, x, y);
+            for hole in holes {
+                d = d.min(single_poly_edge_distance(hole, x, y));
+            }
+            if inside {
+                sd[iy * nx + ix] = d;
+                if d > max_sd {
+                    max_sd = d;
+                }
+            } else {
+                sd[iy * nx + ix] = -d;
+            }
         }
     }
-    if run.len() >= 2 {
-        loops.push(run_to_yz_loop(&run));
+
+    (sd, max_sd)
+}
+
+fn build_revolve_part(
+    rp: RawPart,
+    kind: VolumePartKind,
+    profile: RevolveProfile,
+    depth_scale: f32,
+) -> VolumePart {
+    let (x0, y0, step, nx, ny) = part_grid_params(&rp.bounds);
+    let (sd, _) = sample_part_signed_distance(&rp.outline, &rp.holes, x0, y0, step, nx, ny);
+    let half_depth = (profile.max_radius * depth_scale).clamp(2.5, 40.0);
+    let eff_scale = half_depth / profile.max_radius.max(1e-4);
+
+    let mut heights = vec![0.0_f32; nx * ny];
+    for iy in 0..ny {
+        let y = y0 + iy as f32 * step;
+        for ix in 0..nx {
+            let x = x0 + ix as f32 * step;
+            let idx = iy * nx + ix;
+            if sd[idx] <= 0.0 {
+                continue;
+            }
+            let (r, off) = match kind {
+                VolumePartKind::RevolveY => (profile.radius_at(y), x - profile.axis),
+                VolumePartKind::RevolveX => (profile.radius_at(x), y - profile.axis),
+                VolumePartKind::Inflate => (0.0, 0.0),
+            };
+            let h2 = r * r - off * off;
+            if h2 > 0.0 {
+                heights[idx] = h2.sqrt() * eff_scale;
+            }
+        }
+    }
+
+    // Build Z-slice stack: core exact outline + angle-spaced level-set contours.
+    let mut z_slices = Vec::new();
+    let mut core_loops = Vec::with_capacity(1 + rp.holes.len());
+    core_loops.push(rp.outline.clone());
+    core_loops.extend(rp.holes.iter().cloned());
+    z_slices.push(PartSlice {
+        at: 0.0,
+        inset: 0.0,
+        loops: core_loops,
+        fill_rule: SliceFillRule::NonZero,
+    });
+
+    let steps = (half_depth / 2.2).round().clamp(7.0, 14.0) as usize;
+    let mut level_field = vec![0.0_f32; nx * ny];
+    for k in 1..steps {
+        let angle = (k as f32 / steps as f32) * FRAC_PI_2;
+        let z_level = half_depth * angle.sin();
+        let rz = z_level / eff_scale;
+        let rz2 = rz * rz;
+
+        for iy in 0..ny {
+            let y = y0 + iy as f32 * step;
+            for ix in 0..nx {
+                let idx = iy * nx + ix;
+                if sd[idx] <= 0.0 {
+                    level_field[idx] = sd[idx];
+                    continue;
+                }
+                let x = x0 + ix as f32 * step;
+                let (r, off) = match kind {
+                    VolumePartKind::RevolveY => (profile.radius_at(y), x - profile.axis),
+                    VolumePartKind::RevolveX => (profile.radius_at(x), y - profile.axis),
+                    VolumePartKind::Inflate => (0.0, 0.0),
+                };
+                let val = (r * r - off * off - rz2) / (2.0 * r.max(0.5));
+                level_field[idx] = val.min(sd[idx]);
+            }
+        }
+
+        let loops = extract_level_contours(&level_field, nx, ny, x0, y0, step, step, 0.0);
+        if loops.is_empty() {
+            continue;
+        }
+        let inset = half_depth
+            - (half_depth * half_depth - z_level * z_level)
+                .max(0.0)
+                .sqrt();
+        z_slices.push(PartSlice {
+            at: z_level,
+            inset,
+            loops: loops.clone(),
+            fill_rule: SliceFillRule::EvenOdd,
+        });
+        z_slices.push(PartSlice {
+            at: -z_level,
+            inset,
+            loops,
+            fill_rule: SliceFillRule::EvenOdd,
+        });
+    }
+
+    let x_slices = build_x_slices(&heights, nx, ny, x0, y0, step, &rp.bounds);
+    let y_slices = build_y_slices(&heights, nx, ny, x0, y0, step, &rp.bounds);
+
+    VolumePart {
+        kind,
+        bounds: rp.bounds,
+        half_depth,
+        axis: profile.axis,
+        outline: rp.outline,
+        holes: rp.holes,
+        z_slices,
+        x_slices,
+        y_slices,
+        depth_scale: eff_scale,
+        profile: Some(profile),
+        grid_x0: x0,
+        grid_y0: y0,
+        grid_step: step,
+        grid_nx: nx,
+        grid_ny: ny,
+        heights,
+    }
+}
+
+fn build_inflate_part(rp: RawPart, depth_scale: f32) -> VolumePart {
+    let (x0, y0, step, nx, ny) = part_grid_params(&rp.bounds);
+    let (sd, max_sd) = sample_part_signed_distance(&rp.outline, &rp.holes, x0, y0, step, nx, ny);
+
+    let thickness = (2.0 * max_sd).max(3.0);
+    let long_side = rp.bounds.width().max(rp.bounds.height());
+    let full_depth = (0.82 * thickness.max((0.42 * long_side).min(2.35 * thickness)))
+        .clamp(4.5, 32.0)
+        * depth_scale;
+    let half_depth = (full_depth * 0.5).clamp(2.2, 20.0);
+
+    // Elliptical edge fillet parameters: smooth rounded bevel without sharp slab corners.
+    let rxy = max_sd.min(half_depth) * 0.90;
+    let rz = half_depth * 0.85;
+    let flat = (half_depth - rz).max(0.0);
+
+    let height_from_sd = |d: f32| -> f32 {
+        if d <= 0.0 {
+            return 0.0;
+        }
+        if rxy <= 1e-4 || d >= rxy {
+            return half_depth;
+        }
+        let k = 1.0 - d / rxy;
+        flat + (1.0 - k * k).max(0.0).sqrt() * rz
+    };
+
+    let inset_from_z = |z_level: f32| -> f32 {
+        if z_level <= flat || rz <= 1e-4 {
+            return 0.0;
+        }
+        let s = ((z_level - flat) / rz).clamp(0.0, 1.0);
+        rxy * (1.0 - (1.0 - s * s).max(0.0).sqrt())
+    };
+
+    let mut heights = vec![0.0_f32; nx * ny];
+    for i in 0..(nx * ny) {
+        if sd[i] > 0.0 {
+            heights[i] = height_from_sd(sd[i]);
+        }
+    }
+
+    // Build Z-slice stack: core outline + flat shoulders + angle-spaced filleted levels.
+    let mut z_slices = Vec::new();
+    let mut core_loops = Vec::with_capacity(1 + rp.holes.len());
+    core_loops.push(rp.outline.clone());
+    core_loops.extend(rp.holes.iter().cloned());
+
+    z_slices.push(PartSlice {
+        at: 0.0,
+        inset: 0.0,
+        loops: core_loops.clone(),
+        fill_rule: SliceFillRule::NonZero,
+    });
+
+    if flat > 0.55 {
+        z_slices.push(PartSlice {
+            at: flat,
+            inset: 0.0,
+            loops: core_loops.clone(),
+            fill_rule: SliceFillRule::NonZero,
+        });
+        z_slices.push(PartSlice {
+            at: -flat,
+            inset: 0.0,
+            loops: core_loops,
+            fill_rule: SliceFillRule::NonZero,
+        });
+    }
+
+    let base_steps = (rz / 1.35).round().clamp(6.0, 11.0) as usize;
+    let steps = if max_sd < 6.0 {
+        base_steps.max(8)
+    } else {
+        base_steps
+    };
+
+    for k in 1..steps {
+        let angle = (k as f32 / steps as f32) * FRAC_PI_2;
+        let z_level = flat + rz * angle.sin();
+        let inset = inset_from_z(z_level).max(0.08);
+        let loops = extract_level_contours(&sd, nx, ny, x0, y0, step, step, inset);
+        if loops.is_empty() {
+            continue;
+        }
+        z_slices.push(PartSlice {
+            at: z_level,
+            inset,
+            loops: loops.clone(),
+            fill_rule: SliceFillRule::EvenOdd,
+        });
+        z_slices.push(PartSlice {
+            at: -z_level,
+            inset,
+            loops,
+            fill_rule: SliceFillRule::EvenOdd,
+        });
+    }
+
+    let x_slices = build_x_slices(&heights, nx, ny, x0, y0, step, &rp.bounds);
+    let y_slices = build_y_slices(&heights, nx, ny, x0, y0, step, &rp.bounds);
+
+    VolumePart {
+        kind: VolumePartKind::Inflate,
+        bounds: rp.bounds,
+        half_depth,
+        axis: 0.0,
+        outline: rp.outline,
+        holes: rp.holes,
+        z_slices,
+        x_slices,
+        y_slices,
+        depth_scale,
+        profile: None,
+        grid_x0: x0,
+        grid_y0: y0,
+        grid_step: step,
+        grid_nx: nx,
+        grid_ny: ny,
+        heights,
+    }
+}
+
+/// Builds side-view `(z, y)` cross-section slabs along `X` using per-slab maximum height
+/// so rotated side silhouettes fuse smoothly with zero teeth or gaps.
+fn build_x_slices(
+    heights: &[f32],
+    nx: usize,
+    ny: usize,
+    x0: f32,
+    y0: f32,
+    step: f32,
+    bounds: &Bounds2D,
+) -> Vec<PartSlice> {
+    let ix_min =
+        (((bounds.min_x - x0) / step).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
+    let ix_max =
+        (((bounds.max_x - x0) / step).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
+    if ix_max <= ix_min {
+        return Vec::new();
+    }
+    let span = ix_max - ix_min + 1;
+    let slab_w = (span / 28).max(1);
+    let mut slices = Vec::with_capacity((span / slab_w) + 2);
+    let mut col_h = vec![0.0_f32; ny];
+
+    let mut ix = ix_min;
+    while ix <= ix_max {
+        let end = (ix + slab_w).min(ix_max + 1);
+        for iy in 0..ny {
+            let mut m = 0.0_f32;
+            for cx in ix..end {
+                let h = heights[iy * nx + cx];
+                if h > m {
+                    m = h;
+                }
+            }
+            col_h[iy] = m;
+        }
+
+        let loops = extract_profile_loops(&col_h, y0, step, false);
+        if !loops.is_empty() {
+            let x_at = x0 + ((ix + end - 1) as f32 * 0.5) * step;
+            slices.push(PartSlice {
+                at: x_at,
+                inset: 0.0,
+                loops,
+                fill_rule: SliceFillRule::EvenOdd,
+            });
+        }
+        ix = end;
+    }
+
+    slices
+}
+
+/// Builds top/bottom-view `(x, z)` cross-section slabs along `Y` using per-slab maximum
+/// height so steep pitch views (`|pitch| > 45°`) stay solid and gap-free.
+fn build_y_slices(
+    heights: &[f32],
+    nx: usize,
+    ny: usize,
+    x0: f32,
+    y0: f32,
+    step: f32,
+    bounds: &Bounds2D,
+) -> Vec<PartSlice> {
+    let iy_min =
+        (((bounds.min_y - y0) / step).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
+    let iy_max =
+        (((bounds.max_y - y0) / step).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
+    if iy_max <= iy_min {
+        return Vec::new();
+    }
+    let span = iy_max - iy_min + 1;
+    let slab_h = (span / 28).max(1);
+    let mut slices = Vec::with_capacity((span / slab_h) + 2);
+    let mut row_h = vec![0.0_f32; nx];
+
+    let mut iy = iy_min;
+    while iy <= iy_max {
+        let end = (iy + slab_h).min(iy_max + 1);
+        for ix in 0..nx {
+            let mut m = 0.0_f32;
+            for cy in iy..end {
+                let h = heights[cy * nx + ix];
+                if h > m {
+                    m = h;
+                }
+            }
+            row_h[ix] = m;
+        }
+
+        let loops = extract_profile_loops(&row_h, x0, step, true);
+        if !loops.is_empty() {
+            let y_at = y0 + ((iy + end - 1) as f32 * 0.5) * step;
+            slices.push(PartSlice {
+                at: y_at,
+                inset: 0.0,
+                loops,
+                fill_rule: SliceFillRule::EvenOdd,
+            });
+        }
+        iy = end;
+    }
+
+    slices
+}
+
+/// Converts a 1D symmetric height profile `h[i] >= 0` into closed mirrored loops:
+/// - `xy_order == false`: loops in `(z, coord)` (used by `x_slices`: `(z, y)`)
+/// - `xy_order == true`: loops in `(coord, z)` (used by `y_slices`: `(x, z)`)
+fn extract_profile_loops(profile: &[f32], origin: f32, step: f32, xy_order: bool) -> Vec<Vec<Pt>> {
+    let n = profile.len();
+    let mut loops = Vec::new();
+    let mut i = 0_usize;
+
+    let mk = |coord: f32, z: f32| -> Pt { if xy_order { [coord, z] } else { [z, coord] } };
+
+    while i < n {
+        if profile[i] <= 0.08 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < n && profile[i] > 0.08 {
+            i += 1;
+        }
+        let end = i; // exclusive
+
+        let coord_start = if start > 0 {
+            origin + (start as f32 - 0.5) * step
+        } else {
+            origin + start as f32 * step
+        };
+        let coord_end = if end < n {
+            origin + (end as f32 - 0.5) * step
+        } else {
+            origin + (end - 1) as f32 * step
+        };
+
+        let mut pts = Vec::with_capacity((end - start) * 2 + 2);
+        pts.push(mk(coord_start, 0.0));
+        for (offset, &val) in profile[start..end].iter().enumerate() {
+            let c = origin + (start + offset) as f32 * step;
+            pts.push(mk(c, val));
+        }
+        pts.push(mk(coord_end, 0.0));
+        for (offset, &val) in profile[start..end].iter().enumerate().rev() {
+            let c = origin + (start + offset) as f32 * step;
+            pts.push(mk(c, -val));
+        }
+
+        let simplified = simplify_closed_loop(&pts, 0.20);
+        if simplified.len() >= 3 && signed_area(&simplified).abs() > 0.25 {
+            loops.push(simplified);
+        }
     }
 
     loops
 }
 
-fn run_to_yz_loop(run: &[(f32, f32)]) -> Vec<Pt> {
-    let mut pts = Vec::with_capacity(run.len() * 2);
-    for &(y, z) in run {
-        pts.push([y, z]);
+fn single_poly_edge_distance(poly: &[Pt], x: f32, y: f32) -> f32 {
+    let n = poly.len();
+    if n < 2 {
+        return f32::INFINITY;
     }
-    for &(y, z) in run.iter().rev() {
-        pts.push([y, -z]);
+    let mut best = f32::INFINITY;
+    for i in 0..n {
+        let d2 = seg_dist_sq(x, y, poly[i], poly[(i + 1) % n]);
+        if d2 < best {
+            best = d2;
+        }
     }
-    pts
+    best.sqrt()
+}
+
+fn polygon_probe_point(poly: &[Pt]) -> Pt {
+    if poly.is_empty() {
+        return [0.0, 0.0];
+    }
+    let inv = 1.0 / poly.len() as f32;
+    let cx = poly.iter().map(|p| p[0]).sum::<f32>() * inv;
+    let cy = poly.iter().map(|p| p[1]).sum::<f32>() * inv;
+    if poly_winding(poly, cx, cy) != 0 {
+        return [cx, cy];
+    }
+    let b = polygons_bounds(std::slice::from_ref(&poly.to_vec()));
+    let my = (b.min_y + b.max_y) * 0.5;
+    let mut xs = Vec::new();
+    horizontal_crossings(poly, my, &mut xs);
+    if xs.len() >= 2 {
+        [(xs[0] + xs[1]) * 0.5, my]
+    } else {
+        poly[0]
+    }
 }
 
 fn compute_eye_plane(
+    parts: &[VolumePart],
     polygons: &[Vec<Pt>],
     eyes: BotSilhouetteEyes,
     shape: EyeShape,
-    depth: f32,
+    fallback_depth: f32,
     bounds: &Bounds2D,
 ) -> EyePlane {
     let half_sep = eyes.spacing * 0.5;
-    let left = [eyes.x - half_sep, eyes.y];
-    let right = [eyes.x + half_sep, eyes.y];
+    let left_pt = [eyes.x - half_sep, eyes.y];
+    let right_pt = [eyes.x + half_sep, eyes.y];
 
-    let surface_z = depth + 0.55;
+    let mut host_part = 0_usize;
+    let mut best_score = -1.0_f32;
+    for (idx, part) in parts.iter().enumerate() {
+        let score =
+            part.height_at(left_pt[0], left_pt[1]) + part.height_at(right_pt[0], right_pt[1]);
+        if score > best_score {
+            best_score = score;
+            host_part = idx;
+        }
+    }
 
-    let min_clearance =
-        edge_distance(polygons, left[0], left[1]).min(edge_distance(polygons, right[0], right[1]));
+    let (left, right, min_clearance) = if let Some(host) = parts.get(host_part) {
+        let (lz, ldx, ldy) = host.surface_tangent(left_pt[0], left_pt[1]);
+        let (rz, rdx, rdy) = host.surface_tangent(right_pt[0], right_pt[1]);
+        let cl = host
+            .clearance_at(left_pt[0], left_pt[1])
+            .min(host.clearance_at(right_pt[0], right_pt[1]));
+        (
+            EyeAnchor {
+                x: left_pt[0],
+                y: left_pt[1],
+                z: lz.max(1.0),
+                dzdx: ldx,
+                dzdy: ldy,
+            },
+            EyeAnchor {
+                x: right_pt[0],
+                y: right_pt[1],
+                z: rz.max(1.0),
+                dzdx: rdx,
+                dzdy: rdy,
+            },
+            cl,
+        )
+    } else {
+        let cl = edge_distance(polygons, left_pt[0], left_pt[1]).min(edge_distance(
+            polygons,
+            right_pt[0],
+            right_pt[1],
+        ));
+        (
+            EyeAnchor {
+                x: left_pt[0],
+                y: left_pt[1],
+                z: fallback_depth,
+                dzdx: 0.0,
+                dzdy: 0.0,
+            },
+            EyeAnchor {
+                x: right_pt[0],
+                y: right_pt[1],
+                z: fallback_depth,
+                dzdx: 0.0,
+                dzdy: 0.0,
+            },
+            cl,
+        )
+    };
 
-    // Allow subtle readability boost up to 1.14x if generous edge clearance exists.
+    let surface_z = (left.z + right.z) * 0.5;
+    let slope_x = (left.dzdx + right.dzdx) * 0.5;
+    let slope_y = (left.dzdy + right.dzdy) * 0.5;
+
     let safe_boost = if min_clearance > BASE_EYE_RADIUS * eyes.scale * 2.2 {
         1.14
     } else {
@@ -617,8 +1282,11 @@ fn compute_eye_plane(
         scale: effective_scale,
         shape,
         surface_z,
-        slope_x: 0.0,
-        slope_y: 0.0,
+        slope_x,
+        slope_y,
         gaze_range: [gaze_x, gaze_y],
+        host_part,
+        left,
+        right,
     }
 }

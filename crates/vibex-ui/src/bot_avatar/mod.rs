@@ -9,7 +9,6 @@
 pub mod motion;
 pub mod path;
 pub mod render;
-pub mod sculpture;
 pub mod spec;
 pub mod volume;
 
@@ -27,7 +26,6 @@ pub use render::{
     AvatarFrame, AvatarRenderPalette, AvatarRgba, ProjectedEye, ProjectedRibbon, ProjectedSlice,
     SliceRadialGradient, project_frame, render_frame_svg,
 };
-pub use sculpture::{AvatarSculpture, EyeSurface, HollowFill, SculptPart, sculpture_for_id};
 pub use spec::{
     AVATAR_VIEWBOX_SIZE, BASE_EYE_RADIUS, BotSilhouetteBodyJson, BotSilhouetteJson,
     MIN_EYE_EDGE_CLEARANCE, PresetAvatarSpec, ValidatedSilhouette, gallery_presets,
@@ -35,8 +33,9 @@ pub use spec::{
     to_silhouette_json, validate_silhouette,
 };
 pub use volume::{
-    AvatarVolume, DEFAULT_AVATAR_DEPTH, EyePlane, EyeShape, SidewallLoop, SliceFillRule,
-    VolumeSlice, build_volume, eye_shape_for_silhouette_id, get_or_build_volume,
+    AvatarVolume, DEFAULT_AVATAR_DEPTH, EyeAnchor, EyePlane, EyeShape, PartSlice, SliceFillRule,
+    VolumePart, VolumePartKind, VolumeSlice, build_volume, eye_shape_for_silhouette_id,
+    get_or_build_volume,
 };
 
 use vibex_core::{
@@ -65,6 +64,7 @@ pub fn resolve_bot_silhouette(avatar: &BotAvatar) -> BotSilhouetteSpec {
 }
 
 /// Projects a single frame for a [`BotAvatar`] at a specific expression & time.
+#[allow(clippy::too_many_arguments)]
 pub fn project_bot_avatar_frame(
     avatar: &BotAvatar,
     expression: BotExpressionState,
@@ -503,8 +503,8 @@ mod tests {
         let polys = parse_svg_path_to_polygons(&mug.body_path).expect("parses cleanly");
         assert_eq!(
             polys.len(),
-            2,
-            "mug should have outer contour + handle hole"
+            3,
+            "mug should have cup cylinder + handle outer + handle hole"
         );
         // Point inside the handle cutout should test outside via non-zero winding
         assert!(
@@ -513,6 +513,23 @@ mod tests {
         );
         // Point inside the mug body should test inside
         assert!(is_inside_nonzero(&polys, 43.0, 54.0));
+        let vol = build_volume(&mug, DEFAULT_AVATAR_DEPTH);
+        assert_eq!(vol.parts.len(), 2, "mug should decompose into cup + handle");
+        assert_eq!(
+            vol.parts[0].kind,
+            VolumePartKind::RevolveY,
+            "mug cup should automatically revolve into a 3D cylinder"
+        );
+        assert_eq!(
+            vol.parts[1].kind,
+            VolumePartKind::Inflate,
+            "mug handle should inflate as a rounded handle"
+        );
+        assert_eq!(
+            vol.parts[1].holes.len(),
+            1,
+            "mug handle should retain its cutout hole"
+        );
     }
 
     #[test]
@@ -634,43 +651,12 @@ mod tests {
         assert!(matches!(done.mark, StateMarkPose::Exclamation { .. }));
     }
 
-    #[test]
-    fn built_in_presets_use_true_3d_sculptures_with_studio_gradients() {
-        let palette = AvatarRenderPalette::from_bot_color(BotAvatarColor::Indigo, true);
-        let pose = AvatarPose {
-            yaw: 0.28,
-            pitch: -0.10,
-            ..AvatarPose::default()
-        };
-
-        for preset_id in ["preset-orb", "preset-mug", "preset-gem"] {
-            let spec = gallery_silhouette_by_id(preset_id).expect("preset exists");
-            let vol = build_volume(&spec, DEFAULT_AVATAR_DEPTH);
-            assert!(
-                vol.sculpture.is_some(),
-                "{preset_id} should attach a true-3D AvatarSculpture"
-            );
-            assert!(
-                vol.z_slices.len() >= 9,
-                "{preset_id} should retain full extrusion slices"
-            );
-
-            let frame = project_frame(&vol, &pose, palette);
-            assert!(
-                !frame.slices.is_empty(),
-                "{preset_id} should emit projected 3D slices"
-            );
-            assert!(
-                frame.slices.iter().any(|s| s.gradient.is_some()),
-                "{preset_id} should carry dynamic studio radial gradients"
-            );
-
-            let svg = render_frame_svg(&frame, 96, false);
-            assert!(
-                svg.contains("<radialGradient "),
-                "{preset_id} SVG output should emit studio radialGradient defs"
-            );
+    fn frame_body_bounds(frame: &AvatarFrame) -> Bounds2D {
+        let mut b = Bounds2D::empty();
+        for slice in &frame.slices {
+            b.expand_bounds(&polygons_bounds(&slice.loops));
         }
+        b
     }
 
     #[test]
@@ -679,6 +665,12 @@ mod tests {
 
         let orb_spec = gallery_silhouette_by_id("preset-orb").expect("orb exists");
         let orb_vol = build_volume(&orb_spec, DEFAULT_AVATAR_DEPTH);
+        assert_eq!(orb_vol.parts.len(), 1);
+        assert_eq!(
+            orb_vol.parts[0].kind,
+            VolumePartKind::RevolveY,
+            "circle silhouette must automatically classify as RevolveY sphere"
+        );
         for (label, yaw, pitch) in [
             ("front", 0.0_f32, 0.0_f32),
             ("side-90", std::f32::consts::FRAC_PI_2, 0.0_f32),
@@ -690,12 +682,15 @@ mod tests {
                 ..AvatarPose::default()
             };
             let frame = project_frame(&orb_vol, &pose, palette);
-            assert_eq!(
-                frame.slices.len(),
-                1,
-                "orb ({label}) should be 1 smooth sphere"
+            assert!(
+                !frame.slices.is_empty(),
+                "orb ({label}) should emit projected slices"
             );
-            let b = polygons_bounds(&frame.slices[0].loops);
+            assert!(
+                frame.slices.iter().all(|s| s.gradient.is_none()),
+                "orb ({label}) body slices should render in crisp flat single-color union"
+            );
+            let b = frame_body_bounds(&frame);
             let aspect = b.width() / b.height().max(1e-4);
             assert!(
                 (0.90..=1.10).contains(&aspect),
@@ -708,6 +703,12 @@ mod tests {
         // Capsule viewed straight from the side (yaw = 90°) collapses to a circular cross-section.
         let cap_spec = gallery_silhouette_by_id("preset-capsule").expect("capsule exists");
         let cap_vol = build_volume(&cap_spec, DEFAULT_AVATAR_DEPTH);
+        assert_eq!(cap_vol.parts.len(), 1);
+        assert_eq!(
+            cap_vol.parts[0].kind,
+            VolumePartKind::RevolveX,
+            "horizontal pill silhouette must automatically classify as RevolveX"
+        );
         let cap_side = project_frame(
             &cap_vol,
             &AvatarPose {
@@ -716,7 +717,7 @@ mod tests {
             },
             palette,
         );
-        let cb = polygons_bounds(&cap_side.slices[0].loops);
+        let cb = frame_body_bounds(&cap_side);
         let cap_aspect = cb.width() / cb.height().max(1e-4);
         assert!(
             (0.85..=1.18).contains(&cap_aspect),
@@ -725,19 +726,36 @@ mod tests {
     }
 
     #[test]
-    fn kitty_top_view_and_mug_hollow_coffee_and_custom_pillow_render_cleanly() {
+    fn kitty_and_custom_ai_silhouettes_infer_multi_part_3d_volumes() {
         let palette = AvatarRenderPalette::from_bot_color(BotAvatarColor::Amber, true);
 
-        // Kitty: multi-part 3D sculpture (head, 2 ears, torso, curled tail) with curved eyes visible at top-angled view.
+        // Kitty: pure-geometry 5-part decomposition (revolved head + revolved torso + inflated ears/tail).
         let kitty_spec = gallery_silhouette_by_id("preset-kitty").expect("kitty exists");
         let kitty_vol = build_volume(&kitty_spec, DEFAULT_AVATAR_DEPTH);
-        assert!(
-            kitty_vol
-                .sculpture
-                .as_ref()
-                .is_some_and(|s| s.parts.len() >= 5),
-            "kitty should have multi-part 3D sculpture"
+        assert_eq!(
+            kitty_vol.parts.len(),
+            5,
+            "kitty should decompose into 5 independent parts from its SVG subpaths"
         );
+        let revolved_count = kitty_vol
+            .parts
+            .iter()
+            .filter(|p| p.kind == VolumePartKind::RevolveY)
+            .count();
+        let inflated_count = kitty_vol
+            .parts
+            .iter()
+            .filter(|p| p.kind == VolumePartKind::Inflate)
+            .count();
+        assert_eq!(
+            revolved_count, 2,
+            "kitty head and sitting torso should automatically classify as RevolveY"
+        );
+        assert_eq!(
+            inflated_count, 3,
+            "kitty ears and curved tail should automatically classify as Inflate"
+        );
+
         let kitty_top = project_frame(
             &kitty_vol,
             &AvatarPose {
@@ -747,59 +765,77 @@ mod tests {
             },
             palette,
         );
-        assert!(kitty_top.slices.len() >= 5);
+        assert!(!kitty_top.slices.is_empty());
         assert!(
             !kitty_top.eyes.is_empty(),
             "kitty curved eyes should remain visible on the curved front rim in top-angled view"
         );
 
-        // Mug: tilting to top view reveals recessed top rim + coffee hollow slices.
-        let mug_spec = gallery_silhouette_by_id("preset-mug").expect("mug exists");
-        let mug_vol = build_volume(&mug_spec, DEFAULT_AVATAR_DEPTH);
-        let mug_front = project_frame(&mug_vol, &AvatarPose::default(), palette);
-        let mug_top = project_frame(
-            &mug_vol,
-            &AvatarPose {
-                pitch: -1.10,
-                ..AvatarPose::default()
-            },
-            palette,
+        // Cube: wide beveled box stays Inflate while centered top antenna revolves via RevolveY.
+        let cube_spec = gallery_silhouette_by_id("preset-cube").expect("cube exists");
+        let cube_vol = build_volume(&cube_spec, DEFAULT_AVATAR_DEPTH);
+        assert_eq!(cube_vol.parts.len(), 4);
+        assert_eq!(
+            cube_vol.parts[0].kind,
+            VolumePartKind::Inflate,
+            "wide rounded cube body should stay a beveled Inflate block"
         );
-        assert!(
-            mug_top.slices.len() >= mug_front.slices.len() + 2,
-            "tilted mug should emit top porcelain rim and dark coffee hollow opening"
+        assert_eq!(
+            cube_vol.parts[1].kind,
+            VolumePartKind::RevolveY,
+            "cube antenna should revolve around its vertical centerline"
         );
 
-        // Custom user-imported silhouette falls back to seamless pillow slices without sculpture.
-        let custom = BotSilhouetteSpec {
-            id: "custom-pill-test".to_string(),
-            name: "Custom".to_string(),
-            body_path: "M 50 16 C 72 16 84 30 84 50 C 84 70 72 84 50 84 C 28 84 16 70 16 50 C 16 30 28 16 50 16 Z".to_string(),
+        // Brand-new AI-authored multi-part silhouette (not in any preset table):
+        // symmetric mushroom cap + symmetric stem automatically revolve in 3D.
+        let custom_mushroom = BotSilhouetteSpec {
+            id: "ai-mushroom-custom".to_string(),
+            name: "Mushroom".to_string(),
+            body_path: "M 50 14 C 76 14 88 30 88 46 C 88 54 76 58 50 58 C 24 58 12 54 12 46 C 12 30 24 14 50 14 Z M 36 52 H 64 C 66 64 67 78 64 86 H 36 C 33 78 34 64 36 52 Z".to_string(),
             eyes: BotSilhouetteEyes {
                 x: 50.0,
-                y: 50.0,
+                y: 38.0,
                 spacing: 20.0,
                 scale: 1.0,
             },
         };
-        let custom_vol = build_volume(&custom, DEFAULT_AVATAR_DEPTH);
-        assert!(custom_vol.sculpture.is_none());
-        let custom_frame = project_frame(
-            &custom_vol,
+        let validated =
+            validate_silhouette(&custom_mushroom).expect("custom AI mushroom validates");
+        let mush_vol = build_volume(&validated.spec, DEFAULT_AVATAR_DEPTH);
+        assert_eq!(mush_vol.parts.len(), 2);
+        assert_eq!(mush_vol.parts[0].kind, VolumePartKind::RevolveY);
+        assert_eq!(mush_vol.parts[1].kind, VolumePartKind::RevolveY);
+
+        // Brand-new AI-authored organic silhouette with a CCW thumb hole (painter palette):
+        // automatically inflates as a rounded 3D pebble while keeping its see-through hole open.
+        let custom_palette = BotSilhouetteSpec {
+            id: "ai-palette-custom".to_string(),
+            name: "Palette".to_string(),
+            body_path: "M 48 16 C 72 14 88 30 86 54 C 84 74 68 88 48 86 C 36 85 32 76 34 68 C 36 62 32 58 24 58 C 14 58 12 46 16 34 C 21 22 34 17 48 16 Z M 28 36 A 6 6 0 1 0 28 48 A 6 6 0 1 0 28 36 Z".to_string(),
+            eyes: BotSilhouetteEyes {
+                x: 56.0,
+                y: 48.0,
+                spacing: 18.0,
+                scale: 1.0,
+            },
+        };
+        let pal_validated =
+            validate_silhouette(&custom_palette).expect("custom AI palette validates");
+        let pal_vol = build_volume(&pal_validated.spec, DEFAULT_AVATAR_DEPTH);
+        assert_eq!(pal_vol.parts.len(), 1);
+        assert_eq!(pal_vol.parts[0].kind, VolumePartKind::Inflate);
+        assert_eq!(pal_vol.parts[0].holes.len(), 1);
+        let pal_frame = project_frame(
+            &pal_vol,
             &AvatarPose {
-                yaw: 0.9,
-                pitch: -0.4,
+                yaw: 0.75,
+                pitch: -0.35,
                 ..AvatarPose::default()
             },
             palette,
         );
-        assert_eq!(custom_frame.slices.len(), 15);
-        assert!(
-            custom_frame
-                .slices
-                .last()
-                .is_some_and(|s| s.gradient.is_some())
-        );
+        assert!(!pal_frame.slices.is_empty());
+        assert_eq!(pal_frame.eyes.len(), 2);
     }
 
     #[test]
@@ -814,8 +850,8 @@ mod tests {
         for spec in specs {
             let vol = build_volume(&spec, DEFAULT_AVATAR_DEPTH);
             assert!(
-                vol.sculpture.is_some(),
-                "built-in {} should have a true 3D sculpture",
+                !vol.parts.is_empty(),
+                "built-in {} should decompose into at least one volume part",
                 spec.id
             );
             for &yaw in &[0.0_f32, 0.8, 1.57, 2.4, std::f32::consts::PI] {

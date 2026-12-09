@@ -117,40 +117,40 @@ pub fn to_silhouette_json(spec: &BotSilhouetteSpec) -> String {
 
 /// Built-in mascot silhouette for each `BotMascotSpecies`.
 ///
-/// Every silhouette is authored as a single smooth, bold closed contour in
-/// the `0 0 100 100` viewBox so the 3D height-field engine inflates it into
-/// a clean, tactile volumetric character.
+/// Silhouettes are authored as clean closed subpaths in the `0 0 100 100`
+/// viewBox (`nonzero` fill rule) so symmetric heads revolve smoothly in 3D
+/// while ears and accents inflate into cohesive volumetric forms.
 pub fn mascot_silhouette(species: BotMascotSpecies) -> BotSilhouetteSpec {
     match species {
         BotMascotSpecies::Fox => BotSilhouetteSpec {
             id: "mascot-fox".to_string(),
             name: "Fox".to_string(),
-            // Soft triangular fox ears flowing smoothly into a wide friendly cheek oval
-            body_path: "M 50 25 C 42 25 36 25 31 15 C 27 8 19 9 18 18 C 17 27 16 34 14 42 C 11 52 13 64 21 74 C 29 83 39 87 50 87 C 61 87 71 83 79 74 C 87 64 89 52 86 42 C 84 34 83 27 82 18 C 81 9 73 8 69 15 C 64 25 58 25 50 25 Z".to_string(),
+            // Symmetric wide-cheeked fox head + two soft outward-tilted fox ears
+            body_path: "M 50 28 C 72 28 86 39 86 56 C 86 73 71 86 50 86 C 29 86 14 73 14 56 C 14 39 28 28 50 28 Z M 17 44 C 15 30 16 12 22 10 C 29 8 37 18 42 32 L 30 45 Z M 58 32 C 63 18 71 8 78 10 C 84 12 85 30 83 44 L 70 45 Z".to_string(),
             eyes: BotSilhouetteEyes {
                 x: 50.0,
-                y: 55.0,
-                spacing: 23.0,
+                y: 56.0,
+                spacing: 22.0,
                 scale: 1.04,
             },
         },
         BotMascotSpecies::Cat => BotSilhouetteSpec {
             id: "mascot-cat".to_string(),
             name: "Cat".to_string(),
-            // Plush mochi head with two compact rounded cat ears
-            body_path: "M 50 24 C 42 24 37 25 32 16 C 28 10 20 11 19 20 C 18 28 17 34 15 41 C 12 50 12 62 17 72 C 23 82 35 87 50 87 C 65 87 77 82 83 72 C 88 62 88 50 85 41 C 83 34 82 28 81 20 C 80 11 72 10 68 16 C 63 25 58 24 50 24 Z".to_string(),
+            // Plush symmetric mochi cat head + two chunky rounded cat ears
+            body_path: "M 50 27 C 73 27 87 38 87 56 C 87 74 72 86 50 86 C 28 86 13 74 13 56 C 13 38 27 27 50 27 Z M 16 42 C 14 29 15 12 21 11 C 28 10 35 19 41 31 L 29 44 Z M 59 31 C 65 19 72 10 79 11 C 85 12 86 29 84 42 L 71 44 Z".to_string(),
             eyes: BotSilhouetteEyes {
                 x: 50.0,
-                y: 55.0,
-                spacing: 23.0,
+                y: 56.0,
+                spacing: 22.0,
                 scale: 1.05,
             },
         },
         BotMascotSpecies::Bear => BotSilhouetteSpec {
             id: "mascot-bear".to_string(),
             name: "Bear".to_string(),
-            // Plump teddy head with smooth wide round ears
-            body_path: "M 50 23 C 44 23 39 24 34 26 C 32 16 24 11 17 15 C 11 19 10 28 15 36 C 14 44 13 55 17 66 C 22 79 34 87 50 87 C 66 87 78 79 83 66 C 87 55 86 44 85 36 C 90 28 89 19 83 15 C 76 11 68 16 66 26 C 61 24 56 23 50 23 Z".to_string(),
+            // Plump symmetric teddy head + two round spherical bear ears
+            body_path: "M 50 24 C 72 24 86 36 86 55 C 86 74 72 86 50 86 C 28 86 14 74 14 55 C 14 36 28 24 50 24 Z M 23 13 A 12 12 0 1 1 23 37 A 12 12 0 1 1 23 13 Z M 77 13 A 12 12 0 1 1 77 37 A 12 12 0 1 1 77 13 Z".to_string(),
             eyes: BotSilhouetteEyes {
                 x: 50.0,
                 y: 55.0,
@@ -161,35 +161,35 @@ pub fn mascot_silhouette(species: BotMascotSpecies) -> BotSilhouetteSpec {
         BotMascotSpecies::Otter => BotSilhouetteSpec {
             id: "mascot-otter".to_string(),
             name: "Otter".to_string(),
-            // Broad friendly pebble body with low rounded side ears
-            body_path: "M 50 19 C 36 19 25 25 19 35 C 12 36 9 43 12 50 C 12 55 12 58 13 62 C 16 77 30 86 50 86 C 70 86 84 77 87 62 C 88 58 88 55 88 50 C 91 43 88 36 81 35 C 75 25 64 19 50 19 Z".to_string(),
+            // Broad friendly otter head + two low round side ears
+            body_path: "M 50 20 C 73 20 87 34 87 54 C 87 74 72 86 50 86 C 28 86 13 74 13 54 C 13 34 27 20 50 20 Z M 15 36 A 8 8 0 1 1 15 52 A 8 8 0 1 1 15 36 Z M 85 36 A 8 8 0 1 1 85 52 A 8 8 0 1 1 85 36 Z".to_string(),
             eyes: BotSilhouetteEyes {
                 x: 50.0,
                 y: 53.0,
-                spacing: 23.0,
+                spacing: 22.0,
                 scale: 1.02,
             },
         },
         BotMascotSpecies::Owl => BotSilhouetteSpec {
             id: "mascot-owl".to_string(),
             name: "Owl".to_string(),
-            // Smooth ovoid owl with gentle curved feather tufts
-            body_path: "M 50 22 C 42 22 36 21 26 14 C 20 10 16 15 18 24 C 19 29 17 34 15 41 C 12 51 13 64 19 74 C 26 84 37 88 50 88 C 63 88 74 84 81 74 C 87 64 88 51 85 41 C 83 34 81 29 82 24 C 84 15 80 10 74 14 C 64 21 58 22 50 22 Z".to_string(),
+            // Smooth ovoid owl body + two curved feather tufts
+            body_path: "M 50 22 C 71 22 85 36 85 55 C 85 75 70 88 50 88 C 30 88 15 75 15 55 C 15 36 29 22 50 22 Z M 19 36 C 16 25 18 12 24 12 C 30 12 37 19 42 29 L 30 39 Z M 58 29 C 63 19 70 12 76 12 C 82 12 84 25 81 36 L 70 39 Z".to_string(),
             eyes: BotSilhouetteEyes {
                 x: 50.0,
-                y: 50.0,
-                spacing: 24.0,
+                y: 52.0,
+                spacing: 23.0,
                 scale: 1.08,
             },
         },
         BotMascotSpecies::Robot => BotSilhouetteSpec {
             id: "mascot-robot".to_string(),
             name: "Robot".to_string(),
-            // Minimalist rounded squircle with a clean centered top nub
-            body_path: "M 50 13 C 44 13 41 16 41 21 L 41 23 L 31 23 C 20 23 14 29 14 40 L 14 68 C 14 79 20 85 31 85 L 69 85 C 80 85 86 79 86 68 L 86 40 C 86 29 80 23 69 23 L 59 23 L 59 21 C 59 16 56 13 50 13 Z".to_string(),
+            // Chunky rounded squircle body + centered cylindrical top antenna nub
+            body_path: "M 29 24 H 71 C 80 24 86 30 86 39 V 71 C 86 80 80 86 71 86 H 29 C 20 86 14 80 14 71 V 39 C 14 30 20 24 29 24 Z M 50 11 C 55 11 58 14 58 18 C 58 21 56 22 55 24 V 30 H 45 V 24 C 44 22 42 21 42 18 C 42 14 45 11 50 11 Z".to_string(),
             eyes: BotSilhouetteEyes {
                 x: 50.0,
-                y: 54.0,
+                y: 55.0,
                 spacing: 23.0,
                 scale: 1.04,
             },
@@ -209,8 +209,8 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             spec: BotSilhouetteSpec {
                 id: "preset-orb".to_string(),
                 name: "Orb".to_string(),
-                // Clean pure circle silhouette
-                body_path: "M 50 14 C 70 14 86 30 86 50 C 86 70 70 86 50 86 C 30 86 14 70 14 50 C 14 30 30 14 50 14 Z".to_string(),
+                // Exact circle silhouette (auto-revolves into a true 3D sphere)
+                body_path: "M 50 14 A 36 36 0 1 1 50 86 A 36 36 0 1 1 50 14 Z".to_string(),
                 eyes: BotSilhouetteEyes {
                     x: 50.0,
                     y: 50.0,
@@ -235,8 +235,8 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             spec: BotSilhouetteSpec {
                 id: "preset-capsule".to_string(),
                 name: "Capsule".to_string(),
-                // Plump horizontal pill / capsule
-                body_path: "M 36 24 L 64 24 C 78 24 89 35 89 50 C 89 65 78 76 64 76 L 36 76 C 22 76 11 65 11 50 C 11 35 22 24 36 24 Z".to_string(),
+                // Exact horizontal pill silhouette (auto-revolves around horizontal axis)
+                body_path: "M 37 24 H 63 A 26 26 0 0 1 63 76 H 37 A 26 26 0 0 1 37 24 Z".to_string(),
                 eyes: BotSilhouetteEyes {
                     x: 50.0,
                     y: 50.0,
@@ -261,13 +261,13 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             spec: BotSilhouetteSpec {
                 id: "preset-kitty".to_string(),
                 name: "Kitty".to_string(),
-                // Sitting cat with pointed ears, plush round cheeks & curled right tail
-                body_path: "M 46 22 C 41 22 37 22 34 22 C 29 16 24 10 20 11 C 16 12 15 20 16 29 C 11 36 10 46 15 54 C 18 58 21 60 23 61 C 20 68 19 77 22 83 C 25 87 33 88 46 88 C 59 88 66 87 69 83 C 78 82 86 76 88 66 C 89 59 86 54 82 55 C 78 56 78 61 78 66 C 77 70 74 72 71 72 C 71 67 70 63 69 61 C 71 60 74 58 77 54 C 82 46 81 36 76 29 C 77 20 76 12 72 11 C 68 10 63 16 58 22 C 55 22 51 22 46 22 Z".to_string(),
+                // 5-part sitting cat: symmetric plush head + left/right rounded ears + sitting torso + curved upright tail
+                body_path: "M 46 22 C 67 22 79 31 79 45 C 79 58 66 66 46 66 C 26 66 13 58 13 45 C 13 31 25 22 46 22 Z M 16 36 C 14 25 15 11 20 10 C 26 9 33 17 38 28 L 28 38 Z M 54 28 C 59 17 66 9 72 10 C 77 11 78 25 76 36 L 64 38 Z M 46 54 C 60 54 71 65 71 78 C 71 86 64 89 46 89 C 28 89 21 86 21 78 C 21 65 32 54 46 54 Z M 64 76 C 72 76 77 72 77 62 C 77 56 86 56 86 62 C 86 78 78 86 64 86 Z".to_string(),
                 eyes: BotSilhouetteEyes {
                     x: 46.0,
-                    y: 46.0,
-                    spacing: 19.0,
-                    scale: 1.02,
+                    y: 44.0,
+                    spacing: 18.0,
+                    scale: 1.06,
                 },
             },
             default_color: BotAvatarColor::Amber,
@@ -287,13 +287,13 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             spec: BotSilhouetteSpec {
                 id: "preset-puppy".to_string(),
                 name: "Puppy".to_string(),
-                // Sitting puppy with soft floppy ears & playful wagging right tail
-                body_path: "M 46 16 C 34 16 25 20 20 27 C 14 35 10 45 11 54 C 12 60 18 61 22 56 C 23 54 24 52 24 51 C 25 56 26 59 27 61 C 23 68 22 77 24 83 C 27 87 35 88 46 88 C 57 88 64 87 67 83 C 76 82 84 77 87 69 C 89 64 85 59 81 62 C 78 64 77 69 70 71 C 70 67 69 63 65 61 C 66 59 67 56 68 51 C 68 52 69 54 70 56 C 74 61 80 60 81 54 C 82 45 78 35 72 27 C 67 20 58 16 46 16 Z".to_string(),
+                // 5-part sitting puppy: symmetric head + floppy left/right ears + sitting torso + perky tail
+                body_path: "M 46 18 C 63 18 74 28 74 42 C 74 55 63 63 46 63 C 29 63 18 55 18 42 C 18 28 29 18 46 18 Z M 25 27 C 28 31 26 49 21 57 C 17 61 11 59 10 52 C 9 42 15 26 25 27 Z M 67 27 C 77 26 83 42 82 52 C 81 59 75 61 71 57 C 66 49 64 31 67 27 Z M 46 53 C 60 53 70 64 70 78 C 70 86 63 89 46 89 C 29 89 22 86 22 78 C 22 64 32 53 46 53 Z M 64 75 C 71 73 75 68 79 62 C 82 58 88 61 86 67 C 83 77 75 84 64 84 Z".to_string(),
                 eyes: BotSilhouetteEyes {
                     x: 46.0,
-                    y: 44.0,
-                    spacing: 19.0,
-                    scale: 1.02,
+                    y: 42.0,
+                    spacing: 18.0,
+                    scale: 1.04,
                 },
             },
             default_color: BotAvatarColor::Coral,
@@ -313,12 +313,12 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             spec: BotSilhouetteSpec {
                 id: "preset-cloud".to_string(),
                 name: "Cloud".to_string(),
-                // Billowing sculpted 3-puff cumulus cloud with plush grounded base
-                body_path: "M 26 81 L 74 81 C 85 81 91 73 91 63 C 91 53 84 46 76 45 C 76 37 71 31 64 31 C 61 21 53 16 44 18 C 34 19 27 28 26 39 C 16 41 9 50 9 62 C 9 73 16 81 26 81 Z".to_string(),
+                // 4-part billowing cumulus cloud: three round puffs + rounded pill base
+                body_path: "M 48 16 A 22 22 0 1 1 48 60 A 22 22 0 1 1 48 16 Z M 28 37 A 20 20 0 1 1 28 77 A 20 20 0 1 1 28 37 Z M 72 39 A 19 19 0 1 1 72 77 A 19 19 0 1 1 72 39 Z M 28 45 H 72 A 17 17 0 0 1 72 79 H 28 A 17 17 0 0 1 28 45 Z".to_string(),
                 eyes: BotSilhouetteEyes {
                     x: 50.0,
-                    y: 57.0,
-                    spacing: 22.0,
+                    y: 58.0,
+                    spacing: 21.0,
                     scale: 1.02,
                 },
             },
@@ -339,11 +339,11 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             spec: BotSilhouetteSpec {
                 id: "preset-sprout".to_string(),
                 name: "Sprout".to_string(),
-                // Plump seedling bulb crowned with two bold, arching twin sprout leaves
-                body_path: "M 46 30 C 44 20 35 12 24 14 C 18 15 19 23 27 27 C 33 30 39 31 43 32 C 26 36 16 47 16 62 C 16 78 30 88 50 88 C 70 88 84 78 84 62 C 84 47 74 36 57 32 C 61 31 67 30 73 27 C 81 23 82 15 76 14 C 65 12 56 20 54 30 C 52 30 48 30 46 30 Z".to_string(),
+                // 3-part seedling: symmetric plump bulb + two arching sprout leaves
+                body_path: "M 50 34 C 70 34 83 46 83 62 C 83 78 70 88 50 88 C 30 88 17 78 17 62 C 17 46 30 34 50 34 Z M 51 39 C 43 37 29 33 21 25 C 16 19 20 11 29 12 C 41 13 49 23 51 39 Z M 49 39 C 51 23 59 13 71 12 C 80 11 84 19 79 25 C 71 33 57 37 49 39 Z".to_string(),
                 eyes: BotSilhouetteEyes {
                     x: 50.0,
-                    y: 60.0,
+                    y: 61.0,
                     spacing: 21.0,
                     scale: 1.04,
                 },
@@ -391,11 +391,11 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             spec: BotSilhouetteSpec {
                 id: "preset-cube".to_string(),
                 name: "Cube".to_string(),
-                // Chunky retro buddy-bot cube with rounded top antenna & side ear-pods
-                body_path: "M 50 11 C 44 11 41 15 43 20 L 45 23 L 45 25 L 30 25 C 20 25 16 31 16 40 L 16 45 C 11 46 9 49 9 55 C 9 61 11 64 16 65 L 16 71 C 16 80 21 86 30 86 L 70 86 C 79 86 84 80 84 71 L 84 65 C 89 64 91 61 91 55 C 91 49 89 46 84 45 L 84 40 C 84 31 80 25 70 25 L 55 25 L 55 23 L 57 20 C 59 15 56 11 50 11 Z".to_string(),
+                // 4-part retro buddy-bot: beveled cube body + revolved top antenna + side ear-pods
+                body_path: "M 30 26 H 70 C 79 26 84 31 84 40 V 72 C 84 81 79 86 70 86 H 30 C 21 86 16 81 16 72 V 40 C 16 31 21 26 30 26 Z M 50 11 C 55 11 58 14 57 19 C 56 21 54 22 54 24 V 30 H 46 V 24 C 46 22 44 21 43 19 C 42 14 45 11 50 11 Z M 14 45 H 19 V 66 H 14 C 10 66 9 62 9 55.5 C 9 49 10 45 14 45 Z M 81 45 H 86 C 90 45 91 49 91 55.5 C 91 62 90 66 86 66 H 81 Z".to_string(),
                 eyes: BotSilhouetteEyes {
                     x: 50.0,
-                    y: 55.0,
+                    y: 56.0,
                     spacing: 21.5,
                     scale: 1.04,
                 },
@@ -547,13 +547,13 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             spec: BotSilhouetteSpec {
                 id: "preset-mug".to_string(),
                 name: "Mug".to_string(),
-                // Outer mug + handle (CW in screen Y-down), inner handle cutout (CCW) for a true 3D hole
-                body_path: "M 22 24 L 64 24 C 69 24 72 27 72 32 L 72 36 L 78 36 C 87 36 92 42 92 52 C 92 62 87 68 78 68 L 72 68 L 72 74 C 72 81 67 86 60 86 L 26 86 C 19 86 14 81 14 74 L 14 32 C 14 27 17 24 22 24 Z M 72 44 L 72 60 L 77 60 C 81 60 84 57 84 52 C 84 47 81 44 77 44 Z".to_string(),
+                // Symmetric ceramic cup cylinder (auto-revolves) + overlapping C-handle with CCW cutout hole
+                body_path: "M 20 22 H 66 C 70 22 72 25 72 30 V 74 C 72 82 66 86 58 86 H 28 C 20 86 14 82 14 74 V 30 C 14 25 16 22 20 22 Z M 67 34 H 78 C 88 34 93 41 93 52 C 93 63 88 70 78 70 H 67 Z M 73 42 V 62 H 78 C 82 62 85 58 85 52 C 85 46 82 42 78 42 Z".to_string(),
                 eyes: BotSilhouetteEyes {
                     x: 43.0,
-                    y: 55.0,
+                    y: 54.0,
                     spacing: 20.0,
-                    scale: 1.0,
+                    scale: 1.02,
                 },
             },
             default_color: BotAvatarColor::Teal,

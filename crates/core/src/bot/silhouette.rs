@@ -722,7 +722,7 @@ pub fn validate_silhouette(
                 pt[0], pt[1]
             ));
         } else {
-            let clearance = edge_distance(&polygons, pt[0], pt[1]);
+            let clearance = multi_subpath_eye_clearance(&polygons, pt[0], pt[1]);
             if clearance < required_clearance {
                 errors.push(format!(
                     "The {label} eye ({:.1}, {:.1}) is too close to the outline ({clearance:.1} < {required_clearance:.1}).",
@@ -747,4 +747,121 @@ pub fn validate_silhouette(
         bounds,
         net_area: net_area.abs(),
     })
+}
+
+fn single_poly_edge_distance(poly: &[Pt], x: f32, y: f32) -> f32 {
+    let n = poly.len();
+    if n < 2 {
+        return f32::INFINITY;
+    }
+    let mut best = f32::INFINITY;
+    for i in 0..n {
+        let d2 = seg_dist_sq(x, y, poly[i], poly[(i + 1) % n]);
+        if d2 < best {
+            best = d2;
+        }
+    }
+    best.sqrt()
+}
+
+/// Computes an eye's inward clearance to the outer silhouette boundary and any
+/// cutout holes without penalizing internal overlap seams between filled subpaths.
+fn multi_subpath_eye_clearance(polygons: &[Vec<Pt>], x: f32, y: f32) -> f32 {
+    if polygons.len() <= 1 {
+        return edge_distance(polygons, x, y);
+    }
+
+    let areas: Vec<f32> = polygons.iter().map(|p| signed_area(p)).collect();
+    let dominant_sign = areas
+        .iter()
+        .copied()
+        .max_by(|a, b| a.abs().total_cmp(&b.abs()))
+        .unwrap_or(1.0)
+        .signum();
+
+    let mut outlines: Vec<&[Pt]> = Vec::new();
+    let mut hole_candidates: Vec<&[Pt]> = Vec::new();
+    for (poly, &area) in polygons.iter().zip(areas.iter()) {
+        if area.abs() < 1e-3 {
+            continue;
+        }
+        if area.signum() == dominant_sign {
+            outlines.push(poly);
+        } else {
+            hole_candidates.push(poly);
+        }
+    }
+
+    let mut holes: Vec<&[Pt]> = Vec::new();
+    for cand in hole_candidates {
+        let probe = polygon_probe_point(cand);
+        let enclosed = outlines
+            .iter()
+            .any(|o| poly_winding(o, probe[0], probe[1]) != 0);
+        if enclosed {
+            holes.push(cand);
+        } else {
+            outlines.push(cand);
+        }
+    }
+
+    let mut best_outline = 0.0_f32;
+    let mut found_containing = false;
+    for outline in &outlines {
+        if poly_winding(outline, x, y) != 0 {
+            let d = single_poly_edge_distance(outline, x, y);
+            if !found_containing || d > best_outline {
+                best_outline = d;
+                found_containing = true;
+            }
+        }
+    }
+    if !found_containing {
+        return edge_distance(polygons, x, y);
+    }
+
+    let mut min_hole = f32::INFINITY;
+    for hole in &holes {
+        let d = single_poly_edge_distance(hole, x, y);
+        if d < min_hole {
+            min_hole = d;
+        }
+    }
+    best_outline.min(min_hole)
+}
+
+fn polygon_probe_point(poly: &[Pt]) -> Pt {
+    if poly.is_empty() {
+        return [0.0, 0.0];
+    }
+    let inv = 1.0 / poly.len() as f32;
+    let cx = poly.iter().map(|p| p[0]).sum::<f32>() * inv;
+    let cy = poly.iter().map(|p| p[1]).sum::<f32>() * inv;
+    if poly_winding(poly, cx, cy) != 0 {
+        return [cx, cy];
+    }
+    // Fallback: horizontal midpoint of the first crossing pair at bbox vertical center.
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for p in poly {
+        min_y = min_y.min(p[1]);
+        max_y = max_y.max(p[1]);
+    }
+    let my = (min_y + max_y) * 0.5;
+    let mut xs = Vec::new();
+    let n = poly.len();
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        if (a[1] <= my && b[1] > my) || (b[1] <= my && a[1] > my) {
+            let t = (my - a[1]) / (b[1] - a[1]);
+            xs.push(a[0] + t * (b[0] - a[0]));
+        }
+    }
+    xs.sort_by(|a, b| a.total_cmp(b));
+    if xs.len() >= 2 {
+        [(xs[0] + xs[1]) * 0.5, my]
+    } else {
+        poly[0]
+    }
 }

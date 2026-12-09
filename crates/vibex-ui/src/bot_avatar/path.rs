@@ -5,6 +5,8 @@
 //! `vibex_core::bot::silhouette` so the runtime can validate Bot-authored
 //! silhouettes without depending on `vibex-ui`.
 
+use std::collections::HashMap;
+
 pub use vibex_core::bot::silhouette::{
     Bounds2D, Pt, edge_distance, inside_distance, is_inside_nonzero, parse_svg_path_to_polygons,
     poly_winding, polygons_bounds, seg_dist_sq, signed_area,
@@ -48,7 +50,6 @@ fn push_coord(out: &mut String, v: f32) {
     let r = if r == 0.0 { 0.0 } else { r };
     use std::fmt::Write as _;
     let _ = write!(out, "{r:.2}");
-    // Trim trailing zeroes for compactness
     while out.ends_with('0') {
         out.pop();
     }
@@ -58,8 +59,9 @@ fn push_coord(out: &mut String, v: f32) {
 }
 
 /// Extracts closed level-set contour loops (`field(x, y) >= level`) from a
-/// regular 2D scalar grid using marching squares, followed by mild vertex
+/// regular 2D scalar grid using marching squares, followed by Ramer-Douglas-Peucker
 /// simplification for smooth, compact cross-section slices.
+#[allow(clippy::too_many_arguments)]
 pub fn extract_level_contours(
     field: &[f32],
     nx: usize,
@@ -166,15 +168,31 @@ pub fn extract_level_contours(
 
     stitch_segments(segments)
         .into_iter()
-        .map(|loop_pts| simplify_closed_loop(&loop_pts, 0.22))
+        .map(|loop_pts| simplify_closed_loop(&loop_pts, 0.24))
         .filter(|loop_pts| loop_pts.len() >= 3 && signed_area(loop_pts).abs() > 0.25)
         .collect()
+}
+
+#[inline]
+fn quant_key(p: Pt) -> (i32, i32) {
+    ((p[0] * 100.0).round() as i32, (p[1] * 100.0).round() as i32)
 }
 
 fn stitch_segments(segments: Vec<(Pt, Pt)>) -> Vec<Vec<Pt>> {
     if segments.is_empty() {
         return Vec::new();
     }
+
+    let mut adjacency: HashMap<(i32, i32), Vec<(usize, bool)>> =
+        HashMap::with_capacity(segments.len() * 2);
+    for (idx, &(a, b)) in segments.iter().enumerate() {
+        adjacency
+            .entry(quant_key(a))
+            .or_default()
+            .push((idx, false));
+        adjacency.entry(quant_key(b)).or_default().push((idx, true));
+    }
+
     let eps2 = 1e-3_f32;
     let mut used = vec![false; segments.len()];
     let mut loops = Vec::new();
@@ -195,18 +213,22 @@ fn stitch_segments(segments: Vec<(Pt, Pt)>) -> Vec<Vec<Pt>> {
                 break;
             }
 
+            let key = quant_key(tail);
             let mut best_next: Option<(usize, bool, f32)> = None;
-            for (i, &(sa, sb)) in segments.iter().enumerate() {
-                if used[i] {
-                    continue;
-                }
-                let d_a = dist_sq(tail, sa);
-                if d_a <= eps2 && best_next.is_none_or(|(_, _, bd)| d_a < bd) {
-                    best_next = Some((i, false, d_a));
-                }
-                let d_b = dist_sq(tail, sb);
-                if d_b <= eps2 && best_next.is_none_or(|(_, _, bd)| d_b < bd) {
-                    best_next = Some((i, true, d_b));
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if let Some(bucket) = adjacency.get(&(key.0 + dx, key.1 + dy)) {
+                        for &(i, from_b) in bucket {
+                            if used[i] {
+                                continue;
+                            }
+                            let ep = if from_b { segments[i].1 } else { segments[i].0 };
+                            let d = dist_sq(tail, ep);
+                            if d <= eps2 && best_next.is_none_or(|(_, _, bd)| d < bd) {
+                                best_next = Some((i, from_b, d));
+                            }
+                        }
+                    }
                 }
             }
 
@@ -238,21 +260,71 @@ fn dist_sq(a: Pt, b: Pt) -> f32 {
     dx * dx + dy * dy
 }
 
-/// Simplifies a closed polygon via collinearity + Douglas-Peucker pass.
+/// Simplifies a closed polygon via Ramer-Douglas-Peucker while preserving smooth
+/// silhouette curvature and sharp corners.
 pub fn simplify_closed_loop(pts: &[Pt], tolerance: f32) -> Vec<Pt> {
-    if pts.len() <= 4 {
+    let n = pts.len();
+    if n <= 6 {
         return pts.to_vec();
     }
-    let tol2 = tolerance * tolerance;
-    let mut out = Vec::with_capacity(pts.len());
-    let n = pts.len();
-    for i in 0..n {
-        let prev = pts[(i + n - 1) % n];
-        let curr = pts[i];
-        let next = pts[(i + 1) % n];
-        if seg_dist_sq(curr[0], curr[1], prev, next) > tol2 * 0.35 || out.is_empty() {
-            out.push(curr);
+
+    // Split the closed loop across the two farthest vertices so RDP has stable anchors.
+    let mut best_idx = 1_usize;
+    let mut best_d2 = -1.0_f32;
+    for (i, &p) in pts.iter().enumerate().skip(1) {
+        let d2 = dist_sq(pts[0], p);
+        if d2 > best_d2 {
+            best_d2 = d2;
+            best_idx = i;
         }
     }
+    if best_d2 < 1e-4 {
+        return pts.to_vec();
+    }
+
+    let tol2 = tolerance * tolerance;
+    let mut keep = vec![false; n];
+    keep[0] = true;
+    keep[best_idx] = true;
+
+    let mut half_a: Vec<usize> = (0..=best_idx).collect();
+    rdp_mark(pts, &half_a, tol2, &mut keep);
+    half_a.clear();
+
+    let mut half_b: Vec<usize> = (best_idx..n).collect();
+    half_b.push(0);
+    rdp_mark(pts, &half_b, tol2, &mut keep);
+
+    let out: Vec<Pt> = pts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &p)| keep[i].then_some(p))
+        .collect();
     if out.len() < 3 { pts.to_vec() } else { out }
+}
+
+fn rdp_mark(pts: &[Pt], indices: &[usize], tol2: f32, keep: &mut [bool]) {
+    let mut stack: Vec<(usize, usize)> = vec![(0, indices.len() - 1)];
+    while let Some((lo, hi)) = stack.pop() {
+        if hi <= lo + 1 {
+            continue;
+        }
+        let a = pts[indices[lo]];
+        let b = pts[indices[hi]];
+        let mut max_d2 = -1.0_f32;
+        let mut max_pos = lo;
+        for pos in (lo + 1)..hi {
+            let p = pts[indices[pos]];
+            let d2 = seg_dist_sq(p[0], p[1], a, b);
+            if d2 > max_d2 {
+                max_d2 = d2;
+                max_pos = pos;
+            }
+        }
+        if max_d2 > tol2 {
+            keep[indices[max_pos]] = true;
+            stack.push((lo, max_pos));
+            stack.push((max_pos, hi));
+        }
+    }
 }
