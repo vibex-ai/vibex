@@ -4596,12 +4596,7 @@ mod tests {
     ) -> (Entity<TerminalSurface>, VisualTestContext) {
         cx.update(gpui_component::init);
         cx.update(bind_terminal_keys);
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| TerminalSurface::new(false, window, cx))
-            })
-            .expect("terminal test window should open")
-        });
+        let window = cx.add_window(|window, cx| TerminalSurface::new(false, window, cx));
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         let surface = window
             .root(&mut cx)
@@ -4984,12 +4979,7 @@ mod tests {
     fn a_stale_resize_response_is_reconciled_with_the_visible_grid(cx: &mut TestAppContext) {
         cx.update(gpui_component::init);
         cx.update(bind_terminal_keys);
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| TerminalSurface::new(false, window, cx))
-            })
-            .expect("terminal test window should open")
-        });
+        let window = cx.add_window(|window, cx| TerminalSurface::new(false, window, cx));
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         let surface = window
             .root(&mut cx)
@@ -5328,12 +5318,7 @@ mod tests {
     fn native_input_handler_routes_text_keys_and_ime(cx: &mut TestAppContext) {
         cx.update(gpui_component::init);
         cx.update(bind_terminal_keys);
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| TerminalSurface::new(false, window, cx))
-            })
-            .expect("terminal test window should open")
-        });
+        let window = cx.add_window(|window, cx| TerminalSurface::new(false, window, cx));
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         let surface = window
             .root(&mut cx)

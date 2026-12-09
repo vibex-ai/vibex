@@ -290,24 +290,30 @@ pub fn build_user_message_document(
                 text: String::new(),
             });
         }
-        blocks.push(Block::Paragraph { content });
+        blocks.push(Block::Paragraph {
+            content,
+            align: Default::default(),
+        });
     }
     Document::new(blocks)
 }
 
 fn transform_block(block: Block, known: &[KnownInlineEntity], streaming: bool) -> Block {
     match block {
-        Block::Paragraph { content } => Block::Paragraph {
+        Block::Paragraph { content, align } => Block::Paragraph {
             content: transform_inlines(content, known, streaming),
+            align,
         },
         Block::Heading {
             level,
             content,
             anchor,
+            align,
         } => Block::Heading {
             level,
             content: transform_inlines(content, known, streaming),
             anchor,
+            align,
         },
         Block::Blockquote { children, alert } => Block::Blockquote {
             children: children

@@ -4102,13 +4102,8 @@ mod tests {
     /// Opens a bare surface for the entity-level tests.
     fn test_surface(cx: &mut gpui::TestAppContext) -> (Entity<BrowserSurface>, VisualTestContext) {
         cx.update(gpui_component::init);
-        let window = cx
-            .update(|cx| {
-                cx.open_window(Default::default(), |window, cx| {
-                    cx.new(|cx| BrowserSurface::new("browser:test".to_string(), window, cx))
-                })
-            })
-            .expect("the browser test window should open");
+        let window =
+            cx.add_window(|window, cx| BrowserSurface::new("browser:test".to_string(), window, cx));
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         let surface = window
             .root(&mut cx)
@@ -4742,15 +4737,10 @@ mod tests {
         let transport = Arc::new(RecordingTransport::default());
         let moves = transport.history_moves.clone();
         let transport: Arc<dyn BrowserTransport> = transport;
-        let window = cx.update(|cx: &mut App| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| {
-                    let mut surface = BrowserSurface::new("probe".to_string(), window, cx);
-                    surface.attach(transport, BrowserSessionId::new(), BrowserTabId::new(), cx);
-                    surface
-                })
-            })
-            .expect("surface window")
+        let window = cx.add_window(|window, cx| {
+            let mut surface = BrowserSurface::new("probe".to_string(), window, cx);
+            surface.attach(transport, BrowserSessionId::new(), BrowserTabId::new(), cx);
+            surface
         });
         let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
         let surface = window.root(&mut cx).expect("surface");
@@ -5111,16 +5101,11 @@ mod tests {
         });
         let calls = transport.subscribe_calls.clone();
         let transport: Arc<dyn BrowserTransport> = transport;
-        let window = cx.update(|cx: &mut App| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| {
-                    let mut surface = BrowserSurface::new("probe".to_string(), window, cx);
-                    surface.attach(transport, BrowserSessionId::new(), BrowserTabId::new(), cx);
-                    surface.set_active(true, cx);
-                    surface
-                })
-            })
-            .expect("surface window")
+        let window = cx.add_window(|window, cx| {
+            let mut surface = BrowserSurface::new("probe".to_string(), window, cx);
+            surface.attach(transport, BrowserSessionId::new(), BrowserTabId::new(), cx);
+            surface.set_active(true, cx);
+            surface
         });
         let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
         let surface = window.root(&mut cx).expect("surface");
@@ -5182,16 +5167,11 @@ mod tests {
         let calls = transport.find_calls.clone();
         let clears = transport.find_clears.clone();
         let transport: Arc<dyn BrowserTransport> = transport;
-        let window = cx.update(|cx: &mut App| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| {
-                    let mut surface = BrowserSurface::new("probe".to_string(), window, cx);
-                    surface.attach(transport, BrowserSessionId::new(), BrowserTabId::new(), cx);
-                    surface.set_active(true, cx);
-                    surface
-                })
-            })
-            .expect("surface window")
+        let window = cx.add_window(|window, cx| {
+            let mut surface = BrowserSurface::new("probe".to_string(), window, cx);
+            surface.attach(transport, BrowserSessionId::new(), BrowserTabId::new(), cx);
+            surface.set_active(true, cx);
+            surface
         });
         let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
         let surface = window.root(&mut cx).expect("surface");
@@ -5252,16 +5232,11 @@ mod tests {
         let calls = transport.find_calls.clone();
         let clears = transport.find_clears.clone();
         let transport: Arc<dyn BrowserTransport> = transport;
-        let window = cx.update(|cx: &mut App| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| {
-                    let mut surface = BrowserSurface::new("probe".to_string(), window, cx);
-                    surface.attach(transport, BrowserSessionId::new(), BrowserTabId::new(), cx);
-                    surface.set_active(true, cx);
-                    surface
-                })
-            })
-            .expect("surface window")
+        let window = cx.add_window(|window, cx| {
+            let mut surface = BrowserSurface::new("probe".to_string(), window, cx);
+            surface.attach(transport, BrowserSessionId::new(), BrowserTabId::new(), cx);
+            surface.set_active(true, cx);
+            surface
         });
         let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
         let surface = window.root(&mut cx).expect("surface");
@@ -5308,16 +5283,11 @@ mod tests {
         let qualities = transport.subscribe_qualities.clone();
         let calls = transport.subscribe_calls.clone();
         let transport: Arc<dyn BrowserTransport> = transport;
-        let window = cx.update(|cx: &mut App| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| {
-                    let mut surface = BrowserSurface::new("probe".to_string(), window, cx);
-                    surface.attach(transport, BrowserSessionId::new(), BrowserTabId::new(), cx);
-                    surface.set_active(true, cx);
-                    surface
-                })
-            })
-            .expect("surface window")
+        let window = cx.add_window(|window, cx| {
+            let mut surface = BrowserSurface::new("probe".to_string(), window, cx);
+            surface.attach(transport, BrowserSessionId::new(), BrowserTabId::new(), cx);
+            surface.set_active(true, cx);
+            surface
         });
         let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
         let surface = window.root(&mut cx).expect("surface");
@@ -5439,12 +5409,8 @@ mod tests {
             snapshot: snapshot.clone(),
             ..Default::default()
         });
-        let window = cx.update(|cx: &mut App| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| BrowserSurface::new(tab_id.as_str().to_string(), window, cx))
-            })
-            .expect("surface window")
-        });
+        let window = cx
+            .add_window(|window, cx| BrowserSurface::new(tab_id.as_str().to_string(), window, cx));
         let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
         let surface = window.root(&mut cx).expect("surface");
         surface.update(&mut cx, |surface, cx| {
@@ -5487,12 +5453,8 @@ mod tests {
             snapshot: snapshot.clone(),
             ..Default::default()
         });
-        let window = cx.update(|cx: &mut App| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| BrowserSurface::new(tab_id.as_str().to_string(), window, cx))
-            })
-            .expect("surface window")
-        });
+        let window = cx
+            .add_window(|window, cx| BrowserSurface::new(tab_id.as_str().to_string(), window, cx));
         let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
         let surface = window.root(&mut cx).expect("surface");
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -5555,12 +5517,8 @@ mod tests {
             snapshot: snapshot.clone(),
             ..Default::default()
         });
-        let window = cx.update(|cx: &mut App| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| BrowserSurface::new(tab_id.as_str().to_string(), window, cx))
-            })
-            .expect("surface window")
-        });
+        let window = cx
+            .add_window(|window, cx| BrowserSurface::new(tab_id.as_str().to_string(), window, cx));
         let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
         let surface = window.root(&mut cx).expect("surface");
         let seen = Arc::new(std::sync::Mutex::new(0usize));
@@ -5656,16 +5614,10 @@ mod tests {
             ledger: ledger.clone(),
             ..Default::default()
         });
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| {
-                    let mut surface =
-                        BrowserSurface::new("browser_tab_probe".to_string(), window, cx);
-                    surface.attach(transport, BrowserSessionId::new(), BrowserTabId::new(), cx);
-                    surface
-                })
-            })
-            .expect("browser probe window")
+        let window = cx.add_window(|window, cx| {
+            let mut surface = BrowserSurface::new("browser_tab_probe".to_string(), window, cx);
+            surface.attach(transport, BrowserSessionId::new(), BrowserTabId::new(), cx);
+            surface
         });
         let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
         let surface = window.root(&mut cx).expect("surface");
@@ -5695,16 +5647,10 @@ mod tests {
             snapshot: Arc::new(std::sync::Mutex::new(Some(snapshot))),
             ..Default::default()
         });
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| {
-                    let mut surface =
-                        BrowserSurface::new("browser_tab_probe".to_string(), window, cx);
-                    surface.attach(transport, BrowserSessionId::new(), BrowserTabId::new(), cx);
-                    surface
-                })
-            })
-            .expect("browser probe window")
+        let window = cx.add_window(|window, cx| {
+            let mut surface = BrowserSurface::new("browser_tab_probe".to_string(), window, cx);
+            surface.attach(transport, BrowserSessionId::new(), BrowserTabId::new(), cx);
+            surface
         });
         let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
         let surface = window.root(&mut cx).expect("surface");
@@ -5743,17 +5689,11 @@ mod tests {
             inputs: inputs.clone(),
             ..Default::default()
         });
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| {
-                    let mut surface =
-                        BrowserSurface::new("browser_tab_probe".to_string(), window, cx);
-                    surface.attach(transport, BrowserSessionId::new(), BrowserTabId::new(), cx);
-                    surface.set_active(true, cx);
-                    surface
-                })
-            })
-            .expect("browser probe window")
+        let window = cx.add_window(|window, cx| {
+            let mut surface = BrowserSurface::new("browser_tab_probe".to_string(), window, cx);
+            surface.attach(transport, BrowserSessionId::new(), BrowserTabId::new(), cx);
+            surface.set_active(true, cx);
+            surface
         });
         let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
         let surface = window.root(&mut cx).expect("surface");
@@ -5806,16 +5746,10 @@ mod tests {
             ))),
             ..Default::default()
         });
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| {
-                    let mut surface =
-                        BrowserSurface::new("browser_tab_probe".to_string(), window, cx);
-                    surface.attach(transport, BrowserSessionId::new(), BrowserTabId::new(), cx);
-                    surface
-                })
-            })
-            .expect("browser probe window")
+        let window = cx.add_window(|window, cx| {
+            let mut surface = BrowserSurface::new("browser_tab_probe".to_string(), window, cx);
+            surface.attach(transport, BrowserSessionId::new(), BrowserTabId::new(), cx);
+            surface
         });
         let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
         let surface = window.root(&mut cx).expect("surface");
@@ -5840,17 +5774,11 @@ mod tests {
             inputs: inputs.clone(),
             ..Default::default()
         });
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| {
-                    let mut surface =
-                        BrowserSurface::new("browser_tab_probe".to_string(), window, cx);
-                    surface.attach(transport, BrowserSessionId::new(), BrowserTabId::new(), cx);
-                    surface.set_active(true, cx);
-                    surface
-                })
-            })
-            .expect("browser probe window")
+        let window = cx.add_window(|window, cx| {
+            let mut surface = BrowserSurface::new("browser_tab_probe".to_string(), window, cx);
+            surface.attach(transport, BrowserSessionId::new(), BrowserTabId::new(), cx);
+            surface.set_active(true, cx);
+            surface
         });
         let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
         let surface = window.root(&mut cx).expect("surface");
@@ -5995,18 +5923,12 @@ mod tests {
             )
         };
 
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| {
-                    let mut surface =
-                        BrowserSurface::new("browser_tab_offscreen".to_string(), window, cx);
-                    surface.set_embedded_chrome_hidden(true, cx);
-                    surface.set_orphan_textures(orphans.clone());
-                    surface.active = true;
-                    surface
-                })
-            })
-            .expect("offscreen browser window")
+        let window = cx.add_window(|window, cx| {
+            let mut surface = BrowserSurface::new("browser_tab_offscreen".to_string(), window, cx);
+            surface.set_embedded_chrome_hidden(true, cx);
+            surface.set_orphan_textures(orphans.clone());
+            surface.active = true;
+            surface
         });
         let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
         let surface = window.root(&mut cx).expect("surface");

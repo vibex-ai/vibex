@@ -2767,6 +2767,7 @@ fn timeline_view(
     let last_auto_older_snapshot: AutoOlderSnapshot = Rc::new(RefCell::new(None));
     let auto_older_gen: Rc<Cell<u64>> = Rc::new(Cell::new(0));
     {
+        let component_owner = Owner::current();
         let on_load_older = on_load_older.clone();
         let last_scroll_unscrollable = last_scroll_unscrollable.clone();
         let last_auto_older_snapshot = last_auto_older_snapshot.clone();
@@ -2838,7 +2839,11 @@ fn timeline_view(
                     return;
                 }
                 *last_auto_older_snapshot.borrow_mut() = Some(snapshot);
-                on_load_older();
+                // Run the host callback under the component's owner rather than
+                // this effect's ephemeral run owner: `on_load_older` sets
+                // `loading_older`, which re-runs and disposes the effect run
+                // and would otherwise cancel tasks spawned inside the callback.
+                component_owner.run(|| on_load_older());
             });
         });
     }
@@ -2978,7 +2983,7 @@ fn timeline_view(
                             .flex_1()
                             .min_h(px(0.0))
                             .child(
-                                virtual_list(
+                                list(
                                     move || {
                                         visible.with(Vec::len) + usize::from(show_older_row.get())
                                     },
@@ -3526,7 +3531,7 @@ fn inline_token_activator(
                 } else {
                     token.label.clone()
                 };
-                drop(set_clipboard(value));
+                drop(set_clipboard_text(value));
             }
         }
     })
@@ -4678,7 +4683,7 @@ fn copy_message(body: Memo<String>) -> ButtonElement {
             crate::motion::tick();
             // 0.7 answers whether the clipboard took it; this row has no use
             // for the answer, so the future is dropped explicitly.
-            drop(set_clipboard(body.get_untracked()));
+            drop(set_clipboard_text(body.get_untracked()));
         },
     )
     .disabled(move || body.with(String::is_empty))
@@ -4691,7 +4696,8 @@ fn share_message(body: Memo<String>) -> ButtonElement {
         move || {
             let text = body.get_untracked();
             spawn(async move {
-                let _ = share(nsh_core::share::ShareRequest::new().text(text)).await;
+                let _ =
+                    nsh_extra::share::show(nsh_extra::share::ShareRequest::new().text(text)).await;
             });
         },
     )
@@ -5086,7 +5092,7 @@ fn activity_details_view(
                                     copy::text("Copy detail", "复制详情", "複製詳細資料"),
                                     move || {
                                         crate::motion::tick();
-                                        drop(set_clipboard(detail.copy.clone()));
+                                        drop(set_clipboard_text(detail.copy.clone()));
                                     },
                                 )
                                 .accessibility_label(label),

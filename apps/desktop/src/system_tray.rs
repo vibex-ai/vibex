@@ -36,12 +36,16 @@ struct TrayMenuItems {
     quit: MenuItem,
 }
 
+type PendingTrayAction = Box<dyn FnOnce(&Entity<VibexWorkbench>, &mut Window, &mut App)>;
+
 pub(crate) struct SystemTray {
     _tray_icon: TrayIcon,
     items: TrayMenuItems,
     workbench: Entity<VibexWorkbench>,
     application_id: String,
     visible_window: Option<AnyWindowHandle>,
+    restoring: bool,
+    pending_actions: Vec<PendingTrayAction>,
     last_window_bounds: WindowBounds,
     locale: ResolvedLocale,
     quitting: bool,
@@ -100,6 +104,8 @@ impl SystemTray {
             workbench,
             application_id,
             visible_window: Some(window.window_handle()),
+            restoring: false,
+            pending_actions: Vec::new(),
             last_window_bounds: window.window_bounds(),
             locale,
             quitting: false,
@@ -155,6 +161,9 @@ impl SystemTray {
             return;
         }
         self.visible_window = None;
+        if self.restoring {
+            return;
+        }
 
         let workbench = self.workbench.clone();
         let visible_options =
@@ -165,16 +174,37 @@ impl SystemTray {
                     return;
                 }
             };
-        let visible_window = match cx.open_window(visible_options, move |window, cx| {
+        self.restoring = true;
+        let open_window = cx.open_window(visible_options, move |window, cx| {
             window.on_window_should_close(cx, handle_window_close);
             cx.new(|cx| Root::new(workbench, window, cx))
-        }) {
+        });
+        cx.spawn(async move |cx| {
+            let result = open_window.await;
+            cx.update(|cx| {
+                if cx.has_global::<SystemTray>() {
+                    cx.update_global::<SystemTray, _>(|tray, cx| tray.finish_restore(result, cx));
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn finish_restore(&mut self, result: anyhow::Result<gpui::WindowHandle<Root>>, cx: &mut App) {
+        self.restoring = false;
+        let pending_actions = std::mem::take(&mut self.pending_actions);
+        let visible_window = match result {
             Ok(window) => window,
             Err(error) => {
                 eprintln!("failed to restore Vibex from the system tray: {error}");
                 return;
             }
         };
+
+        if self.quitting {
+            let _ = visible_window.update(cx, |_, window, _| window.remove_window());
+            return;
+        }
 
         let visible_window: AnyWindowHandle = visible_window.into();
         self.visible_window = Some(visible_window);
@@ -188,19 +218,25 @@ impl SystemTray {
             return;
         }
         cx.activate(true);
+
+        for action in pending_actions {
+            let workbench = self.workbench.clone();
+            let _ = visible_window.update(cx, move |_, window, cx| action(&workbench, window, cx));
+        }
     }
 
     fn with_visible_window(
         &mut self,
         cx: &mut App,
-        action: impl FnOnce(&Entity<VibexWorkbench>, &mut Window, &mut App),
+        action: impl FnOnce(&Entity<VibexWorkbench>, &mut Window, &mut App) + 'static,
     ) {
         self.restore(cx);
-        let Some(window_handle) = self.visible_window else {
-            return;
-        };
-        let workbench = self.workbench.clone();
-        let _ = window_handle.update(cx, move |_, window, cx| action(&workbench, window, cx));
+        if let Some(window_handle) = self.visible_window {
+            let workbench = self.workbench.clone();
+            let _ = window_handle.update(cx, move |_, window, cx| action(&workbench, window, cx));
+        } else if self.restoring {
+            self.pending_actions.push(Box::new(action));
+        }
     }
 
     /// Brings the window forward because a second launch asked for it.
@@ -217,19 +253,12 @@ impl SystemTray {
     /// `VibexWorkbench::notify_for_timeline_events`), so a click lands the user
     /// on the agent that raised the notification.
     fn focus_session_from_notification(&mut self, session_id: &str, cx: &mut App) {
-        self.restore(cx);
-        let Some(window_handle) = self.visible_window else {
-            return;
-        };
-        let workbench = self.workbench.clone();
         let session_id = session_id.to_string();
-        if let Err(error) = window_handle.update(cx, move |_, _window, cx| {
+        self.with_visible_window(cx, move |workbench, _window, cx| {
             workbench.update(cx, |workbench, cx| {
                 workbench.focus_session_from_notification(&session_id, cx);
             });
-        }) {
-            eprintln!("failed to focus the session for a system notification: {error}");
-        }
+        });
     }
 
     fn handle_menu_event(&mut self, event: MenuEvent, cx: &mut App) {
@@ -253,6 +282,7 @@ impl SystemTray {
             }),
             QUIT_ID => {
                 self.quitting = true;
+                self.pending_actions.clear();
                 cx.quit();
             }
             _ => {}
@@ -607,10 +637,7 @@ mod tests {
 
     #[gpui::test]
     fn stale_visible_window_handle_does_not_block_restore(cx: &mut gpui::TestAppContext) {
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |_, cx| cx.new(|_| TrayWindowProbe))
-                .expect("tray window probe should open")
-        });
+        let window = cx.add_window(|_, _| TrayWindowProbe);
         let handle: AnyWindowHandle = window.into();
 
         cx.update(|cx| {
@@ -623,24 +650,26 @@ mod tests {
     }
 
     #[gpui::test]
-    fn retained_workbench_entity_can_be_rehosted_after_its_window_closes(
+    async fn retained_workbench_entity_can_be_rehosted_after_its_window_closes(
         cx: &mut gpui::TestAppContext,
     ) {
         let workbench = cx.update(|cx| cx.new(|_| TrayWindowProbe));
-        let first_window = cx.update(|cx| {
-            cx.open_window(Default::default(), |_, _| workbench.clone())
-                .expect("first tray window probe should open")
-        });
+        let first_workbench = workbench.clone();
+        let first_window = cx
+            .update(|cx| cx.open_window(Default::default(), move |_, _| first_workbench))
+            .await
+            .expect("first tray window probe should open");
         cx.update(|cx| {
             first_window
                 .update(cx, |_, window, _| window.remove_window())
                 .expect("first tray window probe should close");
         });
 
-        let restored_window = cx.update(|cx| {
-            cx.open_window(Default::default(), |_, _| workbench.clone())
-                .expect("restored tray window probe should open")
-        });
+        let restored_workbench = workbench.clone();
+        let restored_window = cx
+            .update(|cx| cx.open_window(Default::default(), move |_, _| restored_workbench))
+            .await
+            .expect("restored tray window probe should open");
 
         assert_eq!(
             restored_window

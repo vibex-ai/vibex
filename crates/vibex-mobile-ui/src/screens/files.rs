@@ -328,7 +328,7 @@ fn file_browser(
                 .style_when(has_query, |style| style.hidden())
                 .child({
                     let open = host.on_open_file.clone();
-                    virtual_list(
+                    list(
                         move || entries.with(Vec::len),
                         move |at: Position| {
                             let entry = computed(move || {

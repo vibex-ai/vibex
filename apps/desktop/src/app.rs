@@ -13385,9 +13385,13 @@ pub struct VibexWorkbench {
     /// The open computer-use panel window, so a mode change can replace it
     /// rather than stack a second panel beside the first.
     computer_panel_window: Option<AnyWindowHandle>,
+    /// In-flight async window creation for the computer-use panel.
+    computer_panel_open_task: Option<Task<()>>,
     /// The live phone preview window, when one is on screen. A panel owns the
     /// only reason to stream, so this handle is also the stream's lifetime.
     phone_panel_window: Option<AnyWindowHandle>,
+    /// In-flight async window creation for the phone preview panel.
+    phone_panel_open_task: Option<Task<()>>,
     phone_panel_device_id: Option<String>,
     /// The shell the open panel is actually in.
     ///
@@ -13688,6 +13692,8 @@ pub struct VibexWorkbench {
     /// the workbench. `None` means the panel is hosted inline, and the two are
     /// mutually exclusive so the workbench never draws a second panel.
     preview_window: Option<AnyWindowHandle>,
+    /// In-flight async window creation for a detached preview window.
+    preview_window_open_task: Option<Task<()>>,
     /// The detached window the workbench is closing right now, if any.
     ///
     /// The window-closed observer runs from inside the window teardown, which
@@ -15862,7 +15868,9 @@ impl VibexWorkbench {
             computer_status: None,
             computer_driver_task: None,
             computer_panel_window: None,
+            computer_panel_open_task: None,
             phone_panel_window: None,
+            phone_panel_open_task: None,
             phone_panel_device_id: None,
             computer_panel_open_mode: None,
             phone_panel_open_mode: None,
@@ -16009,6 +16017,7 @@ impl VibexWorkbench {
             preview_fullscreen_active: false,
             preview_fullscreen_sweep: false,
             preview_window: None,
+            preview_window_open_task: None,
             preview_window_closing,
             _preview_window_closed_subscription: Some(preview_window_closed_subscription),
             window_handle,
@@ -16647,7 +16656,10 @@ impl VibexWorkbench {
             // A shell change is a replacement, so the old window is dropped
             // before the new one opens.
             let _ = handle.update(cx, |_, window, _| window.remove_window());
+        } else if !replace_open && self.computer_panel_open_task.is_some() {
+            return;
         }
+        self.computer_panel_open_task = None;
         // The floating shell is a minimalist, frameless Picture-in-Picture
         // window showing only the live desktop; the window shell is a full
         // interactive virtual-desktop window.
@@ -16700,7 +16712,7 @@ impl VibexWorkbench {
         let appearance = self.ui_state.appearance.clone();
         let backdrop = self.backdrop();
         let workbench = cx.weak_entity();
-        let opened = cx.open_window(options, move |window, cx| {
+        let open_window = cx.open_window(options, move |window, cx| {
             // A second window has to carry the same appearance the workbench
             // last applied, or it would repaint every other window's palette.
             theme::apply_appearance(&appearance, backdrop, Some(window), cx);
@@ -16731,6 +16743,7 @@ impl VibexWorkbench {
                         }
                         crate::computer_surface::ComputerSurfaceEvent::Closed => {
                             let _ = workbench.update(cx, |workbench, cx| {
+                                workbench.computer_panel_open_task = None;
                                 if let Some(handle) = workbench.computer_panel_window.take() {
                                     let _ =
                                         handle.update(cx, |_, window, _| window.remove_window());
@@ -16745,28 +16758,36 @@ impl VibexWorkbench {
             .detach();
             cx.new(|cx| gpui_component::Root::new(surface, window, cx))
         });
-        match opened {
-            Ok(handle) => {
-                self.computer_panel_window = Some(handle.into());
-                self.computer_panel_open_mode = Some(mode);
-            }
-            Err(error) => {
-                // The old window is gone and no new one replaced it, so the
-                // recorded shell must not claim a panel is on screen.
-                self.computer_panel_open_mode = None;
-                let message = format!("failed to open the computer-use panel: {error}");
-                eprintln!("{message}");
-                if let Some(handle) = self.window_handle {
-                    let _ = handle.update(cx, |_, window, cx| {
-                        hint_layer::push(
-                            window,
-                            hint_notification(NotificationType::Error, message.clone()),
-                            cx,
-                        );
-                    });
+        self.computer_panel_open_task = Some(cx.spawn(async move |this, cx| {
+            let opened = open_window.await;
+            let _ = this.update(cx, |this, cx| {
+                this.computer_panel_open_task = None;
+                match opened {
+                    Ok(handle) => {
+                        this.computer_panel_window = Some(handle.into());
+                        this.computer_panel_open_mode = Some(mode);
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        // The old window is gone and no new one replaced it, so the
+                        // recorded shell must not claim a panel is on screen.
+                        this.computer_panel_open_mode = None;
+                        let message = format!("failed to open the computer-use panel: {error}");
+                        eprintln!("{message}");
+                        if let Some(handle) = this.window_handle {
+                            let _ = handle.update(cx, |_, window, cx| {
+                                hint_layer::push(
+                                    window,
+                                    hint_notification(NotificationType::Error, message.clone()),
+                                    cx,
+                                );
+                            });
+                        }
+                        cx.notify();
+                    }
                 }
-            }
-        }
+            });
+        }));
     }
 
     /// A panel window this workbench owns was closed by its titlebar button.
@@ -16916,7 +16937,8 @@ impl VibexWorkbench {
         let workbench = cx.weak_entity();
         let device_for_panel = device_id.clone();
         let device_for_events = device_id.clone();
-        let opened = cx.open_window(options, move |window, cx| {
+        self.phone_panel_open_task = None;
+        let open_window = cx.open_window(options, move |window, cx| {
             theme::apply_appearance(&appearance, backdrop, Some(window), cx);
             let surface = cx.new(|cx| {
                 crate::phone_surface::PhoneSurface::new_in(
@@ -16937,6 +16959,7 @@ impl VibexWorkbench {
                     match event {
                         crate::phone_surface::PhoneSurfaceEvent::Closed => {
                             let _ = workbench.update(cx, |workbench, cx| {
+                                workbench.phone_panel_open_task = None;
                                 if let Some(handle) = workbench.phone_panel_window.take() {
                                     let _ =
                                         handle.update(cx, |_, window, _| window.remove_window());
@@ -16961,17 +16984,24 @@ impl VibexWorkbench {
             .detach();
             cx.new(|cx| gpui_component::Root::new(surface, window, cx))
         });
-        match opened {
-            Ok(handle) => {
-                self.phone_panel_window = Some(handle.into());
-                self.phone_panel_device_id = Some(device_id);
-                self.phone_panel_open_mode = Some(mode);
-            }
-            Err(error) => {
-                self.phone_panel_open_mode = None;
-                let _ = error;
-            }
-        }
+        self.phone_panel_open_task = Some(cx.spawn(async move |this, cx| {
+            let opened = open_window.await;
+            let _ = this.update(cx, |this, cx| {
+                this.phone_panel_open_task = None;
+                match opened {
+                    Ok(handle) => {
+                        this.phone_panel_window = Some(handle.into());
+                        this.phone_panel_device_id = Some(device_id);
+                        this.phone_panel_open_mode = Some(mode);
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        this.phone_panel_open_mode = None;
+                        let _ = error;
+                    }
+                }
+            });
+        }));
     }
 
     fn begin_runtime_start(&mut self, cx: &mut Context<Self>) {
@@ -24607,6 +24637,8 @@ impl VibexWorkbench {
         self.computer_runtime = None;
         self.computer_tokio = None;
         self.session_active_controls.clear();
+        self.computer_panel_open_task = None;
+        self.phone_panel_open_task = None;
         if let Some(handle) = self.computer_panel_window.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
@@ -47570,6 +47602,9 @@ impl VibexWorkbench {
             });
             return;
         }
+        if self.preview_window_open_task.is_some() {
+            return;
+        }
         // The panel is what travels, so make sure it is open before the move.
         self.show_code_preview_inline(cx);
         self.code_workbench
@@ -47599,42 +47634,49 @@ impl VibexWorkbench {
         // same backdrop the workbench last did: a window that decided
         // differently would repaint every other window with its own choice.
         let backdrop = self.backdrop();
-        let opened = cx.open_window(options, move |window, cx| {
+        let open_window = cx.open_window(options, move |window, cx| {
             theme::apply_appearance(&appearance, backdrop, Some(window), cx);
             let host = cx.new(|cx| PreviewWindowHost::new(code_workbench, window, cx));
             cx.new(|cx| Root::new(host, window, cx))
         });
-        let handle = match opened {
-            Ok(handle) => handle,
-            Err(error) => {
-                // Nothing moved, so the panel stays exactly where it was.
-                self.code_workbench.update(cx, |workbench, cx| {
-                    workbench.set_preview_detached(false, cx)
-                });
-                let message = format!("failed to open the preview window: {error}");
-                eprintln!("{message}");
-                let _ = origin_window.update(cx, |_, window, cx| {
-                    hint_layer::push(
-                        window,
-                        hint_notification(NotificationType::Error, message.clone()),
-                        cx,
-                    );
-                });
+        self.preview_window_open_task = Some(cx.spawn(async move |this, cx| {
+            let opened = open_window.await;
+            let _ = this.update(cx, |this, cx| {
+                this.preview_window_open_task = None;
+                let handle = match opened {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        // Nothing moved, so the panel stays exactly where it was.
+                        this.code_workbench.update(cx, |workbench, cx| {
+                            workbench.set_preview_detached(false, cx)
+                        });
+                        let message = format!("failed to open the preview window: {error}");
+                        eprintln!("{message}");
+                        let _ = origin_window.update(cx, |_, window, cx| {
+                            hint_layer::push(
+                                window,
+                                hint_notification(NotificationType::Error, message.clone()),
+                                cx,
+                            );
+                        });
+                        cx.notify();
+                        return;
+                    }
+                };
+                let handle: AnyWindowHandle = handle.into();
+                this.preview_window = Some(handle);
+                this.code_workbench
+                    .update(cx, |workbench, cx| workbench.set_preview_detached(true, cx));
                 cx.notify();
-                return;
-            }
-        };
-        let handle: AnyWindowHandle = handle.into();
-        self.preview_window = Some(handle);
-        self.code_workbench
-            .update(cx, |workbench, cx| workbench.set_preview_detached(true, cx));
-        cx.notify();
+            });
+        }));
     }
 
     /// Closes the detached window and hands the panel back to the workbench
     /// column. Every path that takes the panel down uses this, so the panel
     /// never ends up with no host.
     fn dock_preview_window(&mut self, cx: &mut Context<Self>) {
+        self.preview_window_open_task = None;
         let Some(handle) = self.take_preview_window(cx) else {
             return;
         };
@@ -47648,6 +47690,7 @@ impl VibexWorkbench {
     /// Drops the detached window without reopening the panel inline, for the
     /// paths where the panel itself is being closed.
     fn close_preview_window(&mut self, cx: &mut Context<Self>) {
+        self.preview_window_open_task = None;
         let Some(handle) = self.take_preview_window(cx) else {
             return;
         };
@@ -122174,7 +122217,7 @@ pub fn claim_workbench_launch() -> LaunchClaim {
     }
 }
 
-pub fn open_workbench_window(cx: &mut App) -> Result<(), String> {
+pub fn open_workbench_window(cx: &mut App) -> Result<Task<Result<(), String>>, String> {
     bind_foundation_keys(cx);
     bind_terminal_keys(cx);
     let application_id = release_application_id()
@@ -122205,7 +122248,7 @@ pub fn open_workbench_window(cx: &mut App) -> Result<(), String> {
         ..Default::default()
     };
     let application_id = application_id.to_string();
-    cx.open_window(options, |window, cx| {
+    let open_task = cx.open_window(options, move |window, cx| {
         let workbench = cx.new(|cx| VibexWorkbench::new(window, cx));
         if let Err(error) =
             crate::system_tray::initialize(workbench.clone(), application_id, window, cx)
@@ -122215,9 +122258,13 @@ pub fn open_workbench_window(cx: &mut App) -> Result<(), String> {
         }
         window.on_window_should_close(cx, crate::system_tray::handle_window_close);
         cx.new(|cx| Root::new(workbench, window, cx))
-    })
-    .map_err(|error| format!("failed to open Vibex workbench: {error}"))?;
-    Ok(())
+    });
+    Ok(cx.spawn(async move |_| {
+        open_task
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("failed to open Vibex workbench: {error}"))
+    }))
 }
 
 fn release_runtime_config() -> vibex_core::VibexResult<DesktopRuntimeConfig> {
@@ -135326,18 +135373,13 @@ mod tests {
         });
         let _subscription = cx.update(|cx| observe_probe_window_close(&owner, cx));
 
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |_, cx| {
-                cx.new(|_| {
-                    PreviewWindowCloseProbe::new(
-                        closing.clone(),
-                        removal_returned.clone(),
-                        hand_backs.clone(),
-                        saw_removal_return.clone(),
-                    )
-                })
-            })
-            .expect("preview window probe should open")
+        let window = cx.add_window(|_, _| {
+            PreviewWindowCloseProbe::new(
+                closing.clone(),
+                removal_returned.clone(),
+                hand_backs.clone(),
+                saw_removal_return.clone(),
+            )
         });
         let handle: AnyWindowHandle = window.into();
 
@@ -135374,18 +135416,13 @@ mod tests {
         });
         let _subscription = cx.update(|cx| observe_probe_window_close(&owner, cx));
 
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |_, cx| {
-                cx.new(|_| {
-                    PreviewWindowCloseProbe::new(
-                        closing.clone(),
-                        removal_returned.clone(),
-                        hand_backs.clone(),
-                        saw_removal_return.clone(),
-                    )
-                })
-            })
-            .expect("preview window probe should open")
+        let window = cx.add_window(|_, _| {
+            PreviewWindowCloseProbe::new(
+                closing.clone(),
+                removal_returned.clone(),
+                hand_backs.clone(),
+                saw_removal_return.clone(),
+            )
         });
         let handle: AnyWindowHandle = window.into();
 

@@ -1,4 +1,4 @@
-//! Linux-only bounded font stack and `gpui-fast` retained-prepaint guards.
+//! Linux-only bounded font stack.
 //!
 //! `gpui-pre-linux` builds its text system with `CosmicTextSystem::new`, which
 //! enumerates every font installed on the machine. Vibex deliberately keeps the
@@ -9,60 +9,27 @@
 //! The wrapper also resolves the generic families the UI names directly
 //! (`monospace`, `sans-serif`) to bundled families: a bounded database has no
 //! fontconfig behind it to answer them, so `font_id` would otherwise fail.
-//!
-//! Finally, `BoundedFontPlatform` wraps every opened Linux `PlatformWindow` in
-//! [`GuardedPlatformWindow`] to work around two `gpui-fast 0.1.19` retained
-//! prepaint invalidation bugs (fixed upstream in `gpui-fast` PR #201) that
-//! otherwise panic in debug builds with `a reused prepaint range changed
-//! length`:
-//!
-//! 1. `accesskit_unix` invokes `A11yCallbacks::deactivation` on its background
-//!    AT-SPI thread, flipping GPUI's `active_flag` to `false` before the
-//!    foreground executor runs `window.refresh()`. Because `gpui-fast 0.1.19`
-//!    only marks `fast::a11y::stale` on inactive → active transitions, any
-//!    frame drawn in that window reuses a retained subtree with a non-empty
-//!    `fast_a11y_index` while `reuse_prepaint` returns early. Deferring the
-//!    inner deactivation callback into `PlatformWindow::prepare_frame` and
-//!    returning `true` serializes the transition onto the draw thread with a
-//!    synchronous `window.refresh()`.
-//! 2. `PlatformTextSystem::add_fonts` advances GPUI's `font_generation`
-//!    without invalidating retained subtrees on open windows; returning `true`
-//!    from `prepare_frame` whenever our shared font generation advances ensures
-//!    every window refreshes before reusing stale `LineLayoutIndex` ranges.
 
-use std::any::Any;
 use std::borrow::Cow;
-use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::Result;
 use futures_channel::oneshot;
 use gpui::{
-    A11yCallbacks, Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, AppLifecyclePhase,
-    BackgroundExecutor, Bounds, Capslock, ClipboardItem, ClipboardReadError, ComposedScene,
-    Corners, CursorStyle, Decorations, DevicePixels, DispatchEventResult, ExternalDragPayload,
-    Font, FontFallbacks, FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId, GpuSpecs,
-    GraphicalEnvironment, Hsla, KeyDownEvent, Keymap, LineLayout, Menu, MenuItem, MissingGlyphSink,
-    NativeViewId, OwnedMenu, PathPromptOptions, Pixels, Platform, PlatformAtlas,
-    PlatformCompositionSurface, PlatformDisplay, PlatformGestures, PlatformInfo, PlatformInput,
-    PlatformInputHandler, PlatformKeyboardLayout, PlatformKeyboardMapper,
-    PlatformSurfaceAttachment, PlatformTextSystem, PlatformWindow, Point, PowerMode, PromptButton,
-    PromptLevel, RenderGlyphParams, RequestFrameOptions, ResizeEdge, Scene, ScreenCaptureSource,
-    Size, SystemNotification, SystemNotificationResponse, SystemWindowTab, Task,
-    TextInputConfiguration, TextInputStateChange, TextRenderingMode, ThermalState,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowButtonLayout,
-    WindowControlArea, WindowControls, WindowDecorations, WindowInsets, WindowParams,
-    WindowVisibility, WindowingRequest, accesskit, layer_shell,
+    Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, AppLifecyclePhase,
+    BackgroundExecutor, Bounds, ClipboardItem, ClipboardReadError, CursorStyle, DevicePixels, Font,
+    FontFallbacks, FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId, GraphicalEnvironment,
+    Hsla, Keymap, LineLayout, Menu, MenuItem, MissingGlyphSink, OwnedMenu, PathPromptOptions,
+    Pixels, Platform, PlatformDisplay, PlatformGestures, PlatformInfo, PlatformKeyboardLayout,
+    PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, PowerMode, RenderGlyphParams,
+    ScreenCaptureSource, Size, SystemNotification, SystemNotificationResponse, Task,
+    TextRenderingMode, ThermalState, WindowAppearance, WindowButtonLayout, WindowParams,
+    WindowingRequest,
 };
 use gpui_wgpu::CosmicTextSystem;
-use raw_window_handle::{
-    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
-};
 use smallvec::SmallVec;
 
 /// The family GPUI falls back to when a requested family is unavailable.
@@ -81,12 +48,10 @@ pub fn bundled_code_family() -> &'static str {
     BUNDLED_CODE_FAMILY
 }
 
-/// Wraps the platform's text system so the font database stays bounded, the
-/// generic family names resolve to bundled families, and every `add_fonts` call
-/// increments a shared generation counter observed by [`GuardedPlatformWindow`].
+/// Wraps the platform's text system so the font database stays bounded and the
+/// generic family names resolve to bundled families.
 struct BoundedTextSystem {
     inner: CosmicTextSystem,
-    font_generation: Arc<AtomicU64>,
 }
 
 impl BoundedTextSystem {
@@ -121,9 +86,7 @@ impl BoundedTextSystem {
 
 impl PlatformTextSystem for BoundedTextSystem {
     fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
-        self.inner.add_fonts(fonts)?;
-        self.font_generation.fetch_add(1, Ordering::Release);
-        Ok(())
+        self.inner.add_fonts(fonts)
     }
 
     fn set_missing_glyph_sink(&self, sink: Option<Arc<dyn MissingGlyphSink>>) {
@@ -183,558 +146,11 @@ impl PlatformTextSystem for BoundedTextSystem {
     }
 }
 
-#[derive(Default)]
-struct A11yDeactivationState {
-    deactivation: Option<Box<dyn Fn() + Send + 'static>>,
-    pending_deactivation: bool,
-}
-
-/// Wraps a Linux [`PlatformWindow`] so `prepare_frame` forces a full GPUI
-/// refresh whenever accessibility deactivates or new fonts are loaded.
-struct GuardedPlatformWindow {
-    inner: Box<dyn PlatformWindow>,
-    font_generation: Arc<AtomicU64>,
-    seen_font_generation: AtomicU64,
-    a11y_state: Arc<Mutex<A11yDeactivationState>>,
-}
-
-impl GuardedPlatformWindow {
-    fn new(inner: Box<dyn PlatformWindow>, font_generation: Arc<AtomicU64>) -> Self {
-        let initial_generation = font_generation.load(Ordering::Acquire);
-        Self {
-            inner,
-            font_generation,
-            seen_font_generation: AtomicU64::new(initial_generation),
-            a11y_state: Arc::new(Mutex::new(A11yDeactivationState::default())),
-        }
-    }
-}
-
-impl HasWindowHandle for GuardedPlatformWindow {
-    fn window_handle(&self) -> std::result::Result<WindowHandle<'_>, HandleError> {
-        self.inner.window_handle()
-    }
-}
-
-impl HasDisplayHandle for GuardedPlatformWindow {
-    fn display_handle(&self) -> std::result::Result<DisplayHandle<'_>, HandleError> {
-        self.inner.display_handle()
-    }
-}
-
-impl PlatformWindow for GuardedPlatformWindow {
-    fn bounds(&self) -> Bounds<Pixels> {
-        self.inner.bounds()
-    }
-
-    fn is_maximized(&self) -> bool {
-        self.inner.is_maximized()
-    }
-
-    fn window_bounds(&self) -> WindowBounds {
-        self.inner.window_bounds()
-    }
-
-    fn content_size(&self) -> Size<Pixels> {
-        self.inner.content_size()
-    }
-
-    fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
-        self.inner.visual_viewport_bounds()
-    }
-
-    fn on_visual_viewport_changed(&self, callback: Box<dyn FnMut()>) {
-        self.inner.on_visual_viewport_changed(callback);
-    }
-
-    fn prepare_frame(&self) -> bool {
-        let mut invalidate = self.inner.prepare_frame();
-
-        let current_font_gen = self.font_generation.load(Ordering::Acquire);
-        if self
-            .seen_font_generation
-            .swap(current_font_gen, Ordering::AcqRel)
-            != current_font_gen
-        {
-            invalidate = true;
-        }
-
-        {
-            let mut guard = self
-                .a11y_state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if guard.pending_deactivation {
-                guard.pending_deactivation = false;
-                if let Some(deactivation) = guard.deactivation.as_ref() {
-                    deactivation();
-                }
-                invalidate = true;
-            }
-        }
-
-        invalidate
-    }
-
-    fn resize(&mut self, size: Size<Pixels>) {
-        self.inner.resize(size);
-    }
-
-    fn scale_factor(&self) -> f32 {
-        self.inner.scale_factor()
-    }
-
-    fn appearance(&self) -> WindowAppearance {
-        self.inner.appearance()
-    }
-
-    fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {
-        self.inner.display()
-    }
-
-    fn mouse_position(&self) -> Point<Pixels> {
-        self.inner.mouse_position()
-    }
-
-    fn modifiers(&self) -> gpui::Modifiers {
-        self.inner.modifiers()
-    }
-
-    fn capslock(&self) -> Capslock {
-        self.inner.capslock()
-    }
-
-    fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
-        self.inner.set_input_handler(input_handler);
-    }
-
-    fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
-        self.inner.take_input_handler()
-    }
-
-    fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {
-        self.inner.set_text_input_configuration(configuration);
-    }
-
-    fn prompt(
-        &self,
-        level: PromptLevel,
-        msg: &str,
-        detail: Option<&str>,
-        answers: &[PromptButton],
-    ) -> Option<oneshot::Receiver<usize>> {
-        self.inner.prompt(level, msg, detail, answers)
-    }
-
-    fn activate(&self) {
-        self.inner.activate();
-    }
-
-    fn request_attention(&self) {
-        self.inner.request_attention();
-    }
-
-    fn is_active(&self) -> bool {
-        self.inner.is_active()
-    }
-
-    fn visibility(&self) -> WindowVisibility {
-        self.inner.visibility()
-    }
-
-    fn is_hovered(&self) -> bool {
-        self.inner.is_hovered()
-    }
-
-    fn background_appearance(&self) -> WindowBackgroundAppearance {
-        self.inner.background_appearance()
-    }
-
-    fn set_title(&mut self, title: &str) {
-        self.inner.set_title(title);
-    }
-
-    fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
-        self.inner.set_background_appearance(background_appearance);
-    }
-
-    fn minimize(&self) {
-        self.inner.minimize();
-    }
-
-    fn zoom(&self) {
-        self.inner.zoom();
-    }
-
-    fn toggle_fullscreen(&self) {
-        self.inner.toggle_fullscreen();
-    }
-
-    fn is_fullscreen(&self) -> bool {
-        self.inner.is_fullscreen()
-    }
-
-    fn debug_state(&self) -> serde_json::Value {
-        self.inner.debug_state()
-    }
-
-    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
-        self.inner.frame_waker()
-    }
-
-    fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
-        self.inner.on_request_frame(callback);
-    }
-
-    fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
-        self.inner.on_input(callback);
-    }
-
-    fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-        self.inner.on_active_status_change(callback);
-    }
-
-    fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>) {
-        self.inner.on_visibility_change(callback);
-    }
-
-    fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-        self.inner.on_hover_status_change(callback);
-    }
-
-    fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
-        self.inner.on_resize(callback);
-    }
-
-    fn on_moved(&self, callback: Box<dyn FnMut()>) {
-        self.inner.on_moved(callback);
-    }
-
-    fn on_display_changed(&self, callback: Box<dyn FnMut()>) {
-        self.inner.on_display_changed(callback);
-    }
-
-    fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
-        self.inner.on_should_close(callback);
-    }
-
-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
-        self.inner.on_hit_test_window_control(callback);
-    }
-
-    fn on_close(&self, callback: Box<dyn FnOnce()>) {
-        self.inner.on_close(callback);
-    }
-
-    unsafe fn attach_native_view(
-        &self,
-        id: NativeViewId,
-        view: NonNull<c_void>,
-    ) -> Option<Box<dyn Any>> {
-        // SAFETY: Caller upholds the `PlatformWindow::attach_native_view` contract.
-        unsafe { self.inner.attach_native_view(id, view) }
-    }
-
-    fn set_focused_native_view(&self, id: Option<NativeViewId>) {
-        self.inner.set_focused_native_view(id);
-    }
-
-    fn on_hit_test_native_view(
-        &self,
-        callback: Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>,
-    ) {
-        self.inner.on_hit_test_native_view(callback);
-    }
-
-    fn on_native_view_focused(&self, callback: Box<dyn FnMut(NativeViewId)>) {
-        self.inner.on_native_view_focused(callback);
-    }
-
-    fn on_key_down_before_native_view(&self, callback: Box<dyn FnMut(KeyDownEvent) -> bool>) {
-        self.inner.on_key_down_before_native_view(callback);
-    }
-
-    fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
-        self.inner.on_appearance_changed(callback);
-    }
-
-    fn on_button_layout_changed(&self, callback: Box<dyn FnMut()>) {
-        self.inner.on_button_layout_changed(callback);
-    }
-
-    fn draw(&self, scene: &Scene) {
-        self.inner.draw(scene);
-    }
-
-    fn draw_composed(&self, scene: ComposedScene<'_>) {
-        self.inner.draw_composed(scene);
-    }
-
-    fn enable_window_composition(&self) -> Result<()> {
-        self.inner.enable_window_composition()
-    }
-
-    fn create_native_surface(&self) -> Result<Rc<dyn PlatformSurfaceAttachment>> {
-        self.inner.create_native_surface()
-    }
-
-    fn set_composition_order(&self, fast_surfaces: &[PlatformCompositionSurface]) -> Result<()> {
-        self.inner.set_composition_order(fast_surfaces)
-    }
-
-    fn schedule_frame(&self) {
-        self.inner.schedule_frame();
-    }
-
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
-        self.inner.sprite_atlas()
-    }
-
-    fn is_subpixel_rendering_supported(&self) -> bool {
-        self.inner.is_subpixel_rendering_supported()
-    }
-
-    fn get_title(&self) -> String {
-        self.inner.get_title()
-    }
-
-    fn tabbed_windows(&self) -> Option<Vec<SystemWindowTab>> {
-        self.inner.tabbed_windows()
-    }
-
-    fn tab_bar_visible(&self) -> bool {
-        self.inner.tab_bar_visible()
-    }
-
-    fn set_edited(&mut self, edited: bool) {
-        self.inner.set_edited(edited);
-    }
-
-    fn set_document_path(&self, path: Option<&Path>) {
-        self.inner.set_document_path(path);
-    }
-
-    fn toggle_simple_fullscreen(&self) {
-        self.inner.toggle_simple_fullscreen();
-    }
-
-    fn is_simple_fullscreen(&self) -> bool {
-        self.inner.is_simple_fullscreen()
-    }
-
-    fn show_character_palette(&self) {
-        self.inner.show_character_palette();
-    }
-
-    fn titlebar_double_click(&self, is_resizable: bool, is_minimizable: bool) {
-        self.inner
-            .titlebar_double_click(is_resizable, is_minimizable);
-    }
-
-    fn on_move_tab_to_new_window(&self, callback: Box<dyn FnMut()>) {
-        self.inner.on_move_tab_to_new_window(callback);
-    }
-
-    fn on_merge_all_windows(&self, callback: Box<dyn FnMut()>) {
-        self.inner.on_merge_all_windows(callback);
-    }
-
-    fn on_select_previous_tab(&self, callback: Box<dyn FnMut()>) {
-        self.inner.on_select_previous_tab(callback);
-    }
-
-    fn on_select_next_tab(&self, callback: Box<dyn FnMut()>) {
-        self.inner.on_select_next_tab(callback);
-    }
-
-    fn on_toggle_tab_bar(&self, callback: Box<dyn FnMut()>) {
-        self.inner.on_toggle_tab_bar(callback);
-    }
-
-    fn merge_all_windows(&self) {
-        self.inner.merge_all_windows();
-    }
-
-    fn move_tab_to_new_window(&self) {
-        self.inner.move_tab_to_new_window();
-    }
-
-    fn toggle_window_tab_overview(&self) {
-        self.inner.toggle_window_tab_overview();
-    }
-
-    fn set_tabbing_identifier(&self, identifier: Option<String>) {
-        self.inner.set_tabbing_identifier(identifier);
-    }
-
-    fn native_window_state(&self) -> Option<Vec<u8>> {
-        self.inner.native_window_state()
-    }
-
-    fn restore_native_window_state(&self, state: &[u8]) {
-        self.inner.restore_native_window_state(state);
-    }
-
-    fn inner_window_bounds(&self) -> WindowBounds {
-        self.inner.inner_window_bounds()
-    }
-
-    fn request_decorations(&self, decorations: WindowDecorations) {
-        self.inner.request_decorations(decorations);
-    }
-
-    fn show_window_menu(&self, position: Point<Pixels>) {
-        self.inner.show_window_menu(position);
-    }
-
-    fn start_window_move(&self) {
-        self.inner.start_window_move();
-    }
-
-    fn can_start_external_drag(&self) -> bool {
-        self.inner.can_start_external_drag()
-    }
-
-    fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
-        self.inner.start_external_drag(payload)
-    }
-
-    fn start_window_resize(&self, edge: ResizeEdge) {
-        self.inner.start_window_resize(edge);
-    }
-
-    fn set_exclusive_zone(&self, zone: Pixels) {
-        self.inner.set_exclusive_zone(zone);
-    }
-
-    fn set_exclusive_edge(&self, edge: layer_shell::Anchor) {
-        self.inner.set_exclusive_edge(edge);
-    }
-
-    fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
-        self.inner.set_input_region(region);
-    }
-
-    fn window_decorations(&self) -> Decorations {
-        self.inner.window_decorations()
-    }
-
-    fn set_app_id(&mut self, app_id: &str) {
-        self.inner.set_app_id(app_id);
-    }
-
-    fn map_window(&mut self) -> anyhow::Result<()> {
-        self.inner.map_window()
-    }
-
-    fn window_controls(&self) -> WindowControls {
-        self.inner.window_controls()
-    }
-
-    fn set_client_inset(&self, inset: Pixels) {
-        self.inner.set_client_inset(inset);
-    }
-
-    fn set_client_corner_radii(&self, radii: Corners<Pixels>) {
-        self.inner.set_client_corner_radii(radii);
-    }
-
-    fn gpu_specs(&self) -> Option<GpuSpecs> {
-        self.inner.gpu_specs()
-    }
-
-    fn update_ime_position(&self, bounds: Bounds<Pixels>) {
-        self.inner.update_ime_position(bounds);
-    }
-
-    fn insets(&self) -> WindowInsets {
-        self.inner.insets()
-    }
-
-    fn on_insets_changed(&self, callback: Box<dyn FnMut(WindowInsets)>) {
-        self.inner.on_insets_changed(callback);
-    }
-
-    fn set_back_handler(&self, callback: Box<dyn FnMut()>) {
-        self.inner.set_back_handler(callback);
-    }
-
-    fn set_back_enabled(&self, enabled: bool) {
-        self.inner.set_back_enabled(enabled);
-    }
-
-    fn show_soft_keyboard(&self) {
-        self.inner.show_soft_keyboard();
-    }
-
-    fn hide_soft_keyboard(&self) {
-        self.inner.hide_soft_keyboard();
-    }
-
-    fn text_input_state_changed(&self, change: TextInputStateChange) {
-        self.inner.text_input_state_changed(change);
-    }
-
-    fn play_system_bell(&self) {
-        self.inner.play_system_bell();
-    }
-
-    fn a11y_init(&self, callbacks: A11yCallbacks) {
-        let state = self.a11y_state.clone();
-        {
-            let mut guard = state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.deactivation = Some(callbacks.deactivation);
-            guard.pending_deactivation = false;
-        }
-
-        let activation_state = state.clone();
-        let inner_activation = callbacks.activation;
-        let activation = Box::new(move || {
-            let mut guard = activation_state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.pending_deactivation = false;
-            inner_activation()
-        });
-
-        let deactivation_state = state;
-        let deactivation = Box::new(move || {
-            let mut guard = deactivation_state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.pending_deactivation = true;
-        });
-
-        self.inner.a11y_init(A11yCallbacks {
-            activation,
-            action: callbacks.action,
-            deactivation,
-        });
-    }
-
-    fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
-        self.inner.a11y_tree_update(tree_update);
-    }
-
-    fn a11y_update_window_bounds(&self) {
-        self.inner.a11y_update_window_bounds();
-    }
-
-    #[cfg(test)]
-    fn render_to_image(&self, scene: &Scene) -> Result<image::RgbaImage> {
-        self.inner.render_to_image(scene)
-    }
-}
-
 /// Delegates every [`Platform`] call to the real Linux platform, installing the
-/// bounded text system and wrapping opened windows with
-/// [`GuardedPlatformWindow`].
+/// bounded text system.
 struct BoundedFontPlatform {
     inner: Rc<dyn Platform>,
     text_system: Arc<dyn PlatformTextSystem>,
-    font_generation: Arc<AtomicU64>,
 }
 
 impl Platform for BoundedFontPlatform {
@@ -834,11 +250,7 @@ impl Platform for BoundedFontPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
-        let window = self.inner.open_window(handle, options)?;
-        Ok(Box::new(GuardedPlatformWindow::new(
-            window,
-            self.font_generation.clone(),
-        )))
+        self.inner.open_window(handle, options)
     }
 
     fn window_appearance(&self) -> WindowAppearance {
@@ -851,6 +263,14 @@ impl Platform for BoundedFontPlatform {
 
     fn button_layout(&self) -> Option<WindowButtonLayout> {
         self.inner.button_layout()
+    }
+
+    fn text_scale_factor(&self) -> f32 {
+        self.inner.text_scale_factor()
+    }
+
+    fn on_text_scale_factor_change(&self, callback: Box<dyn FnMut()>) {
+        self.inner.on_text_scale_factor_change(callback)
     }
 
     fn open_url(&self, url: &str) {
@@ -1107,7 +527,7 @@ fn resolved_system_font_data(family: &str) -> Option<Vec<u8>> {
     std::fs::read(path.trim()).ok()
 }
 
-fn bounded_text_system(font_generation: Arc<AtomicU64>) -> BoundedTextSystem {
+fn bounded_text_system() -> BoundedTextSystem {
     let text_system = CosmicTextSystem::new_without_system_fonts(SYSTEM_FONT_FALLBACK);
 
     let mut fonts: Vec<Cow<'static, [u8]>> = vec![
@@ -1133,23 +553,17 @@ fn bounded_text_system(font_generation: Arc<AtomicU64>) -> BoundedTextSystem {
         tracing::warn!("failed to load the bounded Linux font set: {error:#}");
     }
 
-    BoundedTextSystem {
-        inner: text_system,
-        font_generation,
-    }
+    BoundedTextSystem { inner: text_system }
 }
 
 fn wrap_platform(inner: Rc<dyn Platform>) -> Rc<dyn Platform> {
-    let font_generation = Arc::new(AtomicU64::new(0));
     Rc::new(BoundedFontPlatform {
         inner,
-        text_system: Arc::new(bounded_text_system(font_generation.clone())),
-        font_generation,
+        text_system: Arc::new(bounded_text_system()),
     })
 }
 
-/// The Linux platform with Vibex's bounded font stack and retained-prepaint
-/// invalidation guards installed.
+/// The Linux platform with Vibex's bounded font stack installed.
 pub fn platform() -> Rc<dyn Platform> {
     wrap_platform(gpui_platform::current_platform(false))
 }
@@ -1158,10 +572,20 @@ pub fn platform() -> Rc<dyn Platform> {
 mod tests {
     use super::*;
     use gpui::{
-        App, AppContext as _, Application, Context, Entity, InteractiveElement as _, IntoElement,
-        ParentElement as _, Render, StatefulInteractiveElement as _, Window, WindowOptions, div,
+        A11yCallbacks, App, AppContext as _, Application, Capslock, Context, DispatchEventResult,
+        Entity, GpuSpecs, InteractiveElement as _, IntoElement, ParentElement as _, PlatformAtlas,
+        PlatformInput, PlatformInputHandler, Point, PromptButton, PromptLevel, Render,
+        RequestFrameOptions, Scene, StatefulInteractiveElement as _, TestDispatcher, Window,
+        WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowOptions,
+        WindowVisibility, accesskit, div,
     };
-    use std::sync::atomic::AtomicUsize;
+    use raw_window_handle::{
+        DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
+    };
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
 
     type CapturedA11ySlot = Arc<Mutex<Option<A11yCallbacks>>>;
 
@@ -1331,6 +755,7 @@ mod tests {
 
     struct A11yHookPlatform {
         inner: Rc<dyn Platform>,
+        dispatcher: Arc<TestDispatcher>,
         callbacks: CapturedA11ySlot,
         tree_updates: Arc<AtomicUsize>,
     }
@@ -1340,10 +765,10 @@ mod tests {
             self.inner.platform_info()
         }
         fn background_executor(&self) -> BackgroundExecutor {
-            self.inner.background_executor()
+            BackgroundExecutor::new(self.dispatcher.clone())
         }
         fn foreground_executor(&self) -> ForegroundExecutor {
-            self.inner.foreground_executor()
+            ForegroundExecutor::new(self.dispatcher.clone())
         }
         fn text_system(&self) -> Arc<dyn PlatformTextSystem> {
             self.inner.text_system()
@@ -1352,6 +777,7 @@ mod tests {
             // Run synchronously without entering the Linux event loop so tests
             // control frame timing and foreground task draining explicitly.
             on_finish_launching();
+            self.dispatcher.run_until_parked();
         }
         fn quit(&self) {
             self.inner.quit()
@@ -1574,7 +1000,6 @@ mod tests {
     }
 
     fn run_a11y_harness(
-        guarded: bool,
         body: impl FnOnce(
             &mut App,
             AnyWindowHandle,
@@ -1585,32 +1010,38 @@ mod tests {
     ) {
         let callbacks: CapturedA11ySlot = Arc::new(Mutex::new(None));
         let tree_updates = Arc::new(AtomicUsize::new(0));
+        let dispatcher = Arc::new(TestDispatcher::new(0));
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_in_task = ran.clone();
         let hook_platform: Rc<dyn Platform> = Rc::new(A11yHookPlatform {
             inner: gpui_platform::current_platform(true),
+            dispatcher,
             callbacks: callbacks.clone(),
             tree_updates: tree_updates.clone(),
         });
-        let platform = if guarded {
-            wrap_platform(hook_platform)
-        } else {
-            hook_platform
-        };
+        let platform = wrap_platform(hook_platform);
 
         Application::with_platform(platform).run(move |cx| {
-            let window = cx
-                .open_window(WindowOptions::default(), |_, cx| {
-                    let child = cx.new(|_| RetainedChildView);
-                    cx.new(|_| RetainedRootView { tick: 0, child })
-                })
-                .expect("open headless window");
-            let root = window.entity(cx).expect("root entity");
-            body(cx, window.into(), root, callbacks, tree_updates);
+            let open_task = cx.open_window(WindowOptions::default(), |_, cx| {
+                let child = cx.new(|_| RetainedChildView);
+                cx.new(|_| RetainedRootView { tick: 0, child })
+            });
+            cx.spawn(async move |cx| {
+                let window = open_task.await.expect("open headless window");
+                cx.update(|cx| {
+                    let root = window.entity(cx).expect("root entity");
+                    body(cx, window.into(), root, callbacks, tree_updates);
+                    ran_in_task.store(true, Ordering::Release);
+                });
+            })
+            .detach();
         });
+        assert!(ran.load(Ordering::Acquire), "a11y harness body did not run");
     }
 
     #[test]
     fn a11y_deactivation_before_refresh_does_not_panic_reused_prepaint() {
-        run_a11y_harness(true, |cx, window, root, callbacks, tree_updates| {
+        run_a11y_harness(|cx, window, root, callbacks, tree_updates| {
             // Activate accessibility and draw a frame so `RetainedChildView`
             // caches a prepaint range with non-empty `fast_a11y_index`.
             {
@@ -1633,8 +1064,8 @@ mod tests {
                 (cb.deactivation)();
             }
 
-            // Dirty only the root so `RetainedChildView` would be reused unless
-            // `GuardedPlatformWindow::prepare_frame` forces a refresh.
+            // Dirty only the root; `gpui-fast` must invalidate retained prepaint
+            // ranges when accessibility deactivates before refresh.
             cx.update_entity(&root, |root, cx| {
                 root.tick += 1;
                 cx.notify();
@@ -1661,7 +1092,7 @@ mod tests {
 
     #[test]
     fn a11y_reactivation_cancels_pending_deactivation() {
-        run_a11y_harness(true, |cx, window, root, callbacks, tree_updates| {
+        run_a11y_harness(|cx, window, root, callbacks, tree_updates| {
             {
                 let guard = callbacks.lock().unwrap();
                 let cb = guard.as_ref().expect("a11y callbacks installed");
@@ -1686,14 +1117,14 @@ mod tests {
             draw_frame(cx, window);
             assert!(
                 tree_updates.load(Ordering::Relaxed) > before,
-                "re-activation before prepare_frame must keep accessibility active"
+                "re-activation before draw must keep accessibility active"
             );
         });
     }
 
     #[test]
     fn add_fonts_without_refresh_windows_does_not_panic_reused_prepaint() {
-        run_a11y_harness(true, |cx, window, root, _callbacks, _tree_updates| {
+        run_a11y_harness(|cx, window, root, _callbacks, _tree_updates| {
             // First frame caches `RetainedChildView`'s line layout range at the
             // initial font generation.
             draw_frame(cx, window);
@@ -1704,53 +1135,8 @@ mod tests {
                 .add_fonts(vec![Cow::Borrowed(crate::assets::IBM_PLEX_SANS_REGULAR)])
                 .expect("add bundled font");
 
-            // Dirty only the root; `GuardedPlatformWindow::prepare_frame` must
-            // observe the font generation bump and refresh the window.
-            cx.update_entity(&root, |root, cx| {
-                root.tick += 1;
-                cx.notify();
-            });
-            draw_frame(cx, window);
-        });
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    #[should_panic(expected = "a reused prepaint range changed length")]
-    fn unguarded_a11y_deactivation_reproduces_gpui_fast_prepaint_panic() {
-        run_a11y_harness(false, |cx, window, root, callbacks, _tree_updates| {
-            {
-                let guard = callbacks.lock().unwrap();
-                let cb = guard.as_ref().expect("a11y callbacks installed");
-                assert!((cb.activation)().is_some());
-            }
-            draw_frame(cx, window);
-
-            {
-                let guard = callbacks.lock().unwrap();
-                let cb = guard.as_ref().expect("a11y callbacks installed");
-                (cb.deactivation)();
-            }
-
-            cx.update_entity(&root, |root, cx| {
-                root.tick += 1;
-                cx.notify();
-            });
-            draw_frame(cx, window);
-        });
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    #[should_panic(expected = "a reused prepaint range changed length")]
-    fn unguarded_add_fonts_reproduces_gpui_fast_prepaint_panic() {
-        run_a11y_harness(false, |cx, window, root, _callbacks, _tree_updates| {
-            draw_frame(cx, window);
-
-            cx.text_system()
-                .add_fonts(vec![Cow::Borrowed(crate::assets::IBM_PLEX_SANS_REGULAR)])
-                .expect("add bundled font");
-
+            // Dirty only the root; `gpui-fast` must invalidate retained line
+            // layout ranges when the font generation advances.
             cx.update_entity(&root, |root, cx| {
                 root.tick += 1;
                 cx.notify();

@@ -456,7 +456,7 @@ pub(super) fn list(state: TreeState, actions: TreeActions) -> impl IntoElement {
             }
         }))
         .child(
-            virtual_list(
+            nsh_core::element::list(
                 move || visible.with(Vec::len),
                 move |position: Position| {
                     let row =

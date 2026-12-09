@@ -78,14 +78,9 @@ done
 # The nsh AAR without its own libnsh.so: the app's Rust library replaces it
 # so NshView and Native.runRust are this app.
 #
-# Its `classes.jar` is compiled from the nsh sources this workspace pins, not
-# taken from the released embed archive. The released AAR carries 0.6.1's Java,
-# and the modal keyboard fix this app needs lives in our fork's Java on top of
-# that release — a Java-only change, so `cargo` fetches the crates and never
-# the AAR. Taking the archive would silently drop the fix again: a dialog holds
-# its own window and its own IME, and without `keyboardFromModal` the app reads
-# `env(keyboard-inset-height)` as zero inside every sheet and lays its fields
-# under the keys.
+# Its `classes.jar` is compiled directly from the `nsh-platform-android` crate
+# pinned in `Cargo.lock` so the Java host runtime always matches the Rust
+# `nsh-platform-android` JNI bindings in lockstep.
 mkdir -p "$android/app/libs"
 nsh_src="$(cargo metadata --format-version 1 --locked 2>/dev/null \
     | python3 -c 'import json,sys; print(next(p["manifest_path"] for p in json.load(sys.stdin)["packages"] if p["name"] == "nsh-platform-android"))' \

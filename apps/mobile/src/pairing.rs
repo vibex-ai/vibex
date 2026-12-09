@@ -888,7 +888,7 @@ impl PairingService {
     fn paste(&self, draft: Signal<String>) {
         let service = self.clone();
         spawn_detached(async move {
-            let text = clipboard_string().await;
+            let text = clipboard_text().await;
             let text = text.trim();
             if text.is_empty() {
                 service.error.set(Some(

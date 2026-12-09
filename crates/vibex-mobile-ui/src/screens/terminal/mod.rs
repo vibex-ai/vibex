@@ -903,7 +903,7 @@ fn terminal_keys(
                         let paste = paste.clone();
                         let paste_modes = paste_modes.clone();
                         spawn(async move {
-                            let clip = clipboard_string().await;
+                            let clip = clipboard_text().await;
                             let payload = encode_paste(&clip, paste_modes().bracketed_paste);
                             if !payload.is_empty() {
                                 paste(&payload);

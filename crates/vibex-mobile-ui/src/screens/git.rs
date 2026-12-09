@@ -739,7 +739,7 @@ fn change_list(host: GitHost) -> impl IntoElement {
         )
         .otherwise(move || {
             let host = host.clone();
-            virtual_list(
+            list(
                 move || changes.with(Vec::len),
                 move |at: Position| {
                     let change =
@@ -1484,7 +1484,7 @@ fn history_list(
     on_load_more: Rc<dyn Fn()>,
 ) -> impl IntoElement {
     view().flex_1().min_h(px(0.0)).flex_col().child(
-        virtual_list(
+        list(
             move || history.with(Vec::len),
             move |at: Position| history_row(at, history, on_open_commit.clone()),
         )

@@ -119,26 +119,23 @@ reqwest = { version = "0.13.4", features = ["json", "stream", "socks"] }
 rcgen = { version = "0.14.9", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 fs2 = "0.4.3"
-gpui = { package = "gpui-fast", version = "=0.1.20" }
-gpui_platform = { package = "gpui-fast-platform", version = "=0.1.20", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
+gpui = { package = "gpui-fast", version = "=0.1.22" }
+gpui_platform = { package = "gpui-fast-platform", version = "=0.1.22", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 gpui_tokio = { package = "gpui-tokio", path = "crates/gpui-tokio" }
-gpui-component = "0.12.0"
-gpui-fps = "0.12.0"
-gpui-kit-assets = "0.12.0"
+gpui-component = "0.13.0"
+gpui-fps = "0.13.0"
+gpui-kit-assets = "0.13.0"
 # The kit's motion layer, which `Plot::hover` implementations sample. Same
 # version the component crate already resolves, so the graph keeps one copy.
-gpui-base = "0.12.0"
+gpui-base = "0.13.0"
 # The native mobile client's UI stack (Native Shell, nsh.dev). Every nsh crate
 # in the graph must stay on one version. `svg` draws the brand mark and icons
 # natively; `nsh-base` ships unstyled behavior only, so the app's look lives in
-# `crates/vibex-mobile-ui`.
-#
-# On the released 0.7.0: it carries the fix our fork of 0.6.1 held, so a dialog's
-# window now reports the keyboard it raises to `env(keyboard-inset-height)`
-# (longbridge/nsh#3154), and the fork is gone.
-nsh-core = { version = "0.7.0", default-features = false, features = ["svg", "animation"] }
-nsh-base = { version = "0.7.0", default-features = false, features = ["term", "editor", "highlight"] }
-nsh-platform-gpui = { version = "0.7.0", default-features = false, features = ["svg", "highlight", "editor", "shader"] }
+# `crates/vibex-mobile-ui`; `nsh-extra` carries `Share` since nsh 0.8.0.
+nsh-core = { version = "0.9.0", default-features = false, features = ["svg", "animation"] }
+nsh-base = { version = "0.9.0", default-features = false, features = ["term", "editor", "highlight"] }
+nsh-extra = { version = "0.9.0", default-features = false, features = ["share"] }
+nsh-platform-gpui = { version = "0.9.0", default-features = false, features = ["svg", "highlight", "editor", "shader"] }
 image = { version = "=0.25.10", default-features = false }
 # The Linux backend is chosen per target in the desktop crate: `ksni` on Linux
 # so the tray does not drag in the GTK 3 binding, and no default feature

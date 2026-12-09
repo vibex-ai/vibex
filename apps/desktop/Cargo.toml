@@ -109,12 +109,8 @@ vibex-bot-ui = { path = "../../crates/vibex-bot-ui" }
 vibex-terminal = { path = "../../crates/terminal" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gpui_wgpu = { package = "gpui-fast-wgpu", version = "=0.1.20" }
+gpui_wgpu = { package = "gpui-fast-wgpu", version = "=0.1.22" }
 libc.workspace = true
-# Same version gpui-fast already resolves; needed so the Linux `PlatformWindow`
-# wrapper in `platform::bounded_text` can forward `HasWindowHandle` and
-# `HasDisplayHandle` without adding a new crate to the graph.
-raw-window-handle = "0.6"
 # GTK 3 is still read for the desktop's caption layout and initialized so the
 # AppIndicator-era trays keep working; the crate line is 0.19 so it pulls a
 # glib without the `VariantStrIter` unsoundness (RUSTSEC-2024-0429).
@@ -122,6 +118,11 @@ gtk = { version = "0.19" }
 # StatusNotifierItem instead of libappindicator: the latter pins `gtk ^0.18`
 # and would keep the vulnerable glib in the graph on its own.
 tray-icon = { workspace = true, features = ["ksni"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Same version gpui-fast already resolves; needed by the Linux test-only
+# `A11yHookWindow` wrapper in `platform::bounded_text`.
+raw-window-handle = "0.6"
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

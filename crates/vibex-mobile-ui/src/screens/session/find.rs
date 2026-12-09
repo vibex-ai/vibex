@@ -13,8 +13,11 @@
 //! Everything else is a plain `text`, whose children are spans, so the same
 //! walk happens over a string.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use nsh_base::text_view::{
-    Block, Document, Inline, ListItem, MarkdownOptions, Parser, Table, TableCell,
+    Block, Document, Inline, ListItem, MarkdownOptions, MarkdownStream, Parser, Table, TableCell,
 };
 use nsh_core::prelude::*;
 
@@ -196,12 +199,8 @@ pub fn marked_document(document: Document, query: &str, color: &str) -> Document
 }
 
 /// The document `source` reads, with its matches marked.
-pub fn marked_markdown(
-    source: &str,
-    query: &str,
-    color: &str,
-    options: MarkdownOptions,
-) -> Document {
+#[cfg(test)]
+fn marked_markdown(source: &str, query: &str, color: &str, options: MarkdownOptions) -> Document {
     let document = Parser::new().options(options).markdown(source);
     marked_document(document, query, color)
 }
@@ -252,6 +251,29 @@ pub fn marked_line(
     })
 }
 
+fn parse_incremental_markdown(
+    cache: &RefCell<Option<(bool, MarkdownStream)>>,
+    source: String,
+    is_streaming: bool,
+) -> Document {
+    let mut slot = cache.borrow_mut();
+    let stream = match slot.as_mut() {
+        Some((cached_streaming, stream)) if *cached_streaming == is_streaming => stream,
+        _ => {
+            let options = MarkdownOptions {
+                streaming: is_streaming,
+                ..MarkdownOptions::default()
+            };
+            let (_, stream) = slot.insert((
+                is_streaming,
+                MarkdownStream::new(Parser::new().options(options)),
+            ));
+            stream
+        }
+    };
+    stream.update(source)
+}
+
 /// A Markdown document whose matched runs carry the find's tint.
 ///
 /// `style` dresses the view the way the row wants it; the marking happens in
@@ -266,22 +288,22 @@ pub fn marked_markdown_view(
     + Clone
     + 'static,
 ) -> impl IntoElement {
-    dynamic(move || {
-        let query = query.get();
-        let value = body.get();
-        let options = MarkdownOptions {
-            streaming: streaming.get(),
-            ..MarkdownOptions::default()
-        };
-        let color = highlight_color(active.get());
-        let document = marked_markdown(&value, &query, &color, options);
-        style(
-            nsh_base::text_view::text_view()
-                .document(Some(document))
-                .options(options),
-        )
-        .into_element()
-    })
+    let stream_cache = Rc::new(RefCell::new(None));
+    style(
+        nsh_base::text_view::text_view()
+            .document(move || {
+                let query = query.get();
+                let value = body.get();
+                let is_streaming = streaming.get();
+                let color = highlight_color(active.get());
+                let parsed = parse_incremental_markdown(&stream_cache, value, is_streaming);
+                Some(marked_document(parsed, &query, &color))
+            })
+            .options(move || MarkdownOptions {
+                streaming: streaming.get(),
+                ..MarkdownOptions::default()
+            }),
+    )
 }
 
 /// A Markdown document whose inline placeholder/reference tokens render as
@@ -297,37 +319,31 @@ pub fn marked_markdown_view_with_tokens(
     + Clone
     + 'static,
 ) -> impl IntoElement {
-    dynamic(move || {
-        let query = query.get();
-        let value = body.get();
-        let is_streaming = streaming.get();
-        let options = MarkdownOptions {
-            streaming: is_streaming,
-            ..MarkdownOptions::default()
-        };
-        let color = highlight_color(active.get());
-        let entities = known.get();
-        let parsed = Parser::new().options(options).markdown(&value);
-        let with_tokens = crate::ui::inline_token::transform_document_inline_tokens(
-            parsed,
-            &entities,
-            is_streaming,
-        );
-        let document = marked_document(with_tokens, &query, &color);
-        let activate = on_activate.clone();
-        style(
-            nsh_base::text_view::text_view()
-                .document(Some(document))
-                .options(options)
-                .render_custom(move |node| {
-                    crate::ui::inline_token::render_custom_inline_token(
-                        node,
-                        Some(activate.clone()),
-                    )
-                }),
-        )
-        .into_element()
-    })
+    let stream_cache = Rc::new(RefCell::new(None));
+    style(
+        nsh_base::text_view::text_view()
+            .document(move || {
+                let query = query.get();
+                let value = body.get();
+                let is_streaming = streaming.get();
+                let color = highlight_color(active.get());
+                let entities = known.get();
+                let parsed = parse_incremental_markdown(&stream_cache, value, is_streaming);
+                let with_tokens = crate::ui::inline_token::transform_document_inline_tokens(
+                    parsed,
+                    &entities,
+                    is_streaming,
+                );
+                Some(marked_document(with_tokens, &query, &color))
+            })
+            .options(move || MarkdownOptions {
+                streaming: streaming.get(),
+                ..MarkdownOptions::default()
+            })
+            .render_custom(move |node| {
+                crate::ui::inline_token::render_custom_inline_token(node, Some(on_activate.clone()))
+            }),
+    )
 }
 
 /// A user message body rendered with colored inline tokens and find highlights.
@@ -342,10 +358,8 @@ pub fn marked_user_message_view(
         let query = query.get();
         let value = body.get();
         let entities = known.get();
-        let has_tokens = !crate::ui::inline_token::scan_inline_tokens(
-            &value, &entities, true, false,
-        )
-        .is_empty();
+        let has_tokens =
+            !crate::ui::inline_token::scan_inline_tokens(&value, &entities, true, false).is_empty();
         if !has_tokens {
             let marked = (!query.trim().is_empty())
                 .then(|| spans(&value, &query))
@@ -399,17 +413,20 @@ pub fn marked_user_message_view(
 
 fn marked_block(block: Block, query: &str, color: &str) -> Block {
     match block {
-        Block::Paragraph { content } => Block::Paragraph {
+        Block::Paragraph { content, align } => Block::Paragraph {
             content: marked_inlines(content, query, color),
+            align,
         },
         Block::Heading {
             level,
             content,
             anchor,
+            align,
         } => Block::Heading {
             level,
             content: marked_inlines(content, query, color),
             anchor,
+            align,
         },
         Block::Blockquote { children, alert } => Block::Blockquote {
             children: children
@@ -618,7 +635,7 @@ mod tests {
             "The Tool ran, and the tool said so.",
             "the words are untouched"
         );
-        let Block::Paragraph { content } = &document.blocks[0] else {
+        let Block::Paragraph { content, .. } = &document.blocks[0] else {
             panic!("a paragraph");
         };
         assert_eq!(

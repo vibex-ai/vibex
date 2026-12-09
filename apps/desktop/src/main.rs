@@ -513,17 +513,26 @@ fn run() {
             }
 
             if matches!(launch_mode, LaunchMode::Workbench) {
-                app::open_workbench_window(cx).unwrap_or_else(|error| {
+                let open_task = app::open_workbench_window(cx).unwrap_or_else(|error| {
                     eprintln!("{error}");
                     std::process::exit(1);
                 });
-                // Only now is there a window to raise and a tray that knows how
-                // to raise it; activations that arrived while the workbench was
-                // still being built are waiting in the claim's queue.
-                if let Some(claim) = shell_claim {
-                    single_instance::install(claim, cx);
-                }
-                cx.activate(true);
+                cx.spawn(async move |cx| {
+                    if let Err(error) = open_task.await {
+                        eprintln!("{error}");
+                        std::process::exit(1);
+                    }
+                    // Only now is there a window to raise and a tray that knows how
+                    // to raise it; activations that arrived while the workbench was
+                    // still being built are waiting in the claim's queue.
+                    cx.update(|cx| {
+                        if let Some(claim) = shell_claim {
+                            single_instance::install(claim, cx);
+                        }
+                        cx.activate(true);
+                    });
+                })
+                .detach();
                 return;
             }
 
@@ -545,8 +554,8 @@ fn run() {
                 ..Default::default()
             };
 
-            cx.open_window(options, |window, cx| {
-                let view: AnyView = match launch_mode.clone() {
+            let open_preview = cx.open_window(options, move |window, cx| {
+                let view: AnyView = match launch_mode {
                     LaunchMode::AcpLifecycle(output) => cx
                         .new(|cx| acp_lifecycle::AcpLifecycleView::new(output, cx))
                         .into(),
@@ -591,9 +600,14 @@ fn run() {
                     }
                 };
                 cx.new(|cx| Root::new(view, window, cx))
+            });
+            cx.spawn(async move |cx| {
+                open_preview
+                    .await
+                    .expect("failed to open Vibex preview window");
+                cx.update(|cx| cx.activate(true));
             })
-            .expect("failed to open Vibex preview window");
-            cx.activate(true);
+            .detach();
         });
 }
 

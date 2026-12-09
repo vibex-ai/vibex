@@ -291,7 +291,7 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
     let row_state = state.clone();
     let row_tap = on_tap.clone();
     let lh_init = props.line_height.get_untracked();
-    let rows = virtual_list(count, move |at| {
+    let rows = list(count, move |at| {
         render_row(
             row_state.clone(),
             props,
