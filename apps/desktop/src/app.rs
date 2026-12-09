@@ -86170,6 +86170,7 @@ impl VibexWorkbench {
                             |this| {
                                 this.child(
                                     self.render_process_detail(
+                                        format!("image-reference:{}", row.id),
                                         locale::text("Image reference", "图片引用", "圖片參照")
                                             .to_string(),
                                         image.image_reference.clone().unwrap_or_default(),
@@ -86333,11 +86334,14 @@ impl VibexWorkbench {
             .into_any_element()
     }
 
-    fn render_process_detail_value(&self, value: String, cx: &App) -> AnyElement {
+    fn render_process_detail_value(&self, id: String, value: String, cx: &App) -> AnyElement {
         div()
             .min_w_0()
             .max_h(px(160.0))
+            // Key the `Scrollable` state explicitly after `overflow_y_scrollbar()` so
+            // multiple detail boxes do not share a `Location::caller()` scroll handle.
             .overflow_y_scrollbar()
+            .id(id)
             .rounded_md()
             .bg(cx.theme().muted.opacity(0.55))
             .px(px(10.0))
@@ -86352,7 +86356,13 @@ impl VibexWorkbench {
             .into_any_element()
     }
 
-    fn render_process_detail(&self, label: String, value: String, cx: &App) -> AnyElement {
+    fn render_process_detail(
+        &self,
+        id: String,
+        label: String,
+        value: String,
+        cx: &App,
+    ) -> AnyElement {
         v_flex()
             .min_w_0()
             .child(
@@ -86363,7 +86373,7 @@ impl VibexWorkbench {
                     .text_color(cx.theme().muted_foreground)
                     .child(label.to_uppercase()),
             )
-            .child(self.render_process_detail_value(value, cx))
+            .child(self.render_process_detail_value(id, value, cx))
             .into_any_element()
     }
 
@@ -86501,6 +86511,7 @@ impl VibexWorkbench {
             .enumerate()
             .map(|(index, block)| match block {
                 ToolCardDetailBlock::Invocation { value, .. } => self.render_process_detail(
+                    format!("tool-detail:{row_id}:{index}:input"),
                     locale::text("Input", "输入", "輸入").to_string(),
                     value.clone(),
                     cx,
@@ -86622,9 +86633,12 @@ impl VibexWorkbench {
                             .child(summary.clone())
                     }))
                     .into_any_element(),
-                ToolCardDetailBlock::Mono { label, value } => {
-                    self.render_process_detail(label.clone(), value.clone(), cx)
-                }
+                ToolCardDetailBlock::Mono { label, value } => self.render_process_detail(
+                    format!("tool-detail:{row_id}:{index}:mono"),
+                    label.clone(),
+                    value.clone(),
+                    cx,
+                ),
                 ToolCardDetailBlock::Rows { rows } => v_flex()
                     .min_w_0()
                     .gap_1()
@@ -86729,6 +86743,7 @@ impl VibexWorkbench {
             cx.theme()
                 .background
                 .opacity(if cx.theme().is_dark() { 0.55 } else { 0.65 });
+        let output_scroll_id = format!("{id}:output");
         v_flex()
             .id(SharedString::from(id))
             .min_w_0()
@@ -86775,7 +86790,10 @@ impl VibexWorkbench {
                         div()
                             .min_w_0()
                             .max_h(px(200.0))
+                            // Key the `Scrollable` state explicitly after `overflow_y_scrollbar()` so
+                            // multiple expanded terminal cards do not share one scroll handle.
                             .overflow_y_scrollbar()
+                            .id(output_scroll_id)
                             .border_t_1()
                             .border_color(cx.theme().border.opacity(0.52))
                             .bg(output_surface)
@@ -87588,7 +87606,11 @@ impl VibexWorkbench {
                             .child(description),
                     )
                     .when_some(projection.action, |this, action| {
-                        this.child(self.render_process_detail_value(action, cx))
+                        this.child(self.render_process_detail_value(
+                            format!("permission-action:{}", row.id),
+                            action,
+                            cx,
+                        ))
                     })
                     .when(!projection.details.is_empty(), |this| {
                         this.child(
