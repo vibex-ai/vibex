@@ -343,6 +343,13 @@ fn shortest_wrapped_delta(current: f32, target: f32, period: f32) -> f32 {
     delta
 }
 
+/// Maps a wheel event's point deltas `(dx, dy)` along the stronger axis to a
+/// carousel `scroll_offset` delta.
+#[inline]
+fn carousel_wheel_step(dx: f32, dy: f32) -> f32 {
+    if dx.abs() > dy.abs() { dx } else { dy }
+}
+
 /// Computes smooth alpha fade (`0.0..=1.0`) near the left and right edges of
 /// the adoption stage so Bots dissolve gently into the canvas.
 #[inline]
@@ -583,12 +590,7 @@ pub fn bot_adoption_stage(
         })
         .on_wheel(move |ev: &WheelEvent| {
             let pts = ev.delta.points(px(36.0));
-            let primary = if pts.x.0.abs() > pts.y.0.abs() {
-                pts.x.0
-            } else {
-                pts.y.0
-            };
-            let step = -primary;
+            let step = carousel_wheel_step(pts.x.0, pts.y.0);
             let mx = ev.position.x.0;
             let my = ev.position.y.0;
             let (hit, released) = carousel.runtime.with(|rt| {
@@ -1365,13 +1367,7 @@ pub fn avatar_preset_carousel(
         })
         .on_wheel(move |ev: &WheelEvent| {
             let pts = ev.delta.points(px(34.0));
-            let primary = if pts.x.0.abs() > pts.y.0.abs() {
-                pts.x.0
-            } else {
-                pts.y.0
-            };
-            // Negative delta (wheel down / swipe left) advances scroll_offset right-to-left.
-            let step = -primary;
+            let step = carousel_wheel_step(pts.x.0, pts.y.0);
             let mx = ev.position.x.0;
             let my = ev.position.y.0;
             let hit = carousel.runtime.with(|rt| {
@@ -1782,5 +1778,13 @@ mod tests {
             seen.len() >= 4,
             "randomized cheer picker should explore multiple distinct reactions"
         );
+    }
+
+    #[test]
+    fn carousel_wheel_step_uses_dominant_axis_without_inversion() {
+        assert_eq!(super::carousel_wheel_step(0.0, 36.0), 36.0);
+        assert_eq!(super::carousel_wheel_step(0.0, -36.0), -36.0);
+        assert_eq!(super::carousel_wheel_step(-24.0, 8.0), -24.0);
+        assert_eq!(super::carousel_wheel_step(24.0, -8.0), 24.0);
     }
 }

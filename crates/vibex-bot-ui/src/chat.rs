@@ -12,6 +12,7 @@ use vibex_core::{
     AgentMessagePhase, BotAvatar, BotAvatarKind, BotExpressionState, BotId, BotRoomMessage,
     BotRoomRecord, BotRoomSenderKind, BotSoulDriftResolution, BotStatusSnapshot,
     BotTimelineEventKind, BotTimelineEventPayload, ProjectId, TimelineItem, TimelinePayload,
+    VIBEX_USE_REACTION_CORRELATION_PREFIX,
 };
 
 use crate::{
@@ -321,6 +322,40 @@ fn collect_direct_chat_entries(timeline: &[TimelineItem]) -> (Vec<DirectRenderEn
     let has_active_streaming =
         matches!(entries.last(), Some(DirectRenderEntry::StreamingBot { .. }));
     (entries, has_active_streaming)
+}
+
+/// Collects the latest emoji reaction attached to each user message item ID
+/// from hidden `SystemNotice` timeline entries tagged with
+/// [`VIBEX_USE_REACTION_CORRELATION_PREFIX`]. When the Bot updates its reaction
+/// on the same message, the highest `sequence` wins.
+fn collect_user_message_reactions(timeline: &[TimelineItem]) -> HashMap<String, String> {
+    let mut by_target: HashMap<String, (i64, String)> = HashMap::new();
+    for item in timeline {
+        let TimelinePayload::SystemNotice(notice) = &item.payload else {
+            continue;
+        };
+        let Some(target_id) = item
+            .provider_correlation_id
+            .as_deref()
+            .and_then(|corr| corr.strip_prefix(VIBEX_USE_REACTION_CORRELATION_PREFIX))
+        else {
+            continue;
+        };
+        let emoji = notice.message.trim();
+        if emoji.is_empty() {
+            continue;
+        }
+        match by_target.get(target_id) {
+            Some((prev_seq, _)) if *prev_seq > item.sequence => {}
+            _ => {
+                by_target.insert(target_id.to_string(), (item.sequence, emoji.to_string()));
+            }
+        }
+    }
+    by_target
+        .into_iter()
+        .map(|(target_id, (_, emoji))| (target_id, emoji))
+        .collect()
 }
 
 /// Smooth ease-out top fade veil rendered with GPUI-native multi-stop linear
@@ -698,6 +733,7 @@ pub fn render_direct_chat(
     // 3. Conversation timeline stream with consecutive grouping & live delta streaming
     let (visible_entries, has_active_streaming) =
         collect_direct_chat_entries(&snap.direct_timeline);
+    let user_reactions = collect_user_message_reactions(&snap.direct_timeline);
 
     let mut stream = view()
         .w_full()
@@ -797,10 +833,10 @@ pub fn render_direct_chat(
                 let item = &snap.direct_timeline[*orig_idx];
                 match &item.payload {
                     TimelinePayload::UserMessage(msg) => {
+                        let reaction = user_reactions.get(item.id.as_str()).cloned();
                         let mut bubble = view()
-                            .flex_shrink(1.0)
                             .min_w(px(0.0))
-                            .max_w(px(530.0))
+                            .max_w(relative(1.0))
                             .overflow_hidden()
                             .px(px(14.0))
                             .py(px(9.5))
@@ -856,12 +892,42 @@ pub fn render_direct_chat(
                             bubble = bubble.child(atts);
                         }
 
+                        let mut bubble_wrap = view()
+                            .relative()
+                            .flex_shrink(1.0)
+                            .min_w(px(0.0))
+                            .max_w(px(530.0))
+                            .child(bubble);
+
+                        let has_reaction = reaction.is_some();
+                        if let Some(emoji) = reaction {
+                            bubble_wrap = bubble_wrap.child(
+                                view()
+                                    .absolute()
+                                    .bottom(px(-10.0))
+                                    .right(px(8.0))
+                                    .h(px(22.0))
+                                    .min_w(px(22.0))
+                                    .px(px(6.0))
+                                    .rounded_full()
+                                    .bg(theme.surface_elevated)
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
+                                    .shadow_2xs()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(text(emoji).text_size(px(12.5))),
+                            );
+                        }
+
                         let excerpt = make_quote_excerpt(&msg.text);
                         let you_label = locale.tr("You", "你", "你").to_string();
                         let mut row = view()
                             .w_full()
                             .min_w(px(0.0))
                             .pt(top_gap)
+                            .pb(if has_reaction { px(12.0) } else { px(0.0) })
                             .flex_row()
                             .items_center()
                             .justify_end()
@@ -890,7 +956,7 @@ pub fn render_direct_chat(
                             );
                         }
 
-                        stream = stream.child(row.child(bubble));
+                        stream = stream.child(row.child(bubble_wrap));
                     }
                     TimelinePayload::AgentMessage(msg) => {
                         let copy_txt = msg.text.clone();
@@ -3581,6 +3647,28 @@ mod tests {
         let long_bot_msg = "Hello! I am 12321, a persistent engineering Bot. I can plan tasks, delegate code changes, inspect git diffs, and run background routines for your workspace.";
         let short_user_msg = "hi";
 
+        let long_user_item = make_item(
+            3,
+            1_200,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: long_user_msg.into(),
+                ..Default::default()
+            }),
+        );
+        let mut reaction_item = make_item(
+            4,
+            1_250,
+            TimelinePayload::SystemNotice(vibex_core::SystemNoticePayload {
+                level: vibex_core::SystemNoticeLevel::Info,
+                message: "🔥".into(),
+            }),
+        );
+        reaction_item.provider_correlation_id = Some(format!(
+            "{}{}",
+            vibex_core::VIBEX_USE_REACTION_CORRELATION_PREFIX,
+            long_user_item.id
+        ));
+
         let mut snap = BotSpaceSnapshot::default();
         snap.statuses.push(status.clone());
         snap.direct_timeline = vec![
@@ -3600,14 +3688,8 @@ mod tests {
                     is_final: true,
                 }),
             ),
-            make_item(
-                3,
-                1_200,
-                TimelinePayload::UserMessage(UserMessagePayload {
-                    text: long_user_msg.into(),
-                    ..Default::default()
-                }),
-            ),
+            long_user_item,
+            reaction_item,
         ];
 
         FIXTURE.with(|cell| {
@@ -3669,12 +3751,15 @@ mod tests {
             for (id, txt) in texts {
                 if txt == short_user_msg
                     || txt == long_user_msg
+                    || txt == "🔥"
                     || txt.contains("persistent engineering Bot")
                 {
                     let key = if txt == short_user_msg {
                         "short_user"
                     } else if txt == long_user_msg {
                         "long_user"
+                    } else if txt == "🔥" {
+                        "reaction_pill"
                     } else {
                         "long_bot"
                     };
@@ -3685,11 +3770,14 @@ mod tests {
             found
         };
 
-        // 1. Narrow viewport (240px): every bubble must stay completely inside [0, 240]
-        //    and wrap vertically rather than overflowing left or right.
+        // 1. Narrow viewport (240px): every bubble and edge reaction pill must stay
+        //    completely inside [0, 240] and wrap vertically rather than overflowing.
         let narrow = measure_at(240.0);
         let narrow_user = narrow.get("long_user").expect("long user bubble");
         let narrow_bot = narrow.get("long_bot").expect("long bot bubble");
+        let narrow_reaction = narrow
+            .get("reaction_pill")
+            .expect("bot reaction pill on user message");
         assert!(
             narrow_user.origin.x.0 >= 0.0
                 && narrow_user.origin.x.0 + narrow_user.size.width.0 <= 240.5,
@@ -3698,6 +3786,11 @@ mod tests {
         assert!(
             narrow_user.size.height.0 > 40.0,
             "narrow long user bubble should wrap onto multiple lines: {narrow_user:?}"
+        );
+        assert!(
+            narrow_reaction.origin.x.0 >= narrow_user.origin.x.0
+                && narrow_reaction.origin.x.0 + narrow_reaction.size.width.0 <= 240.5,
+            "narrow reaction pill should stay inside viewport and anchor to user bubble: {narrow_reaction:?} vs {narrow_user:?}"
         );
         assert!(
             narrow_bot.origin.x.0 >= 0.0
@@ -3714,6 +3807,9 @@ mod tests {
         let wide_short = wide.get("short_user").expect("short user bubble");
         let wide_user = wide.get("long_user").expect("long user bubble");
         let wide_bot = wide.get("long_bot").expect("long bot bubble");
+        let wide_reaction = wide
+            .get("reaction_pill")
+            .expect("bot reaction pill on wide viewport");
         assert!(
             wide_short.size.width.0 < 120.0,
             "short user bubble should hug content on wide viewport: {wide_short:?}"
@@ -3725,6 +3821,66 @@ mod tests {
         assert!(
             wide_bot.size.width.0 <= 620.5,
             "long bot bubble should respect max_w(620): {wide_bot:?}"
+        );
+        assert!(
+            wide_reaction.origin.y.0 >= wide_user.origin.y.0 + wide_user.size.height.0 - 20.0,
+            "reaction pill should anchor near lower edge of user bubble: {wide_reaction:?} vs {wide_user:?}"
+        );
+    }
+
+    #[test]
+    fn collect_user_message_reactions_picks_latest_sequence_and_ignores_unrelated_notices() {
+        let user = make_item(
+            1,
+            1_000,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "hello".into(),
+                ..Default::default()
+            }),
+        );
+        let mut first_react = make_item(
+            2,
+            1_100,
+            TimelinePayload::SystemNotice(vibex_core::SystemNoticePayload {
+                level: vibex_core::SystemNoticeLevel::Info,
+                message: "👀".into(),
+            }),
+        );
+        first_react.provider_correlation_id = Some(format!(
+            "{}{}",
+            vibex_core::VIBEX_USE_REACTION_CORRELATION_PREFIX,
+            user.id
+        ));
+
+        let mut updated_react = make_item(
+            5,
+            1_200,
+            TimelinePayload::SystemNotice(vibex_core::SystemNoticePayload {
+                level: vibex_core::SystemNoticeLevel::Info,
+                message: " ✅ ".into(),
+            }),
+        );
+        updated_react.provider_correlation_id = first_react.provider_correlation_id.clone();
+
+        let unrelated = make_item(
+            6,
+            1_300,
+            TimelinePayload::SystemNotice(vibex_core::SystemNoticePayload {
+                level: vibex_core::SystemNoticeLevel::Info,
+                message: "plain notice".into(),
+            }),
+        );
+
+        let reactions = super::collect_user_message_reactions(&[
+            user.clone(),
+            updated_react,
+            first_react,
+            unrelated,
+        ]);
+        assert_eq!(reactions.len(), 1);
+        assert_eq!(
+            reactions.get(user.id.as_str()).map(String::as_str),
+            Some("✅")
         );
     }
 }
