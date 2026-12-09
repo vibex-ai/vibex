@@ -215,6 +215,122 @@ enum UnknownMutationQuery {
     AgentMessage(GetMessageSubmissionRequest),
 }
 
+#[cfg(not(target_family = "wasm"))]
+const MAX_REMOTE_INLINE_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+
+#[cfg(not(target_family = "wasm"))]
+fn remote_inline_image_mime_from_extension(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/x-icon"),
+        "tif" | "tiff" => Some("image/tiff"),
+        "svg" => Some("image/svg+xml"),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn remote_inline_image_path_and_mime(
+    attachment: &vibex_core::MessageAttachment,
+) -> Option<(std::path::PathBuf, String)> {
+    let uri = attachment.uri.as_deref()?.trim();
+    if uri.is_empty()
+        || uri.starts_with("data:")
+        || uri.starts_with("http://")
+        || uri.starts_with("https://")
+        || uri.starts_with(vibex_core::UI_SURFACE_QUOTE_URI_PREFIX)
+        || uri.starts_with(vibex_core::INLINE_ATTACHMENT_URI_PREFIX)
+    {
+        return None;
+    }
+    let path = if let Ok(url) = url::Url::parse(uri)
+        && url.scheme() == "file"
+    {
+        url.to_file_path()
+            .ok()
+            .or_else(|| uri.strip_prefix("file://").map(std::path::PathBuf::from))?
+    } else if let Some(stripped) = uri.strip_prefix("file://") {
+        std::path::PathBuf::from(stripped)
+    } else if std::path::Path::new(uri).is_absolute() {
+        std::path::PathBuf::from(uri)
+    } else {
+        return None;
+    };
+    let mime = attachment
+        .mime_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| value.to_ascii_lowercase().starts_with("image/"))
+        .map(|value| value.to_ascii_lowercase())
+        .or_else(|| remote_inline_image_mime_from_extension(&path).map(str::to_string))?;
+    Some((path, mime))
+}
+
+/// Encodes client-local image `file://` attachments into `data:image/...;base64,...`
+/// URIs before they cross the Remote v2 wire.
+///
+/// A remote host cannot read paths inside the client machine's local filesystem
+/// (such as `<client_home>/clipboard-attachments/...`). Carrying the image bytes
+/// inline lets both the remote host's desktop UI and its agent providers read
+/// the picture, while leaving remote-workspace or non-image references untouched.
+#[cfg(not(target_family = "wasm"))]
+async fn inline_local_image_attachments(attachments: &mut [vibex_core::MessageAttachment]) {
+    for attachment in attachments.iter_mut() {
+        let Some((path, mime)) = remote_inline_image_path_and_mime(attachment) else {
+            continue;
+        };
+        let Ok(metadata) = tokio::fs::metadata(&path).await else {
+            continue;
+        };
+        if !metadata.is_file()
+            || metadata.len() == 0
+            || metadata.len() > MAX_REMOTE_INLINE_IMAGE_BYTES
+        {
+            continue;
+        }
+        let Ok(bytes) = tokio::fs::read(&path).await else {
+            continue;
+        };
+        if bytes.is_empty() || (bytes.len() as u64) > MAX_REMOTE_INLINE_IMAGE_BYTES {
+            continue;
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        attachment.uri = Some(format!("data:{mime};base64,{encoded}"));
+        if attachment
+            .mime_type
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
+        {
+            attachment.mime_type = Some(mime);
+        }
+    }
+}
+
+#[cfg(target_family = "wasm")]
+async fn inline_local_image_attachments(_attachments: &mut [vibex_core::MessageAttachment]) {}
+
+async fn inline_local_image_attachments_in_sidebar_mutation(
+    mutation: &mut vibex_core::RemoteSidebarOrganizationMutation,
+) {
+    match mutation {
+        vibex_core::RemoteSidebarOrganizationMutation::EnqueueQueuedSend {
+            attachments, ..
+        }
+        | vibex_core::RemoteSidebarOrganizationMutation::SetQueuedSend { attachments, .. }
+        | vibex_core::RemoteSidebarOrganizationMutation::EnqueueScheduledSend {
+            attachments, ..
+        } => {
+            inline_local_image_attachments(attachments).await;
+        }
+        _ => {}
+    }
+}
+
 impl Clone for WebRemoteBackend {
     fn clone(&self) -> Self {
         Self {
@@ -467,9 +583,10 @@ impl WebRemoteBackend {
     /// refuses the change when its own layout has moved on since.
     pub async fn mutate_sidebar_organization(
         &self,
-        mutation: vibex_core::RemoteSidebarOrganizationMutation,
+        mut mutation: vibex_core::RemoteSidebarOrganizationMutation,
         expected_revision: Option<u64>,
     ) -> BackendResult<vibex_core::RemoteSidebarOrganizationSnapshot> {
+        inline_local_image_attachments_in_sidebar_mutation(&mut mutation).await;
         let payload = RemoteAgentRequest::MutateSidebarOrganization(
             vibex_core::RemoteSidebarOrganizationMutateRequest {
                 auth: self.auth(),
@@ -1086,14 +1203,16 @@ impl AgentBackend for WebRemoteBackend {
             request.validate()?;
             let key = Self::mutation_key(&request);
             let request_id = request.request_id.clone();
+            let mut request_payload = request.payload;
+            inline_local_image_attachments(&mut request_payload.message.attachments).await;
             let query = GetMessageSubmissionRequest {
-                session_id: request.payload.message.session_id.clone(),
-                message_idempotency_key: request.payload.message.message_idempotency_key.clone(),
+                session_id: request_payload.message.session_id.clone(),
+                message_idempotency_key: request_payload.message.message_idempotency_key.clone(),
             };
             let payload = RemoteAgentRequest::SendMessageWithMentions(
                 vibex_core::RemoteTeamMutationRequest {
                     auth: this.auth(),
-                    request: request.payload,
+                    request: request_payload,
                     idempotency_key: key.clone(),
                 },
             );
@@ -1775,13 +1894,15 @@ impl AgentBackend for WebRemoteBackend {
             request.validate()?;
             let key = Self::mutation_key(&request);
             let request_id = request.request_id.clone();
+            let mut request_payload = request.payload;
+            inline_local_image_attachments(&mut request_payload.attachments).await;
             let query = GetMessageSubmissionRequest {
-                session_id: request.payload.session_id.clone(),
-                message_idempotency_key: request.payload.message_idempotency_key.clone(),
+                session_id: request_payload.session_id.clone(),
+                message_idempotency_key: request_payload.message_idempotency_key.clone(),
             };
             let payload = RemoteAgentRequest::SendMessage(RemoteAgentSendMessageRequest {
                 auth: this.auth(),
-                request: request.payload,
+                request: request_payload,
             });
             this.remember_unknown_query(&request_id, UnknownMutationQuery::AgentMessage(query));
             let value = match this
@@ -2065,10 +2186,12 @@ impl AgentBackend for WebRemoteBackend {
         Box::pin(async move {
             request.validate()?;
             let key = Self::mutation_key(&request);
+            let mut request_payload = request.payload;
+            inline_local_image_attachments(&mut request_payload.message.attachments).await;
             let payload =
                 RemoteAgentRequest::ReplaceUserMessage(RemoteAgentReplaceUserMessageRequest {
                     auth: this.auth(),
-                    payload: request.payload,
+                    payload: request_payload,
                 });
             let value = this
                 .rpc(
@@ -2587,10 +2710,12 @@ impl AgentBackend for WebRemoteBackend {
         Box::pin(async move {
             request.validate()?;
             let key = Self::mutation_key(&request);
+            let mut request_payload = request.payload;
+            inline_local_image_attachments(&mut request_payload.attachments).await;
             let payload =
                 RemoteAgentRequest::ExecuteCommand(vibex_core::RemoteAgentExecuteCommandRequest {
                     auth: this.auth(),
-                    request: request.payload,
+                    request: request_payload,
                 });
             let value = this
                 .rpc(
@@ -10220,6 +10345,99 @@ mod tests {
             "send_message_with_mentions"
         );
         assert!(backend.unknown_mutation_queries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn remote_send_inlines_local_image_attachments_as_data_urls() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibex-remote-inline-image-test-{}",
+            vibex_core::RequestId::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png_path = dir.join("pasted.png");
+        let code_path = dir.join("notes.rs");
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-bytes";
+        std::fs::write(&png_path, png_bytes).unwrap();
+        std::fs::write(&code_path, b"fn main() {}").unwrap();
+
+        let transport = Arc::new(MockTransport::new([]));
+        transport.set_server_info(full_control_server_info(&["agent", "agent_team"]));
+        let backend = WebRemoteBackend::new(
+            transport.clone(),
+            RemoteAuthProof {
+                device_id: vibex_core::DeviceId::new(),
+                auth_token: "test".into(),
+            },
+        );
+
+        let mut request = team_send_request();
+        request.message.attachments = vec![
+            vibex_core::MessageAttachment {
+                label: "粘贴的图片.png".to_string(),
+                mime_type: Some("image/png".to_string()),
+                uri: Some(format!("file://{}", png_path.display())),
+                inline_text_offset: Some(0),
+            },
+            vibex_core::MessageAttachment {
+                label: "notes.rs".to_string(),
+                mime_type: Some("text/plain".to_string()),
+                uri: Some(format!("file://{}", code_path.display())),
+                inline_text_offset: Some(1),
+            },
+            vibex_core::MessageAttachment {
+                label: "remote-only.png".to_string(),
+                mime_type: Some("image/png".to_string()),
+                uri: Some("file:///nonexistent-remote-host/assets/remote-only.png".to_string()),
+                inline_text_offset: Some(2),
+            },
+            vibex_core::MessageAttachment {
+                label: "already-inline.png".to_string(),
+                mime_type: Some("image/png".to_string()),
+                uri: Some("data:image/png;base64,AAAA".to_string()),
+                inline_text_offset: Some(3),
+            },
+        ];
+
+        assert_eq!(
+            backend
+                .send_message_with_mentions(MutationRequest::new(request))
+                .await
+                .unwrap_err()
+                .code,
+            "mock_unavailable"
+        );
+        let sent = transport.requests();
+        assert_eq!(sent.len(), 1);
+        let attachments =
+            sent[0].payload.as_ref().unwrap()["data"]["request"]["message"]["attachments"]
+                .as_array()
+                .expect("send_message_with_mentions should carry attachments");
+        assert_eq!(attachments.len(), 4);
+
+        let expected_data_uri = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(png_bytes)
+        );
+        assert_eq!(
+            attachments[0]["uri"].as_str(),
+            Some(expected_data_uri.as_str())
+        );
+        assert_eq!(attachments[0]["label"].as_str(), Some("粘贴的图片.png"));
+        assert_eq!(attachments[0]["inlineTextOffset"].as_u64(), Some(0));
+        assert_eq!(
+            attachments[1]["uri"].as_str(),
+            Some(format!("file://{}", code_path.display()).as_str())
+        );
+        assert_eq!(
+            attachments[2]["uri"].as_str(),
+            Some("file:///nonexistent-remote-host/assets/remote-only.png")
+        );
+        assert_eq!(
+            attachments[3]["uri"].as_str(),
+            Some("data:image/png;base64,AAAA")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

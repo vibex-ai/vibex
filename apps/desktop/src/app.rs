@@ -13343,6 +13343,10 @@ pub struct VibexWorkbench {
     /// MCP App UI surfaces fetched from a paired remote runtime (isolated from
     /// any parked local `DesktopRuntime` profile).
     remote_ui_browser_service: Option<vibex_browser::BrowserService>,
+    /// Remote summary user-message rows whose background inline-attachment
+    /// detail read failed, keyed by `(session_id, row_id)` so failed reads do
+    /// not spin on every render.
+    timeline_inline_attachment_detail_failed: BTreeSet<(String, String)>,
     remote_sidebar_organization_revision: Option<u64>,
     pending_remote_sidebar_mutations: VecDeque<PendingRemoteSidebarMutation>,
     remote_sidebar_mutation_task: Option<Task<()>>,
@@ -14691,7 +14695,7 @@ impl VibexWorkbench {
         {
             return;
         }
-        let candidates = self
+        let mut candidates = self
             .timeline_command_expansion
             .iter()
             .filter(|(_, expanded)| **expanded)
@@ -14699,6 +14703,30 @@ impl VibexWorkbench {
             .filter(|row_id| !self.timeline_detail_in_flight.contains(row_id))
             .take(AGENT_TIMELINE_DETAIL_MAX_IN_FLIGHT - self.timeline_detail_in_flight.len())
             .collect::<Vec<_>>();
+        let remaining = AGENT_TIMELINE_DETAIL_MAX_IN_FLIGHT
+            .saturating_sub(self.timeline_detail_in_flight.len() + candidates.len());
+        if remaining > 0 {
+            let inline_candidates = self
+                .conversation_turns_cache
+                .iter()
+                .filter_map(|turn| turn.user_row.as_ref())
+                .filter(|row| {
+                    !self.timeline_detail_in_flight.contains(&row.id)
+                        && !candidates.contains(&row.id)
+                })
+                .filter(|row| {
+                    self.timeline_row_latest_item(row).is_some_and(|item| {
+                        timeline_item_needs_inline_attachment_detail(item)
+                            && !self
+                                .timeline_inline_attachment_detail_failed
+                                .contains(&(item.session_id.as_str().to_string(), row.id.clone()))
+                    })
+                })
+                .map(|row| row.id.clone())
+                .take(remaining)
+                .collect::<Vec<_>>();
+            candidates.extend(inline_candidates);
+        }
         for row_id in candidates {
             self.request_timeline_detail(&row_id, cx);
         }
@@ -14792,9 +14820,27 @@ impl VibexWorkbench {
             return;
         }
         let item = match outcome {
-            Ok(item) => item,
+            Ok(item) => {
+                self.timeline_inline_attachment_detail_failed
+                    .remove(&(session_id.as_str().to_string(), row_id.to_string()));
+                item
+            }
             Err(error) => {
-                self.agent_error = Some(format!("{}: {}", error.code, error.message));
+                let is_inline_attachment_row = self
+                    .timeline_row_sequence(row_id)
+                    .and_then(|sequence| {
+                        self.timeline
+                            .items
+                            .iter()
+                            .find(|item| item.sequence == sequence)
+                    })
+                    .is_some_and(timeline_item_needs_inline_attachment_detail);
+                if is_inline_attachment_row {
+                    self.timeline_inline_attachment_detail_failed
+                        .insert((session_id.as_str().to_string(), row_id.to_string()));
+                } else {
+                    self.agent_error = Some(format!("{}: {}", error.code, error.message));
+                }
                 return;
             }
         };
@@ -15698,6 +15744,7 @@ impl VibexWorkbench {
             settings_view,
             remote_client: None,
             remote_ui_browser_service: None,
+            timeline_inline_attachment_detail_failed: BTreeSet::new(),
             remote_sidebar_organization_revision: None,
             pending_remote_sidebar_mutations: VecDeque::new(),
             remote_sidebar_mutation_task: None,
@@ -22277,6 +22324,7 @@ impl VibexWorkbench {
     /// needs no boot.
     fn install_remote_client(&mut self, client: DesktopRemoteClient, cx: &mut Context<Self>) {
         self.park_local_runtime(cx);
+        self.timeline_inline_attachment_detail_failed.clear();
         let runtime_id = client.runtime_id.clone();
         self.runtime_connect_errors.remove(&runtime_id);
         // The registry on disk is the authority for which runtimes exist: the
@@ -23380,6 +23428,7 @@ impl VibexWorkbench {
     /// Shared by the first boot and by switching back from a remote runtime,
     /// which is why it neither starts nor stops the runtime itself.
     fn install_local_runtime(&mut self, runtime: Arc<DesktopRuntime>, cx: &mut Context<Self>) {
+        self.timeline_inline_attachment_detail_failed.clear();
         self.runtime_status = RuntimeStatus::Ready;
         self.runtime_note = None;
         self.runtime = Some(runtime.clone());
@@ -49325,6 +49374,24 @@ impl VibexWorkbench {
             return;
         }
         let measured_turn_id = turn_id.clone();
+        let clipboard_bucket = self
+            .config
+            .as_ref()
+            .map(|config| config.home_dir.join("clipboard-attachments"));
+        let attachments =
+            attachments
+                .into_iter()
+                .map(|mut attachment| {
+                    if attachment.uri.as_deref().is_some_and(|uri| {
+                        uri.trim().to_ascii_lowercase().starts_with("data:image/")
+                    }) && let Some(path) =
+                        message_attachment_image_file(&attachment, clipboard_bucket.as_deref())
+                    {
+                        attachment.uri = Some(format!("file://{}", path.to_string_lossy()));
+                    }
+                    attachment
+                })
+                .collect::<Vec<_>>();
         let (initial, attachments, serial) =
             composer_queue_edit_insertion(&initial, &attachments, self.composer_attachment_serial);
         self.composer_attachment_serial = serial;
@@ -99507,6 +99574,24 @@ fn message_attachment_image_file(
     }
     let (format, bytes) = decode_data_image(uri)?;
     persist_clipboard_image(clipboard_bucket?, &Image::from_bytes(format, bytes)).ok()
+}
+
+/// Whether a timeline item is a remote summary user message whose inline image
+/// bytes were replaced with a `vibex-inline-attachment://` marker and should be
+/// hydrated via `fetch_timeline_item`.
+fn timeline_item_needs_inline_attachment_detail(item: &vibex_core::TimelineItem) -> bool {
+    if item.has_complete_payload() {
+        return false;
+    }
+    let vibex_core::TimelinePayload::UserMessage(message) = &item.payload else {
+        return false;
+    };
+    message.attachments.iter().any(|attachment| {
+        attachment
+            .uri
+            .as_deref()
+            .is_some_and(|uri| vibex_core::inline_attachment_index(uri).is_some())
+    })
 }
 
 /// Write picture bytes into the clipboard attachment bucket and answer the
@@ -157651,6 +157736,42 @@ mod tests {
             ..attachment
         };
         assert_eq!(message_attachment_image_file(&unreadable, None), None);
+    }
+
+    #[test]
+    fn timeline_item_needs_inline_attachment_detail_tracks_remote_summary_markers() {
+        let item = vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::new(),
+            session_id: VibexSessionId::new(),
+            sequence: 1,
+            timestamp_ms: 1,
+            source: vibex_core::TimelineSource::User,
+            kind: vibex_core::TimelineItemKind::UserMessage,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload: vibex_core::TimelinePayload::UserMessage(UserMessagePayload {
+                text: "check screenshot".into(),
+                attachments: vec![MessageAttachment {
+                    label: "粘贴的图片.png".into(),
+                    mime_type: Some("image/png".into()),
+                    uri: Some("data:image/png;base64,iVBORw0KGgo=".into()),
+                    inline_text_offset: Some(0),
+                }],
+                ..Default::default()
+            }),
+        };
+        assert!(
+            !timeline_item_needs_inline_attachment_detail(&item),
+            "a full detail item already carries inline image bytes"
+        );
+        let remote_summary = item.into_remote_summary();
+        assert!(
+            timeline_item_needs_inline_attachment_detail(&remote_summary),
+            "a remote summary item with vibex-inline-attachment:// must be hydrated"
+        );
     }
 
     #[test]
