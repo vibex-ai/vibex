@@ -528,7 +528,7 @@ pub fn render_direct_chat(
 
     // 2. Optional banners (Paused / SOUL drift / Active workers) rendered inside the
     //    scrollable stream below the floating capsule clearance.
-    let mut banners = view().w_full().gap(px(6.0));
+    let mut banners = view().w_full().min_w(px(0.0)).gap(px(6.0));
     let mut has_banners = false;
     if bot.paused {
         has_banners = true;
@@ -537,6 +537,7 @@ pub fn render_direct_chat(
         banners = banners.child(
             view()
                 .w_full()
+                .min_w(px(0.0))
                 .px(px(14.0))
                 .py(px(8.0))
                 .rounded(px(14.0))
@@ -544,18 +545,22 @@ pub fn render_direct_chat(
                 .border_1()
                 .border_color(theme.border_subtle)
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap(px(8.0))
                 .child(
                     text(locale.tr(
                         "This Bot is paused and won't run routines or background tasks.",
                         "此 Bot 已暂停，不会运行例行任务或后台工作。",
                         "此 Bot 已暫停，不會執行例行任務或背景工作。",
                     ))
+                    .flex_1()
+                    .min_w(px(0.0))
                     .text_size(px(12.0))
                     .text_color(theme.warning),
                 )
-                .child(pill_button(
+                .child(view().flex_shrink_0().child(pill_button(
                     locale.tr("Resume", "恢复", "恢復"),
                     Some(icons::play()),
                     pal.soft_tint,
@@ -568,7 +573,7 @@ pub fn render_direct_chat(
                             paused: false,
                         })
                     },
-                )),
+                ))),
         );
     }
 
@@ -581,6 +586,7 @@ pub fn render_direct_chat(
         banners = banners.child(
             view()
                 .w_full()
+                .min_w(px(0.0))
                 .px(px(14.0))
                 .py(px(8.0))
                 .rounded(px(14.0))
@@ -588,6 +594,7 @@ pub fn render_direct_chat(
                 .border_1()
                 .border_color(theme.border_subtle)
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(10.0))
@@ -597,12 +604,16 @@ pub fn render_direct_chat(
                         "磁盘上的 SOUL.md 已被外部修改。",
                         "磁碟上的 SOUL.md 已被外部修改。",
                     ))
+                    .flex_1()
+                    .min_w(px(0.0))
                     .text_size(px(12.0))
                     .text_color(theme.fg_secondary),
                 )
                 .child(
                     view()
+                        .flex_shrink_0()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(6.0))
                         .child(pill_button(
@@ -690,13 +701,14 @@ pub fn render_direct_chat(
 
     let mut stream = view()
         .w_full()
+        .min_w(px(0.0))
         .max_w(px(760.0))
         .px(px(24.0))
         .pt(px(94.0))
         .pb(px(18.0));
 
     if has_banners {
-        stream = stream.child(view().w_full().pb(px(10.0)).child(banners));
+        stream = stream.child(view().w_full().min_w(px(0.0)).pb(px(10.0)).child(banners));
     }
 
     let rendered_count = visible_entries.len();
@@ -746,12 +758,16 @@ pub fn render_direct_chat(
                     .markdown(Some(SharedString::from(live_text.clone())))
                     .options(MarkdownOptions::default())
                     .selectable(true)
+                    .min_w(px(0.0))
+                    .max_w(relative(1.0))
                     .text_size(px(13.5))
                     .text_color(theme.fg);
 
                 let mut bubble = view()
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
                     .max_w(px(620.0))
-                    .min_w(px(56.0))
+                    .overflow_hidden()
                     .px(px(15.0))
                     .py(px(10.0))
                     .rounded(px(19.0))
@@ -769,6 +785,7 @@ pub fn render_direct_chat(
                 stream = stream.child(
                     view()
                         .w_full()
+                        .min_w(px(0.0))
                         .pt(top_gap)
                         .flex_row()
                         .items_end()
@@ -781,7 +798,10 @@ pub fn render_direct_chat(
                 match &item.payload {
                     TimelinePayload::UserMessage(msg) => {
                         let mut bubble = view()
+                            .flex_shrink(1.0)
+                            .min_w(px(0.0))
                             .max_w(px(530.0))
+                            .overflow_hidden()
                             .px(px(14.0))
                             .py(px(9.5))
                             .rounded(px(19.0))
@@ -801,6 +821,8 @@ pub fn render_direct_chat(
                         if !msg.text.trim().is_empty() {
                             bubble = bubble.child(
                                 text(msg.text.clone())
+                                    .min_w(px(0.0))
+                                    .max_w(relative(1.0))
                                     .text_size(px(13.5))
                                     .line_height(px(20.5))
                                     .text_color(theme.user_bubble_fg),
@@ -838,6 +860,7 @@ pub fn render_direct_chat(
                         let you_label = locale.tr("You", "你", "你").to_string();
                         let mut row = view()
                             .w_full()
+                            .min_w(px(0.0))
                             .pt(top_gap)
                             .flex_row()
                             .items_center()
@@ -847,6 +870,7 @@ pub fn render_direct_chat(
                         if !excerpt.is_empty() {
                             row = row.child(
                                 view()
+                                    .flex_shrink_0()
                                     .opacity(0.32)
                                     .transition_all()
                                     .duration(130.0)
@@ -877,12 +901,16 @@ pub fn render_direct_chat(
                             .markdown(Some(SharedString::from(msg.text.clone())))
                             .options(MarkdownOptions::default())
                             .selectable(true)
+                            .min_w(px(0.0))
+                            .max_w(relative(1.0))
                             .text_size(px(13.5))
                             .text_color(theme.fg);
 
                         let mut bubble = view()
+                            .flex_shrink(1.0)
+                            .min_w(px(0.0))
                             .max_w(px(620.0))
-                            .min_w(px(56.0))
+                            .overflow_hidden()
                             .px(px(15.0))
                             .py(px(10.0))
                             .rounded(px(19.0))
@@ -898,6 +926,7 @@ pub fn render_direct_chat(
                         }
 
                         let actions = view()
+                            .flex_shrink_0()
                             .flex_row()
                             .items_center()
                             .gap(px(2.0))
@@ -930,6 +959,7 @@ pub fn render_direct_chat(
                         stream = stream.child(
                             view()
                                 .w_full()
+                                .min_w(px(0.0))
                                 .pt(top_gap)
                                 .flex_row()
                                 .items_end()
@@ -977,25 +1007,32 @@ pub fn render_direct_chat(
                         stream = stream.child(
                             view()
                                 .w_full()
+                                .min_w(px(0.0))
                                 .pt(px(10.0))
                                 .flex_row()
                                 .justify_center()
                                 .child(
                                     view()
+                                        .flex_shrink(1.0)
+                                        .min_w(px(0.0))
+                                        .max_w(relative(1.0))
                                         .flex_row()
                                         .items_center()
                                         .gap(px(6.0))
                                         .px(px(12.0))
                                         .py(px(6.0))
-                                        .rounded_full()
+                                        .rounded(px(14.0))
                                         .bg(with_alpha(theme.danger, 0.10))
                                         .child(
                                             svg(icons::alert_triangle())
                                                 .size(px(13.0))
+                                                .flex_shrink_0()
                                                 .text_color(theme.danger),
                                         )
                                         .child(
                                             text(err.message.clone())
+                                                .flex_shrink(1.0)
+                                                .min_w(px(0.0))
                                                 .text_size(px(12.0))
                                                 .text_color(theme.danger),
                                         ),
@@ -1014,7 +1051,9 @@ pub fn render_direct_chat(
         let b_dismiss = bridge.clone();
         let bid = bot.id.clone();
         let mut card = view()
+            .flex_shrink(1.0)
             .w_full()
+            .min_w(px(0.0))
             .max_w(px(540.0))
             .p(px(14.0))
             .rounded(px(16.0))
@@ -1025,12 +1064,15 @@ pub fn render_direct_chat(
             .child(
                 view()
                     .w_full()
+                    .min_w(px(0.0))
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
                     .child(
                         text(entry.title.clone())
+                            .flex_1()
+                            .min_w(px(0.0))
                             .text_size(px(13.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.fg),
@@ -1070,6 +1112,7 @@ pub fn render_direct_chat(
         stream = stream.child(
             view()
                 .w_full()
+                .min_w(px(0.0))
                 .pt(px(12.0))
                 .flex_row()
                 .justify_start()
@@ -1091,12 +1134,15 @@ pub fn render_direct_chat(
         stream = stream.child(
             view()
                 .w_full()
+                .min_w(px(0.0))
                 .pt(px(12.0))
                 .flex_row()
                 .justify_start()
                 .child(
                     view()
+                        .flex_shrink(1.0)
                         .w_full()
+                        .min_w(px(0.0))
                         .max_w(px(540.0))
                         .p(px(14.0))
                         .rounded(px(16.0))
@@ -1635,6 +1681,9 @@ pub fn render_direct_chat(
                 }
                 runtime_menu_open.set(next);
             })
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
+            .max_w(relative(1.0))
             .h(px(26.0))
             .px(px(10.0))
             .rounded_full()
@@ -1657,13 +1706,20 @@ pub fn render_direct_chat(
             .duration(130.0)
             .hover(move |s| s.bg(theme.surface_hover))
             .active(|s| s.scale(0.97))
-            .child(svg(icons::cpu()).size(px(12.5)).text_color(if rt_open {
-                pal.accent
-            } else {
-                theme.fg_secondary
-            }))
+            .child(
+                svg(icons::cpu())
+                    .size(px(12.5))
+                    .flex_shrink_0()
+                    .text_color(if rt_open {
+                        pal.accent
+                    } else {
+                        theme.fg_secondary
+                    }),
+            )
             .child(
                 text(runtime_summary.compact_label.clone())
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if rt_open { pal.accent } else { theme.fg })
@@ -1673,6 +1729,8 @@ pub fn render_direct_chat(
         if runtime_summary.has_selection {
             rt_btn = rt_btn.child(
                 text(format!("· {}", runtime_summary.auth_source_label))
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
                     .text_size(px(11.0))
                     .text_color(theme.fg_muted)
                     .truncate(),
@@ -1682,11 +1740,13 @@ pub fn render_direct_chat(
         rt_btn = rt_btn.child(
             svg(icons::chevron_down())
                 .size(px(11.5))
+                .flex_shrink_0()
                 .text_color(theme.fg_muted),
         );
 
         let mut rt_bar = view()
             .w_full()
+            .min_w(px(0.0))
             .max_w(px(760.0))
             .mb(px(6.0))
             .px(px(6.0))
@@ -1714,6 +1774,7 @@ pub fn render_direct_chat(
     composer = composer.child(
         view()
             .w_full()
+            .min_w(px(0.0))
             .max_w(px(760.0))
             .px(px(10.0))
             .py(px(7.0))
@@ -1836,9 +1897,11 @@ pub fn render_direct_chat(
         .bg(theme.canvas_bg)
         .child(
             scroll()
+                .w_full()
+                .min_w(px(0.0))
                 .flex_1()
                 .min_h(px(0.0))
-                .child(view().w_full().items_center().child(stream)),
+                .child(view().w_full().min_w(px(0.0)).items_center().child(stream)),
         )
         .child(render_top_fade_glass(theme, inspector_open))
         .child(floating_capsule)
@@ -1996,6 +2059,7 @@ pub fn render_room_chat(
     // Room message stream with consecutive sender grouping
     let mut stream = view()
         .w_full()
+        .min_w(px(0.0))
         .max_w(px(760.0))
         .px(px(24.0))
         .pt(px(94.0))
@@ -2035,17 +2099,19 @@ pub fn render_room_chat(
             px(13.0)
         };
 
-        stream = stream.child(view().w_full().pt(top_gap).child(render_room_message_row(
-            msg,
-            same_as_prev,
-            same_as_next,
-            &status_by_id,
-            locale,
-            theme,
-            bridge.clone(),
-            composer_text,
-            reply_quote,
-        )));
+        stream = stream.child(view().w_full().min_w(px(0.0)).pt(top_gap).child(
+            render_room_message_row(
+                msg,
+                same_as_prev,
+                same_as_next,
+                &status_by_id,
+                locale,
+                theme,
+                bridge.clone(),
+                composer_text,
+                reply_quote,
+            ),
+        ));
     }
 
     // Live streaming Bot replies for this room
@@ -2058,9 +2124,14 @@ pub fn render_room_chat(
             .markdown(Some(SharedString::from(streaming.text.clone())))
             .options(MarkdownOptions::default())
             .selectable(true)
+            .min_w(px(0.0))
+            .max_w(relative(1.0))
             .text_size(px(13.5))
             .text_color(theme.fg);
         let bubble = view()
+            .min_w(px(0.0))
+            .max_w(relative(1.0))
+            .overflow_hidden()
             .px(px(15.0))
             .py(px(10.0))
             .rounded(px(19.0))
@@ -2068,6 +2139,8 @@ pub fn render_room_chat(
             .bg(theme.bot_bubble_bg)
             .child(md_view);
         let col = view()
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
             .max_w(px(620.0))
             .gap(px(3.0))
             .child(
@@ -2091,7 +2164,14 @@ pub fn render_room_chat(
                     ),
             )
             .child(bubble);
-        stream = stream.child(view().w_full().pt(px(13.0)).flex_row().child(col));
+        stream = stream.child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .pt(px(13.0))
+                .flex_row()
+                .child(col),
+        );
     }
 
     if snap.room_messages.is_empty() && room_streaming.is_empty() {
@@ -2244,6 +2324,7 @@ pub fn render_room_chat(
     composer = composer.child(
         view()
             .w_full()
+            .min_w(px(0.0))
             .max_w(px(760.0))
             .px(px(12.0))
             .py(px(7.0))
@@ -2337,9 +2418,11 @@ pub fn render_room_chat(
         .bg(theme.canvas_bg)
         .child(
             scroll()
+                .w_full()
+                .min_w(px(0.0))
                 .flex_1()
                 .min_h(px(0.0))
-                .child(view().w_full().items_center().child(stream)),
+                .child(view().w_full().min_w(px(0.0)).items_center().child(stream)),
         )
         .child(render_top_fade_glass(theme, inspector_open))
         .child(floating_capsule)
@@ -2361,7 +2444,10 @@ fn render_room_message_row(
     match msg.sender_kind {
         BotRoomSenderKind::User => {
             let mut bubble = view()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
                 .max_w(px(530.0))
+                .overflow_hidden()
                 .px(px(14.0))
                 .py(px(9.5))
                 .rounded(px(19.0))
@@ -2370,6 +2456,8 @@ fn render_room_message_row(
                 .border_color(theme.border_subtle)
                 .child(
                     text(msg.text.clone())
+                        .min_w(px(0.0))
+                        .max_w(relative(1.0))
                         .text_size(px(13.5))
                         .line_height(px(20.5))
                         .text_color(theme.user_bubble_fg),
@@ -2387,6 +2475,7 @@ fn render_room_message_row(
             let you_label = locale.tr("You", "你", "你").to_string();
             let mut row = view()
                 .w_full()
+                .min_w(px(0.0))
                 .flex_row()
                 .items_center()
                 .justify_end()
@@ -2394,6 +2483,7 @@ fn render_room_message_row(
             if !excerpt.is_empty() {
                 row = row.child(
                     view()
+                        .flex_shrink_0()
                         .opacity(0.32)
                         .transition_all()
                         .duration(130.0)
@@ -2411,18 +2501,28 @@ fn render_room_message_row(
             }
             row.child(bubble)
         }
-        BotRoomSenderKind::System => view().w_full().flex_row().justify_center().child(
-            view()
-                .px(px(12.0))
-                .py(px(4.0))
-                .rounded_full()
-                .bg(theme.surface_subtle)
-                .child(
-                    text(msg.text.clone())
-                        .text_size(px(11.5))
-                        .text_color(theme.fg_muted),
-                ),
-        ),
+        BotRoomSenderKind::System => view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_row()
+            .justify_center()
+            .child(
+                view()
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .max_w(relative(1.0))
+                    .px(px(12.0))
+                    .py(px(4.0))
+                    .rounded(px(14.0))
+                    .bg(theme.surface_subtle)
+                    .child(
+                        text(msg.text.clone())
+                            .flex_shrink(1.0)
+                            .min_w(px(0.0))
+                            .text_size(px(11.5))
+                            .text_color(theme.fg_muted),
+                    ),
+            ),
         BotRoomSenderKind::Bot => {
             let sender_status = msg
                 .sender_bot_id
@@ -2444,10 +2544,15 @@ fn render_room_message_row(
                 .markdown(Some(SharedString::from(msg.text.clone())))
                 .options(MarkdownOptions::default())
                 .selectable(true)
+                .min_w(px(0.0))
+                .max_w(relative(1.0))
                 .text_size(px(13.5))
                 .text_color(theme.fg);
 
             let mut bubble = view()
+                .min_w(px(0.0))
+                .max_w(relative(1.0))
+                .overflow_hidden()
                 .px(px(15.0))
                 .py(px(10.0))
                 .rounded(px(19.0))
@@ -2462,7 +2567,11 @@ fn render_room_message_row(
                 bubble = bubble.rounded_bl(px(5.0));
             }
 
-            let mut col = view().max_w(px(620.0)).gap(px(3.0));
+            let mut col = view()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .max_w(px(620.0))
+                .gap(px(3.0));
             if !same_as_prev {
                 col = col.child(
                     button()
@@ -2488,6 +2597,7 @@ fn render_room_message_row(
             col = col.child(bubble);
 
             let actions = view()
+                .flex_shrink_0()
                 .flex_row()
                 .items_center()
                 .gap(px(2.0))
@@ -2516,6 +2626,7 @@ fn render_room_message_row(
 
             view()
                 .w_full()
+                .min_w(px(0.0))
                 .flex_row()
                 .items_end()
                 .gap(px(8.0))
@@ -2942,54 +3053,68 @@ fn render_inline_bot_event_pill(
     let target_bot_id = event.bot_id.clone();
     let b_click = bridge.clone();
 
-    view().w_full().flex_row().justify_center().child(
-        button()
-            .on_press(move || {
-                if is_routine {
-                    inspector_open.set(true);
-                    inspector_tab.set(0);
-                } else if let Some(bid) = &target_bot_id {
-                    b_click.send(BotSpaceCommand::SelectBot(bid.clone()));
-                }
-            })
-            .flex_row()
-            .items_center()
-            .gap(px(7.0))
-            .px(px(12.0))
-            .py(px(5.0))
-            .rounded_full()
-            .bg(theme.surface_card)
-            .border_1()
-            .border_color(theme.border_subtle)
-            .shadow_2xs()
-            .cursor_pointer()
-            .transition_all()
-            .duration(140.0)
-            .ease_out()
-            .hover(move |s| s.bg(theme.surface_hover))
-            .child(if let Some(st) = target_status {
-                view().child(bot_avatar_circle(
-                    &st.bot.avatar,
-                    st.expression,
-                    18.0,
-                    theme.dark,
-                    false,
-                ))
-            } else {
-                view().child(svg(icon_src).size(px(13.0)).text_color(theme.primary))
-            })
-            .child(
-                text(label)
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.fg_secondary),
-            )
-            .child(
-                svg(icons::chevron_right())
-                    .size(px(12.0))
-                    .text_color(theme.fg_muted),
-            ),
-    )
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .justify_center()
+        .child(
+            button()
+                .on_press(move || {
+                    if is_routine {
+                        inspector_open.set(true);
+                        inspector_tab.set(0);
+                    } else if let Some(bid) = &target_bot_id {
+                        b_click.send(BotSpaceCommand::SelectBot(bid.clone()));
+                    }
+                })
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .max_w(relative(1.0))
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .px(px(12.0))
+                .py(px(5.0))
+                .rounded_full()
+                .bg(theme.surface_card)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .shadow_2xs()
+                .cursor_pointer()
+                .transition_all()
+                .duration(140.0)
+                .ease_out()
+                .hover(move |s| s.bg(theme.surface_hover))
+                .child(if let Some(st) = target_status {
+                    view().flex_shrink_0().child(bot_avatar_circle(
+                        &st.bot.avatar,
+                        st.expression,
+                        18.0,
+                        theme.dark,
+                        false,
+                    ))
+                } else {
+                    view()
+                        .flex_shrink_0()
+                        .child(svg(icon_src).size(px(13.0)).text_color(theme.primary))
+                })
+                .child(
+                    text(label)
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg_secondary),
+                )
+                .child(
+                    svg(icons::chevron_right())
+                        .size(px(12.0))
+                        .flex_shrink_0()
+                        .text_color(theme.fg_muted),
+                ),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3065,6 +3190,7 @@ fn render_inline_avatar_updated_card(
 
     view()
         .w_full()
+        .min_w(px(0.0))
         .flex_row()
         .justify_center()
         .py(px(2.0))
@@ -3078,6 +3204,8 @@ fn render_inline_avatar_updated_card(
                     inspector_open.set(true);
                     inspector_tab.set(0);
                 })
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
                 .max_w(px(368.0))
                 .flex_row()
                 .items_center()
@@ -3094,7 +3222,7 @@ fn render_inline_avatar_updated_card(
                 .duration(140.0)
                 .ease_out()
                 .hover(move |s| s.bg(theme.surface_hover))
-                .child(bot_avatar_live_passive(
+                .child(view().flex_shrink_0().child(bot_avatar_live_passive(
                     &live_key,
                     &avatar,
                     BotExpressionState::Idle,
@@ -3102,7 +3230,7 @@ fn render_inline_avatar_updated_card(
                     theme.dark,
                     false,
                     avatar_clock,
-                ))
+                )))
                 .child(
                     view()
                         .flex_1()
@@ -3301,6 +3429,302 @@ mod tests {
                 kind: DirectEntryKind::Bot,
                 ts_ms: 1_300,
             }
+        );
+    }
+
+    #[test]
+    fn direct_chat_bubbles_shrink_and_wrap_within_narrow_viewport() {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        use nsh_core::{
+            AttributedText, Core, MountItem, NodeId, Points, Size, TextEngine, TextLayout,
+            element::{IntoElement, Root, component},
+            geometry::Bounds,
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig, BotRecord,
+            BotReplyStyle, BotStatusSnapshot, SessionToolSettings, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceSnapshot},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct FixedWidthTextEngine;
+
+        impl TextEngine for FixedWidthTextEngine {
+            type Prepared = usize;
+
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => {
+                        let lines = (natural_w / max).ceil().max(1.0);
+                        Size {
+                            width: Points(max),
+                            height: Points(lines * 20.0),
+                        }
+                    }
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+
+            fn layout(&self, _prepared: &usize, _size: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        thread_local! {
+            static FIXTURE: RefCell<Option<(BotSpaceSnapshot, BotStatusSnapshot)>> =
+                const { RefCell::new(None) };
+        }
+
+        #[component]
+        fn TestDirectChatRoot() -> impl IntoElement {
+            let (snap, status) = FIXTURE.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .cloned()
+                    .expect("test fixture initialized")
+            });
+            let theme = SpaceTheme::from_snapshot(&snap);
+            let (bridge, _rx) = BotSpaceBridge::new(snap.clone());
+            let composer_text = signal(String::new());
+            let reply_quote = signal(None);
+            let quick_menu_open = signal(false);
+            let runtime_menu_open = signal(false);
+            let runtime_picker = BotRuntimePickerSignals::new();
+            let inspector_open = signal(false);
+            let inspector_tab = signal(0usize);
+            let avatar_clock = use_avatar_clock();
+
+            view().size_full().child(dynamic(move || {
+                view()
+                    .size_full()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(super::render_direct_chat(
+                        &snap,
+                        &status,
+                        theme,
+                        bridge.clone(),
+                        composer_text,
+                        reply_quote,
+                        quick_menu_open,
+                        runtime_menu_open,
+                        runtime_picker,
+                        inspector_open,
+                        inspector_tab,
+                        avatar_clock,
+                    ))
+            }))
+        }
+
+        let bot = BotRecord {
+            id: BotId::new(),
+            slug: "bot-12321".into(),
+            name: "12321".into(),
+            description: "Persistent engineering Bot".into(),
+            template_id: None,
+            avatar: BotAvatar::default(),
+            reply_style: BotReplyStyle::default(),
+            soul: String::new(),
+            soul_sha256: String::new(),
+            paused: false,
+            first_look_completed: true,
+            default_runtime: None,
+            autonomy_preset: BotAutonomyPreset::default(),
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: SessionToolSettings::default(),
+            execution_policy: BotExecutionPolicy::default(),
+            allowed_project_ids: Vec::new(),
+            skill_project_ids: Vec::new(),
+            home_workspace_id: WorkspaceId::new(),
+            home_session_id: None,
+            accepted_offers: Vec::new(),
+            memory_config: BotMemoryConfig::default(),
+            look_around: BotLookAroundConfig::default(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            archived_at_ms: None,
+        };
+        let status = BotStatusSnapshot {
+            bot,
+            expression: BotExpressionState::Idle,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+        };
+
+        let long_user_msg = "What can you do? Please list every single capability in detail so I can try one right now.";
+        let long_bot_msg = "Hello! I am 12321, a persistent engineering Bot. I can plan tasks, delegate code changes, inspect git diffs, and run background routines for your workspace.";
+        let short_user_msg = "hi";
+
+        let mut snap = BotSpaceSnapshot::default();
+        snap.statuses.push(status.clone());
+        snap.direct_timeline = vec![
+            make_item(
+                1,
+                1_000,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: short_user_msg.into(),
+                    ..Default::default()
+                }),
+            ),
+            make_item(
+                2,
+                1_100,
+                TimelinePayload::AgentMessage(AgentMessagePayload {
+                    text: long_bot_msg.into(),
+                    is_final: true,
+                }),
+            ),
+            make_item(
+                3,
+                1_200,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: long_user_msg.into(),
+                    ..Default::default()
+                }),
+            ),
+        ];
+
+        FIXTURE.with(|cell| {
+            *cell.borrow_mut() = Some((snap.clone(), status.clone()));
+        });
+
+        let measure_at = |viewport_w: f32| -> HashMap<String, Bounds<Points>> {
+            let mut core = Core::new(
+                FixedWidthTextEngine,
+                Size {
+                    width: Points(viewport_w),
+                    height: Points(800.0),
+                },
+            );
+            core.mount_root(&Root::new::<TestDirectChatRoot>(|| ()));
+            let batch = core.commit().expect("initial layout commit");
+
+            let mut parents: HashMap<NodeId, NodeId> = HashMap::new();
+            let mut frames: HashMap<NodeId, Bounds<Points>> = HashMap::new();
+            let mut texts: Vec<(NodeId, String)> = Vec::new();
+            for item in batch.items {
+                match item {
+                    MountItem::Insert { parent, child, .. } => {
+                        parents.insert(child, parent);
+                    }
+                    MountItem::Frame { id, frame } => {
+                        frames.insert(id, frame);
+                    }
+                    MountItem::Text { id, text, .. } => {
+                        texts.push((id, text.text.to_string()));
+                    }
+                    _ => {}
+                }
+            }
+
+            let abs_bounds = |id: NodeId| -> Bounds<Points> {
+                let mut cur = id;
+                let mut x = 0.0_f32;
+                let mut y = 0.0_f32;
+                let size = frames.get(&id).map(|b| b.size).unwrap_or_default();
+                while let Some(b) = frames.get(&cur) {
+                    x += b.origin.x.0;
+                    y += b.origin.y.0;
+                    match parents.get(&cur).copied() {
+                        Some(p) if p != cur => cur = p,
+                        _ => break,
+                    }
+                }
+                Bounds {
+                    origin: nsh_core::geometry::Point {
+                        x: Points(x),
+                        y: Points(y),
+                    },
+                    size,
+                }
+            };
+
+            let mut found = HashMap::new();
+            for (id, txt) in texts {
+                if txt == short_user_msg
+                    || txt == long_user_msg
+                    || txt.contains("persistent engineering Bot")
+                {
+                    let key = if txt == short_user_msg {
+                        "short_user"
+                    } else if txt == long_user_msg {
+                        "long_user"
+                    } else {
+                        "long_bot"
+                    };
+                    let bubble_id = parents.get(&id).copied().unwrap_or(id);
+                    found.insert(key.to_string(), abs_bounds(bubble_id));
+                }
+            }
+            found
+        };
+
+        // 1. Narrow viewport (240px): every bubble must stay completely inside [0, 240]
+        //    and wrap vertically rather than overflowing left or right.
+        let narrow = measure_at(240.0);
+        let narrow_user = narrow.get("long_user").expect("long user bubble");
+        let narrow_bot = narrow.get("long_bot").expect("long bot bubble");
+        assert!(
+            narrow_user.origin.x.0 >= 0.0
+                && narrow_user.origin.x.0 + narrow_user.size.width.0 <= 240.5,
+            "narrow long user bubble overflowed viewport: {narrow_user:?}"
+        );
+        assert!(
+            narrow_user.size.height.0 > 40.0,
+            "narrow long user bubble should wrap onto multiple lines: {narrow_user:?}"
+        );
+        assert!(
+            narrow_bot.origin.x.0 >= 0.0
+                && narrow_bot.origin.x.0 + narrow_bot.size.width.0 <= 240.5,
+            "narrow long bot bubble overflowed viewport: {narrow_bot:?}"
+        );
+        assert!(
+            narrow_bot.size.height.0 > 60.0,
+            "narrow long bot bubble should wrap onto multiple lines: {narrow_bot:?}"
+        );
+
+        // 2. Wide viewport (900px): short bubbles still hug content, long bubbles cap at max_w.
+        let wide = measure_at(900.0);
+        let wide_short = wide.get("short_user").expect("short user bubble");
+        let wide_user = wide.get("long_user").expect("long user bubble");
+        let wide_bot = wide.get("long_bot").expect("long bot bubble");
+        assert!(
+            wide_short.size.width.0 < 120.0,
+            "short user bubble should hug content on wide viewport: {wide_short:?}"
+        );
+        assert!(
+            wide_user.size.width.0 <= 530.5,
+            "long user bubble should respect max_w(530): {wide_user:?}"
+        );
+        assert!(
+            wide_bot.size.width.0 <= 620.5,
+            "long bot bubble should respect max_w(620): {wide_bot:?}"
         );
     }
 }
