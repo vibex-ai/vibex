@@ -34,7 +34,7 @@ use vibex_core::{
     AgentCommandExecuteStatus, AgentCommandExecutionBehavior, AgentCommandSourceKind,
     AgentCommandTrigger, AgentGoalControlRequest, AgentId, AgentNotificationKind, AgentSession,
     AgentSessionRuntimeSelectionState, AgentSessionState, AgentTokenUsage, ApprovalResponder,
-    BotId, ContinueAgentTurnRequest, CreateAgentSessionRequest, DelegationTaskPhase,
+    ContinueAgentTurnRequest, CreateAgentSessionRequest, DelegationTaskPhase,
     ElicitationAnswerValue, ElicitationField, ElicitationFieldKind, ElicitationRequest,
     ElicitationRequestStatus, ElicitationResolution, ElicitationResolutionAction,
     FetchTimelineItemRequest, FetchTimelineRequest, FilePreviewKind, FileReadRequest,
@@ -310,8 +310,49 @@ const REFRESH_TRANSIENT_RETRY_DELAY: Duration = Duration::from_secs(2);
 fn is_unknown_mutation_error(error: &BackendError) -> bool {
     matches!(
         error.code.as_str(),
-        "remote_rpc_timeout" | "remote_rpc_result_unknown" | "remote_socket_write_failed"
+        "remote_rpc_timeout"
+            | "remote_rpc_result_unknown"
+            | "remote_socket_write_failed"
+            | "remote_socket_write_timeout"
     )
+}
+
+/// Whether a reconciliation read/retry failed due to a transient or offline
+/// transport error and should be retried rather than treated as a permanent
+/// failure.
+fn is_retryable_reconcile_error(error: &BackendError) -> bool {
+    error.kind == BackendErrorKind::Offline
+        || is_unknown_mutation_error(error)
+        || is_transient_rpc_error(error)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkspaceReloadPolicy {
+    /// Always fetch workspaces alongside sessions.
+    Always,
+    /// Fetch workspaces when empty or marked stale.
+    IfStale,
+    /// Skip fetching workspaces when cached records already exist (even if
+    /// marked stale for the new-session sheet), falling back only when a
+    /// returned session references an unknown workspace.
+    OnUnknownOnly,
+}
+
+/// How an unknown-outcome send should be reconciled against the desktop
+/// authority once the connection is live again.
+#[derive(Clone)]
+enum UnknownSendReconcileMode {
+    /// Query `GetMessageSubmission` (via `resolve_unknown_mutation` /
+    /// `agent_message_submission`), falling back to a timeline check if the
+    /// query operation is unsupported.
+    Submission {
+        request_id: vibex_core::RequestId,
+        message_idempotency_key: String,
+    },
+    /// Check the authoritative session timeline after `baseline_sequence`
+    /// directly (used for bot messages and slash commands that do not register
+    /// a `GetMessageSubmission` record).
+    TimelineOnly,
 }
 
 /// Result of sending a message and optionally fetching the trailing timeline.
@@ -330,7 +371,7 @@ enum SendAndRefetchOutcome {
         error: BackendError,
         /// Present when the send ended with an unknown-result transport error
         /// and can be reconciled against the authority after reconnect.
-        unknown_request: Option<(vibex_core::RequestId, String)>,
+        unknown_reconcile: Option<UnknownSendReconcileMode>,
     },
 }
 
@@ -339,9 +380,8 @@ enum SendAndRefetchOutcome {
 /// the authority so already-sent text is never restored into the input box.
 #[derive(Clone)]
 struct PendingUnknownSend {
-    request_id: vibex_core::RequestId,
+    reconcile_mode: UnknownSendReconcileMode,
     session_id: String,
-    message_idempotency_key: String,
     composer_snapshot: Option<(String, Vec<AttachmentItem>)>,
     baseline_sequence: Option<i64>,
     pending_token: u64,
@@ -419,7 +459,7 @@ fn classify_submission_reconcile(
         Err(error) => {
             if error.code == "message_submission_not_found" {
                 SubmissionReconcileDecision::ConfirmedAbsent
-            } else if error.kind == BackendErrorKind::Offline || is_unknown_mutation_error(error) {
+            } else if is_retryable_reconcile_error(error) {
                 SubmissionReconcileDecision::RetryLater
             } else {
                 SubmissionReconcileDecision::FallbackTimelineCheck
@@ -811,6 +851,8 @@ pub struct SessionService {
     pending_unknown_sidebar_sends: Rc<RefCell<Vec<PendingUnknownSidebarSend>>>,
     pending_unknown_session_creates: Rc<RefCell<Vec<PendingUnknownSessionCreate>>>,
     reconciling_unknown: Rc<Cell<bool>>,
+    reconcile_unknown_dirty: Rc<Cell<bool>>,
+    reconcile_unknown_retry_scheduled: Rc<Cell<bool>>,
 }
 
 type ActivityDetailsCache = BTreeMap<String, (i64, Vec<ActivityDetail>)>;
@@ -1151,6 +1193,8 @@ impl SessionService {
             pending_unknown_sidebar_sends: Rc::new(RefCell::new(Vec::new())),
             pending_unknown_session_creates: Rc::new(RefCell::new(Vec::new())),
             reconciling_unknown: Rc::new(Cell::new(false)),
+            reconcile_unknown_dirty: Rc::new(Cell::new(false)),
+            reconcile_unknown_retry_scheduled: Rc::new(Cell::new(false)),
         };
         Ok(service)
     }
@@ -2280,6 +2324,7 @@ impl SessionService {
             if self.retry_now.replace(false) {
                 delay = RECONNECT_MIN_MS;
             }
+            self.probe_now.set(false);
             self.connection.set(ConnectionState::Connecting);
             // The transport's operations reuse a selected route; only
             // `connect` opens one. Without it the first session list asks for a
@@ -2377,7 +2422,12 @@ impl SessionService {
                 }
             }
             let listed = {
-                let mut reload = std::pin::pin!(self.reload_sessions_with_options(!is_reconnect));
+                let workspace_policy = if is_reconnect {
+                    WorkspaceReloadPolicy::OnUnknownOnly
+                } else {
+                    WorkspaceReloadPolicy::Always
+                };
+                let mut reload = std::pin::pin!(self.reload_sessions_with_policy(workspace_policy));
                 loop {
                     tokio::select! {
                         listed = &mut reload => break Some(listed),
@@ -2421,11 +2471,11 @@ impl SessionService {
                 continue;
             }
             if listed {
+                // Clear any stale liveness-probe request raised while the old
+                // socket was tearing down; we just verified this fresh socket.
+                self.probe_now.set(false);
                 self.connection.set(ConnectionState::Online);
                 self.connection_error.set(None);
-                // Reconcile any messages or new-session creations whose RPC
-                // outcome became unknown when the app backgrounded or dropped.
-                self.reconcile_unknown_mutations();
                 // On reconnect, incrementally catch up the open session if it
                 // remained active across the disconnect and was not already
                 // queued above.
@@ -2550,6 +2600,8 @@ impl SessionService {
                     Some(Ok(Ok(()))) => {
                         if self.connection.get_untracked() != ConnectionState::Online {
                             self.refresh();
+                        } else if self.has_pending_unknown_mutations() {
+                            self.reconcile_unknown_mutations();
                         }
                     }
                 }
@@ -2622,9 +2674,23 @@ impl SessionService {
     }
 
     async fn reload_sessions_with_options(&self, include_workspaces: bool) -> bool {
+        let policy = if include_workspaces {
+            WorkspaceReloadPolicy::Always
+        } else {
+            WorkspaceReloadPolicy::IfStale
+        };
+        self.reload_sessions_with_policy(policy).await
+    }
+
+    async fn reload_sessions_with_policy(&self, workspace_policy: WorkspaceReloadPolicy) -> bool {
         let existing_spaces = self.workspace_records.get_untracked();
-        let fetch_workspaces =
-            include_workspaces || existing_spaces.is_empty() || self.workspaces_stale.get();
+        let fetch_workspaces = match workspace_policy {
+            WorkspaceReloadPolicy::Always => true,
+            WorkspaceReloadPolicy::IfStale => {
+                existing_spaces.is_empty() || self.workspaces_stale.get()
+            }
+            WorkspaceReloadPolicy::OnUnknownOnly => existing_spaces.is_empty(),
+        };
         let backend = self.backend.clone();
         let workspaces = self.workspace_backend.clone();
         let sessions_fut =
@@ -2757,8 +2823,14 @@ impl SessionService {
                     }
                 }
                 self.bots.refresh_overview(self.active.get_untracked());
+                let was_online = self.connection.get_untracked() == ConnectionState::Online;
                 self.connection.set(ConnectionState::Online);
                 self.connection_error.set(None);
+                if !was_online {
+                    // Reconcile any messages or new-session creations whose RPC
+                    // outcome became unknown before the connection came back.
+                    self.reconcile_unknown_mutations();
+                }
                 true
             }
             Ok(Err(error)) => {
@@ -4790,6 +4862,17 @@ impl SessionService {
         attachments: Vec<AttachmentItem>,
         from_composer: bool,
     ) {
+        self.execute_command_with_fallback(entry, text, attachments, from_composer, None);
+    }
+
+    fn execute_command_with_fallback(
+        &self,
+        entry: AgentCommandEntry,
+        text: String,
+        attachments: Vec<AttachmentItem>,
+        from_composer: bool,
+        fallback_restore: Option<(String, Vec<AttachmentItem>)>,
+    ) {
         let Some(active) = self.active.get_untracked() else {
             return;
         };
@@ -4800,11 +4883,13 @@ impl SessionService {
             return;
         };
         self.clear_paused_turn_auto_continue(session_id.as_str());
-        let composer_snapshot = from_composer.then(|| self.clear_composer_for_send());
-        if !from_composer {
+        let composer_snapshot = if from_composer {
+            Some(self.clear_composer_for_send())
+        } else {
             self.armed_command.borrow_mut().take();
             self.armed_mentions.borrow_mut().clear();
-        }
+            fallback_restore
+        };
         self.sending.set(true);
         self.error.set(None);
         let (pending_token, baseline_sequence) = if from_composer {
@@ -4813,11 +4898,13 @@ impl SessionService {
             self.existing_or_new_pending_turn(&session_id, &text, &attachments)
         };
         let service = self.clone();
+        let web = self.web.clone();
         let backend = self.backend.clone();
         // A slash command can be dispatched from the composer or from the
         // new-session handover after its sheet closes, so the task must outlive
         // the transient view scope.
         detach(async move {
+            let _disconnect_guard = web.acquire_disconnect_guard();
             let sends = attachments
                 .iter()
                 .map(|item| MessageAttachment {
@@ -4847,12 +4934,15 @@ impl SessionService {
                         .await
                 })
                 .await;
+            if !service.alive.get() {
+                return;
+            }
             if service.active.get_untracked().as_deref() == Some(session_id.as_str()) {
                 service.sending.set(false);
             }
-            service.finish_pending_turn(pending_token);
             match result {
                 Ok(Ok(result)) => {
+                    service.finish_pending_turn(pending_token);
                     if result.status == AgentCommandExecuteStatus::Failed {
                         if let Some((raw_draft, raw_attachments)) = composer_snapshot
                             && !service.has_authoritative_turn_after(
@@ -4876,6 +4966,24 @@ impl SessionService {
                     service.reload(&session_id);
                 }
                 Ok(Err(error)) => {
+                    if is_unknown_mutation_error(&error)
+                        && !service
+                            .has_authoritative_turn_after(session_id.as_str(), baseline_sequence)
+                    {
+                        // The slash command may already have reached the
+                        // desktop before the link dropped. Keep the draft out
+                        // of the composer until reconnect reconciles against
+                        // the authoritative timeline.
+                        service.queue_unknown_send(PendingUnknownSend {
+                            reconcile_mode: UnknownSendReconcileMode::TimelineOnly,
+                            session_id: session_id.as_str().to_owned(),
+                            composer_snapshot,
+                            baseline_sequence,
+                            pending_token,
+                        });
+                        return;
+                    }
+                    service.finish_pending_turn(pending_token);
                     if let Some((raw_draft, raw_attachments)) = composer_snapshot
                         && !service
                             .has_authoritative_turn_after(session_id.as_str(), baseline_sequence)
@@ -4890,6 +4998,7 @@ impl SessionService {
                     service.fail(&error);
                 }
                 Err(error) => {
+                    service.finish_pending_turn(pending_token);
                     if let Some((raw_draft, raw_attachments)) = composer_snapshot
                         && !service
                             .has_authoritative_turn_after(session_id.as_str(), baseline_sequence)
@@ -5384,15 +5493,20 @@ impl SessionService {
                 .collect::<Vec<_>>();
             let is_bot_session = active_bot_id.is_some();
             let result = if let Some(bot_id) = active_bot_id {
+                let request = SendBotMessageRequest {
+                    bot_id,
+                    session_id: Some(session_id.clone()),
+                    text,
+                    attachments: sends,
+                    desired_runtime: cached_selection,
+                    sender_label: Some("Owner (Mobile)".to_owned()),
+                };
                 crate::runtime::handle()
                     .spawn(send_bot_and_refetch(
                         bot_backend,
                         backend,
-                        bot_id,
                         session_id.clone(),
-                        text,
-                        sends,
-                        cached_selection,
+                        request,
                         after_sequence,
                     ))
                     .await
@@ -5457,9 +5571,9 @@ impl SessionService {
                 }
                 Ok(SendAndRefetchOutcome::SendFailed {
                     error,
-                    unknown_request,
+                    unknown_reconcile,
                 }) => {
-                    if let Some((request_id, message_idempotency_key)) = unknown_request
+                    if let Some(reconcile_mode) = unknown_reconcile
                         && !service
                             .has_authoritative_turn_after(session_id.as_str(), baseline_sequence)
                     {
@@ -5467,9 +5581,8 @@ impl SessionService {
                         // the link dropped. Keep the draft out of the composer
                         // until reconnect reconciles the authoritative status.
                         service.queue_unknown_send(PendingUnknownSend {
-                            request_id,
+                            reconcile_mode,
                             session_id: session_id.as_str().to_owned(),
-                            message_idempotency_key,
                             composer_snapshot,
                             baseline_sequence,
                             pending_token,
@@ -8030,14 +8143,18 @@ impl SessionService {
         let options = self.new_runtime_options.borrow().clone();
         self.remember_runtime_selection(&selection, &options);
         let draft = self.new_session_draft();
+        let raw_new_prompt = self.new_prompt.get_untracked();
+        let raw_new_attachments = self.new_attachments.get_untracked();
         let base_ref = self.new_base_ref.get_untracked().trim().to_owned();
         self.new_creating.set(true);
         self.refresh_new_busy();
         self.new_error.set(None);
         let service = self.clone();
+        let web = self.web.clone();
         let git = self.git_backend.clone();
         let backend = self.backend.clone();
         detach(async move {
+            let _disconnect_guard = web.acquire_disconnect_guard();
             let created = crate::runtime::handle()
                 .spawn(async move {
                     git.git_worktree_create(MutationRequest::new(GitWorktreeCreateRequest {
@@ -8072,18 +8189,28 @@ impl SessionService {
                     return;
                 }
             };
+            let session_id = VibexSessionId::new();
+            let idempotency_key = vibex_core::RequestId::new().into_string();
             let request = CreateAgentSessionRequest {
                 runtime: selection.clone(),
                 workspace_root: worktree.workspace.root_path,
                 workspace_mode: worktree.workspace.mode,
                 title: draft.title.clone(),
                 safety: None,
-                session_id: Some(VibexSessionId::new()),
+                session_id: Some(session_id.clone()),
                 defer_runtime_materialization: draft.command.is_none(),
                 tools: Default::default(),
             };
+            let request_for_rpc = request.clone();
+            let key_for_rpc = idempotency_key.clone();
             let result = crate::runtime::handle()
-                .spawn(async move { backend.create_session(MutationRequest::new(request)).await })
+                .spawn(async move {
+                    backend
+                        .create_session(
+                            MutationRequest::new(request_for_rpc).with_idempotency_key(key_for_rpc),
+                        )
+                        .await
+                })
                 .await;
             if !service.alive.get() {
                 return;
@@ -8093,6 +8220,18 @@ impl SessionService {
             match result {
                 Ok(Ok(session)) => {
                     service.finish_new_session(session, draft, Some(selection));
+                }
+                Ok(Err(error)) if is_unknown_mutation_error(&error) => {
+                    service.queue_unknown_session_create(PendingUnknownSessionCreate {
+                        session_id,
+                        request,
+                        idempotency_key,
+                        draft,
+                        selection,
+                        raw_new_prompt,
+                        raw_new_attachments,
+                        pending_token: None,
+                    });
                 }
                 Ok(Err(error)) => service.new_error.set(Some(error_text(&error))),
                 Err(error) => service.new_error.set(Some(
@@ -9868,40 +10007,86 @@ impl SessionService {
         }
     }
 
-    fn reconcile_unknown_mutations(&self) {
-        if self.pending_unknown_session_creates.borrow().is_empty()
-            && self.pending_unknown_sends.borrow().is_empty()
-            && self.pending_unknown_sidebar_sends.borrow().is_empty()
-        {
-            return;
-        }
-        if self.reconciling_unknown.replace(true) {
+    fn has_pending_unknown_mutations(&self) -> bool {
+        !self.pending_unknown_session_creates.borrow().is_empty()
+            || !self.pending_unknown_sends.borrow().is_empty()
+            || !self.pending_unknown_sidebar_sends.borrow().is_empty()
+    }
+
+    fn schedule_unknown_reconcile_retry(&self) {
+        if !self.alive.get() || self.reconcile_unknown_retry_scheduled.replace(true) {
             return;
         }
         let service = self.clone();
         detach(async move {
+            struct ClearRetry(Rc<Cell<bool>>);
+            impl Drop for ClearRetry {
+                fn drop(&mut self) {
+                    self.0.set(false);
+                }
+            }
+            let _guard = ClearRetry(service.reconcile_unknown_retry_scheduled.clone());
+            timer(REFRESH_TRANSIENT_RETRY_DELAY).await;
+            if service.alive.get()
+                && service.connection.get_untracked() == ConnectionState::Online
+                && service.has_pending_unknown_mutations()
+            {
+                service.reconcile_unknown_mutations();
+            }
+        });
+    }
+
+    fn reconcile_unknown_mutations(&self) {
+        if self.reconciling_unknown.get() {
+            // A pass is already in flight (and may have `take`n the queues);
+            // remember that a fresh trigger/reconnect arrived so the loop runs
+            // another pass before exiting even if the current pass hit a
+            // stale-socket error.
+            self.reconcile_unknown_dirty.set(true);
+            return;
+        }
+        if !self.has_pending_unknown_mutations() {
+            return;
+        }
+        self.reconcile_unknown_dirty.set(false);
+        self.reconciling_unknown.set(true);
+        let service = self.clone();
+        detach(async move {
+            struct ClearReconciling(Rc<Cell<bool>>);
+            impl Drop for ClearReconciling {
+                fn drop(&mut self) {
+                    self.0.set(false);
+                }
+            }
+            let _guard = ClearReconciling(service.reconciling_unknown.clone());
             loop {
+                service.reconcile_unknown_dirty.set(false);
                 let hit_offline = service.run_unknown_mutation_reconciliation().await;
-                if !service.alive.get() {
+                if !service.alive.get()
+                    || !service.has_pending_unknown_mutations()
+                    || service.connection.get_untracked() != ConnectionState::Online
+                {
                     break;
                 }
-                if hit_offline || service.connection.get_untracked() != ConnectionState::Online {
-                    break;
+                if service.reconcile_unknown_dirty.replace(false) {
+                    continue;
                 }
-                let has_more = !service.pending_unknown_session_creates.borrow().is_empty()
-                    || !service.pending_unknown_sends.borrow().is_empty()
-                    || !service.pending_unknown_sidebar_sends.borrow().is_empty();
-                if !has_more {
+                if hit_offline {
+                    // Still marked Online after a retryable error (e.g.
+                    // `remote_rpc_timeout` or concurrency limit that keeps the
+                    // socket open): retry after backoff so queued items do not
+                    // sit stranded without a reconnect.
+                    service.schedule_unknown_reconcile_retry();
                     break;
                 }
             }
-            service.reconciling_unknown.set(false);
         });
     }
 
     /// Reconciles one pass of queued unknown-outcome mutations against the
     /// desktop authority. Returns `true` if any query hit an offline/unknown
-    /// transport error and remaining items should wait for the next reconnect.
+    /// transport error and remaining items should wait for the next reconnect
+    /// or transient retry.
     async fn run_unknown_mutation_reconciliation(&self) -> bool {
         let mut hit_offline = false;
 
@@ -9944,10 +10129,7 @@ impl SessionService {
                     self.finish_new_session(session, entry.draft, Some(entry.selection));
                     continue;
                 }
-                Ok(Err(error))
-                    if error.kind == BackendErrorKind::Offline
-                        || is_unknown_mutation_error(&error) =>
-                {
+                Ok(Err(error)) if is_retryable_reconcile_error(&error) => {
                     deferred_creates.push(entry);
                     hit_offline = true;
                     continue;
@@ -9978,10 +10160,7 @@ impl SessionService {
                 Ok(Ok(session)) => {
                     self.finish_new_session(session, entry.draft, Some(entry.selection));
                 }
-                Ok(Err(error))
-                    if error.kind == BackendErrorKind::Offline
-                        || is_unknown_mutation_error(&error) =>
-                {
+                Ok(Err(error)) if is_retryable_reconcile_error(&error) => {
                     deferred_creates.push(entry);
                     hit_offline = true;
                 }
@@ -10031,34 +10210,48 @@ impl SessionService {
             let Ok(session_id) = VibexSessionId::parse(entry.session_id.clone()) else {
                 continue;
             };
-            let web = self.web.clone();
-            let backend = self.backend.clone();
-            let request_id = entry.request_id.clone();
-            let query_session_id = session_id.clone();
-            let message_key = entry.message_idempotency_key.clone();
-            let query_result = crate::runtime::handle()
-                .spawn(async move {
-                    match web.resolve_unknown_mutation(&request_id).await {
-                        Err(error) if error.code == "remote_mutation_result_query_unavailable" => {
-                            backend
-                                .agent_message_submission(vibex_core::GetMessageSubmissionRequest {
-                                    session_id: query_session_id,
-                                    message_idempotency_key: message_key,
-                                })
-                                .await
-                        }
-                        other => other,
+            let decision = match &entry.reconcile_mode {
+                UnknownSendReconcileMode::Submission {
+                    request_id,
+                    message_idempotency_key,
+                } => {
+                    let web = self.web.clone();
+                    let backend = self.backend.clone();
+                    let request_id = request_id.clone();
+                    let query_session_id = session_id.clone();
+                    let message_key = message_idempotency_key.clone();
+                    let query_result = crate::runtime::handle()
+                        .spawn(async move {
+                            match web.resolve_unknown_mutation(&request_id).await {
+                                Err(error)
+                                    if error.code == "remote_mutation_result_query_unavailable" =>
+                                {
+                                    backend
+                                        .agent_message_submission(
+                                            vibex_core::GetMessageSubmissionRequest {
+                                                session_id: query_session_id,
+                                                message_idempotency_key: message_key,
+                                            },
+                                        )
+                                        .await
+                                }
+                                other => other,
+                            }
+                        })
+                        .await;
+                    if !self.alive.get() {
+                        deferred_sends.push(entry);
+                        hit_offline = true;
+                        continue;
                     }
-                })
-                .await;
-            if !self.alive.get() {
-                deferred_sends.push(entry);
-                hit_offline = true;
-                continue;
-            }
-            let decision = match query_result {
-                Ok(result) => classify_submission_reconcile(&result),
-                Err(_) => SubmissionReconcileDecision::RetryLater,
+                    match query_result {
+                        Ok(result) => classify_submission_reconcile(&result),
+                        Err(_) => SubmissionReconcileDecision::RetryLater,
+                    }
+                }
+                UnknownSendReconcileMode::TimelineOnly => {
+                    SubmissionReconcileDecision::FallbackTimelineCheck
+                }
             };
             match decision {
                 SubmissionReconcileDecision::ConfirmedAccepted => {
@@ -10140,16 +10333,27 @@ impl SessionService {
                                 self.publish();
                             }
                         }
-                        Ok(Err(error))
-                            if error.kind == BackendErrorKind::Offline
-                                || is_unknown_mutation_error(&error) =>
-                        {
+                        Ok(Err(error)) if is_retryable_reconcile_error(&error) => {
                             deferred_sends.push(entry);
                             hit_offline = true;
                         }
-                        _ => {
-                            deferred_sends.push(entry);
-                            hit_offline = true;
+                        Ok(Err(error)) => {
+                            log::warn!(
+                                "dropping unknown send reconcile for {} after permanent timeline error: {} ({})",
+                                entry.session_id,
+                                error.code,
+                                error.message
+                            );
+                            self.finish_pending_turn(entry.pending_token);
+                            self.publish();
+                        }
+                        Err(error) => {
+                            log::warn!(
+                                "dropping unknown send reconcile for {} after timeline task join error: {error}",
+                                entry.session_id
+                            );
+                            self.finish_pending_turn(entry.pending_token);
+                            self.publish();
                         }
                     }
                 }
@@ -10234,15 +10438,27 @@ impl SessionService {
                                             continue;
                                         }
                                     }
-                                    Ok(Err(error))
-                                        if error.kind == BackendErrorKind::Offline
-                                            || is_unknown_mutation_error(&error) =>
-                                    {
+                                    Ok(Err(error)) if is_retryable_reconcile_error(&error) => {
                                         deferred_sidebar.push(entry);
                                         hit_offline = true;
                                         continue;
                                     }
-                                    _ => {}
+                                    Ok(Err(error)) => {
+                                        log::warn!(
+                                            "dropping unknown sidebar send reconcile for {} after permanent timeline error: {} ({})",
+                                            entry.session_id,
+                                            error.code,
+                                            error.message
+                                        );
+                                        continue;
+                                    }
+                                    Err(error) => {
+                                        log::warn!(
+                                            "dropping unknown sidebar send reconcile for {} after timeline task join error: {error}",
+                                            entry.session_id
+                                        );
+                                        continue;
+                                    }
                                 }
                             }
                             self.restore_composer_after_failed_send(
@@ -10252,16 +10468,17 @@ impl SessionService {
                             );
                         }
                     }
-                    Err(error)
-                        if error.kind == BackendErrorKind::Offline
-                            || is_unknown_mutation_error(&error) =>
-                    {
+                    Err(error) if is_retryable_reconcile_error(&error) => {
                         deferred_sidebar = sidebar_sends;
                         hit_offline = true;
                     }
-                    Err(_) => {
-                        deferred_sidebar = sidebar_sends;
-                        hit_offline = true;
+                    Err(error) => {
+                        log::warn!(
+                            "dropping {} unknown sidebar send reconciles after permanent sidebar reload error: {} ({})",
+                            sidebar_sends.len(),
+                            error.code,
+                            error.message
+                        );
                     }
                 }
             }
@@ -10581,7 +10798,14 @@ impl SessionService {
             }
         }
         if let Some(command) = draft.command {
-            self.execute_command(command, draft.text, draft.attachments, false);
+            let fallback = Some((draft.text.clone(), draft.attachments.clone()));
+            self.execute_command_with_fallback(
+                command,
+                draft.text,
+                draft.attachments,
+                false,
+                fallback,
+            );
         } else if !draft.text.is_empty() || !draft.attachments.is_empty() {
             let fallback = Some((draft.text.clone(), draft.attachments.clone()));
             self.deliver_with_selection_and_fallback(
@@ -10767,10 +10991,14 @@ impl SessionService {
         self.refresh_new_busy();
         self.new_error.set(None);
         let draft = self.new_session_draft();
+        let raw_new_prompt = self.new_prompt.get_untracked();
+        let raw_new_attachments = self.new_attachments.get_untracked();
         let service = self.clone();
+        let web = self.web.clone();
         let backend = self.backend.clone();
         let workspaces = self.workspace_backend.clone();
         detach(async move {
+            let _disconnect_guard = web.acquire_disconnect_guard();
             let root = crate::runtime::handle()
                 .spawn(async move { workspaces.ensure_temporary_session_root().await })
                 .await;
@@ -10794,24 +11022,49 @@ impl SessionService {
                     return;
                 }
             };
+            let session_id = VibexSessionId::new();
+            let idempotency_key = vibex_core::RequestId::new().into_string();
             let request = CreateAgentSessionRequest {
                 runtime: selection.clone(),
                 workspace_root: root,
                 workspace_mode: vibex_core::WorkspaceMode::CurrentCheckout,
                 title: draft.title.clone(),
                 safety: None,
-                session_id: Some(VibexSessionId::new()),
+                session_id: Some(session_id.clone()),
                 defer_runtime_materialization: draft.command.is_none(),
                 tools: Default::default(),
             };
+            let request_for_rpc = request.clone();
+            let key_for_rpc = idempotency_key.clone();
             let result = crate::runtime::handle()
-                .spawn(async move { backend.create_session(MutationRequest::new(request)).await })
+                .spawn(async move {
+                    backend
+                        .create_session(
+                            MutationRequest::new(request_for_rpc).with_idempotency_key(key_for_rpc),
+                        )
+                        .await
+                })
                 .await;
+            if !service.alive.get() {
+                return;
+            }
             service.new_creating.set(false);
             service.refresh_new_busy();
             match result {
                 Ok(Ok(session)) => {
                     service.finish_new_session(session, draft, Some(selection));
+                }
+                Ok(Err(error)) if is_unknown_mutation_error(&error) => {
+                    service.queue_unknown_session_create(PendingUnknownSessionCreate {
+                        session_id,
+                        request,
+                        idempotency_key,
+                        draft,
+                        selection,
+                        raw_new_prompt,
+                        raw_new_attachments,
+                        pending_token: None,
+                    });
                 }
                 Ok(Err(error)) => service.new_error.set(Some(error_text(&error))),
                 Err(error) => service.new_error.set(Some(
@@ -14339,7 +14592,7 @@ async fn send_and_refetch(
             Err(error) => {
                 return SendAndRefetchOutcome::SendFailed {
                     error,
-                    unknown_request: None,
+                    unknown_reconcile: None,
                 };
             }
         },
@@ -14354,11 +14607,14 @@ async fn send_and_refetch(
     let mutation = MutationRequest::new(payload);
     let request_id = mutation.request_id.clone();
     if let Err(error) = backend.send_message_with_mentions(mutation).await {
-        let unknown_request =
-            is_unknown_mutation_error(&error).then_some((request_id, message_idempotency_key));
+        let unknown_reconcile =
+            is_unknown_mutation_error(&error).then_some(UnknownSendReconcileMode::Submission {
+                request_id,
+                message_idempotency_key,
+            });
         return SendAndRefetchOutcome::SendFailed {
             error,
-            unknown_request,
+            unknown_reconcile,
         };
     }
     let resume = after_sequence
@@ -14375,27 +14631,16 @@ async fn send_and_refetch(
 async fn send_bot_and_refetch(
     bot_backend: Arc<dyn BotBackend>,
     backend: Arc<dyn AgentBackend>,
-    bot_id: BotId,
     session_id: VibexSessionId,
-    text: String,
-    attachments: Vec<MessageAttachment>,
-    cached_selection: Option<SessionRuntimeSelection>,
+    request: SendBotMessageRequest,
     after_sequence: Option<i64>,
 ) -> SendAndRefetchOutcome {
-    if let Err(error) = bot_backend
-        .send_bot_message(SendBotMessageRequest {
-            bot_id,
-            session_id: Some(session_id.clone()),
-            text,
-            attachments,
-            desired_runtime: cached_selection,
-            sender_label: Some("Owner (Mobile)".to_owned()),
-        })
-        .await
-    {
+    if let Err(error) = bot_backend.send_bot_message(request).await {
+        let unknown_reconcile =
+            is_unknown_mutation_error(&error).then_some(UnknownSendReconcileMode::TimelineOnly);
         return SendAndRefetchOutcome::SendFailed {
             error,
-            unknown_request: None,
+            unknown_reconcile,
         };
     }
     let resume = after_sequence
@@ -21580,6 +21825,7 @@ mod terminal_lifecycle_tests {
 #[cfg(test)]
 mod background_send_reconciliation_tests {
     use std::rc::Rc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -21588,18 +21834,22 @@ mod background_send_reconciliation_tests {
     use nsh_testing::Headless;
     use vibex_backend::{
         AgentBackend, BackendError, BackendEvent, BackendFuture, BackendResult, MutationRequest,
-        SidebarBackend, WorkspaceSummary,
+        SidebarBackend, WorkspaceBackend, WorkspaceSummary,
     };
     use vibex_core::{
-        AgentId, AgentSession, AgentSessionRuntimeSelectionState, AgentSessionState,
-        ContinueAgentTurnRequest, CreateAgentSessionRequest, DeviceId, FetchTimelineRequest,
-        GetMessageSubmissionRequest, MessageSubmissionId, MessageSubmissionState,
-        MessageSubmissionStatus, ProjectId, ProjectRecord, RemoteAuthProof, RemoteClientType,
-        RemoteQueuedSend, RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationSnapshot,
+        AgentCommandEntry, AgentCommandExecuteRequest, AgentCommandExecuteResult,
+        AgentCommandExecutionBehavior, AgentCommandSelectionBehavior, AgentCommandSourceKind,
+        AgentCommandTrigger, AgentId, AgentSession, AgentSessionRuntimeSelectionState,
+        AgentSessionState, ContinueAgentTurnRequest, CreateAgentSessionRequest, DeviceId,
+        FetchTimelineRequest, GetMessageSubmissionRequest, MessageSubmissionId,
+        MessageSubmissionState, MessageSubmissionStatus, OpenWorkspaceRequest, ProjectId,
+        ProjectRecord, RemoteAuthProof, RemoteClientType, RemoteQueuedSend,
+        RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationSnapshot,
         RenameAgentSessionRequest, ResolveElicitationRequest, ResolvePermissionRequest,
         SendAgentMessageRequest, SessionRuntimeOptionCatalog, SessionRuntimeSelection,
         SetDesiredAgentSessionRuntimeRequest, TimelineItem, TimelineItemId, TimelinePage,
-        VibexSessionId, WorkspaceId, WorkspaceMode, WorkspaceRecord,
+        TimelinePayload, TimelineSource, UserMessagePayload, VibexSessionId, WorkspaceId,
+        WorkspaceMode, WorkspaceRecord,
     };
     use vibex_mobile_pairing::{
         MOBILE_CREDENTIAL_SCHEMA_VERSION, MobileCredentialBundle, MobileRemoteRouteBundle,
@@ -21607,9 +21857,10 @@ mod background_send_reconciliation_tests {
     use vibex_remote_client::{ClientDeviceIdentity, RemoteCredentialRecord};
 
     use super::{
-        ConnectionState, PendingSidebarSendKind, PendingUnknownSidebarSend, SessionService,
-        SessionState, SessionSummary, SubmissionReconcileDecision, classify_submission_reconcile,
-        sidebar_snapshot_confirms_send,
+        ConnectionState, PendingSidebarSendKind, PendingUnknownSend, PendingUnknownSidebarSend,
+        SessionService, SessionState, SessionSummary, SubmissionReconcileDecision,
+        UnknownSendReconcileMode, WorkspaceReloadPolicy, classify_submission_reconcile,
+        is_retryable_reconcile_error, is_unknown_mutation_error, sidebar_snapshot_confirms_send,
     };
 
     struct PendingEventsSubscription;
@@ -21677,6 +21928,34 @@ mod background_send_reconciliation_tests {
         }
     }
 
+    fn make_user_timeline_item(
+        session_id: &VibexSessionId,
+        sequence: i64,
+        text: &str,
+    ) -> TimelineItem {
+        let payload = TimelinePayload::UserMessage(UserMessagePayload {
+            text: text.to_owned(),
+            attachments: Vec::new(),
+            mentions: Vec::new(),
+            delivery: Default::default(),
+            provenance: Default::default(),
+        });
+        TimelineItem {
+            id: TimelineItemId::new(),
+            session_id: session_id.clone(),
+            sequence,
+            timestamp_ms: 2_000,
+            source: TimelineSource::User,
+            kind: payload.kind(),
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: Default::default(),
+            payload,
+        }
+    }
+
     fn make_session(
         id: VibexSessionId,
         workspace_id: WorkspaceId,
@@ -21727,10 +22006,13 @@ mod background_send_reconciliation_tests {
 
     #[derive(Default)]
     struct FakeReconcileAgentState {
+        list_sessions_results: Vec<BackendResult<Vec<AgentSession>>>,
         send_results: Vec<BackendResult<Vec<TimelineItem>>>,
+        execute_command_results: Vec<BackendResult<AgentCommandExecuteResult>>,
         sent_texts: Vec<String>,
         fetch_results: Vec<BackendResult<TimelinePage>>,
         submission_results: Vec<BackendResult<MessageSubmissionState>>,
+        submission_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
         create_results: Vec<BackendResult<AgentSession>>,
         create_keys: Vec<Option<String>>,
         open_results: Vec<BackendResult<AgentSession>>,
@@ -21755,7 +22037,15 @@ mod background_send_reconciliation_tests {
         }
 
         fn list_sessions(&self, _include_archived: bool) -> BackendFuture<'_, Vec<AgentSession>> {
-            Box::pin(async { Ok(Vec::new()) })
+            let state = self.state.clone();
+            Box::pin(async move {
+                let mut guard = state.lock().unwrap();
+                if !guard.list_sessions_results.is_empty() {
+                    guard.list_sessions_results.remove(0)
+                } else {
+                    Ok(Vec::new())
+                }
+            })
         }
 
         fn open_session(&self, session_id: VibexSessionId) -> BackendFuture<'_, AgentSession> {
@@ -21832,12 +22122,32 @@ mod background_send_reconciliation_tests {
             })
         }
 
+        fn execute_agent_command(
+            &self,
+            _request: MutationRequest<AgentCommandExecuteRequest>,
+        ) -> BackendFuture<'_, AgentCommandExecuteResult> {
+            let state = self.state.clone();
+            Box::pin(async move {
+                let mut guard = state.lock().unwrap();
+                if !guard.execute_command_results.is_empty() {
+                    guard.execute_command_results.remove(0)
+                } else {
+                    Err(BackendError::unsupported("unsupported", "unused"))
+                }
+            })
+        }
+
         fn agent_message_submission(
             &self,
             _request: GetMessageSubmissionRequest,
         ) -> BackendFuture<'_, MessageSubmissionState> {
             let state = self.state.clone();
             Box::pin(async move {
+                let gate = state.lock().unwrap().submission_gate.take();
+                if let Some((entered, release)) = gate {
+                    entered.notify_one();
+                    release.notified().await;
+                }
                 let mut guard = state.lock().unwrap();
                 if !guard.submission_results.is_empty() {
                     guard.submission_results.remove(0)
@@ -21959,13 +22269,21 @@ mod background_send_reconciliation_tests {
 
     struct FakeReconcileSidebarBackend {
         snapshot: Arc<Mutex<RemoteSidebarOrganizationSnapshot>>,
+        snapshot_error: Option<BackendError>,
         mutate_error: Option<BackendError>,
     }
 
     impl SidebarBackend for FakeReconcileSidebarBackend {
         fn sidebar_organization(&self) -> BackendFuture<'_, RemoteSidebarOrganizationSnapshot> {
+            let err = self.snapshot_error.clone();
             let snapshot = self.snapshot.clone();
-            Box::pin(async move { Ok(snapshot.lock().unwrap().clone()) })
+            Box::pin(async move {
+                if let Some(error) = err {
+                    Err(error)
+                } else {
+                    Ok(snapshot.lock().unwrap().clone())
+                }
+            })
         }
 
         fn mutate_sidebar_organization(
@@ -21982,6 +22300,50 @@ mod background_send_reconciliation_tests {
                     Ok(snapshot.lock().unwrap().clone())
                 }
             })
+        }
+    }
+
+    struct FakeReconcileWorkspaceBackend {
+        workspaces: Arc<Mutex<Vec<WorkspaceSummary>>>,
+        list_calls: Arc<AtomicUsize>,
+        temp_root: String,
+    }
+
+    impl WorkspaceBackend for FakeReconcileWorkspaceBackend {
+        fn list_workspaces(&self) -> BackendFuture<'_, Vec<WorkspaceSummary>> {
+            let workspaces = self.workspaces.clone();
+            let list_calls = self.list_calls.clone();
+            Box::pin(async move {
+                list_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(workspaces.lock().unwrap().clone())
+            })
+        }
+
+        fn open_workspace(
+            &self,
+            _request: MutationRequest<OpenWorkspaceRequest>,
+        ) -> BackendFuture<'_, WorkspaceSummary> {
+            Box::pin(async { Err(BackendError::unsupported("unsupported", "unused")) })
+        }
+
+        fn get_workspace(&self, _workspace_id: WorkspaceId) -> BackendFuture<'_, WorkspaceSummary> {
+            Box::pin(async { Err(BackendError::unsupported("unsupported", "unused")) })
+        }
+
+        fn delete_workspace(
+            &self,
+            _request: MutationRequest<WorkspaceId>,
+        ) -> BackendFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn delete_project(&self, _request: MutationRequest<ProjectId>) -> BackendFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn ensure_temporary_session_root(&self) -> BackendFuture<'_, String> {
+            let root = self.temp_root.clone();
+            Box::pin(async move { Ok(root) })
         }
     }
 
@@ -22328,6 +22690,7 @@ mod background_send_reconciliation_tests {
         }));
         service.sidebar_backend = Arc::new(FakeReconcileSidebarBackend {
             snapshot: snapshot.clone(),
+            snapshot_error: None,
             mutate_error: Some(BackendError::offline(
                 "remote_rpc_result_unknown",
                 "socket dropped during enqueue",
@@ -22579,5 +22942,508 @@ mod background_send_reconciliation_tests {
         >()))
         .unwrap();
         app.wait_for("unknown-create-existing-ok").unwrap();
+    }
+
+    #[test]
+    fn unknown_mutation_and_retryable_classification_covers_write_timeout_and_transient() {
+        for code in [
+            "remote_rpc_timeout",
+            "remote_rpc_result_unknown",
+            "remote_socket_write_failed",
+            "remote_socket_write_timeout",
+        ] {
+            let err = BackendError::offline(code, "uncertain");
+            assert!(
+                is_unknown_mutation_error(&err),
+                "{code} must be classified as an unknown mutation error"
+            );
+            assert!(
+                is_retryable_reconcile_error(&err),
+                "{code} must be retryable during reconciliation"
+            );
+            assert_eq!(
+                classify_submission_reconcile(&Err(err)),
+                SubmissionReconcileDecision::RetryLater
+            );
+        }
+        let concurrency_err = BackendError::failed("remote_rpc_concurrency_limit", "busy");
+        assert!(!is_unknown_mutation_error(&concurrency_err));
+        assert!(is_retryable_reconcile_error(&concurrency_err));
+        assert_eq!(
+            classify_submission_reconcile(&Err(concurrency_err)),
+            SubmissionReconcileDecision::RetryLater
+        );
+        let permanent_err = BackendError::failed("session_not_found", "deleted");
+        assert!(!is_unknown_mutation_error(&permanent_err));
+        assert!(!is_retryable_reconcile_error(&permanent_err));
+    }
+
+    #[component]
+    fn ReconcileDirtyFlagRaceView() -> impl IntoElement {
+        let status = signal("running".to_owned());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState {
+            submission_gate: Some((entered.clone(), release.clone())),
+            ..Default::default()
+        });
+        let backend_state = backend.state.clone();
+        let (service, session_id, _) = build_service_with_session(Arc::new(backend));
+        {
+            let mut guard = backend_state.lock().unwrap();
+            // Pass 1 hits a stale-socket unknown error; Pass 2 (triggered by a
+            // reconnect arriving while Pass 1 was awaiting) confirms Dispatched.
+            guard.submission_results.push(Err(BackendError::offline(
+                "remote_rpc_result_unknown",
+                "stale socket",
+            )));
+            guard.submission_results.push(Ok(make_submission(
+                &session_id,
+                MessageSubmissionStatus::Dispatched,
+                None,
+            )));
+        }
+        service.connection.set(ConnectionState::Online);
+        service
+            .pending_unknown_sends
+            .borrow_mut()
+            .push(PendingUnknownSend {
+                reconcile_mode: UnknownSendReconcileMode::Submission {
+                    request_id: vibex_core::RequestId::new(),
+                    message_idempotency_key: "msg-race-1".to_owned(),
+                },
+                session_id: session_id.as_str().to_owned(),
+                composer_snapshot: Some(("Race message".to_owned(), Vec::new())),
+                baseline_sequence: None,
+                pending_token: 1,
+            });
+        // Start Pass 1.
+        service.reconcile_unknown_mutations();
+
+        let check_service = service.clone();
+        spawn(async move {
+            entered.notified().await;
+            // At this point Pass 1 has `take`n the queue and is in flight.
+            let mid_flight_empty = check_service.reconciling_unknown.get()
+                && check_service.pending_unknown_sends.borrow().is_empty();
+            // Simulate a fresh reconnect arriving while Pass 1 is still awaiting.
+            check_service.reconcile_unknown_mutations();
+            let dirty_set = check_service.reconcile_unknown_dirty.get();
+            release.notify_one();
+
+            for _ in 0..80 {
+                if !check_service.reconciling_unknown.get()
+                    && check_service.pending_unknown_sends.borrow().is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let both_passes_ran = backend_state.lock().unwrap().submission_results.is_empty();
+            let settled = !check_service.reconciling_unknown.get()
+                && check_service.pending_unknown_sends.borrow().is_empty()
+                && check_service.draft.get_untracked().is_empty();
+            check_service.shutdown();
+            status.set(
+                if mid_flight_empty && dirty_set && both_passes_ran && settled {
+                    "reconcile-dirty-race-ok".to_owned()
+                } else {
+                    "reconcile-dirty-race-failed".to_owned()
+                },
+            );
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn reconcile_unknown_mutations_reruns_when_triggered_while_in_flight() {
+        let mut app =
+            Headless::start(EngineConfig::new(Root::of::<ReconcileDirtyFlagRaceView>())).unwrap();
+        app.wait_for("reconcile-dirty-race-ok").unwrap();
+    }
+
+    #[component]
+    fn PermanentReconcileErrorsNonBlockingView() -> impl IntoElement {
+        let status = signal("running".to_owned());
+        let deleted_session_id = VibexSessionId::new();
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState::default());
+        let backend_state = backend.state.clone();
+        let (mut service, active_session_id, _) = build_service_with_session(Arc::new(backend));
+        {
+            let mut guard = backend_state.lock().unwrap();
+            // Entry 1 (deleted session) returns a permanent error on timeline check.
+            guard.fetch_results.push(Err(BackendError::failed(
+                "session_not_found",
+                "session deleted",
+            )));
+            // Entry 2 (active session) returns an empty timeline -> should restore draft.
+            guard
+                .fetch_results
+                .push(Ok(empty_timeline_page(active_session_id.clone())));
+        }
+        service.sidebar_backend = Arc::new(FakeReconcileSidebarBackend {
+            snapshot: Arc::new(Mutex::new(RemoteSidebarOrganizationSnapshot::default())),
+            snapshot_error: Some(BackendError::failed("permission_denied", "forbidden")),
+            mutate_error: None,
+        });
+        service.connection.set(ConnectionState::Online);
+        service
+            .pending_unknown_sends
+            .borrow_mut()
+            .push(PendingUnknownSend {
+                reconcile_mode: UnknownSendReconcileMode::TimelineOnly,
+                session_id: deleted_session_id.as_str().to_owned(),
+                composer_snapshot: Some(("Deleted draft".to_owned(), Vec::new())),
+                baseline_sequence: None,
+                pending_token: 1,
+            });
+        service
+            .pending_unknown_sends
+            .borrow_mut()
+            .push(PendingUnknownSend {
+                reconcile_mode: UnknownSendReconcileMode::TimelineOnly,
+                session_id: active_session_id.as_str().to_owned(),
+                composer_snapshot: Some(("Restore active draft".to_owned(), Vec::new())),
+                baseline_sequence: None,
+                pending_token: 2,
+            });
+        service
+            .pending_unknown_sidebar_sends
+            .borrow_mut()
+            .push(PendingUnknownSidebarSend {
+                session_id: active_session_id.as_str().to_owned(),
+                text: "Queued draft".to_owned(),
+                raw_draft: "Queued draft".to_owned(),
+                raw_attachments: Vec::new(),
+                baseline_sequence: None,
+                kind: PendingSidebarSendKind::Queued,
+            });
+
+        let check_service = service.clone();
+        spawn(async move {
+            let hit_offline = check_service.run_unknown_mutation_reconciliation().await;
+            let ok = !hit_offline
+                && check_service.pending_unknown_sends.borrow().is_empty()
+                && check_service
+                    .pending_unknown_sidebar_sends
+                    .borrow()
+                    .is_empty()
+                && check_service.draft.get_untracked() == "Restore active draft";
+            check_service.shutdown();
+            status.set(if ok {
+                "permanent-errors-non-blocking-ok".to_owned()
+            } else {
+                "permanent-errors-non-blocking-failed".to_owned()
+            });
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn permanent_reconcile_errors_do_not_block_subsequent_entries() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<
+            PermanentReconcileErrorsNonBlockingView,
+        >()))
+        .unwrap();
+        app.wait_for("permanent-errors-non-blocking-ok").unwrap();
+    }
+
+    #[component]
+    fn WorkspaceReloadPolicyOnUnknownOnlyView() -> impl IntoElement {
+        let status = signal("running".to_owned());
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState::default());
+        let backend_state = backend.state.clone();
+        let (mut service, session_id, workspace) = build_service_with_session(Arc::new(backend));
+        let unknown_workspace_id = WorkspaceId::new();
+        let unknown_workspace = WorkspaceSummary {
+            project: workspace.project.clone(),
+            workspace: WorkspaceRecord {
+                id: unknown_workspace_id.clone(),
+                project_id: workspace.project.id.clone(),
+                root_path: "/work-2".to_owned(),
+                mode: WorkspaceMode::CurrentCheckout,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            },
+            git_branch: Some("feat".to_owned()),
+        };
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        service.workspace_backend = Arc::new(FakeReconcileWorkspaceBackend {
+            workspaces: Arc::new(Mutex::new(vec![
+                workspace.clone(),
+                unknown_workspace.clone(),
+            ])),
+            list_calls: list_calls.clone(),
+            temp_root: "/tmp/vibex-temp".to_owned(),
+        });
+        service.sidebar_backend = Arc::new(FakeReconcileSidebarBackend {
+            snapshot: Arc::new(Mutex::new(RemoteSidebarOrganizationSnapshot::default())),
+            snapshot_error: None,
+            mutate_error: None,
+        });
+        let known_session = make_session(
+            session_id,
+            workspace.workspace.id.clone(),
+            workspace.project.id.clone(),
+        );
+        let unknown_ws_session = make_session(
+            VibexSessionId::new(),
+            unknown_workspace_id,
+            workspace.project.id.clone(),
+        );
+        {
+            let mut guard = backend_state.lock().unwrap();
+            guard.list_sessions_results.push(Ok(vec![known_session]));
+            guard
+                .list_sessions_results
+                .push(Ok(vec![unknown_ws_session]));
+        }
+        // Mark caches stale exactly as reconnect does.
+        service.mark_caches_stale_after_reconnect();
+
+        let check_service = service.clone();
+        spawn(async move {
+            // 1. All returned sessions use known workspaces -> skip `list_workspaces`
+            //    even though `workspaces_stale` is true.
+            let listed_known = check_service
+                .reload_sessions_with_policy(WorkspaceReloadPolicy::OnUnknownOnly)
+                .await;
+            let skipped_when_known = listed_known
+                && list_calls.load(Ordering::SeqCst) == 0
+                && check_service.workspaces_stale.get();
+
+            // 2. A session references an unknown workspace -> fallback fetches workspaces.
+            let listed_unknown = check_service
+                .reload_sessions_with_policy(WorkspaceReloadPolicy::OnUnknownOnly)
+                .await;
+            let fetched_when_unknown = listed_unknown
+                && list_calls.load(Ordering::SeqCst) == 1
+                && !check_service.workspaces_stale.get()
+                && check_service.workspace_records.get_untracked().len() == 2;
+
+            check_service.shutdown();
+            status.set(if skipped_when_known && fetched_when_unknown {
+                "workspace-policy-ok".to_owned()
+            } else {
+                "workspace-policy-failed".to_owned()
+            });
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn reload_sessions_on_unknown_only_skips_stale_workspaces_until_unknown_session() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<
+            WorkspaceReloadPolicyOnUnknownOnlyView,
+        >()))
+        .unwrap();
+        app.wait_for("workspace-policy-ok").unwrap();
+    }
+
+    #[component]
+    fn UnknownSlashCommandReconcileView() -> impl IntoElement {
+        let status = signal("running".to_owned());
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState {
+            execute_command_results: vec![
+                Err(BackendError::offline(
+                    "remote_socket_write_timeout",
+                    "socket stalled during slash command",
+                )),
+                Err(BackendError::offline(
+                    "remote_socket_write_timeout",
+                    "socket stalled during second slash command",
+                )),
+            ],
+            ..Default::default()
+        });
+        let backend_state = backend.state.clone();
+        let (service, session_id, _) = build_service_with_session(Arc::new(backend));
+        let mut accepted_page = empty_timeline_page(session_id.clone());
+        accepted_page
+            .items
+            .push(make_user_timeline_item(&session_id, 1, "/review"));
+        accepted_page.start_sequence = Some(1);
+        accepted_page.end_sequence = Some(1);
+        {
+            let mut guard = backend_state.lock().unwrap();
+            guard.fetch_results.push(Ok(accepted_page));
+            guard
+                .fetch_results
+                .push(Ok(empty_timeline_page(session_id.clone())));
+        }
+        let command = AgentCommandEntry {
+            id: "cmd-review".to_owned(),
+            trigger: AgentCommandTrigger::Slash,
+            source_kind: AgentCommandSourceKind::Provider,
+            label: "/review".to_owned(),
+            description: None,
+            insertion_text: "/review".to_owned(),
+            command_name: Some("review".to_owned()),
+            provider_kind: None,
+            prompt_id: None,
+            skill_id: None,
+            reference_path: None,
+            selection_behavior: AgentCommandSelectionBehavior::ExecuteImmediately,
+            execution_behavior: AgentCommandExecutionBehavior::ProviderCommand,
+            destructive: false,
+            metadata: Vec::new(),
+        };
+        service.connection.set(ConnectionState::Offline);
+        service.draft.set("/review".to_owned());
+        service.execute_command(command.clone(), "/review".to_owned(), Vec::new(), true);
+
+        let check_service = service.clone();
+        spawn(async move {
+            for _ in 0..50 {
+                if !check_service.pending_unknown_sends.borrow().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let queued_not_restored = check_service.draft.get_untracked().is_empty()
+                && check_service.pending_unknown_sends.borrow().len() == 1;
+
+            // 1. Reconcile finds the turn on the timeline -> draft stays empty.
+            check_service.connection.set(ConnectionState::Online);
+            let hit_offline_1 = check_service.run_unknown_mutation_reconciliation().await;
+            let accepted_stays_empty = !hit_offline_1
+                && check_service.draft.get_untracked().is_empty()
+                && check_service.pending_unknown_sends.borrow().is_empty();
+
+            // 2. Second slash command: timeline has no new turn after seq 1 -> draft restores.
+            check_service.connection.set(ConnectionState::Offline);
+            check_service.draft.set("/review second".to_owned());
+            check_service.execute_command(command, "/review second".to_owned(), Vec::new(), true);
+            for _ in 0..50 {
+                if !check_service.pending_unknown_sends.borrow().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            check_service.connection.set(ConnectionState::Online);
+            let hit_offline_2 = check_service.run_unknown_mutation_reconciliation().await;
+            let absent_restores = !hit_offline_2
+                && check_service.draft.get_untracked() == "/review second"
+                && check_service.pending_unknown_sends.borrow().is_empty();
+
+            check_service.shutdown();
+            status.set(
+                if queued_not_restored && accepted_stays_empty && absent_restores {
+                    "unknown-slash-command-ok".to_owned()
+                } else {
+                    "unknown-slash-command-failed".to_owned()
+                },
+            );
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn unknown_slash_command_reconciles_against_timeline() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<
+            UnknownSlashCommandReconcileView,
+        >()))
+        .unwrap();
+        app.wait_for("unknown-slash-command-ok").unwrap();
+    }
+
+    #[component]
+    fn UnknownTemporarySessionCreateReconcileView() -> impl IntoElement {
+        let status = signal("running".to_owned());
+        let project_id = ProjectId::new();
+        let workspace_id = WorkspaceId::new();
+        let retried_session = make_session(
+            VibexSessionId::new(),
+            workspace_id.clone(),
+            project_id.clone(),
+        );
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState {
+            create_results: vec![
+                Err(BackendError::offline(
+                    "remote_socket_write_timeout",
+                    "backgrounded during temporary session create",
+                )),
+                Ok(retried_session),
+            ],
+            open_results: vec![Err(BackendError::failed(
+                "session_not_found",
+                "not created yet",
+            ))],
+            send_results: vec![Ok(Vec::new())],
+            ..Default::default()
+        });
+        let backend_state = backend.state.clone();
+        let (mut service, _, workspace) = build_service_with_session(Arc::new(backend));
+        service.workspace_backend = Arc::new(FakeReconcileWorkspaceBackend {
+            workspaces: Arc::new(Mutex::new(vec![workspace])),
+            list_calls: Arc::new(AtomicUsize::new(0)),
+            temp_root: "/tmp/vibex-temp".to_owned(),
+        });
+        service.connection.set(ConnectionState::Offline);
+        *service.new_runtime_selection.borrow_mut() = Some(test_selection());
+        service
+            .new_prompt
+            .set("Temp session prompt survives background".to_owned());
+        service.create_temporary_session();
+
+        let check_service = service.clone();
+        spawn(async move {
+            for _ in 0..50 {
+                if !check_service
+                    .pending_unknown_session_creates
+                    .borrow()
+                    .is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let queued = check_service.pending_unknown_session_creates.borrow().len() == 1;
+
+            check_service.connection.set(ConnectionState::Online);
+            let hit_offline = check_service.run_unknown_mutation_reconciliation().await;
+            for _ in 0..50 {
+                if !backend_state.lock().unwrap().sent_texts.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let guard = backend_state.lock().unwrap();
+            let same_key_retried = guard.create_keys.len() == 2
+                && guard.create_keys[0].is_some()
+                && guard.create_keys[0] == guard.create_keys[1];
+            let initial_prompt_sent =
+                guard.sent_texts == vec!["Temp session prompt survives background".to_owned()];
+            drop(guard);
+
+            check_service.shutdown();
+            status.set(
+                if !hit_offline && queued && same_key_retried && initial_prompt_sent {
+                    "unknown-temp-create-ok".to_owned()
+                } else {
+                    "unknown-temp-create-failed".to_owned()
+                },
+            );
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn unknown_temporary_session_create_reconciles_with_same_idempotency_key() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<
+            UnknownTemporarySessionCreateReconcileView,
+        >()))
+        .unwrap();
+        app.wait_for("unknown-temp-create-ok").unwrap();
     }
 }

@@ -8727,7 +8727,10 @@ fn lan_pairing_window_missing() -> BackendError {
 fn is_unknown_mutation_error(error: &BackendError) -> bool {
     matches!(
         error.code.as_str(),
-        "remote_rpc_timeout" | "remote_rpc_result_unknown" | "remote_socket_write_failed"
+        "remote_rpc_timeout"
+            | "remote_rpc_result_unknown"
+            | "remote_socket_write_failed"
+            | "remote_socket_write_timeout"
     )
 }
 
@@ -11063,5 +11066,24 @@ mod tests {
         let list_payload = requests[1].payload.as_ref().unwrap();
         assert_eq!(list_payload["type"], "list_subscription_quotas");
         assert_eq!(list_payload["data"]["forceRefresh"], false);
+    }
+
+    #[test]
+    fn is_unknown_mutation_error_includes_socket_write_timeout() {
+        for code in [
+            "remote_rpc_timeout",
+            "remote_rpc_result_unknown",
+            "remote_socket_write_failed",
+            "remote_socket_write_timeout",
+        ] {
+            assert!(
+                super::is_unknown_mutation_error(&BackendError::offline(code, "uncertain")),
+                "{code} must be classified as an unknown mutation outcome"
+            );
+        }
+        assert!(!super::is_unknown_mutation_error(&BackendError::offline(
+            "remote_socket_down",
+            "socket was closed before write"
+        )));
     }
 }
