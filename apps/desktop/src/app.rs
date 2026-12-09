@@ -183,34 +183,33 @@ use vibex_desktop_model::{
     ComposerQueueSendMode, ComposerSuggestionSelection, ComposerTrigger, ComputerPanelMode,
     ComputerUiState, DEFAULT_EDITOR_AUTOSAVE_DELAY_MS, DEFAULT_NETWORK_PROXY_BYPASS,
     DesktopBehaviorUiState, DesktopUiStateV1, DeveloperUiState, EditorAutosaveMode,
-    GitSelectionKey, GitWorkbenchMode, LocaleMode, MAX_EDITOR_AUTOSAVE_DELAY_MS,
-    MIN_EDITOR_AUTOSAVE_DELAY_MS, MessageSendKey, NavigationHistory, NetworkProxyMode,
-    NetworkProxyUiState, NewSessionLocation, NewSessionProjectTicket, NewSessionSubmissionStage,
-    NewSessionTransport, NewSessionWorkspaceState, PhoneLivePreviewRoute, PhoneUiState,
-    PredictedSessionInput, PreviewWindowMode, RUNTIME_SELECTION_PREFERENCE_LIMIT,
-    ReasoningDisplayMode, ReasoningExpansionMode, RuntimeCascadeChoice, RuntimeCascadeProjection,
-    RuntimeModelFavorite, SESSION_GROUP_SPLIT_SCALE, SIDEBAR_AUTO_ARCHIVE_MAX_DAYS,
-    SessionContentWidthMode, SessionGroupLayout, SessionGroupPane, SessionGroupSplitPosition,
-    SessionGroupUiState, SessionUiState, SidebarHierarchyMode, SidebarMutationOutcome,
-    SidebarMutationRejection, SidebarOrganizationItem, SidebarOrganizationScope,
-    SidebarOrganizationState, SidebarOrganizationView, SidebarProjectAppearance,
-    SidebarProjectLogo, SidebarProjectLogoColor, SidebarProjectProjection, SidebarQueuedSend,
-    SidebarScheduledSend, SidebarSessionSort, SidebarState, SidebarUiState,
-    SidebarWorkspaceProjection, StartupDestination, TerminalOpenMode, TerminalWorkingDirectory,
-    ThemeMode as ModelThemeMode, ThrottledUiStateWriter, TimelineAnchorSpan,
-    TimelineConversationTurn, TimelineDelegationProjection, TimelineFollowState, TimelineModel,
-    TimelineProcessActivityGroup, TimelineRow, TimelineRowKind, UiStateStore, UnifiedDiffLineKind,
-    WorkbenchRoute, WorkspaceContextProjection, WorkspaceLayoutState, WorkspaceStateScope,
-    WorktreeLifecycleDisplayState, active_collaborations, clamp_editor_autosave_delay_ms,
-    complete_string_order, composer_trigger_at, current_active_goal, current_agent_plan,
-    custom_worktree_path_is_absolute, has_managed_child_agent_delegations,
-    is_runtime_model_favorite, move_string_relative, move_strings_relative, ordered_agent_ids,
-    parse_unified_diff, predicted_session_input_from_items, runtime_auth_source_use_count,
-    runtime_selection_use_count, sidebar_project_custom_logo_file_is_valid,
-    sidebar_project_items_for_workspace_with_sort, sidebar_project_items_with_sort,
-    sidebar_project_projections_with_workspace_order_and_sort, sidebar_root_items, split_share,
-    timeline_agent_message_count_after_sequence, timeline_conversation_turns,
-    timeline_conversation_turns_with_leading_turn_start,
+    GitSelectionKey, LocaleMode, MAX_EDITOR_AUTOSAVE_DELAY_MS, MIN_EDITOR_AUTOSAVE_DELAY_MS,
+    MessageSendKey, NavigationHistory, NetworkProxyMode, NetworkProxyUiState, NewSessionLocation,
+    NewSessionProjectTicket, NewSessionSubmissionStage, NewSessionTransport,
+    NewSessionWorkspaceState, PhoneLivePreviewRoute, PhoneUiState, PredictedSessionInput,
+    PreviewWindowMode, RUNTIME_SELECTION_PREFERENCE_LIMIT, ReasoningDisplayMode,
+    ReasoningExpansionMode, RuntimeCascadeChoice, RuntimeCascadeProjection, RuntimeModelFavorite,
+    SESSION_GROUP_SPLIT_SCALE, SIDEBAR_AUTO_ARCHIVE_MAX_DAYS, SessionContentWidthMode,
+    SessionGroupLayout, SessionGroupPane, SessionGroupSplitPosition, SessionGroupUiState,
+    SessionUiState, SidebarHierarchyMode, SidebarMutationOutcome, SidebarMutationRejection,
+    SidebarOrganizationItem, SidebarOrganizationScope, SidebarOrganizationState,
+    SidebarOrganizationView, SidebarProjectAppearance, SidebarProjectLogo, SidebarProjectLogoColor,
+    SidebarProjectProjection, SidebarQueuedSend, SidebarScheduledSend, SidebarSessionSort,
+    SidebarState, SidebarUiState, SidebarWorkspaceProjection, StartupDestination, TerminalOpenMode,
+    TerminalWorkingDirectory, ThemeMode as ModelThemeMode, ThrottledUiStateWriter,
+    TimelineAnchorSpan, TimelineConversationTurn, TimelineDelegationProjection,
+    TimelineFollowState, TimelineModel, TimelineProcessActivityGroup, TimelineRow, TimelineRowKind,
+    UiStateStore, UnifiedDiffLineKind, WorkbenchRoute, WorkspaceContextProjection,
+    WorkspaceLayoutState, WorkspaceStateScope, WorktreeLifecycleDisplayState,
+    active_collaborations, clamp_editor_autosave_delay_ms, complete_string_order,
+    composer_trigger_at, current_active_goal, current_agent_plan, custom_worktree_path_is_absolute,
+    has_managed_child_agent_delegations, is_runtime_model_favorite, move_string_relative,
+    move_strings_relative, ordered_agent_ids, parse_unified_diff,
+    predicted_session_input_from_items, runtime_auth_source_use_count, runtime_selection_use_count,
+    sidebar_project_custom_logo_file_is_valid, sidebar_project_items_for_workspace_with_sort,
+    sidebar_project_items_with_sort, sidebar_project_projections_with_workspace_order_and_sort,
+    sidebar_root_items, split_share, timeline_agent_message_count_after_sequence,
+    timeline_conversation_turns, timeline_conversation_turns_with_leading_turn_start,
     timeline_conversation_turns_with_reasoning_mode, timeline_row_delegation,
 };
 use vibex_desktop_runtime::DriverState;
@@ -80263,7 +80262,6 @@ impl VibexWorkbench {
             return;
         };
         let git_available = self.selected_session_supports_git();
-        let mut opened_in_git = git_available;
         let review_ready = if let Some(backend) = self.backend.clone() {
             let workspace_id = session.workspace_id.clone();
             self.ui_state.workbench.selected_workspace_id = Some(workspace_id.as_str().to_string());
@@ -80280,10 +80278,7 @@ impl VibexWorkbench {
                 if !workbench.workspace_is_active(&workspace_id) {
                     return false;
                 }
-                let use_git = git_available && workbench.git_repository_available();
-                opened_in_git = use_git;
-                if use_git {
-                    workbench.set_git_mode(GitWorkbenchMode::Changes, cx);
+                if git_available && workbench.git_repository_available() {
                     workbench.open_diff(GitSelectionKey { path, staged }, cx);
                 } else {
                     workbench.open_file(path, false, window, cx);
@@ -80295,14 +80290,6 @@ impl VibexWorkbench {
         } else {
             false
         };
-        self.open_right_rail_mode(
-            if opened_in_git {
-                RightRailMode::Git
-            } else {
-                RightRailMode::Files
-            },
-            cx,
-        );
         if review_ready {
             self.reveal_code_preview(cx);
         }
@@ -160623,6 +160610,27 @@ mod tests {
             .find(".when(show_answer_actions")
             .expect("conclusion actions");
         assert!(changes < actions);
+    }
+
+    #[test]
+    fn review_turn_file_changes_opens_editor_without_opening_right_rail() {
+        let source = include_str!("app.rs");
+        let review = source
+            .split_once("    fn review_turn_file_changes(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn timeline_turn_execution_attribution("))
+            .map(|(body, _)| body)
+            .expect("review_turn_file_changes should remain inspectable");
+        assert!(
+            !review.contains("open_right_rail_mode("),
+            "opening a changed file from the turn summary must not force-open the right rail"
+        );
+        assert!(
+            !review.contains("set_git_mode("),
+            "opening a changed file from the turn summary must not mutate the right rail mode"
+        );
+        assert!(review.contains("workbench.open_diff("));
+        assert!(review.contains("workbench.open_file("));
+        assert!(review.contains("self.reveal_code_preview(cx);"));
     }
 
     #[test]
