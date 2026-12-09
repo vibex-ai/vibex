@@ -629,12 +629,15 @@ pub(super) fn detail(
         .gap_2()
         .child(
             div()
-                .id(id.clone())
                 .debug_selector(|| format!("activity-detail-text:{id}"))
                 .min_w_0()
                 .flex_1()
                 .max_h_40()
+                // `overflow_y_scrollbar()` defaults its `Scrollable` id to `Location::caller()`,
+                // which would make every detail box share one `ScrollHandle` and clamp long
+                // outputs to shorter sibling boxes (e.g. Command above Output).
                 .overflow_y_scrollbar()
+                .id(id.clone())
                 .scroll_gutter()
                 .font_family(cx.theme().mono_font_family.clone())
                 .font_weight(code_font_weight(cx))

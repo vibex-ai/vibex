@@ -972,3 +972,163 @@ fn live_labels_keep_their_frame_gate_and_the_summary_reuses_its_projection() {
         "a summary must not project every member row on every frame"
     );
 }
+
+struct StackedDetailScrollProbe {
+    command: String,
+    output: String,
+}
+
+impl Render for StackedDetailScrollProbe {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(px(16.0));
+        v_flex()
+            .w(px(480.0))
+            .gap_2()
+            .child(detail(
+                "activity:cmd-1:0:command".into(),
+                "Command",
+                &self.command,
+                &self.command,
+                cx,
+            ))
+            .child(detail(
+                "activity:cmd-1:0:output".into(),
+                "Output",
+                &self.output,
+                &self.output,
+                cx,
+            ))
+    }
+}
+
+#[gpui::test]
+fn stacked_activity_details_scroll_independently_without_short_box_clamping_long_output(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let command = (1..=12)
+        .map(|i| format!("echo command line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let output = (1..=60)
+        .map(|i| format!("output line {i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let view = cx.new(|_| StackedDetailScrollProbe { command, output });
+    let (_, cx) =
+        cx.add_window_view(|window, cx| gpui_component::Root::new(view.clone(), window, cx));
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    cx.run_until_parked();
+
+    let cmd_viewport = cx
+        .debug_bounds("activity-detail:activity:cmd-1:0:command")
+        .expect("command detail row should lay out");
+    let out_viewport = cx
+        .debug_bounds("activity-detail:activity:cmd-1:0:output")
+        .expect("output detail row should lay out");
+    let cmd_before = cx
+        .debug_bounds("activity-detail-text:activity:cmd-1:0:command")
+        .expect("command text should lay out");
+    let out_before = cx
+        .debug_bounds("activity-detail-text:activity:cmd-1:0:output")
+        .expect("output text should lay out");
+
+    assert!(
+        cmd_before.size.height > cmd_viewport.size.height,
+        "command box should overflow slightly so both boxes are scrollable"
+    );
+    assert!(
+        out_before.size.height > cmd_before.size.height * 2.0,
+        "output box should be substantially taller than command box"
+    );
+
+    let scroll_point = |viewport: gpui::Bounds<gpui::Pixels>| {
+        point(viewport.left() + px(24.0), viewport.center().y)
+    };
+    let wheel = |position: gpui::Point<gpui::Pixels>, dy: f32| gpui::ScrollEvent {
+        position,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(dy))),
+        modifiers: Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+        ..Default::default()
+    };
+
+    // Scroll the long output box past the short command box's entire scroll range.
+    cx.simulate_event(wheel(scroll_point(out_viewport), -300.0));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    let cmd_after_out_scroll = cx
+        .debug_bounds("activity-detail-text:activity:cmd-1:0:command")
+        .unwrap();
+    let out_after_out_scroll = cx
+        .debug_bounds("activity-detail-text:activity:cmd-1:0:output")
+        .unwrap();
+
+    let out_travel = out_before.origin.y - out_after_out_scroll.origin.y;
+    assert!(
+        out_travel > px(200.0),
+        "long output must scroll freely instead of clamping to the short command box; moved {out_travel:?}"
+    );
+    assert_eq!(
+        cmd_after_out_scroll.origin.y, cmd_before.origin.y,
+        "scrolling output must not move the command box"
+    );
+
+    // Scrolling the command box must move only the command box.
+    cx.simulate_event(wheel(scroll_point(cmd_viewport), -40.0));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    let cmd_after_cmd_scroll = cx
+        .debug_bounds("activity-detail-text:activity:cmd-1:0:command")
+        .unwrap();
+    let out_after_cmd_scroll = cx
+        .debug_bounds("activity-detail-text:activity:cmd-1:0:output")
+        .unwrap();
+
+    assert!(
+        cmd_after_cmd_scroll.origin.y < cmd_before.origin.y,
+        "command box should still scroll independently"
+    );
+    assert_eq!(
+        out_after_cmd_scroll.origin.y, out_after_out_scroll.origin.y,
+        "scrolling command must not move the output box"
+    );
+}
+
+#[test]
+fn repeated_detail_scroll_regions_key_scrollable_after_overflow_y_scrollbar() {
+    let app = include_str!("app.rs");
+    for (name, anchor, expected_id_call) in [
+        (
+            "render_process_detail_value",
+            "    fn render_process_detail_value(",
+            ".overflow_y_scrollbar()\n            .id(id)",
+        ),
+        (
+            "render_terminal_detail_card",
+            "    fn render_terminal_detail_card(",
+            ".overflow_y_scrollbar()\n                            .id(output_scroll_id)",
+        ),
+    ] {
+        let body = app
+            .split_once(anchor)
+            .and_then(|(_, tail)| tail.split_once("\n    fn "))
+            .map(|(body, _)| body)
+            .unwrap_or_else(|| panic!("{name} should remain inspectable"));
+        assert!(
+            body.contains(expected_id_call),
+            "{name} must chain `.id(...)` immediately after `.overflow_y_scrollbar()` so repeated instances do not share a ScrollHandle"
+        );
+    }
+}
