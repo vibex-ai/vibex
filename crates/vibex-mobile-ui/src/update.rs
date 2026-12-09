@@ -23,10 +23,15 @@ use nsh_core::{element::HttpRequest, platform::Lifecycle, prelude::*};
 
 use crate::{copy, theme};
 
-/// Where the latest release is described.
-const RELEASES_API: &str = "https://api.github.com/repos/peatboy/vibex/releases/latest";
+/// Official release manifest served directly from GitHub Releases without
+/// consuming the unauthenticated `api.github.com` 60 req/hr quota.
+const RELEASES_MANIFEST: &str =
+    "https://github.com/vibex-ai/vibex/releases/latest/download/vibex-update.json";
+/// Fallback GitHub Releases API endpoint when a release does not publish
+/// `vibex-update.json`.
+const RELEASES_API: &str = "https://api.github.com/repos/vibex-ai/vibex/releases/latest";
 /// Where a release with no package this phone can install is read about.
-const RELEASES_PAGE: &str = "https://github.com/peatboy/vibex/releases";
+const RELEASES_PAGE: &str = "https://github.com/vibex-ai/vibex/releases";
 /// How long an answer is trusted before the app asks again.
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 /// How long after a failed check the app may ask again, so a phone that
@@ -216,25 +221,41 @@ fn control(floating: bool) -> ButtonElement {
     if floating { block.shadow_xs() } else { block }
 }
 
+fn availability_from_release(release: Release) -> Availability {
+    if is_newer(&release.version, env!("CARGO_PKG_VERSION")) {
+        // A newer release is a new thing to hand over, whatever was handed
+        // over before.
+        HANDED_OFF.with(|slot| *slot.borrow_mut() = None);
+        Availability::Available {
+            version: release.version,
+            download: release.download,
+        }
+    } else {
+        Availability::Current
+    }
+}
+
 async fn ask_release_feed() -> Availability {
+    // Prefer the published `vibex-update.json` manifest served directly from
+    // `github.com` so normal update checks do not hit GitHub's unauthenticated
+    // `api.github.com` 60 req/hr rate limit. Fall back to the Releases REST API
+    // if a release omits the manifest or the host fails to follow redirects.
+    let manifest_request = HttpRequest::get(RELEASES_MANIFEST)
+        .header("Accept", "application/json")
+        .header("User-Agent", USER_AGENT);
+    if let Ok(response) = fetch(manifest_request).await
+        && response.ok()
+        && let Some(release) = release_from_manifest(&response.text())
+    {
+        return availability_from_release(release);
+    }
+
     let request = HttpRequest::get(RELEASES_API)
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", USER_AGENT);
     match fetch(request).await {
         Ok(response) if response.ok() => match release_from(&response.text()) {
-            Some(release) => {
-                if is_newer(&release.version, env!("CARGO_PKG_VERSION")) {
-                    // A newer release is a new thing to hand over, whatever
-                    // was handed over before.
-                    HANDED_OFF.with(|slot| *slot.borrow_mut() = None);
-                    Availability::Available {
-                        version: release.version,
-                        download: release.download,
-                    }
-                } else {
-                    Availability::Current
-                }
-            }
+            Some(release) => availability_from_release(release),
             None => Availability::Failed(Some(
                 copy::text("No release information", "没有发布信息", "沒有發佈資訊").to_owned(),
             )),
@@ -267,6 +288,26 @@ struct Release {
 }
 
 #[derive(serde::Deserialize)]
+struct ManifestBody {
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    tag: String,
+    #[serde(default)]
+    artifacts: Vec<ManifestArtifact>,
+}
+
+#[derive(serde::Deserialize)]
+struct ManifestArtifact {
+    #[serde(default)]
+    os: String,
+    #[serde(default)]
+    package: String,
+    #[serde(default)]
+    url: String,
+}
+
+#[derive(serde::Deserialize)]
 struct ReleaseBody {
     #[serde(default)]
     tag_name: String,
@@ -280,6 +321,30 @@ struct AssetBody {
     name: String,
     #[serde(default)]
     browser_download_url: String,
+}
+
+fn release_from_manifest(body: &str) -> Option<Release> {
+    let manifest: ManifestBody = serde_json::from_str(body).ok()?;
+    let raw_version = if !manifest.version.trim().is_empty() {
+        manifest.version.trim()
+    } else {
+        manifest.tag.trim()
+    };
+    let version = raw_version.trim_start_matches('v').to_owned();
+    if version.is_empty() {
+        return None;
+    }
+    let download = manifest
+        .artifacts
+        .iter()
+        .find(|artifact| {
+            artifact.os.eq_ignore_ascii_case("android")
+                && (artifact.package.eq_ignore_ascii_case("apk")
+                    || artifact.url.trim().ends_with(".apk"))
+        })
+        .map(|artifact| artifact.url.trim().to_owned())
+        .filter(|url| !url.is_empty());
+    Some(Release { version, download })
 }
 
 fn release_from(body: &str) -> Option<Release> {
@@ -331,6 +396,18 @@ thread_local! {
 mod tests {
     use super::*;
 
+    const MANIFEST: &str = r#"{
+        "schema": 1,
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "artifacts": [
+            {"os": "macos", "arch": "arm64", "package": "app",
+             "url": "https://github.com/vibex-ai/vibex/releases/download/v0.2.0/vibex-0.2.0-macos-aarch64-app.dmg"},
+            {"os": "android", "arch": "arm64", "package": "apk",
+             "url": "https://github.com/vibex-ai/vibex/releases/download/v0.2.0/vibex-0.2.0-android-arm64.apk"}
+        ]
+    }"#;
+
     const RELEASE: &str = r#"{
         "tag_name": "v0.2.0",
         "assets": [
@@ -340,6 +417,39 @@ mod tests {
              "browser_download_url": "https://example.com/vibex-0.2.0.tar.gz"}
         ]
     }"#;
+
+    #[test]
+    fn endpoints_point_to_vibex_ai_repo() {
+        assert_eq!(
+            RELEASES_MANIFEST,
+            "https://github.com/vibex-ai/vibex/releases/latest/download/vibex-update.json"
+        );
+        assert_eq!(
+            RELEASES_API,
+            "https://api.github.com/repos/vibex-ai/vibex/releases/latest"
+        );
+        assert_eq!(RELEASES_PAGE, "https://github.com/vibex-ai/vibex/releases");
+    }
+
+    #[test]
+    fn a_manifest_names_its_version_and_android_apk() {
+        let release = release_from_manifest(MANIFEST).expect("the manifest parses");
+        assert_eq!(release.version, "0.2.0");
+        assert_eq!(
+            release.download.as_deref(),
+            Some(
+                "https://github.com/vibex-ai/vibex/releases/download/v0.2.0/vibex-0.2.0-android-arm64.apk"
+            )
+        );
+    }
+
+    #[test]
+    fn a_manifest_without_android_apk_has_no_download() {
+        let release = release_from_manifest(r#"{"tag": "v0.2.0", "artifacts": []}"#)
+            .expect("the manifest parses");
+        assert_eq!(release.version, "0.2.0");
+        assert!(release.download.is_none());
+    }
 
     #[test]
     fn a_release_names_its_version_and_its_package() {
@@ -362,6 +472,8 @@ mod tests {
     fn a_body_that_is_not_a_release_is_no_answer() {
         assert!(release_from("{}").is_none());
         assert!(release_from("not json").is_none());
+        assert!(release_from_manifest("{}").is_none());
+        assert!(release_from_manifest("not json").is_none());
     }
 
     #[test]
