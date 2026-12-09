@@ -323,28 +323,64 @@ fn collect_direct_chat_entries(timeline: &[TimelineItem]) -> (Vec<DirectRenderEn
     (entries, has_active_streaming)
 }
 
-/// Top progressive blur + alpha fade veil matching the mobile session header:
-/// scrolled messages pass behind the floating capsule pill, softly blurring and
-/// fading out completely toward the top edge.
-fn render_top_fade_glass(theme: SpaceTheme) -> impl IntoElement {
+/// Smooth ease-out top fade veil rendered with GPUI-native multi-stop linear
+/// gradients (note: `mask_linear` is not drawn on GPUI). Two overlapping
+/// vertical ramps approximate a cubic ease-out scrim so scrolled messages
+/// dissolve seamlessly upward without any visible edge or banding, and fade
+/// out smoothly when the right inspector opens and hides the top emblem.
+fn render_top_fade_glass(theme: SpaceTheme, inspector_open: Signal<bool>) -> impl IntoElement {
     view()
         .absolute()
         .top(px(0.0))
         .left(px(0.0))
         .right(px(0.0))
-        .h(px(90.0))
+        .h(px(136.0))
         .z_index(1)
-        .bg(with_alpha(theme.canvas_bg, 0.96))
-        .backdrop_blur(px(18.0))
-        .mask_linear(
-            deg(180.0),
-            [
-                (black(), percentage(0.0)),
-                (black(), percentage(10.0)),
-                (transparent_black(), percentage(90.0)),
-            ],
-        )
         .pointer_events(PointerEvents::None)
+        .opacity(move || {
+            if inspector_open.get() {
+                0.0_f32
+            } else {
+                1.0_f32
+            }
+        })
+        .transition_all()
+        .duration(180.0)
+        .ease_out()
+        // Long, gentle tail so the lower edge melts invisibly into the canvas.
+        .child(
+            view()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .h(px(136.0))
+                .bg_linear_to_b()
+                .gradient_from(with_alpha(theme.canvas_bg, 0.80))
+                .gradient_from_position(percentage(0.0))
+                .gradient_via(with_alpha(theme.canvas_bg, 0.28))
+                .gradient_via_position(percentage(52.0))
+                .gradient_to(with_alpha(theme.canvas_bg, 0.0))
+                .gradient_to_position(percentage(100.0))
+                .pointer_events(PointerEvents::None),
+        )
+        // Upper densification band so messages fade all the way out at y = 0.
+        .child(
+            view()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .h(px(74.0))
+                .bg_linear_to_b()
+                .gradient_from(with_alpha(theme.canvas_bg, 0.96))
+                .gradient_from_position(percentage(0.0))
+                .gradient_via(with_alpha(theme.canvas_bg, 0.42))
+                .gradient_via_position(percentage(46.0))
+                .gradient_to(with_alpha(theme.canvas_bg, 0.0))
+                .gradient_to_position(percentage(100.0))
+                .pointer_events(PointerEvents::None),
+        )
 }
 
 /// Renders the Direct Bot IM conversation stage.
@@ -382,83 +418,112 @@ pub fn render_direct_chat(
     let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
         snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
 
-    // 1. Mobile-aligned floating capsule pill centered above the scrolling stream.
-    //    Clicking the capsule toggles the right-side Bot inspector panel.
-    let insp_open = inspector_open.get();
-    let capsule_border = if insp_open {
-        with_alpha(pal.accent, 0.45)
-    } else {
-        theme.border_subtle
-    };
+    // 1. Floating standalone Bot avatar above a compact name capsule pill.
+    //    Clicking opens the right-side inspector; while the inspector is open,
+    //    this header smoothly fades out, and fades back in once closed.
     let floating_capsule = view()
         .absolute()
-        .top(px(12.0))
+        .top(px(10.0))
         .left(px(0.0))
         .right(px(0.0))
         .z_index(2)
         .flex_row()
         .justify_center()
         .pointer_events(PointerEvents::None)
+        .opacity(move || {
+            if inspector_open.get() {
+                0.0_f32
+            } else {
+                1.0_f32
+            }
+        })
+        .scale(move || {
+            if inspector_open.get() {
+                0.88_f32
+            } else {
+                1.0_f32
+            }
+        })
+        .translate_y(move || {
+            if inspector_open.get() {
+                px(-10.0)
+            } else {
+                px(0.0)
+            }
+        })
+        .transition_all()
+        .duration(180.0)
+        .ease_out()
         .child(
             button()
                 .on_press(move || {
-                    avatar_clock.trigger_happy();
-                    if inspector_open.get() {
-                        inspector_open.set(false);
-                    } else {
+                    if !inspector_open.get() {
+                        avatar_clock.trigger_happy();
                         inspector_open.set(true);
                     }
                 })
-                .pointer_events(PointerEvents::Auto)
-                .h(px(38.0))
-                .max_w(px(280.0))
-                .pl(px(8.0))
-                .pr(px(14.0))
-                .rounded_full()
-                .bg(with_alpha(theme.surface_elevated, 0.94))
-                .backdrop_blur(px(16.0))
-                .border_1()
-                .border_color(capsule_border)
-                .shadow_md()
-                .flex_row()
+                .pointer_events(move || {
+                    if inspector_open.get() {
+                        PointerEvents::None
+                    } else {
+                        PointerEvents::Auto
+                    }
+                })
+                .flex_col()
                 .items_center()
-                .gap(px(8.0))
                 .cursor_pointer()
                 .transition_all()
-                .duration(140.0)
+                .duration(150.0)
                 .ease_out()
-                .hover(move |s| s.bg(theme.surface_elevated).scale(1.015))
-                .active(|s| s.scale(0.97))
+                .hover(|s| s.scale(1.035))
+                .active(|s| s.scale(0.96))
                 .child(bot_avatar_live_passive(
                     bot.id.as_str(),
                     &bot.avatar,
                     status.expression,
-                    24.0,
+                    56.0,
                     theme.dark,
                     false,
                     avatar_clock,
                 ))
                 .child(
-                    text(bot.name.clone())
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.fg)
-                        .truncate(),
-                )
-                .child(when(
-                    move || is_working || has_active_workers,
-                    move || {
-                        view()
-                            .size(px(6.5))
-                            .rounded_full()
-                            .bg(pal.accent)
-                            .animate_pulse()
-                    },
-                ))
-                .child(when(
-                    move || !is_working && !has_active_workers && has_soul_drift,
-                    move || view().size(px(6.0)).rounded_full().bg(theme.warning),
-                )),
+                    view()
+                        .mt(px(-6.0))
+                        .z_index(1)
+                        .h(px(26.0))
+                        .max_w(px(240.0))
+                        .px(px(13.0))
+                        .rounded_full()
+                        .bg(with_alpha(theme.surface_elevated, 0.96))
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .shadow_md()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.0))
+                        .child(
+                            text(bot.name.clone())
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg)
+                                .truncate(),
+                        )
+                        .child(when(
+                            move || is_working || has_active_workers,
+                            move || {
+                                view()
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .bg(pal.accent)
+                                    .animate_pulse()
+                            },
+                        ))
+                        .child(when(
+                            move || !is_working && !has_active_workers && has_soul_drift,
+                            move || view().size(px(5.5)).rounded_full().bg(theme.warning),
+                        )),
+                ),
         );
 
     // 2. Optional banners (Paused / SOUL drift / Active workers) rendered inside the
@@ -627,7 +692,7 @@ pub fn render_direct_chat(
         .w_full()
         .max_w(px(760.0))
         .px(px(24.0))
-        .pt(px(68.0))
+        .pt(px(94.0))
         .pb(px(18.0));
 
     if has_banners {
@@ -1775,7 +1840,7 @@ pub fn render_direct_chat(
                 .min_h(px(0.0))
                 .child(view().w_full().items_center().child(stream)),
         )
-        .child(render_top_fade_glass(theme))
+        .child(render_top_fade_glass(theme, inspector_open))
         .child(floating_capsule)
         .child(composer)
 }
@@ -1828,70 +1893,104 @@ pub fn render_room_chat(
         .collect();
     let any_active = working_count > 0 || !room_streaming.is_empty();
 
-    let insp_open = inspector_open.get();
-    let capsule_border = if insp_open {
-        with_alpha(theme.primary, 0.45)
-    } else {
-        theme.border_subtle
-    };
-
+    // Floating standalone group avatar above a compact room-name capsule pill.
+    // Smoothly fades out while the right inspector is open and fades back in
+    // once the inspector closes.
     let floating_capsule = view()
         .absolute()
-        .top(px(12.0))
+        .top(px(10.0))
         .left(px(0.0))
         .right(px(0.0))
         .z_index(2)
         .flex_row()
         .justify_center()
         .pointer_events(PointerEvents::None)
+        .opacity(move || {
+            if inspector_open.get() {
+                0.0_f32
+            } else {
+                1.0_f32
+            }
+        })
+        .scale(move || {
+            if inspector_open.get() {
+                0.88_f32
+            } else {
+                1.0_f32
+            }
+        })
+        .translate_y(move || {
+            if inspector_open.get() {
+                px(-10.0)
+            } else {
+                px(0.0)
+            }
+        })
+        .transition_all()
+        .duration(180.0)
+        .ease_out()
         .child(
             button()
                 .on_press(move || {
-                    inspector_open.set(!inspector_open.get());
+                    if !inspector_open.get() {
+                        inspector_open.set(true);
+                    }
                 })
-                .pointer_events(PointerEvents::Auto)
-                .h(px(38.0))
-                .max_w(px(300.0))
-                .pl(px(8.0))
-                .pr(px(14.0))
-                .rounded_full()
-                .bg(with_alpha(theme.surface_elevated, 0.94))
-                .backdrop_blur(px(16.0))
-                .border_1()
-                .border_color(capsule_border)
-                .shadow_md()
-                .flex_row()
+                .pointer_events(move || {
+                    if inspector_open.get() {
+                        PointerEvents::None
+                    } else {
+                        PointerEvents::Auto
+                    }
+                })
+                .flex_col()
                 .items_center()
-                .gap(px(8.0))
                 .cursor_pointer()
                 .transition_all()
-                .duration(140.0)
+                .duration(150.0)
                 .ease_out()
-                .hover(move |s| s.bg(theme.surface_elevated).scale(1.015))
-                .active(|s| s.scale(0.97))
+                .hover(|s| s.scale(1.035))
+                .active(|s| s.scale(0.96))
                 .child(bot_group_avatar(
                     &header_members,
-                    24.0,
-                    theme.surface_elevated,
+                    56.0,
+                    theme.canvas_bg,
                     theme.dark,
                 ))
                 .child(
-                    text(room.title.clone())
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.fg)
-                        .truncate(),
-                )
-                .child(when(
-                    move || any_active,
-                    move || {
-                        view()
-                            .size(px(6.5))
-                            .rounded_full()
-                            .bg(theme.primary)
-                            .animate_pulse()
-                    },
-                )),
+                    view()
+                        .mt(px(-6.0))
+                        .z_index(1)
+                        .h(px(26.0))
+                        .max_w(px(260.0))
+                        .px(px(13.0))
+                        .rounded_full()
+                        .bg(with_alpha(theme.surface_elevated, 0.96))
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .shadow_md()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.0))
+                        .child(
+                            text(room.title.clone())
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg)
+                                .truncate(),
+                        )
+                        .child(when(
+                            move || any_active,
+                            move || {
+                                view()
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .bg(theme.primary)
+                                    .animate_pulse()
+                            },
+                        )),
+                ),
         );
 
     // Room message stream with consecutive sender grouping
@@ -1899,7 +1998,7 @@ pub fn render_room_chat(
         .w_full()
         .max_w(px(760.0))
         .px(px(24.0))
-        .pt(px(68.0))
+        .pt(px(94.0))
         .pb(px(18.0));
 
     let mut last_ts: Option<i64> = None;
@@ -2242,7 +2341,7 @@ pub fn render_room_chat(
                 .min_h(px(0.0))
                 .child(view().w_full().items_center().child(stream)),
         )
-        .child(render_top_fade_glass(theme))
+        .child(render_top_fade_glass(theme, inspector_open))
         .child(floating_capsule)
         .child(composer)
 }

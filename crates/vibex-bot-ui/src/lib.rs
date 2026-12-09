@@ -138,9 +138,11 @@ pub fn BotMainRoot() -> impl IntoElement {
             chat_runtime_picker.reset();
         }
 
-        let show_inspector = inspector_open.get();
-
-        // Main center + optional right inspector (sidebar lives in the desktop left sidebar)
+        // Main center + optional right inspector (sidebar lives in the desktop left sidebar).
+        // The inspector is mounted inside a reactive `when(...)` rather than reading
+        // `inspector_open.get()` in this outer `dynamic`, so toggling the inspector
+        // keeps the chat stage mounted and lets the floating Bot avatar + name pill
+        // animate smoothly in and out.
         let mut workspace_row = view().size_full().flex_row().bg(theme.canvas_bg);
         let has_existing_bots = !snap.statuses.is_empty() || !snap.rooms.is_empty();
 
@@ -165,31 +167,38 @@ pub fn BotMainRoot() -> impl IntoElement {
             match &snap.target {
                 BotSpaceViewTarget::Bot(bot_id) => {
                     if let Some(status) = snap.statuses.iter().find(|s| &s.bot.id == bot_id) {
-                        workspace_row = workspace_row.child(chat::render_direct_chat(
-                            &snap,
-                            status,
-                            theme,
-                            b.clone(),
-                            composer_text,
-                            reply_quote,
-                            quick_menu_open,
-                            runtime_menu_open,
-                            chat_runtime_picker,
-                            inspector_open,
-                            inspector_signals.tab,
-                            avatar_clock,
-                        ));
-                        if show_inspector {
-                            workspace_row = workspace_row.child(render_bot_inspector(
+                        let snap_for_inspector = snap.clone();
+                        let status_for_inspector = status.clone();
+                        let b_for_inspector = b.clone();
+                        workspace_row = workspace_row
+                            .child(chat::render_direct_chat(
                                 &snap,
                                 status,
                                 theme,
                                 b.clone(),
-                                inspector_signals,
+                                composer_text,
+                                reply_quote,
+                                quick_menu_open,
+                                runtime_menu_open,
+                                chat_runtime_picker,
                                 inspector_open,
+                                inspector_signals.tab,
                                 avatar_clock,
+                            ))
+                            .child(when(
+                                move || inspector_open.get(),
+                                move || {
+                                    render_bot_inspector(
+                                        &snap_for_inspector,
+                                        &status_for_inspector,
+                                        theme,
+                                        b_for_inspector.clone(),
+                                        inspector_signals,
+                                        inspector_open,
+                                        avatar_clock,
+                                    )
+                                },
                             ));
-                        }
                     } else {
                         workspace_row = workspace_row.child(render_create_bot_studio(
                             &snap,
@@ -203,26 +212,33 @@ pub fn BotMainRoot() -> impl IntoElement {
                 }
                 BotSpaceViewTarget::Room(room_id) => {
                     if let Some(room) = snap.rooms.iter().find(|r| &r.id == room_id) {
-                        workspace_row = workspace_row.child(chat::render_room_chat(
-                            &snap,
-                            room,
-                            theme,
-                            b.clone(),
-                            composer_text,
-                            reply_quote,
-                            inspector_open,
-                            inspector_signals.tab,
-                        ));
-                        if show_inspector {
-                            workspace_row = workspace_row.child(render_room_inspector(
+                        let snap_for_inspector = snap.clone();
+                        let room_for_inspector = room.clone();
+                        let b_for_inspector = b.clone();
+                        workspace_row = workspace_row
+                            .child(chat::render_room_chat(
                                 &snap,
                                 room,
                                 theme,
                                 b.clone(),
-                                inspector_signals,
+                                composer_text,
+                                reply_quote,
                                 inspector_open,
+                                inspector_signals.tab,
+                            ))
+                            .child(when(
+                                move || inspector_open.get(),
+                                move || {
+                                    render_room_inspector(
+                                        &snap_for_inspector,
+                                        &room_for_inspector,
+                                        theme,
+                                        b_for_inspector.clone(),
+                                        inspector_signals,
+                                        inspector_open,
+                                    )
+                                },
                             ));
-                        }
                     } else {
                         workspace_row = workspace_row.child(render_create_bot_studio(
                             &snap,

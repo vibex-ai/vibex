@@ -221,7 +221,7 @@ pub fn render_bot_inspector(
     sig: BotInspectorSignals,
     inspector_open: Signal<bool>,
     avatar_clock: AvatarLiveClock,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     sig.sync_for_bot(status);
 
     let locale = snap.locale;
@@ -1992,7 +1992,7 @@ pub fn render_room_inspector(
     bridge: Arc<BotSpaceBridge>,
     sig: BotInspectorSignals,
     inspector_open: Signal<bool>,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     sig.sync_for_room(room);
 
     let locale = snap.locale;
