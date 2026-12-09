@@ -150,17 +150,18 @@ impl RenderOnce for ActivityIndicator {
             return slot.child(render_mark(None)).into_any_element();
         }
 
-        // The mark rides a view of its own: its frames repaint a square, not the
-        // page the row sits in. Built inline, thirty frames a second rebuilt the
-        // whole workbench, which is what made a running mark's step visible as a
-        // jump rather than as motion (see `motion::AnimatedHost`).
-        let style = slot.style().clone();
-        motion::animated_host(
+        // The mark rides a cached view of its own: its frames repaint a fixed
+        // square, not the cached sidebar or timeline surface the row sits in.
+        // Mounting it cached lets `gpui-fast`'s `splice_cached` rebuild only
+        // this indicator in place (see `motion::animated_host_cached`).
+        let cache_style = slot.style().clone();
+        motion::animated_host_cached(
             window,
             cx,
             id.clone(),
+            cache_style,
             motion::AnimatedHost::new(
-                style,
+                gpui::StyleRefinement::default().size_full(),
                 None,
                 id,
                 Animation::new(cycle).repeat_synced().with_max_fps(max_fps),

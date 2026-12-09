@@ -109,7 +109,7 @@ pub use runtime::{
     SwitchOperationJournalRepository, SwitchOperationRecord,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 95;
+pub const CURRENT_SCHEMA_VERSION: i64 = 96;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
@@ -13154,7 +13154,51 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     apply_ui_surfaces(conn, &mut applied)?;
     apply_ui_surfaces_pin(conn, &mut applied)?;
     apply_bots(conn, &mut applied)?;
+    apply_timeline_session_timestamp_index(conn, &mut applied)?;
     Ok(applied)
+}
+
+/// Adds a covering index on `agent_timeline_items(session_id, timestamp_ms)` so
+/// `SessionRepository::get` and `list` resolve `MAX(timestamp_ms)` with a single
+/// B-tree seek instead of scanning every timeline row for each session.
+fn apply_timeline_session_timestamp_index(
+    conn: &mut Connection,
+    applied: &mut Vec<String>,
+) -> VibexResult<()> {
+    const VERSION: i64 = 96;
+    const NAME: &str = "timeline_session_timestamp_index";
+    if migration_applied(conn, VERSION)? {
+        return Ok(());
+    }
+
+    let tx = conn.transaction().map_err(storage_err(
+        "migration_transaction_failed",
+        "failed to start timeline session timestamp index migration transaction",
+    ))?;
+    tx.execute_batch(
+        "
+        CREATE INDEX IF NOT EXISTS idx_agent_timeline_items_session_timestamp
+            ON agent_timeline_items(session_id, timestamp_ms);
+        ",
+    )
+    .map_err(storage_err(
+        "migration_apply_failed",
+        "failed to create agent_timeline_items(session_id, timestamp_ms) index",
+    ))?;
+    tx.execute(
+        "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+        params![VERSION, NAME, unix_timestamp_ms()],
+    )
+    .map_err(storage_err(
+        "migration_record_failed",
+        "failed to record timeline session timestamp index migration",
+    ))?;
+    tx.commit().map_err(storage_err(
+        "migration_commit_failed",
+        "failed to commit timeline session timestamp index migration",
+    ))?;
+    applied.push(format!("{VERSION}:{NAME}"));
+    Ok(())
 }
 
 /// Lets a binding name no Provider, and clears the ones that named a placeholder.
@@ -20096,6 +20140,7 @@ mod tests {
                 "93:ui_surfaces",
                 "94:ui_surfaces_pin",
                 "95:bots",
+                "96:timeline_session_timestamp_index",
             ]
         );
         let agent_models: (Option<String>, Option<String>) = conn
@@ -20275,6 +20320,7 @@ mod tests {
                 "93:ui_surfaces",
                 "94:ui_surfaces_pin",
                 "95:bots",
+                "96:timeline_session_timestamp_index",
             ]
         );
         let activation_completed_at_ms: Option<i64> = conn
@@ -20439,6 +20485,7 @@ mod tests {
                 "93:ui_surfaces",
                 "94:ui_surfaces_pin",
                 "95:bots",
+                "96:timeline_session_timestamp_index",
             ]
         );
         let stored: (String, Option<String>, Option<i64>) = conn
@@ -20637,6 +20684,7 @@ mod tests {
                 "93:ui_surfaces",
                 "94:ui_surfaces_pin",
                 "95:bots",
+                "96:timeline_session_timestamp_index",
             ]
         );
         assert_eq!(
@@ -22150,6 +22198,7 @@ mod tests {
                 "93:ui_surfaces",
                 "94:ui_surfaces_pin",
                 "95:bots",
+                "96:timeline_session_timestamp_index",
             ]
         );
         let managed = ManagedWorktreeRepository::get_by_id(&conn, &worktree_id)

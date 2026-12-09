@@ -3,7 +3,10 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -492,6 +495,7 @@ pub struct BotSpaceBridge {
     latest: Mutex<BotSpaceSnapshot>,
     snapshot_subs: Mutex<Vec<UnboundedSender<BotSpaceSnapshot>>>,
     command_tx: UnboundedSender<BotSpaceCommand>,
+    animations_paused: AtomicBool,
 }
 
 impl BotSpaceBridge {
@@ -502,8 +506,20 @@ impl BotSpaceBridge {
             latest: Mutex::new(initial),
             snapshot_subs: Mutex::new(Vec::new()),
             command_tx,
+            animations_paused: AtomicBool::new(false),
         });
         (bridge, command_rx)
+    }
+
+    /// Signals whether NSH avatar animation timers should pause (e.g. when the
+    /// host window is inactive or Bot mode is torn down).
+    pub fn set_animations_paused(&self, paused: bool) {
+        self.animations_paused.store(paused, Ordering::Relaxed);
+    }
+
+    /// Returns whether NSH avatar animation timers are currently paused.
+    pub fn animations_paused(&self) -> bool {
+        self.animations_paused.load(Ordering::Relaxed)
     }
 
     /// Called by the GPUI host whenever Bot Space state changes.

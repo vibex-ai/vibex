@@ -17,9 +17,9 @@ use std::time::Duration;
 
 use gpui::{
     Animation, App, Bounds, ContentMask, Element, ElementId, GlobalElementId, Hsla,
-    InspectorElementId, InteractiveElement as _, IntoElement, LayoutId, LineLayout,
-    ParentElement as _, Pixels, Point, RenderOnce, SharedString, StyleRefinement, Styled,
-    StyledText, TextAlign, Window, WrapBoundary, div, point, px, size,
+    InspectorElementId, IntoElement, LayoutId, LineLayout, ParentElement as _, Pixels, Point,
+    RenderOnce, SharedString, StyleRefinement, Styled, StyledText, TextAlign, Window, WrapBoundary,
+    div, point, px, size,
 };
 use gpui_component::{ActiveTheme as _, Colorize as _, StyledExt as _};
 
@@ -255,11 +255,6 @@ impl RenderOnce for ShimmerText {
         // The selector marks the animated state only: a label that renders
         // static under reduced motion must not look mounted to a test.
         let selector = self.debug_selector.clone();
-        let mut container = match self.debug_selector {
-            Some(selector) => container.debug_selector(move || selector.to_string()),
-            None => container,
-        };
-
         let tokens = cx.theme().semantic_tokens();
         let reverse = self.shimmer_style.reverse;
         let text = self.text;
@@ -269,32 +264,98 @@ impl RenderOnce for ShimmerText {
         let foreground = tokens.colors.foreground;
         let dark = cx.theme().is_dark();
         let animation = self.shimmer_style.animation();
-        let style = container.style().clone();
 
-        // The sweep rides a view of its own: a running title's frames repaint
-        // the label instead of the page the label sits in, which is what kept
-        // the sweep from reaching the workbench's frame budget (see
-        // `motion::AnimatedHost`). The label is part of the host's key because
-        // two labels can share an id — the id defaults to the text — and the
-        // host owns what it draws, so a shared one would share the words too.
+        // The sweep rides a `.cached()` view of its own so `gpui-fast`'s
+        // `splice_cached` repaints only the label inside `.cached()` parents
+        // (`SidebarView`, `TimelineSurfaceView`, `ChildAgentRailView`). Because
+        // a `.cached()` view lays out without measuring children, a zero-paint
+        // `ShimmerLayoutSizer` keeps the exact intrinsic text size, wrapping,
+        // and truncation in flow while the cached host paints over `inset_0()`.
+        let sizer_text = text.clone();
         let key = ElementId::NamedChild(std::sync::Arc::new(id.clone()), text.clone());
-        motion::animated_host(
+        let overlay = motion::animated_host_cached(
             window,
             cx,
             key,
-            motion::AnimatedHost::new(style, selector, id, animation, move |phase| {
-                ShimmerGlyphs {
-                    text: StyledText::new(text.clone()),
-                    highlight_color,
-                    background,
-                    foreground,
-                    dark,
-                    spread,
-                    phase: if reverse { 1. - phase } else { phase },
-                }
-                .into_any_element()
-            }),
-        )
+            StyleRefinement::default().absolute().inset_0(),
+            motion::AnimatedHost::new(
+                StyleRefinement::default().size_full().min_w_0(),
+                selector,
+                id,
+                animation,
+                move |phase| {
+                    ShimmerGlyphs {
+                        text: StyledText::new(text.clone()),
+                        highlight_color,
+                        background,
+                        foreground,
+                        dark,
+                        spread,
+                        phase: if reverse { 1. - phase } else { phase },
+                    }
+                    .into_any_element()
+                },
+            ),
+        );
+
+        container
+            .relative()
+            .child(ShimmerLayoutSizer(StyledText::new(sizer_text)))
+            .child(overlay)
+            .into_any_element()
+    }
+}
+
+/// Reserves the exact intrinsic layout bounds of `StyledText` without emitting
+/// any paint primitives, allowing a `.cached()` shimmer overlay to fill the
+/// resulting box via `absolute().inset_0()`.
+struct ShimmerLayoutSizer(StyledText);
+
+impl Element for ShimmerLayoutSizer {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.0.request_layout(global_id, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.0
+            .prepaint(global_id, inspector_id, bounds, layout, window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
     }
 }
 
@@ -564,6 +625,9 @@ fn shimmer_aligned_origin_x(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{AppContext as _, Context, Render, TestAppContext};
+    use std::cell::Cell;
+    use std::rc::Rc;
 
     #[test]
     fn shimmer_sweep_is_capped_at_the_animation_budget() {
@@ -575,5 +639,58 @@ mod tests {
                 "every shimmer path must share the app's repeating-animation budget"
             );
         }
+    }
+
+    #[gpui::test]
+    fn shimmer_text_keeps_non_zero_bounds_inside_a_cached_parent(cx: &mut TestAppContext) {
+        struct CachedRow {
+            renders: Rc<Cell<usize>>,
+        }
+        impl Render for CachedRow {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div().size_full().child(
+                    ShimmerText::new("Thinking…")
+                        .id("shimmer-cached-test")
+                        .debug_selector("shimmer-cached-test"),
+                )
+            }
+        }
+
+        struct Shell {
+            row: gpui::Entity<CachedRow>,
+        }
+        impl Render for Shell {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    self.row
+                        .clone()
+                        .cached(StyleRefinement::default().size_full()),
+                )
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let row_renders = Rc::new(Cell::new(0));
+        let row = cx.new({
+            let row_renders = row_renders.clone();
+            move |_| CachedRow {
+                renders: row_renders,
+            }
+        });
+        let (_, cx) = cx.add_window_view(move |_, _| Shell { row });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let bounds = cx
+            .debug_bounds("shimmer-cached-test")
+            .expect("shimmer overlay should be mounted with its debug selector");
+        assert!(
+            bounds.size.width > px(0.0) && bounds.size.height > px(0.0),
+            "shimmer overlay must inherit non-zero intrinsic text bounds, got {:?}",
+            bounds.size
+        );
     }
 }

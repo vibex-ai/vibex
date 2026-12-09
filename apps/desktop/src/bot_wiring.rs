@@ -1168,6 +1168,7 @@ impl VibexWorkbench {
         self.bot_shell.nsh_subview = None;
         self.bot_shell.nsh_file_preview = None;
         self.bot_shell.nsh_idle_review_open = false;
+        self.stop_bot_nsh_host(cx);
 
         let active_is_bot = self
             .selected_session_id

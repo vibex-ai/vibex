@@ -1009,11 +1009,21 @@ impl Render for AnimatedHost {
     }
 }
 
-/// Mounts `host` as the view that owns its animation, under `key`.
+/// Mounts `host` as a `.cached(cache_style)` view under `key`.
 ///
 /// The key is what keeps one entity across the parent's rebuilds — the same
 /// mark keeps the same host, and its phase with it. Along with the element, the
 /// host goes away, so a row that scrolls out of view leaves nothing behind.
+///
+/// Inside a `.cached()` parent view (`SidebarView`, `TimelineSurfaceView`,
+/// `ChildAgentRailView`), gpui-fast's `splice_cached` requires every dirty
+/// nested view to also be `.cached()` — otherwise a single 30fps tick from an
+/// uncached child forces the entire cached parent to rebuild in `prepaint`.
+///
+/// Callers must pass a `cache_style` whose outer box is fully determined by
+/// style (e.g. a fixed square for an indicator, or `absolute().inset_0()` over
+/// a static layout sizer for text) because `.cached()` lays out its slot
+/// without measuring children.
 ///
 /// This deliberately does not go through `Window::use_keyed_state`: that
 /// observes the state it hands out and notifies the view that created it
@@ -1021,10 +1031,11 @@ impl Render for AnimatedHost {
 /// put the work this host exists to absorb straight back on it. Kept as element
 /// state instead, the host has one listener — its own animation — and the page
 /// hears nothing.
-pub(crate) fn animated_host(
+pub(crate) fn animated_host_cached(
     window: &mut Window,
     cx: &mut App,
     key: impl Into<ElementId>,
+    cache_style: StyleRefinement,
     host: AnimatedHost,
 ) -> AnyElement {
     let pending = Rc::new(RefCell::new(Some(host)));
@@ -1041,9 +1052,17 @@ pub(crate) fn animated_host(
         })
     });
     if let Some(host) = pending.borrow_mut().take() {
-        entity.update(cx, |view, _| *view = host);
+        entity.update(cx, |view, cx| {
+            *view = host;
+            // A `.cached()` view only re-renders when notified; when the
+            // enclosing parent legitimately rebuilt with updated inputs
+            // (theme, color, label), notify the host so it paints the new
+            // payload without ever notifying the parent (which does not
+            // observe the host).
+            cx.notify();
+        });
     }
-    entity.into_any_element()
+    entity.cached(cache_style).into_any_element()
 }
 
 #[cfg(test)]
@@ -1118,6 +1137,87 @@ mod tests {
         assert!(
             mark_renders.get() > mark_before,
             "the mark's own frame is drawn"
+        );
+    }
+
+    /// A `.cached()` animated host inside a `.cached()` parent splices in place
+    /// instead of busting the cached parent's prepaint cache on every tick.
+    #[gpui::test]
+    fn a_cached_animated_host_splices_inside_a_cached_parent(cx: &mut TestAppContext) {
+        struct CachedPanel {
+            renders: Rc<Cell<usize>>,
+            host: Entity<AnimatedHost>,
+        }
+        impl Render for CachedPanel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div().size_full().child(
+                    self.host
+                        .clone()
+                        .cached(StyleRefinement::default().w(px(16.0)).h(px(16.0))),
+                )
+            }
+        }
+
+        struct Shell {
+            panel: Entity<CachedPanel>,
+        }
+        impl Render for Shell {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    self.panel
+                        .clone()
+                        .cached(StyleRefinement::default().size_full()),
+                )
+            }
+        }
+
+        let panel_renders = Rc::new(Cell::new(0));
+        let mark_renders = Rc::new(Cell::new(0));
+        let marked = mark_renders.clone();
+        let host = cx.new(|_| {
+            AnimatedHost::new(
+                StyleRefinement::default().size_full(),
+                None,
+                ElementId::Name("cached-animated-mark".into()),
+                Animation::new(Duration::from_secs(1))
+                    .repeat()
+                    .with_max_fps(30.0),
+                move |_| {
+                    marked.set(marked.get() + 1);
+                    Empty.into_any_element()
+                },
+            )
+        });
+        let panel = cx.new({
+            let panel_renders = panel_renders.clone();
+            let host = host.clone();
+            move |_| CachedPanel {
+                renders: panel_renders,
+                host,
+            }
+        });
+        let (_, cx) = cx.add_window_view(move |_, _| Shell { panel });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let (panel_before, mark_before) = (panel_renders.get(), mark_renders.get());
+        assert!(mark_before > 0, "the cached mark draws at least once");
+
+        cx.update(|_, cx| host.update(cx, |_, cx| cx.notify()));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        assert_eq!(
+            panel_renders.get(),
+            panel_before,
+            "ticking a cached AnimatedHost must splice inside a cached parent without rebuilding it"
+        );
+        assert!(
+            mark_renders.get() > mark_before,
+            "the cached mark's own frame is drawn"
         );
     }
 

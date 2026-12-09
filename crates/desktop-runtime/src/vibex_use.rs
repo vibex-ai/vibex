@@ -5220,6 +5220,16 @@ impl VibexUseService {
         conn: &DbConnection,
         session_id: &VibexSessionId,
     ) -> VibexResult<Option<SessionTreeNode>> {
+        Ok(self
+            .session_tree_node_with_session_on(conn, session_id)?
+            .map(|(node, _)| node))
+    }
+
+    fn session_tree_node_with_session_on(
+        &self,
+        conn: &DbConnection,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<Option<(SessionTreeNode, AgentSession)>> {
         let Some(session) = SessionRepository::get(conn, session_id)? else {
             return Ok(None);
         };
@@ -5236,8 +5246,14 @@ impl VibexUseService {
             .find(|task| !task.phase().is_terminal())
             .or_else(|| tasks.last());
         let child_count = SessionOwnershipRepository::child_count(conn, session_id)?;
-        let (active_descendants, blocked_descendants) = self.subtree_activity(conn, session_id)?;
-        Ok(Some(SessionTreeNode {
+        // A session with no children cannot have any descendants; skip the
+        // recursive CTE on the common leaf-root path.
+        let (active_descendants, blocked_descendants) = if child_count == 0 {
+            (0, 0)
+        } else {
+            self.subtree_activity(conn, session_id)?
+        };
+        let node = SessionTreeNode {
             session_ref: VibexUseRef::session(&session.id),
             parent_session_ref: parent.map(|parent| VibexUseRef::session(&parent)),
             title: session.title.clone(),
@@ -5258,7 +5274,8 @@ impl VibexUseService {
             updated_at_ms: session
                 .updated_at_ms
                 .max(current.map(|task| task.updated_at_ms).unwrap_or_default()),
-        }))
+        };
+        Ok(Some((node, session)))
     }
 
     /// Running and blocked counts across a session's descendants.

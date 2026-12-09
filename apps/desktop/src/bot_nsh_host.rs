@@ -126,12 +126,15 @@ impl VibexWorkbench {
         }
 
         let is_dark = cx.theme().is_dark();
+        let animations_paused = crate::motion::reduced_motion(cx)
+            || crate::motion::pauses_while_inactive(!window.is_window_active());
         let snapshot = self.build_bot_space_snapshot(cx);
 
         if self.bot_shell.nsh_host.is_none() {
             let mut initial = snapshot.clone();
             initial.revision = 1;
             let (bridge, mut command_rx) = BotSpaceBridge::new(initial);
+            bridge.set_animations_paused(animations_paused);
 
             let appearance = if is_dark {
                 nsh_platform_gpui::Appearance::Dark
@@ -196,6 +199,7 @@ impl VibexWorkbench {
                 revision: 1,
             });
         } else if let Some(host) = self.bot_shell.nsh_host.as_mut() {
+            host.bridge.set_animations_paused(animations_paused);
             if host.last_dark != is_dark {
                 host.last_dark = is_dark;
                 let appearance = if is_dark {
@@ -218,6 +222,17 @@ impl VibexWorkbench {
                 next_snap.revision = host.revision;
                 host.bridge.push_snapshot(next_snap);
             }
+        }
+    }
+
+    /// Stops and tears down the embedded NSH Bot Space views when Bot mode is
+    /// inactive so their engine and canvas threads do not keep ticking at 30fps
+    /// in the background.
+    pub(super) fn stop_bot_nsh_host(&mut self, cx: &mut Context<Self>) {
+        if let Some(host) = self.bot_shell.nsh_host.take() {
+            host.bridge.set_animations_paused(true);
+            host.sidebar_view.read(cx).stop();
+            host.main_view.read(cx).stop();
         }
     }
 

@@ -30571,9 +30571,10 @@ impl VibexWorkbench {
                     let Some(page) = this.delegated_pages.get_mut(&parent) else {
                         return;
                     };
+                    let was_loading = page.loading;
                     page.in_flight = false;
                     page.loading = false;
-                    match outcome {
+                    let changed = match outcome {
                         Ok(Ok(result)) => this.apply_delegated_page(parent, more, result, cx),
                         Ok(Err(error)) => {
                             this.record_delegated_page_failure(&parent, trigger, error.message)
@@ -30581,8 +30582,10 @@ impl VibexWorkbench {
                         Err(error) => {
                             this.record_delegated_page_failure(&parent, trigger, error.to_string())
                         }
+                    };
+                    if was_loading || changed {
+                        cx.notify();
                     }
-                    cx.notify();
                 });
             },
         )
@@ -30601,12 +30604,15 @@ impl VibexWorkbench {
         parent: &Option<String>,
         trigger: DelegatedPageLoad,
         message: String,
-    ) {
+    ) -> bool {
         if let Some(page) = self.delegated_pages.get_mut(parent)
             && (trigger == DelegatedPageLoad::Interactive || page.session_ids.is_empty())
+            && page.error.as_deref() != Some(message.as_str())
         {
             page.error = Some(message);
+            return true;
         }
+        false
     }
 
     fn apply_delegated_page(
@@ -30615,7 +30621,7 @@ impl VibexWorkbench {
         more: bool,
         result: vibex_core::SessionTreePage,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let incoming: Vec<String> = result
             .nodes
             .iter()
@@ -30639,18 +30645,23 @@ impl VibexWorkbench {
             if self.delegated_tree.len() + additional(&self.delegated_tree)
                 > DELEGATED_TREE_NODE_LIMIT
             {
-                self.delegated_pages.entry(parent).or_default().error = Some(
-                    locale::text(
-                        "Collapse another branch before loading more sessions.",
-                        "请先折叠其他分支，再加载更多会话。",
-                        "請先摺疊其他分支，再載入更多會話。",
-                    )
-                    .to_string(),
-                );
-                return;
+                let message = locale::text(
+                    "Collapse another branch before loading more sessions.",
+                    "请先折叠其他分支，再加载更多会话。",
+                    "請先摺疊其他分支，再載入更多會話。",
+                )
+                .to_string();
+                let entry = self.delegated_pages.entry(parent).or_default();
+                let changed = entry.error.as_deref() != Some(message.as_str());
+                entry.error = Some(message);
+                return changed;
             }
         }
+        let mut page_changed = false;
         let page = self.delegated_pages.entry(parent.clone()).or_default();
+        let previous_ids = page.session_ids.clone();
+        let previous_cursor = page.next_cursor.clone();
+        let had_error = page.error.is_some();
         let removed: Vec<_> = if more {
             Vec::new()
         } else {
@@ -30670,6 +30681,9 @@ impl VibexWorkbench {
         }
         page.next_cursor = result.has_more.then_some(result.next_cursor).flatten();
         page.error = None;
+        if page.session_ids != previous_ids || page.next_cursor != previous_cursor || had_error {
+            page_changed = true;
+        }
         let mut removed = VecDeque::from(removed);
         let mut evicted = BTreeSet::new();
         while let Some(id) = removed.pop_front() {
@@ -30781,7 +30795,13 @@ impl VibexWorkbench {
                     // Whatever parked the snapshot — an announcement it could
                     // not place, a group that named it — the tree has answered:
                     // this session owns itself.
-                    self.delegated_sessions.remove(session.id.as_str());
+                    if self
+                        .delegated_sessions
+                        .remove(session.id.as_str())
+                        .is_some()
+                    {
+                        page_changed = true;
+                    }
                     if !self.sessions.iter().any(|root| root.id == session.id) {
                         self.delegated_roots_dirty = true;
                         self.delegated_refresh_wake.notify_one();
@@ -30789,7 +30809,12 @@ impl VibexWorkbench {
                     }
                 }
             }
+            let session_id = session.id.clone();
+            let previous_snapshot = self.registered_session(session_id.as_str()).cloned();
             self.upsert_session_snapshot(session);
+            if self.registered_session(session_id.as_str()) != previous_snapshot.as_ref() {
+                page_changed = true;
+            }
         }
         if !evicted.is_empty() {
             self.prune_delegated_cache(&parent);
@@ -30805,7 +30830,9 @@ impl VibexWorkbench {
             && let Some(selected) = self.delegated_reveal_target.take()
         {
             self.reveal_delegated_session(&selected, cx);
+            page_changed = true;
         }
+        page_changed || sidebar_changed
     }
 
     /// Whether a session is known to own delegated children.
@@ -37400,6 +37427,7 @@ impl VibexWorkbench {
             self.bot_shell.nsh_subview = None;
             self.bot_shell.nsh_file_preview = None;
             self.bot_shell.nsh_idle_review_open = false;
+            self.stop_bot_nsh_host(cx);
         }
         self.dismiss_sidebar_for_navigation();
         // Selecting a delegated session from anywhere — a result, search, a
@@ -50577,6 +50605,7 @@ impl VibexWorkbench {
             self.bot_shell.nsh_subview = None;
             self.bot_shell.nsh_file_preview = None;
             self.bot_shell.nsh_idle_review_open = false;
+            self.stop_bot_nsh_host(cx);
         }
         self.home_arena.update(cx, |arena, cx| arena.close(cx));
         self.cancel_inline_user_message_edit(cx);
@@ -59694,6 +59723,7 @@ impl VibexWorkbench {
             self.bot_shell.nsh_subview = None;
             self.bot_shell.nsh_file_preview = None;
             self.bot_shell.nsh_idle_review_open = false;
+            self.stop_bot_nsh_host(cx);
         }
         let sidebar_was_open = self.sidebar_overlay_open || self.sidebar_hover_preview_open;
         self.dismiss_sidebar_for_navigation();
@@ -59736,6 +59766,7 @@ impl VibexWorkbench {
             self.bot_shell.nsh_subview = None;
             self.bot_shell.nsh_file_preview = None;
             self.bot_shell.nsh_idle_review_open = false;
+            self.stop_bot_nsh_host(cx);
         }
         let sidebar_was_open = self.sidebar_overlay_open || self.sidebar_hover_preview_open;
         self.dismiss_sidebar_for_navigation();
@@ -65734,8 +65765,16 @@ impl VibexWorkbench {
         match node {
             SessionGroupLayout::Pane { pane } => {
                 let pane_view = self.session_group_pane_view(group_id, &pane.id, cx);
-                pane_view
-                    .cached(StyleRefinement::default().size_full())
+                // Keep `SessionGroupPaneView` as a regular retained view rather
+                // than `.cached()` so `gpui-fast`'s `splice_layout` can splice
+                // its dynamic-height (non-cached) `ComposerView` and `.cached()`
+                // `TimelineSurfaceView` without rebuilding the pane on every
+                // cursor blink or animation frame.
+                div()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(pane_view)
                     .into_any_element()
             }
             SessionGroupLayout::Split {
@@ -94418,8 +94457,16 @@ impl VibexWorkbench {
                 .cached(StyleRefinement::default().size_full())
                 .into_any_element()
         } else {
-            self.ensure_timeline_view(cx)
-                .cached(StyleRefinement::default().size_full())
+            // Keep `TimelineView` as a regular retained view rather than
+            // `.cached()` so `gpui-fast`'s `splice_layout` can splice both its
+            // `.cached()` `TimelineSurfaceView` and its dynamic-height
+            // (non-cached) `ComposerView` (2 Hz cursor blink, typing,
+            // companion) without rebuilding `TimelineView` on every tick.
+            div()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .child(self.ensure_timeline_view(cx))
                 .into_any_element()
         };
         // A duel opened from the composer's companion covers the session page
@@ -94435,6 +94482,9 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let bot_mode = self.bot_shell.bot_mode;
+        if !bot_mode && self.bot_shell.nsh_host.is_some() {
+            self.stop_bot_nsh_host(cx);
+        }
         let management_open = !bot_mode && self.ui_state.workbench.active_tab == "management";
         let usage_open = !bot_mode && self.ui_state.workbench.active_tab == "usage";
         let agent_open = !bot_mode && self.ui_state.workbench.active_tab == "agent";
@@ -156766,6 +156816,16 @@ mod tests {
         assert!(
             page.contains(".is_none_or(|existing| *existing != node)"),
             "a node only counts as a change when it differs from the one on hand"
+        );
+
+        let loader = source
+            .split_once("    fn load_delegated_page(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn record_delegated_page_failure("))
+            .map(|(body, _)| body)
+            .expect("the delegated page loader should remain inspectable");
+        assert!(
+            loader.contains("if was_loading || changed {\n                        cx.notify();\n                    }"),
+            "an idle background poll that changed nothing must not notify the workbench and bust window caches"
         );
     }
 

@@ -90,7 +90,8 @@ impl AvatarLiveClock {
 }
 
 /// Spawns a single background 30fps animation ticker scoped to the calling NSH
-/// component (automatically cancelled on unmount, pauses under reduced motion).
+/// component (automatically cancelled on unmount, pauses under reduced motion
+/// or when the host marks Bot animations paused).
 pub fn use_avatar_clock() -> AvatarLiveClock {
     let time_secs = signal(0.0_f32);
     let happy_until = signal(0.0_f32);
@@ -98,12 +99,26 @@ pub fn use_avatar_clock() -> AvatarLiveClock {
     let cheering_until = signal(0.0_f32);
     let cheering_seed = signal(0_u32);
     let orbit_bump = signal(0_u64);
+    let bridge =
+        engine_context::<std::sync::Arc<crate::bridge::BotSpaceBridge>>().map(|ctx| (*ctx).clone());
 
     spawn(async move {
         let mut elapsed = 0.0_f32;
         loop {
+            let paused = reduce_motion()
+                || bridge
+                    .as_ref()
+                    .is_some_and(|bridge| bridge.animations_paused());
+            if paused {
+                timer(Duration::from_millis(250)).await;
+                continue;
+            }
             timer(Duration::from_millis(33)).await;
-            if !reduce_motion() {
+            let still_paused = reduce_motion()
+                || bridge
+                    .as_ref()
+                    .is_some_and(|bridge| bridge.animations_paused());
+            if !still_paused {
                 elapsed += 0.033;
                 time_secs.set(elapsed);
             }

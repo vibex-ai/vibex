@@ -271,10 +271,10 @@ impl VibexUseService {
         };
         for id in ids.into_iter().take(limit) {
             let id = VibexSessionId::parse(id)?;
-            if let Some(mut node) = self.session_tree_node_on(conn, &id)? {
+            if let Some((mut node, session)) = self.session_tree_node_with_session_on(conn, &id)? {
                 node.has_more_children = node.child_count > 0;
                 page.nodes.push(node);
-                page.registry.push(visible_session(conn, &id)?);
+                page.registry.push(session);
             }
         }
         page.next_cursor = has_more
@@ -289,10 +289,10 @@ impl VibexUseService {
                     "session ownership path is invalid",
                 ));
             }
-            if let Some(mut node) = self.session_tree_node_on(conn, &id)? {
+            if let Some((mut node, session)) = self.session_tree_node_with_session_on(conn, &id)? {
                 node.has_more_children = node.child_count > 0;
                 page.ancestors.push(node);
-                page.registry.push(visible_session(conn, &id)?);
+                page.registry.push(session);
             }
             ancestor = SessionOwnershipRepository::parent_of(conn, &id)?;
         }
