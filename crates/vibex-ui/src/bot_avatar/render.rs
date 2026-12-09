@@ -1193,11 +1193,31 @@ fn rounded_capsule_polygon(cx: f32, cy: f32, half_w: f32, half_h: f32) -> Vec<Pt
 
 /// Serializes a projected [`AvatarFrame`] into standalone `0 0 100 100` SVG markup.
 pub fn render_frame_svg(frame: &AvatarFrame, size_px: u32, include_badge: bool) -> String {
+    render_frame_svg_with_outline(frame, size_px, include_badge, None, 0.0)
+}
+
+/// Renders a projected [`AvatarFrame`] to SVG, optionally adding a crisp
+/// shape-hugging outer cutout stroke (used for overlapping group avatar stacks).
+pub fn render_frame_svg_with_outline(
+    frame: &AvatarFrame,
+    size_px: u32,
+    include_badge: bool,
+    outline_hex: Option<&str>,
+    outline_width: f32,
+) -> String {
     let size = size_px.max(16);
     let mut svg = String::with_capacity(4096);
+    let has_outline = outline_hex.is_some() && outline_width > 0.1;
+    let view_box = if has_outline {
+        let pad = (outline_width * 0.75).clamp(4.0, 18.0);
+        let span = 100.0 + pad * 2.0;
+        format!("{:.1} {:.1} {:.1} {:.1}", -pad, -pad, span, span)
+    } else {
+        "0 0 100 100".to_string()
+    };
     let _ = write!(
         svg,
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{size}\" height=\"{size}\" viewBox=\"0 0 100 100\" fill=\"none\">"
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{size}\" height=\"{size}\" viewBox=\"{view_box}\" fill=\"none\">"
     );
 
     let total_ribbons = frame.back_ribbons.len() + frame.front_ribbons.len();
@@ -1264,6 +1284,20 @@ pub fn render_frame_svg(frame: &AvatarFrame, size_px: u32, include_badge: bool) 
 
     for (idx, r) in frame.back_ribbons.iter().enumerate() {
         write_ribbon_svg(&mut svg, r, idx);
+    }
+
+    if let Some(stroke_hex) = outline_hex.filter(|_| has_outline) {
+        for slice in &frame.slices {
+            let d = loops_to_svg_path(&slice.loops);
+            if d.is_empty() {
+                continue;
+            }
+            let _ = write!(
+                svg,
+                "<path d=\"{d}\" fill=\"{stroke_hex}\" stroke=\"{stroke_hex}\" stroke-width=\"{:.1}\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/>",
+                outline_width,
+            );
+        }
     }
 
     for (idx, slice) in frame.slices.iter().enumerate() {

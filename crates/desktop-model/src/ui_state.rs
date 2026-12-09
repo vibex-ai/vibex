@@ -2110,6 +2110,95 @@ pub struct UiStateMigration {
     pub migrated_at_ms: Option<i64>,
 }
 
+/// User-defined collapsible group in the Bots sidebar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BotCustomGroupState {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
+/// Persisted organization preferences for the Bots sidebar (pinned favorites,
+/// custom Bot groups, per-Bot group assignment, and short Bot tags).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BotSidebarUiState {
+    #[serde(default)]
+    pub pinned_keys: Vec<String>,
+    #[serde(default)]
+    pub groups: Vec<BotCustomGroupState>,
+    #[serde(default)]
+    pub bot_group_assignments: BTreeMap<String, String>,
+    #[serde(default)]
+    pub bot_tags: BTreeMap<String, String>,
+}
+
+impl BotSidebarUiState {
+    pub fn normalize(&mut self) {
+        let mut seen_pins = BTreeSet::new();
+        self.pinned_keys.retain_mut(|key| {
+            let trimmed = key.trim().chars().take(128).collect::<String>();
+            if trimmed.is_empty() || !seen_pins.insert(trimmed.clone()) {
+                return false;
+            }
+            *key = trimmed;
+            true
+        });
+        if self.pinned_keys.len() > 64 {
+            self.pinned_keys.truncate(64);
+        }
+
+        let mut seen_group_ids = BTreeSet::new();
+        self.groups.retain_mut(|group| {
+            let id = group.id.trim().chars().take(64).collect::<String>();
+            let name = group.name.trim().chars().take(48).collect::<String>();
+            if id.is_empty() || name.is_empty() || !seen_group_ids.insert(id.clone()) {
+                return false;
+            }
+            group.id = id;
+            group.name = name;
+            true
+        });
+        if self.groups.len() > 64 {
+            self.groups.truncate(64);
+            seen_group_ids = self.groups.iter().map(|g| g.id.clone()).collect();
+        }
+
+        let normalized_assignments: BTreeMap<String, String> = self
+            .bot_group_assignments
+            .iter()
+            .filter_map(|(bot_id, group_id)| {
+                let bid = bot_id.trim();
+                let gid = group_id.trim();
+                if bid.is_empty() || !seen_group_ids.contains(gid) {
+                    None
+                } else {
+                    Some((bid.to_string(), gid.to_string()))
+                }
+            })
+            .collect();
+        self.bot_group_assignments = normalized_assignments;
+
+        let normalized_tags: BTreeMap<String, String> = self
+            .bot_tags
+            .iter()
+            .filter_map(|(bot_id, tag)| {
+                let bid = bot_id.trim();
+                let clean_tag: String = tag.trim().chars().take(24).collect();
+                if bid.is_empty() || clean_tag.is_empty() {
+                    None
+                } else {
+                    Some((bid.to_string(), clean_tag))
+                }
+            })
+            .take(512)
+            .collect();
+        self.bot_tags = normalized_tags;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopUiStateV1 {
@@ -2125,6 +2214,8 @@ pub struct DesktopUiStateV1 {
     pub arena: ArenaUiState,
     pub workbench: WorkbenchUiState,
     pub sidebar: SidebarUiState,
+    #[serde(default)]
+    pub bot_sidebar: BotSidebarUiState,
     pub preview: PreviewUiState,
     /// Right-hand column presentation parked for the workspace state scopes
     /// that are not on screen, keyed by the scope owner (a project checkout or
@@ -2191,6 +2282,7 @@ impl Default for DesktopUiStateV1 {
             arena: ArenaUiState::default(),
             workbench: WorkbenchUiState::default(),
             sidebar: SidebarUiState::default(),
+            bot_sidebar: BotSidebarUiState::default(),
             preview: PreviewUiState::default(),
             workspace_layouts: BTreeMap::new(),
             terminal: TerminalUiState::default(),
@@ -2230,6 +2322,7 @@ impl DesktopUiStateV1 {
         self.onboarding.normalize();
         self.computer.normalize();
         self.arena.normalize();
+        self.bot_sidebar.normalize();
         self.appearance.window_scale_percent = self.appearance.window_scale_percent.clamp(75, 200);
         self.appearance.interface_font.normalize(12);
         self.appearance.code_font.normalize(10);
@@ -5688,5 +5781,71 @@ mod tests {
 
         let reloaded = store.load_or_default(2_000).unwrap();
         assert!(reloaded.state.route_group_recommendations_dismissed);
+    }
+
+    #[test]
+    fn bot_sidebar_ui_state_normalizes_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-ui-state.json");
+        let store = UiStateStore::new(&path);
+
+        let mut state = DesktopUiStateV1::default();
+        state.bot_sidebar.pinned_keys = vec![
+            " bot:a ".to_string(),
+            "".to_string(),
+            "bot:a".to_string(),
+            "room:r1".to_string(),
+        ];
+        state.bot_sidebar.groups = vec![
+            BotCustomGroupState {
+                id: " g1 ".to_string(),
+                name: "  Productivity  ".to_string(),
+                collapsed: false,
+            },
+            BotCustomGroupState {
+                id: "g1".to_string(),
+                name: "Duplicate".to_string(),
+                collapsed: true,
+            },
+            BotCustomGroupState {
+                id: "empty".to_string(),
+                name: "   ".to_string(),
+                collapsed: false,
+            },
+        ];
+        state
+            .bot_sidebar
+            .bot_group_assignments
+            .insert("bot_1".to_string(), " g1 ".to_string());
+        state
+            .bot_sidebar
+            .bot_group_assignments
+            .insert("bot_2".to_string(), "missing_group".to_string());
+        state
+            .bot_sidebar
+            .bot_tags
+            .insert("bot_1".to_string(), "  Research  ".to_string());
+        state
+            .bot_sidebar
+            .bot_tags
+            .insert("bot_2".to_string(), "   ".to_string());
+
+        store.save(&state).unwrap();
+        let reloaded = store.load_or_default(3_000).unwrap();
+        let sb = &reloaded.state.bot_sidebar;
+        assert_eq!(sb.pinned_keys, vec!["bot:a", "room:r1"]);
+        assert_eq!(sb.groups.len(), 1);
+        assert_eq!(sb.groups[0].id, "g1");
+        assert_eq!(sb.groups[0].name, "Productivity");
+        assert_eq!(
+            sb.bot_group_assignments.get("bot_1").map(String::as_str),
+            Some("g1")
+        );
+        assert!(!sb.bot_group_assignments.contains_key("bot_2"));
+        assert_eq!(
+            sb.bot_tags.get("bot_1").map(String::as_str),
+            Some("Research")
+        );
+        assert!(!sb.bot_tags.contains_key("bot_2"));
     }
 }

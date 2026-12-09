@@ -15,9 +15,10 @@ use nsh_core::{
 use vibex_core::{BotAvatar, BotAvatarKind, BotExpressionState};
 use vibex_ui::bot_avatar::{
     AvatarFrame, AvatarMood, AvatarMotionState, AvatarPose, AvatarRenderPalette, AvatarRgba,
-    BotIdlePersonality, CHEER_REACTION_COUNT, DEFAULT_AVATAR_DEPTH, ProjectedEye, ProjectedRibbon,
-    SliceFillRule, blend_poses, compute_pose_with_personality, gallery_presets,
-    get_or_build_volume, hash_seed, project_frame, render_bot_avatar_svg, resolve_bot_silhouette,
+    BotIdlePersonality, CHEER_REACTION_COUNT, DEFAULT_AVATAR_DEPTH, GazeTarget, ProjectedEye,
+    ProjectedRibbon, SliceFillRule, blend_poses, compute_pose_with_personality, gallery_presets,
+    get_or_build_volume, hash_seed, project_frame, render_bot_avatar_svg,
+    render_bot_avatar_svg_outlined, resolve_bot_silhouette,
 };
 
 use crate::theme::bot_palette;
@@ -542,8 +543,8 @@ fn resolve_idle_personality(silhouette_id: &str) -> BotIdlePersonality {
 /// Renders a live 30fps animated frameless volumetric Bot avatar on a native NSH `canvas`.
 ///
 /// Clicking the avatar triggers a brief joyful jump & arched-eye reaction.
-/// Smoothly cross-fades across state changes (`Idle`, `Working`, `NeedsYou`,
-/// `Waiting`, `Paused`, `Celebration`) and automatically honors `reduce_motion()`.
+/// Smoothly cross-fades across state changes (`Idle`, `Thinking`, `Working`,
+/// `Blocked`, `Waiting`, `Paused`, `Done`) and automatically honors `reduce_motion()`.
 pub fn bot_avatar_live(
     seed_key: &str,
     avatar: &BotAvatar,
@@ -557,6 +558,9 @@ pub fn bot_avatar_live(
         seed_key,
         avatar,
         expression,
+        AvatarMotionState::from(expression),
+        AvatarMood::Neutral,
+        None,
         size_px,
         dark,
         show_working_halo,
@@ -580,6 +584,39 @@ pub fn bot_avatar_live_passive(
         seed_key,
         avatar,
         expression,
+        AvatarMotionState::from(expression),
+        AvatarMood::Neutral,
+        None,
+        size_px,
+        dark,
+        show_working_halo,
+        clock,
+        false,
+    )
+}
+
+/// Renders a live 30fps passive volumetric Bot avatar driven by an explicit
+/// conversation-level [`AvatarMotionState`], [`AvatarMood`], and optional [`GazeTarget`].
+#[allow(clippy::too_many_arguments)]
+pub fn bot_avatar_live_passive_motion(
+    seed_key: &str,
+    avatar: &BotAvatar,
+    fallback_expression: BotExpressionState,
+    motion_state: AvatarMotionState,
+    base_mood: AvatarMood,
+    gaze: Option<GazeTarget>,
+    size_px: f32,
+    dark: bool,
+    show_working_halo: bool,
+    clock: AvatarLiveClock,
+) -> impl IntoElement {
+    render_bot_avatar_live(
+        seed_key,
+        avatar,
+        fallback_expression,
+        motion_state,
+        base_mood,
+        gaze,
         size_px,
         dark,
         show_working_halo,
@@ -593,6 +630,9 @@ fn render_bot_avatar_live(
     seed_key: &str,
     avatar: &BotAvatar,
     expression: BotExpressionState,
+    target_state: AvatarMotionState,
+    base_mood: AvatarMood,
+    gaze: Option<GazeTarget>,
     size_px: f32,
     dark: bool,
     show_working_halo: bool,
@@ -625,11 +665,14 @@ fn render_bot_avatar_live(
     let volume = get_or_build_volume(&spec, DEFAULT_AVATAR_DEPTH);
     let palette = AvatarRenderPalette::from_bot_color(avatar.tile_color, dark);
     let pal = bot_palette(avatar.tile_color, dark);
-    let target_state = AvatarMotionState::from(expression);
     let seed = hash_seed(seed_key);
     let transition_key = format!("{seed_key}:{}", spec.id);
     let orbit_key = format!("live:{seed_key}:{}", spec.id);
-    let is_working = show_working_halo && matches!(expression, BotExpressionState::Working);
+    let is_working = show_working_halo
+        && matches!(
+            target_state,
+            AvatarMotionState::Working | AvatarMotionState::Thinking
+        );
 
     if interactive {
         let press_key = orbit_key.clone();
@@ -704,7 +747,7 @@ fn render_bot_avatar_live(
                 } else if !reduced && t < clock.happy_until.get() {
                     AvatarMood::Happy
                 } else {
-                    AvatarMood::Neutral
+                    base_mood
                 };
                 let (pose_t, pose_seed) = if mood == AvatarMood::Cheering {
                     (
@@ -724,7 +767,7 @@ fn render_bot_avatar_live(
                     pose_t,
                     pose_seed,
                     mood,
-                    None,
+                    gaze,
                     personality,
                     reduced,
                 );
@@ -734,7 +777,7 @@ fn render_bot_avatar_live(
                         pose_t,
                         pose_seed,
                         mood,
-                        None,
+                        gaze,
                         personality,
                         reduced,
                     );
@@ -792,11 +835,56 @@ pub fn bot_avatar_circle(
         .child(image(ImageSrc::svg_markup(&svg_markup)).size(px(size_px)))
 }
 
-/// Renders a native-IM-style overlapping clustered group avatar (up to 3 member Bots).
+fn hsla_to_hex(c: Hsla) -> String {
+    let h = c.h.rem_euclid(1.0);
+    let s = c.s.clamp(0.0, 1.0);
+    let l = c.l.clamp(0.0, 1.0);
+    let (r, g, b) = if s <= 1e-5 {
+        (l, l, l)
+    } else {
+        let q = if l < 0.5 {
+            l * (1.0 + s)
+        } else {
+            l + s - l * s
+        };
+        let p = 2.0 * l - q;
+        let hue_to_rgb = |mut t: f32| -> f32 {
+            if t < 0.0 {
+                t += 1.0;
+            }
+            if t > 1.0 {
+                t -= 1.0;
+            }
+            if t < 1.0 / 6.0 {
+                p + (q - p) * 6.0 * t
+            } else if t < 0.5 {
+                q
+            } else if t < 2.0 / 3.0 {
+                p + (q - p) * (2.0 / 3.0 - t) * 6.0
+            } else {
+                p
+            }
+        };
+        (
+            hue_to_rgb(h + 1.0 / 3.0),
+            hue_to_rgb(h),
+            hue_to_rgb(h - 1.0 / 3.0),
+        )
+    };
+    format!(
+        "#{:02X}{:02X}{:02X}",
+        (r * 255.0).round().clamp(0.0, 255.0) as u8,
+        (g * 255.0).round().clamp(0.0, 255.0) as u8,
+        (b * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+/// Renders a stacked overlapping group avatar (up to 3 member Bots) with crisp
+/// shape-hugging background-colored cutout outlines separating overlapping members.
 pub fn bot_group_avatar(
     members: &[(BotAvatar, BotExpressionState)],
     size_px: f32,
-    _cutout_bg: Hsla,
+    cutout_bg: Hsla,
     dark: bool,
 ) -> impl IntoElement {
     let mut container = view().relative().size(px(size_px)).flex_shrink_0();
@@ -821,20 +909,41 @@ pub fn bot_group_avatar(
         return container.child(bot_avatar_circle(av, *exp, size_px, dark, false));
     }
 
-    let sub = (size_px * 0.62).round();
+    let outline_hex = hsla_to_hex(cutout_bg);
+    // Keep stroke crisp across sidebar (38-42px) and header (64px) sizes.
+    let outline_width = if size_px <= 44.0 { 15.0 } else { 11.0 };
+
+    let sub = if members.len() == 2 {
+        (size_px * 0.66).round()
+    } else {
+        (size_px * 0.62).round()
+    };
+
+    // Up to 3 members arranged in a balanced overlapping diagonal (2) or
+    // tight triangle (3: top-center behind, bottom-left & bottom-right in front).
     let positions: &[(f32, f32)] = if members.len() == 2 {
-        &[(0.0, 0.0), (size_px - sub, size_px - sub)]
+        &[
+            (0.0, 0.0),
+            ((size_px - sub).max(0.0), (size_px - sub).max(0.0)),
+        ]
     } else {
         &[
-            ((size_px - sub) * 0.5, 0.0),
-            (0.0, size_px - sub),
-            (size_px - sub, size_px - sub),
+            (((size_px - sub) * 0.5).max(0.0), 0.0),
+            (0.0, (size_px - sub).max(0.0)),
+            ((size_px - sub).max(0.0), (size_px - sub).max(0.0)),
         ]
     };
 
     for (idx, (x, y)) in positions.iter().enumerate() {
         if let Some((av, exp)) = members.get(idx) {
-            let markup = bot_avatar_svg(av, *exp, dark);
+            let markup = render_bot_avatar_svg_outlined(
+                av,
+                *exp,
+                dark,
+                (sub.round() as u32).max(20),
+                &outline_hex,
+                outline_width,
+            );
             container = container.child(
                 view()
                     .absolute()

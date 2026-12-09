@@ -10,11 +10,10 @@ use std::collections::{BTreeMap, HashMap};
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_core::{
-    AgentId, AgentSessionRuntimeSelectionState, RuntimeAgentSummary,
-    RuntimeAuthSource, RuntimeAuthSourceAvailability, RuntimeAuthSourceSummary,
-    RuntimeOptionAvailability, SessionConfigValue, SessionRuntimeFeature,
-    SessionRuntimeFeatureKind, SessionRuntimeOption, SessionRuntimeOptionCatalog,
-    SessionRuntimeSelection, SessionRuntimeSelectionStatus,
+    AgentId, AgentSessionRuntimeSelectionState, RuntimeAgentSummary, RuntimeAuthSource,
+    RuntimeAuthSourceAvailability, RuntimeAuthSourceSummary, RuntimeOptionAvailability,
+    SessionConfigValue, SessionRuntimeFeature, SessionRuntimeFeatureKind, SessionRuntimeOption,
+    SessionRuntimeOptionCatalog, SessionRuntimeSelection, SessionRuntimeSelectionStatus,
 };
 
 use crate::{
@@ -90,6 +89,8 @@ pub struct BotRuntimeSummary {
     pub agent_label: String,
     pub auth_source_label: String,
     pub model_label: String,
+    pub provider_model_label: String,
+    pub effort_label: Option<String>,
     pub options_summary: String,
     pub compact_label: String,
     pub has_selection: bool,
@@ -289,9 +290,9 @@ fn config_value_label(item: &SessionConfigValue) -> String {
 
 fn fallback_auth_source_label(source: &RuntimeAuthSource, locale: BotSpaceLocale) -> String {
     match source {
-        RuntimeAuthSource::AgentAccount { .. } => {
-            locale.tr("Agent account", "Agent 账号", "Agent 帳號").to_string()
-        }
+        RuntimeAuthSource::AgentAccount { .. } => locale
+            .tr("Agent account", "Agent 账号", "Agent 帳號")
+            .to_string(),
         RuntimeAuthSource::ProviderProfile {
             provider_profile_id,
         } => provider_profile_id.as_str().to_string(),
@@ -313,6 +314,8 @@ pub fn summarize_runtime(
             agent_label: placeholder.clone(),
             auth_source_label: locale.tr("Default", "默认", "預設").to_string(),
             model_label: placeholder.clone(),
+            provider_model_label: placeholder.clone(),
+            effort_label: None,
             options_summary: locale.tr("Default", "默认", "預設").to_string(),
             compact_label: placeholder,
             has_selection: false,
@@ -350,15 +353,21 @@ pub fn summarize_runtime(
         .map(|o| o.model_label.clone())
         .filter(|s| !s.trim().is_empty())
         .or_else(|| sel.model_id().map(|id| id.to_string()))
-        .unwrap_or_else(|| locale.tr("Agent default", "Agent 默认", "Agent 預設").to_string());
+        .unwrap_or_else(|| {
+            locale
+                .tr("Agent default", "Agent 默认", "Agent 預設")
+                .to_string()
+        });
 
     let mut option_parts: Vec<String> = Vec::new();
-    if let Some(effort) = sel.reasoning_effort.as_deref() {
-        let label = matched
+    let effort_label = sel.reasoning_effort.as_deref().map(|effort| {
+        matched
             .and_then(|o| o.reasoning_efforts.iter().find(|v| v.value == effort))
             .map(config_value_label)
-            .unwrap_or_else(|| effort.to_string());
-        option_parts.push(label);
+            .unwrap_or_else(|| effort.to_string())
+    });
+    if let Some(label) = &effort_label {
+        option_parts.push(label.clone());
     }
     if let Some(mode) = sel.mode_id.as_deref() {
         let label = matched
@@ -400,6 +409,14 @@ pub fn summarize_runtime(
         option_parts.join(" · ")
     };
 
+    let supplier_label = match &sel.auth_source {
+        RuntimeAuthSource::ProviderProfile { .. } | RuntimeAuthSource::ModelRoute { .. } => {
+            auth_source_label.as_str()
+        }
+        RuntimeAuthSource::AgentAccount { .. } => agent_label.as_str(),
+    };
+    let provider_model_label = format!("{supplier_label} / {model_label}");
+
     let mut compact_parts = vec![agent_label.clone(), model_label.clone()];
     if let Some(first_opt) = option_parts.first() {
         compact_parts.push(first_opt.clone());
@@ -410,6 +427,8 @@ pub fn summarize_runtime(
         agent_label,
         auth_source_label,
         model_label,
+        provider_model_label,
+        effort_label,
         options_summary,
         compact_label,
         has_selection: true,
@@ -514,15 +533,12 @@ fn render_feature_control(
         .map(|v| v.value.clone())
         .unwrap_or_default();
 
-    let mut header = view()
-        .w_full()
-        .gap(px(2.0))
-        .child(
-            text(feature.label.clone())
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.fg_secondary),
-        );
+    let mut header = view().w_full().gap(px(2.0)).child(
+        text(feature.label.clone())
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.fg_secondary),
+    );
     if let Some(desc) = feature
         .description
         .as_deref()
@@ -596,64 +612,60 @@ fn render_feature_control(
             let draft_apply = draft_val.clone();
             let can_apply = !draft_val.trim().is_empty() && draft_val.trim() != current_raw;
 
-            view()
-                .w_full()
-                .gap(px(5.0))
-                .child(header)
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .px(px(9.0))
-                                .py(px(5.0))
-                                .rounded(px(9.0))
-                                .bg(theme.input_bg)
-                                .border_1()
-                                .border_color(theme.border_subtle)
-                                .child(
-                                    input()
-                                        .w_full()
-                                        .value(draft_val)
-                                        .placeholder(feature.label.clone())
-                                        .placeholder_color(theme.fg_muted)
-                                        .caret_color(accent)
-                                        .text_size(px(12.0))
-                                        .text_color(theme.fg)
-                                        .on_change(move |v: &str| {
-                                            let mut map = sig.string_drafts.get();
-                                            map.insert(fid_change.clone(), v.to_string());
-                                            sig.string_drafts.set(map);
-                                        }),
-                                ),
-                        )
-                        .child(pill_button(
-                            locale.tr("Apply", "应用", "套用"),
-                            None,
-                            if can_apply {
-                                soft_tint
-                            } else {
-                                theme.surface_subtle
-                            },
-                            theme.surface_hover,
-                            if can_apply { accent } else { theme.fg_muted },
-                            None,
-                            move || {
-                                let trimmed = draft_apply.trim();
-                                if !trimmed.is_empty() {
-                                    let mut next = sel_apply.clone();
-                                    next.config_values
-                                        .insert(fid_apply.clone(), trimmed.to_string());
-                                    on_sel_apply(next);
-                                }
-                            },
-                        )),
-                )
+            view().w_full().gap(px(5.0)).child(header).child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .px(px(9.0))
+                            .py(px(5.0))
+                            .rounded(px(9.0))
+                            .bg(theme.input_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .child(
+                                input()
+                                    .w_full()
+                                    .value(draft_val)
+                                    .placeholder(feature.label.clone())
+                                    .placeholder_color(theme.fg_muted)
+                                    .caret_color(accent)
+                                    .text_size(px(12.0))
+                                    .text_color(theme.fg)
+                                    .on_change(move |v: &str| {
+                                        let mut map = sig.string_drafts.get();
+                                        map.insert(fid_change.clone(), v.to_string());
+                                        sig.string_drafts.set(map);
+                                    }),
+                            ),
+                    )
+                    .child(pill_button(
+                        locale.tr("Apply", "应用", "套用"),
+                        None,
+                        if can_apply {
+                            soft_tint
+                        } else {
+                            theme.surface_subtle
+                        },
+                        theme.surface_hover,
+                        if can_apply { accent } else { theme.fg_muted },
+                        None,
+                        move || {
+                            let trimmed = draft_apply.trim();
+                            if !trimmed.is_empty() {
+                                let mut next = sel_apply.clone();
+                                next.config_values
+                                    .insert(fid_apply.clone(), trimmed.to_string());
+                                on_sel_apply(next);
+                            }
+                        },
+                    )),
+            )
         }
     }
 }
@@ -936,10 +948,14 @@ pub fn render_runtime_config_panel(
             .w_full()
             .gap(px(5.0))
             .child(
-                text(locale.tr("Provider / Auth", "模型供应商 / 认证源", "模型供應商 / 認證源"))
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.fg_muted),
+                text(locale.tr(
+                    "Provider / Auth",
+                    "模型供应商 / 认证源",
+                    "模型供應商 / 認證源",
+                ))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg_muted),
             )
             .child(source_row);
 
@@ -981,7 +997,11 @@ pub fn render_runtime_config_panel(
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .child(svg(icons::search()).size(px(12.0)).text_color(theme.fg_muted))
+                    .child(
+                        svg(icons::search())
+                            .size(px(12.0))
+                            .text_color(theme.fg_muted),
+                    )
                     .child(
                         input()
                             .flex_1()
@@ -1147,7 +1167,8 @@ pub fn render_runtime_config_panel(
                     ));
                 }
                 for effort in &active_opt.reasoning_efforts {
-                    let is_selected = sel.reasoning_effort.as_deref() == Some(effort.value.as_str());
+                    let is_selected =
+                        sel.reasoning_effort.as_deref() == Some(effort.value.as_str());
                     let next_base = sel.clone();
                     let val = effort.value.clone();
                     let on_sel = on_select.clone();
@@ -1249,12 +1270,571 @@ pub fn render_runtime_config_panel(
     container
 }
 
+/// Renders the two-column docked Agent / Provider-Model / Runtime-Options
+/// popover used by the Bot chat composer, aligning with the desktop session
+/// composer's provider-grouped model list + docked runtime options column.
+#[allow(clippy::too_many_arguments)]
+pub fn render_composer_runtime_popover(
+    catalog: Option<&SessionRuntimeOptionCatalog>,
+    active_selection: Option<&SessionRuntimeSelection>,
+    scope_key: &str,
+    accent: Hsla,
+    soft_tint: Hsla,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    sig: BotRuntimePickerSignals,
+    on_select: impl Fn(SessionRuntimeSelection) + Clone + 'static,
+    on_refresh: impl Fn() + Clone + 'static,
+    on_close: impl Fn() + Clone + 'static,
+) -> impl IntoElement {
+    let effective = resolve_effective_selection(catalog, active_selection);
+    sig.sync_scope(scope_key, effective.as_ref());
+
+    let Some(catalog) = catalog else {
+        let on_ref = on_refresh.clone();
+        return view()
+            .w_full()
+            .p(px(12.0))
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                text(locale.tr(
+                    "Loading available Agents & models…",
+                    "正在加载可用的 Agent 与模型目录…",
+                    "正在載入可用的 Agent 與模型目錄…",
+                ))
+                .text_size(px(12.0))
+                .text_color(theme.fg_muted),
+            )
+            .child(pill_button(
+                locale.tr("Refresh", "刷新", "重新整理"),
+                Some(icons::refresh_cw()),
+                theme.surface_subtle,
+                theme.surface_hover,
+                theme.fg_secondary,
+                Some(theme.border_subtle),
+                move || on_ref(),
+            ));
+    };
+
+    let agents = agents_for_catalog(catalog);
+    if agents.is_empty() || catalog.options.is_empty() {
+        let on_ref = on_refresh.clone();
+        return view()
+            .w_full()
+            .p(px(12.0))
+            .gap(px(8.0))
+            .child(
+                text(locale.tr(
+                    "No Agents or model providers configured yet. Configure a provider or sign in to an Agent in Settings.",
+                    "暂未检测到可用的 Agent 或模型供应商，请先在设置中配置供应商或登录 Agent 账号。",
+                    "暫未偵測到可用的 Agent 或模型供應商，請先在設定中配置供應商或登入 Agent 帳號。",
+                ))
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted),
+            )
+            .child(
+                view().flex_row().justify_end().child(pill_button(
+                    locale.tr("Refresh", "刷新", "重新整理"),
+                    Some(icons::refresh_cw()),
+                    theme.surface_subtle,
+                    theme.surface_hover,
+                    theme.fg_secondary,
+                    Some(theme.border_subtle),
+                    move || on_ref(),
+                )),
+            );
+    }
+
+    let browsed_agent = sig
+        .browse_agent_id
+        .get()
+        .filter(|id| agents.iter().any(|a| &a.agent_id == id))
+        .or_else(|| {
+            effective
+                .as_ref()
+                .map(|s| s.agent_id.clone())
+                .filter(|id| agents.iter().any(|a| &a.agent_id == id))
+        })
+        .unwrap_or_else(|| agents[0].agent_id.clone());
+
+    let auth_sources = auth_sources_for_agent(catalog, &browsed_agent);
+    let query_raw = sig.model_search.get();
+    let query = query_raw.trim().to_ascii_lowercase();
+
+    // Left column: Search + Agent strip + Provider-grouped models
+    let mut left_col = view().flex_1().min_w(px(230.0)).gap(px(8.0));
+
+    // Search + Refresh row
+    let on_ref = on_refresh.clone();
+    left_col = left_col.child(
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h(px(30.0))
+                    .px(px(9.0))
+                    .rounded(px(9.0))
+                    .bg(theme.surface_subtle)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        svg(icons::search())
+                            .size(px(12.5))
+                            .flex_shrink_0()
+                            .text_color(theme.fg_muted),
+                    )
+                    .child(
+                        input()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .value(query_raw.clone())
+                            .placeholder(locale.tr(
+                                "Search provider or model…",
+                                "搜索供应商或模型…",
+                                "搜尋供應商或模型…",
+                            ))
+                            .placeholder_color(theme.fg_muted)
+                            .caret_color(accent)
+                            .text_size(px(12.0))
+                            .text_color(theme.fg)
+                            .on_change(move |v: &str| sig.model_search.set(v.to_string())),
+                    ),
+            )
+            .child(
+                button()
+                    .on_press(move || on_ref())
+                    .size(px(30.0))
+                    .flex_shrink_0()
+                    .rounded(px(9.0))
+                    .bg(theme.surface_subtle)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .child(
+                        svg(icons::refresh_cw())
+                            .size(px(12.5))
+                            .text_color(theme.fg_secondary),
+                    ),
+            ),
+    );
+
+    // Compact Agent switcher row (shown when multiple agents are available)
+    if agents.len() > 1 {
+        let mut agent_strip = view().w_full().flex_row().flex_wrap().gap(px(4.0));
+        for agent in &agents {
+            let is_selected = agent.agent_id == browsed_agent;
+            let target_agent = agent.agent_id.clone();
+            agent_strip = agent_strip.child(choice_pill(
+                agent.label.clone(),
+                is_selected,
+                accent,
+                soft_tint,
+                theme,
+                move || {
+                    sig.browse_agent_id.set(Some(target_agent.clone()));
+                    sig.browse_auth_source.set(None);
+                },
+            ));
+        }
+        left_col = left_col.child(agent_strip);
+    }
+
+    // Grouped Provider -> Model rows
+    let mut groups_list = view().w_full().gap(px(8.0));
+    let mut any_model_matched = false;
+
+    for source in &auth_sources {
+        let source_matches_query = !query.is_empty()
+            && (source.label.to_ascii_lowercase().contains(&query)
+                || source
+                    .account_hint
+                    .as_deref()
+                    .is_some_and(|h| h.to_ascii_lowercase().contains(&query)));
+        let filter_query = if source_matches_query { "" } else { &query };
+        let models =
+            models_for_agent_and_source(catalog, &browsed_agent, &source.source, filter_query);
+        if models.is_empty() {
+            continue;
+        }
+        any_model_matched = true;
+
+        let dot_color = availability_dot_color(source.availability, theme);
+
+        let mut group_header = view()
+            .w_full()
+            .px(px(4.0))
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(view().size(px(6.0)).rounded_full().bg(dot_color))
+                    .child(
+                        text(source.label.clone())
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg_muted)
+                            .truncate(),
+                    ),
+            );
+        if let Some(hint) = source
+            .account_hint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            group_header = group_header.child(
+                text(hint.to_string())
+                    .text_size(px(10.0))
+                    .text_color(theme.fg_muted)
+                    .truncate(),
+            );
+        }
+
+        let mut model_rows = view().w_full().gap(px(2.0));
+        for opt in models {
+            let is_selected = effective.as_ref().is_some_and(|sel| {
+                sel.agent_id == opt.selection.agent_id
+                    && sel.auth_source == opt.selection.auth_source
+                    && sel.model == opt.selection.model
+            });
+            let next_sel = build_selection_for_option(opt, effective.as_ref());
+            let next_src = opt.selection.auth_source.clone();
+            let on_sel = on_select.clone();
+            let on_cl = on_close.clone();
+
+            let label = if opt.model_label.trim().is_empty() {
+                opt.selection
+                    .model_id()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| {
+                        locale
+                            .tr("Agent default", "Agent 默认", "Agent 預設")
+                            .to_string()
+                    })
+            } else {
+                opt.model_label.clone()
+            };
+            let unavailable = opt.availability != RuntimeOptionAvailability::Available;
+
+            let mut row_btn = button()
+                .on_press(move || {
+                    sig.browse_auth_source.set(Some(next_src.clone()));
+                    on_sel(next_sel.clone());
+                    on_cl();
+                })
+                .w_full()
+                .min_h(px(30.0))
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(8.0))
+                .bg(if is_selected {
+                    soft_tint
+                } else {
+                    with_alpha(theme.surface_card, 0.0)
+                })
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .cursor_pointer()
+                .hover(move |s| {
+                    s.bg(if is_selected {
+                        soft_tint
+                    } else {
+                        theme.surface_hover
+                    })
+                })
+                .child(
+                    text(label)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(12.0))
+                        .font_weight(if is_selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_selected {
+                            accent
+                        } else if unavailable {
+                            theme.fg_muted
+                        } else {
+                            theme.fg
+                        })
+                        .truncate(),
+                );
+
+            if is_selected {
+                row_btn = row_btn.child(
+                    svg(icons::check())
+                        .size(px(13.0))
+                        .flex_shrink_0()
+                        .text_color(accent),
+                );
+            } else if unavailable {
+                row_btn = row_btn.child(badge_pill(
+                    locale.tr("Unavailable", "不可用", "不可用"),
+                    with_alpha(theme.warning, 0.14),
+                    theme.warning,
+                ));
+            }
+            model_rows = model_rows.child(row_btn);
+        }
+
+        groups_list = groups_list.child(
+            view()
+                .w_full()
+                .gap(px(3.0))
+                .child(group_header)
+                .child(model_rows),
+        );
+    }
+
+    if !any_model_matched {
+        groups_list = groups_list.child(
+            view().w_full().py(px(20.0)).items_center().child(
+                text(locale.tr("No matching models", "没有匹配的模型", "沒有符合的模型"))
+                    .text_size(px(11.5))
+                    .text_color(theme.fg_muted),
+            ),
+        );
+    }
+
+    left_col = left_col.child(scroll().w_full().max_h(px(250.0)).child(groups_list));
+
+    // Right docked column: Reasoning Effort, Conversation Mode, Runtime Features
+    let docked_options = effective.as_ref().and_then(|sel| {
+        let active_opt = find_matching_option(catalog, sel)?;
+        let has_efforts = !active_opt.reasoning_efforts.is_empty();
+        let has_modes = !active_opt.modes.is_empty();
+        let has_features = !active_opt.features.is_empty();
+        if !has_efforts && !has_modes && !has_features {
+            return None;
+        }
+
+        let mut opts = view().w_full().gap(px(10.0));
+
+        if has_efforts {
+            let mut effort_col = view().w_full().gap(px(2.0));
+            // Default effort row
+            {
+                let is_default = sel.reasoning_effort.is_none();
+                let next_base = sel.clone();
+                let on_sel = on_select.clone();
+                effort_col = effort_col.child(render_docked_option_row(
+                    locale.tr("Default", "默认", "預設").to_string(),
+                    is_default,
+                    accent,
+                    soft_tint,
+                    theme,
+                    move || {
+                        let mut next = next_base.clone();
+                        next.reasoning_effort = None;
+                        on_sel(next);
+                    },
+                ));
+            }
+            for effort in &active_opt.reasoning_efforts {
+                let is_selected = sel.reasoning_effort.as_deref() == Some(effort.value.as_str());
+                let next_base = sel.clone();
+                let val = effort.value.clone();
+                let on_sel = on_select.clone();
+                effort_col = effort_col.child(render_docked_option_row(
+                    config_value_label(effort),
+                    is_selected,
+                    accent,
+                    soft_tint,
+                    theme,
+                    move || {
+                        let mut next = next_base.clone();
+                        next.reasoning_effort = Some(val.clone());
+                        on_sel(next);
+                    },
+                ));
+            }
+            opts = opts.child(
+                view()
+                    .w_full()
+                    .gap(px(4.0))
+                    .child(
+                        text(locale.tr("Thinking depth", "思考深度", "思考深度"))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg_muted),
+                    )
+                    .child(effort_col),
+            );
+        }
+
+        if has_modes {
+            let mut mode_col = view().w_full().gap(px(2.0));
+            {
+                let is_default = sel.mode_id.is_none();
+                let next_base = sel.clone();
+                let on_sel = on_select.clone();
+                mode_col = mode_col.child(render_docked_option_row(
+                    locale.tr("Default", "默认", "預設").to_string(),
+                    is_default,
+                    accent,
+                    soft_tint,
+                    theme,
+                    move || {
+                        let mut next = next_base.clone();
+                        next.mode_id = None;
+                        on_sel(next);
+                    },
+                ));
+            }
+            for m in &active_opt.modes {
+                let is_selected = sel.mode_id.as_deref() == Some(m.value.as_str());
+                let next_base = sel.clone();
+                let val = m.value.clone();
+                let on_sel = on_select.clone();
+                mode_col = mode_col.child(render_docked_option_row(
+                    config_value_label(m),
+                    is_selected,
+                    accent,
+                    soft_tint,
+                    theme,
+                    move || {
+                        let mut next = next_base.clone();
+                        next.mode_id = Some(val.clone());
+                        on_sel(next);
+                    },
+                ));
+            }
+            opts = opts.child(
+                view()
+                    .w_full()
+                    .gap(px(4.0))
+                    .child(
+                        text(locale.tr("Mode", "对话模式", "對話模式"))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg_muted),
+                    )
+                    .child(mode_col),
+            );
+        }
+
+        for feature in &active_opt.features {
+            opts = opts.child(render_feature_control(
+                feature,
+                sel,
+                accent,
+                soft_tint,
+                locale,
+                theme,
+                sig,
+                on_select.clone(),
+            ));
+        }
+
+        Some(
+            view()
+                .w(px(196.0))
+                .flex_shrink_0()
+                .pl(px(12.0))
+                .border_l_1()
+                .border_color(theme.border_subtle)
+                .child(scroll().w_full().max_h(px(300.0)).child(opts)),
+        )
+    });
+
+    let mut panel = view()
+        .w_full()
+        .flex_row()
+        .items_start()
+        .gap(px(12.0))
+        .child(left_col);
+
+    if let Some(right_col) = docked_options {
+        panel = panel.child(right_col);
+    }
+
+    panel
+}
+
+fn render_docked_option_row(
+    label: String,
+    is_selected: bool,
+    accent: Hsla,
+    soft_tint: Hsla,
+    theme: SpaceTheme,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let mut row = button()
+        .on_press(on_press)
+        .w_full()
+        .min_h(px(27.0))
+        .px(px(8.0))
+        .py(px(4.0))
+        .rounded(px(7.0))
+        .bg(if is_selected {
+            soft_tint
+        } else {
+            with_alpha(theme.surface_card, 0.0)
+        })
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .cursor_pointer()
+        .hover(move |s| {
+            s.bg(if is_selected {
+                soft_tint
+            } else {
+                theme.surface_hover
+            })
+        })
+        .child(
+            text(label)
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(11.5))
+                .font_weight(if is_selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if is_selected { accent } else { theme.fg })
+                .truncate(),
+        );
+    if is_selected {
+        row = row.child(
+            svg(icons::check())
+                .size(px(12.0))
+                .flex_shrink_0()
+                .text_color(accent),
+        );
+    }
+    row
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vibex_core::{
-        AgentAuthModelCatalogStatus, ProviderProfileId, RuntimeAuthSourceKind,
-    };
+    use vibex_core::{AgentAuthModelCatalogStatus, ProviderProfileId, RuntimeAuthSourceKind};
 
     fn sample_catalog() -> SessionRuntimeOptionCatalog {
         let claude = AgentId::parse("claude").expect("claude");
@@ -1406,7 +1986,10 @@ mod tests {
         assert_eq!(summary.auth_source_label, "Anthropic Direct");
         assert_eq!(summary.model_label, "Claude Sonnet 4.5");
         assert_eq!(summary.options_summary, "High · Plan · Fast Mode: 开");
-        assert_eq!(summary.compact_label, "Claude Code · Claude Sonnet 4.5 · High");
+        assert_eq!(
+            summary.compact_label,
+            "Claude Code · Claude Sonnet 4.5 · High"
+        );
     }
 
     #[test]

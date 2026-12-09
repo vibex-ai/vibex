@@ -284,6 +284,14 @@ pub struct BotRoomStreamingReply {
     pub text: String,
 }
 
+/// User-defined collapsible group in the Bot left sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotSidebarGroup {
+    pub id: String,
+    pub name: String,
+    pub collapsed: bool,
+}
+
 /// Active Bot creation progress snapshot shown while the backend initializes
 /// a newly adopted Bot's workspace and home session.
 #[derive(Debug, Clone, PartialEq)]
@@ -311,6 +319,9 @@ pub struct BotSpaceSnapshot {
     pub statuses: Vec<BotStatusSnapshot>,
     pub rooms: Vec<BotRoomRecord>,
     pub pinned_keys: Vec<String>,
+    pub custom_groups: Vec<BotSidebarGroup>,
+    pub bot_group_assignments: HashMap<BotId, String>,
+    pub bot_tags: HashMap<BotId, String>,
     pub bot_previews: HashMap<BotId, String>,
     pub room_previews: HashMap<String, String>,
     pub room_unread_counts: HashMap<String, usize>,
@@ -350,6 +361,27 @@ pub enum BotSpaceCommand {
     OpenCreateBot,
     CloseSubView,
     TogglePin(String),
+    CreateBotGroup {
+        name: String,
+    },
+    RenameBotGroup {
+        group_id: String,
+        name: String,
+    },
+    DeleteBotGroup {
+        group_id: String,
+    },
+    ToggleBotGroupCollapsed {
+        group_id: String,
+    },
+    AssignBotGroup {
+        bot_id: BotId,
+        group_id: Option<String>,
+    },
+    SetBotTag {
+        bot_id: BotId,
+        tag: Option<String>,
+    },
     OpenWorkerSession(VibexSessionId),
     RefreshRuntimeCatalog,
 

@@ -15,17 +15,19 @@ use vibex_core::{
     VIBEX_USE_REACTION_CORRELATION_PREFIX,
 };
 
+use vibex_ui::bot_avatar::{AvatarMood, AvatarMotionState, GazeTarget};
+
 use crate::{
     avatar::{
         AvatarLiveClock, bot_avatar_circle, bot_avatar_live, bot_avatar_live_passive,
-        bot_group_avatar,
+        bot_avatar_live_passive_motion, bot_group_avatar,
     },
     bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot},
     controls::{badge_pill, format_time_hm, gradient_button, icon_btn, pill_button},
     icons,
     runtime_picker::{
-        BotRuntimePickerSignals, RuntimePickerMode, render_runtime_config_panel,
-        resolve_effective_selection, runtime_status_badge, summarize_runtime,
+        BotRuntimePickerSignals, render_composer_runtime_popover, resolve_effective_selection,
+        runtime_status_badge, summarize_runtime,
     },
     theme::{SpaceTheme, avatar_color_label, bot_palette, contrast_fg, species_label, with_alpha},
 };
@@ -370,7 +372,7 @@ fn render_top_fade_glass(theme: SpaceTheme) -> impl IntoElement {
         .top(px(0.0))
         .left(px(0.0))
         .right(px(0.0))
-        .h(px(128.0))
+        .h(px(138.0))
         .z_index(1)
         .pointer_events(PointerEvents::None)
         // Long, gentle ease-out tail so the lower edge melts invisibly into the canvas.
@@ -381,7 +383,7 @@ fn render_top_fade_glass(theme: SpaceTheme) -> impl IntoElement {
                 .top(px(0.0))
                 .left(px(0.0))
                 .right(px(0.0))
-                .h(px(128.0))
+                .h(px(138.0))
                 .bg_linear_to_b()
                 .gradient_from(with_alpha(theme.canvas_bg, 0.88))
                 .gradient_from_position(percentage(0.0))
@@ -398,7 +400,7 @@ fn render_top_fade_glass(theme: SpaceTheme) -> impl IntoElement {
                 .top(px(0.0))
                 .left(px(0.0))
                 .right(px(0.0))
-                .h(px(84.0))
+                .h(px(92.0))
                 .bg_linear_to_b()
                 .gradient_from(with_alpha(theme.canvas_bg, 0.92))
                 .gradient_from_position(percentage(0.0))
@@ -850,11 +852,31 @@ fn typing_dot_wave(time_secs: f32, index: usize, reduced: bool) -> (f32, f32) {
     (alpha, radius)
 }
 
+fn render_typing_dots_canvas(dot_color: Hsla, avatar_clock: AvatarLiveClock) -> impl IntoElement {
+    canvas(move || {
+        let reduced = reduce_motion();
+        let t = avatar_clock.time_secs();
+        let mut p = Painter::new();
+        for i in 0..3 {
+            let (alpha, r) = typing_dot_wave(t, i, reduced);
+            let cx = 5.0 + (i as f32) * 11.0;
+            let cy = 5.0;
+            p = p
+                .begin_path()
+                .arc(cx, cy, r, 0.0, std::f32::consts::TAU)
+                .fill_style(with_alpha(dot_color, alpha))
+                .fill();
+        }
+        p
+    })
+    .w(px(32.0))
+    .h(px(10.0))
+}
+
 /// Compact left-aligned rounded Bot bubble with 3 neutral gray pulsing dots,
 /// rendered immediately after sending a message while waiting for the first
 /// streamed token or final reply.
 fn render_typing_indicator(theme: SpaceTheme, avatar_clock: AvatarLiveClock) -> impl IntoElement {
-    let dot_color = theme.fg_secondary;
     view()
         .w_full()
         .pt(px(10.0))
@@ -869,26 +891,7 @@ fn render_typing_indicator(theme: SpaceTheme, avatar_clock: AvatarLiveClock) -> 
                 .bg(theme.bot_bubble_bg)
                 .items_center()
                 .justify_center()
-                .child(
-                    canvas(move || {
-                        let reduced = reduce_motion();
-                        let t = avatar_clock.time_secs();
-                        let mut p = Painter::new();
-                        for i in 0..3 {
-                            let (alpha, r) = typing_dot_wave(t, i, reduced);
-                            let cx = 5.0 + (i as f32) * 11.0;
-                            let cy = 5.0;
-                            p = p
-                                .begin_path()
-                                .arc(cx, cy, r, 0.0, std::f32::consts::TAU)
-                                .fill_style(with_alpha(dot_color, alpha))
-                                .fill();
-                        }
-                        p
-                    })
-                    .w(px(32.0))
-                    .h(px(10.0)),
-                ),
+                .child(render_typing_dots_canvas(theme.fg_secondary, avatar_clock)),
         )
 }
 
@@ -946,13 +949,116 @@ fn render_optimistic_user_row(
         .child(bubble_wrap)
 }
 
+/// Derives the Direct Bot header avatar's animated behavioral state, mood, and
+/// optional gaze override from the live conversation state.
+#[allow(clippy::too_many_arguments)]
+fn derive_direct_avatar_behavior(
+    status: &BotStatusSnapshot,
+    timeline: &[TimelineItem],
+    has_active_streaming: bool,
+    is_sending: bool,
+    awaiting_reply: bool,
+    has_soul_drift: bool,
+    has_action_error: bool,
+    user_is_typing: bool,
+) -> (AvatarMotionState, AvatarMood, Option<GazeTarget>) {
+    if status.bot.paused || matches!(status.expression, BotExpressionState::Paused) {
+        return (AvatarMotionState::Paused, AvatarMood::Neutral, None);
+    }
+
+    // Inspect the current open turn (items after the last user message).
+    let turn_start = timeline
+        .iter()
+        .rposition(|item| matches!(item.payload, TimelinePayload::UserMessage(_)))
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let mut turn_has_final_answer = false;
+    let mut turn_has_tool_activity = false;
+    let mut turn_has_reasoning = false;
+    let mut pending_approval_depth = 0isize;
+    for item in &timeline[turn_start..] {
+        match &item.payload {
+            TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
+                turn_has_final_answer = true;
+            }
+            TimelinePayload::ToolCall(_)
+            | TimelinePayload::Command(_)
+            | TimelinePayload::FileOperation(_)
+            | TimelinePayload::WebSearch(_)
+            | TimelinePayload::ImageGeneration(_) => {
+                turn_has_tool_activity = true;
+            }
+            TimelinePayload::Reasoning(_) | TimelinePayload::Plan(_) => {
+                turn_has_reasoning = true;
+            }
+            TimelinePayload::PermissionRequest(_) | TimelinePayload::ElicitationRequest(_) => {
+                pending_approval_depth += 1;
+            }
+            TimelinePayload::PermissionResolution(_)
+            | TimelinePayload::ElicitationResolution(_) => {
+                pending_approval_depth = (pending_approval_depth - 1).max(0);
+            }
+            _ => {}
+        }
+    }
+
+    if !status.needs_you.is_empty()
+        || matches!(status.expression, BotExpressionState::NeedsYou)
+        || has_action_error
+        || has_soul_drift
+        || pending_approval_depth > 0
+    {
+        return (AvatarMotionState::Blocked, AvatarMood::Neutral, None);
+    }
+
+    let backend_working = matches!(status.expression, BotExpressionState::Working);
+    let active_turn_in_flight =
+        !turn_has_final_answer && (is_sending || awaiting_reply || backend_working);
+
+    if has_active_streaming
+        || !status.active_workers.is_empty()
+        || (active_turn_in_flight && turn_has_tool_activity)
+    {
+        return (AvatarMotionState::Working, AvatarMood::Neutral, None);
+    }
+
+    if active_turn_in_flight
+        || (is_sending || awaiting_reply || backend_working)
+        || (!turn_has_final_answer && turn_has_reasoning)
+    {
+        return (AvatarMotionState::Thinking, AvatarMood::Neutral, None);
+    }
+
+    if matches!(status.expression, BotExpressionState::Waiting) || !status.pending_waits.is_empty()
+    {
+        return (AvatarMotionState::Waiting, AvatarMood::Neutral, None);
+    }
+
+    if matches!(status.expression, BotExpressionState::Celebration) {
+        return (AvatarMotionState::Done, AvatarMood::Happy, None);
+    }
+
+    if user_is_typing {
+        return (
+            AvatarMotionState::Idle,
+            AvatarMood::Eager,
+            Some(GazeTarget { x: 0.0, y: 0.42 }),
+        );
+    }
+
+    (AvatarMotionState::Idle, AvatarMood::Neutral, None)
+}
+
 #[derive(Clone, PartialEq)]
 struct DirectHeaderMemo {
     bot_id: BotId,
     name: String,
     avatar: BotAvatar,
     expression: BotExpressionState,
-    is_working: bool,
+    motion_state: AvatarMotionState,
+    base_mood: AvatarMood,
+    gaze: Option<GazeTarget>,
+    is_busy: bool,
     has_active_workers: bool,
     has_soul_drift: bool,
     theme: SpaceTheme,
@@ -991,9 +1097,11 @@ pub fn render_direct_chat_stage(
     let auto_scroll = bind_chat_autoscroll(scroll_ref);
     let pending_outgoing = signal(PendingOutgoingState::default());
 
-    // Reconcile optimistic user messages and awaiting-reply indicator as snapshots arrive.
+    // Reconcile optimistic user messages, awaiting-reply indicator, and celebrate
+    // newly completed assistant replies with a brief joyful avatar hop.
     {
         let bot_id = bot_id.clone();
+        let reply_tracker = Rc::new(RefCell::new((false, 0usize, false)));
         effect(move || {
             let snap = snapshot.get();
             let Some(status) = snap.statuses.iter().find(|s| s.bot.id == bot_id) else {
@@ -1025,6 +1133,15 @@ pub fn render_direct_chat_stage(
                     );
                 });
             }
+
+            let awaiting_now = pending_outgoing.with_untracked(|s| s.awaiting_reply);
+            let busy_now = backend_busy || has_active_streaming || awaiting_now;
+            let mut tracker = reply_tracker.borrow_mut();
+            let (initialized, prev_replies, was_busy) = *tracker;
+            if initialized && was_busy && !busy_now && persisted_reply_count > prev_replies {
+                avatar_clock.trigger_happy();
+            }
+            *tracker = (true, persisted_reply_count, busy_now);
         });
     }
 
@@ -1086,20 +1203,38 @@ pub fn render_direct_chat_stage(
         let bot_id = bot_id.clone();
         computed(move || {
             let theme = theme_memo.get();
+            let user_is_typing = composer_text.with(|t| !t.trim().is_empty());
+            let awaiting_reply = pending_outgoing.with(|p| p.awaiting_reply);
             snapshot.with(|snap| {
                 let status = snap.statuses.iter().find(|s| s.bot.id == bot_id)?;
                 let has_soul_drift = snap
                     .direct_memory
                     .as_ref()
                     .is_some_and(|m| m.soul_drift.is_some());
-                let is_working =
-                    matches!(status.expression, BotExpressionState::Working) || snap.is_sending;
+                let (_, has_active_streaming) = collect_direct_chat_entries(&snap.direct_timeline);
+                let (motion_state, base_mood, gaze) = derive_direct_avatar_behavior(
+                    status,
+                    &snap.direct_timeline,
+                    has_active_streaming,
+                    snap.is_sending,
+                    awaiting_reply,
+                    has_soul_drift,
+                    snap.action_error.is_some(),
+                    user_is_typing,
+                );
+                let is_busy = matches!(
+                    motion_state,
+                    AvatarMotionState::Working | AvatarMotionState::Thinking
+                );
                 Some(DirectHeaderMemo {
                     bot_id: status.bot.id.clone(),
                     name: status.bot.name.clone(),
                     avatar: status.bot.avatar.clone(),
                     expression: status.expression,
-                    is_working,
+                    motion_state,
+                    base_mood,
+                    gaze,
+                    is_busy,
                     has_active_workers: !status.active_workers.is_empty(),
                     has_soul_drift,
                     theme,
@@ -1110,7 +1245,7 @@ pub fn render_direct_chat_stage(
 
     let floating_capsule = view()
         .absolute()
-        .top(px(10.0))
+        .top(px(8.0))
         .left(px(0.0))
         .right(px(0.0))
         .z_index(2)
@@ -1147,7 +1282,7 @@ pub fn render_direct_chat_stage(
             };
             let theme = hdr.theme;
             let pal = bot_palette(hdr.avatar.tile_color, theme.dark);
-            let is_working = hdr.is_working;
+            let is_busy = hdr.is_busy;
             let has_active_workers = hdr.has_active_workers;
             let has_soul_drift = hdr.has_soul_drift;
             button()
@@ -1172,18 +1307,21 @@ pub fn render_direct_chat_stage(
                 .ease_out()
                 .hover(|s| s.scale(1.035))
                 .active(|s| s.scale(0.96))
-                .child(bot_avatar_live_passive(
+                .child(bot_avatar_live_passive_motion(
                     hdr.bot_id.as_str(),
                     &hdr.avatar,
                     hdr.expression,
-                    56.0,
+                    hdr.motion_state,
+                    hdr.base_mood,
+                    hdr.gaze,
+                    68.0,
                     theme.dark,
                     false,
                     avatar_clock,
                 ))
                 .child(
                     view()
-                        .mt(px(-6.0))
+                        .mt(px(-7.0))
                         .z_index(1)
                         .h(px(26.0))
                         .max_w(px(240.0))
@@ -1205,7 +1343,7 @@ pub fn render_direct_chat_stage(
                                 .truncate(),
                         )
                         .child(when(
-                            move || is_working || has_active_workers,
+                            move || is_busy || has_active_workers,
                             move || {
                                 view()
                                     .size(px(6.0))
@@ -1215,7 +1353,7 @@ pub fn render_direct_chat_stage(
                             },
                         ))
                         .child(when(
-                            move || !is_working && !has_active_workers && has_soul_drift,
+                            move || !is_busy && !has_active_workers && has_soul_drift,
                             move || view().size(px(5.5)).rounded_full().bg(theme.warning),
                         )),
                 )
@@ -1438,7 +1576,7 @@ pub fn render_direct_chat_stage(
                 .min_w(px(0.0))
                 .max_w(px(760.0))
                 .px(px(24.0))
-                .pt(px(94.0))
+                .pt(px(108.0))
                 .pb(px(18.0));
 
             if has_banners {
@@ -2163,19 +2301,6 @@ pub fn render_direct_chat_stage(
             let b_fresh = bridge.clone();
             let bid_fresh = bot.id.clone();
 
-            let runtime_summary = summarize_runtime(
-                snap.runtime_catalog.as_ref(),
-                effective_runtime.as_ref(),
-                locale,
-            );
-            let runtime_status = runtime_status_badge(
-                snap.active_bot_runtime_state.as_ref(),
-                locale,
-                theme,
-                pal.accent,
-                pal.soft_tint,
-            );
-
             let mut stack = view().w_full().items_center();
 
             if menu_open {
@@ -2327,56 +2452,17 @@ pub fn render_direct_chat_stage(
                         .child(
                             view()
                                 .w_full()
-                                .max_w(px(520.0))
-                                .p(px(14.0))
+                                .max_w(px(580.0))
                                 .rounded(px(16.0))
                                 .bg(theme.surface_elevated)
                                 .border_1()
                                 .border_color(theme.border_subtle)
                                 .shadow_lg()
-                                .gap(px(10.0))
-                                .child(
-                                    view()
-                                        .w_full()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .child(
-                                                    svg(icons::cpu())
-                                                        .size(px(14.0))
-                                                        .text_color(pal.accent),
-                                                )
-                                                .child(
-                                                    text(locale.tr(
-                                                        "Agent, Provider & Runtime Options",
-                                                        "Agent、模型供应商与运行选项",
-                                                        "Agent、模型供應商與執行選項",
-                                                    ))
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(theme.fg),
-                                                ),
-                                        )
-                                        .child(icon_btn(
-                                            icons::x_mark(),
-                                            24.0,
-                                            13.0,
-                                            theme.fg_muted,
-                                            theme.surface_hover,
-                                            None,
-                                            move || runtime_menu_open.set(false),
-                                        )),
-                                )
-                                .child(render_runtime_config_panel(
+                                .overflow_hidden()
+                                .child(render_composer_runtime_popover(
                                     snap.runtime_catalog.as_ref(),
                                     effective_runtime.as_ref(),
                                     &scope_key,
-                                    RuntimePickerMode::Live,
                                     pal.accent,
                                     pal.soft_tint,
                                     locale,
@@ -2390,6 +2476,9 @@ pub fn render_direct_chat_stage(
                                     },
                                     move || {
                                         b_ref_rt.send(BotSpaceCommand::RefreshRuntimeCatalog);
+                                    },
+                                    move || {
+                                        runtime_menu_open.set(false);
                                     },
                                 )),
                         ),
@@ -2448,108 +2537,12 @@ pub fn render_direct_chat_stage(
                 ));
             }
 
-            // Compact runtime trigger bar right above the floating input pill
-            {
-                let mut rt_btn = button()
-                    .on_press(move || {
-                        let next = !runtime_menu_open.get();
-                        if next {
-                            quick_menu_open.set(false);
-                        }
-                        runtime_menu_open.set(next);
-                    })
-                    .flex_shrink(1.0)
-                    .min_w(px(0.0))
-                    .max_w(relative(1.0))
-                    .h(px(26.0))
-                    .px(px(10.0))
-                    .rounded_full()
-                    .bg(if rt_open {
-                        pal.soft_tint
-                    } else {
-                        theme.surface_subtle
-                    })
-                    .border_1()
-                    .border_color(if rt_open {
-                        pal.accent
-                    } else {
-                        theme.border_subtle
-                    })
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .cursor_pointer()
-                    .transition_all()
-                    .duration(130.0)
-                    .hover(move |s| s.bg(theme.surface_hover))
-                    .active(|s| s.scale(0.97))
-                    .child(svg(icons::cpu()).size(px(12.5)).flex_shrink_0().text_color(
-                        if rt_open {
-                            pal.accent
-                        } else {
-                            theme.fg_secondary
-                        },
-                    ))
-                    .child(
-                        text(runtime_summary.compact_label.clone())
-                            .flex_shrink(1.0)
-                            .min_w(px(0.0))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if rt_open { pal.accent } else { theme.fg })
-                            .truncate(),
-                    );
-
-                if runtime_summary.has_selection {
-                    rt_btn = rt_btn.child(
-                        text(format!("· {}", runtime_summary.auth_source_label))
-                            .flex_shrink(1.0)
-                            .min_w(px(0.0))
-                            .text_size(px(11.0))
-                            .text_color(theme.fg_muted)
-                            .truncate(),
-                    );
-                }
-
-                rt_btn = rt_btn.child(
-                    svg(icons::chevron_down())
-                        .size(px(11.5))
-                        .flex_shrink_0()
-                        .text_color(theme.fg_muted),
-                );
-
-                let mut rt_bar = view()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .max_w(px(760.0))
-                    .mb(px(6.0))
-                    .px(px(6.0))
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(rt_btn),
-                    );
-
-                if let Some((status_txt, status_bg, status_fg)) = runtime_status {
-                    rt_bar = rt_bar.child(badge_pill(status_txt, status_bg, status_fg));
-                }
-
-                stack = stack.child(rt_bar);
-            }
-
             stack.into_element()
         })
     };
 
-    // 4. Persistent floating rounded pill composer (`input()` stays mounted across streaming)
+    // 4. Persistent unified rounded composer card (`input()` stays mounted across streaming),
+    //    matching the desktop session composer with an integrated bottom control bar.
     let composer_style_memo = {
         let bot_id = bot_id.clone();
         computed(move || {
@@ -2580,58 +2573,186 @@ pub fn render_direct_chat_stage(
     let dispatch_sub = dispatch_direct_send.clone();
     let dispatch_btn = dispatch_direct_send;
 
+    let runtime_toolbar_left = {
+        let bot_id = bot_id.clone();
+        dynamic(move || {
+            let style = composer_style_memo.get();
+            let theme = style.theme;
+            let menu_open = quick_menu_open.get();
+            let rt_open = runtime_menu_open.get();
+            let (runtime_summary, runtime_status) = snapshot.with(|snap| {
+                let bot_default = snap
+                    .statuses
+                    .iter()
+                    .find(|s| s.bot.id == bot_id)
+                    .and_then(|s| s.bot.default_runtime.as_ref());
+                let effective = resolve_effective_selection(
+                    snap.runtime_catalog.as_ref(),
+                    snap.active_bot_runtime.as_ref().or(bot_default),
+                );
+                let summary = summarize_runtime(
+                    snap.runtime_catalog.as_ref(),
+                    effective.as_ref(),
+                    snap.locale,
+                );
+                let status = runtime_status_badge(
+                    snap.active_bot_runtime_state.as_ref(),
+                    snap.locale,
+                    theme,
+                    style.accent,
+                    style.soft_tint,
+                );
+                (summary, status)
+            });
+
+            let mut rt_chip =
+                button()
+                    .on_press(move || {
+                        let next = !runtime_menu_open.get();
+                        if next {
+                            quick_menu_open.set(false);
+                        }
+                        runtime_menu_open.set(next);
+                    })
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .max_w(relative(1.0))
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(9.0))
+                    .bg(if rt_open {
+                        style.soft_tint
+                    } else {
+                        with_alpha(theme.surface_hover, 0.0)
+                    })
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor_pointer()
+                    .transition_all()
+                    .duration(130.0)
+                    .hover(move |s| {
+                        s.bg(if rt_open {
+                            style.soft_tint
+                        } else {
+                            theme.surface_hover
+                        })
+                    })
+                    .active(|s| s.scale(0.98))
+                    .child(svg(icons::cpu()).size(px(13.0)).flex_shrink_0().text_color(
+                        if rt_open {
+                            style.accent
+                        } else {
+                            theme.fg_muted
+                        },
+                    ))
+                    .child(
+                        text(runtime_summary.provider_model_label)
+                            .flex_shrink(1.0)
+                            .min_w(px(0.0))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if rt_open {
+                                style.accent
+                            } else {
+                                theme.fg_secondary
+                            })
+                            .truncate(),
+                    );
+
+            if let Some(effort) = runtime_summary.effort_label {
+                rt_chip = rt_chip.child(
+                    text(format!("· {effort}"))
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if rt_open {
+                            style.accent
+                        } else {
+                            theme.fg_muted
+                        }),
+                );
+            }
+
+            rt_chip = rt_chip.child(
+                svg(icons::chevron_down())
+                    .size(px(11.0))
+                    .flex_shrink_0()
+                    .text_color(if rt_open {
+                        style.accent
+                    } else {
+                        theme.fg_muted
+                    }),
+            );
+
+            let mut row = view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(icon_btn(
+                    if menu_open {
+                        icons::x_mark()
+                    } else {
+                        icons::plus()
+                    },
+                    28.0,
+                    15.0,
+                    if menu_open {
+                        style.accent
+                    } else {
+                        theme.fg_secondary
+                    },
+                    theme.surface_hover,
+                    if menu_open {
+                        Some(style.soft_tint)
+                    } else {
+                        None
+                    },
+                    move || {
+                        let next = !quick_menu_open.get();
+                        if next {
+                            runtime_menu_open.set(false);
+                        }
+                        quick_menu_open.set(next);
+                    },
+                ))
+                .child(rt_chip);
+
+            if let Some((status_txt, status_bg, status_fg)) = runtime_status {
+                row = row.child(
+                    view()
+                        .flex_shrink_0()
+                        .child(badge_pill(status_txt, status_bg, status_fg)),
+                );
+            }
+
+            row.into_element()
+        })
+    };
+
     let composer_pill = view()
         .w_full()
         .min_w(px(0.0))
         .max_w(px(760.0))
-        .px(px(10.0))
-        .py(px(7.0))
-        .rounded(px(26.0))
+        .px(px(12.0))
+        .pt(px(10.0))
+        .pb(px(8.0))
+        .rounded(px(22.0))
         .bg(move || theme_memo.get().surface_elevated)
         .border_1()
         .border_color(move || theme_memo.get().border_subtle)
         .shadow_md()
-        .flex_row()
-        .items_end()
-        .gap(px(8.0))
-        .child(dynamic(move || {
-            let style = composer_style_memo.get();
-            let menu_open = quick_menu_open.get();
-            icon_btn(
-                if menu_open {
-                    icons::x_mark()
-                } else {
-                    icons::plus()
-                },
-                34.0,
-                16.0,
-                if menu_open {
-                    style.accent
-                } else {
-                    style.theme.fg_secondary
-                },
-                style.theme.surface_hover,
-                Some(if menu_open {
-                    style.soft_tint
-                } else {
-                    style.theme.surface_subtle
-                }),
-                move || {
-                    let next = !quick_menu_open.get();
-                    if next {
-                        runtime_menu_open.set(false);
-                    }
-                    quick_menu_open.set(next);
-                },
-            )
-        }))
+        .flex_col()
+        .gap(px(6.0))
         .child(
             input()
-                .flex_1()
+                .w_full()
                 .min_w(px(0.0))
                 .min_h(px(34.0))
                 .max_h(px(140.0))
-                .py(px(6.0))
+                .py(px(3.0))
                 .px(px(4.0))
                 .multiline(true)
                 .submit_behavior(SubmitBehavior::Submit)
@@ -2656,38 +2777,48 @@ pub fn render_direct_chat_stage(
                     }
                 }),
         )
-        .child(dynamic(move || {
-            let style = composer_style_memo.get();
-            let dispatch = dispatch_btn.clone();
-            button()
-                .disabled(move || {
-                    composer_text.with(|t| t.trim().is_empty()) || is_sending_memo.get()
-                })
-                .on_press(move || {
-                    let raw = composer_text.get_untracked();
-                    dispatch(&raw, true);
-                })
-                .size(px(34.0))
-                .flex_shrink_0()
-                .rounded_full()
-                .bg_linear_to_br()
-                .gradient_from(style.grad_from)
-                .gradient_to(style.grad_to)
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
                 .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .transition_all()
-                .duration(140.0)
-                .ease_out()
-                .hover(|s| s.scale(1.06))
-                .active(|s| s.scale(0.92))
-                .disabled_style(|s| s.opacity(0.32))
-                .child(
-                    svg(icons::arrow_up())
-                        .size(px(16.0))
-                        .text_color(style.bubble_fg),
-                )
-        }));
+                .justify_between()
+                .gap(px(8.0))
+                .child(runtime_toolbar_left)
+                .child(dynamic(move || {
+                    let style = composer_style_memo.get();
+                    let dispatch = dispatch_btn.clone();
+                    button()
+                        .disabled(move || {
+                            composer_text.with(|t| t.trim().is_empty()) || is_sending_memo.get()
+                        })
+                        .on_press(move || {
+                            let raw = composer_text.get_untracked();
+                            dispatch(&raw, true);
+                        })
+                        .size(px(32.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg_linear_to_br()
+                        .gradient_from(style.grad_from)
+                        .gradient_to(style.grad_to)
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .transition_all()
+                        .duration(140.0)
+                        .ease_out()
+                        .hover(|s| s.scale(1.06))
+                        .active(|s| s.scale(0.92))
+                        .disabled_style(|s| s.opacity(0.32))
+                        .child(
+                            svg(icons::arrow_up())
+                                .size(px(15.5))
+                                .text_color(style.bubble_fg),
+                        )
+                })),
+        );
 
     let composer = view()
         .w_full()
@@ -2782,7 +2913,7 @@ pub fn render_room_chat_stage(
             let has_active_streaming = snap
                 .room_streaming_replies
                 .iter()
-                .any(|r| r.room_id == room.id && !r.text.trim().is_empty());
+                .any(|r| r.room_id == room.id);
             let (persisted_user_count, persisted_reply_count, latest_user_routed_empty) =
                 room_message_counts(&snap.room_messages);
             let changed = pending_outgoing.with_untracked(|cur| {
@@ -2857,12 +2988,25 @@ pub fn render_room_chat_stage(
                 let room = snap.rooms.iter().find(|r| r.id == room_id)?;
                 let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
                     snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
+                let streaming_bot_ids: Vec<&BotId> = snap
+                    .room_streaming_replies
+                    .iter()
+                    .filter(|r| r.room_id == room.id)
+                    .map(|r| &r.bot_id)
+                    .collect();
                 let members: Vec<(BotAvatar, BotExpressionState)> = room
                     .member_bot_ids
                     .iter()
                     .filter_map(|id| status_by_id.get(id))
                     .take(3)
-                    .map(|s| (s.bot.avatar.clone(), s.expression))
+                    .map(|s| {
+                        let expr = if streaming_bot_ids.iter().any(|bid| *bid == &s.bot.id) {
+                            BotExpressionState::Working
+                        } else {
+                            s.expression
+                        };
+                        (s.bot.avatar.clone(), expr)
+                    })
                     .collect();
                 let working_count = room
                     .member_bot_ids
@@ -2873,10 +3017,7 @@ pub fn render_room_chat_stage(
                             || !s.active_workers.is_empty()
                     })
                     .count();
-                let has_streaming = snap
-                    .room_streaming_replies
-                    .iter()
-                    .any(|r| r.room_id == room.id && !r.text.trim().is_empty());
+                let has_streaming = !streaming_bot_ids.is_empty();
                 Some(RoomHeaderMemo {
                     title: room.title.clone(),
                     members,
@@ -2889,7 +3030,7 @@ pub fn render_room_chat_stage(
 
     let floating_capsule = view()
         .absolute()
-        .top(px(10.0))
+        .top(px(8.0))
         .left(px(0.0))
         .right(px(0.0))
         .z_index(2)
@@ -2949,13 +3090,13 @@ pub fn render_room_chat_stage(
                 .active(|s| s.scale(0.96))
                 .child(bot_group_avatar(
                     &hdr.members,
-                    56.0,
+                    64.0,
                     theme.canvas_bg,
                     theme.dark,
                 ))
                 .child(
                     view()
-                        .mt(px(-6.0))
+                        .mt(px(-7.0))
                         .z_index(1)
                         .h(px(26.0))
                         .max_w(px(260.0))
@@ -3028,7 +3169,7 @@ pub fn render_room_chat_stage(
             let room_streaming: Vec<&crate::bridge::BotRoomStreamingReply> = snap
                 .room_streaming_replies
                 .iter()
-                .filter(|r| r.room_id == room.id && !r.text.trim().is_empty())
+                .filter(|r| r.room_id == room.id)
                 .collect();
 
             let (persisted_user_count, persisted_reply_count, latest_user_routed_empty) =
@@ -3048,7 +3189,7 @@ pub fn render_room_chat_stage(
                 .min_w(px(0.0))
                 .max_w(px(760.0))
                 .px(px(24.0))
-                .pt(px(94.0))
+                .pt(px(104.0))
                 .pb(px(18.0));
 
             let mut last_ts: Option<i64> = None;
@@ -3132,55 +3273,75 @@ pub fn render_room_chat_stage(
                 ));
             }
 
-            // Live streaming Bot replies for this room
+            // Live streaming & waking Bot replies for this room
             for streaming in &room_streaming {
                 let sender_status = status_by_id.get(&streaming.bot_id).copied();
                 let accent = sender_status
                     .map(|s| bot_palette(s.bot.avatar.tile_color, theme.dark).accent)
                     .unwrap_or(theme.primary);
-                let md_view = text_view()
-                    .markdown(Some(SharedString::from(streaming.text.clone())))
-                    .options(MarkdownOptions::default())
-                    .selectable(true)
-                    .min_w(px(0.0))
-                    .max_w(relative(1.0))
-                    .text_size(px(13.5))
-                    .text_color(theme.fg);
-                let bubble = view()
-                    .min_w(px(0.0))
-                    .max_w(relative(1.0))
-                    .overflow_hidden()
-                    .px(px(15.0))
-                    .py(px(10.0))
-                    .rounded(px(19.0))
-                    .rounded_bl(px(5.0))
-                    .bg(theme.bot_bubble_bg)
-                    .child(md_view);
+                let is_thinking_placeholder = streaming.text.trim().is_empty();
+                let bubble = if is_thinking_placeholder {
+                    view()
+                        .px(px(15.0))
+                        .py(px(12.0))
+                        .rounded(px(19.0))
+                        .rounded_bl(px(5.0))
+                        .bg(theme.bot_bubble_bg)
+                        .items_center()
+                        .justify_center()
+                        .child(render_typing_dots_canvas(theme.fg_secondary, avatar_clock))
+                } else {
+                    let md_view = text_view()
+                        .markdown(Some(SharedString::from(streaming.text.clone())))
+                        .options(MarkdownOptions::default())
+                        .selectable(true)
+                        .min_w(px(0.0))
+                        .max_w(relative(1.0))
+                        .text_size(px(13.5))
+                        .text_color(theme.fg);
+                    view()
+                        .min_w(px(0.0))
+                        .max_w(relative(1.0))
+                        .overflow_hidden()
+                        .px(px(15.0))
+                        .py(px(10.0))
+                        .rounded(px(19.0))
+                        .rounded_bl(px(5.0))
+                        .bg(theme.bot_bubble_bg)
+                        .child(md_view)
+                };
+
+                let mut sender_header = view().pl(px(4.0)).flex_row().items_center().gap(px(6.0));
+                if let Some(st) = sender_status {
+                    sender_header = sender_header.child(bot_avatar_circle(
+                        &st.bot.avatar,
+                        BotExpressionState::Working,
+                        18.0,
+                        theme.dark,
+                        false,
+                    ));
+                }
+                sender_header = sender_header
+                    .child(
+                        text(streaming.sender_label.clone())
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(accent),
+                    )
+                    .child(
+                        view()
+                            .size(px(5.5))
+                            .rounded_full()
+                            .bg(accent)
+                            .animate_pulse(),
+                    );
+
                 let col = view()
                     .flex_shrink(1.0)
                     .min_w(px(0.0))
                     .max_w(px(620.0))
                     .gap(px(3.0))
-                    .child(
-                        view()
-                            .pl(px(4.0))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                text(streaming.sender_label.clone())
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(accent),
-                            )
-                            .child(
-                                view()
-                                    .size(px(5.5))
-                                    .rounded_full()
-                                    .bg(accent)
-                                    .animate_pulse(),
-                            ),
-                    )
+                    .child(sender_header)
                     .child(bubble);
                 stream = stream.child(
                     view()
@@ -5343,6 +5504,107 @@ mod tests {
         assert!(
             saw_scroll_to_bottom,
             "initial mount with overflowing messages must emit ScrollTo bottom command"
+        );
+    }
+
+    #[test]
+    fn derive_direct_avatar_behavior_maps_conversation_states() {
+        use super::derive_direct_avatar_behavior;
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig, BotRecord,
+            BotReplyStyle, BotStatusSnapshot, SessionToolSettings, WorkspaceId,
+        };
+        use vibex_ui::bot_avatar::{AvatarMood, AvatarMotionState};
+
+        let mut status = BotStatusSnapshot {
+            bot: BotRecord {
+                id: BotId::new(),
+                slug: "bot-helper".into(),
+                name: "Helper".into(),
+                description: "desc".into(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: None,
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::Idle,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+        };
+
+        // Idle default
+        assert_eq!(
+            derive_direct_avatar_behavior(&status, &[], false, false, false, false, false, false),
+            (AvatarMotionState::Idle, AvatarMood::Neutral, None)
+        );
+
+        // User typing -> Eager + downward gaze toward composer
+        let (state, mood, gaze) =
+            derive_direct_avatar_behavior(&status, &[], false, false, false, false, false, true);
+        assert_eq!(state, AvatarMotionState::Idle);
+        assert_eq!(mood, AvatarMood::Eager);
+        assert!(gaze.is_some());
+
+        // Sending / awaiting reply -> Thinking
+        assert_eq!(
+            derive_direct_avatar_behavior(&status, &[], false, true, false, false, false, false),
+            (AvatarMotionState::Thinking, AvatarMood::Neutral, None)
+        );
+
+        // Streaming reply -> Working
+        assert_eq!(
+            derive_direct_avatar_behavior(&status, &[], true, false, false, false, false, false),
+            (AvatarMotionState::Working, AvatarMood::Neutral, None)
+        );
+
+        // Action error / soul drift -> Blocked
+        assert_eq!(
+            derive_direct_avatar_behavior(&status, &[], false, false, false, false, true, false),
+            (AvatarMotionState::Blocked, AvatarMood::Neutral, None)
+        );
+        assert_eq!(
+            derive_direct_avatar_behavior(&status, &[], false, false, false, true, false, false),
+            (AvatarMotionState::Blocked, AvatarMood::Neutral, None)
+        );
+
+        // Waiting state
+        status.expression = BotExpressionState::Waiting;
+        assert_eq!(
+            derive_direct_avatar_behavior(&status, &[], false, false, false, false, false, false),
+            (AvatarMotionState::Waiting, AvatarMood::Neutral, None)
+        );
+
+        // Paused overrides everything
+        status.bot.paused = true;
+        assert_eq!(
+            derive_direct_avatar_behavior(&status, &[], true, true, true, true, true, true),
+            (AvatarMotionState::Paused, AvatarMood::Neutral, None)
         );
     }
 }

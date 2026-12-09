@@ -25,15 +25,16 @@ use vibex_core::BotId;
 
 pub use crate::bridge::{
     BotCreatingSnapshot, BotDocEditorSnapshot, BotDocTarget, BotFilePreviewSnapshot,
-    BotIdleCandidate, BotProjectChoice, BotRoomStreamingReply, BotRoutinePreset, BotSpaceBridge,
-    BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
-    BotWorkspaceFileItem, ThemeRgba,
+    BotIdleCandidate, BotProjectChoice, BotRoomStreamingReply, BotRoutinePreset, BotSidebarGroup,
+    BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette,
+    BotSpaceViewTarget, BotWorkspaceFileItem, ThemeRgba,
 };
 
 use crate::{
     controls::icon_btn,
     inspector::{BotInspectorSignals, render_bot_inspector, render_room_inspector},
     runtime_picker::BotRuntimePickerSignals,
+    sidebar::BotSidebarSignals,
     studio::{
         BotCreateSignals, BotDocEditorSignals, render_create_bot_studio, render_creating_bot_stage,
         render_doc_editor, render_file_preview_modal, render_idle_cleanup_modal,
@@ -68,8 +69,7 @@ fn use_bridge_snapshot() -> (Arc<BotSpaceBridge>, Signal<BotSpaceSnapshot>) {
 #[component]
 pub fn BotSidebarRoot() -> impl IntoElement {
     let (bridge, snapshot) = use_bridge_snapshot();
-    let search_query = signal(String::new());
-    let filter_tab = signal(0usize);
+    let sidebar_signals = BotSidebarSignals::new();
     let avatar_clock = avatar::use_avatar_clock();
     let bridge_render = bridge.clone();
 
@@ -80,8 +80,7 @@ pub fn BotSidebarRoot() -> impl IntoElement {
             &snap,
             theme,
             bridge_render.clone(),
-            search_query,
-            filter_tab,
+            sidebar_signals,
             avatar_clock,
         )
     }))

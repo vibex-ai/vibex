@@ -59,6 +59,10 @@ pub struct BotInspectorSignals {
     pub profile_delegate: Signal<bool>,
     pub carousel: AvatarCarouselSignals,
     pub confirm_delete_bot: Signal<Option<BotId>>,
+    pub tag_draft: Signal<String>,
+    pub tag_synced_value: Signal<String>,
+    pub new_group_open: Signal<bool>,
+    pub new_group_draft: Signal<String>,
     pub room_synced_id: Signal<Option<String>>,
     pub room_title: Signal<String>,
     pub confirm_delete_room: Signal<Option<String>>,
@@ -92,6 +96,10 @@ impl BotInspectorSignals {
             profile_delegate: signal(true),
             carousel: AvatarCarouselSignals::new(),
             confirm_delete_bot: signal(None),
+            tag_draft: signal(String::new()),
+            tag_synced_value: signal(String::new()),
+            new_group_open: signal(false),
+            new_group_draft: signal(String::new()),
             room_synced_id: signal(None),
             room_title: signal(String::new()),
             confirm_delete_room: signal(None),
@@ -121,7 +129,7 @@ impl BotInspectorSignals {
         self.profile_synced_avatar_revision.set(avatar.revision);
     }
 
-    pub fn sync_for_bot(&self, status: &BotStatusSnapshot) {
+    pub fn sync_for_bot(&self, status: &BotStatusSnapshot, current_tag: &str) {
         if self.profile_synced_bot.get().as_ref() != Some(&status.bot.id) {
             self.profile_synced_bot.set(Some(status.bot.id.clone()));
             self.runtime_edit_open.set(false);
@@ -142,8 +150,18 @@ impl BotInspectorSignals {
             self.carousel.reset();
             self.confirm_delete_bot.set(None);
             self.routine_form_open.set(false);
-        } else if self.profile_synced_avatar_revision.get() != status.bot.avatar.revision {
-            self.sync_avatar_fields(&status.bot.avatar);
+            self.tag_draft.set(current_tag.to_string());
+            self.tag_synced_value.set(current_tag.to_string());
+            self.new_group_open.set(false);
+            self.new_group_draft.set(String::new());
+        } else {
+            if self.profile_synced_avatar_revision.get() != status.bot.avatar.revision {
+                self.sync_avatar_fields(&status.bot.avatar);
+            }
+            if self.tag_synced_value.get() != current_tag {
+                self.tag_synced_value.set(current_tag.to_string());
+                self.tag_draft.set(current_tag.to_string());
+            }
         }
     }
 
@@ -222,7 +240,12 @@ pub fn render_bot_inspector(
     inspector_open: Signal<bool>,
     avatar_clock: AvatarLiveClock,
 ) -> impl IntoElement + use<> {
-    sig.sync_for_bot(status);
+    let current_tag = snap
+        .bot_tags
+        .get(&status.bot.id)
+        .map(String::as_str)
+        .unwrap_or("");
+    sig.sync_for_bot(status, current_tag);
 
     let locale = snap.locale;
     let bot = &status.bot;
@@ -289,6 +312,57 @@ pub fn render_bot_inspector(
     let is_pinned = snap.pinned_keys.iter().any(|k| k == &pin_key);
     let b_pin = bridge.clone();
 
+    let mut identity_block = view().w_full().items_center().gap(px(4.0)).child(
+        view()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0))
+            .child(
+                text(bot.name.clone())
+                    .text_size(px(16.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.fg)
+                    .truncate(),
+            )
+            .child(badge_pill(status_label, status_bg, status_fg)),
+    );
+    if !current_tag.trim().is_empty() {
+        identity_block = identity_block.child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded(px(6.0))
+                .bg(theme.surface_subtle)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .child(svg(icons::tag()).size(px(10.5)).text_color(theme.fg_muted))
+                .child(
+                    text(current_tag.trim().to_string())
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg_secondary)
+                        .truncate(),
+                ),
+        );
+    }
+    identity_block = identity_block.child(
+        text(
+            if bot.description.trim().is_empty() {
+                locale.tr("Specialist Bot", "专属 Bot", "專屬 Bot")
+            } else {
+                bot.description.as_str()
+            }
+            .to_string(),
+        )
+        .text_size(px(11.5))
+        .text_color(theme.fg_muted)
+        .truncate(),
+    );
+
     // Contact-Sheet Hero: borderless live avatar + identity + 4-tile action strip + tabs
     let hero = view()
         .w_full()
@@ -347,40 +421,7 @@ pub fn render_bot_inspector(
                     avatar_clock,
                 )),
         )
-        .child(
-            view()
-                .w_full()
-                .items_center()
-                .gap(px(4.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(6.0))
-                        .child(
-                            text(bot.name.clone())
-                                .text_size(px(16.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme.fg)
-                                .truncate(),
-                        )
-                        .child(badge_pill(status_label, status_bg, status_fg)),
-                )
-                .child(
-                    text(
-                        if bot.description.trim().is_empty() {
-                            locale.tr("Specialist Bot", "专属 Bot", "專屬 Bot")
-                        } else {
-                            bot.description.as_str()
-                        }
-                        .to_string(),
-                    )
-                    .text_size(px(11.5))
-                    .text_color(theme.fg_muted)
-                    .truncate(),
-                ),
-        )
+        .child(identity_block)
         .child(
             view()
                 .w_full()
@@ -623,6 +664,269 @@ fn render_bot_details_tab(
                 b_ref_rt.send(BotSpaceCommand::RefreshRuntimeCatalog);
             },
         ));
+    }
+
+    // 0.5. Sidebar Tag & Custom Group card
+    let current_tag = snap.bot_tags.get(&bot.id).map(String::as_str).unwrap_or("");
+    let tag_draft_val = sig.tag_draft.get();
+    let tag_dirty = tag_draft_val.trim() != current_tag.trim();
+    let has_any_tag_text = !current_tag.trim().is_empty() || !tag_draft_val.trim().is_empty();
+    let current_group_id = snap.bot_group_assignments.get(&bot.id).map(String::as_str);
+
+    let b_tag_submit = bridge.clone();
+    let bid_tag_submit = bot.id.clone();
+    let b_tag_save = bridge.clone();
+    let bid_tag_save = bot.id.clone();
+    let b_tag_clear = bridge.clone();
+    let bid_tag_clear = bot.id.clone();
+
+    let mut tag_row = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .h(px(30.0))
+                .px(px(8.0))
+                .rounded(px(9.0))
+                .bg(theme.input_bg)
+                .border_1()
+                .border_color(if tag_dirty { pal.accent } else { theme.border })
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(svg(icons::tag()).size(px(12.0)).text_color(theme.fg_muted))
+                .child(
+                    input()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .value(tag_draft_val.clone())
+                        .placeholder(locale.tr(
+                            "Short tag (e.g. Research, Coding)",
+                            "简短标签（如：调研、代码）",
+                            "簡短標籤（如：調研、程式）",
+                        ))
+                        .text_size(px(12.0))
+                        .text_color(theme.fg)
+                        .placeholder_color(theme.fg_muted)
+                        .selection_color(with_alpha(pal.accent, 0.25))
+                        .on_change(move |v: &str| sig.tag_draft.set(v.to_string()))
+                        .on_submit(move |v: &str| {
+                            let trimmed = v.trim().to_string();
+                            sig.tag_synced_value.set(trimmed.clone());
+                            sig.tag_draft.set(trimmed.clone());
+                            b_tag_submit.send(BotSpaceCommand::SetBotTag {
+                                bot_id: bid_tag_submit.clone(),
+                                tag: (!trimmed.is_empty()).then_some(trimmed),
+                            });
+                        }),
+                ),
+        );
+
+    if tag_dirty {
+        let save_val = tag_draft_val.trim().to_string();
+        tag_row = tag_row.child(icon_btn(
+            icons::check(),
+            28.0,
+            13.0,
+            pal.accent,
+            pal.soft_tint,
+            None,
+            move || {
+                sig.tag_synced_value.set(save_val.clone());
+                sig.tag_draft.set(save_val.clone());
+                b_tag_save.send(BotSpaceCommand::SetBotTag {
+                    bot_id: bid_tag_save.clone(),
+                    tag: (!save_val.is_empty()).then_some(save_val.clone()),
+                });
+            },
+        ));
+    }
+    if has_any_tag_text {
+        tag_row = tag_row.child(icon_btn(
+            icons::x_mark(),
+            28.0,
+            12.0,
+            theme.fg_muted,
+            theme.surface_hover,
+            None,
+            move || {
+                sig.tag_synced_value.set(String::new());
+                sig.tag_draft.set(String::new());
+                b_tag_clear.send(BotSpaceCommand::SetBotTag {
+                    bot_id: bid_tag_clear.clone(),
+                    tag: None,
+                });
+            },
+        ));
+    }
+
+    let mut group_pills = view().w_full().flex_row().flex_wrap().gap(px(5.0));
+    {
+        let b_ungroup = bridge.clone();
+        let bid_ungroup = bot.id.clone();
+        group_pills = group_pills.child(choice_pill(
+            locale.tr("Ungrouped", "未分组", "未分組"),
+            current_group_id.is_none(),
+            pal.accent,
+            pal.soft_tint,
+            theme,
+            move || {
+                b_ungroup.send(BotSpaceCommand::AssignBotGroup {
+                    bot_id: bid_ungroup.clone(),
+                    group_id: None,
+                });
+            },
+        ));
+    }
+    for group in &snap.custom_groups {
+        let selected = current_group_id == Some(group.id.as_str());
+        let b_assign = bridge.clone();
+        let bid_assign = bot.id.clone();
+        let gid = group.id.clone();
+        group_pills = group_pills.child(choice_pill(
+            &group.name,
+            selected,
+            pal.accent,
+            pal.soft_tint,
+            theme,
+            move || {
+                b_assign.send(BotSpaceCommand::AssignBotGroup {
+                    bot_id: bid_assign.clone(),
+                    group_id: Some(gid.clone()),
+                });
+            },
+        ));
+    }
+
+    let new_grp_open = sig.new_group_open.get();
+    let mut organization_card = card_box(theme)
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(section_header(
+                    locale.tr("Tag & Group", "标签与分组", "標籤與分組"),
+                    theme,
+                ))
+                .child(pill_button(
+                    if new_grp_open {
+                        locale.tr("Cancel", "取消", "取消")
+                    } else {
+                        locale.tr("New group", "新建分组", "新建分組")
+                    },
+                    if new_grp_open {
+                        None
+                    } else {
+                        Some(icons::folder_plus())
+                    },
+                    theme.surface_subtle,
+                    theme.surface_hover,
+                    if new_grp_open {
+                        theme.fg_muted
+                    } else {
+                        pal.accent
+                    },
+                    None,
+                    move || {
+                        let next = !sig.new_group_open.get();
+                        sig.new_group_open.set(next);
+                        if !next {
+                            sig.new_group_draft.set(String::new());
+                        }
+                    },
+                )),
+        )
+        .child(tag_row)
+        .child(
+            view()
+                .w_full()
+                .gap(px(5.0))
+                .child(
+                    text(locale.tr("Sidebar group", "侧边栏分组", "側邊欄分組"))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg_muted),
+                )
+                .child(group_pills),
+        );
+
+    if new_grp_open {
+        let draft_grp = sig.new_group_draft.get();
+        let can_create_grp = !draft_grp.trim().is_empty();
+        let b_create_sub = bridge.clone();
+        let b_create_btn = bridge.clone();
+        let draft_for_btn = draft_grp.clone();
+        organization_card = organization_card.child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(theme.input_bg)
+                        .border_1()
+                        .border_color(pal.accent)
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            input()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .value(draft_grp)
+                                .placeholder(locale.tr(
+                                    "Group name (e.g. Productivity)",
+                                    "分组名称（如：生产力）",
+                                    "分組名稱（如：生產力）",
+                                ))
+                                .text_size(px(11.5))
+                                .text_color(theme.fg)
+                                .placeholder_color(theme.fg_muted)
+                                .on_change(move |v: &str| sig.new_group_draft.set(v.to_string()))
+                                .on_submit(move |v: &str| {
+                                    let trimmed = v.trim().to_string();
+                                    if !trimmed.is_empty() {
+                                        b_create_sub.send(BotSpaceCommand::CreateBotGroup {
+                                            name: trimmed,
+                                        });
+                                        sig.new_group_draft.set(String::new());
+                                        sig.new_group_open.set(false);
+                                    }
+                                }),
+                        ),
+                )
+                .child(icon_btn(
+                    icons::check(),
+                    26.0,
+                    12.5,
+                    if can_create_grp {
+                        pal.accent
+                    } else {
+                        theme.fg_muted
+                    },
+                    pal.soft_tint,
+                    None,
+                    move || {
+                        let trimmed = draft_for_btn.trim().to_string();
+                        if !trimmed.is_empty() {
+                            b_create_btn.send(BotSpaceCommand::CreateBotGroup { name: trimmed });
+                            sig.new_group_draft.set(String::new());
+                            sig.new_group_open.set(false);
+                        }
+                    },
+                )),
+        );
     }
 
     // 1. Routines card
@@ -1320,6 +1624,7 @@ fn render_bot_details_tab(
         .p(px(14.0))
         .gap(px(10.0))
         .child(runtime_card)
+        .child(organization_card)
         .child(routines_card)
         .child(look_around_card)
         .child(profile_card)

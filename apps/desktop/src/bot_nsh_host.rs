@@ -6,7 +6,7 @@
 //! updates stream to both roots and typed [`BotSpaceCommand`] actions dispatch
 //! back into [`VibexWorkbench`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -19,9 +19,9 @@ use gpui_component::ActiveTheme as _;
 use vibex_bot::redact_secrets;
 use vibex_bot_ui::{
     BotDocEditorSnapshot, BotDocTarget, BotFilePreviewSnapshot, BotIdleCandidate, BotMainRoot,
-    BotProjectChoice, BotRoomStreamingReply, BotRoutinePreset, BotSidebarRoot, BotSpaceBridge,
-    BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
-    BotWorkspaceFileItem, ThemeRgba,
+    BotProjectChoice, BotRoomStreamingReply, BotRoutinePreset, BotSidebarGroup, BotSidebarRoot,
+    BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette,
+    BotSpaceViewTarget, BotWorkspaceFileItem, ThemeRgba,
 };
 use vibex_core::{
     AgentSessionRuntimeSelectionState, BotAvatar, BotAvatarKind, BotExecutionPolicy,
@@ -344,8 +344,32 @@ impl VibexWorkbench {
                 .filter(|b| b.archived_at_ms.is_none())
                 .all(|b| b.paused);
 
-        let mut pinned_keys: Vec<String> = self.bot_shell.pinned_keys.iter().cloned().collect();
-        pinned_keys.sort();
+        let pinned_keys = self.ui_state.bot_sidebar.pinned_keys.clone();
+        let custom_groups: Vec<BotSidebarGroup> = self
+            .ui_state
+            .bot_sidebar
+            .groups
+            .iter()
+            .map(|g| BotSidebarGroup {
+                id: g.id.clone(),
+                name: g.name.clone(),
+                collapsed: g.collapsed,
+            })
+            .collect();
+        let bot_group_assignments: HashMap<BotId, String> = self
+            .ui_state
+            .bot_sidebar
+            .bot_group_assignments
+            .iter()
+            .filter_map(|(bid, gid)| BotId::parse(bid).ok().map(|id| (id, gid.clone())))
+            .collect();
+        let bot_tags: HashMap<BotId, String> = self
+            .ui_state
+            .bot_sidebar
+            .bot_tags
+            .iter()
+            .filter_map(|(bid, tag)| BotId::parse(bid).ok().map(|id| (id, tag.clone())))
+            .collect();
 
         let (target, doc_editor) = match self.bot_shell.nsh_subview.as_ref() {
             Some(BotNshSubView::CreateBot) => (BotSpaceViewTarget::CreateBot, None),
@@ -474,6 +498,9 @@ impl VibexWorkbench {
             statuses,
             rooms: self.bot_shell.bot_rooms.clone(),
             pinned_keys,
+            custom_groups,
+            bot_group_assignments,
+            bot_tags,
             bot_previews: self.bot_shell.bot_previews.clone(),
             room_previews: self.bot_shell.room_previews.clone(),
             room_unread_counts: self.bot_shell.unread_room_counts.clone(),
@@ -549,6 +576,24 @@ impl VibexWorkbench {
             }
             BotSpaceCommand::TogglePin(key) => {
                 self.toggle_bot_space_pin(key, cx);
+            }
+            BotSpaceCommand::CreateBotGroup { name } => {
+                self.create_bot_sidebar_group(name, cx);
+            }
+            BotSpaceCommand::RenameBotGroup { group_id, name } => {
+                self.rename_bot_sidebar_group(group_id, name, cx);
+            }
+            BotSpaceCommand::DeleteBotGroup { group_id } => {
+                self.delete_bot_sidebar_group(group_id, cx);
+            }
+            BotSpaceCommand::ToggleBotGroupCollapsed { group_id } => {
+                self.toggle_bot_sidebar_group_collapsed(group_id, cx);
+            }
+            BotSpaceCommand::AssignBotGroup { bot_id, group_id } => {
+                self.assign_bot_sidebar_group(bot_id, group_id, cx);
+            }
+            BotSpaceCommand::SetBotTag { bot_id, tag } => {
+                self.set_bot_sidebar_tag(bot_id, tag, cx);
             }
             BotSpaceCommand::OpenWorkerSession(session_id) => {
                 self.bot_shell.nsh_subview = None;

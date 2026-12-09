@@ -3845,9 +3845,13 @@ impl BotService {
 
         let outcome = route_bot_room_message(&room, &members, &text, &peer_requested_bot_ids);
 
-        {
+        let recent_history = {
             let conn = self.open()?;
-            if let Some(primary) = outcome.target_bot_ids.first() {
+            let recent = BotRoomMessageRepository::list_by_room(&conn, &room.id, Some(10))
+                .unwrap_or_default();
+            if (outcome.target_bot_ids.len() == 1 || room.last_addressed_bot_id.is_none())
+                && let Some(primary) = outcome.target_bot_ids.first()
+            {
                 let _ = BotRoomRepository::update_last_addressed(&conn, &room.id, Some(primary));
             }
             let user_msg = BotRoomMessage {
@@ -3865,7 +3869,8 @@ impl BotService {
                 created_at_ms: unix_timestamp_ms(),
             };
             let _ = BotRoomMessageRepository::insert(&conn, &user_msg);
-        }
+            recent
+        };
 
         let member_names = members
             .iter()
@@ -3873,125 +3878,177 @@ impl BotService {
             .collect::<Vec<_>>()
             .join(", ");
 
-        // Dispatch best-effort ONLY to routed non-deduped target Bots using an
-        // isolated per-(bot, room) thread session so group chat messages never
-        // leak into a Bot's 1:1 home DM session, and stream replies back live.
+        let recent_transcript = if recent_history.is_empty() {
+            String::new()
+        } else {
+            let lines = recent_history
+                .iter()
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|m| {
+                    let snippet = m.text.trim();
+                    let truncated = if snippet.chars().count() > 220 {
+                        let head: String = snippet.chars().take(220).collect();
+                        format!("{head}…")
+                    } else {
+                        snippet.to_string()
+                    };
+                    format!("- {}: {}", m.sender_label, truncated.replace('\n', " "))
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("\n[Recent room messages]\n{lines}")
+        };
+
+        // Dispatch best-effort concurrently to all routed non-deduped target Bots
+        // using an isolated per-(bot, room) thread session so group chat messages
+        // never leak into a Bot's 1:1 home DM session, and stream replies back live.
         let room_external_ref = format!("bot_room:{}", room.id);
-        for target_bot_id in &outcome.target_bot_ids {
-            let Ok(target_bot) = self.get_bot(target_bot_id) else {
-                continue;
-            };
-            if target_bot.paused || target_bot.archived_at_ms.is_some() {
-                continue;
-            }
-            let existing_room_session = self
-                .open()
-                .ok()
-                .and_then(|conn| {
-                    BotSessionRepository::find_by_kind_and_external_ref(
-                        &conn,
-                        target_bot_id,
-                        BotSessionKind::Thread,
-                        &room_external_ref,
-                    )
+        let dispatch_futures = outcome.target_bot_ids.iter().map(|target_bot_id| {
+            let room_id_ref = room.id.clone();
+            let room_title_ref = room.title.clone();
+            let member_names_ref = member_names.clone();
+            let recent_transcript_ref = recent_transcript.clone();
+            let text_ref = text.clone();
+            let room_external_ref_clone = room_external_ref.clone();
+            let target_bot_id_owned = target_bot_id.clone();
+            let sender_label_owned = sender_label.to_string();
+            async move {
+                let Ok(target_bot) = self.get_bot(&target_bot_id_owned) else {
+                    return;
+                };
+                if target_bot.paused || target_bot.archived_at_ms.is_some() {
+                    return;
+                }
+                let existing_room_session = self
+                    .open()
                     .ok()
-                    .flatten()
-                })
-                .map(|link| link.session_id);
-            let target_session_id = match existing_room_session {
-                Some(id) if self.manager.get_session(&id).await.is_ok() => id,
-                _ => match self
-                    .create_bot_thread(
-                        target_bot_id,
-                        BotSessionKind::Thread,
-                        Some(format!("{} · {}", target_bot.name, room.title)),
-                        Some(room_external_ref.clone()),
-                    )
-                    .await
-                {
-                    Ok(session) => session.id,
-                    Err(_) => continue,
-                },
-            };
-            let seq_before = self
-                .open()
-                .ok()
-                .and_then(|conn| {
-                    TimelineRepository::fetch_before(&conn, &target_session_id, None, 1)
-                        .ok()
-                        .and_then(|page| page.items.last().map(|item| item.sequence))
-                })
-                .unwrap_or(0);
-
-            // Subscribe before dispatching so early streaming chunks are never missed.
-            let mut timeline_rx = self.manager.subscribe();
-            let mut session_rx = self.manager.subscribe_session_updates();
-
-            let room_text = format!(
-                "[Group Chat: {} · Members: {}]\n{}",
-                room.title, member_names, text
-            );
-            let dispatch_result = self
-                .send_bot_message(
-                    target_bot_id,
-                    Some(target_session_id.clone()),
-                    room_text,
-                    Vec::new(),
-                    sender_label,
-                    "bot_room",
-                    BotInputAuthority::Owner,
-                )
-                .await;
-
-            if let Ok(items) = dispatch_result {
-                let immediate_reply = items.iter().rev().find_map(|item| match &item.payload {
-                    TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
-                        Some(msg.text.clone())
-                    }
-                    _ => None,
-                });
-                if let Some(reply_text) = immediate_reply {
-                    if let Ok(conn) = self.open() {
-                        let _ = BotRoomMessageRepository::insert(
+                    .and_then(|conn| {
+                        BotSessionRepository::find_by_kind_and_external_ref(
                             &conn,
-                            &BotRoomMessage {
-                                id: format!("rmsg-{}", BotWaitId::new().as_str()),
-                                room_id: room.id.clone(),
-                                sender_kind: BotRoomSenderKind::Bot,
-                                sender_bot_id: Some(target_bot.id.clone()),
-                                sender_label: target_bot.name.clone(),
-                                text: reply_text,
-                                routed_bot_ids: Vec::new(),
-                                created_at_ms: unix_timestamp_ms(),
-                            },
-                        );
-                    }
-                    self.emit(BotEvent::RoomReplyCompleted {
-                        room_id: room.id.clone(),
-                        bot_id: target_bot.id.clone(),
-                    });
-                    self.emit(BotEvent::BotUpdated {
-                        bot: target_bot.clone(),
-                    });
-                } else {
-                    // Stream assistant deltas live into the room and persist once the turn settles.
-                    let db_path = self.db_path.clone();
-                    let events = self.events.clone();
-                    let room_id_owned = room.id.clone();
-                    let target_bot_clone = target_bot.clone();
-                    tokio::spawn(async move {
-                        let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
-                        let mut streamed_text = String::new();
-                        let mut saw_final_answer_phase = false;
-                        let mut captured_final: Option<String> = None;
-                        let mut timeline_open = true;
-                        let mut session_open = true;
-                        loop {
-                            if !timeline_open && !session_open {
-                                break;
+                            &target_bot_id_owned,
+                            BotSessionKind::Thread,
+                            &room_external_ref_clone,
+                        )
+                        .ok()
+                        .flatten()
+                    })
+                    .map(|link| link.session_id);
+                let target_session_id = match existing_room_session {
+                    Some(id) if self.manager.get_session(&id).await.is_ok() => id,
+                    _ => match self
+                        .create_bot_thread(
+                            &target_bot_id_owned,
+                            BotSessionKind::Thread,
+                            Some(format!("{} · {}", target_bot.name, room_title_ref)),
+                            Some(room_external_ref_clone),
+                        )
+                        .await
+                    {
+                        Ok(session) => session.id,
+                        Err(_) => return,
+                    },
+                };
+                let seq_before = self
+                    .open()
+                    .ok()
+                    .and_then(|conn| {
+                        TimelineRepository::fetch_before(&conn, &target_session_id, None, 1)
+                            .ok()
+                            .and_then(|page| page.items.last().map(|item| item.sequence))
+                    })
+                    .unwrap_or(0);
+
+                // Signal immediately that this Bot is waking up and composing a reply.
+                self.emit(BotEvent::RoomReplyStreaming {
+                    room_id: room_id_ref.clone(),
+                    bot_id: target_bot.id.clone(),
+                    sender_label: target_bot.name.clone(),
+                    text: String::new(),
+                });
+
+                // Subscribe before dispatching so early streaming chunks are never missed.
+                let mut timeline_rx = self.manager.subscribe();
+                let mut session_rx = self.manager.subscribe_session_updates();
+
+                let room_text = format!(
+                    "[Group Chat: {} · You are: @{} · Members: {}]{}\n[New message from {}]\n{}",
+                    room_title_ref,
+                    target_bot.name,
+                    member_names_ref,
+                    recent_transcript_ref,
+                    if sender_label_owned.trim().is_empty() {
+                        "User"
+                    } else {
+                        sender_label_owned.as_str()
+                    },
+                    text_ref
+                );
+                let dispatch_result = self
+                    .send_bot_message(
+                        &target_bot_id_owned,
+                        Some(target_session_id.clone()),
+                        room_text,
+                        Vec::new(),
+                        &sender_label_owned,
+                        "bot_room",
+                        BotInputAuthority::Owner,
+                    )
+                    .await;
+
+                match dispatch_result {
+                    Ok(items) => {
+                        let immediate_reply = items.iter().rev().find_map(|item| match &item.payload {
+                            TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
+                                Some(msg.text.clone())
                             }
-                            let settled = tokio::select! {
-                                res = tokio::time::timeout_at(deadline, timeline_rx.recv()), if timeline_open => {
+                            _ => None,
+                        });
+                        if let Some(reply_text) = immediate_reply {
+                            if let Ok(conn) = self.open() {
+                                let _ = BotRoomMessageRepository::insert(
+                                    &conn,
+                                    &BotRoomMessage {
+                                        id: format!("rmsg-{}", BotWaitId::new().as_str()),
+                                        room_id: room_id_ref.clone(),
+                                        sender_kind: BotRoomSenderKind::Bot,
+                                        sender_bot_id: Some(target_bot.id.clone()),
+                                        sender_label: target_bot.name.clone(),
+                                        text: reply_text,
+                                        routed_bot_ids: Vec::new(),
+                                        created_at_ms: unix_timestamp_ms(),
+                                    },
+                                );
+                            }
+                            self.emit(BotEvent::RoomReplyCompleted {
+                                room_id: room_id_ref.clone(),
+                                bot_id: target_bot.id.clone(),
+                            });
+                            self.emit(BotEvent::BotUpdated {
+                                bot: target_bot.clone(),
+                            });
+                        } else {
+                            // Stream assistant deltas live into the room and persist once the turn settles.
+                            let db_path = self.db_path.clone();
+                            let events = self.events.clone();
+                            let room_id_owned = room_id_ref.clone();
+                            let target_bot_clone = target_bot.clone();
+                            tokio::spawn(async move {
+                                let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+                                let mut streamed_text = String::new();
+                                let mut saw_final_answer_phase = false;
+                                let mut captured_final: Option<String> = None;
+                                let mut timeline_open = true;
+                                let mut session_open = true;
+                                loop {
+                                    if !timeline_open && !session_open {
+                                        break;
+                                    }
+                                    let settled = tokio::select! {
+                                        res = tokio::time::timeout_at(deadline, timeline_rx.recv()), if timeline_open => {
                                     match res {
                                         Ok(Ok(live)) if live.session_id == target_session_id && live.sequence > seq_before => {
                                             match &live.item.payload {
@@ -4112,9 +4169,18 @@ impl BotService {
                             }
                         }
                     });
+                        }
+                    }
+                    Err(_) => {
+                        self.emit(BotEvent::RoomReplyCompleted {
+                            room_id: room_id_ref.clone(),
+                            bot_id: target_bot.id.clone(),
+                        });
+                    }
                 }
             }
-        }
+        });
+        futures_util::future::join_all(dispatch_futures).await;
 
         Ok(outcome)
     }
@@ -5128,9 +5194,12 @@ mod tests {
                 vec![reviewer.id.clone()],
             )
             .await
-            .expect("everyone funnel route");
-        assert_eq!(everyone_route.target_bot_ids, vec![lead.id.clone()]);
-        assert!(everyone_route.used_everyone_funnel);
+            .expect("everyone broadcast route");
+        assert_eq!(
+            everyone_route.target_bot_ids,
+            vec![lead.id.clone(), reviewer.id.clone()]
+        );
+        assert!(!everyone_route.used_everyone_funnel);
 
         // 5. Cross-session DREAM distillation over 2 human sessions + 1 RoutineRun
         {

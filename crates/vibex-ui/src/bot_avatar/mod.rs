@@ -24,7 +24,7 @@ pub use path::{
 };
 pub use render::{
     AvatarFrame, AvatarRenderPalette, AvatarRgba, ProjectedEye, ProjectedRibbon, ProjectedSlice,
-    SliceRadialGradient, project_frame, render_frame_svg,
+    SliceRadialGradient, project_frame, render_frame_svg, render_frame_svg_with_outline,
 };
 pub use spec::{
     AVATAR_VIEWBOX_SIZE, BASE_EYE_RADIUS, BotSilhouetteBodyJson, BotSilhouetteJson,
@@ -115,6 +115,49 @@ pub fn render_bot_avatar_svg(
     let palette = AvatarRenderPalette::from_bot_color(avatar.tile_color, dark);
     let frame = project_frame(&volume, &pose, palette);
     render_frame_svg(&frame, size_px, false)
+}
+
+/// Renders a crisp static standalone SVG with a shape-hugging outer cutout
+/// stroke (`outline_hex`) so overlapping avatars in a stacked group cluster
+/// separate cleanly against any background surface.
+pub fn render_bot_avatar_svg_outlined(
+    avatar: &BotAvatar,
+    expression: BotExpressionState,
+    dark: bool,
+    size_px: u32,
+    outline_hex: &str,
+    outline_width: f32,
+) -> String {
+    if let BotAvatarKind::Emoji { emoji } = &avatar.kind {
+        let palette = AvatarRenderPalette::from_bot_color(avatar.tile_color, dark);
+        let size = size_px.max(16);
+        let escaped = escape_xml_text(emoji);
+        let pad = (outline_width * 0.75).clamp(4.0, 18.0);
+        let span = 100.0 + pad * 2.0;
+        return format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{size}\" height=\"{size}\" viewBox=\"{:.1} {:.1} {:.1} {:.1}\" fill=\"none\">\
+             <circle cx=\"50\" cy=\"50\" r=\"48\" fill=\"{outline_hex}\" stroke=\"{outline_hex}\" stroke-width=\"{:.1}\"/>\
+             <circle cx=\"50\" cy=\"50\" r=\"48\" fill=\"{}\" stroke=\"{}\" stroke-opacity=\"{:.2}\" stroke-width=\"1.8\"/>\
+             <text x=\"50\" y=\"52\" text-anchor=\"middle\" dominant-baseline=\"central\" font-size=\"44\">{escaped}</text>\
+             </svg>",
+            -pad,
+            -pad,
+            span,
+            span,
+            outline_width,
+            palette.badge_bg.to_hex(),
+            palette.badge_border.to_hex(),
+            palette.badge_border.a,
+        );
+    }
+
+    let spec = resolve_bot_silhouette(avatar);
+    let volume = get_or_build_volume(&spec, DEFAULT_AVATAR_DEPTH);
+    let state = AvatarMotionState::from(expression);
+    let pose = compute_static_pose(state, AvatarMood::Neutral, None);
+    let palette = AvatarRenderPalette::from_bot_color(avatar.tile_color, dark);
+    let frame = project_frame(&volume, &pose, palette);
+    render_frame_svg_with_outline(&frame, size_px, false, Some(outline_hex), outline_width)
 }
 
 fn escape_xml_text(s: &str) -> String {

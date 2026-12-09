@@ -67,7 +67,6 @@ pub(super) struct BotShellState {
     /// (`true`) or the `Projects` tab (`false`).
     pub bot_mode: bool,
     pub space_target: Option<BotSpaceTarget>,
-    pub pinned_keys: HashSet<String>,
     /// Last non-Bot Projects session remembered before entering `Bots` mode so
     /// switching back to `Projects` never lands on a Bot home session.
     pub last_non_bot_session_id: Option<VibexSessionId>,
@@ -1250,9 +1249,138 @@ impl VibexWorkbench {
     }
 
     pub(super) fn toggle_bot_space_pin(&mut self, key: String, cx: &mut Context<Self>) {
-        if !self.bot_shell.pinned_keys.remove(&key) {
-            self.bot_shell.pinned_keys.insert(key);
+        let pins = &mut self.ui_state.bot_sidebar.pinned_keys;
+        if let Some(pos) = pins.iter().position(|k| k == &key) {
+            pins.remove(pos);
+        } else {
+            pins.push(key);
         }
+        self.ui_state.bot_sidebar.normalize();
+        self.queue_ui_state();
+        cx.notify();
+    }
+
+    pub(super) fn create_bot_sidebar_group(&mut self, name: String, cx: &mut Context<Self>) {
+        let trimmed: String = name.trim().chars().take(48).collect();
+        if trimmed.is_empty() {
+            return;
+        }
+        let id = format!("grp-{}", uuid::Uuid::new_v4().simple());
+        self.ui_state
+            .bot_sidebar
+            .groups
+            .push(vibex_desktop_model::BotCustomGroupState {
+                id,
+                name: trimmed,
+                collapsed: false,
+            });
+        self.ui_state.bot_sidebar.normalize();
+        self.queue_ui_state();
+        cx.notify();
+    }
+
+    pub(super) fn rename_bot_sidebar_group(
+        &mut self,
+        group_id: String,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed: String = name.trim().chars().take(48).collect();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(group) = self
+            .ui_state
+            .bot_sidebar
+            .groups
+            .iter_mut()
+            .find(|g| g.id == group_id)
+        {
+            group.name = trimmed;
+            self.ui_state.bot_sidebar.normalize();
+            self.queue_ui_state();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn delete_bot_sidebar_group(&mut self, group_id: String, cx: &mut Context<Self>) {
+        let before = self.ui_state.bot_sidebar.groups.len();
+        self.ui_state
+            .bot_sidebar
+            .groups
+            .retain(|g| g.id != group_id);
+        if self.ui_state.bot_sidebar.groups.len() != before {
+            self.ui_state
+                .bot_sidebar
+                .bot_group_assignments
+                .retain(|_, assigned| assigned != &group_id);
+            self.ui_state.bot_sidebar.normalize();
+            self.queue_ui_state();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_bot_sidebar_group_collapsed(
+        &mut self,
+        group_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(group) = self
+            .ui_state
+            .bot_sidebar
+            .groups
+            .iter_mut()
+            .find(|g| g.id == group_id)
+        {
+            group.collapsed = !group.collapsed;
+            self.queue_ui_state();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn assign_bot_sidebar_group(
+        &mut self,
+        bot_id: BotId,
+        group_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = bot_id.as_str().to_string();
+        match group_id {
+            Some(gid) if self.ui_state.bot_sidebar.groups.iter().any(|g| g.id == gid) => {
+                self.ui_state
+                    .bot_sidebar
+                    .bot_group_assignments
+                    .insert(key, gid);
+            }
+            _ => {
+                self.ui_state.bot_sidebar.bot_group_assignments.remove(&key);
+            }
+        }
+        self.ui_state.bot_sidebar.normalize();
+        self.queue_ui_state();
+        cx.notify();
+    }
+
+    pub(super) fn set_bot_sidebar_tag(
+        &mut self,
+        bot_id: BotId,
+        tag: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = bot_id.as_str().to_string();
+        let clean = tag
+            .map(|t| t.trim().chars().take(24).collect::<String>())
+            .filter(|t| !t.is_empty());
+        match clean {
+            Some(value) => {
+                self.ui_state.bot_sidebar.bot_tags.insert(key, value);
+            }
+            None => {
+                self.ui_state.bot_sidebar.bot_tags.remove(&key);
+            }
+        }
+        self.ui_state.bot_sidebar.normalize();
+        self.queue_ui_state();
         cx.notify();
     }
 
