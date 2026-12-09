@@ -369,7 +369,7 @@ fn render_top_fade_glass(theme: SpaceTheme, inspector_open: Signal<bool>) -> imp
         .top(px(0.0))
         .left(px(0.0))
         .right(px(0.0))
-        .h(px(136.0))
+        .h(px(128.0))
         .z_index(1)
         .pointer_events(PointerEvents::None)
         .opacity(move || {
@@ -382,21 +382,22 @@ fn render_top_fade_glass(theme: SpaceTheme, inspector_open: Signal<bool>) -> imp
         .transition_all()
         .duration(180.0)
         .ease_out()
-        // Long, gentle tail so the lower edge melts invisibly into the canvas.
+        // Long, gentle ease-out tail so the lower edge melts invisibly into the canvas.
+        // Note: `nsh_core::geometry::percentage(v)` takes a 0.0..=1.0 fraction (0.5 == 50%).
         .child(
             view()
                 .absolute()
                 .top(px(0.0))
                 .left(px(0.0))
                 .right(px(0.0))
-                .h(px(136.0))
+                .h(px(128.0))
                 .bg_linear_to_b()
-                .gradient_from(with_alpha(theme.canvas_bg, 0.80))
+                .gradient_from(with_alpha(theme.canvas_bg, 0.88))
                 .gradient_from_position(percentage(0.0))
-                .gradient_via(with_alpha(theme.canvas_bg, 0.28))
-                .gradient_via_position(percentage(52.0))
+                .gradient_via(with_alpha(theme.canvas_bg, 0.24))
+                .gradient_via_position(percentage(0.50))
                 .gradient_to(with_alpha(theme.canvas_bg, 0.0))
-                .gradient_to_position(percentage(100.0))
+                .gradient_to_position(percentage(1.0))
                 .pointer_events(PointerEvents::None),
         )
         // Upper densification band so messages fade all the way out at y = 0.
@@ -406,14 +407,14 @@ fn render_top_fade_glass(theme: SpaceTheme, inspector_open: Signal<bool>) -> imp
                 .top(px(0.0))
                 .left(px(0.0))
                 .right(px(0.0))
-                .h(px(74.0))
+                .h(px(84.0))
                 .bg_linear_to_b()
-                .gradient_from(with_alpha(theme.canvas_bg, 0.96))
+                .gradient_from(with_alpha(theme.canvas_bg, 0.92))
                 .gradient_from_position(percentage(0.0))
-                .gradient_via(with_alpha(theme.canvas_bg, 0.42))
-                .gradient_via_position(percentage(46.0))
+                .gradient_via(with_alpha(theme.canvas_bg, 0.26))
+                .gradient_via_position(percentage(0.45))
                 .gradient_to(with_alpha(theme.canvas_bg, 0.0))
-                .gradient_to_position(percentage(100.0))
+                .gradient_to_position(percentage(1.0))
                 .pointer_events(PointerEvents::None),
         )
 }
@@ -3882,5 +3883,104 @@ mod tests {
             reactions.get(user.id.as_str()).map(String::as_str),
             Some("✅")
         );
+    }
+
+    #[test]
+    fn top_fade_glass_gradients_resolve_smoothly_within_unit_range() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            AttributedText, Core, MountItem, Points, Size, TextEngine, TextLayout,
+            element::{IntoElement, Root, component},
+            prelude::*,
+        };
+
+        use crate::{bridge::BotSpaceSnapshot, theme::SpaceTheme};
+
+        #[derive(Default)]
+        struct NoopTextEngine;
+
+        impl TextEngine for NoopTextEngine {
+            type Prepared = ();
+            fn prepare(&self, _: &AttributedText) {}
+            fn measure(&self, _: &(), _: Option<Points>) -> Size<Points> {
+                Size::default()
+            }
+            fn layout(&self, _: &(), _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        #[component]
+        fn TopFadeRoot() -> impl IntoElement {
+            let theme = SpaceTheme::from_snapshot(&BotSpaceSnapshot::default());
+            let inspector_open = signal(false);
+            view()
+                .relative()
+                .size_full()
+                .child(super::render_top_fade_glass(theme, inspector_open))
+        }
+
+        let mut core = Core::new(
+            NoopTextEngine,
+            Size {
+                width: Points(400.0),
+                height: Points(400.0),
+            },
+        );
+        core.mount_root(&Root::new::<TopFadeRoot>(|| ()));
+        let batch = core.commit().expect("top fade commit");
+
+        let mut gradient_stops = Vec::new();
+        for item in batch.items {
+            if let MountItem::ViewStyle { style, .. } = item
+                && let Some(effects) = style.effects.as_ref()
+            {
+                for grad in effects.background_images.iter() {
+                    let resolved = grad.resolved_stops(Size {
+                        width: Points(400.0),
+                        height: Points(128.0),
+                    });
+                    gradient_stops.push(resolved);
+                }
+            }
+        }
+
+        assert_eq!(
+            gradient_stops.len(),
+            2,
+            "expected two overlapping ease-out fade layers"
+        );
+        for stops in gradient_stops {
+            assert!(
+                stops.len() >= 3,
+                "each fade layer should have at least 3 stops: {stops:?}"
+            );
+            let first = stops.first().unwrap();
+            let last = stops.last().unwrap();
+            assert!((first.1.0 - 0.0).abs() < 1e-4, "first stop must be at 0.0");
+            assert!(
+                (last.1.0 - 1.0).abs() < 1e-4,
+                "last stop must be at 1.0 (not 100.0), got {}",
+                last.1.0
+            );
+            assert_eq!(
+                last.0.0 & 0xFF,
+                0,
+                "bottom edge stop must fade completely to alpha 0"
+            );
+            for pair in stops.windows(2) {
+                assert!(
+                    pair[0].1.0 >= 0.0 && pair[1].1.0 <= 1.0 && pair[0].1.0 <= pair[1].1.0,
+                    "stops must be monotonic within [0.0, 1.0]: {stops:?}"
+                );
+                let a0 = pair[0].0.0 & 0xFF;
+                let a1 = pair[1].0.0 & 0xFF;
+                assert!(
+                    a0 >= a1,
+                    "alpha must monotonically decrease downward: {stops:?}"
+                );
+            }
+        }
     }
 }
