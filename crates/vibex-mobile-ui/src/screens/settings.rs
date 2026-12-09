@@ -3519,7 +3519,7 @@ fn about_page(host: SettingsHost) -> impl IntoElement {
             nav_row(
                 copy::text("Release notes", "发布说明", "發佈說明"),
                 icon(include_str!("../../assets/icons/history.svg")),
-                || open_url("https://github.com/peatboy/vibex/releases"),
+                || open_url("https://github.com/vibex-ai/vibex/releases"),
             )
             .into_element(),
         ]))
@@ -3528,7 +3528,7 @@ fn about_page(host: SettingsHost) -> impl IntoElement {
             nav_row(
                 copy::text("Source code", "源代码", "原始碼"),
                 icon(include_str!("../../assets/icons/file-text.svg")),
-                || open_url("https://github.com/peatboy/vibex"),
+                || open_url("https://github.com/vibex-ai/vibex"),
             )
             .into_element(),
         ]))
