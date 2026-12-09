@@ -11,6 +11,7 @@ use super::path::{
     Bounds2D, Pt, edge_distance, is_inside_nonzero, parse_svg_path_to_polygons, polygons_bounds,
     signed_area,
 };
+use super::sculpture::{AvatarSculpture, sculpture_for_id};
 use super::spec::{BASE_EYE_RADIUS, MIN_EYE_EDGE_CLEARANCE, mascot_silhouette};
 
 /// Default volumetric half-depth (in viewBox units) giving a plump, tactile 3D figurine form.
@@ -125,10 +126,13 @@ pub struct AvatarVolume {
     pub x_slices: Vec<VolumeSlice>,
     /// Eye placement & front surface depth.
     pub eye_plane: EyePlane,
+    /// Optional true-3D sculptural assembly for built-in presets and mascots.
+    pub sculpture: Option<AvatarSculpture>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct VolumeCacheKey {
+    id: String,
     body_path: String,
     eye_shape: EyeShape,
     eye_x_bits: u32,
@@ -150,6 +154,7 @@ fn volume_cache() -> &'static Mutex<HashMap<VolumeCacheKey, Arc<AvatarVolume>>> 
 pub fn get_or_build_volume(spec: &BotSilhouetteSpec, depth: f32) -> Arc<AvatarVolume> {
     let clamped_depth = depth.clamp(3.0, 18.0);
     let key = VolumeCacheKey {
+        id: spec.id.clone(),
         body_path: spec.body_path.clone(),
         eye_shape: eye_shape_for_silhouette_id(&spec.id),
         eye_x_bits: spec.eyes.x.to_bits(),
@@ -294,6 +299,7 @@ pub fn build_volume(spec: &BotSilhouetteSpec, depth: f32) -> AvatarVolume {
         extrude_half_d,
         &bounds,
     );
+    let sculpture = sculpture_for_id(&resolved_spec.id);
 
     AvatarVolume {
         id: resolved_spec.id,
@@ -306,6 +312,7 @@ pub fn build_volume(spec: &BotSilhouetteSpec, depth: f32) -> AvatarVolume {
         z_slices,
         x_slices,
         eye_plane,
+        sculpture,
     }
 }
 

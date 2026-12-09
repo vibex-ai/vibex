@@ -163,8 +163,8 @@ impl Default for AvatarOrbitDrag {
 
 impl AvatarOrbitDrag {
     const YAW_PER_PX: f32 = 0.0155;
-    const PITCH_PER_PX: f32 = 0.0135;
-    const MAX_PITCH: f32 = 1.05;
+    const PITCH_PER_PX: f32 = 0.0145;
+    const MAX_PITCH: f32 = 1.48;
 
     /// Returns `true` if the user is actively dragging or the spring is still settling.
     #[inline]
@@ -259,7 +259,7 @@ impl AvatarOrbitDrag {
         self.vel_yaw += ay * dt;
         self.vel_pitch += ap * dt;
         self.yaw += self.vel_yaw * dt;
-        self.pitch = (self.pitch + self.vel_pitch * dt).clamp(-1.25, 1.25);
+        self.pitch = (self.pitch + self.vel_pitch * dt).clamp(-1.52, 1.52);
 
         if !self.is_active() {
             self.yaw = 0.0;
@@ -275,7 +275,7 @@ impl AvatarOrbitDrag {
             return;
         }
         pose.yaw += self.yaw;
-        pose.pitch = (pose.pitch + self.pitch).clamp(-1.25, 1.25);
+        pose.pitch = (pose.pitch + self.pitch).clamp(-1.52, 1.52);
         if self.dragging {
             pose.roll *= 0.25;
             pose.scale_x *= 1.04;
@@ -848,16 +848,16 @@ mod tests {
         assert!(orbit.is_active());
         assert!(orbit.recently_dragged(1.0));
 
-        // Dragging right (+100px) rotates yaw positively; dragging down (+80px) tilts pitch down (negative).
-        orbit.update_drag(105.0, 82.0);
+        // Dragging right (+100px) rotates yaw positively; dragging down (+110px) tilts to steep top-down pitch.
+        orbit.update_drag(105.0, 112.0);
         assert!(
             orbit.yaw > 1.2,
             "expected substantial positive yaw, got {}",
             orbit.yaw
         );
         assert!(
-            orbit.pitch < -0.9 && orbit.pitch >= -1.05,
-            "expected clamped downward pitch, got {}",
+            orbit.pitch <= -1.05 && orbit.pitch >= -1.48,
+            "expected steep top-view downward pitch, got {}",
             orbit.pitch
         );
 

@@ -9,6 +9,7 @@
 pub mod motion;
 pub mod path;
 pub mod render;
+pub mod sculpture;
 pub mod spec;
 pub mod volume;
 
@@ -26,6 +27,7 @@ pub use render::{
     AvatarFrame, AvatarRenderPalette, AvatarRgba, ProjectedEye, ProjectedRibbon, ProjectedSlice,
     SliceRadialGradient, project_frame, render_frame_svg,
 };
+pub use sculpture::{AvatarSculpture, EyeSurface, HollowFill, SculptPart, sculpture_for_id};
 pub use spec::{
     AVATAR_VIEWBOX_SIZE, BASE_EYE_RADIUS, BotSilhouetteBodyJson, BotSilhouetteJson,
     MIN_EYE_EDGE_CLEARANCE, PresetAvatarSpec, ValidatedSilhouette, gallery_presets,
@@ -633,7 +635,7 @@ mod tests {
     }
 
     #[test]
-    fn z_slices_use_full_silhouette_and_spotless_front_cap() {
+    fn built_in_presets_use_true_3d_sculptures_with_studio_gradients() {
         let palette = AvatarRenderPalette::from_bot_color(BotAvatarColor::Indigo, true);
         let pose = AvatarPose {
             yaw: 0.28,
@@ -645,42 +647,22 @@ mod tests {
             let spec = gallery_silhouette_by_id(preset_id).expect("preset exists");
             let vol = build_volume(&spec, DEFAULT_AVATAR_DEPTH);
             assert!(
+                vol.sculpture.is_some(),
+                "{preset_id} should attach a true-3D AvatarSculpture"
+            );
+            assert!(
                 vol.z_slices.len() >= 9,
-                "{preset_id} should have full extrusion slices"
+                "{preset_id} should retain full extrusion slices"
             );
-            assert!(
-                vol.depth >= 10.0,
-                "{preset_id} should have generous sculptural 3D thickness"
-            );
-            assert!(
-                !vol.sidewall_loops.is_empty(),
-                "{preset_id} should precompute beveled 3D sidewall loops"
-            );
-            for slice in &vol.z_slices {
-                assert_eq!(
-                    slice.fill_rule,
-                    SliceFillRule::NonZero,
-                    "{preset_id} slices should preserve NonZero winding"
-                );
-                assert_eq!(
-                    slice.loops, vol.base_polygons,
-                    "{preset_id} slices should match the full silhouette without shrunk inner rings"
-                );
-            }
 
             let frame = project_frame(&vol, &pose, palette);
             assert!(
-                frame.slices.len() > 6,
-                "{preset_id} should emit far cap + lit beveled sidewall quads + near cap"
-            );
-            let cap = frame.slices.last().expect("front cap slice exists");
-            assert_eq!(
-                cap.fill, palette.body_front,
-                "{preset_id} frontmost cap should carry signature body_front base color"
+                !frame.slices.is_empty(),
+                "{preset_id} should emit projected 3D slices"
             );
             assert!(
-                cap.gradient.is_some(),
-                "{preset_id} frontmost cap should carry a dynamic studio radial gradient"
+                frame.slices.iter().any(|s| s.gradient.is_some()),
+                "{preset_id} should carry dynamic studio radial gradients"
             );
 
             let svg = render_frame_svg(&frame, 96, false);
@@ -692,13 +674,152 @@ mod tests {
     }
 
     #[test]
-    fn drag_orbit_angles_render_beveled_3d_volume_cleanly() {
+    fn orb_is_true_3d_sphere_and_capsule_is_circular_from_side() {
+        let palette = AvatarRenderPalette::from_bot_color(BotAvatarColor::Coral, true);
+
+        let orb_spec = gallery_silhouette_by_id("preset-orb").expect("orb exists");
+        let orb_vol = build_volume(&orb_spec, DEFAULT_AVATAR_DEPTH);
+        for (label, yaw, pitch) in [
+            ("front", 0.0_f32, 0.0_f32),
+            ("side-90", std::f32::consts::FRAC_PI_2, 0.0_f32),
+            ("top-80", 0.35_f32, -1.35_f32),
+        ] {
+            let pose = AvatarPose {
+                yaw,
+                pitch,
+                ..AvatarPose::default()
+            };
+            let frame = project_frame(&orb_vol, &pose, palette);
+            assert_eq!(
+                frame.slices.len(),
+                1,
+                "orb ({label}) should be 1 smooth sphere"
+            );
+            let b = polygons_bounds(&frame.slices[0].loops);
+            let aspect = b.width() / b.height().max(1e-4);
+            assert!(
+                (0.90..=1.10).contains(&aspect),
+                "orb ({label}) must stay a true 3D sphere, got aspect={aspect:.3} ({}x{})",
+                b.width(),
+                b.height()
+            );
+        }
+
+        // Capsule viewed straight from the side (yaw = 90°) collapses to a circular cross-section.
+        let cap_spec = gallery_silhouette_by_id("preset-capsule").expect("capsule exists");
+        let cap_vol = build_volume(&cap_spec, DEFAULT_AVATAR_DEPTH);
+        let cap_side = project_frame(
+            &cap_vol,
+            &AvatarPose {
+                yaw: std::f32::consts::FRAC_PI_2,
+                ..AvatarPose::default()
+            },
+            palette,
+        );
+        let cb = polygons_bounds(&cap_side.slices[0].loops);
+        let cap_aspect = cb.width() / cb.height().max(1e-4);
+        assert!(
+            (0.85..=1.18).contains(&cap_aspect),
+            "capsule side view should be circular, got aspect={cap_aspect:.3}"
+        );
+    }
+
+    #[test]
+    fn kitty_top_view_and_mug_hollow_coffee_and_custom_pillow_render_cleanly() {
         let palette = AvatarRenderPalette::from_bot_color(BotAvatarColor::Amber, true);
-        for preset_id in ["preset-orb", "preset-mug", "preset-gem", "preset-cube"] {
-            let spec = gallery_silhouette_by_id(preset_id).expect("preset exists");
+
+        // Kitty: multi-part 3D sculpture (head, 2 ears, torso, curled tail) with curved eyes visible at top-angled view.
+        let kitty_spec = gallery_silhouette_by_id("preset-kitty").expect("kitty exists");
+        let kitty_vol = build_volume(&kitty_spec, DEFAULT_AVATAR_DEPTH);
+        assert!(
+            kitty_vol
+                .sculpture
+                .as_ref()
+                .is_some_and(|s| s.parts.len() >= 5),
+            "kitty should have multi-part 3D sculpture"
+        );
+        let kitty_top = project_frame(
+            &kitty_vol,
+            &AvatarPose {
+                yaw: 0.65,
+                pitch: -1.10,
+                ..AvatarPose::default()
+            },
+            palette,
+        );
+        assert!(kitty_top.slices.len() >= 5);
+        assert!(
+            !kitty_top.eyes.is_empty(),
+            "kitty curved eyes should remain visible on the curved front rim in top-angled view"
+        );
+
+        // Mug: tilting to top view reveals recessed top rim + coffee hollow slices.
+        let mug_spec = gallery_silhouette_by_id("preset-mug").expect("mug exists");
+        let mug_vol = build_volume(&mug_spec, DEFAULT_AVATAR_DEPTH);
+        let mug_front = project_frame(&mug_vol, &AvatarPose::default(), palette);
+        let mug_top = project_frame(
+            &mug_vol,
+            &AvatarPose {
+                pitch: -1.10,
+                ..AvatarPose::default()
+            },
+            palette,
+        );
+        assert!(
+            mug_top.slices.len() >= mug_front.slices.len() + 2,
+            "tilted mug should emit top porcelain rim and dark coffee hollow opening"
+        );
+
+        // Custom user-imported silhouette falls back to seamless pillow slices without sculpture.
+        let custom = BotSilhouetteSpec {
+            id: "custom-pill-test".to_string(),
+            name: "Custom".to_string(),
+            body_path: "M 50 16 C 72 16 84 30 84 50 C 84 70 72 84 50 84 C 28 84 16 70 16 50 C 16 30 28 16 50 16 Z".to_string(),
+            eyes: BotSilhouetteEyes {
+                x: 50.0,
+                y: 50.0,
+                spacing: 20.0,
+                scale: 1.0,
+            },
+        };
+        let custom_vol = build_volume(&custom, DEFAULT_AVATAR_DEPTH);
+        assert!(custom_vol.sculpture.is_none());
+        let custom_frame = project_frame(
+            &custom_vol,
+            &AvatarPose {
+                yaw: 0.9,
+                pitch: -0.4,
+                ..AvatarPose::default()
+            },
+            palette,
+        );
+        assert_eq!(custom_frame.slices.len(), 15);
+        assert!(
+            custom_frame
+                .slices
+                .last()
+                .is_some_and(|s| s.gradient.is_some())
+        );
+    }
+
+    #[test]
+    fn drag_orbit_angles_render_all_presets_and_mascots_cleanly() {
+        let palette = AvatarRenderPalette::from_bot_color(BotAvatarColor::Amber, true);
+        let mut specs: Vec<BotSilhouetteSpec> =
+            gallery_presets().into_iter().map(|p| p.spec).collect();
+        for species in BotMascotSpecies::ALL {
+            specs.push(mascot_silhouette(species));
+        }
+
+        for spec in specs {
             let vol = build_volume(&spec, DEFAULT_AVATAR_DEPTH);
-            for &yaw in &[0.0_f32, 0.72, 1.57, 2.35, std::f32::consts::PI, -1.15] {
-                for &pitch in &[-0.65_f32, 0.0, 0.65] {
+            assert!(
+                vol.sculpture.is_some(),
+                "built-in {} should have a true 3D sculpture",
+                spec.id
+            );
+            for &yaw in &[0.0_f32, 0.8, 1.57, 2.4, std::f32::consts::PI] {
+                for &pitch in &[-1.4_f32, -0.7, 0.0, 0.7, 1.4] {
                     let pose = AvatarPose {
                         yaw,
                         pitch,
@@ -707,12 +828,14 @@ mod tests {
                     let frame = project_frame(&vol, &pose, palette);
                     assert!(
                         !frame.slices.is_empty(),
-                        "{preset_id} at yaw={yaw} pitch={pitch} produced no body slices"
+                        "{} at yaw={yaw} pitch={pitch} produced no body slices",
+                        spec.id
                     );
                     let svg = render_frame_svg(&frame, 96, false);
                     assert!(
                         svg.starts_with("<svg ") && svg.ends_with("</svg>"),
-                        "{preset_id} at yaw={yaw} pitch={pitch} produced invalid SVG"
+                        "{} at yaw={yaw} pitch={pitch} produced invalid SVG",
+                        spec.id
                     );
                 }
             }
