@@ -7749,18 +7749,93 @@ impl AgentManager {
                 )
             })?;
         let config = &runtime_binding.session_runtime_config_state;
+        let selection_matches = required_runtime.matches_effective_config(config);
+        let applied_to_generation = config.is_applied_to_generation(activation_generation);
         if runtime_binding.session_id != session.id
             || runtime_binding.agent_id != required_runtime.agent_id
             || runtime_binding.auth_source != required_runtime.auth_source
             || runtime_binding.transport_kind != TransportKind::Acp
             || runtime_binding.binding_state != BindingState::Current
             || runtime_binding.activation_generation != activation_generation
-            || !required_runtime.matches_effective_config(config)
-            || !config.is_applied_to_generation(activation_generation)
+            || !selection_matches
+            || !applied_to_generation
         {
+            tracing::warn!(
+                target: "vibex_agent",
+                session_id = %session.id,
+                binding_id = %runtime_binding.binding_id,
+                binding_state = ?runtime_binding.binding_state,
+                binding_generation = runtime_binding.activation_generation,
+                expected_generation = activation_generation,
+                selection_matches,
+                converged = config.is_converged(),
+                applied_generation = ?config.applied_activation_generation,
+                required_model = required_runtime.model_id().unwrap_or("<none>"),
+                effective_model = config.effective_model.as_deref().unwrap_or("<none>"),
+                required_mode = required_runtime.mode_id.as_deref().unwrap_or("<none>"),
+                effective_mode = config.effective_mode.as_deref().unwrap_or("<none>"),
+                required_reasoning_effort = required_runtime
+                    .reasoning_effort
+                    .as_deref()
+                    .unwrap_or("<none>"),
+                effective_reasoning_effort = config
+                    .effective_reasoning_effort
+                    .as_deref()
+                    .unwrap_or("<none>"),
+                "refusing prompt admission because durable runtime binding does not match selection or generation fence"
+            );
             return Err(VibexError::conflict(
                 "message_submission_runtime_binding_mismatch",
                 "committed runtime binding no longer matches the durable message submission",
+            )
+            .with_diagnostic("bindingId", runtime_binding.binding_id.as_str())
+            .with_diagnostic(
+                "bindingState",
+                format!("{:?}", runtime_binding.binding_state),
+            )
+            .with_diagnostic(
+                "bindingGeneration",
+                runtime_binding.activation_generation.to_string(),
+            )
+            .with_diagnostic("expectedGeneration", activation_generation.to_string())
+            .with_diagnostic("selectionMatches", selection_matches.to_string())
+            .with_diagnostic("converged", config.is_converged().to_string())
+            .with_diagnostic(
+                "appliedGeneration",
+                config
+                    .applied_activation_generation
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "<none>".to_string()),
+            )
+            .with_diagnostic(
+                "requiredModel",
+                required_runtime.model_id().unwrap_or("<none>"),
+            )
+            .with_diagnostic(
+                "effectiveModel",
+                config.effective_model.as_deref().unwrap_or("<none>"),
+            )
+            .with_diagnostic(
+                "requiredMode",
+                required_runtime.mode_id.as_deref().unwrap_or("<none>"),
+            )
+            .with_diagnostic(
+                "effectiveMode",
+                config.effective_mode.as_deref().unwrap_or("<none>"),
+            )
+            .with_diagnostic(
+                "requiredReasoningEffort",
+                required_runtime
+                    .reasoning_effort
+                    .as_deref()
+                    .unwrap_or("<none>"),
+            )
+            .with_diagnostic(
+                "effectiveReasoningEffort",
+                config
+                    .effective_reasoning_effort
+                    .as_deref()
+                    .unwrap_or("<none>"),
             ));
         }
         let native_session_id = runtime_binding.native_session_id.clone().ok_or_else(|| {
@@ -17637,5 +17712,113 @@ mod tests {
             "legacy recovery without a recorded terminal must not pass --continue: {:?}",
             last.argv
         );
+    }
+
+    #[test]
+    fn durable_provider_turn_binding_mismatch_reports_structured_diagnostics() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibex-binding-mismatch-diag-{}",
+            RequestId::new().as_str()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("vibex.db");
+        let manager = AgentManager::new(&db_path).unwrap();
+        let mut conn = open_database(&db_path).unwrap();
+
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, &dir, WorkspaceMode::CurrentCheckout).unwrap();
+        let agent_id = AgentId::parse("opencode").unwrap();
+        let provider_profile_id = ProviderProfileId::new();
+        let adapter_id = AcpAdapterId::parse("opencode-acp").unwrap();
+        let now = unix_timestamp_ms();
+        let session = AgentSession {
+            id: VibexSessionId::new(),
+            title: "Binding Mismatch Diag".to_string(),
+            project_id: project.id,
+            workspace_id: workspace.id.clone(),
+            workspace_root: workspace.root_path.clone(),
+            workspace_mode: workspace.mode,
+            agent_id: agent_id.clone(),
+            state: AgentSessionState::Idle,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_message_at_ms: now,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: vibex_core::SessionToolSettings::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+        SessionRepository::insert(&conn, &session).unwrap();
+        let selection = SessionRuntimeSelection::provider(
+            agent_id.clone(),
+            provider_profile_id,
+            "deepseek-v4.1-flash",
+        );
+        let mut runtime_config = SessionRuntimeConfigState {
+            preferred_model: selection.model_id().map(str::to_string),
+            effective_model: selection.model_id().map(str::to_string),
+            preferred_reasoning_effort: Some("default".to_string()),
+            effective_reasoning_effort: None,
+            ..SessionRuntimeConfigState::default()
+        };
+        runtime_config.applied_activation_generation = None;
+        let binding = RuntimeBinding {
+            binding_id: RuntimeBindingId::new(),
+            session_id: session.id.clone(),
+            agent_id: agent_id.clone(),
+            transport_kind: TransportKind::Acp,
+            auth_source: selection.auth_source.clone(),
+            auth_source_revision: 1,
+            adapter_id,
+            adapter_version: "2.4.5".to_string(),
+            adapter_compatibility_identity: "adapter=opencode-acp@2.4.5".to_string(),
+            native_session_id: Some("native-session-1".to_string()),
+            native_state_home_id: NativeStateHomeId::new(),
+            provider_resume_identity: None,
+            process_spawn_fingerprint: "binding-mismatch-diag-fp".to_string(),
+            session_runtime_config_state: runtime_config,
+            capability_snapshot: None,
+            restore_compatibility_key: None,
+            last_context_sequence: 0,
+            last_summary_sequence: 0,
+            context_bridge_version: 0,
+            activation_generation: 0,
+            binding_state: BindingState::Current,
+            created_by_switch_id: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        AgentSessionRuntimeRepository::initialize_runtime_selection(
+            &mut conn, &binding, &selection,
+        )
+        .unwrap();
+
+        let error = manager
+            .durable_session_execution(&conn, &session)
+            .unwrap_err();
+        assert_eq!(error.code, "message_submission_runtime_binding_mismatch");
+        let diag = |key: &str| {
+            error
+                .diagnostics
+                .iter()
+                .find(|entry| entry.key == key)
+                .map(|entry| entry.value.as_str())
+        };
+        assert_eq!(diag("bindingId"), Some(binding.binding_id.as_str()));
+        assert_eq!(diag("bindingState"), Some("Current"));
+        assert_eq!(diag("bindingGeneration"), Some("0"));
+        assert_eq!(diag("expectedGeneration"), Some("0"));
+        assert_eq!(diag("selectionMatches"), Some("true"));
+        assert_eq!(diag("converged"), Some("false"));
+        assert_eq!(diag("appliedGeneration"), Some("<none>"));
+        assert_eq!(diag("requiredModel"), Some("deepseek-v4.1-flash"));
+        assert_eq!(diag("effectiveModel"), Some("deepseek-v4.1-flash"));
+        assert_eq!(diag("requiredReasoningEffort"), Some("<none>"));
+        assert_eq!(diag("effectiveReasoningEffort"), Some("<none>"));
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
