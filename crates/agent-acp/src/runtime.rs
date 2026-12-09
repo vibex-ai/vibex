@@ -9540,15 +9540,38 @@ impl AcpRuntimeSwitchBridge {
         })
     }
 
-    fn seed_prepared_binding_state(&self, binding: &RuntimeBinding) -> VibexResult<()> {
+    fn seed_prepared_binding_state(
+        &self,
+        binding: &RuntimeBinding,
+        selection: &SessionRuntimeSelection,
+    ) -> VibexResult<()> {
+        // A binding's `preferred_*` fields mirror whatever the Agent reported
+        // on an earlier generation even when the durable session selection left
+        // that dimension unspecified. Carrying those unrequested mirrors into a
+        // rebuild forces convergence on a control the user never asked for — if
+        // `session/load` omits that option (as OpenCode does for default
+        // reasoning effort), the rebuilt state stays unconverged with
+        // `applied_activation_generation = None`. Keep only preferences the
+        // authoritative selection explicitly names; unspecified dimensions
+        // re-mirror whatever the rebuilt generation reports.
+        let mut seeded = binding.session_runtime_config_state.clone();
+        if selection.model_id().is_none() {
+            seeded.preferred_model = None;
+        }
+        if selection.mode_id.is_none() {
+            seeded.preferred_mode = None;
+        }
+        if selection.reasoning_effort.is_none() {
+            seeded.preferred_reasoning_effort = None;
+        }
+        seeded
+            .config_values
+            .retain(|key, _| selection.config_values.contains_key(key));
         self.client
             .runtime_config_states
             .lock()
             .map_err(|_| lock_poisoned_error("runtimeConfigStates"))?
-            .insert(
-                binding.binding_id.clone(),
-                binding.session_runtime_config_state.clone(),
-            );
+            .insert(binding.binding_id.clone(), seeded);
         if let Some(key) = binding.restore_compatibility_key.clone() {
             self.client
                 .restore_compatibility_keys
@@ -9677,7 +9700,7 @@ impl AcpRuntimeSwitchBridge {
                 "runtime binding has no native session to reacquire",
             )
         })?;
-        self.seed_prepared_binding_state(binding)?;
+        self.seed_prepared_binding_state(binding, &intent.target_selection)?;
         let lease = self.ensure_process_lease(intent).await?;
         let context = self.target_context(&intent.session_id, &intent.target_selection)?;
         let identity = LegacyAttachmentIdentity {
@@ -9875,6 +9898,16 @@ impl AcpRuntimeSwitchBridge {
                 "durable current runtime binding is not current",
             ));
         }
+        let selection = runtime_state
+            .effective_runtime_selection
+            .clone()
+            .or(runtime_state.desired_runtime_selection.clone())
+            .ok_or_else(|| {
+                VibexError::conflict(
+                    "runtime_selection_unavailable",
+                    "Agent session has no effective runtime selection",
+                )
+            })?;
         if let Some(existing) = self
             .client
             .attachment_router
@@ -9882,20 +9915,28 @@ impl AcpRuntimeSwitchBridge {
             .attachment(&binding_id)?
         {
             let existing_state = existing.state()?;
+            let existing_config = existing.payload().runtime_config_state();
             if matches!(
                 existing_state,
                 SessionAttachmentState::Prepared | SessionAttachmentState::Committed
-            ) && existing.fence().activation_generation
-                == u64::try_from(binding.activation_generation).map_err(|_| {
-                    VibexError::validation(
-                        "runtime_switch_generation_invalid",
-                        "runtime activation generation is invalid",
-                    )
-                })?
+            ) && binding.activation_generation == runtime_state.activation_generation
+                && existing.fence().activation_generation
+                    == u64::try_from(binding.activation_generation).map_err(|_| {
+                        VibexError::validation(
+                            "runtime_switch_generation_invalid",
+                            "runtime activation generation is invalid",
+                        )
+                    })?
                 && existing.payload().lease_snapshot().is_some_and(|snapshot| {
                     snapshot.status == AcpProcessStatus::Ready
                         && snapshot.process_spawn_fingerprint == binding.process_spawn_fingerprint
                 })
+                && binding
+                    .session_runtime_config_state
+                    .is_applied_to_generation(binding.activation_generation)
+                && existing_config.is_applied_to_generation(binding.activation_generation)
+                && selection.matches_effective_config(&binding.session_runtime_config_state)
+                && selection.matches_effective_config(&existing_config)
             {
                 let activated = self.client.activate_attachment(&existing)?;
                 self.mark_materialized_current_runtime_ready(
@@ -9924,16 +9965,6 @@ impl AcpRuntimeSwitchBridge {
                 "activation generation is exhausted",
             )
         })?;
-        let selection = runtime_state
-            .effective_runtime_selection
-            .clone()
-            .or(runtime_state.desired_runtime_selection.clone())
-            .ok_or_else(|| {
-                VibexError::conflict(
-                    "runtime_selection_unavailable",
-                    "Agent session has no effective runtime selection",
-                )
-            })?;
         let mut prepared_binding = binding.clone();
         prepared_binding.activation_generation = next_generation;
         let intent = SwitchIntent {
@@ -9970,6 +10001,48 @@ impl AcpRuntimeSwitchBridge {
                 return Err(error);
             }
         };
+        // Never advance the durable generation or overwrite the current
+        // binding with an unconverged or mismatched config state. Doing so
+        // leaves `applied_activation_generation = None` in SQLite and makes
+        // every subsequent prompt fail with
+        // `message_submission_runtime_binding_mismatch`.
+        let rebuilt_state = prepared.payload().runtime_config_state();
+        let selection_matches = intent
+            .target_selection
+            .matches_effective_config(&rebuilt_state);
+        if !rebuilt_state.is_applied_to_generation(next_generation) || !selection_matches {
+            tracing::warn!(
+                target: "vibex_agent_acp",
+                session_id = %session_id,
+                binding_id = %binding_id,
+                expected_generation = next_generation,
+                selection_matches,
+                converged = rebuilt_state.is_converged(),
+                applied_generation = ?rebuilt_state.applied_activation_generation,
+                "refusing to activate rebuilt ACP attachment whose session config did not converge"
+            );
+            self.client.detach_attachment(prepared.fence()).await;
+            let _ = self.prepared_processes.lock().map(|mut processes| {
+                processes.remove(&intent.switch_id);
+            });
+            let _ = self.client.runtime_config_states.lock().map(|mut states| {
+                states.remove(&binding_id);
+            });
+            return Err(
+                runtime_configuration_unavailable("session_config_not_converged")
+                    .with_diagnostic("bindingId", binding_id.as_str())
+                    .with_diagnostic("expectedGeneration", next_generation.to_string())
+                    .with_diagnostic("selectionMatches", selection_matches.to_string())
+                    .with_diagnostic("converged", rebuilt_state.is_converged().to_string())
+                    .with_diagnostic(
+                        "appliedGeneration",
+                        rebuilt_state
+                            .applied_activation_generation
+                            .map(|value| value.to_string())
+                            .unwrap_or_else(|| "<none>".to_string()),
+                    ),
+            );
+        }
         let cas = open_database(&self.db_path).and_then(|mut conn| {
             AgentSessionRuntimeRepository::advance_current_activation_generation(
                 &mut conn,
@@ -9985,7 +10058,6 @@ impl AcpRuntimeSwitchBridge {
             });
             return Err(error);
         }
-        let rebuilt_state = prepared.payload().runtime_config_state();
         if rebuilt_state != prepared_binding.session_runtime_config_state
             && let Err(error) = self.persist_runtime_config_state(
                 &binding_id,
@@ -30171,6 +30243,39 @@ for line in sys.stdin:
             continue
         if not commands_after_response():
             send_available_commands(session_id, "load-command", "Restored by load")
+        config_options = [
+            {
+                "id": "reviewDepth",
+                "label": "Review depth",
+                "type": "select",
+                "currentValue": "deep",
+                "options": [
+                    {"value": "quick", "label": "Quick"},
+                    {"value": "deep", "label": "Deep"},
+                ],
+            },
+            {
+                "id": "autoApply",
+                "label": "Auto apply",
+                "type": "boolean",
+                "currentValue": True,
+            },
+        ]
+        if restore_mode != "omit_effort":
+            config_options.insert(
+                1,
+                {
+                    "id": "reasoning_effort",
+                    "label": "Reasoning effort",
+                    "type": "select",
+                    "currentValue": "medium",
+                    "options": [
+                        {"value": "low", "label": "Low"},
+                        {"value": "medium", "label": "Medium"},
+                        {"value": "high", "label": "High"},
+                    ],
+                },
+            )
         send({
             "jsonrpc": "2.0",
             "id": mid,
@@ -30183,35 +30288,7 @@ for line in sys.stdin:
                     "availableModes": [{"id": "review", "label": "Review"}],
                     "currentModeId": "review",
                 },
-                "configOptions": [
-                    {
-                        "id": "reviewDepth",
-                        "label": "Review depth",
-                        "type": "select",
-                        "currentValue": "deep",
-                        "options": [
-                            {"value": "quick", "label": "Quick"},
-                            {"value": "deep", "label": "Deep"},
-                        ],
-                    },
-                    {
-                        "id": "reasoning_effort",
-                        "label": "Reasoning effort",
-                        "type": "select",
-                        "currentValue": "medium",
-                        "options": [
-                            {"value": "low", "label": "Low"},
-                            {"value": "medium", "label": "Medium"},
-                            {"value": "high", "label": "High"},
-                        ],
-                    },
-                    {
-                        "id": "autoApply",
-                        "label": "Auto apply",
-                        "type": "boolean",
-                        "currentValue": True,
-                    }
-                ],
+                "configOptions": config_options,
             },
         })
         if commands_after_response():
@@ -34311,6 +34388,280 @@ for line in sys.stdin:
         assert_eq!(binding.activation_generation, source_generation);
         assert!(fixture.bridge.prepared_processes.lock().unwrap().is_empty());
         drop(conn);
+        drop(fixture.manager);
+        drop(fixture.bridge);
+        drop(fixture.client);
+        fixture.fixture.cleanup();
+    }
+
+    /// Regression test for `message_submission_runtime_binding_mismatch` on
+    /// OpenCode sessions whose binding mirrored `preferredReasoningEffort =
+    /// "default"` even though the session selection left reasoning effort
+    /// unspecified, and later rebuilt with `effectiveReasoningEffort = None`
+    /// and `appliedActivationGeneration = None`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lifecycle_materialization_heals_unrequested_mirrored_reasoning_effort() {
+        let Some(fixture) = runtime_switch_fixture("lifecycle-materialize-heal-effort").await
+        else {
+            return;
+        };
+        let source_generation = fixture.source_binding.activation_generation;
+        {
+            let conn = open_database(&fixture.fixture.db_path).unwrap();
+            let runtime_state =
+                AgentSessionRuntimeRepository::get_runtime_state(&conn, &fixture.session.id)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                runtime_state
+                    .effective_runtime_selection
+                    .as_ref()
+                    .and_then(|selection| selection.reasoning_effort.as_deref()),
+                None
+            );
+            let mut corrupted = fixture.source_binding.session_runtime_config_state.clone();
+            corrupted.preferred_reasoning_effort = Some("default".to_string());
+            corrupted.effective_reasoning_effort = None;
+            corrupted.applied_activation_generation = None;
+            RuntimeBindingRepository::compare_and_set_session_runtime_config_state(
+                &conn,
+                &fixture.source_binding.binding_id,
+                &fixture.source_binding.session_runtime_config_state,
+                source_generation,
+                &corrupted,
+            )
+            .unwrap();
+        }
+        let previous = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .unwrap();
+        fixture.client.detach_attachment(previous.fence()).await;
+        fixture.fixture.set_restore_mode("omit_effort", false);
+
+        let rebuilt = fixture
+            .bridge
+            .materialize_current_runtime(&fixture.session.id)
+            .await
+            .expect("rebuild must drop unrequested mirrored effort and converge");
+        assert_eq!(rebuilt.binding_id(), &fixture.source_binding.binding_id);
+        let expected_generation = source_generation + 1;
+        assert_eq!(
+            rebuilt.fence().activation_generation,
+            u64::try_from(expected_generation).unwrap()
+        );
+        let conn = open_database(&fixture.fixture.db_path).unwrap();
+        let binding = RuntimeBindingRepository::get(&conn, &fixture.source_binding.binding_id)
+            .unwrap()
+            .unwrap();
+        let runtime_state =
+            AgentSessionRuntimeRepository::get_runtime_state(&conn, &fixture.session.id)
+                .unwrap()
+                .unwrap();
+        assert_eq!(binding.activation_generation, expected_generation);
+        assert_eq!(
+            binding
+                .session_runtime_config_state
+                .preferred_reasoning_effort,
+            None
+        );
+        assert_eq!(
+            binding
+                .session_runtime_config_state
+                .effective_reasoning_effort,
+            None
+        );
+        assert!(
+            binding
+                .session_runtime_config_state
+                .is_applied_to_generation(expected_generation),
+            "{:?}",
+            binding.session_runtime_config_state
+        );
+        assert!(
+            runtime_state
+                .effective_runtime_selection
+                .as_ref()
+                .expect("effective selection exists")
+                .matches_effective_config(&binding.session_runtime_config_state),
+            "{:?}",
+            binding.session_runtime_config_state
+        );
+        drop(conn);
+
+        fixture.client.detach_attachment(rebuilt.fence()).await;
+        drop(fixture.message_submission);
+        drop(fixture.runtime_selection);
+        drop(fixture.manager);
+        drop(fixture.bridge);
+        drop(fixture.client);
+        fixture.fixture.cleanup();
+    }
+
+    /// Even when a live attachment handle is still registered in memory,
+    /// `materialize_current_runtime` must not short-circuit on a binding whose
+    /// durable config state is unconverged; detaching and rebuilding heals it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lifecycle_materialization_fast_path_rebuilds_unconverged_durable_binding() {
+        let Some(fixture) =
+            runtime_switch_fixture("lifecycle-materialize-fast-path-unconverged").await
+        else {
+            return;
+        };
+        let source_generation = fixture.source_binding.activation_generation;
+        {
+            let conn = open_database(&fixture.fixture.db_path).unwrap();
+            let mut corrupted = fixture.source_binding.session_runtime_config_state.clone();
+            corrupted.preferred_reasoning_effort = Some("default".to_string());
+            corrupted.effective_reasoning_effort = None;
+            corrupted.applied_activation_generation = None;
+            RuntimeBindingRepository::compare_and_set_session_runtime_config_state(
+                &conn,
+                &fixture.source_binding.binding_id,
+                &fixture.source_binding.session_runtime_config_state,
+                source_generation,
+                &corrupted,
+            )
+            .unwrap();
+        }
+        fixture.fixture.set_restore_mode("omit_effort", false);
+
+        let rebuilt = fixture
+            .bridge
+            .materialize_current_runtime(&fixture.session.id)
+            .await
+            .expect("fast path must reject unconverged DB binding and rebuild");
+        let expected_generation = source_generation + 1;
+        assert_eq!(
+            rebuilt.fence().activation_generation,
+            u64::try_from(expected_generation).unwrap()
+        );
+        let conn = open_database(&fixture.fixture.db_path).unwrap();
+        let binding = RuntimeBindingRepository::get(&conn, &fixture.source_binding.binding_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(binding.activation_generation, expected_generation);
+        assert_eq!(
+            binding
+                .session_runtime_config_state
+                .preferred_reasoning_effort,
+            None
+        );
+        assert_eq!(
+            binding
+                .session_runtime_config_state
+                .effective_reasoning_effort,
+            None
+        );
+        assert!(
+            binding
+                .session_runtime_config_state
+                .is_applied_to_generation(expected_generation),
+            "{:?}",
+            binding.session_runtime_config_state
+        );
+        drop(conn);
+
+        fixture.client.detach_attachment(rebuilt.fence()).await;
+        drop(fixture.message_submission);
+        drop(fixture.runtime_selection);
+        drop(fixture.manager);
+        drop(fixture.bridge);
+        drop(fixture.client);
+        fixture.fixture.cleanup();
+    }
+
+    /// When the authoritative session selection explicitly requires a field
+    /// that cannot converge on rebuild, `materialize_current_runtime` must fail
+    /// before advancing the durable activation generation or persisting the
+    /// unconverged state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lifecycle_materialization_rejects_unconverged_explicit_selection() {
+        let Some(fixture) =
+            runtime_switch_fixture("lifecycle-materialize-unconverged-explicit").await
+        else {
+            return;
+        };
+        let source_generation = fixture.source_binding.activation_generation;
+        {
+            let conn = open_database(&fixture.fixture.db_path).unwrap();
+            let runtime_state =
+                AgentSessionRuntimeRepository::get_runtime_state(&conn, &fixture.session.id)
+                    .unwrap()
+                    .unwrap();
+            let mut explicit_selection = runtime_state
+                .effective_runtime_selection
+                .clone()
+                .expect("fixture has an effective selection");
+            explicit_selection.reasoning_effort = Some("high".to_string());
+            let selection_json = serde_json::to_string(&explicit_selection).unwrap();
+            conn.execute(
+                "UPDATE agent_sessions
+                 SET desired_runtime_selection_json = ?2,
+                     effective_runtime_selection_json = ?2
+                 WHERE session_id = ?1",
+                rusqlite::params![fixture.session.id.as_str(), selection_json],
+            )
+            .unwrap();
+            let mut binding_config = fixture.source_binding.session_runtime_config_state.clone();
+            binding_config.preferred_reasoning_effort = Some("high".to_string());
+            binding_config.effective_reasoning_effort = None;
+            binding_config.applied_activation_generation = None;
+            RuntimeBindingRepository::compare_and_set_session_runtime_config_state(
+                &conn,
+                &fixture.source_binding.binding_id,
+                &fixture.source_binding.session_runtime_config_state,
+                source_generation,
+                &binding_config,
+            )
+            .unwrap();
+        }
+        let previous = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .unwrap();
+        fixture.client.detach_attachment(previous.fence()).await;
+        fixture.fixture.set_restore_mode("omit_effort", false);
+
+        let error = fixture
+            .bridge
+            .materialize_current_runtime(&fixture.session.id)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "runtime_switch_configuration_unavailable");
+        assert!(error.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "causeCode" && diagnostic.value == "session_config_not_converged"
+        }));
+        assert!(
+            error
+                .diagnostics
+                .iter()
+                .any(|diagnostic| { diagnostic.key == "converged" && diagnostic.value == "false" })
+        );
+
+        let conn = open_database(&fixture.fixture.db_path).unwrap();
+        let state = AgentSessionRuntimeRepository::get_runtime_state(&conn, &fixture.session.id)
+            .unwrap()
+            .unwrap();
+        let binding = RuntimeBindingRepository::get(&conn, &fixture.source_binding.binding_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.activation_generation, source_generation);
+        assert_eq!(binding.activation_generation, source_generation);
+        assert!(fixture.bridge.prepared_processes.lock().unwrap().is_empty());
+        assert!(
+            fixture
+                .client
+                .attachment_router
+                .registry
+                .attachment(&fixture.source_binding.binding_id)
+                .unwrap()
+                .is_none()
+        );
+        drop(conn);
+
+        drop(fixture.message_submission);
+        drop(fixture.runtime_selection);
         drop(fixture.manager);
         drop(fixture.bridge);
         drop(fixture.client);
