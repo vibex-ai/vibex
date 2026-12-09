@@ -627,4 +627,42 @@ mod tests {
         assert!(done.body_presence < 0.01);
         assert!(matches!(done.mark, StateMarkPose::Exclamation { .. }));
     }
+
+    #[test]
+    fn z_slices_use_full_silhouette_and_spotless_front_cap() {
+        let palette = AvatarRenderPalette::from_bot_color(BotAvatarColor::Indigo, true);
+        let pose = AvatarPose {
+            yaw: 0.18,
+            pitch: -0.08,
+            ..AvatarPose::default()
+        };
+
+        for preset_id in ["preset-orb", "preset-mug", "preset-gem"] {
+            let spec = gallery_silhouette_by_id(preset_id).expect("preset exists");
+            let vol = build_volume(&spec, DEFAULT_AVATAR_DEPTH);
+            assert!(
+                vol.z_slices.len() >= 9,
+                "{preset_id} should have full extrusion slices"
+            );
+            for slice in &vol.z_slices {
+                assert_eq!(
+                    slice.fill_rule,
+                    SliceFillRule::NonZero,
+                    "{preset_id} slices should preserve NonZero winding"
+                );
+                assert_eq!(
+                    slice.loops, vol.base_polygons,
+                    "{preset_id} slices should match the full silhouette without shrunk inner rings"
+                );
+            }
+
+            let frame = project_frame(&vol, &pose, palette);
+            assert_eq!(frame.slices.len(), vol.z_slices.len());
+            let cap = frame.slices.last().expect("front cap slice exists");
+            assert_eq!(
+                cap.fill, palette.body_front,
+                "{preset_id} frontmost cap should render in uniform body_front without inner patches"
+            );
+        }
+    }
 }

@@ -8,8 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use vibex_core::{BotSilhouetteEyes, BotSilhouetteSpec};
 
 use super::path::{
-    Bounds2D, Pt, edge_distance, extract_level_contours, is_inside_nonzero,
-    parse_svg_path_to_polygons, polygons_bounds,
+    Bounds2D, Pt, edge_distance, is_inside_nonzero, parse_svg_path_to_polygons, polygons_bounds,
 };
 use super::spec::{BASE_EYE_RADIUS, MIN_EYE_EDGE_CLEARANCE, mascot_silhouette};
 
@@ -134,22 +133,35 @@ pub fn build_volume(spec: &BotSilhouetteSpec, depth: f32) -> AvatarVolume {
 
     let bounds = polygons_bounds(&polygons);
     let pivot = bounds.center();
+    let extrude_half_d = (depth * 0.72).clamp(2.0, 7.5);
 
-    // Sample a smooth elliptical edge-fillet height field h(x, y) inside the silhouette.
-    // Using a compact 54x54 grid over the padded bounding box keeps build time < 2ms
-    // while giving smooth, clean marching-squares cross-sections.
+    // Build 9 evenly spaced full-silhouette extrusion slices from back (-half_d)
+    // to front (+half_d). Keeping every slice at the exact full contour eliminates
+    // stepped concentric color-block bands across the face while preserving clean
+    // 3D side-edge thickness during head turns, nods, and spins.
+    const Z_SLICE_COUNT: usize = 9;
+    let mut z_slices = Vec::with_capacity(Z_SLICE_COUNT);
+    for i in 0..Z_SLICE_COUNT {
+        let t = (i as f32 / (Z_SLICE_COUNT - 1) as f32) * 2.0 - 1.0;
+        z_slices.push(VolumeSlice {
+            coord: extrude_half_d * t,
+            normalized: t.abs(),
+            loops: polygons.clone(),
+            fill_rule: SliceFillRule::NonZero,
+        });
+    }
+
+    // Sample a flat-top height field matching `extrude_half_d` so vertical X-slices
+    // used during edge-on mid-spin angles match the exact thickness of the Z-extrusion.
     let pad = 3.0_f32;
     let x0 = bounds.min_x - pad;
     let y0 = bounds.min_y - pad;
     let span_x = (bounds.width() + pad * 2.0).max(1.0);
     let span_y = (bounds.height() + pad * 2.0).max(1.0);
-    let nx = 54_usize;
-    let ny = 54_usize;
+    let nx = 44_usize;
+    let ny = 44_usize;
     let step_x = span_x / (nx - 1) as f32;
     let step_y = span_y / (ny - 1) as f32;
-
-    // Fillet radius scales proportionally with silhouette size and requested depth.
-    let fillet_radius = (depth * 1.65).clamp(5.0, 16.0);
     let mut field = vec![0.0_f32; nx * ny];
 
     for iy in 0..ny {
@@ -157,50 +169,9 @@ pub fn build_volume(spec: &BotSilhouetteSpec, depth: f32) -> AvatarVolume {
         for ix in 0..nx {
             let x = x0 + ix as f32 * step_x;
             if is_inside_nonzero(&polygons, x, y) {
-                let d = edge_distance(&polygons, x, y);
-                field[iy * nx + ix] = height_profile(d, depth, fillet_radius);
+                field[iy * nx + ix] = extrude_half_d;
             }
         }
-    }
-
-    // Build symmetric Z cross-sections from back (-depth) to front (+depth).
-    // Level 0 uses the exact original silhouette polygons with NonZero fill rule
-    // so holes (e.g. Mug handle) and crisp tips stay razor-sharp.
-    let positive_levels: [f32; 6] = [0.16, 0.34, 0.52, 0.69, 0.84, 0.94];
-    let mut contour_levels: Vec<(f32, Vec<Vec<Pt>>)> = Vec::with_capacity(positive_levels.len());
-    for &frac in &positive_levels {
-        let level_z = depth * frac;
-        let loops = extract_level_contours(&field, nx, ny, x0, y0, step_x, step_y, level_z);
-        if !loops.is_empty() {
-            contour_levels.push((frac, loops));
-        }
-    }
-
-    let mut z_slices = Vec::with_capacity(contour_levels.len() * 2 + 1);
-    // Back half (most negative Z first)
-    for (frac, loops) in contour_levels.iter().rev() {
-        z_slices.push(VolumeSlice {
-            coord: -depth * *frac,
-            normalized: *frac,
-            loops: loops.clone(),
-            fill_rule: SliceFillRule::EvenOdd,
-        });
-    }
-    // Core silhouette midplane at z = 0
-    z_slices.push(VolumeSlice {
-        coord: 0.0,
-        normalized: 0.0,
-        loops: polygons.clone(),
-        fill_rule: SliceFillRule::NonZero,
-    });
-    // Front half (positive Z)
-    for (frac, loops) in contour_levels {
-        z_slices.push(VolumeSlice {
-            coord: depth * frac,
-            normalized: frac,
-            loops,
-            fill_rule: SliceFillRule::EvenOdd,
-        });
     }
 
     // Build X-slices (vertical cross-section profiles in the Y-Z plane) for steep yaw rotations.
@@ -227,31 +198,18 @@ pub fn build_volume(spec: &BotSilhouetteSpec, depth: f32) -> AvatarVolume {
         }
     }
 
-    let eye_plane = compute_eye_plane(&polygons, resolved_spec.eyes, depth, fillet_radius, &bounds);
+    let eye_plane = compute_eye_plane(&polygons, resolved_spec.eyes, extrude_half_d, &bounds);
 
     AvatarVolume {
         id: resolved_spec.id,
         bounds,
         pivot,
-        depth,
+        depth: extrude_half_d,
         base_polygons: polygons,
         z_slices,
         x_slices,
         eye_plane,
     }
-}
-
-/// Elliptical dome-edge fillet profile mapping inward distance `d` -> surface height `z`.
-#[inline]
-fn height_profile(d: f32, depth: f32, fillet_radius: f32) -> f32 {
-    if d <= 0.0 {
-        return 0.0;
-    }
-    let u = (d / fillet_radius).clamp(0.0, 1.0);
-    // Super-elliptical pillow curve: fast rise near the edge, gentle dome in the center.
-    let edge_dome = (1.0 - (1.0 - u) * (1.0 - u)).sqrt();
-    let subtle_crown = 0.08 * ((d - fillet_radius).max(0.0) / (fillet_radius * 2.0)).min(1.0);
-    depth * (0.92 * edge_dome + subtle_crown).min(1.0)
 }
 
 /// Samples a vertical `(y, z)` profile at column `gx` and builds closed loops
@@ -307,34 +265,18 @@ fn compute_eye_plane(
     polygons: &[Vec<Pt>],
     eyes: BotSilhouetteEyes,
     depth: f32,
-    fillet_radius: f32,
     bounds: &Bounds2D,
 ) -> EyePlane {
     let half_sep = eyes.spacing * 0.5;
     let left = [eyes.x - half_sep, eyes.y];
     let right = [eyes.x + half_sep, eyes.y];
 
-    let sample_h = |x: f32, y: f32| {
-        if is_inside_nonzero(polygons, x, y) {
-            height_profile(edge_distance(polygons, x, y), depth, fillet_radius)
-        } else {
-            depth * 0.8
-        }
-    };
-
-    let zl = sample_h(left[0], left[1]);
-    let zr = sample_h(right[0], right[1]);
-    let zc = sample_h(eyes.x, eyes.y);
-    let surface_z = (zc * 0.5 + (zl + zr) * 0.25).max(depth * 0.72) + 0.55;
-
-    let eps = 2.0_f32;
-    let slope_x = (sample_h(eyes.x + eps, eyes.y) - sample_h(eyes.x - eps, eyes.y)) / (2.0 * eps);
-    let slope_y = (sample_h(eyes.x, eyes.y + eps) - sample_h(eyes.x, eyes.y - eps)) / (2.0 * eps);
+    let surface_z = depth + 0.35;
 
     let min_clearance =
         edge_distance(polygons, left[0], left[1]).min(edge_distance(polygons, right[0], right[1]));
 
-    // Allow subtle readability boost up to 1.25x if generous edge clearance exists.
+    // Allow subtle readability boost up to 1.14x if generous edge clearance exists.
     let safe_boost = if min_clearance > BASE_EYE_RADIUS * eyes.scale * 2.2 {
         1.14
     } else {
@@ -352,8 +294,8 @@ fn compute_eye_plane(
         spacing: eyes.spacing,
         scale: effective_scale,
         surface_z,
-        slope_x: slope_x.clamp(-0.35, 0.35),
-        slope_y: slope_y.clamp(-0.35, 0.35),
+        slope_x: 0.0,
+        slope_y: 0.0,
         gaze_range: [gaze_x, gaze_y],
     }
 }
