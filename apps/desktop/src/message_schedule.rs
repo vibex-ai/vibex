@@ -215,6 +215,12 @@ impl MessageScheduleEditor {
     pub(super) fn target(&self) -> &MessageScheduleTarget {
         &self.target
     }
+
+    pub(super) fn remap_queued_message_id(&mut self, from: u64, to: u64) {
+        if self.target == MessageScheduleTarget::Queued(from) {
+            self.target = MessageScheduleTarget::Queued(to);
+        }
+    }
 }
 
 struct MessageScheduleEditorView {
@@ -671,6 +677,7 @@ impl VibexWorkbench {
                         unix_timestamp_ms() + (seconds * 1_000) as i64
                     }
                 });
+                let mut updated_session_id = None;
                 if let Some(message) = self
                     .composer_queue
                     .iter_mut()
@@ -679,6 +686,17 @@ impl VibexWorkbench {
                     message.scheduled_at_ms = at_ms;
                     self.composer_queue_ready_after_continuation_session_ids
                         .insert(message.session_id.to_string());
+                    updated_session_id = Some(message.session_id.as_str().to_string());
+                }
+                if let Some(session_id) = updated_session_id {
+                    self.enqueue_remote_queue_mutation(
+                        vibex_core::RemoteSidebarOrganizationMutation::SetScheduledSend {
+                            session_id,
+                            message_id: *id,
+                            scheduled_at_ms: at_ms,
+                        },
+                        cx,
+                    );
                 }
                 self.start_message_schedule_timer(window, cx);
                 self.publish_sidebar_invalidation();
@@ -1003,6 +1021,9 @@ impl VibexWorkbench {
     /// still fail to become durable, and the reader's message would be lost
     /// rather than deduplicated.
     pub(super) fn persist_composer_queue(&mut self) {
+        if self.ui_state.sidebar.active_authority() != SidebarUiState::LOCAL_AUTHORITY {
+            return;
+        }
         self.ui_state.composer.queue = self
             .composer_queue
             .iter()
@@ -1023,10 +1044,7 @@ impl VibexWorkbench {
     /// The sends this shell is holding for a later hour, as the shared view
     /// publishes them to the clients that are not the one waiting.
     pub(super) fn published_scheduled_sends(&self) -> Vec<SidebarScheduledSend> {
-        self.composer_queue
-            .iter()
-            .filter_map(published_scheduled_send)
-            .collect()
+        published_scheduled_sends_from(&self.composer_queue)
     }
 
     /// The whole pre-send queue, as the shared view publishes it.
@@ -1039,18 +1057,7 @@ impl VibexWorkbench {
     /// will be sent with and any command it runs — because a client addresses a
     /// message by its id and never builds one.
     pub(super) fn published_queued_sends(&self) -> Vec<SidebarQueuedSend> {
-        self.composer_queue
-            .iter()
-            .map(|message| SidebarQueuedSend {
-                message_id: message.id,
-                session_id: message.session_id.as_str().to_string(),
-                text: message.text.clone(),
-                attachments: message.attachments.clone(),
-                mentions: message.mentions.clone(),
-                scheduled_at_ms: message.scheduled_at_ms,
-                desired_runtime: Some(message.desired_runtime.clone()),
-            })
-            .collect()
+        published_queued_sends_from(&self.composer_queue)
     }
 
     /// Move, or take away, the hour one queued message waits for.
@@ -1350,35 +1357,33 @@ impl VibexWorkbench {
     /// carries is the one a send may already have used, and restoring the
     /// stored copy would resurrect a key the authority no longer matches.
     pub(super) fn restore_composer_queue(&mut self, queue: Vec<ComposerQueueEntry>) {
-        let stored = queue
-            .into_iter()
-            .filter_map(restored_composer_message)
-            .collect::<Vec<_>>();
         let live = std::mem::take(&mut self.composer_queue);
-        let mut merged = Vec::with_capacity(stored.len().max(live.len()));
-        let mut remaining = live.into_iter().peekable();
-        for entry in stored {
-            if remaining
-                .peek()
-                .is_some_and(|message| message.dispatch_key == entry.dispatch_key)
-            {
-                merged.extend(remaining.next());
-            } else if !remaining
-                .clone()
-                .any(|message| message.dispatch_key == entry.dispatch_key)
-            {
-                merged.push(entry);
-            }
-        }
-        merged.extend(remaining);
+        let (merged, serial) = merge_restored_composer_queue(live, queue);
         self.composer_queue = merged;
-        self.composer_queue_serial = self
-            .composer_queue
-            .iter()
-            .map(|message| message.id)
-            .max()
-            .unwrap_or(0);
+        self.composer_queue_serial = self.composer_queue_serial.max(serial);
         self.composer_queue_restore_pending = !self.composer_queue.is_empty();
+    }
+
+    /// Restores the persisted embedded queue into the embedded authority even
+    /// when `ui_state` loaded with a remote server as its last active
+    /// authority.
+    pub(super) fn restore_composer_queue_for_local_authority(
+        &mut self,
+        queue: Vec<ComposerQueueEntry>,
+    ) {
+        if self.ui_state.sidebar.active_authority() == SidebarUiState::LOCAL_AUTHORITY {
+            self.restore_composer_queue(queue);
+            return;
+        }
+        let parked = self
+            .parked_composer_queues
+            .entry(SidebarUiState::LOCAL_AUTHORITY.to_string())
+            .or_default();
+        let live = std::mem::take(&mut parked.queue);
+        let (merged, serial) = merge_restored_composer_queue(live, queue);
+        parked.queue = merged;
+        parked.serial = parked.serial.max(serial);
+        parked.restore_pending = !parked.queue.is_empty();
     }
 
     /// Resolves one queued session absent from the navigation roots.
@@ -1515,7 +1520,7 @@ impl VibexWorkbench {
     /// queue must not touch. It is dropped and its optimistic row is discarded,
     /// because the authoritative timeline already holds the turn.
     pub(super) fn prune_composer_queue_against_submissions(&mut self, cx: &mut Context<Self>) {
-        let Some(runtime) = self.runtime.clone() else {
+        let Some(runtime) = self.local_authority() else {
             // A remote authority answers through the backend, and its record is
             // the authority's own; the durable key on the entry is what makes a
             // replay there the same submission, so nothing is pruned blindly.
@@ -1686,6 +1691,9 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.remote_authority_dispatches_composer_queue() {
+            return;
+        }
         // A deadline only matters once its message reaches the head of the
         // queue, but the head is re-evaluated on every tick rather than only
         // for the sessions that hold a due message: the queue is one list, and
@@ -1920,6 +1928,57 @@ fn restored_composer_message(entry: ComposerQueueEntry) -> Option<ComposerQueueM
             .dispatch_key
             .unwrap_or_else(mint_composer_queue_dispatch_key),
     })
+}
+
+pub(super) fn published_scheduled_sends_from(
+    queue: &[ComposerQueueMessage],
+) -> Vec<SidebarScheduledSend> {
+    queue.iter().filter_map(published_scheduled_send).collect()
+}
+
+pub(super) fn published_queued_sends_from(
+    queue: &[ComposerQueueMessage],
+) -> Vec<SidebarQueuedSend> {
+    queue
+        .iter()
+        .map(|message| SidebarQueuedSend {
+            message_id: message.id,
+            session_id: message.session_id.as_str().to_string(),
+            text: message.text.clone(),
+            attachments: message.attachments.clone(),
+            mentions: message.mentions.clone(),
+            scheduled_at_ms: message.scheduled_at_ms,
+            desired_runtime: Some(message.desired_runtime.clone()),
+        })
+        .collect()
+}
+
+fn merge_restored_composer_queue(
+    live: Vec<ComposerQueueMessage>,
+    queue: Vec<ComposerQueueEntry>,
+) -> (Vec<ComposerQueueMessage>, u64) {
+    let stored = queue
+        .into_iter()
+        .filter_map(restored_composer_message)
+        .collect::<Vec<_>>();
+    let mut merged = Vec::with_capacity(stored.len().max(live.len()));
+    let mut remaining = live.into_iter().peekable();
+    for entry in stored {
+        if remaining
+            .peek()
+            .is_some_and(|message| message.dispatch_key == entry.dispatch_key)
+        {
+            merged.extend(remaining.next());
+        } else if !remaining
+            .clone()
+            .any(|message| message.dispatch_key == entry.dispatch_key)
+        {
+            merged.push(entry);
+        }
+    }
+    merged.extend(remaining);
+    let serial = merged.iter().map(|message| message.id).max().unwrap_or(0);
+    (merged, serial)
 }
 
 #[cfg(test)]

@@ -2726,6 +2726,20 @@ fn mint_composer_queue_dispatch_key() -> String {
     format!("gpui:queued:{}", RequestId::new().as_str())
 }
 
+#[derive(Default)]
+struct ParkedComposerQueueState {
+    queue: Vec<ComposerQueueMessage>,
+    serial: u64,
+    restore_pending: bool,
+    synced_remote_message_ids: BTreeSet<u64>,
+    manual_session_ids: BTreeSet<String>,
+    paused_session_ids: BTreeSet<String>,
+    ready_after_continuation_session_ids: BTreeSet<String>,
+    interrupted_session_ids: BTreeSet<String>,
+    steering_dispatches: BTreeMap<String, u64>,
+    dispatch_fences: BTreeMap<String, ComposerQueueDispatchFence>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ComposerQueueInterruptBehavior {
     Pause,
@@ -6747,6 +6761,7 @@ struct PendingRemoteSidebarMutation {
     mutation: vibex_core::RemoteSidebarOrganizationMutation,
     local_created_folder_id: Option<String>,
     local_created_group_id: Option<String>,
+    local_enqueued_message_id: Option<u64>,
 }
 
 fn remote_sidebar_item_ref(item: &SidebarOrganizationItem) -> vibex_core::RemoteSidebarItemRef {
@@ -6912,6 +6927,53 @@ fn remap_remote_sidebar_group_id(
         }
         _ => {}
     }
+}
+
+fn remap_remote_sidebar_queued_message_id(
+    mutation: &mut vibex_core::RemoteSidebarOrganizationMutation,
+    from: u64,
+    to: u64,
+) {
+    match mutation {
+        vibex_core::RemoteSidebarOrganizationMutation::SetQueuedSend { message_id, .. }
+        | vibex_core::RemoteSidebarOrganizationMutation::SetScheduledSend { message_id, .. }
+        | vibex_core::RemoteSidebarOrganizationMutation::RemoveQueuedSend { message_id, .. }
+        | vibex_core::RemoteSidebarOrganizationMutation::SendQueuedSendNow { message_id, .. }
+            if *message_id == from =>
+        {
+            *message_id = to;
+        }
+        vibex_core::RemoteSidebarOrganizationMutation::MoveQueuedSend {
+            message_id,
+            before_message_id,
+            ..
+        } => {
+            if *message_id == from {
+                *message_id = to;
+            }
+            if *before_message_id == Some(from) {
+                *before_message_id = Some(to);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn remote_sidebar_mutation_is_queue_mutation(
+    mutation: &vibex_core::RemoteSidebarOrganizationMutation,
+) -> bool {
+    matches!(
+        mutation,
+        vibex_core::RemoteSidebarOrganizationMutation::EnqueueQueuedSend { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::EnqueueScheduledSend { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::SetQueuedSend { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::SetScheduledSend { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::RemoveQueuedSend { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::MoveQueuedSend { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::SetQueuePaused { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::SetQueueManual { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::SendQueuedSendNow { .. }
+    )
 }
 
 fn sidebar_animation_id(scope: &'static str, state: SidebarAnimationState) -> ElementId {
@@ -13348,9 +13410,11 @@ pub struct VibexWorkbench {
     /// not spin on every render.
     timeline_inline_attachment_detail_failed: BTreeSet<(String, String)>,
     remote_sidebar_organization_revision: Option<u64>,
+    remote_sidebar_queue_sync_disabled: bool,
     pending_remote_sidebar_mutations: VecDeque<PendingRemoteSidebarMutation>,
     remote_sidebar_mutation_task: Option<Task<()>>,
     remote_sidebar_sync_generation: u64,
+    remote_sidebar_mutation_epoch: u64,
     /// Monotonic counter incremented on every authority switch so detached
     /// background submission callbacks from a previous authority never mutate
     /// the newly installed authority's workbench state.
@@ -14130,6 +14194,13 @@ pub struct VibexWorkbench {
     /// entries stay untouched until then, so a session that simply has not
     /// loaded cannot be mistaken for one that was deleted.
     composer_queue_restore_pending: bool,
+    /// Queue message ids confirmed to exist on the active remote authority.
+    /// Entries absent from this set are optimistic local additions not yet
+    /// confirmed on the server and are preserved across snapshot refreshes.
+    composer_queue_synced_remote_message_ids: BTreeSet<u64>,
+    /// Authority-scoped composer queue states parked while another authority is
+    /// displayed, keyed by sidebar authority (`local` or `server:<id>`).
+    parked_composer_queues: BTreeMap<String, ParkedComposerQueueState>,
     composer_queue_session_loads: BTreeSet<String>,
     /// Whether the authoritative session list has been read at least once. The
     /// restored queue waits for it before it is adopted or pruned.
@@ -15746,9 +15817,11 @@ impl VibexWorkbench {
             remote_ui_browser_service: None,
             timeline_inline_attachment_detail_failed: BTreeSet::new(),
             remote_sidebar_organization_revision: None,
+            remote_sidebar_queue_sync_disabled: false,
             pending_remote_sidebar_mutations: VecDeque::new(),
             remote_sidebar_mutation_task: None,
             remote_sidebar_sync_generation: 0,
+            remote_sidebar_mutation_epoch: 0,
             authority_generation: 0,
             ssh_provisioning: None,
             ssh_provisioning_start_task: None,
@@ -16076,6 +16149,8 @@ impl VibexWorkbench {
             composer_queue: Vec::new(),
             composer_queue_serial: 0,
             composer_queue_restore_pending: false,
+            composer_queue_synced_remote_message_ids: BTreeSet::new(),
+            parked_composer_queues: BTreeMap::new(),
             composer_queue_session_loads: BTreeSet::new(),
             sessions_loaded: false,
             composer_queue_manual_session_ids: BTreeSet::new(),
@@ -17760,6 +17835,19 @@ impl VibexWorkbench {
         view.project_appearances = parked.project_appearances;
         view.worktree_titles = parked.worktree_titles;
         view.project_location_preferences = parked.project_location_preferences;
+        if let Some(parked_queue) = self.parked_composer_queues.get(authority) {
+            view.queued_sends = message_schedule::published_queued_sends_from(&parked_queue.queue);
+            view.scheduled_sends =
+                message_schedule::published_scheduled_sends_from(&parked_queue.queue);
+            view.paused_queue_session_ids = parked_queue.paused_session_ids.clone();
+            view.manual_queue_session_ids = parked_queue.manual_session_ids.clone();
+        } else {
+            view.queued_sends.clear();
+            view.scheduled_sends.clear();
+            view.paused_queue_session_ids.clear();
+            view.manual_queue_session_ids.clear();
+        }
+        sidebar_organization_revision(&mut view);
         view
     }
 
@@ -17903,11 +17991,366 @@ impl VibexWorkbench {
         }
     }
 
+    fn remote_server_kind(&self) -> Option<vibex_core::RemoteServerKind> {
+        let client = self.remote_client.as_ref()?;
+        client
+            .backend
+            .transport()
+            .server_info()
+            .map(|info| info.server_kind)
+            .or_else(|| {
+                self.runtime_registry
+                    .remote(&client.runtime_id)
+                    .map(RegisteredRuntime::server_kind)
+            })
+    }
+
+    /// Whether the connected remote authority already runs its own queue
+    /// dispatcher and schedule clock (`RemoteServerKind::Desktop`).
+    ///
+    /// Headless remote runtimes (`vibex-server`) persist and mirror the queue
+    /// via sidebar organization mutations without running a background
+    /// dispatcher, so the Desktop client still dispatches queued messages
+    /// against them.
+    pub(super) fn remote_authority_dispatches_composer_queue(&self) -> bool {
+        self.remote_client.is_some()
+            && !self.remote_sidebar_queue_sync_disabled
+            && self.remote_server_kind() == Some(vibex_core::RemoteServerKind::Desktop)
+    }
+
+    fn park_active_composer_queue(&mut self, authority: &str) {
+        if authority == SidebarUiState::LOCAL_AUTHORITY {
+            self.persist_composer_queue();
+        }
+        let parked = ParkedComposerQueueState {
+            queue: std::mem::take(&mut self.composer_queue),
+            serial: std::mem::take(&mut self.composer_queue_serial),
+            restore_pending: std::mem::take(&mut self.composer_queue_restore_pending),
+            synced_remote_message_ids: std::mem::take(
+                &mut self.composer_queue_synced_remote_message_ids,
+            ),
+            manual_session_ids: std::mem::take(&mut self.composer_queue_manual_session_ids),
+            paused_session_ids: std::mem::take(&mut self.composer_queue_paused_session_ids),
+            ready_after_continuation_session_ids: std::mem::take(
+                &mut self.composer_queue_ready_after_continuation_session_ids,
+            ),
+            interrupted_session_ids: std::mem::take(
+                &mut self.composer_queue_interrupted_session_ids,
+            ),
+            steering_dispatches: std::mem::take(&mut self.composer_queue_steering_dispatches),
+            dispatch_fences: std::mem::take(&mut self.composer_queue_dispatch_fences),
+        };
+        self.parked_composer_queues
+            .insert(authority.to_string(), parked);
+        self.message_schedule_task = None;
+        self.composer_queue_editing_id = None;
+        self.composer_queue_edit_attachments.clear();
+        self.composer_queue_edit_geometry.input_bounds = None;
+        self.composer_queue_edit_in_composer = None;
+        self.composer_queue_drop_target = None;
+        self.composer_queue_session_loads.clear();
+        if matches!(
+            self.message_schedule_open,
+            Some(MessageScheduleTarget::Queued(_))
+        ) {
+            self.message_schedule_open = None;
+            self.message_schedule_editor = None;
+        }
+    }
+
+    fn restore_parked_composer_queue(&mut self, authority: &str) {
+        let parked = self
+            .parked_composer_queues
+            .remove(authority)
+            .unwrap_or_default();
+        self.composer_queue = parked.queue;
+        self.composer_queue_serial = parked.serial;
+        self.composer_queue_restore_pending = parked.restore_pending;
+        self.composer_queue_synced_remote_message_ids = parked.synced_remote_message_ids;
+        self.composer_queue_manual_session_ids = parked.manual_session_ids;
+        self.composer_queue_paused_session_ids = parked.paused_session_ids;
+        self.composer_queue_ready_after_continuation_session_ids =
+            parked.ready_after_continuation_session_ids;
+        self.composer_queue_interrupted_session_ids = parked.interrupted_session_ids;
+        self.composer_queue_steering_dispatches = parked.steering_dispatches;
+        self.composer_queue_dispatch_fences = parked.dispatch_fences;
+        self.remote_sidebar_queue_sync_disabled = false;
+    }
+
+    fn remap_local_composer_queue_message_id(&mut self, from: u64, to: u64) {
+        if from == to {
+            return;
+        }
+        if let Some(message) = self
+            .composer_queue
+            .iter_mut()
+            .find(|message| message.id == from)
+        {
+            message.id = to;
+        }
+        self.composer_queue_serial = self.composer_queue_serial.max(to);
+        if self.composer_queue_editing_id == Some(from) {
+            self.composer_queue_editing_id = Some(to);
+        }
+        if let Some(edit) = self.composer_queue_edit_in_composer.as_mut()
+            && edit.message_id == from
+        {
+            edit.message_id = to;
+        }
+        for view in self.session_views.values_mut() {
+            if view.composer_queue_editing_id == Some(from) {
+                view.composer_queue_editing_id = Some(to);
+            }
+            if let Some(edit) = view.composer_queue_edit_in_composer.as_mut()
+                && edit.message_id == from
+            {
+                edit.message_id = to;
+            }
+        }
+        if self.message_schedule_open == Some(MessageScheduleTarget::Queued(from)) {
+            self.message_schedule_open = Some(MessageScheduleTarget::Queued(to));
+        }
+        if let Some(editor) = self.message_schedule_editor.as_mut() {
+            editor.remap_queued_message_id(from, to);
+        }
+        for message_id in self.composer_queue_steering_dispatches.values_mut() {
+            if *message_id == from {
+                *message_id = to;
+            }
+        }
+        if let Some(session_id) = self.in_flight_native_steer_message_ids.remove(&from) {
+            self.in_flight_native_steer_message_ids
+                .insert(to, session_id);
+        }
+        for queued in &mut self.pending_remote_sidebar_mutations {
+            if queued.local_enqueued_message_id == Some(from) {
+                queued.local_enqueued_message_id = Some(to);
+            }
+            remap_remote_sidebar_queued_message_id(&mut queued.mutation, from, to);
+        }
+    }
+
+    fn apply_remote_composer_queue_snapshot(&mut self, view: &SidebarOrganizationView) {
+        if self.remote_sidebar_queue_sync_disabled {
+            return;
+        }
+        let mut remaining_old = std::mem::take(&mut self.composer_queue);
+        let old_synced = std::mem::take(&mut self.composer_queue_synced_remote_message_ids);
+        let mut new_queue = Vec::with_capacity(view.queued_sends.len());
+        let mut new_synced = BTreeSet::new();
+        let mut pending_remaps: Vec<(u64, u64)> = Vec::new();
+        let mut max_id = self.composer_queue_serial;
+
+        for remote_entry in &view.queued_sends {
+            let Ok(session_id) = VibexSessionId::parse(&remote_entry.session_id) else {
+                continue;
+            };
+            max_id = max_id.max(remote_entry.message_id);
+            let matched_pos = remaining_old
+                .iter()
+                .position(|msg| old_synced.contains(&msg.id) && msg.id == remote_entry.message_id)
+                .or_else(|| {
+                    remaining_old.iter().position(|msg| {
+                        !old_synced.contains(&msg.id)
+                            && msg.session_id == session_id
+                            && msg.text == remote_entry.text
+                            && msg.attachments == remote_entry.attachments
+                            && msg.mentions == remote_entry.mentions
+                            && msg.scheduled_at_ms == remote_entry.scheduled_at_ms
+                    })
+                });
+            if let Some(pos) = matched_pos {
+                let mut existing = remaining_old.remove(pos);
+                let old_id = existing.id;
+                existing.id = remote_entry.message_id;
+                existing.session_id = session_id;
+                existing.text = remote_entry.text.clone();
+                existing.attachments = remote_entry.attachments.clone();
+                existing.mentions = remote_entry.mentions.clone();
+                existing.scheduled_at_ms = remote_entry.scheduled_at_ms;
+                if let Some(runtime) = &remote_entry.desired_runtime {
+                    existing.desired_runtime = runtime.clone();
+                }
+                if old_id != remote_entry.message_id {
+                    pending_remaps.push((old_id, remote_entry.message_id));
+                }
+                new_queue.push(existing);
+            } else {
+                let desired_runtime = remote_entry
+                    .desired_runtime
+                    .clone()
+                    .or_else(|| self.runtime_selection_for_queued_session(&session_id))
+                    .or_else(|| self.ui_state.composer.default_runtime_selection.clone())
+                    .unwrap_or_else(|| {
+                        let agent_id = self
+                            .registered_session(session_id.as_str())
+                            .map(|session| session.agent_id.clone())
+                            .unwrap_or_else(|| {
+                                AgentId::parse("codex").expect("valid fallback agent id")
+                            });
+                        SessionRuntimeSelection::agent_default(
+                            agent_id,
+                            vibex_core::AgentAuthContextId::new(),
+                        )
+                    });
+                new_queue.push(ComposerQueueMessage {
+                    id: remote_entry.message_id,
+                    session_id,
+                    desired_runtime,
+                    text: remote_entry.text.clone(),
+                    attachments: remote_entry.attachments.clone(),
+                    command_invocation: None,
+                    scheduled_at_ms: remote_entry.scheduled_at_ms,
+                    mentions: remote_entry.mentions.clone(),
+                    dispatch_key: mint_composer_queue_dispatch_key(),
+                });
+            }
+            new_synced.insert(remote_entry.message_id);
+        }
+
+        // Preserve any unsynced optimistic local entries (e.g. queued right
+        // before switching authorities before the RPC landed), renumbering if
+        // an optimistic local id collided with a server-confirmed id.
+        for mut unsynced in remaining_old {
+            if old_synced.contains(&unsynced.id) {
+                continue;
+            }
+            if new_synced.contains(&unsynced.id)
+                || new_queue.iter().any(|msg| msg.id == unsynced.id)
+            {
+                max_id = max_id.saturating_add(1).max(1);
+                let old_id = unsynced.id;
+                unsynced.id = max_id;
+                pending_remaps.push((old_id, max_id));
+            } else {
+                max_id = max_id.max(unsynced.id);
+            }
+            new_queue.push(unsynced);
+        }
+
+        self.composer_queue = new_queue;
+        self.composer_queue_synced_remote_message_ids = new_synced;
+        self.composer_queue_serial = max_id;
+        for (from, to) in pending_remaps {
+            self.remap_local_composer_queue_message_id(from, to);
+        }
+        if self.composer_queue_editing_id.is_some_and(|editing_id| {
+            !self
+                .composer_queue
+                .iter()
+                .any(|message| message.id == editing_id)
+        }) {
+            self.composer_queue_editing_id = None;
+            self.composer_queue_edit_attachments.clear();
+            self.composer_queue_edit_geometry.input_bounds = None;
+        }
+        if self.composer_queue_edit_in_composer.is_some_and(|edit| {
+            !self
+                .composer_queue
+                .iter()
+                .any(|message| message.id == edit.message_id)
+        }) {
+            self.composer_queue_edit_in_composer = None;
+        }
+        self.composer_queue_manual_session_ids = view.manual_queue_session_ids.clone();
+        if self.remote_authority_dispatches_composer_queue()
+            || !view.paused_queue_session_ids.is_empty()
+        {
+            self.composer_queue_paused_session_ids = view.paused_queue_session_ids.clone();
+        } else {
+            let queued_sessions: BTreeSet<&str> = self
+                .composer_queue
+                .iter()
+                .map(|message| message.session_id.as_str())
+                .collect();
+            self.composer_queue_paused_session_ids
+                .retain(|session_id| queued_sessions.contains(session_id.as_str()));
+        }
+        self.apply_pending_scheduled_titles();
+    }
+
+    pub(super) fn enqueue_remote_queue_mutation(
+        &mut self,
+        mutation: vibex_core::RemoteSidebarOrganizationMutation,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_client.is_none() || self.remote_sidebar_queue_sync_disabled {
+            return;
+        }
+        self.enqueue_remote_sidebar_mutation(mutation, cx);
+    }
+
+    fn enqueue_remote_composer_queue_message(
+        &mut self,
+        message: &ComposerQueueMessage,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_client.is_none() || self.remote_sidebar_queue_sync_disabled {
+            return;
+        }
+        let mutation = if let Some(scheduled_at_ms) = message.scheduled_at_ms {
+            vibex_core::RemoteSidebarOrganizationMutation::EnqueueScheduledSend {
+                session_id: message.session_id.as_str().to_string(),
+                text: message.text.clone(),
+                attachments: message.attachments.clone(),
+                mentions: message.mentions.clone(),
+                scheduled_at_ms,
+                desired_runtime: Some(message.desired_runtime.clone()),
+            }
+        } else {
+            vibex_core::RemoteSidebarOrganizationMutation::EnqueueQueuedSend {
+                session_id: message.session_id.as_str().to_string(),
+                text: message.text.clone(),
+                attachments: message.attachments.clone(),
+                mentions: message.mentions.clone(),
+                desired_runtime: Some(message.desired_runtime.clone()),
+            }
+        };
+        self.remote_sidebar_mutation_epoch = self.remote_sidebar_mutation_epoch.wrapping_add(1);
+        self.pending_remote_sidebar_mutations
+            .push_back(PendingRemoteSidebarMutation {
+                mutation,
+                local_created_folder_id: None,
+                local_created_group_id: None,
+                local_enqueued_message_id: Some(message.id),
+            });
+        self.drain_remote_sidebar_mutations(cx);
+    }
+
+    fn sync_unsynced_remote_composer_queue_messages(&mut self, cx: &mut Context<Self>) {
+        if self.remote_client.is_none() || self.remote_sidebar_queue_sync_disabled {
+            return;
+        }
+        let already_pending: BTreeSet<u64> = self
+            .pending_remote_sidebar_mutations
+            .iter()
+            .filter_map(|pending| pending.local_enqueued_message_id)
+            .collect();
+        let unsynced: Vec<ComposerQueueMessage> = self
+            .composer_queue
+            .iter()
+            .filter(|message| {
+                !self
+                    .composer_queue_synced_remote_message_ids
+                    .contains(&message.id)
+                    && !already_pending.contains(&message.id)
+            })
+            .cloned()
+            .collect();
+        for message in unsynced {
+            self.enqueue_remote_composer_queue_message(&message, cx);
+        }
+    }
+
     fn apply_remote_sidebar_organization_snapshot(
         &mut self,
         snapshot: &vibex_core::RemoteSidebarOrganizationSnapshot,
     ) {
         let view = SidebarOrganizationView::from_remote(snapshot);
+        // Hydrate the remote pre-send queue even when the remote sidebar has no
+        // custom folders or ordering yet, so switching away and back always
+        // restores queued messages from the remote authority.
+        self.apply_remote_composer_queue_snapshot(&view);
         if self.remote_sidebar_organization_revision.is_none()
             && !remote_sidebar_view_has_arrangement(&view)
             && local_sidebar_has_arrangement(&self.ui_state.sidebar, &self.sidebar_state)
@@ -17947,11 +18390,13 @@ impl VibexWorkbench {
         if self.remote_client.is_none() {
             return;
         }
+        self.remote_sidebar_mutation_epoch = self.remote_sidebar_mutation_epoch.wrapping_add(1);
         self.pending_remote_sidebar_mutations
             .push_back(PendingRemoteSidebarMutation {
                 mutation,
                 local_created_folder_id: None,
                 local_created_group_id: None,
+                local_enqueued_message_id: None,
             });
         self.drain_remote_sidebar_mutations(cx);
     }
@@ -17965,11 +18410,13 @@ impl VibexWorkbench {
         if self.remote_client.is_none() {
             return;
         }
+        self.remote_sidebar_mutation_epoch = self.remote_sidebar_mutation_epoch.wrapping_add(1);
         self.pending_remote_sidebar_mutations
             .push_back(PendingRemoteSidebarMutation {
                 mutation,
                 local_created_folder_id: Some(local_folder_id),
                 local_created_group_id: None,
+                local_enqueued_message_id: None,
             });
         self.drain_remote_sidebar_mutations(cx);
     }
@@ -17983,11 +18430,13 @@ impl VibexWorkbench {
         if self.remote_client.is_none() {
             return;
         }
+        self.remote_sidebar_mutation_epoch = self.remote_sidebar_mutation_epoch.wrapping_add(1);
         self.pending_remote_sidebar_mutations
             .push_back(PendingRemoteSidebarMutation {
                 mutation,
                 local_created_folder_id: None,
                 local_created_group_id: Some(local_group_id),
+                local_enqueued_message_id: None,
             });
         self.drain_remote_sidebar_mutations(cx);
     }
@@ -18066,9 +18515,30 @@ impl VibexWorkbench {
                     .collect::<BTreeSet<_>>()
             })
             .unwrap_or_default();
+        let known_queued_message_ids = if pending.local_enqueued_message_id.is_some() {
+            self.composer_queue_synced_remote_message_ids.clone()
+        } else {
+            BTreeSet::new()
+        };
+        let enqueued_match = match &pending.mutation {
+            vibex_core::RemoteSidebarOrganizationMutation::EnqueueQueuedSend {
+                session_id,
+                text,
+                ..
+            } => Some((session_id.clone(), text.clone(), None)),
+            vibex_core::RemoteSidebarOrganizationMutation::EnqueueScheduledSend {
+                session_id,
+                text,
+                scheduled_at_ms,
+                ..
+            } => Some((session_id.clone(), text.clone(), Some(*scheduled_at_ms))),
+            _ => None,
+        };
+        let is_queue_mutation = remote_sidebar_mutation_is_queue_mutation(&pending.mutation);
         let mutation = pending.mutation;
         let local_created_folder_id = pending.local_created_folder_id;
         let local_created_group_id = pending.local_created_group_id;
+        let local_enqueued_message_id = pending.local_enqueued_message_id;
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
                 .sidebar()
@@ -18161,6 +18631,37 @@ impl VibexWorkbench {
                                     );
                                 }
                             }
+                            if let Some(local_id) = local_enqueued_message_id
+                                && let Some((target_session_id, target_text, target_schedule)) =
+                                    enqueued_match.as_ref()
+                            {
+                                let server_id = snapshot
+                                    .queued_sends
+                                    .iter()
+                                    .rev()
+                                    .find(|entry| {
+                                        !known_queued_message_ids.contains(&entry.message_id)
+                                            && entry.session_id == *target_session_id
+                                            && entry.text == *target_text
+                                            && entry.scheduled_at_ms == *target_schedule
+                                    })
+                                    .or_else(|| {
+                                        snapshot.queued_sends.iter().rev().find(|entry| {
+                                            !known_queued_message_ids.contains(&entry.message_id)
+                                                && entry.session_id == *target_session_id
+                                        })
+                                    })
+                                    .map(|entry| entry.message_id);
+                                if let Some(server_id) = server_id {
+                                    if server_id != local_id {
+                                        this.remap_local_composer_queue_message_id(
+                                            local_id, server_id,
+                                        );
+                                    }
+                                    this.composer_queue_synced_remote_message_ids
+                                        .insert(server_id);
+                                }
+                            }
                             if this.pending_remote_sidebar_mutations.is_empty() {
                                 this.apply_remote_sidebar_organization_snapshot(&snapshot);
                                 this.reconcile_sidebar_state();
@@ -18178,7 +18679,21 @@ impl VibexWorkbench {
                                 "Remote sidebar organization mutation failed"
                             );
                             if error.code == "remote_sidebar_organization_shell_unavailable" {
+                                this.remote_sidebar_queue_sync_disabled = true;
                                 this.pending_remote_sidebar_mutations.clear();
+                            } else if is_queue_mutation
+                                && matches!(
+                                    error.code.as_str(),
+                                    "unsupported_mutation" | "invalid_request" | "method_not_found"
+                                )
+                            {
+                                this.remote_sidebar_queue_sync_disabled = true;
+                                this.pending_remote_sidebar_mutations.retain(|queued| {
+                                    !remote_sidebar_mutation_is_queue_mutation(&queued.mutation)
+                                });
+                                if !this.pending_remote_sidebar_mutations.is_empty() {
+                                    this.drain_remote_sidebar_mutations(cx);
+                                }
                             } else if !this.pending_remote_sidebar_mutations.is_empty() {
                                 this.drain_remote_sidebar_mutations(cx);
                             }
@@ -18792,7 +19307,7 @@ impl VibexWorkbench {
         // The persisted copy stays where it is until the restored queue is
         // adopted, so a launch that never gets that far still leaves it on disk.
         let restored_queue = self.ui_state.composer.queue.clone();
-        self.restore_composer_queue(restored_queue);
+        self.restore_composer_queue_for_local_authority(restored_queue);
         self.sync_agent_streaming_surface_visibility();
         if let Some(config) = self.config.as_ref() {
             self.ui_state.desktop_behavior.launch_at_login =
@@ -23994,7 +24509,9 @@ impl VibexWorkbench {
         self.pending_new_session_titles.clear();
         self.authority_generation = self.authority_generation.wrapping_add(1);
         self.remote_sidebar_sync_generation = self.remote_sidebar_sync_generation.wrapping_add(1);
+        self.remote_sidebar_mutation_epoch = self.remote_sidebar_mutation_epoch.wrapping_add(1);
         self.remote_sidebar_organization_revision = None;
+        self.remote_sidebar_queue_sync_disabled = false;
         self.pending_remote_sidebar_mutations.clear();
         self.remote_sidebar_mutation_task = None;
         self.new_session_eligibility_error = None;
@@ -26576,6 +27093,7 @@ impl VibexWorkbench {
         // A provider mutation makes every in-flight enriched catalog stale.
         self.agent_catalog_generation = self.agent_catalog_generation.wrapping_add(1);
         let catalog_generation = self.agent_catalog_generation;
+        let sidebar_mutation_epoch = self.remote_sidebar_mutation_epoch;
         let shared_agent = self
             .shared_workflow
             .as_ref()
@@ -26872,8 +27390,9 @@ impl VibexWorkbench {
                             for session_id in auto_continue_sessions {
                                 this.sync_auto_continue_for_session(&session_id, cx);
                             }
-                            if this.ui_state.composer.queue_send_mode
-                                == ComposerQueueSendMode::Manual
+                            if this.remote_client.is_none()
+                                && this.ui_state.composer.queue_send_mode
+                                    == ComposerQueueSendMode::Manual
                             {
                                 this.composer_queue_manual_session_ids.extend(
                                     this.sessions
@@ -26881,15 +27400,15 @@ impl VibexWorkbench {
                                         .chain(this.delegated_sessions.values())
                                         .map(|session| session.id.as_str().to_string()),
                                 );
-                            } else {
-                                this.composer_queue_manual_session_ids.clear();
                             }
                             if let Some(snapshot) = remote_sidebar_organization.as_ref()
                                 && this.remote_client.is_some()
+                                && this.remote_sidebar_mutation_epoch == sidebar_mutation_epoch
                                 && this.remote_sidebar_mutation_task.is_none()
                                 && this.pending_remote_sidebar_mutations.is_empty()
                             {
                                 this.apply_remote_sidebar_organization_snapshot(snapshot);
+                                this.sync_unsynced_remote_composer_queue_messages(cx);
                             }
                             this.reconcile_sidebar_state();
                             this.recover_session_group_presentations(cx);
@@ -29132,9 +29651,12 @@ impl VibexWorkbench {
         if self.ui_state.sidebar.active_authority() == authority {
             return;
         }
+        let previous_authority = self.ui_state.sidebar.active_authority().to_string();
         // Flush the live selection state into the arrangement being parked.
         self.queue_agent_ui_state();
+        self.park_active_composer_queue(&previous_authority);
         self.ui_state.sidebar.switch_authority(authority);
+        self.restore_parked_composer_queue(authority);
         self.delegated_collapsed_ids = self
             .ui_state
             .sidebar
@@ -42561,7 +43083,9 @@ impl VibexWorkbench {
             || queue_paused
             || queue_has_messages
         {
+            let queued_snapshot = message.clone();
             self.composer_queue.push(message);
+            self.enqueue_remote_composer_queue_message(&queued_snapshot, cx);
             self.start_message_schedule_timer(window, cx);
             self.publish_sidebar_invalidation();
             self.composer_queue_changed();
@@ -42732,9 +43256,10 @@ impl VibexWorkbench {
             return false;
         };
         let session_id = message.session_id.clone();
-        message.text = text;
-        message.attachments = attachments;
-        message.mentions = composer_mentions(composer_input.read(cx).tokens());
+        let mentions = composer_mentions(composer_input.read(cx).tokens());
+        message.text = text.clone();
+        message.attachments = attachments.clone();
+        message.mentions = mentions.clone();
         message.command_invocation = None;
         if let Some(at_ms) = rescheduled_at_ms {
             message.scheduled_at_ms = Some(at_ms);
@@ -42748,6 +43273,26 @@ impl VibexWorkbench {
         self.reset_composer_history();
         self.mark_composer_queue_for_recheck(&session_id);
         self.composer_queue_changed();
+        self.enqueue_remote_queue_mutation(
+            vibex_core::RemoteSidebarOrganizationMutation::SetQueuedSend {
+                session_id: session_id.as_str().to_string(),
+                message_id: edit.message_id,
+                text,
+                attachments,
+                mentions,
+            },
+            cx,
+        );
+        if let Some(at_ms) = rescheduled_at_ms {
+            self.enqueue_remote_queue_mutation(
+                vibex_core::RemoteSidebarOrganizationMutation::SetScheduledSend {
+                    session_id: session_id.as_str().to_string(),
+                    message_id: edit.message_id,
+                    scheduled_at_ms: Some(at_ms),
+                },
+                cx,
+            );
+        }
         // A preserved or newly picked deadline still needs its timer armed.
         self.start_message_schedule_timer(window, cx);
         cx.notify();
@@ -43168,7 +43713,16 @@ impl VibexWorkbench {
                         }
                     }
                 }
-                let _ = window;
+                if completed {
+                    this.composer_queue_interrupted_session_ids
+                        .remove(submitted_session_id.as_str());
+                    this.maybe_dispatch_next_composer_queue_message(
+                        Some(&submitted_session_id),
+                        ComposerQueueDispatchBehavior::Automatic,
+                        window,
+                        cx,
+                    );
+                }
                 cx.notify();
             });
         })
@@ -43228,7 +43782,9 @@ impl VibexWorkbench {
                 .iter()
                 .position(|queued| queued.session_id == session_id)
                 .unwrap_or(self.composer_queue.len());
+            let queued_snapshot = message.clone();
             self.composer_queue.insert(insert_at, message);
+            self.enqueue_remote_composer_queue_message(&queued_snapshot, cx);
             self.start_message_schedule_timer(window, cx);
             if waits_for_continuation && cached_turn_status.is_none() {
                 // An unobserved revision is not proof of a normal completion:
@@ -43587,6 +44143,9 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.remote_authority_dispatches_composer_queue() {
+            return false;
+        }
         let now_ms = unix_timestamp_ms();
         let Some(index) = message_schedule::next_queue_message_index(&self.composer_queue, |id| {
             self.queue_message_is_being_edited(id)
@@ -43732,6 +44291,17 @@ impl VibexWorkbench {
                 .insert(index.min(self.composer_queue.len()), message);
             self.release_composer_queue_fence(message_id);
         } else {
+            self.composer_queue_synced_remote_message_ids
+                .remove(&message_id);
+            if self.remote_client.is_some() && !self.remote_authority_dispatches_composer_queue() {
+                self.enqueue_remote_queue_mutation(
+                    vibex_core::RemoteSidebarOrganizationMutation::RemoveQueuedSend {
+                        session_id: session_id.as_str().to_string(),
+                        message_id,
+                    },
+                    cx,
+                );
+            }
             self.clear_empty_composer_queue_pause(session_id.as_str());
         }
         // The send left the queue, so its name no longer stands and the
@@ -44028,9 +44598,10 @@ impl VibexWorkbench {
         if text.trim().is_empty() && attachments.is_empty() {
             return;
         }
-        message.text = text;
-        message.attachments = attachments;
-        message.mentions = composer_mentions(self.composer_queue_edit_input.read(cx).tokens());
+        let mentions = composer_mentions(self.composer_queue_edit_input.read(cx).tokens());
+        message.text = text.clone();
+        message.attachments = attachments.clone();
+        message.mentions = mentions.clone();
         message.command_invocation = None;
         let session_id = message.session_id.clone();
         self.composer_queue_editing_id = None;
@@ -44039,6 +44610,16 @@ impl VibexWorkbench {
         self.mark_composer_queue_for_recheck(&session_id);
         // An edited scheduled message names its session after the new text.
         self.composer_queue_changed();
+        self.enqueue_remote_queue_mutation(
+            vibex_core::RemoteSidebarOrganizationMutation::SetQueuedSend {
+                session_id: session_id.as_str().to_string(),
+                message_id,
+                text,
+                attachments,
+                mentions,
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -44213,8 +44794,17 @@ impl VibexWorkbench {
         };
         let session_id = self.composer_queue[index].session_id.clone();
         self.composer_queue.remove(index);
+        self.composer_queue_synced_remote_message_ids
+            .remove(&message_id);
         self.publish_sidebar_invalidation();
         self.composer_queue_changed();
+        self.enqueue_remote_queue_mutation(
+            vibex_core::RemoteSidebarOrganizationMutation::RemoveQueuedSend {
+                session_id: session_id.as_str().to_string(),
+                message_id,
+            },
+            cx,
+        );
         if self.composer_queue_editing_id == Some(message_id) {
             self.composer_queue_editing_id = None;
             self.composer_queue_edit_attachments.clear();
@@ -44283,6 +44873,24 @@ impl VibexWorkbench {
                 .find(|message| message.id == message_id)
                 .map(|message| message.session_id.clone())
             {
+                let session_ids: Vec<u64> = self
+                    .composer_queue
+                    .iter()
+                    .filter(|message| message.session_id == session_id)
+                    .map(|message| message.id)
+                    .collect();
+                let before_message_id = session_ids
+                    .iter()
+                    .position(|id| *id == message_id)
+                    .and_then(|pos| session_ids.get(pos + 1).copied());
+                self.enqueue_remote_queue_mutation(
+                    vibex_core::RemoteSidebarOrganizationMutation::MoveQueuedSend {
+                        session_id: session_id.as_str().to_string(),
+                        message_id,
+                        before_message_id,
+                    },
+                    cx,
+                );
                 self.mark_composer_queue_for_recheck(&session_id);
                 self.maybe_dispatch_next_composer_queue_message(
                     Some(&session_id),
@@ -44303,6 +44911,13 @@ impl VibexWorkbench {
     ) {
         self.composer_queue_paused_session_ids
             .remove(session_id.as_str());
+        self.enqueue_remote_queue_mutation(
+            vibex_core::RemoteSidebarOrganizationMutation::SetQueuePaused {
+                session_id: session_id.as_str().to_string(),
+                paused: false,
+            },
+            cx,
+        );
         self.maybe_dispatch_next_composer_queue_message(
             Some(&session_id),
             ComposerQueueDispatchBehavior::ForceNext,
@@ -44330,6 +44945,17 @@ impl VibexWorkbench {
             return;
         };
         let session_id = message.session_id.clone();
+        if self.remote_authority_dispatches_composer_queue() {
+            self.enqueue_remote_queue_mutation(
+                vibex_core::RemoteSidebarOrganizationMutation::SendQueuedSendNow {
+                    session_id: session_id.as_str().to_string(),
+                    message_id,
+                },
+                cx,
+            );
+            cx.notify();
+            return;
+        }
         let known_unsupported = self
             .native_steering_unsupported_session_ids
             .contains(session_id.as_str());
@@ -44413,7 +45039,9 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if composer_queue_auto_send_enabled(&self.composer_queue_manual_session_ids, &session_id) {
+        let manual =
+            composer_queue_auto_send_enabled(&self.composer_queue_manual_session_ids, &session_id);
+        if manual {
             self.composer_queue_manual_session_ids
                 .insert(session_id.as_str().to_string());
         } else {
@@ -44426,15 +45054,41 @@ impl VibexWorkbench {
                 cx,
             );
         }
+        self.enqueue_remote_queue_mutation(
+            vibex_core::RemoteSidebarOrganizationMutation::SetQueueManual {
+                session_id: session_id.as_str().to_string(),
+                manual,
+            },
+            cx,
+        );
         cx.notify();
     }
 
     fn clear_composer_queue(&mut self, session_id: VibexSessionId, cx: &mut Context<Self>) {
         let editing_id = self.composer_queue_editing_id;
+        let removed_message_ids: Vec<u64> = self
+            .composer_queue
+            .iter()
+            .filter(|message| message.session_id == session_id)
+            .map(|message| message.id)
+            .collect();
         self.composer_queue
             .retain(|message| message.session_id != session_id);
+        for message_id in &removed_message_ids {
+            self.composer_queue_synced_remote_message_ids
+                .remove(message_id);
+        }
         self.publish_sidebar_invalidation();
         self.composer_queue_changed();
+        for message_id in removed_message_ids {
+            self.enqueue_remote_queue_mutation(
+                vibex_core::RemoteSidebarOrganizationMutation::RemoveQueuedSend {
+                    session_id: session_id.as_str().to_string(),
+                    message_id,
+                },
+                cx,
+            );
+        }
         if editing_id.is_some_and(|message_id| {
             !self
                 .composer_queue
@@ -48629,6 +49283,13 @@ impl VibexWorkbench {
                     self.composer_queue_interrupted_session_ids
                         .insert(session_id.as_str().to_string());
                 }
+                self.enqueue_remote_queue_mutation(
+                    vibex_core::RemoteSidebarOrganizationMutation::SetQueuePaused {
+                        session_id: session_id.as_str().to_string(),
+                        paused: true,
+                    },
+                    cx,
+                );
             }
             ComposerQueueInterruptBehavior::Steer => {
                 // The send-now gesture armed the steering intent itself, and
@@ -48881,6 +49542,19 @@ impl VibexWorkbench {
                     this.native_steering_unsupported_session_ids
                         .remove(session_id.as_str());
                     this.composer_queue.retain(|queued| queued.id != message_id);
+                    this.composer_queue_synced_remote_message_ids
+                        .remove(&message_id);
+                    if this.remote_client.is_some()
+                        && !this.remote_authority_dispatches_composer_queue()
+                    {
+                        this.enqueue_remote_queue_mutation(
+                            vibex_core::RemoteSidebarOrganizationMutation::RemoveQueuedSend {
+                                session_id: session_id.as_str().to_string(),
+                                message_id,
+                            },
+                            cx,
+                        );
+                    }
                     this.clear_empty_composer_queue_pause(session_id.as_str());
                     this.set_session_turn_pending(&session_id, true);
                     // The adapter answered `Injected`: the message joined a
@@ -50500,6 +51174,7 @@ impl VibexWorkbench {
             .remove(&folder_id);
         self.queue_ui_state();
         if self.remote_client.is_some() {
+            self.remote_sidebar_mutation_epoch = self.remote_sidebar_mutation_epoch.wrapping_add(1);
             self.pending_remote_sidebar_mutations
                 .push_back(PendingRemoteSidebarMutation {
                     mutation: vibex_core::RemoteSidebarOrganizationMutation::MoveItems {
@@ -50516,6 +51191,7 @@ impl VibexWorkbench {
                     },
                     local_created_folder_id: None,
                     local_created_group_id: None,
+                    local_enqueued_message_id: None,
                 });
             self.pending_remote_sidebar_mutations
                 .push_back(PendingRemoteSidebarMutation {
@@ -50525,6 +51201,7 @@ impl VibexWorkbench {
                     },
                     local_created_folder_id: None,
                     local_created_group_id: None,
+                    local_enqueued_message_id: None,
                 });
         }
     }
@@ -51548,7 +52225,7 @@ impl VibexWorkbench {
         }
         if let Some(at_ms) = scheduled_at_ms {
             self.composer_queue_serial = self.composer_queue_serial.saturating_add(1).max(1);
-            self.composer_queue.push(ComposerQueueMessage {
+            let queued_message = ComposerQueueMessage {
                 id: self.composer_queue_serial,
                 session_id: optimistic_session_id.clone(),
                 desired_runtime: selection.clone(),
@@ -51558,7 +52235,9 @@ impl VibexWorkbench {
                 scheduled_at_ms: Some(at_ms),
                 mentions: mentions.clone(),
                 dispatch_key: mint_composer_queue_dispatch_key(),
-            });
+            };
+            self.composer_queue.push(queued_message.clone());
+            self.enqueue_remote_composer_queue_message(&queued_message, cx);
             self.start_message_schedule_timer(window, cx);
             self.publish_sidebar_invalidation();
             // The session was opened for this message, so the message is what
@@ -54467,6 +55146,12 @@ impl VibexWorkbench {
             .iter()
             .any(|message| session_ids.contains(message.session_id.as_str()))
         {
+            for message in &self.composer_queue {
+                if session_ids.contains(message.session_id.as_str()) {
+                    self.composer_queue_synced_remote_message_ids
+                        .remove(&message.id);
+                }
+            }
             self.composer_queue
                 .retain(|message| !session_ids.contains(message.session_id.as_str()));
             self.composer_queue_changed();
@@ -120235,6 +120920,7 @@ impl Render for VibexWorkbench {
         // first overview refresh delivers; the frame after that is the earliest
         // one that can tell a deleted session from an unloaded one.
         self.adopt_restored_composer_queue_if_ready(window, cx);
+        self.start_message_schedule_timer(window, cx);
         self.flush_composer_queue_dispatches_after_continuation(window, cx);
         let viewport = window.viewport_size();
         let mut visibility = WorkbenchVisibility::resolve(
@@ -162594,5 +163280,357 @@ mod route_picker_tests {
             vibex_core::RemoteSidebarOrganizationMutation::RenameGroup { group_id, .. }
                 if group_id == "server-group"
         ));
+    }
+
+    #[gpui::test]
+    fn remote_composer_queue_survives_authority_round_trip_and_isolates_local_persistence(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(hint_layer::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let workbench = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let ui_state = DesktopUiStateV1::default();
+            let view =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        let local_session = VibexSessionId::parse("session_local_queue").unwrap();
+        let remote_session = VibexSessionId::parse("session_remote_queue").unwrap();
+        let runtime = SessionRuntimeSelection::agent_default(
+            AgentId::parse("codex").unwrap(),
+            vibex_core::AgentAuthContextId::new(),
+        );
+
+        workbench.update(cx, |this, cx| {
+            this.composer_queue.push(ComposerQueueMessage {
+                id: 1,
+                session_id: local_session.clone(),
+                desired_runtime: runtime.clone(),
+                text: "local queued".to_string(),
+                attachments: Vec::new(),
+                command_invocation: None,
+                scheduled_at_ms: None,
+                mentions: Vec::new(),
+                dispatch_key: "dispatch-local".to_string(),
+            });
+            this.composer_queue_serial = 1;
+            this.persist_composer_queue();
+            assert_eq!(this.ui_state.composer.queue.len(), 1);
+            assert_eq!(this.ui_state.composer.queue[0].text, "local queued");
+
+            this.activate_sidebar_authority("server:remote-1", cx);
+            assert!(
+                this.composer_queue.is_empty(),
+                "switching to a remote authority must park the local queue instead of exposing it"
+            );
+
+            this.composer_queue.push(ComposerQueueMessage {
+                id: 1,
+                session_id: remote_session.clone(),
+                desired_runtime: runtime.clone(),
+                text: "remote queued".to_string(),
+                attachments: Vec::new(),
+                command_invocation: None,
+                scheduled_at_ms: Some(1_900_000_000_000),
+                mentions: Vec::new(),
+                dispatch_key: "dispatch-remote".to_string(),
+            });
+            this.composer_queue_serial = 1;
+            this.composer_queue_manual_session_ids
+                .insert(remote_session.as_str().to_string());
+            this.composer_queue_paused_session_ids
+                .insert(remote_session.as_str().to_string());
+            this.persist_composer_queue();
+            assert_eq!(
+                this.ui_state.composer.queue.len(),
+                1,
+                "remote authority queue mutations must not overwrite persisted local queue"
+            );
+            assert_eq!(this.ui_state.composer.queue[0].text, "local queued");
+
+            let local_view = this.sidebar_organization_view_for(SidebarUiState::LOCAL_AUTHORITY);
+            assert_eq!(local_view.queued_sends.len(), 1);
+            assert_eq!(local_view.queued_sends[0].text, "local queued");
+            assert!(local_view.manual_queue_session_ids.is_empty());
+
+            // Switching back to local restores only local entries so local
+            // session lookups can never see or delete the remote session's queue.
+            this.activate_sidebar_authority(SidebarUiState::LOCAL_AUTHORITY, cx);
+            assert_eq!(this.composer_queue.len(), 1);
+            assert_eq!(this.composer_queue[0].session_id, local_session);
+            assert_eq!(this.composer_queue[0].text, "local queued");
+            assert!(this.composer_queue_manual_session_ids.is_empty());
+
+            // Switching back to the remote authority restores its full queue state.
+            this.activate_sidebar_authority("server:remote-1", cx);
+            assert_eq!(this.composer_queue.len(), 1);
+            assert_eq!(this.composer_queue[0].session_id, remote_session);
+            assert_eq!(this.composer_queue[0].text, "remote queued");
+            assert_eq!(
+                this.composer_queue[0].scheduled_at_ms,
+                Some(1_900_000_000_000)
+            );
+            assert!(
+                this.composer_queue_manual_session_ids
+                    .contains(remote_session.as_str())
+            );
+            assert!(
+                this.composer_queue_paused_session_ids
+                    .contains(remote_session.as_str())
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn remote_sidebar_snapshot_hydrates_queue_without_arrangement_and_keeps_unsynced_entries(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(hint_layer::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let workbench = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let ui_state = DesktopUiStateV1::default();
+            let view =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        let session_a = VibexSessionId::parse("session_remote_a").unwrap();
+        let runtime = SessionRuntimeSelection::agent_default(
+            AgentId::parse("codex").unwrap(),
+            vibex_core::AgentAuthContextId::new(),
+        );
+
+        workbench.update(cx, |this, cx| {
+            this.activate_sidebar_authority("server:remote-2", cx);
+            // Force the arrangement-skip branch (local has an arrangement,
+            // remote snapshot has none) to verify queue hydration still runs.
+            this.ui_state.sidebar.organization.create_folder(
+                "folder_local",
+                "Local Folder",
+                None,
+                None,
+            );
+
+            // Message 1 is optimistic/unsynced; message 2 was previously synced
+            // and is absent from the next snapshot (dispatched on remote host).
+            this.composer_queue.push(ComposerQueueMessage {
+                id: 1,
+                session_id: session_a.clone(),
+                desired_runtime: runtime.clone(),
+                text: "optimistic unsynced".to_string(),
+                attachments: Vec::new(),
+                command_invocation: None,
+                scheduled_at_ms: None,
+                mentions: Vec::new(),
+                dispatch_key: "dispatch-opt".to_string(),
+            });
+            this.composer_queue.push(ComposerQueueMessage {
+                id: 2,
+                session_id: session_a.clone(),
+                desired_runtime: runtime.clone(),
+                text: "already sent remotely".to_string(),
+                attachments: Vec::new(),
+                command_invocation: None,
+                scheduled_at_ms: None,
+                mentions: Vec::new(),
+                dispatch_key: "dispatch-sent".to_string(),
+            });
+            this.composer_queue_synced_remote_message_ids.insert(2);
+            this.composer_queue_serial = 2;
+
+            let snapshot = vibex_core::RemoteSidebarOrganizationSnapshot {
+                revision: 42,
+                queued_sends: vec![vibex_core::RemoteQueuedSend {
+                    message_id: 10,
+                    session_id: session_a.as_str().to_string(),
+                    text: "server queued".to_string(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
+                    scheduled_at_ms: None,
+                    desired_runtime: Some(runtime.clone()),
+                }],
+                manual_queue_session_ids: vec![session_a.as_str().to_string()],
+                ..Default::default()
+            };
+            this.apply_remote_sidebar_organization_snapshot(&snapshot);
+
+            assert_eq!(this.composer_queue.len(), 2);
+            assert_eq!(this.composer_queue[0].id, 10);
+            assert_eq!(this.composer_queue[0].text, "server queued");
+            assert_eq!(this.composer_queue[1].id, 1);
+            assert_eq!(this.composer_queue[1].text, "optimistic unsynced");
+            assert!(this.composer_queue_synced_remote_message_ids.contains(&10));
+            assert!(!this.composer_queue_synced_remote_message_ids.contains(&1));
+            assert!(!this.composer_queue_synced_remote_message_ids.contains(&2));
+            assert!(
+                this.composer_queue_manual_session_ids
+                    .contains(session_a.as_str())
+            );
+
+            // Once the optimistic message lands on the server under id 11,
+            // reconciling pairs it in place without duplicating it.
+            let snapshot_after_sync = vibex_core::RemoteSidebarOrganizationSnapshot {
+                revision: 43,
+                queued_sends: vec![
+                    vibex_core::RemoteQueuedSend {
+                        message_id: 10,
+                        session_id: session_a.as_str().to_string(),
+                        text: "server queued".to_string(),
+                        attachments: Vec::new(),
+                        mentions: Vec::new(),
+                        scheduled_at_ms: None,
+                        desired_runtime: Some(runtime.clone()),
+                    },
+                    vibex_core::RemoteQueuedSend {
+                        message_id: 11,
+                        session_id: session_a.as_str().to_string(),
+                        text: "optimistic unsynced".to_string(),
+                        attachments: Vec::new(),
+                        mentions: Vec::new(),
+                        scheduled_at_ms: None,
+                        desired_runtime: Some(runtime.clone()),
+                    },
+                ],
+                manual_queue_session_ids: vec![session_a.as_str().to_string()],
+                ..Default::default()
+            };
+            this.apply_remote_sidebar_organization_snapshot(&snapshot_after_sync);
+
+            assert_eq!(this.composer_queue.len(), 2);
+            assert_eq!(this.composer_queue[0].id, 10);
+            assert_eq!(this.composer_queue[1].id, 11);
+            assert_eq!(this.composer_queue[1].dispatch_key, "dispatch-opt");
+            assert!(this.composer_queue_synced_remote_message_ids.contains(&11));
+        });
+    }
+
+    #[gpui::test]
+    fn apply_loaded_ui_state_restores_local_queue_when_saved_authority_is_remote(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(hint_layer::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let workbench = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let ui_state = DesktopUiStateV1::default();
+            let view =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        let local_session = VibexSessionId::parse("session_boot_local").unwrap();
+        let runtime = SessionRuntimeSelection::agent_default(
+            AgentId::parse("codex").unwrap(),
+            vibex_core::AgentAuthContextId::new(),
+        );
+        let mut loaded = DesktopUiStateV1::default();
+        loaded.sidebar.switch_authority("server:last-remote");
+        loaded
+            .composer
+            .queue
+            .push(vibex_desktop_model::ComposerQueueEntry {
+                id: 7,
+                session_id: local_session.as_str().to_string(),
+                desired_runtime: runtime,
+                text: "persisted local message".to_string(),
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+                command: None,
+                scheduled_at_ms: None,
+                dispatch_key: Some("dispatch-boot".to_string()),
+            });
+
+        workbench.update(cx, |this, cx| {
+            this.apply_loaded_ui_state(loaded, cx);
+            this.activate_sidebar_authority(SidebarUiState::LOCAL_AUTHORITY, cx);
+            assert_eq!(this.composer_queue.len(), 1);
+            assert_eq!(this.composer_queue[0].id, 7);
+            assert_eq!(this.composer_queue[0].session_id, local_session);
+            assert_eq!(this.composer_queue[0].text, "persisted local message");
+            assert!(
+                !this
+                    .parked_composer_queues
+                    .get("server:last-remote")
+                    .is_some_and(|parked| !parked.queue.is_empty()),
+                "persisted local queue must not leak into the previously active remote authority"
+            );
+        });
+    }
+
+    #[test]
+    fn remote_sidebar_queue_id_remapping_and_manual_override_preservation() {
+        let mut edit = vibex_core::RemoteSidebarOrganizationMutation::SetQueuedSend {
+            session_id: "session_1".to_string(),
+            message_id: 3,
+            text: "edited".to_string(),
+            attachments: Vec::new(),
+            mentions: Vec::new(),
+        };
+        remap_remote_sidebar_queued_message_id(&mut edit, 3, 19);
+        assert!(matches!(
+            edit,
+            vibex_core::RemoteSidebarOrganizationMutation::SetQueuedSend { message_id: 19, .. }
+        ));
+
+        let mut moved = vibex_core::RemoteSidebarOrganizationMutation::MoveQueuedSend {
+            session_id: "session_1".to_string(),
+            message_id: 3,
+            before_message_id: Some(4),
+        };
+        remap_remote_sidebar_queued_message_id(&mut moved, 3, 19);
+        remap_remote_sidebar_queued_message_id(&mut moved, 4, 20);
+        assert!(matches!(
+            moved,
+            vibex_core::RemoteSidebarOrganizationMutation::MoveQueuedSend {
+                message_id: 19,
+                before_message_id: Some(20),
+                ..
+            }
+        ));
+
+        let mut send_now = vibex_core::RemoteSidebarOrganizationMutation::SendQueuedSendNow {
+            session_id: "session_1".to_string(),
+            message_id: 3,
+        };
+        remap_remote_sidebar_queued_message_id(&mut send_now, 3, 19);
+        assert!(matches!(
+            send_now,
+            vibex_core::RemoteSidebarOrganizationMutation::SendQueuedSendNow { message_id: 19, .. }
+        ));
+
+        let source = include_str!("app.rs");
+        let overview = source
+            .split_once("    fn load_agent_overview(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn load_agent_runtime_catalog("))
+            .map(|(body, _)| body)
+            .expect("load_agent_overview should remain inspectable");
+        assert!(
+            !overview.contains("this.composer_queue_manual_session_ids.clear();"),
+            "routine overview refreshes must not wipe per-session manual queue overrides"
+        );
     }
 }
