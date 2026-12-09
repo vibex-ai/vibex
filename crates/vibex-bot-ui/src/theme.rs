@@ -31,7 +31,7 @@ fn to_hsla(c: ThemeRgba) -> Hsla {
 }
 
 /// Complete semantic surface palette for the embedded NSH Bot Space.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct SpaceTheme {
     pub dark: bool,
     pub sidebar_bg: Hsla,
