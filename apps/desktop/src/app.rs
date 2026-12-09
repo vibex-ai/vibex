@@ -71201,7 +71201,11 @@ impl VibexWorkbench {
             .w(px(208.0))
             .h(px(menu_placement.height))
             .min_h_0()
+            // Key the `Scrollable` state explicitly after `overflow_y_scrollbar()` so
+            // distinct runtime choice menus do not share one `Location::caller()`
+            // scroll handle.
             .overflow_y_scrollbar()
+            .id(format!("{menu_id}-scroll"))
             .rounded(px(COMPOSER_RUNTIME_CARD_RADIUS))
             .border_1()
             .border_color(cx.theme().border.opacity(0.70))

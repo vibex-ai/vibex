@@ -1109,19 +1109,34 @@ fn stacked_activity_details_scroll_independently_without_short_box_clamping_long
 #[test]
 fn repeated_detail_scroll_regions_key_scrollable_after_overflow_y_scrollbar() {
     let app = include_str!("app.rs");
-    for (name, anchor, expected_id_call) in [
+    let management = include_str!("management.rs");
+    for (source, name, anchor, expected_id_call) in [
         (
+            app,
             "render_process_detail_value",
             "    fn render_process_detail_value(",
             ".overflow_y_scrollbar()\n            .id(id)",
         ),
         (
+            app,
             "render_terminal_detail_card",
             "    fn render_terminal_detail_card(",
             ".overflow_y_scrollbar()\n                            .id(output_scroll_id)",
         ),
+        (
+            app,
+            "render_runtime_choice_popover",
+            "    fn render_runtime_choice_popover(",
+            ".overflow_y_scrollbar()\n            .id(format!(\"{menu_id}-scroll\"))",
+        ),
+        (
+            management,
+            "render_native_export_card",
+            "    fn render_native_export_card(",
+            ".overflow_y_scrollbar()\n                                .id(preview_scroll_id)",
+        ),
     ] {
-        let body = app
+        let body = source
             .split_once(anchor)
             .and_then(|(_, tail)| tail.split_once("\n    fn "))
             .map(|(body, _)| body)

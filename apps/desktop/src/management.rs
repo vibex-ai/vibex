@@ -34109,7 +34109,9 @@ impl ManagementCenter {
                     cx,
                 ));
             }
-            for file in preview.files {
+            for (index, file) in preview.files.into_iter().enumerate() {
+                let preview_scroll_id =
+                    format!("native-export-preview:{index}:{}", file.target_path);
                 let preview_text = if !file.redacted_diff.trim().is_empty() {
                     file.redacted_diff
                 } else if !file.redacted_after.trim().is_empty() {
@@ -34146,7 +34148,11 @@ impl ManagementCenter {
                             div()
                                 .w_full()
                                 .max_h(px(128.0))
+                                // Key the `Scrollable` state explicitly after
+                                // `overflow_y_scrollbar()` so multiple file preview boxes do not
+                                // share a `Location::caller()` scroll handle.
                                 .overflow_y_scrollbar()
+                                .id(preview_scroll_id)
                                 .rounded(px(6.0))
                                 .bg(cx.theme().muted.opacity(0.45))
                                 .p_2()
