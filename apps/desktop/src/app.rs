@@ -3531,6 +3531,75 @@ fn send_failure_ended_a_turn(
     })
 }
 
+const REMOTE_RPC_TIMEOUT_ERROR_CODE: &str = "remote_rpc_timeout";
+
+fn is_remote_rpc_timeout_code(code: &str) -> bool {
+    code == REMOTE_RPC_TIMEOUT_ERROR_CODE
+}
+
+fn session_is_active_after_send(session: Option<&AgentSession>) -> bool {
+    session.is_some_and(|session| {
+        matches!(
+            session.state,
+            AgentSessionState::Initializing
+                | AgentSessionState::Running
+                | AgentSessionState::NeedsInput
+        )
+    })
+}
+
+fn submission_confirmed_after_timeout(submission: Option<&MessageSubmissionState>) -> bool {
+    submission.is_some_and(|state| {
+        matches!(
+            state.status,
+            MessageSubmissionStatus::AwaitingRuntime
+                | MessageSubmissionStatus::ReadyToDispatch
+                | MessageSubmissionStatus::AboutToPrompt
+                | MessageSubmissionStatus::Dispatched
+                | MessageSubmissionStatus::Completed
+        )
+    })
+}
+
+/// Whether a `remote_rpc_timeout` returned by a turn-running RPC (`send_message`,
+/// `continue_turn`, `replace_user_message`) only reflects the Remote v2 RPC
+/// deadline (120s) expiring while the remote authority kept running or finished
+/// the turn normally.
+fn remote_turn_timeout_is_harmless(
+    error_code: &str,
+    session_after_send: Option<&AgentSession>,
+    submission_after_send: Option<&MessageSubmissionState>,
+) -> bool {
+    is_remote_rpc_timeout_code(error_code)
+        && (session_is_active_after_send(session_after_send)
+            || submission_confirmed_after_timeout(submission_after_send))
+}
+
+fn remote_turn_timeout_is_harmless_for_continue(
+    error_code: &str,
+    updated_at_ms_before_send: Option<i64>,
+    session_after_send: Option<&AgentSession>,
+) -> bool {
+    if remote_turn_timeout_is_harmless(error_code, session_after_send, None) {
+        return true;
+    }
+    is_remote_rpc_timeout_code(error_code)
+        && updated_at_ms_before_send.is_some_and(|before| {
+            session_after_send.is_some_and(|session| {
+                session.state == AgentSessionState::Idle && session.updated_at_ms != before
+            })
+        })
+}
+
+pub(crate) fn clear_stale_remote_timeout_agent_error(agent_error: &mut Option<String>) {
+    if agent_error
+        .as_deref()
+        .is_some_and(|message| message.starts_with(REMOTE_RPC_TIMEOUT_ERROR_CODE))
+    {
+        *agent_error = None;
+    }
+}
+
 fn initial_message_interrupted_error() -> vibex_core::VibexError {
     vibex_core::VibexError::conflict(
         "message_submission_interrupted_before_dispatch",
@@ -13270,6 +13339,10 @@ pub struct VibexWorkbench {
     open_settings_on_start: bool,
     settings_view: Entity<FoundationSettings>,
     remote_client: Option<DesktopRemoteClient>,
+    /// Dedicated lazy local browser service used only to render sandboxed HTML /
+    /// MCP App UI surfaces fetched from a paired remote runtime (isolated from
+    /// any parked local `DesktopRuntime` profile).
+    remote_ui_browser_service: Option<vibex_browser::BrowserService>,
     remote_sidebar_organization_revision: Option<u64>,
     pending_remote_sidebar_mutations: VecDeque<PendingRemoteSidebarMutation>,
     remote_sidebar_mutation_task: Option<Task<()>>,
@@ -15624,6 +15697,7 @@ impl VibexWorkbench {
             open_settings_on_start: settings_open_on_start,
             settings_view,
             remote_client: None,
+            remote_ui_browser_service: None,
             remote_sidebar_organization_revision: None,
             pending_remote_sidebar_mutations: VecDeque::new(),
             remote_sidebar_mutation_task: None,
@@ -16076,6 +16150,11 @@ impl VibexWorkbench {
             // system installers finish in their own window.
             let install_on_exit = this.ui_state.desktop_behavior.auto_update
                 && matches!(this.update_snapshot.state, UpdateState::Staged { .. });
+            let remote_ui_browser_shutdown = this.remote_ui_browser_service.take().map(|service| {
+                gpui_tokio::Tokio::spawn(cx, async move {
+                    service.shutdown().await;
+                })
+            });
             let shutdown = this.runtime.clone().map(|runtime| {
                 gpui_tokio::Tokio::spawn(cx, async move {
                     if install_on_exit {
@@ -16091,6 +16170,9 @@ impl VibexWorkbench {
                 })
             });
             async move {
+                if let Some(remote_ui_browser_shutdown) = remote_ui_browser_shutdown {
+                    let _ = remote_ui_browser_shutdown.await;
+                }
                 if let Some(shutdown) = shutdown {
                     match shutdown.await {
                         Ok(Ok(())) => {
@@ -22157,6 +22239,38 @@ impl VibexWorkbench {
         }
     }
 
+    /// Lazily prepares a dedicated local browser service for self-contained
+    /// sandboxed HTML / MCP App UI surfaces while driving a remote runtime.
+    /// No Chromium process is launched until a UI surface tab is actually
+    /// created, and its profile directory is isolated from any parked local
+    /// `DesktopRuntime`.
+    fn ensure_remote_ui_browser_transport(
+        &mut self,
+        tokio_runtime: tokio::runtime::Handle,
+    ) -> Option<std::sync::Arc<dyn crate::browser_transport::BrowserTransport>> {
+        let service = if let Some(service) = self.remote_ui_browser_service.clone() {
+            service
+        } else {
+            let home_dir = self.config.as_ref()?.home_dir.join("remote-ui-browser");
+            let service = {
+                let _guard = tokio_runtime.enter();
+                vibex_browser::BrowserService::new(vibex_browser::BrowserServiceConfig::new(
+                    home_dir,
+                ))
+            };
+            let bg_service = service.clone();
+            tokio_runtime.spawn(async move {
+                bg_service.start_background_tasks().await;
+            });
+            self.remote_ui_browser_service = Some(service.clone());
+            service
+        };
+        Some(
+            crate::code_workbench::local_browser_surface_transport(service, tokio_runtime)
+                .transport(),
+        )
+    }
+
     /// Attaches the workbench to a remote runtime, parks the embedded one, and
     /// records the switch. The embedded runtime keeps running, so its
     /// terminals and Agent turns survive the round trip and switching back
@@ -22228,8 +22342,12 @@ impl VibexWorkbench {
         // it instead of waiting for frames that never arrive.
         let remote_browser_transport = crate::code_workbench::remote_browser_surface_transport(
             facade.browser().clone(),
-            tokio_runtime,
+            tokio_runtime.clone(),
         );
+        // Sandboxed HTML / MCP App UI surfaces are fetched via Remote v2 and
+        // served locally on loopback, so they can render locally even when the
+        // remote browser panel itself is degraded.
+        let remote_ui_browser_transport = self.ensure_remote_ui_browser_transport(tokio_runtime);
         self.new_session_workspace
             .clear(RequestId::new().to_string(), PathBuf::new());
         self.code_workbench.update(cx, |workbench, cx| {
@@ -22242,6 +22360,7 @@ impl VibexWorkbench {
                 )),
                 cx,
             );
+            workbench.set_ui_surface_browser_transport(remote_ui_browser_transport, cx);
         });
         self.management_view.update(cx, |management, cx| {
             management.set_backend(facade.clone(), cx)
@@ -23311,6 +23430,7 @@ impl VibexWorkbench {
                 ),
                 cx,
             );
+            workbench.set_ui_surface_browser_transport(None, cx);
         });
         self.management_view.update(cx, |management, cx| {
             management.set_backend(facade.clone(), cx);
@@ -32043,15 +32163,14 @@ impl VibexWorkbench {
                 .runtime_selection(session.id.clone())
                 .await?
                 .effective;
-            backend
+            let assistance_idempotency_key =
+                format!("worktree-assistance-context:{}", operation_id.as_str());
+            let send_outcome = backend
                 .agent()
                 .send_message(
                     MutationRequest::new(SendAgentMessageRequest {
                         session_id: session.id.clone(),
-                        message_idempotency_key: format!(
-                            "worktree-assistance-context:{}",
-                            operation_id.as_str()
-                        ),
+                        message_idempotency_key: assistance_idempotency_key.clone(),
                         reasoning_effort: selection.reasoning_effort.clone(),
                         desired_runtime: selection,
                         text: prompt,
@@ -32062,12 +32181,30 @@ impl VibexWorkbench {
                         provenance: vibex_core::MessageProvenance::HumanInput,
                         mentions: Vec::new(),
                     })
-                    .with_idempotency_key(format!(
-                        "worktree-assistance-context:{}",
-                        operation_id.as_str()
-                    )),
+                    .with_idempotency_key(assistance_idempotency_key.clone()),
                 )
-                .await?;
+                .await;
+            if let Err(error) = send_outcome {
+                if is_remote_rpc_timeout_code(&error.code) {
+                    let submission = backend
+                        .agent()
+                        .agent_message_submission(GetMessageSubmissionRequest {
+                            session_id: session.id.clone(),
+                            message_idempotency_key: assistance_idempotency_key,
+                        })
+                        .await
+                        .ok();
+                    let refreshed = backend.agent().open_session(session.id.clone()).await.ok();
+                    if remote_turn_timeout_is_harmless(
+                        &error.code,
+                        refreshed.as_ref(),
+                        submission.as_ref(),
+                    ) {
+                        return refreshed.ok_or(error);
+                    }
+                }
+                return Err(error);
+            }
             backend.agent().open_session(session.id).await
         });
         self.agent_error = None;
@@ -35077,6 +35214,8 @@ impl VibexWorkbench {
         cx.notify();
         let continued_session_id = session_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let mut continue_started = false;
+            let mut updated_at_ms_before_continue = None;
             let outcome: Result<(), vibex_backend::BackendError> = async {
                 backend
                     .agent()
@@ -35089,11 +35228,18 @@ impl VibexWorkbench {
                 for _ in 0..40 {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     match backend.agent().open_session(session_id.clone()).await {
-                        Ok(session) if session.state != AgentSessionState::Running => break,
-                        Ok(_) => continue,
+                        Ok(session) if session.state != AgentSessionState::Running => {
+                            updated_at_ms_before_continue = Some(session.updated_at_ms);
+                            break;
+                        }
+                        Ok(session) => {
+                            updated_at_ms_before_continue = Some(session.updated_at_ms);
+                            continue;
+                        }
                         Err(_) => break,
                     }
                 }
+                continue_started = true;
                 backend
                     .agent()
                     .continue_turn(MutationRequest::new(ContinueAgentTurnRequest {
@@ -35106,7 +35252,12 @@ impl VibexWorkbench {
             }
             .await;
             let session = backend.agent().open_session(session_id.clone()).await.ok();
-            (outcome, session)
+            (
+                outcome,
+                session,
+                continue_started,
+                updated_at_ms_before_continue,
+            )
         });
         cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
@@ -35116,20 +35267,31 @@ impl VibexWorkbench {
                         cx.notify();
                         return;
                     }
-                    let (outcome, session) = match joined {
-                        Ok(pair) => pair,
-                        Err(error) => {
-                            this.set_session_turn_pending(&continued_session_id, false);
-                            let hint = locale::text(
-                                "Stopping and continuing the turn failed",
-                                "终止并继续任务失败",
-                                "終止並繼續任務失敗",
-                            );
-                            this.agent_error = Some(format!("{hint}: {error}"));
-                            cx.notify();
-                            return;
-                        }
-                    };
+                    let (outcome, session, continue_started, updated_at_ms_before_continue) =
+                        match joined {
+                            Ok(tuple) => tuple,
+                            Err(error) => {
+                                this.set_session_turn_pending(&continued_session_id, false);
+                                let hint = locale::text(
+                                    "Stopping and continuing the turn failed",
+                                    "终止并继续任务失败",
+                                    "終止並繼續任務失敗",
+                                );
+                                this.agent_error = Some(format!("{hint}: {error}"));
+                                cx.notify();
+                                return;
+                            }
+                        };
+                    let timeout_harmless = continue_started
+                        && matches!(
+                            &outcome,
+                            Err(error)
+                                if remote_turn_timeout_is_harmless_for_continue(
+                                    &error.code,
+                                    updated_at_ms_before_continue,
+                                    session.as_ref(),
+                                )
+                        );
                     if let Some(session) = session {
                         this.upsert_session_snapshot(session);
                         this.reconcile_sidebar_state();
@@ -35139,6 +35301,11 @@ impl VibexWorkbench {
                     this.sync_auto_continue_for_session(&continued_session_id, cx);
                     match outcome {
                         Ok(()) => {
+                            if this.view_session_id.as_ref() == Some(&continued_session_id) {
+                                this.refresh_selected_agent_timeline(cx);
+                            }
+                        }
+                        Err(_) if timeout_harmless => {
                             if this.view_session_id.as_ref() == Some(&continued_session_id) {
                                 this.refresh_selected_agent_timeline(cx);
                             }
@@ -36924,6 +37091,7 @@ impl VibexWorkbench {
                     this.timeline_load_updates = Default::default();
                     match outcome {
                         Ok(Ok(prepared)) => {
+                            clear_stale_remote_timeout_agent_error(&mut this.agent_error);
                             let install = if anchor_recovery_spent {
                                 this.install_prepared_timeline_covering(
                                     prepared,
@@ -42825,6 +42993,7 @@ impl VibexWorkbench {
         }
         cx.notify();
         let submit_key = idempotency_key.clone();
+        let submission_lookup_key = idempotency_key.clone();
         let authority_generation = self.authority_generation;
         let remote_disconnect_guard = self
             .remote_client
@@ -42856,8 +43025,23 @@ impl VibexWorkbench {
                 ))
                 .await
                 .map(|_| ());
+            let submission = if outcome
+                .as_ref()
+                .is_err_and(|error| is_remote_rpc_timeout_code(&error.code))
+            {
+                backend
+                    .agent()
+                    .agent_message_submission(GetMessageSubmissionRequest {
+                        session_id: session_id.clone(),
+                        message_idempotency_key: submission_lookup_key,
+                    })
+                    .await
+                    .ok()
+            } else {
+                None
+            };
             let session = backend.agent().open_session(session_id.clone()).await.ok();
-            (outcome, session)
+            (outcome, session, submission)
         });
         cx.spawn_in(window, async move |entity, cx| {
             let outcome = runner.await;
@@ -42865,7 +43049,22 @@ impl VibexWorkbench {
                 if this.authority_generation != authority_generation {
                     return;
                 }
-                let completed = matches!(&outcome, Ok((Ok(_), _)));
+                let timeout_harmless = matches!(
+                    &outcome,
+                    Ok((Err(error), session, submission))
+                        if remote_turn_timeout_is_harmless(
+                            &error.code,
+                            session.as_ref(),
+                            submission.as_ref(),
+                        )
+                );
+                let submission_completed = matches!(
+                    &outcome,
+                    Ok((Err(_), _, Some(submission)))
+                        if timeout_harmless
+                            && submission.status == MessageSubmissionStatus::Completed
+                );
+                let completed = matches!(&outcome, Ok((Ok(_), _, _))) || submission_completed;
                 let turn_is_current =
                     this.session_turn_generation(&submitted_session_id) == turn_generation;
                 if completed {
@@ -42876,8 +43075,11 @@ impl VibexWorkbench {
                 }
                 // A remote submission that never landed cannot produce the
                 // completion the pre-send queue is waiting on, so it releases the
-                // fence instead of stranding every message behind it.
-                if !completed {
+                // fence instead of stranding every message behind it. When the
+                // RPC merely timed out while the remote turn kept running, keep
+                // the fence intact so the next queued message waits for the live
+                // session state to settle.
+                if !completed && !timeout_harmless {
                     this.release_composer_queue_fence(message_id);
                 }
                 if !turn_is_current {
@@ -42885,7 +43087,7 @@ impl VibexWorkbench {
                     cx.notify();
                     return;
                 }
-                if let Ok((_, Some(session))) = &outcome {
+                if let Ok((_, Some(session), _)) = &outcome {
                     this.upsert_session_snapshot(session.clone());
                     this.reconcile_sidebar_state();
                     this.publish_sidebar_invalidation();
@@ -42900,8 +43102,11 @@ impl VibexWorkbench {
                 );
                 if active {
                     match &outcome {
-                        Ok((Ok(_), _)) => this.refresh_selected_agent_timeline(cx),
-                        Ok((Err(error), session)) => {
+                        Ok((Ok(_), _, _)) => this.refresh_selected_agent_timeline(cx),
+                        Ok((Err(_), _, _)) if timeout_harmless => {
+                            this.refresh_selected_agent_timeline(cx);
+                        }
+                        Ok((Err(error), session, _)) => {
                             this.report_send_failure(
                                 &submitted_session_id,
                                 updated_at_ms_before_send,
@@ -48748,6 +48953,22 @@ impl VibexWorkbench {
                         cx.notify();
                         return;
                     }
+                    let timeout_harmless = matches!(
+                        &outcome,
+                        Ok((Err(error), session))
+                            if remote_turn_timeout_is_harmless_for_continue(
+                                &error.code,
+                                Some(turn_updated_at_ms),
+                                session.as_ref(),
+                            )
+                    );
+                    let continuation_completed = matches!(&outcome, Ok((Ok(_), _)))
+                        || matches!(
+                            &outcome,
+                            Ok((Err(_), session))
+                                if timeout_harmless
+                                    && !session_is_active_after_send(session.as_ref())
+                        );
                     if let Ok((_, Some(session))) = &outcome {
                         this.upsert_session_snapshot(session.clone());
                         this.reconcile_sidebar_state();
@@ -48755,7 +48976,7 @@ impl VibexWorkbench {
                     this.set_session_turn_pending(&continued_session_id, false);
                     this.sync_auto_continue_for_session(&continued_session_id, cx);
                     this.publish_sidebar_invalidation();
-                    if matches!(&outcome, Ok((Ok(_), _)))
+                    if continuation_completed
                         && this
                             .composer_queue
                             .iter()
@@ -48778,6 +48999,9 @@ impl VibexWorkbench {
                     }
                     match outcome {
                         Ok((Ok(_), _)) => this.refresh_selected_agent_timeline(cx),
+                        Ok((Err(_), _)) if timeout_harmless => {
+                            this.refresh_selected_agent_timeline(cx);
+                        }
                         Ok((Err(error), session)) => {
                             this.report_send_failure(
                                 &continued_session_id,
@@ -49228,6 +49452,10 @@ impl VibexWorkbench {
                 .agent()
                 .runtime_selection(source_session_id.clone())
                 .await;
+            let message_idempotency_key = format!(
+                "gpui:edit:{}:{user_sequence}:{submitted_at_ms}",
+                source_session_id.as_str()
+            );
             let outcome = match selection {
                 Ok(selection) => {
                     let selection = selection.effective;
@@ -49239,10 +49467,7 @@ impl VibexWorkbench {
                             expected_end_sequence: expected_source_end_sequence,
                             message: SendAgentMessageRequest {
                                 session_id: source_session_id.clone(),
-                                message_idempotency_key: format!(
-                                    "gpui:edit:{}:{user_sequence}:{submitted_at_ms}",
-                                    source_session_id.as_str()
-                                ),
+                                message_idempotency_key: message_idempotency_key.clone(),
                                 desired_runtime: selection,
                                 text,
                                 attachments,
@@ -49259,12 +49484,27 @@ impl VibexWorkbench {
                 }
                 Err(error) => Err(remote_error_into_vibex(error)),
             };
+            let submission = if outcome
+                .as_ref()
+                .is_err_and(|error| is_remote_rpc_timeout_code(&error.code))
+            {
+                backend
+                    .agent()
+                    .agent_message_submission(GetMessageSubmissionRequest {
+                        session_id: source_session_id.clone(),
+                        message_idempotency_key,
+                    })
+                    .await
+                    .ok()
+            } else {
+                None
+            };
             let session = backend
                 .agent()
                 .open_session(source_session_id.clone())
                 .await
                 .ok();
-            (outcome, session)
+            (outcome, session, submission)
         });
         cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
@@ -49279,8 +49519,14 @@ impl VibexWorkbench {
                     }
                     this.set_session_turn_pending(&selected_source_session_id, false);
                     match outcome {
-                        Ok((result, session)) => {
-                            if let Err(error) = result {
+                        Ok((result, session, submission)) => {
+                            if let Err(error) = result
+                                && !remote_turn_timeout_is_harmless(
+                                    &error.code,
+                                    session.as_ref(),
+                                    submission.as_ref(),
+                                )
+                            {
                                 this.report_send_failure(
                                     &selected_source_session_id,
                                     updated_at_ms_before_send,
@@ -51331,10 +51577,23 @@ impl VibexWorkbench {
             let workspaces = list_workspace_records(&backend).await;
             let session_id = session.id.clone();
             let message_backend = backend.clone();
+            let initial_message_idempotency_key =
+                (has_initial_message && command_invocation.is_none()).then(|| {
+                    submission_message_idempotency_key
+                        .clone()
+                        .unwrap_or_else(|| {
+                            format!(
+                                "gpui:new-session:{}:{}",
+                                session_id.as_str(),
+                                unix_timestamp_ms()
+                            )
+                        })
+                });
             let initial_message = if has_initial_message {
                 let initial_attachments = attachments;
                 let message_mentions = mentions.clone();
                 let interrupt_signal_tx = created_tx.clone();
+                let initial_message_idempotency_key = initial_message_idempotency_key.clone();
                 Some(async move {
                     if *initial_turn_interrupt_rx.borrow() {
                         let _ = interrupt_signal_tx.send(
@@ -51461,8 +51720,7 @@ impl VibexWorkbench {
                                     // session was installed under, so the
                                     // failure row that may follow can be
                                     // recovered by it.
-                                    message_idempotency_key: submission_message_idempotency_key
-                                        .clone()
+                                    message_idempotency_key: initial_message_idempotency_key
                                         .unwrap_or_else(|| {
                                             format!(
                                                 "gpui:new-session:{}:{}",
@@ -51571,6 +51829,32 @@ impl VibexWorkbench {
             )
             .await;
             let refreshed_session = backend.agent().open_session(session.id.clone()).await.ok();
+            let initial_message_error = match initial_message_error {
+                Some(error) if is_remote_rpc_timeout_code(&error.code) => {
+                    let submission = if let Some(key) = initial_message_idempotency_key {
+                        backend
+                            .agent()
+                            .agent_message_submission(GetMessageSubmissionRequest {
+                                session_id: session.id.clone(),
+                                message_idempotency_key: key,
+                            })
+                            .await
+                            .ok()
+                    } else {
+                        None
+                    };
+                    if remote_turn_timeout_is_harmless(
+                        &error.code,
+                        refreshed_session.as_ref(),
+                        submission.as_ref(),
+                    ) {
+                        None
+                    } else {
+                        Some(error)
+                    }
+                }
+                other => other,
+            };
             Ok::<_, vibex_backend::BackendError>((
                 session.id,
                 has_initial_message,
@@ -51749,8 +52033,9 @@ impl VibexWorkbench {
                             cx.notify();
                             return;
                         }
-                        let initial_message_completed =
-                            initial_message_sent && initial_message_error.is_none();
+                        let initial_message_completed = initial_message_sent
+                            && initial_message_error.is_none()
+                            && !session_is_active_after_send(refreshed_session.as_ref());
                         let initial_turn_failed =
                             send_failure_ended_a_turn(None, refreshed_session.as_ref());
                         if let Some(session) = refreshed_session {
@@ -124568,6 +124853,120 @@ mod tests {
         assert!(!send_failure_ended_a_turn(Some(100), Some(&idle)));
         // The snapshot read failed: nothing says the failure was recorded.
         assert!(!send_failure_ended_a_turn(Some(100), None));
+    }
+
+    #[test]
+    fn remote_turn_timeout_is_harmless_for_running_or_confirmed_turns_only() {
+        let session_id = VibexSessionId::new();
+        let running = child_agent_session(&session_id, AgentSessionState::Running);
+        let initializing = child_agent_session(&session_id, AgentSessionState::Initializing);
+        let needs_input = child_agent_session(&session_id, AgentSessionState::NeedsInput);
+        let mut idle = child_agent_session(&session_id, AgentSessionState::Idle);
+        idle.updated_at_ms = 200;
+        let mut failed = child_agent_session(&session_id, AgentSessionState::Error);
+        failed.updated_at_ms = 200;
+
+        let submission = |status: MessageSubmissionStatus| MessageSubmissionState {
+            submission_id: MessageSubmissionId::new(),
+            session_id: session_id.clone(),
+            message_idempotency_key: "key-1".to_string(),
+            submission_sequence: 1,
+            desired_runtime: SessionRuntimeSelection::provider(
+                AgentId::parse("codex").unwrap(),
+                ProviderProfileId::parse("provider_local").unwrap(),
+                "gpt-5",
+            ),
+            required_switch_id: None,
+            status,
+            user_message_timeline_item_id: None,
+            error_code: None,
+            error_detail_redacted: None,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            dispatched_at_ms: Some(2),
+        };
+
+        // Active remote sessions keep running past the 120s RPC deadline.
+        assert!(remote_turn_timeout_is_harmless(
+            "remote_rpc_timeout",
+            Some(&running),
+            None
+        ));
+        assert!(remote_turn_timeout_is_harmless(
+            "remote_rpc_timeout",
+            Some(&initializing),
+            None
+        ));
+        assert!(remote_turn_timeout_is_harmless(
+            "remote_rpc_timeout",
+            Some(&needs_input),
+            None
+        ));
+
+        // Durable submission confirms turns that are still dispatched or completed
+        // right around the timeout boundary even if the session is now Idle.
+        assert!(remote_turn_timeout_is_harmless(
+            "remote_rpc_timeout",
+            Some(&idle),
+            Some(&submission(MessageSubmissionStatus::Completed))
+        ));
+        assert!(remote_turn_timeout_is_harmless(
+            "remote_rpc_timeout",
+            None,
+            Some(&submission(MessageSubmissionStatus::Dispatched))
+        ));
+
+        // Real failures, non-timeout errors, or unconfirmed idle/missing snapshots
+        // must still be surfaced.
+        assert!(!remote_turn_timeout_is_harmless(
+            "remote_rpc_timeout",
+            Some(&failed),
+            Some(&submission(MessageSubmissionStatus::Failed))
+        ));
+        assert!(!remote_turn_timeout_is_harmless(
+            "remote_rpc_timeout",
+            Some(&idle),
+            None
+        ));
+        assert!(!remote_turn_timeout_is_harmless(
+            "remote_rpc_timeout",
+            None,
+            None
+        ));
+        assert!(!remote_turn_timeout_is_harmless(
+            "remote_disconnected",
+            Some(&running),
+            Some(&submission(MessageSubmissionStatus::Dispatched))
+        ));
+
+        // Continuation RPCs have no submission idempotency key, so a fresh Idle
+        // revision after timeout also counts as completed normally.
+        assert!(remote_turn_timeout_is_harmless_for_continue(
+            "remote_rpc_timeout",
+            Some(100),
+            Some(&idle)
+        ));
+        assert!(!remote_turn_timeout_is_harmless_for_continue(
+            "remote_rpc_timeout",
+            Some(200),
+            Some(&idle)
+        ));
+        assert!(!remote_turn_timeout_is_harmless_for_continue(
+            "remote_rpc_timeout",
+            Some(100),
+            Some(&failed)
+        ));
+
+        let mut timeout_banner = Some("remote_rpc_timeout: timed out after 30s".to_string());
+        clear_stale_remote_timeout_agent_error(&mut timeout_banner);
+        assert_eq!(timeout_banner, None);
+
+        let mut other_banner = Some("provider_error: rate limited".to_string());
+        clear_stale_remote_timeout_agent_error(&mut other_banner);
+        assert_eq!(
+            other_banner.as_deref(),
+            Some("provider_error: rate limited")
+        );
     }
 
     /// A failed send is reported once, on the surface that fits what the runtime

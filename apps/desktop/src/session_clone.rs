@@ -4116,6 +4116,9 @@ impl VibexWorkbench {
                     }
                     match outcome {
                         Ok(Ok(selection)) => {
+                            crate::app::clear_stale_remote_timeout_agent_error(
+                                &mut this.agent_error,
+                            );
                             this.runtime_selection_uninitialized_sessions
                                 .remove(session_id.as_str());
                             this.cloned_preferred_runtime_selections

@@ -570,6 +570,7 @@ impl InlineUiResizeGuard {
 struct InlineUiBrowserEntry {
     browser_tab_id: String,
     tab_id: BrowserTabId,
+    transport: std::sync::Arc<dyn crate::browser_transport::BrowserTransport>,
     surface: Entity<BrowserSurface>,
     meta: UiSurfacePreviewMeta,
     revision: u32,
@@ -1739,9 +1740,10 @@ pub(crate) fn local_terminal_surface_transport(
 }
 
 /// The runtime browser session behind one preview tab.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct BrowserTabBinding {
     session_id: BrowserSessionId,
+    transport: std::sync::Arc<dyn crate::browser_transport::BrowserTransport>,
 }
 
 /// What the preview tab shows for one browser tab.
@@ -1851,6 +1853,12 @@ pub struct CodeWorkbench {
     backend: Option<BackendFacade>,
     terminal_transport: Option<TerminalSurfaceTransport>,
     browser_transport: Option<std::sync::Arc<dyn crate::browser_transport::BrowserTransport>>,
+    /// Dedicated local browser transport used to render self-contained
+    /// sandboxed HTML / MCP App UI surfaces (both inline timeline cards and
+    /// side Preview tabs) when `browser_transport` is degraded on a remote
+    /// runtime.
+    ui_surface_browser_transport:
+        Option<std::sync::Arc<dyn crate::browser_transport::BrowserTransport>>,
     /// Which runtime browser session each preview tab is bound to. A preview tab
     /// survives a restart but a runtime browser session does not, so this map is
     /// deliberately in-memory: a persisted tab without a binding is reopened
@@ -1870,6 +1878,9 @@ pub struct CodeWorkbench {
     browser_preferences: BrowserUiState,
     /// The runtime's browser event stream, started with the first surface.
     browser_events_task: Option<Task<()>>,
+    /// Event stream for `ui_surface_browser_transport` when separate from
+    /// `browser_transport`.
+    ui_surface_browser_events_task: Option<Task<()>>,
     /// One loopback server per directory a local page is previewed from.
     ///
     /// A local page cannot be loaded with `file://`, and a `data:` document has
@@ -1888,7 +1899,11 @@ pub struct CodeWorkbench {
     /// Currently visible Agent session for inline UI browser activation/pausing.
     active_inline_ui_session_id: Option<vibex_core::VibexSessionId>,
     /// TabOpened events deferred while an inline UI browser tab is being created.
-    deferred_adopted_tabs: Vec<(BrowserSessionId, BrowserTabId)>,
+    deferred_adopted_tabs: Vec<(
+        BrowserSessionId,
+        BrowserTabId,
+        Option<std::sync::Arc<dyn crate::browser_transport::BrowserTransport>>,
+    )>,
     /// Monotonic counter used for LRU eviction of inline UI browser surfaces.
     inline_ui_browser_seq: u64,
     workspace: Option<WorkbenchWorkspace>,
@@ -2194,12 +2209,14 @@ impl CodeWorkbench {
             backend: None,
             terminal_transport: None,
             browser_transport: None,
+            ui_surface_browser_transport: None,
             browser_bindings: BTreeMap::new(),
             browser_tab_labels: BTreeMap::new(),
             browser_surface_subscriptions: BTreeMap::new(),
             browser_restores: BTreeMap::new(),
             browser_preferences: BrowserUiState::default(),
             browser_events_task: None,
+            ui_surface_browser_events_task: None,
             local_previews: crate::local_preview::LocalPreviews::default(),
             ui_surface_previews: BTreeMap::new(),
             inline_ui_browser_surfaces: BTreeMap::new(),
@@ -4133,6 +4150,73 @@ impl CodeWorkbench {
         cx.notify();
     }
 
+    /// Installs or clears the dedicated local browser transport used for
+    /// sandboxed HTML / MCP App UI surfaces when the primary runtime browser
+    /// transport cannot serve live frames (e.g. a paired remote runtime).
+    pub(crate) fn set_ui_surface_browser_transport(
+        &mut self,
+        transport: Option<std::sync::Arc<dyn crate::browser_transport::BrowserTransport>>,
+        cx: &mut Context<Self>,
+    ) {
+        let had_transport = self.ui_surface_browser_transport.is_some();
+        if had_transport || transport.is_none() {
+            self.ui_surface_browser_events_task = None;
+            self.clear_inline_ui_surface_browsers(cx);
+            if let Some(previous) = self.ui_surface_browser_transport.take() {
+                let stale_tabs = self
+                    .browser_bindings
+                    .iter()
+                    .filter(|(_, binding)| std::sync::Arc::ptr_eq(&binding.transport, &previous))
+                    .map(|(tab_id, _)| tab_id.clone())
+                    .collect::<Vec<_>>();
+                for tab_id in stale_tabs {
+                    self.browser_bindings.remove(&tab_id);
+                    if let Some(surface) = self.browser_surfaces.remove(&tab_id) {
+                        surface.update(cx, |surface, _| surface.retire_textures());
+                    }
+                    self.active_browser_surface_ids.remove(&tab_id);
+                    self.browser_tab_labels.remove(&tab_id);
+                    self.browser_surface_subscriptions.remove(&tab_id);
+                    if let Ok(parsed) = BrowserTabId::parse(tab_id) {
+                        let close_transport = previous.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = close_transport.close_tab(&parsed).await;
+                            })
+                            .detach();
+                    }
+                }
+            }
+        }
+        self.ui_surface_browser_transport = transport;
+        if self.ui_surface_browser_transport.is_some() {
+            self.restore_browser_bindings(cx);
+        }
+        cx.notify();
+    }
+
+    /// Returns the live browser transport for sandboxed HTML / MCP App UI
+    /// surfaces, preferring the dedicated local UI surface transport when
+    /// installed and falling back to `browser_transport` only when it supports
+    /// live panels.
+    fn ui_surface_browser_transport(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::browser_transport::BrowserTransport>> {
+        if let Some(transport) = self.ui_surface_browser_transport.as_ref()
+            && transport.supports_live_panel()
+        {
+            return Some(transport.clone());
+        }
+        self.browser_transport
+            .as_ref()
+            .filter(|transport| transport.supports_live_panel())
+            .cloned()
+    }
+
+    fn is_ui_surface_preview_path(&self, preview_path: Option<&str>) -> bool {
+        preview_path.is_some_and(|path| self.ui_surface_previews.contains_key(path))
+    }
+
     /// True when the panel is served by a paired remote runtime.
     ///
     /// Several panel controls have no wire representation yet, and the settings
@@ -4375,6 +4459,7 @@ impl CodeWorkbench {
         self.backend = None;
         self.terminal_transport = None;
         self.set_browser_transport(None, cx);
+        self.set_ui_surface_browser_transport(None, cx);
         cx.notify();
     }
 
@@ -6943,7 +7028,7 @@ impl CodeWorkbench {
     }
 
     pub(crate) fn can_host_inline_ui_surface_browser(&self, surface_id: &str) -> bool {
-        self.browser_transport.is_some()
+        self.ui_surface_browser_transport().is_some()
             && self.workspace.is_some()
             && !self.inline_ui_browser_failed.contains(surface_id)
     }
@@ -7086,7 +7171,7 @@ impl CodeWorkbench {
         if self.inline_ui_browser_pending.contains(&surface_id) {
             return;
         }
-        let Some(transport) = self.browser_transport.clone() else {
+        let Some(transport) = self.ui_surface_browser_transport() else {
             return;
         };
         let Some(workspace_id) = self
@@ -7182,6 +7267,7 @@ impl CodeWorkbench {
                     InlineUiBrowserEntry {
                         browser_tab_id: tab_string,
                         tab_id,
+                        transport: transport.clone(),
                         surface: entity,
                         meta,
                         revision,
@@ -7207,7 +7293,7 @@ impl CodeWorkbench {
                             surface.set_active(false, cx);
                             surface.retire_textures();
                         });
-                        let close_transport = transport.clone();
+                        let close_transport = evicted.transport;
                         let close_tab_id = evicted.tab_id;
                         cx.background_executor()
                             .spawn(async move {
@@ -7230,8 +7316,8 @@ impl CodeWorkbench {
             return;
         }
         let deferred = std::mem::take(&mut self.deferred_adopted_tabs);
-        for (session_id, tab_id) in deferred {
-            self.adopt_browser_tab(session_id, tab_id, window, cx);
+        for (session_id, tab_id, transport) in deferred {
+            self.adopt_browser_tab_with_transport(session_id, tab_id, transport, window, cx);
         }
     }
 
@@ -7243,20 +7329,18 @@ impl CodeWorkbench {
             return;
         }
         let entries = std::mem::take(&mut self.inline_ui_browser_surfaces);
-        let transport = self.browser_transport.clone();
         for (_, entry) in entries {
             entry.surface.update(cx, |surface, cx| {
                 surface.set_active(false, cx);
                 surface.retire_textures();
             });
-            if let Some(transport) = transport.clone() {
-                let tab_id = entry.tab_id;
-                cx.background_executor()
-                    .spawn(async move {
-                        let _ = transport.close_tab(&tab_id).await;
-                    })
-                    .detach();
-            }
+            let transport = entry.transport;
+            let tab_id = entry.tab_id;
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = transport.close_tab(&tab_id).await;
+                })
+                .detach();
         }
         self.prune_local_previews();
     }
@@ -7678,11 +7762,14 @@ impl CodeWorkbench {
         // tab; without one the tab came from a saved layout and the runtime has
         // to be asked for it again.
         if let Some(binding) = self.browser_bindings.get(browser_tab_id).cloned() {
-            if let Some(transport) = self.browser_transport.clone()
-                && let Ok(tab_id) = BrowserTabId::parse(browser_tab_id.to_string())
-            {
+            if let Ok(tab_id) = BrowserTabId::parse(browser_tab_id.to_string()) {
                 entity.update(cx, |surface, cx| {
-                    surface.attach(transport, binding.session_id.clone(), tab_id, cx);
+                    surface.attach(
+                        binding.transport.clone(),
+                        binding.session_id.clone(),
+                        tab_id,
+                        cx,
+                    );
                 });
             }
         } else {
@@ -7749,7 +7836,12 @@ impl CodeWorkbench {
             None => saved_url
                 .unwrap_or_else(|| self.browser_preferences.resolved_start_page().to_string()),
         };
-        let Some(transport) = self.browser_transport.clone() else {
+        let is_ui_surface_preview = self.is_ui_surface_preview_path(preview_path.as_deref());
+        let Some(transport) = (if is_ui_surface_preview {
+            self.ui_surface_browser_transport()
+        } else {
+            self.browser_transport.clone()
+        }) else {
             self.report_unattached_browser_tab(
                 browser_tab_id,
                 locale::text(
@@ -7844,7 +7936,12 @@ impl CodeWorkbench {
             self.browser_surfaces
                 .insert(next_key.clone(), surface.clone());
             surface.update(cx, |surface, cx| {
-                surface.attach(transport, session_id.clone(), tab.tab_id.clone(), cx);
+                surface.attach(
+                    transport.clone(),
+                    session_id.clone(),
+                    tab.tab_id.clone(),
+                    cx,
+                );
                 surface.refresh_tab(cx);
             });
         }
@@ -7858,8 +7955,13 @@ impl CodeWorkbench {
         if self.active_browser_surface_ids.remove(previous_id) {
             self.active_browser_surface_ids.insert(next_key.clone());
         }
-        self.browser_bindings
-            .insert(next_key, BrowserTabBinding { session_id });
+        self.browser_bindings.insert(
+            next_key,
+            BrowserTabBinding {
+                session_id,
+                transport,
+            },
+        );
         debug_assert!(self.preview.tabs.contains_key(&rebound_id));
         self.sync_browser_surface_activity(cx);
         self.persist(cx);
@@ -7901,37 +8003,67 @@ impl CodeWorkbench {
     /// a tab the user opened. Without the stream the click looks like it did
     /// nothing.
     fn ensure_browser_event_stream(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.browser_events_task.is_some() {
-            return;
+        if self.browser_events_task.is_none()
+            && let Some(transport) = self.browser_transport.clone()
+            && let Some(local) = transport
+                .as_any()
+                .downcast_ref::<crate::browser_transport::LocalBrowserTransport>()
+        {
+            let mut events = local.subscribe_events();
+            let event_transport = transport.clone();
+            self.browser_events_task = Some(cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    match events.recv().await {
+                        Ok(event) => {
+                            let alive = this.update_in(cx, |workbench, window, cx| {
+                                workbench.apply_browser_event_for_transport(
+                                    event,
+                                    Some(event_transport.clone()),
+                                    window,
+                                    cx,
+                                );
+                            });
+                            if alive.is_err() {
+                                return;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    }
+                }
+            }));
         }
-        let Some(transport) = self.browser_transport.clone() else {
-            return;
-        };
-        let Some(local) = transport
-            .as_any()
-            .downcast_ref::<crate::browser_transport::LocalBrowserTransport>()
-        else {
-            // The remote transport has no live event channel yet; its panel is
-            // an explicit degradation, so there is nothing to listen to.
-            return;
-        };
-        let mut events = local.subscribe_events();
-        self.browser_events_task = Some(cx.spawn_in(window, async move |this, cx| {
-            loop {
-                match events.recv().await {
-                    Ok(event) => {
-                        let alive = this.update_in(cx, |workbench, window, cx| {
-                            workbench.apply_browser_event(event, window, cx);
-                        });
-                        if alive.is_err() {
-                            return;
+        if self.ui_surface_browser_events_task.is_none()
+            && let Some(transport) = self.ui_surface_browser_transport.clone()
+            && let Some(local) = transport
+                .as_any()
+                .downcast_ref::<crate::browser_transport::LocalBrowserTransport>()
+        {
+            let mut events = local.subscribe_events();
+            let event_transport = transport.clone();
+            self.ui_surface_browser_events_task =
+                Some(cx.spawn_in(window, async move |this, cx| {
+                    loop {
+                        match events.recv().await {
+                            Ok(event) => {
+                                let alive = this.update_in(cx, |workbench, window, cx| {
+                                    workbench.apply_browser_event_for_transport(
+                                        event,
+                                        Some(event_transport.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                                if alive.is_err() {
+                                    return;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-                }
-            }
-        }));
+                }));
+        }
     }
 
     fn apply_browser_event(
@@ -7940,9 +8072,19 @@ impl CodeWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.apply_browser_event_for_transport(event, self.browser_transport.clone(), window, cx);
+    }
+
+    fn apply_browser_event_for_transport(
+        &mut self,
+        event: vibex_browser::BrowserServiceEvent,
+        transport: Option<std::sync::Arc<dyn crate::browser_transport::BrowserTransport>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match event {
             vibex_browser::BrowserServiceEvent::TabOpened { session_id, tab_id } => {
-                self.adopt_browser_tab(session_id, tab_id, window, cx);
+                self.adopt_browser_tab_with_transport(session_id, tab_id, transport, window, cx);
             }
             vibex_browser::BrowserServiceEvent::TabChanged(tab_id) => {
                 self.update_browser_surface(&tab_id, cx, |surface, cx| surface.refresh_tab(cx));
@@ -8037,7 +8179,25 @@ impl CodeWorkbench {
                 self.refresh_browser_session(&session_id, cx);
             }
             vibex_browser::BrowserServiceEvent::Availability(availability) => {
-                let surfaces = self.browser_surfaces.values().cloned().collect::<Vec<_>>();
+                let surfaces = self
+                    .browser_surfaces
+                    .iter()
+                    .filter(|(tab_id, _)| {
+                        transport.as_ref().is_none_or(|event_transport| {
+                            self.browser_bindings
+                                .get(*tab_id)
+                                .map(|binding| {
+                                    std::sync::Arc::ptr_eq(&binding.transport, event_transport)
+                                })
+                                .unwrap_or_else(|| {
+                                    self.browser_transport.as_ref().is_some_and(|primary| {
+                                        std::sync::Arc::ptr_eq(primary, event_transport)
+                                    })
+                                })
+                        })
+                    })
+                    .map(|(_, surface)| surface.clone())
+                    .collect::<Vec<_>>();
                 for surface in surfaces {
                     surface.update(cx, |surface, cx| {
                         surface.set_availability(availability.clone(), cx)
@@ -8174,15 +8334,12 @@ impl CodeWorkbench {
                     .get("userGesture")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false);
-                let browser_service = self
-                    .browser_transport
-                    .as_ref()
-                    .and_then(|transport| {
-                        transport
-                            .as_any()
-                            .downcast_ref::<crate::browser_transport::LocalBrowserTransport>()
-                    })
-                    .map(|local| local.service().clone());
+                let browser_service = self.ui_surface_browser_transport().and_then(|transport| {
+                    transport
+                        .as_any()
+                        .downcast_ref::<crate::browser_transport::LocalBrowserTransport>()
+                        .map(|local| local.service().clone())
+                });
                 let Some(method) = vibex_core::McpAppBridgeMethod::parse(method_str) else {
                     if let Some(service) = browser_service {
                         let resp = vibex_core::McpAppBridgeResponse::err(
@@ -8382,6 +8539,23 @@ impl CodeWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.adopt_browser_tab_with_transport(
+            session_id,
+            tab_id,
+            self.browser_transport.clone(),
+            window,
+            cx,
+        );
+    }
+
+    fn adopt_browser_tab_with_transport(
+        &mut self,
+        session_id: BrowserSessionId,
+        tab_id: BrowserTabId,
+        transport: Option<std::sync::Arc<dyn crate::browser_transport::BrowserTransport>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let browser_tab_id = tab_id.as_str().to_string();
         if self.browser_bindings.contains_key(&browser_tab_id)
             || self
@@ -8392,13 +8566,18 @@ impl CodeWorkbench {
             return;
         }
         if !self.inline_ui_browser_pending.is_empty() {
-            self.deferred_adopted_tabs.push((session_id, tab_id));
+            self.deferred_adopted_tabs
+                .push((session_id, tab_id, transport));
             return;
         }
+        let Some(transport) = transport.or_else(|| self.browser_transport.clone()) else {
+            return;
+        };
         self.browser_bindings.insert(
             browser_tab_id.clone(),
             BrowserTabBinding {
                 session_id: session_id.clone(),
+                transport,
             },
         );
         if !self.ensure_browser_surface(&browser_tab_id, window, cx) {
@@ -8514,7 +8693,12 @@ impl CodeWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(transport) = self.browser_transport.clone() else {
+        let is_ui_surface_preview = self.is_ui_surface_preview_path(preview_path.as_deref());
+        let Some(transport) = (if is_ui_surface_preview {
+            self.ui_surface_browser_transport()
+        } else {
+            self.browser_transport.clone()
+        }) else {
             self.pending_error = Some(
                 locale::text(
                     "The embedded browser needs a connected runtime.",
@@ -8552,9 +8736,9 @@ impl CodeWorkbench {
         let existing = reuse_existing
             .then(|| {
                 self.browser_bindings
-                    .keys()
-                    .next()
-                    .cloned()
+                    .iter()
+                    .find(|(_, binding)| std::sync::Arc::ptr_eq(&binding.transport, &transport))
+                    .map(|(tab_id, _)| tab_id.clone())
                     .and_then(|tab_id| {
                         BrowserTabId::parse(tab_id.clone())
                             .ok()
@@ -8600,6 +8784,7 @@ impl CodeWorkbench {
                     tab_string.clone(),
                     BrowserTabBinding {
                         session_id: session_id.clone(),
+                        transport: transport.clone(),
                     },
                 );
                 if workbench.ensure_browser_surface(&tab_string, window, cx) {
@@ -9837,10 +10022,10 @@ impl CodeWorkbench {
             // Closing the preview tab must close the runtime tab with it.
             // Leaving the Chrome target alive kept its screencast running, and
             // reopening the tab then failed with "Screencast is already active".
-            if self.browser_bindings.remove(browser_tab_id).is_some()
-                && let Some(transport) = self.browser_transport.clone()
+            if let Some(binding) = self.browser_bindings.remove(browser_tab_id)
                 && let Ok(browser_tab) = BrowserTabId::parse(browser_tab_id.to_string())
             {
+                let transport = binding.transport;
                 cx.background_executor()
                     .spawn(async move {
                         let _ = transport.close_tab(&browser_tab).await;
@@ -31934,6 +32119,9 @@ mod tests {
         /// paired runtime's browser is elsewhere, which is what decides whether
         /// a local page can be previewed at all.
         local_browser: bool,
+        /// Whether live panel frames and tab creation are supported (false for
+        /// a degraded remote browser transport).
+        live_panel: bool,
     }
 
     impl Default for IdleBrowserTransport {
@@ -31946,6 +32134,7 @@ mod tests {
                 downloads_enabled: Arc::default(),
                 downloads_calls: Arc::default(),
                 local_browser: true,
+                live_panel: true,
             }
         }
     }
@@ -31956,6 +32145,9 @@ mod tests {
         }
         fn runs_locally(&self) -> bool {
             self.local_browser
+        }
+        fn supports_live_panel(&self) -> bool {
+            self.live_panel
         }
         fn availability(
             &self,
@@ -32084,6 +32276,14 @@ mod tests {
             &self,
             _workspace_id: &WorkspaceId,
         ) -> crate::browser_transport::BrowserTransportFuture<'_, BrowserSessionId> {
+            if !self.live_panel {
+                return Box::pin(async {
+                    Err(crate::browser_transport::BrowserTransportError::new(
+                        "remote_browser_unavailable",
+                        "remote browser frames unavailable",
+                    ))
+                });
+            }
             Box::pin(async { Ok(BrowserSessionId::new()) })
         }
         fn create_tab(
@@ -32091,6 +32291,14 @@ mod tests {
             _session_id: &BrowserSessionId,
             url: Option<&str>,
         ) -> crate::browser_transport::BrowserTransportFuture<'_, vibex_core::BrowserTab> {
+            if !self.live_panel {
+                return Box::pin(async {
+                    Err(crate::browser_transport::BrowserTransportError::new(
+                        "remote_browser_unavailable",
+                        "remote browser frames unavailable",
+                    ))
+                });
+            }
             let tab_id = BrowserTabId::new();
             self.created_tabs.lock().unwrap().push(tab_id.clone());
             self.created_urls
@@ -32982,6 +33190,77 @@ mod tests {
                 .count()
         });
         assert_eq!(browser_previews, 2, "both tabs are visible in the panel");
+    }
+
+    #[gpui::test]
+    fn ui_surface_browser_transport_hosts_remote_html_canvases_when_primary_transport_is_degraded(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workbench, cx) = fixture_workbench(cx);
+        let degraded: std::sync::Arc<dyn crate::browser_transport::BrowserTransport> =
+            std::sync::Arc::new(IdleBrowserTransport {
+                local_browser: false,
+                live_panel: false,
+                ..Default::default()
+            });
+        workbench.update(cx, |workbench, cx| {
+            workbench.set_browser_transport(Some(degraded), cx);
+        });
+        workbench.read_with(cx, |workbench, _| {
+            assert!(
+                !workbench.can_host_inline_ui_surface_browser("surface-1"),
+                "a degraded primary browser transport alone must not claim inline canvas support"
+            );
+            assert!(workbench.ui_surface_browser_transport().is_none());
+        });
+
+        let local_ui = std::sync::Arc::new(IdleBrowserTransport::default());
+        let created_ui_tabs = local_ui.created_tabs.clone();
+        workbench.update(cx, |workbench, cx| {
+            workbench.set_ui_surface_browser_transport(Some(local_ui), cx);
+        });
+        workbench.read_with(cx, |workbench, _| {
+            assert!(
+                workbench.can_host_inline_ui_surface_browser("surface-1"),
+                "a dedicated local UI surface transport enables inline HTML canvases in remote mode"
+            );
+            assert!(workbench.ui_surface_browser_transport().is_some());
+        });
+
+        let preview_path = "/virtual/ui-surface-preview/surface-1.html".to_string();
+        let meta = UiSurfacePreviewMeta {
+            session_id: vibex_core::VibexSessionId::new(),
+            surface_id: vibex_core::UiSurfaceId::new(),
+            revision: 1,
+            mode: vibex_core::UiSurfaceMode::Html,
+            title: "Canvas".to_string(),
+            origin_label: "Agent Canvas".to_string(),
+            fallback_markdown: String::new(),
+        };
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench
+                .ui_surface_previews
+                .insert(preview_path.clone(), meta);
+            workbench.open_browser_tab_for(
+                Some("http://127.0.0.1:41234/surface-1.html".to_string()),
+                None,
+                false,
+                Some(preview_path),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            created_ui_tabs.lock().unwrap().len(),
+            1,
+            "UI surface preview must open against the local UI surface transport"
+        );
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(workbench.pending_error, None);
+            assert_eq!(workbench.browser_bindings.len(), 1);
+        });
     }
 
     // An Agent that opens a browser over MCP works in its own browser session.
