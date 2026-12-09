@@ -73,6 +73,8 @@ pub(super) struct BotShellState {
     pub copy_notice: Option<String>,
     pub action_error: Option<String>,
     pub is_sending: bool,
+    pub creating_bot: Option<vibex_bot_ui::BotCreatingSnapshot>,
+    pub creating_bot_created_id: Option<BotId>,
     pub dismissed_idle_bot_ids: HashSet<BotId>,
     pub bot_owned_workspace_ids: HashSet<WorkspaceId>,
     pub bot_home_workspace_ids: HashSet<WorkspaceId>,
@@ -107,6 +109,13 @@ impl VibexWorkbench {
         });
         self.bot_shell.sync_task = Some(cx.spawn(async move |this, cx| {
             let Ok(Ok((bots, statuses, needs_you, rooms))) = runner.await else {
+                let _ = this.update(cx, |this, cx| {
+                    if this.bot_shell.creating_bot_created_id.is_some() {
+                        this.bot_shell.creating_bot = None;
+                        this.bot_shell.creating_bot_created_id = None;
+                        cx.notify();
+                    }
+                });
                 return;
             };
             let _ = this.update(cx, |this, cx| {
@@ -152,6 +161,16 @@ impl VibexWorkbench {
         self.bot_shell.bot_rooms = rooms;
         self.bot_shell.bot_owned_workspace_ids = owned_workspaces;
         self.bot_shell.bot_home_workspace_ids = home_workspaces;
+        if let Some(created_id) = self.bot_shell.creating_bot_created_id.as_ref()
+            && self
+                .bot_shell
+                .statuses
+                .iter()
+                .any(|s| &s.bot.id == created_id)
+        {
+            self.bot_shell.creating_bot = None;
+            self.bot_shell.creating_bot_created_id = None;
+        }
         if workspace_sets_changed {
             self.invalidate_sidebar_projection_cache();
         }

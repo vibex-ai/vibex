@@ -8,10 +8,10 @@ use std::{
 
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use vibex_core::{
-    BotAutonomyPreset, BotAvatarColor, BotDreamReport, BotId, BotItemId, BotMascotSpecies,
-    BotMemorySnapshot, BotOfferCard, BotReplyStyle, BotRoomMessage, BotRoomRecord,
-    BotSilhouetteSpec, BotSoulDriftResolution, BotStatusSnapshot, ProjectId, ScheduledTask,
-    ScheduledTaskDailySchedule, ScheduledTaskId, ScheduledTaskIntervalSchedule,
+    BotAutonomyPreset, BotAvatar, BotAvatarColor, BotDreamReport, BotId, BotItemId,
+    BotMascotSpecies, BotMemorySnapshot, BotOfferCard, BotReplyStyle, BotRoomMessage,
+    BotRoomRecord, BotSilhouetteSpec, BotSoulDriftResolution, BotStatusSnapshot, ProjectId,
+    ScheduledTask, ScheduledTaskDailySchedule, ScheduledTaskId, ScheduledTaskIntervalSchedule,
     ScheduledTaskOneShotSchedule, ScheduledTaskSchedule, TimelineItem, VibexSessionId,
 };
 
@@ -201,6 +201,14 @@ pub struct BotSpaceThemePalette {
     pub scrim: ThemeRgba,
 }
 
+/// Active Bot creation progress snapshot shown while the backend initializes
+/// a newly adopted Bot's workspace and home session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BotCreatingSnapshot {
+    pub name: String,
+    pub avatar: BotAvatar,
+}
+
 /// Immutable state snapshot pushed from GPUI (`VibexWorkbench`) to NSH Bot roots.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BotSpaceSnapshot {
@@ -212,6 +220,7 @@ pub struct BotSpaceSnapshot {
     pub host_offline: bool,
     pub all_paused: bool,
     pub is_sending: bool,
+    pub creating_bot: Option<BotCreatingSnapshot>,
     pub action_error: Option<String>,
     pub copy_notice: Option<String>,
     pub export_notice: Option<String>,

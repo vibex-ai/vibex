@@ -4,18 +4,21 @@
 use std::sync::Arc;
 
 use nsh_base::{button, input};
-use nsh_core::{element::PointerEvents, prelude::*};
+use nsh_core::{canvas::LineCap, element::PointerEvents, prelude::*};
 use vibex_core::{
     BotAutonomyPreset, BotAvatarColor, BotId, BotMascotSpecies, BotReplyStyle, BotSilhouetteSpec,
     ProjectId,
 };
-use vibex_ui::bot_avatar::{AvatarMotionState, gallery_presets};
+use vibex_ui::bot_avatar::{
+    AvatarMood, AvatarMotionState, AvatarRenderPalette, DEFAULT_AVATAR_DEPTH, compute_pose,
+    gallery_presets, get_or_build_volume, hash_seed, project_frame, resolve_bot_silhouette,
+};
 
 use crate::{
-    avatar::AvatarLiveClock,
+    avatar::{AvatarLiveClock, paint_avatar_frame_into},
     bridge::{
-        BotDocEditorSnapshot, BotDocTarget, BotFilePreviewSnapshot, BotSpaceBridge,
-        BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
+        BotCreatingSnapshot, BotDocEditorSnapshot, BotDocTarget, BotFilePreviewSnapshot,
+        BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
     },
     carousel::{AvatarCarouselSignals, bot_adoption_stage, preset_label},
     color_picker::{ColorPickerSignals, rainbow_color_trigger, render_color_picker_panel},
@@ -889,6 +892,7 @@ pub fn render_create_bot_studio(
             })
             .on_press(move || {
                 sig.carousel.set_cta_hovered(false);
+                sig.open_tray.set(None);
                 b_create.send(BotSpaceCommand::CreateBot {
                     name: submit_name.clone(),
                     description: submit_desc.clone(),
@@ -900,7 +904,6 @@ pub fn render_create_bot_studio(
                     delegate_code_work: cur_delegate,
                     allowed_project_ids: submit_projects.clone(),
                 });
-                sig.reset();
             })
             .h(px(44.0))
             .px(px(28.0))
@@ -1588,4 +1591,206 @@ pub fn render_idle_cleanup_modal(
                         )),
                 ),
         )
+}
+
+/// Formats the primary creation status title shown beneath the animated Bot.
+pub fn creating_bot_status_text(name: &str, locale: BotSpaceLocale) -> String {
+    let trimmed = name.trim();
+    let display = if trimmed.is_empty() { "Bot" } else { trimmed };
+    match locale {
+        BotSpaceLocale::En => format!("Creating {display}..."),
+        BotSpaceLocale::ZhCn => format!("正在创建 {display} 中..."),
+        BotSpaceLocale::ZhTw => format!("正在建立 {display} 中..."),
+    }
+}
+
+/// Full-canvas animated waiting view shown while a newly adopted Bot is being
+/// initialized (workspace creation, memory seeding, and home session setup).
+pub fn render_creating_bot_stage(
+    creating: &BotCreatingSnapshot,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    avatar_clock: AvatarLiveClock,
+) -> impl IntoElement {
+    let spec = resolve_bot_silhouette(&creating.avatar);
+    let volume = get_or_build_volume(&spec, DEFAULT_AVATAR_DEPTH);
+    let palette = AvatarRenderPalette::from_bot_color(creating.avatar.tile_color, theme.dark);
+    let pal = bot_palette(creating.avatar.tile_color, theme.dark);
+    let seed = hash_seed(&creating.name);
+    let status_title = creating_bot_status_text(&creating.name, locale);
+    let subtitle = locale.tr(
+        "Initializing workspace and memory",
+        "正在初始化专属工作区与记忆空间",
+        "正在初始化專屬工作區與記憶空間",
+    );
+    let shadow_color: Hsla = if theme.dark {
+        rgba(0x00000066).into()
+    } else {
+        rgba(0x0F172A1E).into()
+    };
+
+    const STAGE_W: f32 = 220.0;
+    const STAGE_H: f32 = 216.0;
+    const AVATAR_SIZE: f32 = 132.0;
+    let accent = pal.accent;
+
+    let hero_canvas = canvas(move || {
+        let reduced = reduce_motion();
+        let t = avatar_clock.time_secs();
+        let cx = STAGE_W * 0.5;
+        let cy = 98.0_f32;
+        let mut p = Painter::new();
+
+        // 1. Soft breathing concentric aura ripples behind the Bot
+        if !reduced {
+            for ring_idx in 0..2 {
+                let phase = (t * 0.55 + ring_idx as f32 * 0.5).fract();
+                let radius = 50.0 + phase * 42.0;
+                let alpha = (1.0 - phase).powf(1.6) * if theme.dark { 0.28 } else { 0.22 };
+                p = p
+                    .begin_path()
+                    .arc(cx, cy, radius, 0.0, std::f32::consts::TAU)
+                    .close_path()
+                    .stroke_color(with_alpha(accent, alpha))
+                    .line_width(1.6)
+                    .stroke();
+            }
+        }
+
+        // 2. Subtle ambient glow disc + orbiting luminous progress arc
+        p = p
+            .begin_path()
+            .arc(cx, cy, 62.0, 0.0, std::f32::consts::TAU)
+            .close_path()
+            .fill_color(with_alpha(accent, if theme.dark { 0.08 } else { 0.07 }))
+            .fill();
+
+        let arc_start = if reduced { -1.1 } else { t * 2.1 };
+        let arc_sweep = 1.65_f32;
+        p = p
+            .begin_path()
+            .arc(cx, cy, 70.0, arc_start, arc_start + arc_sweep)
+            .stroke_color(with_alpha(accent, if theme.dark { 0.62 } else { 0.52 }))
+            .line_width(2.2)
+            .line_cap(LineCap::Round)
+            .stroke();
+
+        // 3. Lively working + eager volumetric 3D Bot pose
+        let pose = compute_pose(
+            AvatarMotionState::Working,
+            t,
+            seed,
+            AvatarMood::Eager,
+            None,
+            reduced,
+        );
+        let frame = project_frame(&volume, &pose, palette);
+
+        // 4. Floating elliptical floor shadow reacting to the Bot's vertical bob
+        let lift_factor = ((-pose.offset_y).max(0.0) / 16.0).clamp(0.0, 0.48);
+        let shadow_rx = (AVATAR_SIZE * 0.27) * (1.0 - lift_factor * 0.42);
+        let shadow_ry = 5.6 * (1.0 - lift_factor * 0.32);
+        p = p
+            .begin_path()
+            .ellipse(
+                point(px(cx), px(188.0)),
+                size(px(shadow_rx), px(shadow_ry)),
+                radians(0.0),
+                radians(0.0),
+                radians(std::f32::consts::TAU),
+                false,
+            )
+            .close_path()
+            .fill_color(shadow_color)
+            .fill();
+
+        // 5. Paint spotless volumetric 3D Bot figurine
+        paint_avatar_frame_into(
+            p,
+            &frame,
+            cx - AVATAR_SIZE * 0.5,
+            cy - AVATAR_SIZE * 0.5,
+            AVATAR_SIZE,
+            false,
+        )
+    })
+    .w(px(STAGE_W))
+    .h(px(STAGE_H));
+
+    // Smooth 3-dot wave progress indicator underneath the caption
+    let dots_canvas = canvas(move || {
+        let reduced = reduce_motion();
+        let t = avatar_clock.time_secs();
+        let mut p = Painter::new();
+        for i in 0..3 {
+            let x = 10.0 + i as f32 * 14.0;
+            let wave = if reduced {
+                0.5
+            } else {
+                ((t * 4.4 - i as f32 * 0.85).sin() * 0.5 + 0.5).clamp(0.0, 1.0)
+            };
+            let y = 7.5 - wave * 3.0;
+            let r = 2.4 + wave * 0.8;
+            let alpha = 0.32 + wave * 0.68;
+            p = p
+                .begin_path()
+                .arc(x, y, r, 0.0, std::f32::consts::TAU)
+                .close_path()
+                .fill_color(with_alpha(accent, alpha))
+                .fill();
+        }
+        p
+    })
+    .w(px(48.0))
+    .h(px(12.0));
+
+    view()
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .bg(theme.canvas_bg)
+        .items_center()
+        .justify_center()
+        .px(px(24.0))
+        .gap(px(12.0))
+        .child(hero_canvas)
+        .child(
+            text(status_title)
+                .text_size(px(20.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg)
+                .text_center(),
+        )
+        .child(
+            text(subtitle)
+                .text_size(px(13.0))
+                .text_color(theme.fg_muted)
+                .text_center(),
+        )
+        .child(view().pt(px(4.0)).child(dots_canvas))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creating_bot_status_text_formats_per_locale() {
+        assert_eq!(
+            creating_bot_status_text("晶石", BotSpaceLocale::ZhCn),
+            "正在创建 晶石 中..."
+        );
+        assert_eq!(
+            creating_bot_status_text("晶石", BotSpaceLocale::ZhTw),
+            "正在建立 晶石 中..."
+        );
+        assert_eq!(
+            creating_bot_status_text("Atlas", BotSpaceLocale::En),
+            "Creating Atlas..."
+        );
+        assert_eq!(
+            creating_bot_status_text("   ", BotSpaceLocale::ZhCn),
+            "正在创建 Bot 中..."
+        );
+    }
 }

@@ -22,17 +22,18 @@ use nsh_core::prelude::*;
 use vibex_core::BotId;
 
 pub use crate::bridge::{
-    BotDocEditorSnapshot, BotDocTarget, BotFilePreviewSnapshot, BotIdleCandidate, BotProjectChoice,
-    BotRoutinePreset, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
-    BotSpaceThemePalette, BotSpaceViewTarget, BotWorkspaceFileItem, ThemeRgba,
+    BotCreatingSnapshot, BotDocEditorSnapshot, BotDocTarget, BotFilePreviewSnapshot,
+    BotIdleCandidate, BotProjectChoice, BotRoutinePreset, BotSpaceBridge, BotSpaceCommand,
+    BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
+    BotWorkspaceFileItem, ThemeRgba,
 };
 
 use crate::{
     controls::icon_btn,
     inspector::{BotInspectorSignals, render_bot_inspector, render_room_inspector},
     studio::{
-        BotCreateSignals, BotDocEditorSignals, render_create_bot_studio, render_doc_editor,
-        render_file_preview_modal, render_idle_cleanup_modal,
+        BotCreateSignals, BotDocEditorSignals, render_create_bot_studio, render_creating_bot_stage,
+        render_doc_editor, render_file_preview_modal, render_idle_cleanup_modal,
     },
     theme::{SpaceTheme, with_alpha},
 };
@@ -105,6 +106,7 @@ pub fn BotMainRoot() -> impl IntoElement {
     let inspector_open = signal(false);
     let inspector_signals = BotInspectorSignals::new();
     let create_signals = BotCreateSignals::new();
+    let was_creating_bot = stored(false);
     let doc_signals = BotDocEditorSignals::new();
     let new_group_selected = signal(Vec::<BotId>::new());
     let new_group_filter = signal(String::new());
@@ -133,64 +135,133 @@ pub fn BotMainRoot() -> impl IntoElement {
         let mut workspace_row = view().size_full().flex_row().bg(theme.canvas_bg);
         let has_existing_bots = !snap.statuses.is_empty() || !snap.rooms.is_empty();
 
-        match &snap.target {
-            BotSpaceViewTarget::Bot(bot_id) => {
-                if let Some(status) = snap.statuses.iter().find(|s| &s.bot.id == bot_id) {
-                    workspace_row = workspace_row.child(chat::render_direct_chat(
-                        &snap,
-                        status,
-                        theme,
-                        b.clone(),
-                        composer_text,
-                        reply_quote,
-                        quick_menu_open,
-                        inspector_open,
-                        inspector_signals.tab,
-                        avatar_clock,
-                    ));
-                    if show_inspector {
-                        workspace_row = workspace_row.child(render_bot_inspector(
+        if let Some(creating) = &snap.creating_bot {
+            was_creating_bot.with(|flag| *flag = true);
+            workspace_row = workspace_row.child(render_creating_bot_stage(
+                creating,
+                snap.locale,
+                theme,
+                avatar_clock,
+            ));
+        } else {
+            let finished_creating = was_creating_bot.with(|flag| {
+                let prev = *flag;
+                *flag = false;
+                prev
+            });
+            if finished_creating && snap.action_error.is_none() {
+                create_signals.reset();
+            }
+
+            match &snap.target {
+                BotSpaceViewTarget::Bot(bot_id) => {
+                    if let Some(status) = snap.statuses.iter().find(|s| &s.bot.id == bot_id) {
+                        workspace_row = workspace_row.child(chat::render_direct_chat(
                             &snap,
                             status,
                             theme,
                             b.clone(),
-                            inspector_signals,
+                            composer_text,
+                            reply_quote,
+                            quick_menu_open,
+                            inspector_open,
+                            inspector_signals.tab,
                             avatar_clock,
                         ));
+                        if show_inspector {
+                            workspace_row = workspace_row.child(render_bot_inspector(
+                                &snap,
+                                status,
+                                theme,
+                                b.clone(),
+                                inspector_signals,
+                                avatar_clock,
+                            ));
+                        }
+                    } else {
+                        workspace_row = workspace_row.child(render_create_bot_studio(
+                            &snap,
+                            theme,
+                            b.clone(),
+                            create_signals,
+                            avatar_clock,
+                            false,
+                        ));
                     }
-                } else {
-                    workspace_row = workspace_row.child(render_create_bot_studio(
-                        &snap,
-                        theme,
-                        b.clone(),
-                        create_signals,
-                        avatar_clock,
-                        false,
-                    ));
                 }
-            }
-            BotSpaceViewTarget::Room(room_id) => {
-                if let Some(room) = snap.rooms.iter().find(|r| &r.id == room_id) {
-                    workspace_row = workspace_row.child(chat::render_room_chat(
-                        &snap,
-                        room,
-                        theme,
-                        b.clone(),
-                        composer_text,
-                        reply_quote,
-                        inspector_open,
-                        inspector_signals.tab,
-                    ));
-                    if show_inspector {
-                        workspace_row = workspace_row.child(render_room_inspector(
+                BotSpaceViewTarget::Room(room_id) => {
+                    if let Some(room) = snap.rooms.iter().find(|r| &r.id == room_id) {
+                        workspace_row = workspace_row.child(chat::render_room_chat(
                             &snap,
                             room,
                             theme,
                             b.clone(),
-                            inspector_signals,
+                            composer_text,
+                            reply_quote,
+                            inspector_open,
+                            inspector_signals.tab,
+                        ));
+                        if show_inspector {
+                            workspace_row = workspace_row.child(render_room_inspector(
+                                &snap,
+                                room,
+                                theme,
+                                b.clone(),
+                                inspector_signals,
+                            ));
+                        }
+                    } else {
+                        workspace_row = workspace_row.child(render_create_bot_studio(
+                            &snap,
+                            theme,
+                            b.clone(),
+                            create_signals,
+                            avatar_clock,
+                            false,
                         ));
                     }
-                } else {
+                }
+                BotSpaceViewTarget::NewGroup => {
+                    workspace_row = workspace_row.child(chat::render_new_group_composer(
+                        &snap,
+                        theme,
+                        b.clone(),
+                        new_group_selected,
+                        new_group_filter,
+                        new_group_title,
+                    ));
+                }
+                BotSpaceViewTarget::CreateBot => {
+                    workspace_row = workspace_row.child(render_create_bot_studio(
+                        &snap,
+                        theme,
+                        b.clone(),
+                        create_signals,
+                        avatar_clock,
+                        has_existing_bots,
+                    ));
+                }
+                BotSpaceViewTarget::MemoryDoc => {
+                    if let Some(doc) = &snap.doc_editor {
+                        workspace_row = workspace_row.child(render_doc_editor(
+                            doc,
+                            snap.locale,
+                            theme,
+                            b.clone(),
+                            doc_signals,
+                        ));
+                    } else {
+                        workspace_row = workspace_row.child(render_create_bot_studio(
+                            &snap,
+                            theme,
+                            b.clone(),
+                            create_signals,
+                            avatar_clock,
+                            false,
+                        ));
+                    }
+                }
+                BotSpaceViewTarget::None => {
                     workspace_row = workspace_row.child(render_create_bot_studio(
                         &snap,
                         theme,
@@ -200,56 +271,6 @@ pub fn BotMainRoot() -> impl IntoElement {
                         false,
                     ));
                 }
-            }
-            BotSpaceViewTarget::NewGroup => {
-                workspace_row = workspace_row.child(chat::render_new_group_composer(
-                    &snap,
-                    theme,
-                    b.clone(),
-                    new_group_selected,
-                    new_group_filter,
-                    new_group_title,
-                ));
-            }
-            BotSpaceViewTarget::CreateBot => {
-                workspace_row = workspace_row.child(render_create_bot_studio(
-                    &snap,
-                    theme,
-                    b.clone(),
-                    create_signals,
-                    avatar_clock,
-                    has_existing_bots,
-                ));
-            }
-            BotSpaceViewTarget::MemoryDoc => {
-                if let Some(doc) = &snap.doc_editor {
-                    workspace_row = workspace_row.child(render_doc_editor(
-                        doc,
-                        snap.locale,
-                        theme,
-                        b.clone(),
-                        doc_signals,
-                    ));
-                } else {
-                    workspace_row = workspace_row.child(render_create_bot_studio(
-                        &snap,
-                        theme,
-                        b.clone(),
-                        create_signals,
-                        avatar_clock,
-                        false,
-                    ));
-                }
-            }
-            BotSpaceViewTarget::None => {
-                workspace_row = workspace_row.child(render_create_bot_studio(
-                    &snap,
-                    theme,
-                    b.clone(),
-                    create_signals,
-                    avatar_clock,
-                    false,
-                ));
             }
         }
 

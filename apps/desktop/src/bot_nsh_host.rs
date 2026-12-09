@@ -366,6 +366,7 @@ impl VibexWorkbench {
             host_offline,
             all_paused,
             is_sending: self.bot_shell.is_sending,
+            creating_bot: self.bot_shell.creating_bot.clone(),
             action_error: self.bot_shell.action_error.clone(),
             copy_notice: self.bot_shell.copy_notice.clone(),
             export_notice: self.bot_shell.export_notice.clone(),
@@ -837,17 +838,21 @@ impl VibexWorkbench {
             None => BotAvatarKind::Mascot { species },
         };
 
+        if self.bot_shell.creating_bot.is_some() {
+            return;
+        }
+        let avatar = BotAvatar {
+            kind: avatar_kind,
+            outfit: None,
+            tile_color,
+            revision: 1,
+        };
         let trimmed_desc = description.trim().to_string();
         let request = CreateBotRequest {
-            name: trimmed_name,
+            name: trimmed_name.clone(),
             description: (!trimmed_desc.is_empty()).then_some(trimmed_desc),
             template_id: None,
-            avatar: Some(BotAvatar {
-                kind: avatar_kind,
-                outfit: None,
-                tile_color,
-                revision: 1,
-            }),
+            avatar: Some(avatar.clone()),
             reply_style: Some(reply_style),
             soul: None,
             default_runtime: None,
@@ -858,6 +863,11 @@ impl VibexWorkbench {
             memory_config: None,
             look_around: None,
         };
+        self.bot_shell.creating_bot = Some(vibex_bot_ui::BotCreatingSnapshot {
+            name: trimmed_name,
+            avatar,
+        });
+        self.bot_shell.creating_bot_created_id = None;
         self.bot_shell.action_error = None;
         cx.notify();
 
@@ -867,6 +877,7 @@ impl VibexWorkbench {
             let result = runner.await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(Ok(bot)) => {
+                    this.bot_shell.creating_bot_created_id = Some(bot.id.clone());
                     this.bot_shell.nsh_subview = None;
                     this.bot_shell.nsh_file_preview = None;
                     this.bot_shell.selected_bot_id = Some(bot.id.clone());
@@ -887,10 +898,14 @@ impl VibexWorkbench {
                     cx.notify();
                 }
                 Ok(Err(err)) => {
+                    this.bot_shell.creating_bot = None;
+                    this.bot_shell.creating_bot_created_id = None;
                     this.bot_shell.action_error = Some(err.message);
                     cx.notify();
                 }
                 Err(err) => {
+                    this.bot_shell.creating_bot = None;
+                    this.bot_shell.creating_bot_created_id = None;
                     this.bot_shell.action_error = Some(err.to_string());
                     cx.notify();
                 }
