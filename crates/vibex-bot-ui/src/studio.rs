@@ -4,7 +4,11 @@
 use std::sync::Arc;
 
 use nsh_base::{button, input};
-use nsh_core::{canvas::LineCap, element::PointerEvents, prelude::*};
+use nsh_core::{
+    canvas::LineCap,
+    element::{PointerEvents, ResponderEvent, TouchClaim},
+    prelude::*,
+};
 use vibex_core::{
     BotAutonomyPreset, BotAvatarColor, BotId, BotMascotSpecies, BotReplyStyle, BotSilhouetteSpec,
     ProjectId,
@@ -15,7 +19,7 @@ use vibex_ui::bot_avatar::{
 };
 
 use crate::{
-    avatar::{AvatarLiveClock, paint_avatar_frame_into},
+    avatar::{AvatarLiveClock, claim_avatar_orbit_drag, paint_avatar_frame_into, with_orbit_state},
     bridge::{
         BotCreatingSnapshot, BotDocEditorSnapshot, BotDocTarget, BotFilePreviewSnapshot,
         BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
@@ -1634,88 +1638,135 @@ pub fn render_creating_bot_stage(
     const AVATAR_SIZE: f32 = 132.0;
     let accent = pal.accent;
 
-    let hero_canvas = canvas(move || {
-        let reduced = reduce_motion();
-        let t = avatar_clock.time_secs();
-        let cx = STAGE_W * 0.5;
-        let cy = 98.0_f32;
-        let mut p = Painter::new();
+    let orbit_key = format!("creating:{seed}");
+    let grant_key = orbit_key.clone();
+    let move_key = orbit_key.clone();
+    let release_key = orbit_key.clone();
+    let terminate_key = orbit_key.clone();
+    let paint_orbit_key = orbit_key;
 
-        // 1. Soft breathing concentric aura ripples behind the Bot
-        if !reduced {
-            for ring_idx in 0..2 {
-                let phase = (t * 0.55 + ring_idx as f32 * 0.5).fract();
-                let radius = 50.0 + phase * 42.0;
-                let alpha = (1.0 - phase).powf(1.6) * if theme.dark { 0.28 } else { 0.22 };
+    let hero_canvas = view()
+        .w(px(STAGE_W))
+        .h(px(STAGE_H))
+        .cursor(Cursor::Grab)
+        .claim_touches(TouchClaim::on_move().ask(claim_avatar_orbit_drag))
+        .keep_touches(true)
+        .on_responder_grant(move |ev: &ResponderEvent| {
+            let now = avatar_clock.peek_time_secs();
+            with_orbit_state(&grant_key, |o| {
+                o.begin_drag(ev.gesture.delta.x.0, ev.gesture.delta.y.0, now);
+            });
+            avatar_clock.trigger_repaint();
+        })
+        .on_responder_move(move |ev: &ResponderEvent| {
+            with_orbit_state(&move_key, |o| {
+                o.update_drag(ev.gesture.delta.x.0, ev.gesture.delta.y.0);
+            });
+            avatar_clock.trigger_repaint();
+        })
+        .on_responder_release(move |ev: &ResponderEvent| {
+            let now = avatar_clock.peek_time_secs();
+            with_orbit_state(&release_key, |o| {
+                o.end_drag(ev.gesture.vx, ev.gesture.vy, now);
+            });
+            avatar_clock.trigger_repaint();
+        })
+        .on_responder_terminate(move |ev: &ResponderEvent| {
+            let now = avatar_clock.peek_time_secs();
+            with_orbit_state(&terminate_key, |o| {
+                o.end_drag(ev.gesture.vx, ev.gesture.vy, now);
+            });
+            avatar_clock.trigger_repaint();
+        })
+        .child(
+            canvas(move || {
+                let reduced = reduce_motion();
+                let t = avatar_clock.time_secs();
+                avatar_clock.observe_repaint();
+                let cx = STAGE_W * 0.5;
+                let cy = 98.0_f32;
+                let mut p = Painter::new();
+
+                // 1. Soft breathing concentric aura ripples behind the Bot
+                if !reduced {
+                    for ring_idx in 0..2 {
+                        let phase = (t * 0.55 + ring_idx as f32 * 0.5).fract();
+                        let radius = 50.0 + phase * 42.0;
+                        let alpha = (1.0 - phase).powf(1.6) * if theme.dark { 0.28 } else { 0.22 };
+                        p = p
+                            .begin_path()
+                            .arc(cx, cy, radius, 0.0, std::f32::consts::TAU)
+                            .close_path()
+                            .stroke_color(with_alpha(accent, alpha))
+                            .line_width(1.6)
+                            .stroke();
+                    }
+                }
+
+                // 2. Subtle ambient glow disc + orbiting luminous progress arc
                 p = p
                     .begin_path()
-                    .arc(cx, cy, radius, 0.0, std::f32::consts::TAU)
+                    .arc(cx, cy, 62.0, 0.0, std::f32::consts::TAU)
                     .close_path()
-                    .stroke_color(with_alpha(accent, alpha))
-                    .line_width(1.6)
+                    .fill_color(with_alpha(accent, if theme.dark { 0.08 } else { 0.07 }))
+                    .fill();
+
+                let arc_start = if reduced { -1.1 } else { t * 2.1 };
+                let arc_sweep = 1.65_f32;
+                p = p
+                    .begin_path()
+                    .arc(cx, cy, 70.0, arc_start, arc_start + arc_sweep)
+                    .stroke_color(with_alpha(accent, if theme.dark { 0.62 } else { 0.52 }))
+                    .line_width(2.2)
+                    .line_cap(LineCap::Round)
                     .stroke();
-            }
-        }
 
-        // 2. Subtle ambient glow disc + orbiting luminous progress arc
-        p = p
-            .begin_path()
-            .arc(cx, cy, 62.0, 0.0, std::f32::consts::TAU)
-            .close_path()
-            .fill_color(with_alpha(accent, if theme.dark { 0.08 } else { 0.07 }))
-            .fill();
+                // 3. Lively working + eager volumetric 3D Bot pose (with user 3D orbit drag)
+                let mut pose = compute_pose(
+                    AvatarMotionState::Working,
+                    t,
+                    seed,
+                    AvatarMood::Eager,
+                    None,
+                    reduced,
+                );
+                with_orbit_state(&paint_orbit_key, |o| {
+                    o.step(t, reduced);
+                    o.apply_to_pose(&mut pose);
+                });
+                let frame = project_frame(&volume, &pose, palette);
 
-        let arc_start = if reduced { -1.1 } else { t * 2.1 };
-        let arc_sweep = 1.65_f32;
-        p = p
-            .begin_path()
-            .arc(cx, cy, 70.0, arc_start, arc_start + arc_sweep)
-            .stroke_color(with_alpha(accent, if theme.dark { 0.62 } else { 0.52 }))
-            .line_width(2.2)
-            .line_cap(LineCap::Round)
-            .stroke();
+                // 4. Floating elliptical floor shadow reacting to the Bot's vertical bob
+                let lift_factor = ((-pose.offset_y).max(0.0) / 16.0).clamp(0.0, 0.48);
+                let shadow_rx = (AVATAR_SIZE * 0.27) * (1.0 - lift_factor * 0.42);
+                let shadow_ry = 5.6 * (1.0 - lift_factor * 0.32);
+                p = p
+                    .begin_path()
+                    .ellipse(
+                        point(px(cx), px(188.0)),
+                        size(px(shadow_rx), px(shadow_ry)),
+                        radians(0.0),
+                        radians(0.0),
+                        radians(std::f32::consts::TAU),
+                        false,
+                    )
+                    .close_path()
+                    .fill_color(shadow_color)
+                    .fill();
 
-        // 3. Lively working + eager volumetric 3D Bot pose
-        let pose = compute_pose(
-            AvatarMotionState::Working,
-            t,
-            seed,
-            AvatarMood::Eager,
-            None,
-            reduced,
+                // 5. Paint spotless volumetric 3D Bot figurine
+                paint_avatar_frame_into(
+                    p,
+                    &frame,
+                    cx - AVATAR_SIZE * 0.5,
+                    cy - AVATAR_SIZE * 0.5,
+                    AVATAR_SIZE,
+                    false,
+                )
+            })
+            .w(px(STAGE_W))
+            .h(px(STAGE_H)),
         );
-        let frame = project_frame(&volume, &pose, palette);
-
-        // 4. Floating elliptical floor shadow reacting to the Bot's vertical bob
-        let lift_factor = ((-pose.offset_y).max(0.0) / 16.0).clamp(0.0, 0.48);
-        let shadow_rx = (AVATAR_SIZE * 0.27) * (1.0 - lift_factor * 0.42);
-        let shadow_ry = 5.6 * (1.0 - lift_factor * 0.32);
-        p = p
-            .begin_path()
-            .ellipse(
-                point(px(cx), px(188.0)),
-                size(px(shadow_rx), px(shadow_ry)),
-                radians(0.0),
-                radians(0.0),
-                radians(std::f32::consts::TAU),
-                false,
-            )
-            .close_path()
-            .fill_color(shadow_color)
-            .fill();
-
-        // 5. Paint spotless volumetric 3D Bot figurine
-        paint_avatar_frame_into(
-            p,
-            &frame,
-            cx - AVATAR_SIZE * 0.5,
-            cy - AVATAR_SIZE * 0.5,
-            AVATAR_SIZE,
-            false,
-        )
-    })
-    .w(px(STAGE_W))
-    .h(px(STAGE_H));
 
     // Smooth 3-dot wave progress indicator underneath the caption
     let dots_canvas = canvas(move || {

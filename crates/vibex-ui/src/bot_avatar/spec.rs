@@ -313,10 +313,11 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             spec: BotSilhouetteSpec {
                 id: "preset-cloud".to_string(),
                 name: "Cloud".to_string(),
-                body_path: "M 30 80 L 70 80 C 82 80 90 72 90 61 C 90 50 82 42 72 41 C 69 27 59 19 47 20 C 36 21 27 29 24 41 C 15 43 10 51 10 61 C 10 72 18 80 30 80 Z".to_string(),
+                // Billowing sculpted 3-puff cumulus cloud with plush grounded base
+                body_path: "M 26 81 L 74 81 C 85 81 91 73 91 63 C 91 53 84 46 76 45 C 76 37 71 31 64 31 C 61 21 53 16 44 18 C 34 19 27 28 26 39 C 16 41 9 50 9 62 C 9 73 16 81 26 81 Z".to_string(),
                 eyes: BotSilhouetteEyes {
                     x: 50.0,
-                    y: 56.0,
+                    y: 57.0,
                     spacing: 22.0,
                     scale: 1.02,
                 },
@@ -338,10 +339,11 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             spec: BotSilhouetteSpec {
                 id: "preset-sprout".to_string(),
                 name: "Sprout".to_string(),
-                body_path: "M 47 22 C 46 13 55 9 64 11 C 70 13 68 22 59 25 C 74 29 84 41 84 57 C 84 75 70 87 50 87 C 30 87 16 75 16 57 C 16 39 29 25 47 22 Z".to_string(),
+                // Plump seedling bulb crowned with two bold, arching twin sprout leaves
+                body_path: "M 46 30 C 44 20 35 12 24 14 C 18 15 19 23 27 27 C 33 30 39 31 43 32 C 26 36 16 47 16 62 C 16 78 30 88 50 88 C 70 88 84 78 84 62 C 84 47 74 36 57 32 C 61 31 67 30 73 27 C 81 23 82 15 76 14 C 65 12 56 20 54 30 C 52 30 48 30 46 30 Z".to_string(),
                 eyes: BotSilhouetteEyes {
                     x: 50.0,
-                    y: 57.0,
+                    y: 60.0,
                     spacing: 21.0,
                     scale: 1.04,
                 },
@@ -363,11 +365,12 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             spec: BotSilhouetteSpec {
                 id: "preset-star".to_string(),
                 name: "Star".to_string(),
-                body_path: "M 50 12 C 55 12 59 24 63 30 C 70 33 85 33 88 39 C 90 44 79 53 76 60 C 76 68 81 82 76 86 C 71 89 58 80 50 80 C 42 80 29 89 24 86 C 19 82 24 68 24 60 C 21 53 10 44 12 39 C 15 33 30 33 37 30 C 41 24 45 12 50 12 Z".to_string(),
+                // Plush 5-point sculpted star figurine with bold valleys & rounded arms
+                body_path: "M 50 11 C 55 11 59 24 64 31 C 72 32 87 33 89 39 C 91 45 79 53 75 60 C 76 69 82 83 76 87 C 71 90 58 80 50 78 C 42 80 29 90 24 87 C 18 83 24 69 25 60 C 21 53 9 45 11 39 C 13 33 28 32 36 31 C 41 24 45 11 50 11 Z".to_string(),
                 eyes: BotSilhouetteEyes {
                     x: 50.0,
                     y: 53.0,
-                    spacing: 20.0,
+                    spacing: 19.5,
                     scale: 0.98,
                 },
             },
@@ -388,11 +391,12 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             spec: BotSilhouetteSpec {
                 id: "preset-cube".to_string(),
                 name: "Cube".to_string(),
-                body_path: "M 50 13 C 44 13 41 16 41 21 L 41 23 L 31 23 C 20 23 14 29 14 40 L 14 68 C 14 79 20 85 31 85 L 69 85 C 80 85 86 79 86 68 L 86 40 C 86 29 80 23 69 23 L 59 23 L 59 21 C 59 16 56 13 50 13 Z".to_string(),
+                // Chunky retro buddy-bot cube with rounded top antenna & side ear-pods
+                body_path: "M 50 11 C 44 11 41 15 43 20 L 45 23 L 45 25 L 30 25 C 20 25 16 31 16 40 L 16 45 C 11 46 9 49 9 55 C 9 61 11 64 16 65 L 16 71 C 16 80 21 86 30 86 L 70 86 C 79 86 84 80 84 71 L 84 65 C 89 64 91 61 91 55 C 91 49 89 46 84 45 L 84 40 C 84 31 80 25 70 25 L 55 25 L 55 23 L 57 20 C 59 15 56 11 50 11 Z".to_string(),
                 eyes: BotSilhouetteEyes {
                     x: 50.0,
-                    y: 54.0,
-                    spacing: 21.0,
+                    y: 55.0,
+                    spacing: 21.5,
                     scale: 1.04,
                 },
             },
@@ -413,10 +417,11 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             spec: BotSilhouetteSpec {
                 id: "preset-heart".to_string(),
                 name: "Heart".to_string(),
-                body_path: "M 50 28 C 43 16 24 14 16 26 C 9 37 13 54 26 67 C 35 76 45 84 50 86 C 55 84 65 76 74 67 C 87 54 91 37 84 26 C 76 14 57 16 50 28 Z".to_string(),
+                // Deep-cleft sculpted 3D plush heart
+                body_path: "M 50 31 C 43 16 23 13 15 26 C 8 38 13 55 26 68 C 35 77 45 85 50 88 C 55 85 65 77 74 68 C 87 55 92 38 85 26 C 77 13 57 16 50 31 Z".to_string(),
                 eyes: BotSilhouetteEyes {
                     x: 50.0,
-                    y: 49.0,
+                    y: 50.0,
                     spacing: 22.0,
                     scale: 1.0,
                 },
@@ -438,10 +443,11 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             spec: BotSilhouetteSpec {
                 id: "preset-ghost".to_string(),
                 name: "Sprite".to_string(),
-                body_path: "M 50 14 C 30 14 18 28 18 49 L 18 78 C 18 84 24 87 29 83 L 35 79 C 38 77 42 77 45 80 L 47 82 C 49 84 51 84 53 82 L 55 80 C 58 77 62 77 65 79 L 71 83 C 76 87 82 84 82 78 L 82 49 C 82 28 70 14 50 14 Z".to_string(),
+                // Playful floating spirit figurine with tucked side arms & scalloped hem
+                body_path: "M 50 13 C 31 13 20 26 20 45 L 20 48 C 13 49 10 54 12 59 C 14 63 18 63 20 61 L 20 79 C 20 85 26 88 31 83 L 36 78 C 39 76 42 76 45 79 L 47 82 C 49 85 51 85 53 82 L 55 79 C 58 76 61 76 64 78 L 69 83 C 74 88 80 85 80 79 L 80 61 C 82 63 86 63 88 59 C 90 54 87 49 80 48 L 80 45 C 80 26 69 13 50 13 Z".to_string(),
                 eyes: BotSilhouetteEyes {
                     x: 50.0,
-                    y: 48.0,
+                    y: 46.0,
                     spacing: 20.0,
                     scale: 1.04,
                 },
@@ -463,10 +469,11 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             spec: BotSilhouetteSpec {
                 id: "preset-drop".to_string(),
                 name: "Drop".to_string(),
-                body_path: "M 50 12 C 56 12 68 27 77 41 C 84 52 86 64 81 74 C 75 83 64 88 50 88 C 36 88 25 83 19 74 C 14 64 16 52 23 41 C 32 27 44 12 50 12 Z".to_string(),
+                // Sculpted dewdrop with crisp tapered crest & plump weighty base
+                body_path: "M 50 10 C 54 10 61 24 72 39 C 82 51 86 64 81 74 C 75 84 64 89 50 89 C 36 89 25 84 19 74 C 14 64 18 51 28 39 C 39 24 46 10 50 10 Z".to_string(),
                 eyes: BotSilhouetteEyes {
                     x: 50.0,
-                    y: 58.0,
+                    y: 60.0,
                     spacing: 20.0,
                     scale: 1.04,
                 },
@@ -488,11 +495,12 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             spec: BotSilhouetteSpec {
                 id: "preset-clover".to_string(),
                 name: "Clover".to_string(),
-                body_path: "M 50 22 C 44 12 27 12 21 22 C 15 31 18 44 26 50 C 18 56 15 69 21 78 C 27 88 44 88 50 78 C 56 88 73 88 79 78 C 85 69 82 56 74 50 C 82 44 85 31 79 22 C 73 12 56 12 50 22 Z".to_string(),
+                // Sculpted 4-leaf lucky clover charm with a cute curved stem
+                body_path: "M 50 24 C 44 12 26 11 20 22 C 14 32 19 44 29 48 C 19 52 14 64 20 74 C 25 83 39 84 47 76 C 48 82 50 87 54 90 C 57 92 60 89 58 85 C 56 82 54 79 53 76 C 61 84 75 83 80 74 C 86 64 81 52 71 48 C 81 44 86 32 80 22 C 74 11 56 12 50 24 Z".to_string(),
                 eyes: BotSilhouetteEyes {
                     x: 50.0,
-                    y: 50.0,
-                    spacing: 21.0,
+                    y: 48.0,
+                    spacing: 20.0,
                     scale: 1.0,
                 },
             },
@@ -513,10 +521,11 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             spec: BotSilhouetteSpec {
                 id: "preset-crown".to_string(),
                 name: "Crown".to_string(),
-                body_path: "M 50 18 C 55 18 59 31 63 36 C 68 32 76 23 82 26 C 88 29 86 45 84 63 C 82 77 73 85 50 85 C 27 85 18 77 16 63 C 14 45 12 29 18 26 C 24 23 32 32 37 36 C 41 31 45 18 50 18 Z".to_string(),
+                // Sculpted 3-peak royal crown with pearl crests & stepped sturdy base band
+                body_path: "M 50 14 C 55 14 58 28 63 39 C 70 34 78 21 84 23 C 90 25 87 48 84 65 L 86 69 C 87 77 79 85 69 85 L 31 85 C 21 85 13 77 14 69 L 16 65 C 13 48 10 25 16 23 C 22 21 30 34 37 39 C 42 28 45 14 50 14 Z".to_string(),
                 eyes: BotSilhouetteEyes {
                     x: 50.0,
-                    y: 58.0,
+                    y: 60.0,
                     spacing: 20.5,
                     scale: 1.02,
                 },
@@ -564,11 +573,12 @@ pub fn gallery_presets() -> Vec<PresetAvatarSpec> {
             spec: BotSilhouetteSpec {
                 id: "preset-gem".to_string(),
                 name: "Crystal".to_string(),
-                body_path: "M 50 13 C 54 13 66 22 77 35 C 84 43 86 50 83 59 C 78 71 65 84 54 88 C 51 89 49 89 46 88 C 35 84 22 71 17 59 C 14 50 16 43 23 35 C 34 22 46 13 50 13 Z".to_string(),
+                // Architectural faceted octagonal obsidian crystal shard (catches sharp 3D light facets)
+                body_path: "M 50 10 L 76 26 L 85 51 L 72 79 L 50 90 L 28 79 L 15 51 L 24 26 Z".to_string(),
                 eyes: BotSilhouetteEyes {
                     x: 50.0,
-                    y: 52.0,
-                    spacing: 20.0,
+                    y: 51.0,
+                    spacing: 20.5,
                     scale: 1.02,
                 },
             },

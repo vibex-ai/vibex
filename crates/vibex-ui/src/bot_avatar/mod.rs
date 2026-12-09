@@ -24,7 +24,7 @@ pub use path::{
 };
 pub use render::{
     AvatarFrame, AvatarRenderPalette, AvatarRgba, ProjectedEye, ProjectedRibbon, ProjectedSlice,
-    project_frame, render_frame_svg,
+    SliceRadialGradient, project_frame, render_frame_svg,
 };
 pub use spec::{
     AVATAR_VIEWBOX_SIZE, BASE_EYE_RADIUS, BotSilhouetteBodyJson, BotSilhouetteJson,
@@ -33,8 +33,8 @@ pub use spec::{
     to_silhouette_json, validate_silhouette,
 };
 pub use volume::{
-    AvatarVolume, DEFAULT_AVATAR_DEPTH, EyePlane, EyeShape, SliceFillRule, VolumeSlice,
-    build_volume, eye_shape_for_silhouette_id, get_or_build_volume,
+    AvatarVolume, DEFAULT_AVATAR_DEPTH, EyePlane, EyeShape, SidewallLoop, SliceFillRule,
+    VolumeSlice, build_volume, eye_shape_for_silhouette_id, get_or_build_volume,
 };
 
 use vibex_core::{
@@ -636,8 +636,8 @@ mod tests {
     fn z_slices_use_full_silhouette_and_spotless_front_cap() {
         let palette = AvatarRenderPalette::from_bot_color(BotAvatarColor::Indigo, true);
         let pose = AvatarPose {
-            yaw: 0.18,
-            pitch: -0.08,
+            yaw: 0.28,
+            pitch: -0.10,
             ..AvatarPose::default()
         };
 
@@ -647,6 +647,14 @@ mod tests {
             assert!(
                 vol.z_slices.len() >= 9,
                 "{preset_id} should have full extrusion slices"
+            );
+            assert!(
+                vol.depth >= 10.0,
+                "{preset_id} should have generous sculptural 3D thickness"
+            );
+            assert!(
+                !vol.sidewall_loops.is_empty(),
+                "{preset_id} should precompute beveled 3D sidewall loops"
             );
             for slice in &vol.z_slices {
                 assert_eq!(
@@ -661,12 +669,53 @@ mod tests {
             }
 
             let frame = project_frame(&vol, &pose, palette);
-            assert_eq!(frame.slices.len(), vol.z_slices.len());
+            assert!(
+                frame.slices.len() > 6,
+                "{preset_id} should emit far cap + lit beveled sidewall quads + near cap"
+            );
             let cap = frame.slices.last().expect("front cap slice exists");
             assert_eq!(
                 cap.fill, palette.body_front,
-                "{preset_id} frontmost cap should render in uniform body_front without inner patches"
+                "{preset_id} frontmost cap should carry signature body_front base color"
             );
+            assert!(
+                cap.gradient.is_some(),
+                "{preset_id} frontmost cap should carry a dynamic studio radial gradient"
+            );
+
+            let svg = render_frame_svg(&frame, 96, false);
+            assert!(
+                svg.contains("<radialGradient "),
+                "{preset_id} SVG output should emit studio radialGradient defs"
+            );
+        }
+    }
+
+    #[test]
+    fn drag_orbit_angles_render_beveled_3d_volume_cleanly() {
+        let palette = AvatarRenderPalette::from_bot_color(BotAvatarColor::Amber, true);
+        for preset_id in ["preset-orb", "preset-mug", "preset-gem", "preset-cube"] {
+            let spec = gallery_silhouette_by_id(preset_id).expect("preset exists");
+            let vol = build_volume(&spec, DEFAULT_AVATAR_DEPTH);
+            for &yaw in &[0.0_f32, 0.72, 1.57, 2.35, std::f32::consts::PI, -1.15] {
+                for &pitch in &[-0.65_f32, 0.0, 0.65] {
+                    let pose = AvatarPose {
+                        yaw,
+                        pitch,
+                        ..AvatarPose::default()
+                    };
+                    let frame = project_frame(&vol, &pose, palette);
+                    assert!(
+                        !frame.slices.is_empty(),
+                        "{preset_id} at yaw={yaw} pitch={pitch} produced no body slices"
+                    );
+                    let svg = render_frame_svg(&frame, 96, false);
+                    assert!(
+                        svg.starts_with("<svg ") && svg.ends_with("</svg>"),
+                        "{preset_id} at yaw={yaw} pitch={pitch} produced invalid SVG"
+                    );
+                }
+            }
         }
     }
 

@@ -420,9 +420,9 @@ pub fn compute_static_pose(
 ) -> AvatarPose {
     let mut pose = match state {
         AvatarMotionState::Idle => AvatarPose {
-            yaw: -0.07,
-            pitch: -0.02,
-            roll: -0.015,
+            yaw: -0.18,
+            pitch: -0.06,
+            roll: -0.02,
             ..AvatarPose::default()
         },
         AvatarMotionState::Thinking => AvatarPose {

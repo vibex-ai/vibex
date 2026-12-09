@@ -220,12 +220,28 @@ impl AvatarRenderPalette {
     }
 }
 
+/// Smooth studio radial lighting gradient for a volumetric cap slice.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SliceRadialGradient {
+    /// Highlight focal center in `0..100` viewBox space.
+    pub center: Pt,
+    /// Outer falloff radius in `0..100` viewBox space.
+    pub radius: f32,
+    /// Soft key-light highlight at the focal center (0%).
+    pub inner_color: AvatarRgba,
+    /// Signature body midtone (~56%).
+    pub mid_color: AvatarRgba,
+    /// Soft volumetric roll-off toward the shaded edge (100%).
+    pub outer_color: AvatarRgba,
+}
+
 /// Single projected closed slice ready to fill on any 2D renderer.
 #[derive(Debug, Clone)]
 pub struct ProjectedSlice {
     /// Camera-space sort depth (smaller = farther back, larger = closer to viewer).
     pub depth_z: f32,
     pub fill: AvatarRgba,
+    pub gradient: Option<SliceRadialGradient>,
     pub fill_rule: SliceFillRule,
     pub loops: Vec<Vec<Pt>>,
 }
@@ -319,6 +335,64 @@ impl Rot3 {
     }
 }
 
+/// Normalized camera-space studio key light (upper-left-front).
+const STUDIO_KEY_LIGHT: [f32; 3] = [-0.365, -0.515, 0.775];
+/// Normalized camera-space warm bounce fill light (lower-right rim).
+const STUDIO_FILL_LIGHT: [f32; 3] = [0.52, 0.62, 0.58];
+
+/// Evaluates soft clay/vinyl 3D half-Lambert + rim bounce lighting for a world-space unit normal.
+#[inline]
+fn shade_surface_3d(
+    normal_world: [f32; 3],
+    palette: AvatarRenderPalette,
+    alpha: f32,
+) -> AvatarRgba {
+    let ndotl = (normal_world[0] * STUDIO_KEY_LIGHT[0]
+        + normal_world[1] * STUDIO_KEY_LIGHT[1]
+        + normal_world[2] * STUDIO_KEY_LIGHT[2])
+        .clamp(-1.0, 1.0);
+    let wrap = (ndotl * 0.5 + 0.5).clamp(0.0, 1.0);
+    let diffuse = wrap.powf(1.26);
+
+    let fill_dot = (normal_world[0] * STUDIO_FILL_LIGHT[0]
+        + normal_world[1] * STUDIO_FILL_LIGHT[1]
+        + normal_world[2] * STUDIO_FILL_LIGHT[2])
+        .max(0.0);
+    let fresnel = (1.0 - normal_world[2].abs()).powf(1.8);
+
+    let t = (diffuse * 0.88 + fill_dot * fresnel * 0.16).clamp(0.0, 1.0);
+    let col = if t < 0.44 {
+        palette.body_back.mix(palette.body_mid, t / 0.44)
+    } else if t < 0.84 {
+        palette.body_mid.mix(palette.body_front, (t - 0.44) / 0.40)
+    } else {
+        palette
+            .body_front
+            .mix(palette.body_crown, (t - 0.84) / 0.16)
+    };
+    col.with_alpha(alpha)
+}
+
+/// Pads a 2D projected quad outward by `pad` viewBox units from its centroid to seal
+/// anti-aliasing hairline seams between adjacent sidewall/bevel quads.
+#[inline]
+fn pad_quad_2d(pts: [Pt; 4], pad: f32) -> Vec<Pt> {
+    let cx = (pts[0][0] + pts[1][0] + pts[2][0] + pts[3][0]) * 0.25;
+    let cy = (pts[0][1] + pts[1][1] + pts[2][1] + pts[3][1]) * 0.25;
+    let mut out = Vec::with_capacity(4);
+    for p in pts {
+        let dx = p[0] - cx;
+        let dy = p[1] - cy;
+        let len = dx.hypot(dy);
+        if len > 1e-4 {
+            out.push([p[0] + (dx / len) * pad, p[1] + (dy / len) * pad]);
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
 /// Subtle perspective projection from 3D pivot-centered coordinates to `0..100` viewBox.
 #[inline]
 fn project_point(
@@ -354,117 +428,187 @@ pub fn project_frame(
     let vol_pivot = volume.pivot;
     let rot = Rot3::from_euler(pose.yaw, pose.pitch, pose.roll);
 
-    // 1. Project body volume slices when body is visible.
+    // 1. Project true 3D beveled-extrusion body volume when visible.
     if pose.body_presence > 0.03 {
         let body_scale = 0.84 * (0.35 + 0.65 * pose.body_presence);
         let alpha = pose.body_presence.clamp(0.0, 1.0);
-        // The front normal in world space is rot.apply([0, 0, 1]).
         let front_normal = rot.apply([0.0, 0.0, 1.0]);
+        let front_visible = front_normal[2] >= 0.0;
+        let near_normal = if front_visible {
+            front_normal
+        } else {
+            [-front_normal[0], -front_normal[1], -front_normal[2]]
+        };
+        let cam_local_z = 260.0 * front_normal[2];
+        let near_cap_z = if front_visible {
+            volume.depth
+        } else {
+            -volume.depth
+        };
+        let far_cap_z = -near_cap_z;
 
-        // Choose X-slices only when turned nearly edge-on (e.g. mid-360 spin)
-        // so the volume never flattens to a razor line.
-        let use_x_slices = pose.yaw.sin().abs() > 0.88 && !volume.x_slices.is_empty();
+        let project_local = |x: f32, y: f32, z: f32| -> (Pt, f32) {
+            project_point(
+                [x - vol_pivot[0], y - vol_pivot[1], z],
+                &rot,
+                pivot,
+                pose.scale_x,
+                pose.scale_y,
+                pose.offset_x,
+                pose.offset_y,
+                body_scale,
+            )
+        };
 
-        if use_x_slices {
-            for slice in &volume.x_slices {
-                let mut proj_loops = Vec::with_capacity(slice.loops.len());
-                let mut z_sum = 0.0_f32;
-                let mut count = 0_usize;
-                for lp in &slice.loops {
-                    let mut out_lp = Vec::with_capacity(lp.len());
-                    for &pt in lp {
-                        let local = [slice.coord, pt[0] - vol_pivot[1], pt[1]];
-                        let (sp, rz) = project_point(
-                            local,
-                            &rot,
-                            pivot,
-                            pose.scale_x,
-                            pose.scale_y,
-                            pose.offset_x,
-                            pose.offset_y,
-                            body_scale,
-                        );
-                        out_lp.push(sp);
-                        z_sum += rz;
-                        count += 1;
-                    }
-                    proj_loops.push(out_lp);
+        let project_cap_loops = |cap_z: f32| -> Vec<Vec<Pt>> {
+            let mut out = Vec::with_capacity(volume.cap_polygons.len());
+            for lp in &volume.cap_polygons {
+                let mut proj_lp = Vec::with_capacity(lp.len());
+                for &pt in lp {
+                    proj_lp.push(project_local(pt[0], pt[1], cap_z).0);
                 }
-                if count > 0 {
-                    let avg_z = z_sum / count as f32;
-                    let side_t = ((avg_z / volume.depth.max(1.0)) * 0.5 + 0.5).clamp(0.0, 1.0);
+                out.push(proj_lp);
+            }
+            out
+        };
+
+        // 1a. Far cap (strictly behind all sidewalls by BSP plane separation).
+        if cam_local_z.abs() > volume.depth + 0.5 {
+            slices.push(ProjectedSlice {
+                depth_z: -1000.0,
+                fill: palette.body_back.with_alpha(alpha),
+                gradient: None,
+                fill_rule: SliceFillRule::NonZero,
+                loops: project_cap_loops(far_cap_z),
+            });
+        }
+
+        // 1b. Camera-facing 3-band beveled sidewall quads (back bevel, plump central wall, front bevel).
+        // Each quad carries its exact 3D outward surface normal and sorts back-to-front by camera Z,
+        // yielding silky 360-degree rotation with zero stair-stepping or X-slice popping.
+        for sw in &volume.sidewall_loops {
+            let n = sw.outer.len();
+            if n < 3 || sw.cap.len() != n || sw.edge_normals_2d.len() != n {
+                continue;
+            }
+            let dz_bevel = (volume.depth - sw.mid_z).max(0.1);
+            let z_bands: [(f32, f32, bool, bool, f32); 3] = [
+                // (z0, z1, p0_is_cap, p1_is_cap, normal_z_sign)
+                (-volume.depth, -sw.mid_z, true, false, -1.0),
+                (-sw.mid_z, sw.mid_z, false, false, 0.0),
+                (sw.mid_z, volume.depth, false, true, 1.0),
+            ];
+
+            for i in 0..n {
+                let j = (i + 1) % n;
+                let n2 = sw.edge_normals_2d[i];
+                let a_out = sw.outer[i];
+                let b_out = sw.outer[j];
+                let a_cap = sw.cap[i];
+                let b_cap = sw.cap[j];
+
+                // Average radial bevel inset along outward normal for accurate bevel slope normal.
+                let dr_a = ((a_out[0] - a_cap[0]) * n2[0] + (a_out[1] - a_cap[1]) * n2[1]).max(0.0);
+                let dr_b = ((b_out[0] - b_cap[0]) * n2[0] + (b_out[1] - b_cap[1]) * n2[1]).max(0.0);
+                let dr = 0.5 * (dr_a + dr_b);
+
+                for &(z0, z1, p0_cap, p1_cap, nz_sign) in &z_bands {
+                    let local_normal = if nz_sign == 0.0 || dr <= 0.05 {
+                        [n2[0], n2[1], 0.0]
+                    } else {
+                        let nx = dz_bevel * n2[0];
+                        let ny = dz_bevel * n2[1];
+                        let nz = dr * nz_sign;
+                        let inv_len = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt().max(1e-5);
+                        [nx * inv_len, ny * inv_len, nz * inv_len]
+                    };
+
+                    let n_world = rot.apply(local_normal);
+                    // Back-face cull quads turned away from camera (tiny tolerance keeps silhouette closed).
+                    if n_world[2] <= -0.14 {
+                        continue;
+                    }
+
+                    let qa = if p0_cap { a_cap } else { a_out };
+                    let qb = if p0_cap { b_cap } else { b_out };
+                    let qc = if p1_cap { b_cap } else { b_out };
+                    let qd = if p1_cap { a_cap } else { a_out };
+
+                    let (s0, rz0) = project_local(qa[0], qa[1], z0);
+                    let (s1, rz1) = project_local(qb[0], qb[1], z0);
+                    let (s2, rz2) = project_local(qc[0], qc[1], z1);
+                    let (s3, rz3) = project_local(qd[0], qd[1], z1);
+                    let avg_z = (rz0 + rz1 + rz2 + rz3) * 0.25;
+
+                    let fill = shade_surface_3d(n_world, palette, alpha);
                     slices.push(ProjectedSlice {
                         depth_z: avg_z,
-                        fill: palette
-                            .body_back
-                            .mix(palette.body_mid, side_t * 0.85)
-                            .with_alpha(alpha),
-                        fill_rule: slice.fill_rule,
-                        loops: proj_loops,
+                        fill,
+                        gradient: None,
+                        fill_rule: SliceFillRule::NonZero,
+                        loops: vec![pad_quad_2d([s0, s1, s2, s3], 0.34)],
                     });
                 }
             }
-        } else {
-            let mut z_projected: Vec<(f32, SliceFillRule, Vec<Vec<Pt>>)> =
-                Vec::with_capacity(volume.z_slices.len());
-            for slice in &volume.z_slices {
-                let mut proj_loops = Vec::with_capacity(slice.loops.len());
-                let mut z_sum = 0.0_f32;
-                let mut count = 0_usize;
-                for lp in &slice.loops {
-                    let mut out_lp = Vec::with_capacity(lp.len());
-                    for &pt in lp {
-                        let local = [pt[0] - vol_pivot[0], pt[1] - vol_pivot[1], slice.coord];
-                        let (sp, rz) = project_point(
-                            local,
-                            &rot,
-                            pivot,
-                            pose.scale_x,
-                            pose.scale_y,
-                            pose.offset_x,
-                            pose.offset_y,
-                            body_scale,
-                        );
-                        out_lp.push(sp);
-                        z_sum += rz;
-                        count += 1;
-                    }
-                    proj_loops.push(out_lp);
-                }
-                if count > 0 {
-                    let avg_z = z_sum / count as f32;
-                    z_projected.push((avg_z, slice.fill_rule, proj_loops));
-                }
-            }
+        }
 
-            // Sort back-to-front so the camera-facing cap slice is always last and
-            // completely covers the face in one spotless color with zero inner rings.
-            z_projected.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let n = z_projected.len();
-            let cap_fill = if front_normal[2] >= 0.0 {
-                palette.body_front
+        // 1c. Near cap (strictly in front of all sidewalls by BSP plane separation),
+        // shaded with a dynamic studio radial gradient that shifts with 3D yaw & pitch.
+        if cam_local_z.abs() > volume.depth + 0.5 {
+            let cap_loops = project_cap_loops(near_cap_z);
+            let (cap_center, _) = project_local(vol_pivot[0], vol_pivot[1], near_cap_z);
+            let avg_scale = 0.5 * (pose.scale_x + pose.scale_y);
+            let cap_rad =
+                (volume.bounds.width().max(volume.bounds.height()) * 0.64 * body_scale * avg_scale)
+                    .max(14.0);
+
+            let cap_ndotl = (near_normal[0] * STUDIO_KEY_LIGHT[0]
+                + near_normal[1] * STUDIO_KEY_LIGHT[1]
+                + near_normal[2] * STUDIO_KEY_LIGHT[2])
+                .clamp(-1.0, 1.0);
+            let cap_lit = (cap_ndotl * 0.5 + 0.5).clamp(0.20, 1.0);
+
+            let hl_center = [
+                cap_center[0] + (-0.28 + near_normal[0] * 0.34) * cap_rad,
+                cap_center[1] + (-0.30 + near_normal[1] * 0.34) * cap_rad,
+            ];
+
+            let (base_fill, inner_col, mid_col, outer_col) = if front_visible {
+                (
+                    palette.body_front,
+                    palette.body_front.mix(palette.body_crown, 0.34 * cap_lit),
+                    palette
+                        .body_mid
+                        .mix(palette.body_front, 0.60 + 0.40 * cap_lit),
+                    palette
+                        .body_mid
+                        .mix(palette.body_front, 0.16 + 0.22 * cap_lit),
+                )
             } else {
-                palette.body_mid.mix(palette.body_front, 0.35)
+                let back_base = palette.body_mid.mix(palette.body_front, 0.38);
+                (
+                    back_base,
+                    back_base.mix(palette.body_front, 0.32 * cap_lit),
+                    palette.body_mid.mix(back_base, 0.55 + 0.45 * cap_lit),
+                    palette
+                        .body_back
+                        .mix(palette.body_mid, 0.40 + 0.25 * cap_lit),
+                )
             };
-            for (idx, (avg_z, fill_rule, proj_loops)) in z_projected.into_iter().enumerate() {
-                let is_cap = idx + 1 == n;
-                let fill = if is_cap {
-                    cap_fill
-                } else {
-                    let side_t = if n <= 2 {
-                        0.5
-                    } else {
-                        idx as f32 / (n - 2) as f32
-                    };
-                    palette.body_back.mix(palette.body_mid, side_t * 0.9)
-                };
-                slices.push(ProjectedSlice {
-                    depth_z: avg_z,
-                    fill: fill.with_alpha(alpha),
-                    fill_rule,
-                    loops: proj_loops,
-                });
-            }
+
+            slices.push(ProjectedSlice {
+                depth_z: 1000.0,
+                fill: base_fill.with_alpha(alpha),
+                gradient: Some(SliceRadialGradient {
+                    center: hl_center,
+                    radius: cap_rad * 1.18,
+                    inner_color: inner_col.with_alpha(alpha),
+                    mid_color: mid_col.with_alpha(alpha),
+                    outer_color: outer_col.with_alpha(alpha),
+                }),
+                fill_rule: SliceFillRule::NonZero,
+                loops: cap_loops,
+            });
         }
 
         // 2. Project eyes on the front surface when facing the camera.
@@ -864,18 +1008,29 @@ fn project_thinking_dots(
         let cx = xs[i];
         let cy = 53.0 + hop_y[i];
         let r = base_r * scales[i];
-        // Clean solid extruded rim + spotless solid front dot (zero concentric rings).
-        let back_poly = circle_polygon(cx, cy + 1.4, r, 16);
+        // Clean solid extruded rim + studio-lit 3D sphere dot.
+        let back_poly = circle_polygon(cx + 0.8, cy + 1.8, r, 16);
         slices.push(ProjectedSlice {
-            depth_z: -1.6,
+            depth_z: 1098.0,
             fill: palette.body_back.with_alpha(opacity),
+            gradient: None,
             fill_rule: SliceFillRule::NonZero,
             loops: vec![back_poly],
         });
         let front_poly = circle_polygon(cx, cy, r, 16);
         slices.push(ProjectedSlice {
-            depth_z: 1.6,
+            depth_z: 1102.0,
             fill: palette.body_front.with_alpha(opacity),
+            gradient: Some(SliceRadialGradient {
+                center: [cx - r * 0.28, cy - r * 0.30],
+                radius: r * 1.45,
+                inner_color: palette
+                    .body_front
+                    .mix(palette.body_crown, 0.42)
+                    .with_alpha(opacity),
+                mid_color: palette.body_front.with_alpha(opacity),
+                outer_color: palette.body_mid.with_alpha(opacity),
+            }),
             fill_rule: SliceFillRule::NonZero,
             loops: vec![front_poly],
         });
@@ -900,14 +1055,14 @@ fn project_exclamation_mark(
         [50.0 + rx + shake_x, 50.0 + ry + hop_y + z_shift_y]
     };
 
-    // Clean full-contour extruded exclamation mark (`!`) with a spotless solid front face.
-    let layers: [(f32, f32, AvatarRgba); 3] = [
-        (-2.2, 2.0, palette.body_back),
-        (-0.8, 1.0, palette.body_mid),
-        (2.0, 0.0, palette.body_front),
+    // Clean full-contour extruded exclamation mark (`!`) with studio-lit front face.
+    let layers: [(f32, f32, AvatarRgba, bool); 3] = [
+        (1096.0, 2.4, palette.body_back, false),
+        (1098.0, 1.2, palette.body_mid, false),
+        (1102.0, 0.0, palette.body_front, true),
     ];
 
-    for &(z, shift_y, color) in &layers {
+    for &(z, shift_y, color, is_front) in &layers {
         let stem = rounded_capsule_polygon(50.0, 38.0, 7.6, 20.0)
             .into_iter()
             .map(|p| transform(p, shift_y))
@@ -917,9 +1072,26 @@ fn project_exclamation_mark(
             .map(|p| transform(p, shift_y))
             .collect::<Vec<_>>();
 
+        let gradient = if is_front {
+            let hl = transform([43.0, 32.0], 0.0);
+            Some(SliceRadialGradient {
+                center: hl,
+                radius: 44.0 * scale.max(0.5),
+                inner_color: palette
+                    .body_front
+                    .mix(palette.body_crown, 0.38)
+                    .with_alpha(opacity),
+                mid_color: palette.body_front.with_alpha(opacity),
+                outer_color: palette.body_mid.with_alpha(opacity),
+            })
+        } else {
+            None
+        };
+
         slices.push(ProjectedSlice {
             depth_z: z,
             fill: color.with_alpha(opacity),
+            gradient,
             fill_rule: SliceFillRule::NonZero,
             loops: vec![stem, dot],
         });
@@ -1033,9 +1205,10 @@ pub fn render_frame_svg(frame: &AvatarFrame, size_px: u32, include_badge: bool) 
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{size}\" height=\"{size}\" viewBox=\"0 0 100 100\" fill=\"none\">"
     );
 
-    // Emit linear gradients for any projected ribbons.
+    // Emit linear gradients for any projected ribbons and radial gradients for studio-lit caps.
     let total_ribbons = frame.back_ribbons.len() + frame.front_ribbons.len();
-    if total_ribbons > 0 {
+    let has_slice_gradients = frame.slices.iter().any(|s| s.gradient.is_some());
+    if total_ribbons > 0 || has_slice_gradients {
         svg.push_str("<defs>");
         for (idx, r) in frame
             .back_ribbons
@@ -1061,6 +1234,27 @@ pub fn render_frame_svg(frame: &AvatarFrame, size_px: u32, include_badge: bool) 
                 (r.end_color.a * r.opacity).clamp(0.0, 1.0),
             );
         }
+        for (idx, slice) in frame.slices.iter().enumerate() {
+            if let Some(g) = slice.gradient {
+                let _ = write!(
+                    svg,
+                    "<radialGradient id=\"sg{idx}\" gradientUnits=\"userSpaceOnUse\" cx=\"{:.1}\" cy=\"{:.1}\" r=\"{:.1}\">\
+                     <stop offset=\"0%\" stop-color=\"{}\" stop-opacity=\"{:.2}\"/>\
+                     <stop offset=\"56%\" stop-color=\"{}\" stop-opacity=\"{:.2}\"/>\
+                     <stop offset=\"100%\" stop-color=\"{}\" stop-opacity=\"{:.2}\"/>\
+                     </radialGradient>",
+                    g.center[0],
+                    g.center[1],
+                    g.radius,
+                    g.inner_color.to_hex(),
+                    g.inner_color.a,
+                    g.mid_color.to_hex(),
+                    g.mid_color.a,
+                    g.outer_color.to_hex(),
+                    g.outer_color.a,
+                );
+            }
+        }
         svg.push_str("</defs>");
     }
 
@@ -1080,7 +1274,7 @@ pub fn render_frame_svg(frame: &AvatarFrame, size_px: u32, include_badge: bool) 
     }
 
     // Volumetric slices (already sorted back-to-front)
-    for slice in &frame.slices {
+    for (idx, slice) in frame.slices.iter().enumerate() {
         let d = loops_to_svg_path(&slice.loops);
         if d.is_empty() {
             continue;
@@ -1089,12 +1283,19 @@ pub fn render_frame_svg(frame: &AvatarFrame, size_px: u32, include_badge: bool) 
             SliceFillRule::NonZero => "nonzero",
             SliceFillRule::EvenOdd => "evenodd",
         };
-        let _ = write!(
-            svg,
-            "<path d=\"{d}\" fill=\"{}\" fill-opacity=\"{:.2}\" fill-rule=\"{rule}\"/>",
-            slice.fill.to_hex(),
-            slice.fill.a,
-        );
+        if slice.gradient.is_some() {
+            let _ = write!(
+                svg,
+                "<path d=\"{d}\" fill=\"url(#sg{idx})\" fill-rule=\"{rule}\"/>",
+            );
+        } else {
+            let _ = write!(
+                svg,
+                "<path d=\"{d}\" fill=\"{}\" fill-opacity=\"{:.2}\" fill-rule=\"{rule}\"/>",
+                slice.fill.to_hex(),
+                slice.fill.a,
+            );
+        }
     }
 
     // Eyes

@@ -20,7 +20,11 @@
 
 use std::sync::Arc;
 
-use nsh_core::{canvas::CanvasGradient, prelude::*};
+use nsh_core::{
+    canvas::CanvasGradient,
+    element::{ResponderEvent, TouchClaim},
+    prelude::*,
+};
 use vibex_core::{BotAvatarColor, BotSilhouetteSpec};
 use vibex_ui::bot_avatar::{
     AvatarMood, AvatarMotionState, AvatarRenderPalette, AvatarVolume, CHEER_REACTION_COUNT,
@@ -29,7 +33,7 @@ use vibex_ui::bot_avatar::{
 };
 
 use crate::{
-    avatar::{AvatarLiveClock, paint_avatar_frame_into},
+    avatar::{AvatarLiveClock, AvatarOrbitDrag, claim_avatar_orbit_drag, paint_avatar_frame_into},
     bridge::BotSpaceLocale,
     controls::icon_btn,
     icons,
@@ -90,6 +94,9 @@ struct CarouselRuntime {
     slot_alphas: Vec<f32>,
     /// Active selection tracked inside runtime so layout resizes keep the hero centered.
     centered_index: Option<usize>,
+    /// Slot currently being orbited via mouse press-and-drag (or springing back).
+    orbit_slot: Option<usize>,
+    orbit: AvatarOrbitDrag,
 }
 
 impl Default for CarouselRuntime {
@@ -116,6 +123,8 @@ impl Default for CarouselRuntime {
             slot_scales: vec![1.0; 15],
             slot_alphas: vec![1.0; 15],
             centered_index: None,
+            orbit_slot: None,
+            orbit: AvatarOrbitDrag::default(),
         }
     }
 }
@@ -155,6 +164,8 @@ impl AvatarCarouselSignals {
             rt.nod_until = 0.0;
             rt.cta_hovered = false;
             rt.centered_index = None;
+            rt.orbit_slot = None;
+            rt.orbit = AvatarOrbitDrag::default();
             rt.slot_scales.fill(1.0);
             rt.slot_alphas.fill(1.0);
         });
@@ -457,7 +468,54 @@ pub fn bot_adoption_stage(
         .w_full()
         .h(px(ADOPTION_STAGE_HEIGHT))
         .overflow_hidden()
-        .cursor_pointer()
+        .cursor(Cursor::Grab)
+        .claim_touches(TouchClaim::on_move().ask(claim_avatar_orbit_drag))
+        .keep_touches(true)
+        .on_responder_grant(move |ev: &ResponderEvent| {
+            let now = clock.peek_time_secs();
+            let mx = ev.location.x.0;
+            carousel.runtime.with(|rt| {
+                rt.hovered = true;
+                let near_center = (mx - rt.viewport_width * 0.5).abs() < ADOPTION_SLOT_STEP * 0.72;
+                let slot = if let Some(sel) = selected_idx
+                    && near_center
+                {
+                    Some(sel)
+                } else {
+                    hit_test_slot(mx, rt.scroll_offset, ADOPTION_SLOT_STEP, preset_count)
+                };
+                if let Some(idx) = slot {
+                    if rt.orbit_slot != Some(idx) {
+                        rt.orbit = AvatarOrbitDrag::default();
+                    }
+                    rt.orbit_slot = Some(idx);
+                    rt.orbit
+                        .begin_drag(ev.gesture.delta.x.0, ev.gesture.delta.y.0, now);
+                }
+            });
+            carousel.trigger_repaint();
+        })
+        .on_responder_move(move |ev: &ResponderEvent| {
+            carousel.runtime.with(|rt| {
+                rt.orbit
+                    .update_drag(ev.gesture.delta.x.0, ev.gesture.delta.y.0);
+            });
+            carousel.trigger_repaint();
+        })
+        .on_responder_release(move |ev: &ResponderEvent| {
+            let now = clock.peek_time_secs();
+            carousel.runtime.with(|rt| {
+                rt.orbit.end_drag(ev.gesture.vx, ev.gesture.vy, now);
+            });
+            carousel.trigger_repaint();
+        })
+        .on_responder_terminate(move |ev: &ResponderEvent| {
+            let now = clock.peek_time_secs();
+            carousel.runtime.with(|rt| {
+                rt.orbit.end_drag(ev.gesture.vx, ev.gesture.vy, now);
+            });
+            carousel.trigger_repaint();
+        })
         .on_layout(move |bounds: &Bounds<Points>| {
             let w = bounds.size.width.0.max(240.0);
             let changed = carousel.runtime.with(|rt| {
@@ -562,9 +620,12 @@ pub fn bot_adoption_stage(
         .on_press(move |ev: &PressEvent| {
             let mx = ev.position.x.0;
             let now = clock.peek_time_secs();
-            let hit_idx = carousel
-                .runtime
-                .with(|rt| hit_test_slot(mx, rt.scroll_offset, ADOPTION_SLOT_STEP, preset_count));
+            let hit_idx = carousel.runtime.with(|rt| {
+                if rt.orbit.recently_dragged(now) {
+                    return None;
+                }
+                hit_test_slot(mx, rt.scroll_offset, ADOPTION_SLOT_STEP, preset_count)
+            });
             if let Some(idx) = hit_idx
                 && let Some(preset) = presets_press.get(idx).cloned()
             {
@@ -602,6 +663,8 @@ pub fn bot_adoption_stage(
                     cta_hovered,
                     slot_scales,
                     slot_alphas,
+                    orbit_slot,
+                    orbit,
                 ) = carousel.runtime.with(|rt| {
                     let dt = if rt.last_time < 0.0 {
                         0.0
@@ -609,6 +672,11 @@ pub fn bot_adoption_stage(
                         (now - rt.last_time).clamp(0.0, 0.08)
                     };
                     rt.last_time = now;
+
+                    rt.orbit.step(now, reduced);
+                    if !rt.orbit.is_active() {
+                        rt.orbit_slot = None;
+                    }
 
                     // Scroll physics: spring toward target_scroll when centering/stepping,
                     // or glide smoothly right-to-left when browsing unhovered.
@@ -638,7 +706,12 @@ pub fn bot_adoption_stage(
                                 rt.scroll_offset += rt.scroll_vel * dt;
                             }
                         }
-                    } else if rt.centered_index.is_none() && !rt.hovered && !reduced && dt > 0.0 {
+                    } else if rt.centered_index.is_none()
+                        && !rt.hovered
+                        && !rt.orbit.dragging
+                        && !reduced
+                        && dt > 0.0
+                    {
                         rt.scroll_offset =
                             (rt.scroll_offset + dt * ADOPTION_SCROLL_SPEED).rem_euclid(total_width);
                     }
@@ -667,15 +740,20 @@ pub fn bot_adoption_stage(
                         let is_hov = hit == Some(idx);
                         let is_cel = cel_active
                             && rt.celebrate_id.as_deref() == Some(preset.spec.id.as_str());
+                        let is_drag = rt.orbit_slot == Some(idx) && rt.orbit.dragging;
 
                         let (target_scale, target_alpha) = if selected_idx.is_some() {
                             if is_sel {
                                 (if is_cel { 1.42 } else { 1.36 }, 1.0)
+                            } else if is_drag {
+                                (1.12, 1.0)
                             } else if is_hov {
                                 (1.02, 0.96)
                             } else {
                                 (0.82, 0.50)
                             }
+                        } else if is_drag {
+                            (1.20, 1.0)
                         } else if is_hov {
                             (1.16, 1.0)
                         } else {
@@ -721,6 +799,8 @@ pub fn bot_adoption_stage(
                         rt.cta_hovered,
                         rt.slot_scales.clone(),
                         rt.slot_alphas.clone(),
+                        rt.orbit_slot,
+                        rt.orbit,
                     )
                 });
 
@@ -735,7 +815,7 @@ pub fn bot_adoption_stage(
                     / ADOPTION_SLOT_STEP)
                     .ceil() as i32;
 
-                let mut visible: Vec<(usize, f32, bool, bool, bool)> =
+                let mut visible: Vec<(usize, f32, bool, bool, bool, bool)> =
                     Vec::with_capacity((end_slot - start_slot + 1).max(0) as usize);
 
                 for virtual_slot in start_slot..=end_slot {
@@ -749,12 +829,15 @@ pub fn bot_adoption_stage(
                     let is_hovered = hovered_idx == Some(idx);
                     let is_celebrating =
                         celebrate_active && celebrate_id.as_deref() == Some(preset_id);
-                    visible.push((idx, cx, is_selected, is_hovered, is_celebrating));
+                    let is_orbited = orbit_slot == Some(idx) && orbit.is_active();
+                    visible.push((idx, cx, is_selected, is_hovered, is_celebrating, is_orbited));
                 }
 
-                // Stable layering: wings -> hovered -> selected hero -> celebrating
-                visible.sort_by_key(|&(_, _, is_sel, is_hov, is_cel)| {
-                    if is_cel && is_sel {
+                // Stable layering: wings -> hovered -> selected hero -> celebrating -> orbited
+                visible.sort_by_key(|&(_, _, is_sel, is_hov, is_cel, is_orb)| {
+                    if is_orb {
+                        5u8
+                    } else if is_cel && is_sel {
                         4u8
                     } else if is_sel {
                         3u8
@@ -767,7 +850,7 @@ pub fn bot_adoption_stage(
                     }
                 });
 
-                for (idx, cx, is_selected, is_hovered, is_celebrating) in visible {
+                for (idx, cx, is_selected, is_hovered, is_celebrating, is_orbited) in visible {
                     let edge_a = edge_dissolve_alpha(cx, viewport_width);
                     let slot_a = slot_alphas.get(idx).copied().unwrap_or(1.0);
                     let combined_alpha = (edge_a * slot_a).clamp(0.0, 1.0);
@@ -809,6 +892,7 @@ pub fn bot_adoption_stage(
                     };
 
                     let gaze = if is_celebrating
+                        || (is_orbited && orbit.dragging)
                         || matches!(
                             motion_state,
                             AvatarMotionState::Thinking
@@ -864,6 +948,10 @@ pub fn bot_adoption_stage(
                     // Extra warm pitch nod while the user types a name.
                     if is_selected && nod_active && !reduced {
                         pose.pitch += 0.14 * ((now * 14.0).sin().abs());
+                    }
+                    // Apply user press-and-drag 3D perspective orbit.
+                    if is_orbited {
+                        orbit.apply_to_pose(&mut pose);
                     }
 
                     let frame = project_frame(active_volume, &pose, render_pal);
@@ -1045,9 +1133,9 @@ pub fn bot_adoption_stage(
 
             view().child(
                 text(locale.tr(
-                    "Hover to pause · Scroll to browse · Click any Bot to adopt",
-                    "悬停暂停 · 滚轮浏览 · 点击任意 Bot 开始领养",
-                    "懸停暫停 · 滾輪瀏覽 · 點擊任意 Bot 開始領養",
+                    "Drag to rotate 3D · Scroll to browse · Click any Bot to adopt",
+                    "按住拖动旋转 3D 视角 · 滚轮浏览 · 点击任意 Bot 开始领养",
+                    "按住拖曳旋轉 3D 視角 · 滾輪瀏覽 · 點擊任意 Bot 開始領養",
                 ))
                 .text_size(px(11.5))
                 .text_color(with_alpha(theme.fg_muted, 0.8)),
@@ -1156,15 +1244,15 @@ pub fn avatar_preset_carousel(
         .child(
             text(if compact {
                 locale.tr(
-                    "Hover · Scroll · Click",
-                    "悬停 · 滚轮 · 点击",
-                    "懸停 · 滾輪 · 點擊",
+                    "Drag 3D · Scroll · Click",
+                    "拖动 3D · 滚轮 · 点击",
+                    "拖曳 3D · 滾輪 · 點擊",
                 )
             } else {
                 locale.tr(
-                    "Hover to pause · Scroll · Click to pick",
-                    "悬停暂停 · 滚轮浏览 · 点击选用",
-                    "懸停暫停 · 滾輪瀏覽 · 點擊選用",
+                    "Drag to rotate 3D · Scroll · Click to pick",
+                    "按住拖动 3D · 滚轮浏览 · 点击选用",
+                    "按住拖曳 3D · 滾輪瀏覽 · 點擊選用",
                 )
             })
             .text_size(px(10.5))
@@ -1185,7 +1273,46 @@ pub fn avatar_preset_carousel(
         .border_1()
         .border_color(theme.border_subtle)
         .overflow_hidden()
-        .cursor_pointer()
+        .cursor(Cursor::Grab)
+        .claim_touches(TouchClaim::on_move().ask(claim_avatar_orbit_drag))
+        .keep_touches(true)
+        .on_responder_grant(move |ev: &ResponderEvent| {
+            let now = clock.peek_time_secs();
+            let mx = ev.location.x.0;
+            carousel.runtime.with(|rt| {
+                rt.hovered = true;
+                if let Some(idx) = hit_test_slot(mx, rt.scroll_offset, slot_step, preset_count) {
+                    if rt.orbit_slot != Some(idx) {
+                        rt.orbit = AvatarOrbitDrag::default();
+                    }
+                    rt.orbit_slot = Some(idx);
+                    rt.orbit
+                        .begin_drag(ev.gesture.delta.x.0, ev.gesture.delta.y.0, now);
+                }
+            });
+            carousel.trigger_repaint();
+        })
+        .on_responder_move(move |ev: &ResponderEvent| {
+            carousel.runtime.with(|rt| {
+                rt.orbit
+                    .update_drag(ev.gesture.delta.x.0, ev.gesture.delta.y.0);
+            });
+            carousel.trigger_repaint();
+        })
+        .on_responder_release(move |ev: &ResponderEvent| {
+            let now = clock.peek_time_secs();
+            carousel.runtime.with(|rt| {
+                rt.orbit.end_drag(ev.gesture.vx, ev.gesture.vy, now);
+            });
+            carousel.trigger_repaint();
+        })
+        .on_responder_terminate(move |ev: &ResponderEvent| {
+            let now = clock.peek_time_secs();
+            carousel.runtime.with(|rt| {
+                rt.orbit.end_drag(ev.gesture.vx, ev.gesture.vy, now);
+            });
+            carousel.trigger_repaint();
+        })
         .on_layout(move |bounds: &Bounds<Points>| {
             let w = bounds.size.width.0.max(120.0);
             let changed = carousel.runtime.with(|rt| {
@@ -1262,6 +1389,9 @@ pub fn avatar_preset_carousel(
             let mx = ev.position.x.0;
             let now = clock.peek_time_secs();
             let chosen = carousel.runtime.with(|rt| {
+                if rt.orbit.recently_dragged(now) {
+                    return None;
+                }
                 let idx = hit_test_slot(mx, rt.scroll_offset, slot_step, preset_count)?;
                 let preset = presets_press.get(idx)?.clone();
                 let salt = hash_seed(&preset.spec.id);
@@ -1295,6 +1425,8 @@ pub fn avatar_preset_carousel(
                     celebrate_start,
                     celebrate_seed,
                     slot_scales,
+                    orbit_slot,
+                    orbit,
                 ) = carousel.runtime.with(|rt| {
                     let dt = if rt.last_time < 0.0 {
                         0.0
@@ -1303,7 +1435,12 @@ pub fn avatar_preset_carousel(
                     };
                     rt.last_time = now;
 
-                    if !rt.hovered && !reduced && dt > 0.0 {
+                    rt.orbit.step(now, reduced);
+                    if !rt.orbit.is_active() {
+                        rt.orbit_slot = None;
+                    }
+
+                    if !rt.hovered && !rt.orbit.dragging && !reduced && dt > 0.0 {
                         rt.scroll_offset =
                             (rt.scroll_offset + dt * scroll_speed).rem_euclid(total_width);
                     }
@@ -1325,7 +1462,10 @@ pub fn avatar_preset_carousel(
                         let is_cel = cel_active
                             && rt.celebrate_id.as_deref() == Some(preset.spec.id.as_str());
                         let is_hov = hit == Some(idx);
-                        let target = if is_cel {
+                        let is_drag = rt.orbit_slot == Some(idx) && rt.orbit.dragging;
+                        let target = if is_drag {
+                            1.18
+                        } else if is_cel {
                             1.15
                         } else if is_hov {
                             1.12
@@ -1345,6 +1485,8 @@ pub fn avatar_preset_carousel(
                         rt.celebrate_start,
                         rt.celebrate_seed,
                         rt.slot_scales.clone(),
+                        rt.orbit_slot,
+                        rt.orbit,
                     )
                 });
 
@@ -1357,9 +1499,9 @@ pub fn avatar_preset_carousel(
                 let end_slot =
                     ((scroll_offset + viewport_width + slot_step) / slot_step).ceil() as i32;
 
-                // Paint non-hovered/non-celebrating figurines first, then hovered/celebrating on top
-                // so excited jumps never clip behind neighbors.
-                let mut visible: Vec<(usize, f32, bool, bool, bool)> =
+                // Paint non-hovered/non-celebrating figurines first, then hovered/celebrating/orbited on top
+                // so excited jumps and 3D drag spins never clip behind neighbors.
+                let mut visible: Vec<(usize, f32, bool, bool, bool, bool)> =
                     Vec::with_capacity((end_slot - start_slot + 1).max(0) as usize);
 
                 for virtual_slot in start_slot..=end_slot {
@@ -1373,12 +1515,15 @@ pub fn avatar_preset_carousel(
                     let is_celebrating =
                         celebrate_active && celebrate_id.as_deref() == Some(preset_id);
                     let is_hovered = hovered_idx == Some(idx);
-                    visible.push((idx, cx, is_selected, is_hovered, is_celebrating));
+                    let is_orbited = orbit_slot == Some(idx) && orbit.is_active();
+                    visible.push((idx, cx, is_selected, is_hovered, is_celebrating, is_orbited));
                 }
 
-                // Stable layering: regular items -> hovered -> celebrating
-                visible.sort_by_key(|&(_, _, is_sel, is_hov, is_cel)| {
-                    if is_cel {
+                // Stable layering: regular items -> selected -> hovered -> celebrating -> orbited
+                visible.sort_by_key(|&(_, _, is_sel, is_hov, is_cel, is_orb)| {
+                    if is_orb {
+                        4u8
+                    } else if is_cel {
                         3u8
                     } else if is_hov {
                         2u8
@@ -1389,7 +1534,7 @@ pub fn avatar_preset_carousel(
                     }
                 });
 
-                for (idx, cx, is_selected, is_hovered, is_celebrating) in visible {
+                for (idx, cx, is_selected, is_hovered, is_celebrating, is_orbited) in visible {
                     let (preset, volume, seed) = &prepared_paint[idx];
                     let color = if is_selected {
                         selected_color
@@ -1407,7 +1552,7 @@ pub fn avatar_preset_carousel(
                         AvatarMood::Neutral
                     };
 
-                    let gaze = if is_celebrating {
+                    let gaze = if is_celebrating || (is_orbited && orbit.dragging) {
                         None
                     } else if let Some((mx, my)) = cursor_pos {
                         let dx = mx - cx;
@@ -1438,7 +1583,7 @@ pub fn avatar_preset_carousel(
                     } else {
                         (now, *seed)
                     };
-                    let pose = compute_pose_with_personality(
+                    let mut pose = compute_pose_with_personality(
                         AvatarMotionState::Idle,
                         pose_t,
                         pose_seed,
@@ -1447,6 +1592,9 @@ pub fn avatar_preset_carousel(
                         preset.personality,
                         reduced,
                     );
+                    if is_orbited {
+                        orbit.apply_to_pose(&mut pose);
+                    }
                     let frame = project_frame(volume, &pose, render_pal);
 
                     let scale = slot_scales.get(idx).copied().unwrap_or(1.0);

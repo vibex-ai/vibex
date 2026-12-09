@@ -15,7 +15,10 @@ use vibex_core::{
 };
 
 use crate::{
-    avatar::{AvatarLiveClock, bot_avatar_circle, bot_avatar_live_passive, bot_group_avatar},
+    avatar::{
+        AvatarLiveClock, bot_avatar_circle, bot_avatar_live, bot_avatar_live_passive,
+        bot_group_avatar,
+    },
     bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot},
     controls::{badge_pill, format_time_hm, gradient_button, icon_btn, pill_button},
     icons,
@@ -1164,15 +1167,12 @@ pub fn render_direct_chat(
                 .items_center()
                 .gap(px(12.0))
                 .child(
-                    button()
-                        .on_press(move || avatar_clock.trigger_happy())
-                        .cursor_pointer()
+                    view()
                         .p(px(4.0))
                         .transition_all()
                         .duration(150.0)
                         .hover(|s| s.scale(1.06))
-                        .active(|s| s.scale(0.94))
-                        .child(bot_avatar_live_passive(
+                        .child(bot_avatar_live(
                             bot.id.as_str(),
                             &bot.avatar,
                             status.expression,

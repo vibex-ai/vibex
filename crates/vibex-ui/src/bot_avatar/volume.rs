@@ -9,11 +9,12 @@ use vibex_core::{BotSilhouetteEyes, BotSilhouetteSpec};
 
 use super::path::{
     Bounds2D, Pt, edge_distance, is_inside_nonzero, parse_svg_path_to_polygons, polygons_bounds,
+    signed_area,
 };
 use super::spec::{BASE_EYE_RADIUS, MIN_EYE_EDGE_CLEARANCE, mascot_silhouette};
 
-/// Default volumetric half-depth (in viewBox units) giving a plush tactile form.
-pub const DEFAULT_AVATAR_DEPTH: f32 = 6.4;
+/// Default volumetric half-depth (in viewBox units) giving a plump, tactile 3D figurine form.
+pub const DEFAULT_AVATAR_DEPTH: f32 = 11.5;
 
 /// Fill rule for a rendered slice polygon set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +33,23 @@ pub struct VolumeSlice {
     /// Closed polygon loops in `(x, y)` (for Z-slices) or `(y, z)` (for X-slices).
     pub loops: Vec<Vec<Pt>>,
     pub fill_rule: SliceFillRule,
+}
+
+/// Precomputed smooth 3-band beveled perimeter loop for exact 3D sidewall & bevel rendering.
+///
+/// Each loop pairs the full-silhouette equator (`outer`) with a safely inset cap contour (`cap`)
+/// having the exact same vertex count, plus verified outward 2D unit normals per edge (pointing
+/// outside the solid for outer contours and into empty cavities for cutout holes such as Mug's handle).
+#[derive(Debug, Clone)]
+pub struct SidewallLoop {
+    /// Full-silhouette equator loop at `z in [-mid_z, +mid_z]`.
+    pub outer: Vec<Pt>,
+    /// Safely inset beveled cap loop at `z = +/-depth` (same vertex count as `outer`).
+    pub cap: Vec<Pt>,
+    /// Verified outward 2D unit normal `[nx, ny]` for each edge `i -> (i + 1) % n`.
+    pub edge_normals_2d: Vec<[f32; 2]>,
+    /// Half-height of the central plump sidewall belt before front/back bevels taper inward.
+    pub mid_z: f32,
 }
 
 /// Resting geometric silhouette of a Bot's eyes before dynamic expression morphs.
@@ -97,6 +115,10 @@ pub struct AvatarVolume {
     pub depth: f32,
     /// Base silhouette polygons at `z = 0`.
     pub base_polygons: Vec<Vec<Pt>>,
+    /// Beveled cap polygons at `z = +/-depth` (matching `sidewall_loops[i].cap`).
+    pub cap_polygons: Vec<Vec<Pt>>,
+    /// Precomputed 3-band beveled perimeter loops for smooth 360-degree 3D projection.
+    pub sidewall_loops: Vec<SidewallLoop>,
     /// Cross-section slices stacked along Z (from `-depth` to `+depth`).
     pub z_slices: Vec<VolumeSlice>,
     /// Vertical cross-section profiles stacked along X (for steep side-yaw views).
@@ -126,7 +148,7 @@ fn volume_cache() -> &'static Mutex<HashMap<VolumeCacheKey, Arc<AvatarVolume>>> 
 /// Returns a cached (or freshly inferred) 3D volume for `spec`.
 /// Falls back to the built-in Fox silhouette if `spec.body_path` fails to parse.
 pub fn get_or_build_volume(spec: &BotSilhouetteSpec, depth: f32) -> Arc<AvatarVolume> {
-    let clamped_depth = depth.clamp(2.0, 14.0);
+    let clamped_depth = depth.clamp(3.0, 18.0);
     let key = VolumeCacheKey {
         body_path: spec.body_path.clone(),
         eye_shape: eye_shape_for_silhouette_id(&spec.id),
@@ -168,12 +190,45 @@ pub fn build_volume(spec: &BotSilhouetteSpec, depth: f32) -> AvatarVolume {
 
     let bounds = polygons_bounds(&polygons);
     let pivot = bounds.center();
-    let extrude_half_d = (depth * 0.72).clamp(2.0, 7.5);
 
-    // Build 9 evenly spaced full-silhouette extrusion slices from back (-half_d)
-    // to front (+half_d). Keeping every slice at the exact full contour eliminates
-    // stepped concentric color-block bands across the face while preserving clean
-    // 3D side-edge thickness during head turns, nods, and spins.
+    // Give compact, round silhouettes (like Orb or Capsule) extra sculptural heft so they
+    // read as plump 3D figurines rather than thin coins when rotated.
+    let bbox_area = (bounds.width() * bounds.height()).max(1.0);
+    let net_area = polygons.iter().map(|lp| signed_area(lp)).sum::<f32>().abs();
+    let fill_ratio = (net_area / bbox_area).clamp(0.25, 1.0);
+    let plump_boost = if fill_ratio > 0.70 {
+        1.0 + ((fill_ratio - 0.70) / 0.30) * 0.20
+    } else {
+        1.0
+    };
+    let extrude_half_d = (depth * 0.96 * plump_boost).clamp(3.0, 15.5);
+    let mid_z = extrude_half_d * 0.56;
+    let max_bevel = (extrude_half_d * 0.25).clamp(1.4, 3.0);
+
+    // Precompute smooth, non-self-intersecting 3-band beveled sidewall loops & matching caps.
+    let mut sidewall_loops = Vec::with_capacity(polygons.len());
+    let mut cap_polygons = Vec::with_capacity(polygons.len());
+    for raw_loop in &polygons {
+        let cleaned = clean_sidewall_loop(raw_loop, 1.45);
+        if cleaned.len() < 3 || signed_area(&cleaned).abs() < 2.0 {
+            continue;
+        }
+        let outward_sign = detect_outward_sign(&polygons, &cleaned);
+        let edge_normals_2d = compute_edge_normals(&cleaned, outward_sign);
+        let cap = build_safe_inset_loop(&polygons, &cleaned, &edge_normals_2d, max_bevel);
+        cap_polygons.push(cap.clone());
+        sidewall_loops.push(SidewallLoop {
+            outer: cleaned,
+            cap,
+            edge_normals_2d,
+            mid_z,
+        });
+    }
+    if cap_polygons.is_empty() {
+        cap_polygons = polygons.clone();
+    }
+
+    // Retain 9 full-contour Z-slices for compatibility & fallback queries.
     const Z_SLICE_COUNT: usize = 9;
     let mut z_slices = Vec::with_capacity(Z_SLICE_COUNT);
     for i in 0..Z_SLICE_COUNT {
@@ -186,8 +241,7 @@ pub fn build_volume(spec: &BotSilhouetteSpec, depth: f32) -> AvatarVolume {
         });
     }
 
-    // Sample a flat-top height field matching `extrude_half_d` so vertical X-slices
-    // used during edge-on mid-spin angles match the exact thickness of the Z-extrusion.
+    // Sample vertical cross-section height field for compatibility queries.
     let pad = 3.0_f32;
     let x0 = bounds.min_x - pad;
     let y0 = bounds.min_y - pad;
@@ -209,7 +263,6 @@ pub fn build_volume(spec: &BotSilhouetteSpec, depth: f32) -> AvatarVolume {
         }
     }
 
-    // Build X-slices (vertical cross-section profiles in the Y-Z plane) for steep yaw rotations.
     let x_slice_count = 9_usize;
     let mut x_slices = Vec::with_capacity(x_slice_count);
     let min_x = bounds.min_x + bounds.width() * 0.08;
@@ -248,10 +301,224 @@ pub fn build_volume(spec: &BotSilhouetteSpec, depth: f32) -> AvatarVolume {
         pivot,
         depth: extrude_half_d,
         base_polygons: polygons,
+        cap_polygons,
+        sidewall_loops,
         z_slices,
         x_slices,
         eye_plane,
     }
+}
+
+/// Decimates micro-segments along a closed loop while preserving crisp corners,
+/// yielding smooth ~40–72 vertex contours ideal for fast real-time 3D sidewall quads.
+fn clean_sidewall_loop(pts: &[Pt], min_edge_len: f32) -> Vec<Pt> {
+    if pts.len() <= 4 {
+        return pts.to_vec();
+    }
+    let min_d2 = min_edge_len * min_edge_len;
+    let n = pts.len();
+    let mut out: Vec<Pt> = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let prev = pts[(i + n - 1) % n];
+        let curr = pts[i];
+        let next = pts[(i + 1) % n];
+
+        // Always keep sharp corners (> ~22 deg bend) so crisp geometric presets stay sharp.
+        let v1 = [curr[0] - prev[0], curr[1] - prev[1]];
+        let v2 = [next[0] - curr[0], next[1] - curr[1]];
+        let l1 = v1[0].hypot(v1[1]);
+        let l2 = v2[0].hypot(v2[1]);
+        let is_corner = if l1 > 1e-4 && l2 > 1e-4 {
+            let dot = (v1[0] * v2[0] + v1[1] * v2[1]) / (l1 * l2);
+            dot < 0.925
+        } else {
+            false
+        };
+
+        if let Some(&last) = out.last() {
+            let dx = curr[0] - last[0];
+            let dy = curr[1] - last[1];
+            if !is_corner && dx * dx + dy * dy < min_d2 {
+                continue;
+            }
+        }
+        out.push(curr);
+    }
+
+    // Avoid closing micro-edge back to first vertex.
+    while out.len() > 4 {
+        let first = out[0];
+        let last = *out.last().unwrap();
+        let dx = first[0] - last[0];
+        let dy = first[1] - last[1];
+        if dx * dx + dy * dy < min_d2 * 0.45 {
+            out.pop();
+        } else {
+            break;
+        }
+    }
+
+    if out.len() < 3 { pts.to_vec() } else { out }
+}
+
+/// Determines whether `(+dy, -dx)` (`+1.0`) or `(-dy, +dx)` (`-1.0`) points strictly outside
+/// the solid for this closed loop (works identically for CW/CCW outer loops and cutout holes).
+fn detect_outward_sign(all_polygons: &[Vec<Pt>], loop_pts: &[Pt]) -> f32 {
+    let n = loop_pts.len();
+    let mut pos_votes = 0_i32;
+    let mut neg_votes = 0_i32;
+
+    for i in 0..n {
+        let a = loop_pts[i];
+        let b = loop_pts[(i + 1) % n];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = dx.hypot(dy);
+        if len < 0.25 {
+            continue;
+        }
+        let nx = dy / len;
+        let ny = -dx / len;
+        let mx = (a[0] + b[0]) * 0.5;
+        let my = (a[1] + b[1]) * 0.5;
+        let eps = 0.35_f32;
+        let pos_inside = is_inside_nonzero(all_polygons, mx + nx * eps, my + ny * eps);
+        let neg_inside = is_inside_nonzero(all_polygons, mx - nx * eps, my - ny * eps);
+        if !pos_inside && neg_inside {
+            pos_votes += 1;
+        } else if pos_inside && !neg_inside {
+            neg_votes += 1;
+        }
+    }
+
+    if pos_votes >= neg_votes { 1.0 } else { -1.0 }
+}
+
+fn compute_edge_normals(loop_pts: &[Pt], outward_sign: f32) -> Vec<[f32; 2]> {
+    let n = loop_pts.len();
+    let mut normals = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = loop_pts[i];
+        let b = loop_pts[(i + 1) % n];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = dx.hypot(dy);
+        if len > 1e-5 {
+            normals.push([(dy / len) * outward_sign, (-dx / len) * outward_sign]);
+        } else {
+            normals.push([0.0, -1.0]);
+        }
+    }
+    normals
+}
+
+/// Computes a smooth, guaranteed non-self-intersecting beveled cap loop shifted strictly
+/// into the solid interior from `loop_pts` (tapers gracefully on thin ears, tails, and handles).
+fn build_safe_inset_loop(
+    all_polygons: &[Vec<Pt>],
+    loop_pts: &[Pt],
+    edge_normals_2d: &[[f32; 2]],
+    max_bevel: f32,
+) -> Vec<Pt> {
+    let n = loop_pts.len();
+    if n < 3 || max_bevel <= 0.05 {
+        return loop_pts.to_vec();
+    }
+
+    let mut inward_dirs: Vec<[f32; 2]> = Vec::with_capacity(n);
+    let mut dists: Vec<f32> = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let n_prev = edge_normals_2d[(i + n - 1) % n];
+        let n_next = edge_normals_2d[i];
+        // Inward direction is opposite the outward normal.
+        let ix = -(n_prev[0] + n_next[0]);
+        let iy = -(n_prev[1] + n_next[1]);
+        let ilen = ix.hypot(iy);
+        let dir = if ilen > 1e-4 {
+            [ix / ilen, iy / ilen]
+        } else {
+            [-n_next[0], -n_next[1]]
+        };
+        let dot = (dir[0] * (-n_next[0]) + dir[1] * (-n_next[1])).max(0.55);
+        let miter = (1.0 / dot).min(1.25);
+
+        let p = loop_pts[i];
+        let mut d = max_bevel * miter;
+        // Shrink inset until both the cap point and 2.3x clearance stay strictly inside the solid
+        // so opposite walls of thin handles/ears never cross.
+        let mut accepted = 0.0_f32;
+        for _ in 0..6 {
+            let p1 = [p[0] + dir[0] * d, p[1] + dir[1] * d];
+            let p2 = [p[0] + dir[0] * (d * 2.25), p[1] + dir[1] * (d * 2.25)];
+            if is_inside_nonzero(all_polygons, p1[0], p1[1])
+                && is_inside_nonzero(all_polygons, p2[0], p2[1])
+            {
+                accepted = d;
+                break;
+            }
+            d *= 0.55;
+        }
+        inward_dirs.push(dir);
+        dists.push(accepted);
+    }
+
+    // Two gentle smoothing passes keep bevel width transitions silky from wide bodies to thin tips.
+    for _ in 0..2 {
+        let prev = dists.clone();
+        for i in 0..n {
+            let a = prev[(i + n - 1) % n];
+            let b = prev[i];
+            let c = prev[(i + 1) % n];
+            dists[i] = (0.25 * a + 0.5 * b + 0.25 * c).min(prev[i] * 1.12);
+        }
+    }
+
+    // Prevent any inset edge from flipping direction relative to its original edge.
+    for _ in 0..4 {
+        let mut any_flipped = false;
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let pa = loop_pts[i];
+            let pb = loop_pts[j];
+            let qa = [
+                pa[0] + inward_dirs[i][0] * dists[i],
+                pa[1] + inward_dirs[i][1] * dists[i],
+            ];
+            let qb = [
+                pb[0] + inward_dirs[j][0] * dists[j],
+                pb[1] + inward_dirs[j][1] * dists[j],
+            ];
+            let orig = [pb[0] - pa[0], pb[1] - pa[1]];
+            let inset = [qb[0] - qa[0], qb[1] - qa[1]];
+            let orig_len2 = orig[0] * orig[0] + orig[1] * orig[1];
+            if orig_len2 > 1e-4 && (orig[0] * inset[0] + orig[1] * inset[1]) <= orig_len2 * 0.12 {
+                dists[i] *= 0.45;
+                dists[j] *= 0.45;
+                any_flipped = true;
+            }
+        }
+        if !any_flipped {
+            break;
+        }
+    }
+
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let p = loop_pts[i];
+        out.push([
+            p[0] + inward_dirs[i][0] * dists[i],
+            p[1] + inward_dirs[i][1] * dists[i],
+        ]);
+    }
+
+    let orig_area = signed_area(loop_pts);
+    let inset_area = signed_area(&out);
+    if orig_area.signum() != inset_area.signum() || inset_area.abs() < 4.0 {
+        return loop_pts.to_vec();
+    }
+    out
 }
 
 /// Samples a vertical `(y, z)` profile at column `gx` and builds closed loops
@@ -314,7 +581,7 @@ fn compute_eye_plane(
     let left = [eyes.x - half_sep, eyes.y];
     let right = [eyes.x + half_sep, eyes.y];
 
-    let surface_z = depth + 0.35;
+    let surface_z = depth + 0.55;
 
     let min_clearance =
         edge_distance(polygons, left[0], left[1]).min(edge_distance(polygons, right[0], right[1]));
