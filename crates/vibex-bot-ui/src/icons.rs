@@ -168,3 +168,10 @@ pub fn message_plus() -> ImageSrc {
 pub fn chevron_down() -> ImageSrc {
     make(r#"<path d="m6 9 6 6 6-6"/>"#)
 }
+
+pub fn cpu() -> ImageSrc {
+    make(
+        r#"<rect width="14" height="14" x="5" y="5" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M9 2v3"/><path d="M15 2v3"/><path d="M9 19v3"/><path d="M15 19v3"/><path d="M2 9h3"/><path d="M2 15h3"/><path d="M19 9h3"/><path d="M19 15h3"/>"#,
+    )
+}
+

@@ -11,7 +11,7 @@ use nsh_core::{
 };
 use vibex_core::{
     BotAutonomyPreset, BotAvatarColor, BotId, BotMascotSpecies, BotReplyStyle, BotSilhouetteSpec,
-    ProjectId,
+    ProjectId, SessionRuntimeSelection,
 };
 use vibex_ui::bot_avatar::{
     AvatarMood, AvatarMotionState, AvatarRenderPalette, DEFAULT_AVATAR_DEPTH, compute_pose,
@@ -29,6 +29,10 @@ use crate::{
     controls::{badge_pill, format_bytes, gradient_button, icon_btn, pill_button, toggle_switch},
     icons,
     inspector::styled_input,
+    runtime_picker::{
+        BotRuntimePickerSignals, RuntimePickerMode, render_runtime_config_panel,
+        resolve_effective_selection, summarize_runtime,
+    },
     theme::{
         ALL_AVATAR_COLORS, SpaceTheme, autonomy_label, bot_palette, reply_style_label, with_alpha,
     },
@@ -39,6 +43,7 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdoptionTray {
     ColorPicker,
+    Runtime,
     ReplyStyle,
     Autonomy,
     Projects,
@@ -61,6 +66,8 @@ pub struct BotCreateSignals {
     pub autonomy: Signal<BotAutonomyPreset>,
     pub delegate_code: Signal<bool>,
     pub allowed_projects: Signal<Vec<ProjectId>>,
+    pub default_runtime: Signal<Option<SessionRuntimeSelection>>,
+    pub runtime_picker: BotRuntimePickerSignals,
     pub open_tray: Signal<Option<AdoptionTray>>,
     pub pet_whisper: Signal<Option<String>>,
     pub name_shuffle_step: Signal<usize>,
@@ -90,6 +97,8 @@ impl BotCreateSignals {
             autonomy: signal(BotAutonomyPreset::StandardEngineering),
             delegate_code: signal(true),
             allowed_projects: signal(Vec::new()),
+            default_runtime: signal(None),
+            runtime_picker: BotRuntimePickerSignals::new(),
             open_tray: signal(None),
             pet_whisper: signal(None),
             name_shuffle_step: signal(0),
@@ -118,6 +127,8 @@ impl BotCreateSignals {
         self.autonomy.set(BotAutonomyPreset::StandardEngineering);
         self.delegate_code.set(true);
         self.allowed_projects.set(Vec::new());
+        self.default_runtime.set(None);
+        self.runtime_picker.reset();
         self.open_tray.set(None);
         self.pet_whisper.set(None);
         self.name_shuffle_step.set(0);
@@ -607,6 +618,24 @@ pub fn render_create_bot_studio(
             None
         };
 
+        // Effective draft runtime selection (explicit override -> desktop default -> catalog fallback)
+        let cur_runtime = sig
+            .default_runtime
+            .get()
+            .or_else(|| snap.default_new_bot_runtime.clone());
+        let resolved_runtime =
+            resolve_effective_selection(snap.runtime_catalog.as_ref(), cur_runtime.as_ref());
+        let runtime_summary = summarize_runtime(
+            snap.runtime_catalog.as_ref(),
+            resolved_runtime.as_ref(),
+            locale,
+        );
+        let runtime_chip_label = format!(
+            "{} · {}",
+            locale.tr("Model", "模型", "模型"),
+            runtime_summary.compact_label
+        );
+
         // Single quiet inline preference bar
         let mut pref_bar = view()
             .w_full()
@@ -615,6 +644,28 @@ pub fn render_create_bot_studio(
             .items_center()
             .justify_center()
             .gap(px(7.0))
+            .child(quiet_chip(
+                runtime_chip_label,
+                if runtime_summary.has_selection {
+                    Some(pal.accent)
+                } else {
+                    None
+                },
+                Some(icons::cpu()),
+                cur_tray == Some(AdoptionTray::Runtime),
+                theme,
+                move || {
+                    let next = if sig
+                        .open_tray
+                        .with_untracked(|t| *t == Some(AdoptionTray::Runtime))
+                    {
+                        None
+                    } else {
+                        Some(AdoptionTray::Runtime)
+                    };
+                    sig.open_tray.set(next);
+                },
+            ))
             .child(quiet_chip(
                 format!(
                     "{} · {}",
@@ -711,6 +762,36 @@ pub fn render_create_bot_studio(
         // Shared single inline progressive-disclosure tray (only when a pref pill is open)
         let active_tray_el = match cur_tray {
             None => None,
+            Some(AdoptionTray::Runtime) => {
+                let b_refresh = bridge.clone();
+                Some(
+                    view()
+                        .w_full()
+                        .p(px(14.0))
+                        .rounded(px(14.0))
+                        .bg(theme.surface_subtle)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .gap(px(10.0))
+                        .child(render_runtime_config_panel(
+                            snap.runtime_catalog.as_ref(),
+                            resolved_runtime.as_ref(),
+                            "create-bot-studio",
+                            RuntimePickerMode::Draft,
+                            pal.accent,
+                            pal.soft_tint,
+                            locale,
+                            theme,
+                            sig.runtime_picker,
+                            move |selection| {
+                                sig.default_runtime.set(Some(selection));
+                            },
+                            move || {
+                                b_refresh.send(BotSpaceCommand::RefreshRuntimeCatalog);
+                            },
+                        )),
+                )
+            }
             Some(AdoptionTray::ReplyStyle) => {
                 let mut pills = view()
                     .w_full()
@@ -886,6 +967,7 @@ pub fn render_create_bot_studio(
         let submit_desc = cur_desc.trim().to_string();
         let submit_custom = cur_custom.or_else(|| Some(active_preset.spec.clone()));
         let submit_projects = cur_projects;
+        let submit_runtime = resolved_runtime;
 
         let adopt_cta = button()
             .on_mouse_enter(move |_ev: &MouseEvent| {
@@ -907,6 +989,7 @@ pub fn render_create_bot_studio(
                     autonomy_preset: cur_autonomy,
                     delegate_code_work: cur_delegate,
                     allowed_project_ids: submit_projects.clone(),
+                    default_runtime: submit_runtime.clone(),
                 });
             })
             .h(px(44.0))

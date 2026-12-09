@@ -8,11 +8,12 @@ use std::{
 
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use vibex_core::{
-    BotAutonomyPreset, BotAvatar, BotAvatarColor, BotDreamReport, BotId, BotItemId,
-    BotMascotSpecies, BotMemorySnapshot, BotOfferCard, BotReplyStyle, BotRoomMessage,
-    BotRoomRecord, BotSilhouetteSpec, BotSoulDriftResolution, BotStatusSnapshot, ProjectId,
-    ScheduledTask, ScheduledTaskDailySchedule, ScheduledTaskId, ScheduledTaskIntervalSchedule,
-    ScheduledTaskOneShotSchedule, ScheduledTaskSchedule, TimelineItem, VibexSessionId,
+    AgentSessionRuntimeSelectionState, BotAutonomyPreset, BotAvatar, BotAvatarColor,
+    BotDreamReport, BotId, BotItemId, BotMascotSpecies, BotMemorySnapshot, BotOfferCard,
+    BotReplyStyle, BotRoomMessage, BotRoomRecord, BotSilhouetteSpec, BotSoulDriftResolution,
+    BotStatusSnapshot, ProjectId, ScheduledTask, ScheduledTaskDailySchedule, ScheduledTaskId,
+    ScheduledTaskIntervalSchedule, ScheduledTaskOneShotSchedule, ScheduledTaskSchedule,
+    SessionRuntimeOptionCatalog, SessionRuntimeSelection, TimelineItem, VibexSessionId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -249,6 +250,11 @@ pub struct BotSpaceSnapshot {
     pub idle_bots: Vec<BotIdleCandidate>,
     pub idle_review_open: bool,
     pub doc_editor: Option<BotDocEditorSnapshot>,
+
+    pub runtime_catalog: Option<SessionRuntimeOptionCatalog>,
+    pub default_new_bot_runtime: Option<SessionRuntimeSelection>,
+    pub active_bot_runtime: Option<SessionRuntimeSelection>,
+    pub active_bot_runtime_state: Option<AgentSessionRuntimeSelectionState>,
 }
 
 /// Commands emitted from NSH Bot roots to the GPUI host (`VibexWorkbench`).
@@ -261,10 +267,12 @@ pub enum BotSpaceCommand {
     CloseSubView,
     TogglePin(String),
     OpenWorkerSession(VibexSessionId),
+    RefreshRuntimeCatalog,
 
     SendDirectMessage {
         bot_id: BotId,
         text: String,
+        desired_runtime: Option<SessionRuntimeSelection>,
     },
     StartFreshChat(BotId),
     SendRoomMessage {
@@ -282,6 +290,11 @@ pub enum BotSpaceCommand {
         autonomy_preset: BotAutonomyPreset,
         delegate_code_work: bool,
         allowed_project_ids: Vec<ProjectId>,
+        default_runtime: Option<SessionRuntimeSelection>,
+    },
+    SetBotRuntime {
+        bot_id: BotId,
+        selection: SessionRuntimeSelection,
     },
     UpdateBotProfile {
         bot_id: BotId,

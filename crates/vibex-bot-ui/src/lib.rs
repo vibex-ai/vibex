@@ -11,6 +11,7 @@ pub mod color_picker;
 pub mod controls;
 pub mod icons;
 pub mod inspector;
+pub mod runtime_picker;
 pub mod sidebar;
 pub mod studio;
 pub mod theme;
@@ -31,6 +32,7 @@ pub use crate::bridge::{
 use crate::{
     controls::icon_btn,
     inspector::{BotInspectorSignals, render_bot_inspector, render_room_inspector},
+    runtime_picker::BotRuntimePickerSignals,
     studio::{
         BotCreateSignals, BotDocEditorSignals, render_create_bot_studio, render_creating_bot_stage,
         render_doc_editor, render_file_preview_modal, render_idle_cleanup_modal,
@@ -104,6 +106,8 @@ pub fn BotMainRoot() -> impl IntoElement {
     let composer_text = signal(String::new());
     let reply_quote = signal(Option::<(String, String)>::None);
     let quick_menu_open = signal(false);
+    let runtime_menu_open = signal(false);
+    let chat_runtime_picker = BotRuntimePickerSignals::new();
     let last_target_key = signal(String::new());
     let inspector_open = signal(false);
     let inspector_signals = BotInspectorSignals::new();
@@ -129,6 +133,8 @@ pub fn BotMainRoot() -> impl IntoElement {
             last_target_key.set(scope_key);
             reply_quote.set(None);
             quick_menu_open.set(false);
+            runtime_menu_open.set(false);
+            chat_runtime_picker.reset();
         }
 
         let show_inspector = inspector_open.get();
@@ -166,6 +172,8 @@ pub fn BotMainRoot() -> impl IntoElement {
                             composer_text,
                             reply_quote,
                             quick_menu_open,
+                            runtime_menu_open,
+                            chat_runtime_picker,
                             inspector_open,
                             inspector_signals.tab,
                             avatar_clock,

@@ -43,11 +43,12 @@ use vibex_core::{
     CreateAgentSessionRequest, CreateBotRequest, CreateBotRoomRequest, CreateBotRoutineRequest,
     DelegationWakeMode, HandOverTarget, HandOverWorkspaceRequest, HandOverWorkspaceResult,
     MessageAttachment, MessageProvenance, ProjectId, ProviderKind, RuntimeOptionAvailability,
-    ScheduledTask, ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskSchedule,
-    ScheduledTaskTarget, SendAgentMessageRequest, SendBotMessageRequest, SessionRuntimeSelection,
-    SessionToolSettings, SystemNoticeLevel, SystemNoticePayload, TimelineItem, TimelinePayload,
-    TimelineRedactionState, TimelineSource, UpdateBotRequest, UpdateBotRoomRequest,
-    UserMessageDelivery, VibexError, VibexResult, VibexSessionId, WorkspaceMode, unix_timestamp_ms,
+    RuntimeSelectionInteraction, ScheduledTask, ScheduledTaskCreateRequest, ScheduledTaskId,
+    ScheduledTaskSchedule, ScheduledTaskTarget, SendAgentMessageRequest, SendBotMessageRequest,
+    SessionRuntimeSelection, SessionToolSettings, SetDesiredAgentSessionRuntimeRequest,
+    SystemNoticeLevel, SystemNoticePayload, TimelineItem, TimelinePayload, TimelineRedactionState,
+    TimelineSource, UpdateBotRequest, UpdateBotRoomRequest, UserMessageDelivery, VibexError,
+    VibexResult, VibexSessionId, WorkspaceMode, unix_timestamp_ms,
 };
 use vibex_db::{
     AgentDelegationRepository, BotInboxMarkRepository, BotItemRepository, BotRepository,
@@ -133,7 +134,26 @@ impl BotHandle {
     }
 
     pub fn update_bot(&self, request: UpdateBotRequest) -> VibexResult<BotRecord> {
-        self.service.update_bot(request)
+        let runtime_changed = request.default_runtime.is_some();
+        let bot = self.service.update_bot(request)?;
+        if runtime_changed
+            && let (Some(home_session_id), Some(desired)) =
+                (bot.home_session_id.clone(), bot.default_runtime.clone())
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let service = Arc::clone(&self.service);
+            let bot_id = bot.id.clone();
+            handle.spawn(async move {
+                let _ = service
+                    .sync_home_session_runtime(&bot_id, &home_session_id, desired)
+                    .await;
+            });
+        }
+        Ok(bot)
+    }
+
+    pub async fn update_bot_async(&self, request: UpdateBotRequest) -> VibexResult<BotRecord> {
+        self.service.update_bot_async(request).await
     }
 
     pub fn delete_bot(&self, bot_id: &BotId) -> VibexResult<bool> {
@@ -701,7 +721,9 @@ impl BotHandle {
                 mut request,
             } => {
                 request.bot_id = bot_id;
-                encode(serde_json::to_value(self.update_bot(*request)?))
+                encode(serde_json::to_value(
+                    self.update_bot_async(*request).await?,
+                ))
             }
             RemoteBotAction::DeleteBot { bot_id } => {
                 encode(serde_json::to_value(self.delete_bot(&bot_id)?))
@@ -1324,6 +1346,66 @@ impl BotService {
         Ok(bot)
     }
 
+    async fn update_bot_async(&self, request: UpdateBotRequest) -> VibexResult<BotRecord> {
+        let runtime_changed = request.default_runtime.is_some();
+        let mut bot = self.update_bot(request)?;
+        if runtime_changed
+            && let (Some(home_session_id), Some(desired)) =
+                (bot.home_session_id.clone(), bot.default_runtime.clone())
+            && let Some(normalized) = self
+                .sync_home_session_runtime(&bot.id, &home_session_id, desired)
+                .await
+            && bot.default_runtime.as_ref() != Some(&normalized)
+        {
+            bot.default_runtime = Some(normalized);
+            bot.updated_at_ms = unix_timestamp_ms();
+            let conn = self.open()?;
+            BotRepository::update(&conn, &bot)?;
+            self.emit(BotEvent::BotUpdated { bot: bot.clone() });
+        }
+        Ok(bot)
+    }
+
+    async fn sync_home_session_runtime(
+        &self,
+        bot_id: &BotId,
+        home_session_id: &VibexSessionId,
+        desired: SessionRuntimeSelection,
+    ) -> Option<SessionRuntimeSelection> {
+        let (expected_revision, expected_selection_revision) = match self
+            .runtime_selection
+            .get_selection_state(home_session_id)
+        {
+            Ok(state) => {
+                if state.desired == desired {
+                    return Some(state.desired);
+                }
+                (state.session_revision, state.selection_revision)
+            }
+            Err(_) => (0, 0),
+        };
+        let request = SetDesiredAgentSessionRuntimeRequest {
+            session_id: home_session_id.clone(),
+            idempotency_key: format!("bot-runtime:{}:{}", bot_id.as_str(), unix_timestamp_ms()),
+            expected_revision,
+            expected_selection_revision,
+            desired,
+            interaction: RuntimeSelectionInteraction::Seamless,
+        };
+        match self.runtime_selection.set_desired_runtime(request).await {
+            Ok(state) => Some(state.desired),
+            Err(err) => {
+                tracing::warn!(
+                    bot_id = %bot_id,
+                    session_id = %home_session_id,
+                    error = %err,
+                    "failed to sync bot home session runtime after updating bot default_runtime"
+                );
+                None
+            }
+        }
+    }
+
     fn delete_bot(&self, bot_id: &BotId) -> VibexResult<bool> {
         let mut conn = self.open()?;
         let existing = BotRepository::get(&conn, bot_id)?;
@@ -1740,6 +1822,7 @@ impl BotService {
             expression: BotExpressionState::Working,
         });
 
+        let reasoning_effort = desired_runtime.reasoning_effort.clone();
         let request = SendAgentMessageRequest {
             session_id: target_session_id.clone(),
             message_idempotency_key: format!("bot-msg-{}", BotWaitId::new().as_str()),
@@ -1747,7 +1830,7 @@ impl BotService {
             text: visible_text,
             attachments,
             mentions: Vec::new(),
-            reasoning_effort: None,
+            reasoning_effort,
             correlation_id: None,
             delivery,
             prompt_context,
@@ -3991,7 +4074,10 @@ impl BotService {
                 workspace_root: paths.home_dir.to_string_lossy().to_string(),
                 workspace_mode: WorkspaceMode::CurrentCheckout,
                 provider_kind,
-                provider_profile_id: None,
+                provider_profile_id: bot
+                    .default_runtime
+                    .as_ref()
+                    .and_then(|rt| rt.provider_profile_id().cloned()),
                 schedule: request.schedule,
                 safety: Some(bot.safety.clone()),
                 next_run_at_ms,
@@ -5308,4 +5394,86 @@ mod tests {
 
         let _ = runtime.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn create_and_update_bot_runtime_persists_and_syncs_home_session() {
+        let home = test_tempdir();
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let bots = runtime.bots();
+
+        let claude_id = AgentId::parse("claude").expect("claude agent id");
+        let auth_ctx_id = {
+            let conn = bots.service.open().expect("open db");
+            vibex_db::AgentAuthContextRepository::ensure_default(&conn, &claude_id)
+                .expect("default auth ctx")
+                .id
+        };
+
+        let mut initial = SessionRuntimeSelection::agent_default(claude_id.clone(), auth_ctx_id.clone());
+        initial.reasoning_effort = Some("high".to_string());
+        initial.mode_id = Some("plan".to_string());
+        initial
+            .config_values
+            .insert("fast_mode".to_string(), "true".to_string());
+
+        let created = bots
+            .create_bot(CreateBotRequest {
+                name: "Runtime Config Bot".to_string(),
+                description: None,
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: Some(initial.clone()),
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create bot with default_runtime");
+
+        assert_eq!(created.default_runtime.as_ref(), Some(&initial));
+
+        let mut updated_rt = SessionRuntimeSelection::agent_default(claude_id, auth_ctx_id);
+        updated_rt.reasoning_effort = Some("low".to_string());
+        updated_rt.mode_id = Some("code".to_string());
+
+        let updated = bots
+            .update_bot_async(UpdateBotRequest {
+                bot_id: created.id.clone(),
+                name: None,
+                description: None,
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: Some(updated_rt.clone()),
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: None,
+                skill_project_ids: None,
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("update bot runtime");
+
+        assert_eq!(updated.default_runtime.as_ref(), Some(&updated_rt));
+
+        let reloaded = bots.get_bot(&created.id).expect("reload bot");
+        assert_eq!(reloaded.default_runtime.as_ref(), Some(&updated_rt));
+
+        if let Some(home_sid) = reloaded.home_session_id.as_ref()
+            && let Ok(state) = bots.service.runtime_selection.get_selection_state(home_sid)
+        {
+            assert_eq!(state.desired, updated_rt);
+        }
+
+        let _ = runtime.shutdown().await;
+    }
 }
+

@@ -22,6 +22,10 @@ use crate::{
         pill_button, section_header, segmented_tabs, toggle_switch,
     },
     icons,
+    runtime_picker::{
+        BotRuntimePickerSignals, RuntimePickerMode, render_runtime_config_panel,
+        resolve_effective_selection, runtime_status_badge, summarize_runtime,
+    },
     theme::{
         ALL_AVATAR_COLORS, SpaceTheme, autonomy_label, bot_palette, reply_style_label, with_alpha,
     },
@@ -31,6 +35,8 @@ use crate::{
 #[derive(Clone, Copy)]
 pub struct BotInspectorSignals {
     pub tab: Signal<usize>,
+    pub runtime_edit_open: Signal<bool>,
+    pub runtime_picker: BotRuntimePickerSignals,
     pub routine_form_open: Signal<bool>,
     pub routine_title: Signal<String>,
     pub routine_prompt: Signal<String>,
@@ -62,6 +68,8 @@ impl BotInspectorSignals {
     pub fn new() -> Self {
         Self {
             tab: signal(0usize),
+            runtime_edit_open: signal(false),
+            runtime_picker: BotRuntimePickerSignals::new(),
             routine_form_open: signal(false),
             routine_title: signal(String::new()),
             routine_prompt: signal(String::new()),
@@ -116,6 +124,8 @@ impl BotInspectorSignals {
     pub fn sync_for_bot(&self, status: &BotStatusSnapshot) {
         if self.profile_synced_bot.get().as_ref() != Some(&status.bot.id) {
             self.profile_synced_bot.set(Some(status.bot.id.clone()));
+            self.runtime_edit_open.set(false);
+            self.runtime_picker.reset();
             self.profile_edit_open.set(false);
             self.profile_name.set(status.bot.name.clone());
             self.profile_desc.set(status.bot.description.clone());
@@ -436,6 +446,151 @@ fn render_bot_details_tab(
     let locale = snap.locale;
     let bot = &status.bot;
     let pal = bot_palette(bot.avatar.tile_color, theme.dark);
+
+    // 0. Agent, Provider, Model & Runtime Options card
+    let rt_edit_open = sig.runtime_edit_open.get();
+    let effective_runtime = resolve_effective_selection(
+        snap.runtime_catalog.as_ref(),
+        snap.active_bot_runtime
+            .as_ref()
+            .or(bot.default_runtime.as_ref()),
+    );
+    let runtime_summary = summarize_runtime(
+        snap.runtime_catalog.as_ref(),
+        effective_runtime.as_ref(),
+        locale,
+    );
+    let runtime_status = runtime_status_badge(
+        snap.active_bot_runtime_state.as_ref(),
+        locale,
+        theme,
+        pal.accent,
+        pal.soft_tint,
+    );
+
+    let mut rt_header_left = view()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(section_header(
+            locale.tr("Agent & Model", "Agent 与模型", "Agent 與模型"),
+            theme,
+        ));
+    if let Some((status_txt, status_bg, status_fg)) = runtime_status {
+        rt_header_left = rt_header_left.child(badge_pill(status_txt, status_bg, status_fg));
+    }
+
+    let mut runtime_card = card_box(theme).child(
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(rt_header_left)
+            .child(pill_button(
+                if rt_edit_open {
+                    locale.tr("Done", "收起", "收合")
+                } else {
+                    locale.tr("Configure", "配置", "配置")
+                },
+                if rt_edit_open {
+                    None
+                } else {
+                    Some(icons::cpu())
+                },
+                if rt_edit_open {
+                    pal.soft_tint
+                } else {
+                    theme.surface_subtle
+                },
+                theme.surface_hover,
+                if rt_edit_open {
+                    pal.accent
+                } else {
+                    theme.fg_secondary
+                },
+                None,
+                move || sig.runtime_edit_open.set(!sig.runtime_edit_open.get()),
+            )),
+    );
+
+    if let Some(err) = snap
+        .active_bot_runtime_state
+        .as_ref()
+        .and_then(|st| st.actionable_error.as_ref())
+    {
+        let mut msg = err.message.clone();
+        if let Some(detail) = err.detail.as_deref()
+            && !detail.trim().is_empty()
+        {
+            msg = format!("{msg} ({detail})");
+        }
+        runtime_card = runtime_card.child(
+            view()
+                .w_full()
+                .px(px(9.0))
+                .py(px(6.0))
+                .rounded(px(9.0))
+                .bg(with_alpha(theme.danger, 0.08))
+                .border_1()
+                .border_color(with_alpha(theme.danger, 0.22))
+                .child(
+                    text(msg)
+                        .text_size(px(11.0))
+                        .text_color(theme.danger),
+                ),
+        );
+    }
+
+    if !rt_edit_open {
+        runtime_card = runtime_card
+            .child(info_row(
+                locale.tr("Agent", "Agent", "Agent"),
+                runtime_summary.agent_label,
+                theme,
+            ))
+            .child(info_row(
+                locale.tr("Provider", "模型供应商", "模型供應商"),
+                runtime_summary.auth_source_label,
+                theme,
+            ))
+            .child(info_row(
+                locale.tr("Model", "模型", "模型"),
+                runtime_summary.model_label,
+                theme,
+            ))
+            .child(info_row(
+                locale.tr("Options", "运行选项", "執行選項"),
+                runtime_summary.options_summary,
+                theme,
+            ));
+    } else {
+        let b_set_rt = bridge.clone();
+        let bid_set_rt = bot.id.clone();
+        let b_ref_rt = bridge.clone();
+        let scope_key = format!("inspector:{}", bot.id.as_str());
+        runtime_card = runtime_card.child(render_runtime_config_panel(
+            snap.runtime_catalog.as_ref(),
+            effective_runtime.as_ref(),
+            &scope_key,
+            RuntimePickerMode::Live,
+            pal.accent,
+            pal.soft_tint,
+            locale,
+            theme,
+            sig.runtime_picker,
+            move |selection| {
+                b_set_rt.send(BotSpaceCommand::SetBotRuntime {
+                    bot_id: bid_set_rt.clone(),
+                    selection,
+                });
+            },
+            move || {
+                b_ref_rt.send(BotSpaceCommand::RefreshRuntimeCatalog);
+            },
+        ));
+    }
 
     // 1. Routines card
     let form_open = sig.routine_form_open.get();
@@ -1131,6 +1286,7 @@ fn render_bot_details_tab(
         .w_full()
         .p(px(14.0))
         .gap(px(10.0))
+        .child(runtime_card)
         .child(routines_card)
         .child(look_around_card)
         .child(profile_card)

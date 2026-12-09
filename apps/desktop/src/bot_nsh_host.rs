@@ -24,10 +24,12 @@ use vibex_bot_ui::{
     BotWorkspaceFileItem, ThemeRgba,
 };
 use vibex_core::{
-    BotAvatar, BotAvatarKind, BotExecutionPolicy, BotExpressionState, BotId, BotMemoryScope,
-    BotRecord, BotStatusSnapshot, CreateBotRequest, CreateBotRoomRequest, CreateBotRoutineRequest,
-    ProjectId, SaveBotMemoryRequest, ScheduledTaskBotRoutineMode, ScheduledTaskPrecheckKind,
-    SendBotMessageRequest, TimelinePayload, UpdateBotRequest, UpdateBotRoomRequest,
+    AgentSessionRuntimeSelectionState, BotAvatar, BotAvatarKind, BotExecutionPolicy,
+    BotExpressionState, BotId, BotMemoryScope, BotRecord, BotStatusSnapshot, CreateBotRequest,
+    CreateBotRoomRequest, CreateBotRoutineRequest, ProjectId, RuntimeOptionAvailability,
+    SaveBotMemoryRequest, ScheduledTaskBotRoutineMode, ScheduledTaskPrecheckKind,
+    SendBotMessageRequest, SessionRuntimeSelection, TimelinePayload, UpdateBotRequest,
+    UpdateBotRoomRequest,
 };
 
 use crate::locale::{ResolvedLocale, current_locale, text, text_filled};
@@ -257,6 +259,47 @@ impl VibexWorkbench {
             .into_any_element()
     }
 
+    fn default_new_bot_runtime_fallback(&self) -> Option<SessionRuntimeSelection> {
+        self.new_session_runtime_selection.clone().or_else(|| {
+            self.runtime_catalog.as_ref().and_then(|catalog| {
+                catalog
+                    .options
+                    .iter()
+                    .find(|opt| opt.availability == RuntimeOptionAvailability::Available)
+                    .or_else(|| catalog.options.first())
+                    .map(|opt| opt.selection.clone())
+            })
+        })
+    }
+
+    fn active_bot_runtime_state_for(
+        &self,
+        bot: &BotRecord,
+    ) -> Option<AgentSessionRuntimeSelectionState> {
+        let home_sid = bot.home_session_id.as_ref()?;
+        if self.view_session_id.as_ref() == Some(home_sid) {
+            self.runtime_selection.clone()
+        } else {
+            self.session_views
+                .get(home_sid.as_str())
+                .and_then(|view| view.runtime_selection.clone())
+        }
+    }
+
+    fn resolve_active_bot_runtime(&self, bot_id: &BotId) -> Option<SessionRuntimeSelection> {
+        if let Some(optimistic) = self.bot_shell.optimistic_bot_runtimes.get(bot_id) {
+            return Some(optimistic.clone());
+        }
+        let bot = self.bot_shell.bots.iter().find(|b| &b.id == bot_id);
+        if let Some(home_sid) = bot.and_then(|b| b.home_session_id.as_ref())
+            && let Some(selection) = self.runtime_selection_for_session(home_sid)
+        {
+            return Some(selection);
+        }
+        bot.and_then(|b| b.default_runtime.clone())
+            .or_else(|| self.default_new_bot_runtime_fallback())
+    }
+
     fn build_bot_space_snapshot(&self, cx: &Context<Self>) -> BotSpaceSnapshot {
         let locale = match current_locale() {
             ResolvedLocale::ZhCn => BotSpaceLocale::ZhCn,
@@ -357,6 +400,12 @@ impl VibexWorkbench {
             unix_timestamp_ms(),
         );
 
+        let runtime_catalog = self.runtime_catalog.as_ref().map(|c| (**c).clone());
+        let default_new_bot_runtime = self.default_new_bot_runtime_fallback();
+        let active_bot_runtime = active_bot.and_then(|bot| self.resolve_active_bot_runtime(&bot.id));
+        let active_bot_runtime_state =
+            active_bot.and_then(|bot| self.active_bot_runtime_state_for(bot));
+
         BotSpaceSnapshot {
             revision: 0,
             locale,
@@ -389,6 +438,10 @@ impl VibexWorkbench {
             idle_bots,
             idle_review_open: self.bot_shell.nsh_idle_review_open,
             doc_editor,
+            runtime_catalog,
+            default_new_bot_runtime,
+            active_bot_runtime,
+            active_bot_runtime_state,
         }
     }
 
@@ -414,6 +467,9 @@ impl VibexWorkbench {
             BotSpaceCommand::OpenCreateBot => {
                 self.bot_shell.action_error = None;
                 self.bot_shell.nsh_subview = Some(BotNshSubView::CreateBot);
+                if self.runtime_catalog.is_none() {
+                    self.load_agent_runtime_catalog(cx);
+                }
                 cx.notify();
             }
             BotSpaceCommand::CloseSubView => {
@@ -448,8 +504,15 @@ impl VibexWorkbench {
                 }
                 self.select_session(session_id, cx);
             }
-            BotSpaceCommand::SendDirectMessage { bot_id, text } => {
-                self.send_direct_bot_nsh_message(bot_id, text, cx);
+            BotSpaceCommand::RefreshRuntimeCatalog => {
+                self.load_agent_runtime_catalog(cx);
+            }
+            BotSpaceCommand::SendDirectMessage {
+                bot_id,
+                text,
+                desired_runtime,
+            } => {
+                self.send_direct_bot_nsh_message(bot_id, text, desired_runtime, cx);
             }
             BotSpaceCommand::StartFreshChat(bot_id) => {
                 self.start_fresh_bot_chat_from_ui(bot_id, cx);
@@ -467,6 +530,7 @@ impl VibexWorkbench {
                 autonomy_preset,
                 delegate_code_work,
                 allowed_project_ids,
+                default_runtime,
             } => {
                 self.create_bot_from_nsh(
                     name,
@@ -478,8 +542,12 @@ impl VibexWorkbench {
                     autonomy_preset,
                     delegate_code_work,
                     allowed_project_ids,
+                    default_runtime,
                     cx,
                 );
+            }
+            BotSpaceCommand::SetBotRuntime { bot_id, selection } => {
+                self.set_bot_runtime_from_nsh(bot_id, selection, cx);
             }
             BotSpaceCommand::UpdateBotProfile {
                 bot_id,
@@ -651,6 +719,7 @@ impl VibexWorkbench {
         &mut self,
         bot_id: BotId,
         text_msg: String,
+        desired_runtime: Option<SessionRuntimeSelection>,
         cx: &mut Context<Self>,
     ) {
         let trimmed = text_msg.trim().to_string();
@@ -661,6 +730,9 @@ impl VibexWorkbench {
             .bot_previews
             .insert(bot_id.clone(), trimmed.clone());
 
+        let effective_runtime =
+            desired_runtime.or_else(|| self.resolve_active_bot_runtime(&bot_id));
+
         let home_session_id = self
             .bot_shell
             .bots
@@ -669,7 +741,13 @@ impl VibexWorkbench {
             .and_then(|b| b.home_session_id.clone());
 
         if let Some(sid) = home_session_id.as_ref()
-            && self.try_dispatch_bot_composer_message(sid, &trimmed, &[], None, cx)
+            && self.try_dispatch_bot_composer_message(
+                sid,
+                &trimmed,
+                &[],
+                effective_runtime.clone(),
+                cx,
+            )
         {
             cx.notify();
             return;
@@ -688,7 +766,7 @@ impl VibexWorkbench {
             text: trimmed,
             attachments: Vec::new(),
             sender_label: Some("Owner (Desktop)".to_string()),
-            desired_runtime: None,
+            desired_runtime: effective_runtime,
         };
         let runner =
             gpui_tokio::Tokio::spawn(
@@ -782,6 +860,7 @@ impl VibexWorkbench {
         autonomy_preset: vibex_core::BotAutonomyPreset,
         delegate_code_work: bool,
         allowed_project_ids: Vec<ProjectId>,
+        default_runtime: Option<SessionRuntimeSelection>,
         cx: &mut Context<Self>,
     ) {
         let trimmed_name = name.trim().to_string();
@@ -855,7 +934,7 @@ impl VibexWorkbench {
             avatar: Some(avatar.clone()),
             reply_style: Some(reply_style),
             soul: None,
-            default_runtime: None,
+            default_runtime: default_runtime.or_else(|| self.default_new_bot_runtime_fallback()),
             autonomy_preset: Some(autonomy_preset),
             execution_policy: Some(execution_policy),
             allowed_project_ids: allowed_project_ids.clone(),
@@ -909,6 +988,103 @@ impl VibexWorkbench {
                     this.bot_shell.action_error = Some(err.to_string());
                     cx.notify();
                 }
+            });
+        }));
+    }
+
+    fn set_bot_runtime_from_nsh(
+        &mut self,
+        bot_id: BotId,
+        selection: SessionRuntimeSelection,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let home_session_id = self
+            .bot_shell
+            .bots
+            .iter()
+            .find(|b| b.id == bot_id)
+            .and_then(|b| b.home_session_id.clone());
+
+        self.bot_shell
+            .optimistic_bot_runtimes
+            .insert(bot_id.clone(), selection.clone());
+        if let Some(sid) = home_session_id.as_ref() {
+            self.optimistic_runtime_selections
+                .insert(sid.as_str().to_string(), selection.clone());
+        }
+        self.bot_shell.action_error = None;
+        cx.notify();
+
+        let bid = bot_id.clone();
+        let request = UpdateBotRequest {
+            bot_id: bot_id.clone(),
+            name: None,
+            description: None,
+            avatar: None,
+            reply_style: None,
+            soul: None,
+            default_runtime: Some(selection),
+            autonomy_preset: None,
+            execution_policy: None,
+            allowed_project_ids: None,
+            skill_project_ids: None,
+            memory_config: None,
+            look_around: None,
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.bot().update_bot(bot_id, request).await
+        });
+        self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(updated_bot)) => {
+                        if let Some(cached) = this
+                            .bot_shell
+                            .bots
+                            .iter_mut()
+                            .find(|b| b.id == updated_bot.id)
+                        {
+                            cached.default_runtime = updated_bot.default_runtime.clone();
+                        }
+                        if let Some(status) = this
+                            .bot_shell
+                            .statuses
+                            .iter_mut()
+                            .find(|s| s.bot.id == updated_bot.id)
+                        {
+                            status.bot.default_runtime = updated_bot.default_runtime.clone();
+                        }
+                        this.bot_shell.optimistic_bot_runtimes.remove(&bid);
+                        if let Some(sid) = updated_bot
+                            .home_session_id
+                            .as_ref()
+                            .or(home_session_id.as_ref())
+                        {
+                            this.optimistic_runtime_selections.remove(sid.as_str());
+                        }
+                        this.refresh_bots_snapshot(cx);
+                        this.refresh_bot_detail(bid, cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.optimistic_bot_runtimes.remove(&bid);
+                        if let Some(sid) = home_session_id.as_ref() {
+                            this.optimistic_runtime_selections.remove(sid.as_str());
+                        }
+                        this.bot_shell.action_error = Some(err.message);
+                    }
+                    Err(err) => {
+                        this.bot_shell.optimistic_bot_runtimes.remove(&bid);
+                        if let Some(sid) = home_session_id.as_ref() {
+                            this.optimistic_runtime_selections.remove(sid.as_str());
+                        }
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
             });
         }));
     }

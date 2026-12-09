@@ -67,6 +67,7 @@ pub(super) struct BotShellState {
     pub selected_room_messages: Vec<BotRoomMessage>,
     pub bot_previews: HashMap<BotId, String>,
     pub room_previews: HashMap<String, String>,
+    pub optimistic_bot_runtimes: HashMap<BotId, SessionRuntimeSelection>,
     pub session_to_bot: HashMap<VibexSessionId, BotId>,
     pub linked_sessions: Vec<BotSessionLink>,
     pub export_notice: Option<String>,
@@ -156,6 +157,13 @@ impl VibexWorkbench {
             .into_iter()
             .filter(|bot| bot.archived_at_ms.is_none())
             .collect();
+        self.bot_shell.optimistic_bot_runtimes.retain(|bot_id, opt| {
+            self.bot_shell
+                .bots
+                .iter()
+                .find(|bot| &bot.id == bot_id)
+                .is_some_and(|bot| bot.default_runtime.as_ref() != Some(opt))
+        });
         self.bot_shell.statuses = statuses;
         self.bot_shell.needs_you = needs_you;
         self.bot_shell.bot_rooms = rooms;
@@ -964,6 +972,9 @@ impl VibexWorkbench {
         self.new_session_open = false;
         self.bot_shell.action_error = None;
         self.refresh_bots_snapshot(cx);
+        if self.runtime_catalog.is_none() {
+            self.load_agent_runtime_catalog(cx);
+        }
 
         if self.bot_shell.space_target.is_none() {
             if let Some(bot_id) = self

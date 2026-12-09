@@ -22,6 +22,10 @@ use crate::{
     bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot},
     controls::{badge_pill, format_time_hm, gradient_button, icon_btn, pill_button},
     icons,
+    runtime_picker::{
+        BotRuntimePickerSignals, RuntimePickerMode, render_runtime_config_panel,
+        resolve_effective_selection, runtime_status_badge, summarize_runtime,
+    },
     theme::{SpaceTheme, avatar_color_label, bot_palette, contrast_fg, species_label, with_alpha},
 };
 
@@ -183,6 +187,8 @@ pub fn render_direct_chat(
     composer_text: Signal<String>,
     reply_quote: Signal<Option<(String, String)>>,
     quick_menu_open: Signal<bool>,
+    runtime_menu_open: Signal<bool>,
+    runtime_picker: BotRuntimePickerSignals,
     inspector_open: Signal<bool>,
     inspector_tab: Signal<usize>,
     avatar_clock: AvatarLiveClock,
@@ -190,6 +196,12 @@ pub fn render_direct_chat(
     let locale = snap.locale;
     let bot = &status.bot;
     let pal = bot_palette(bot.avatar.tile_color, theme.dark);
+    let effective_runtime = resolve_effective_selection(
+        snap.runtime_catalog.as_ref(),
+        snap.active_bot_runtime
+            .as_ref()
+            .or(bot.default_runtime.as_ref()),
+    );
     let pin_key = format!("bot:{}", bot.id.as_str());
     let is_pinned = snap.pinned_keys.iter().any(|k| k == &pin_key);
     let has_soul_drift = snap
@@ -1114,12 +1126,14 @@ pub fn render_direct_chat(
             let b_st = bridge.clone();
             let bid = bot.id.clone();
             let txt = prompt_str.to_string();
+            let desired_rt = effective_runtime.clone();
             starter_col = starter_col.child(
                 button()
                     .on_press(move || {
                         b_st.send(BotSpaceCommand::SendDirectMessage {
                             bot_id: bid.clone(),
                             text: txt.clone(),
+                            desired_runtime: desired_rt.clone(),
                         })
                     })
                     .w_full()
@@ -1208,17 +1222,33 @@ pub fn render_direct_chat(
         );
     }
 
-    // 4. Floating rounded pill composer with Quick-Actions popover & Quote preview
+    // 4. Floating rounded pill composer with Quick-Actions popover, Runtime selector & Quote preview
     let menu_open = quick_menu_open.get();
+    let rt_open = runtime_menu_open.get();
     let active_quote = reply_quote.get();
     let b_fresh = bridge.clone();
     let bid_fresh = bot.id.clone();
     let b_send_btn = bridge.clone();
     let bid_send_btn = bot.id.clone();
+    let rt_send_btn = effective_runtime.clone();
     let b_send_sub = bridge.clone();
     let bid_send_sub = bot.id.clone();
+    let rt_send_sub = effective_runtime.clone();
     let current_text = composer_text.get();
     let can_send = !current_text.trim().is_empty() && !snap.is_sending;
+
+    let runtime_summary = summarize_runtime(
+        snap.runtime_catalog.as_ref(),
+        effective_runtime.as_ref(),
+        locale,
+    );
+    let runtime_status = runtime_status_badge(
+        snap.active_bot_runtime_state.as_ref(),
+        locale,
+        theme,
+        pal.accent,
+        pal.soft_tint,
+    );
 
     let placeholder = match locale {
         BotSpaceLocale::En => format!("Message {}…", bot.name),
@@ -1355,6 +1385,132 @@ pub fn render_direct_chat(
         );
     }
 
+    if rt_open {
+        let b_set_rt = bridge.clone();
+        let bid_set_rt = bot.id.clone();
+        let b_ref_rt = bridge.clone();
+        let scope_key = format!("chat:{}", bot.id.as_str());
+
+        composer = composer.child(
+            view()
+                .w_full()
+                .max_w(px(760.0))
+                .mb(px(8.0))
+                .flex_row()
+                .justify_start()
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(520.0))
+                        .p(px(14.0))
+                        .rounded(px(16.0))
+                        .bg(theme.surface_elevated)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .shadow_lg()
+                        .gap(px(10.0))
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            svg(icons::cpu())
+                                                .size(px(14.0))
+                                                .text_color(pal.accent),
+                                        )
+                                        .child(
+                                            text(locale.tr(
+                                                "Agent, Provider & Runtime Options",
+                                                "Agent、模型供应商与运行选项",
+                                                "Agent、模型供應商與執行選項",
+                                            ))
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.fg),
+                                        ),
+                                )
+                                .child(icon_btn(
+                                    icons::x_mark(),
+                                    24.0,
+                                    13.0,
+                                    theme.fg_muted,
+                                    theme.surface_hover,
+                                    None,
+                                    move || runtime_menu_open.set(false),
+                                )),
+                        )
+                        .child(render_runtime_config_panel(
+                            snap.runtime_catalog.as_ref(),
+                            effective_runtime.as_ref(),
+                            &scope_key,
+                            RuntimePickerMode::Live,
+                            pal.accent,
+                            pal.soft_tint,
+                            locale,
+                            theme,
+                            runtime_picker,
+                            move |selection| {
+                                b_set_rt.send(BotSpaceCommand::SetBotRuntime {
+                                    bot_id: bid_set_rt.clone(),
+                                    selection,
+                                });
+                            },
+                            move || {
+                                b_ref_rt.send(BotSpaceCommand::RefreshRuntimeCatalog);
+                            },
+                        )),
+                ),
+        );
+    }
+
+    if let Some(err) = snap
+        .active_bot_runtime_state
+        .as_ref()
+        .and_then(|st| st.actionable_error.as_ref())
+    {
+        let mut msg = err.message.clone();
+        if let Some(detail) = err.detail.as_deref()
+            && !detail.trim().is_empty()
+        {
+            msg = format!("{msg} ({detail})");
+        }
+        composer = composer.child(
+            view()
+                .w_full()
+                .max_w(px(760.0))
+                .mb(px(6.0))
+                .px(px(12.0))
+                .py(px(7.0))
+                .rounded(px(12.0))
+                .bg(with_alpha(theme.danger, 0.08))
+                .border_1()
+                .border_color(with_alpha(theme.danger, 0.22))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    svg(icons::alert_triangle())
+                        .size(px(13.0))
+                        .text_color(theme.danger),
+                )
+                .child(
+                    text(msg)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(11.5))
+                        .text_color(theme.danger)
+                        .truncate(),
+                ),
+        );
+    }
+
     if let Some(q) = active_quote {
         composer = composer.child(render_quote_preview_bar(
             q,
@@ -1364,6 +1520,92 @@ pub fn render_direct_chat(
             theme,
             move || reply_quote.set(None),
         ));
+    }
+
+    // Compact runtime trigger bar right above the floating input pill
+    {
+        let mut rt_btn = button()
+            .on_press(move || {
+                let next = !runtime_menu_open.get();
+                if next {
+                    quick_menu_open.set(false);
+                }
+                runtime_menu_open.set(next);
+            })
+            .h(px(26.0))
+            .px(px(10.0))
+            .rounded_full()
+            .bg(if rt_open {
+                pal.soft_tint
+            } else {
+                theme.surface_subtle
+            })
+            .border_1()
+            .border_color(if rt_open {
+                pal.accent
+            } else {
+                theme.border_subtle
+            })
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .cursor_pointer()
+            .transition_all()
+            .duration(130.0)
+            .hover(move |s| s.bg(theme.surface_hover))
+            .active(|s| s.scale(0.97))
+            .child(svg(icons::cpu()).size(px(12.5)).text_color(if rt_open {
+                pal.accent
+            } else {
+                theme.fg_secondary
+            }))
+            .child(
+                text(runtime_summary.compact_label.clone())
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if rt_open { pal.accent } else { theme.fg })
+                    .truncate(),
+            );
+
+        if runtime_summary.has_selection {
+            rt_btn = rt_btn.child(
+                text(format!("· {}", runtime_summary.auth_source_label))
+                    .text_size(px(11.0))
+                    .text_color(theme.fg_muted)
+                    .truncate(),
+            );
+        }
+
+        rt_btn = rt_btn.child(
+            svg(icons::chevron_down())
+                .size(px(11.5))
+                .text_color(theme.fg_muted),
+        );
+
+        let mut rt_bar = view()
+            .w_full()
+            .max_w(px(760.0))
+            .mb(px(6.0))
+            .px(px(6.0))
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(rt_btn),
+            );
+
+        if let Some((status_txt, status_bg, status_fg)) = runtime_status {
+            rt_bar = rt_bar.child(badge_pill(status_txt, status_bg, status_fg));
+        }
+
+        composer = composer.child(rt_bar);
     }
 
     composer = composer.child(
@@ -1399,7 +1641,13 @@ pub fn render_direct_chat(
                 } else {
                     theme.surface_subtle
                 }),
-                move || quick_menu_open.set(!quick_menu_open.get()),
+                move || {
+                    let next = !quick_menu_open.get();
+                    if next {
+                        runtime_menu_open.set(false);
+                    }
+                    quick_menu_open.set(next);
+                },
             ))
             .child(
                 input()
@@ -1425,10 +1673,12 @@ pub fn render_direct_chat(
                             b_send_sub.send(BotSpaceCommand::SendDirectMessage {
                                 bot_id: bid_send_sub.clone(),
                                 text: full_text,
+                                desired_runtime: rt_send_sub.clone(),
                             });
                             composer_text.set(String::new());
                             reply_quote.set(None);
                             quick_menu_open.set(false);
+                            runtime_menu_open.set(false);
                         }
                     }),
             )
@@ -1443,10 +1693,12 @@ pub fn render_direct_chat(
                             b_send_btn.send(BotSpaceCommand::SendDirectMessage {
                                 bot_id: bid_send_btn.clone(),
                                 text: full_text,
+                                desired_runtime: rt_send_btn.clone(),
                             });
                             composer_text.set(String::new());
                             reply_quote.set(None);
                             quick_menu_open.set(false);
+                            runtime_menu_open.set(false);
                         }
                     })
                     .size(px(34.0))

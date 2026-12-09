@@ -6333,7 +6333,11 @@ impl crate::BotBackend for NativeBackend {
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
             request.bot_id = bot_id;
-            runtime.bots().update_bot(request).map_err(Into::into)
+            runtime
+                .bots()
+                .update_bot_async(request)
+                .await
+                .map_err(Into::into)
         })
     }
 
