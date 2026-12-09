@@ -927,12 +927,16 @@ mod tests {
             "TallBar capsule eyes should render as crisp tall vertical bars"
         );
         assert!(
+            eye_aspect_ratio("preset-orb") > 2.0,
+            "BoldPill orb eyes should render as tall vertical bars"
+        );
+        assert!(
             eye_aspect_ratio("preset-kitty") > 2.0,
             "BoldPill kitty eyes should render as bold tall vertical pills"
         );
         assert!(
-            eye_aspect_ratio("preset-orb") < 1.15,
-            "RoundDot orb eyes should render as plump round dots"
+            eye_aspect_ratio("preset-puppy") < 1.15,
+            "RoundDot puppy eyes should render as plump round dots"
         );
     }
 

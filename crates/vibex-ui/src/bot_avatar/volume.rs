@@ -205,10 +205,11 @@ pub fn eye_shape_for_silhouette_id(id: &str) -> EyeShape {
     match id {
         "preset-capsule" | "preset-sprout" | "preset-cube" | "preset-drop" | "preset-gem"
         | "mascot-robot" => EyeShape::TallBar,
-        "preset-kitty" | "preset-star" | "preset-ghost" | "preset-crown" | "mascot-cat"
-        | "mascot-fox" => EyeShape::BoldPill,
-        "preset-orb" | "preset-puppy" | "preset-heart" | "preset-clover" | "mascot-bear"
-        | "mascot-otter" => EyeShape::RoundDot,
+        "preset-orb" | "preset-kitty" | "preset-star" | "preset-ghost" | "preset-crown"
+        | "mascot-cat" | "mascot-fox" => EyeShape::BoldPill,
+        "preset-puppy" | "preset-heart" | "preset-clover" | "mascot-bear" | "mascot-otter" => {
+            EyeShape::RoundDot
+        }
         _ => EyeShape::SoftOval,
     }
 }
