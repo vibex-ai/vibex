@@ -13503,6 +13503,18 @@ pub struct VibexWorkbench {
     ui_surface_html_cache: BTreeMap<String, String>,
     ui_surface_measured_heights: BTreeMap<String, u32>,
     ui_surface_inline_loading: BTreeSet<String>,
+    /// HTML / MCP App UI surface IDs explicitly activated for inline headless
+    /// Chrome rendering (either freshly published live during this app run or
+    /// clicked by the user). Historical cards stay on their static PNG snapshot
+    /// until activated so launching Vibex never spawns Chrome unprompted.
+    ui_surface_inline_activated: BTreeSet<String>,
+    /// `"{surface_id}:{revision}"` keys already auto-activated once for live
+    /// surfaces published during this app run, so a surface reclaimed after
+    /// switching sessions does not silently re-spawn Chrome on later visits.
+    ui_surface_auto_activated: BTreeSet<String>,
+    /// Wall-clock timestamp when this workbench started, used to distinguish
+    /// freshly streamed HTML surfaces from historical ones.
+    app_started_at_ms: i64,
     composer_submission_locators: Vec<ComposerSubmissionLocator>,
     composer_submission_states: Vec<MessageSubmissionState>,
     submission_poll_task: Option<Task<()>>,
@@ -15713,6 +15725,19 @@ impl VibexWorkbench {
                         cx.notify();
                     }
                 }
+                CodeWorkbenchEvent::InlineUiSurfacesReclaimed(surface_ids) => {
+                    let mut changed = false;
+                    for surface_id in surface_ids {
+                        if this.ui_surface_inline_activated.remove(surface_id) {
+                            this.invalidate_ui_surface_turn_measurement(surface_id);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        this.rebuild_timeline_sizes();
+                    }
+                    cx.notify();
+                }
                 CodeWorkbenchEvent::InsertComposerReference { text, focus } => {
                     this.insert_composer_text_reference(text.clone(), *focus, window, cx);
                 }
@@ -15920,6 +15945,9 @@ impl VibexWorkbench {
             ui_surface_html_cache: BTreeMap::new(),
             ui_surface_measured_heights: BTreeMap::new(),
             ui_surface_inline_loading: BTreeSet::new(),
+            ui_surface_inline_activated: BTreeSet::new(),
+            ui_surface_auto_activated: BTreeSet::new(),
+            app_started_at_ms: vibex_core::unix_timestamp_ms(),
             composer_submission_locators: Vec::new(),
             composer_submission_states: Vec::new(),
             submission_poll_task: None,

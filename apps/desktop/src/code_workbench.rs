@@ -492,6 +492,10 @@ pub(crate) enum CodeWorkbenchEvent {
         surface_id: String,
         height_px: u32,
     },
+    /// Inline timeline HTML/MCP App browser surfaces whose backing headless tabs
+    /// were closed or evicted and should settle back to their resting snapshot
+    /// until explicitly activated again.
+    InlineUiSurfacesReclaimed(Vec<String>),
     /// Insert a file or code selection reference into the active Agent composer.
     InsertComposerReference {
         text: String,
@@ -502,6 +506,10 @@ pub(crate) enum CodeWorkbenchEvent {
 }
 
 const MAX_INLINE_UI_BROWSER_SURFACES: usize = 3;
+/// Grace period before off-screen inline HTML/MCP App browser tabs from a
+/// previously viewed session are closed so the idle headless Chrome process can
+/// be reaped once no tabs remain.
+const INLINE_UI_BROWSER_OFFSCREEN_RELEASE_DELAY: Duration = Duration::from_secs(10);
 const INLINE_UI_MIN_HEIGHT_PX: f64 = 240.0;
 const INLINE_UI_MAX_HEIGHT_PX: f64 = 960.0;
 const INLINE_UI_RESIZE_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -1898,6 +1906,9 @@ pub struct CodeWorkbench {
     inline_ui_browser_failed: BTreeSet<String>,
     /// Currently visible Agent session for inline UI browser activation/pausing.
     active_inline_ui_session_id: Option<vibex_core::VibexSessionId>,
+    /// Delayed cleanup task that closes off-screen inline UI browser tabs after
+    /// switching away from their owning session.
+    inline_ui_browser_release_task: Option<Task<()>>,
     /// TabOpened events deferred while an inline UI browser tab is being created.
     deferred_adopted_tabs: Vec<(
         BrowserSessionId,
@@ -2223,6 +2234,7 @@ impl CodeWorkbench {
             inline_ui_browser_pending: BTreeSet::new(),
             inline_ui_browser_failed: BTreeSet::new(),
             active_inline_ui_session_id: None,
+            inline_ui_browser_release_task: None,
             deferred_adopted_tabs: Vec::new(),
             inline_ui_browser_seq: 0,
             workspace: None,
@@ -7107,21 +7119,86 @@ impl CodeWorkbench {
         true
     }
 
-    /// Pauses all cached inline UI browser screencasts when switching sessions
-    /// while keeping their targets and last rendered frames warm. Only cards
-    /// actually rendered in the active timeline viewport resume their
-    /// screencast, avoiding background CPU/RAM work for off-screen cards.
+    /// Pauses cached inline UI browser screencasts when switching sessions and
+    /// schedules reclamation of off-screen tabs from other sessions after a
+    /// brief grace period so the idle headless Chrome process can exit.
     pub(crate) fn sync_inline_ui_surface_browsers_for_session(
         &mut self,
         session_id: &vibex_core::VibexSessionId,
         cx: &mut Context<Self>,
     ) {
         self.active_inline_ui_session_id = Some(session_id.clone());
+        self.inline_ui_browser_release_task = None;
+        let mut has_offscreen = false;
         for entry in self.inline_ui_browser_surfaces.values_mut() {
             entry
                 .surface
                 .update(cx, |surface, cx| surface.set_active(false, cx));
+            if entry.meta.session_id != *session_id {
+                has_offscreen = true;
+            }
         }
+        if has_offscreen {
+            self.schedule_offscreen_inline_ui_browser_reclaim(cx);
+        }
+    }
+
+    fn schedule_offscreen_inline_ui_browser_reclaim(&mut self, cx: &mut Context<Self>) {
+        self.inline_ui_browser_release_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(INLINE_UI_BROWSER_OFFSCREEN_RELEASE_DELAY)
+                .await;
+            let _ = this.update(cx, |workbench, cx| {
+                workbench.inline_ui_browser_release_task = None;
+                workbench.reclaim_offscreen_inline_ui_surface_browsers(cx);
+            });
+        }));
+    }
+
+    /// Closes inline UI browser tabs that belong to sessions other than the
+    /// currently visible session so their renderers and the idle Chrome tree
+    /// can be reclaimed.
+    pub(crate) fn reclaim_offscreen_inline_ui_surface_browsers(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let Some(active_session_id) = self.active_inline_ui_session_id.clone() else {
+            return 0;
+        };
+        let offscreen_keys = self
+            .inline_ui_browser_surfaces
+            .iter()
+            .filter(|(_, entry)| entry.meta.session_id != active_session_id)
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        if offscreen_keys.is_empty() {
+            return 0;
+        }
+        let mut reclaimed = Vec::with_capacity(offscreen_keys.len());
+        for key in offscreen_keys {
+            if let Some(entry) = self.inline_ui_browser_surfaces.remove(&key) {
+                entry.surface.update(cx, |surface, cx| {
+                    surface.set_active(false, cx);
+                    surface.retire_textures();
+                });
+                let transport = entry.transport;
+                let tab_id = entry.tab_id;
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = transport.close_tab(&tab_id).await;
+                    })
+                    .detach();
+                reclaimed.push(key);
+            }
+        }
+        if !reclaimed.is_empty() {
+            self.prune_local_previews();
+            cx.emit(CodeWorkbenchEvent::InlineUiSurfacesReclaimed(
+                reclaimed.clone(),
+            ));
+            cx.notify();
+        }
+        reclaimed.len()
     }
 
     pub(crate) fn ensure_inline_ui_surface_browser(
@@ -7230,7 +7307,11 @@ impl CodeWorkbench {
             let tab_id = tab.tab_id;
             let _ = this.update_in(cx, |workbench, window, cx| {
                 workbench.inline_ui_browser_pending.remove(&surface_id);
-                if workbench.workspace_generation != workspace_generation {
+                let should_activate = workbench
+                    .active_inline_ui_session_id
+                    .as_ref()
+                    .is_none_or(|active| active == &meta.session_id);
+                if workbench.workspace_generation != workspace_generation || !should_activate {
                     let close_transport = transport.clone();
                     let close_tab_id = tab_id.clone();
                     cx.background_executor()
@@ -7239,13 +7320,12 @@ impl CodeWorkbench {
                         })
                         .detach();
                     workbench.flush_deferred_adopted_tabs(window, cx);
+                    cx.emit(CodeWorkbenchEvent::InlineUiSurfacesReclaimed(vec![
+                        surface_id,
+                    ]));
                     return;
                 }
                 workbench.inline_ui_browser_failed.remove(&surface_id);
-                let should_activate = workbench
-                    .active_inline_ui_session_id
-                    .as_ref()
-                    .is_none_or(|active| active == &meta.session_id);
                 let entity = cx.new(|cx| BrowserSurface::new(tab_string.clone(), window, cx));
                 let search_template = workbench
                     .browser_preferences
@@ -7280,6 +7360,7 @@ impl CodeWorkbench {
                         resize_debounce_task: None,
                     },
                 );
+                let mut evicted_ids = Vec::new();
                 while workbench.inline_ui_browser_surfaces.len() > MAX_INLINE_UI_BROWSER_SURFACES {
                     let evict_key = workbench
                         .inline_ui_browser_surfaces
@@ -7302,7 +7383,11 @@ impl CodeWorkbench {
                                 let _ = close_transport.close_tab(&close_tab_id).await;
                             })
                             .detach();
+                        evicted_ids.push(evict_key);
                     }
+                }
+                if !evicted_ids.is_empty() {
+                    cx.emit(CodeWorkbenchEvent::InlineUiSurfacesReclaimed(evicted_ids));
                 }
                 workbench.prune_local_previews();
                 workbench.flush_deferred_adopted_tabs(window, cx);
@@ -7324,14 +7409,19 @@ impl CodeWorkbench {
     }
 
     pub(crate) fn clear_inline_ui_surface_browsers(&mut self, cx: &mut Context<Self>) {
+        self.inline_ui_browser_release_task = None;
+        let mut reclaimed: Vec<String> = self.inline_ui_browser_pending.iter().cloned().collect();
         self.inline_ui_browser_pending.clear();
         self.inline_ui_browser_failed.clear();
         self.deferred_adopted_tabs.clear();
         if self.inline_ui_browser_surfaces.is_empty() {
+            if !reclaimed.is_empty() {
+                cx.emit(CodeWorkbenchEvent::InlineUiSurfacesReclaimed(reclaimed));
+            }
             return;
         }
         let entries = std::mem::take(&mut self.inline_ui_browser_surfaces);
-        for (_, entry) in entries {
+        for (surface_id, entry) in entries {
             entry.surface.update(cx, |surface, cx| {
                 surface.set_active(false, cx);
                 surface.retire_textures();
@@ -7343,8 +7433,12 @@ impl CodeWorkbench {
                     let _ = transport.close_tab(&tab_id).await;
                 })
                 .detach();
+            reclaimed.push(surface_id);
         }
         self.prune_local_previews();
+        if !reclaimed.is_empty() {
+            cx.emit(CodeWorkbenchEvent::InlineUiSurfacesReclaimed(reclaimed));
+        }
     }
 
     fn ui_surface_meta_for_browser_tab(&self, target_tab_id: &str) -> Option<UiSurfacePreviewMeta> {

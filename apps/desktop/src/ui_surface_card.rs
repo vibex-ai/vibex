@@ -51,6 +51,17 @@ pub(super) enum UiSurfaceSnapshotEntry {
     Failed,
 }
 
+pub(super) fn should_auto_activate_inline_ui_surface(
+    latest_timestamp_ms: Option<i64>,
+    app_started_at_ms: i64,
+    inline_browser_capable: bool,
+    already_auto_activated: bool,
+) -> bool {
+    inline_browser_capable
+        && !already_auto_activated
+        && latest_timestamp_ms.is_some_and(|ts| ts >= app_started_at_ms)
+}
+
 impl VibexWorkbench {
     pub(super) fn ui_surface_input_key(surface_id: &str, state_key: &str) -> String {
         format!("{surface_id}:{state_key}")
@@ -77,6 +88,15 @@ impl VibexWorkbench {
                 latest_sequence: item.sequence,
             })
         })
+    }
+
+    fn ui_surface_latest_timestamp_ms(&self, resolved: &ResolvedUiSurface) -> Option<i64> {
+        self.active_timeline()
+            .items
+            .iter()
+            .rev()
+            .find(|item| item.sequence == resolved.latest_sequence)
+            .map(|item| item.timestamp_ms)
     }
 
     pub(super) fn inline_html_canvas_height(&self, surface: &UiSurfacePayload) -> f32 {
@@ -112,7 +132,27 @@ impl VibexWorkbench {
             return 44.0;
         }
         if matches!(surface.mode, UiSurfaceMode::Html | UiSurfaceMode::McpApp) {
-            return self.inline_html_canvas_height(surface) + 108.0;
+            let surface_id = surface.surface_id.as_str();
+            let auto_key = format!("{surface_id}:{}", surface.revision);
+            let latest_ts = resolved
+                .as_ref()
+                .and_then(|entry| self.ui_surface_latest_timestamp_ms(entry));
+            let will_show_inline = self.ui_surface_inline_activated.contains(surface_id)
+                || should_auto_activate_inline_ui_surface(
+                    latest_ts,
+                    self.app_started_at_ms,
+                    true,
+                    self.ui_surface_auto_activated.contains(&auto_key),
+                );
+            if will_show_inline {
+                return self.inline_html_canvas_height(surface) + 108.0;
+            }
+            let has_snapshot = surface
+                .html_meta
+                .as_ref()
+                .and_then(|meta| meta.snapshot_artifact_id.as_ref())
+                .is_some();
+            return if has_snapshot { 368.0 } else { 160.0 };
         }
         let node_count = surface
             .spec
@@ -1152,26 +1192,63 @@ impl VibexWorkbench {
         .detach();
     }
 
+    fn activate_inline_ui_surface(
+        &mut self,
+        surface: UiSurfacePayload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let surface_id = surface.surface_id.to_string();
+        let inserted = self.ui_surface_inline_activated.insert(surface_id.clone());
+        self.ensure_inline_ui_surface_loaded(&surface, window, cx);
+        if inserted {
+            self.invalidate_ui_surface_turn_measurement(&surface_id);
+        }
+        cx.notify();
+    }
+
     fn render_html_ui_surface_card(
         &mut self,
         row: &TimelineRow,
         surface: UiSurfacePayload,
+        latest_timestamp_ms: Option<i64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.ensure_inline_ui_surface_loaded(&surface, window, cx);
-
         let surface_id = surface.surface_id.to_string();
-        let inline_browser = self
-            .code_workbench
-            .read(cx)
-            .inline_ui_surface_browser(&surface_id);
         let inline_browser_capable = self
             .code_workbench
             .read(cx)
             .can_host_inline_ui_surface_browser(&surface_id);
+        let auto_key = format!("{surface_id}:{}", surface.revision);
+        if should_auto_activate_inline_ui_surface(
+            latest_timestamp_ms,
+            self.app_started_at_ms,
+            inline_browser_capable,
+            self.ui_surface_auto_activated.contains(&auto_key),
+        ) {
+            self.ui_surface_auto_activated.insert(auto_key);
+            self.ui_surface_inline_activated.insert(surface_id.clone());
+        }
+
+        let already_hosted = self
+            .code_workbench
+            .read(cx)
+            .inline_ui_surface_browser(&surface_id)
+            .is_some();
+        let inline_activated =
+            already_hosted || self.ui_surface_inline_activated.contains(&surface_id);
+        if inline_activated && inline_browser_capable {
+            self.ensure_inline_ui_surface_loaded(&surface, window, cx);
+        }
+
+        let inline_browser = self
+            .code_workbench
+            .read(cx)
+            .inline_ui_surface_browser(&surface_id);
         let has_inline_browser = inline_browser.is_some();
-        let expect_inline_canvas = has_inline_browser || inline_browser_capable;
+        let expect_inline_canvas =
+            has_inline_browser || (inline_activated && inline_browser_capable);
         if !expect_inline_canvas {
             self.ensure_ui_surface_snapshot_loaded(&surface, cx);
         }
@@ -1203,6 +1280,7 @@ impl VibexWorkbench {
             cx.theme().info
         };
 
+        let activate_surface = surface.clone();
         let preview_surface = surface.clone();
         let thumb_surface = surface.clone();
         let pin_surface = surface.clone();
@@ -1211,6 +1289,7 @@ impl VibexWorkbench {
         let export_png_surface = surface.clone();
         let external_surface = surface.clone();
         let is_pinned = surface.pinned;
+        let show_activate_button = !expect_inline_canvas && inline_browser_capable;
 
         let summary_excerpt: String = surface
             .fallback_markdown
@@ -1222,10 +1301,11 @@ impl VibexWorkbench {
             .join("\n");
 
         let preview_button = {
+            let side_preview_mode = expect_inline_canvas || show_activate_button;
             let button = Button::new(format!("ui-html-open-preview:{surface_id}"))
                 .xsmall()
                 .icon(IconName::ExternalLink)
-                .label(if expect_inline_canvas {
+                .label(if side_preview_mode {
                     locale::text("Side Preview", "右侧预览", "右側預覽")
                 } else {
                     locale::text("Open in Preview", "在预览中打开", "在預覽中開啟")
@@ -1233,7 +1313,7 @@ impl VibexWorkbench {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_ui_surface_in_preview(preview_surface.clone(), window, cx);
                 }));
-            if expect_inline_canvas {
+            if side_preview_mode {
                 button.ghost()
             } else {
                 button.primary()
@@ -1326,6 +1406,27 @@ impl VibexWorkbench {
                                 this.quote_ui_surface(&quote_surface, window, cx);
                             })),
                     )
+                    .when(show_activate_button, |this| {
+                        this.child(
+                            Button::new(format!("ui-html-activate-inline:{surface_id}"))
+                                .xsmall()
+                                .primary()
+                                .icon(IconName::Play)
+                                .label(locale::text("Interactive", "加载交互", "載入互動"))
+                                .tooltip(locale::text(
+                                    "Load interactive live canvas",
+                                    "加载可交互实时画布",
+                                    "載入可互動即時畫布",
+                                ))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.activate_inline_ui_surface(
+                                        activate_surface.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    })
                     .child(preview_button),
             );
 
@@ -1343,7 +1444,7 @@ impl VibexWorkbench {
                     .child(browser)
                     .into_any_element(),
             )
-        } else if inline_browser_capable {
+        } else if expect_inline_canvas {
             Some(
                 v_flex()
                     .id(format!("ui-html-live-canvas-loading:{surface_id}"))
@@ -1379,7 +1480,11 @@ impl VibexWorkbench {
                         .bg(cx.theme().background)
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_ui_surface_in_preview(thumb_surface.clone(), window, cx);
+                            if inline_browser_capable {
+                                this.activate_inline_ui_surface(thumb_surface.clone(), window, cx);
+                            } else {
+                                this.open_ui_surface_in_preview(thumb_surface.clone(), window, cx);
+                            }
                         }))
                         .child(
                             img(image)
@@ -1401,9 +1506,9 @@ impl VibexWorkbench {
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(locale::text(
-                            "Loading live canvas…",
-                            "正在加载交互画布…",
-                            "正在載入互動畫布…",
+                            "Loading preview…",
+                            "正在加载预览…",
+                            "正在載入預覽…",
                         ))
                         .into_any_element(),
                 ),
@@ -1517,7 +1622,8 @@ impl VibexWorkbench {
         };
         let surface = resolved.payload.clone();
         if matches!(surface.mode, UiSurfaceMode::Html | UiSurfaceMode::McpApp) {
-            return self.render_html_ui_surface_card(row, surface, window, cx);
+            let latest_timestamp_ms = self.ui_surface_latest_timestamp_ms(&resolved);
+            return self.render_html_ui_surface_card(row, surface, latest_timestamp_ms, window, cx);
         }
         let surface_id = surface.surface_id.to_string();
         let is_waiting = resolved.is_waiting();
@@ -4090,6 +4196,54 @@ mod tests {
         assert!(matches!(
             normalize_legacy_sandbox_html(modern),
             std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn historical_html_surfaces_do_not_auto_activate_inline_browser() {
+        let app_started_at = 1_700_000_000_000;
+        assert!(!should_auto_activate_inline_ui_surface(
+            Some(app_started_at - 1),
+            app_started_at,
+            true,
+            false,
+        ));
+        assert!(!should_auto_activate_inline_ui_surface(
+            None,
+            app_started_at,
+            true,
+            false,
+        ));
+    }
+
+    #[test]
+    fn live_html_surfaces_auto_activate_once_when_capable() {
+        let app_started_at = 1_700_000_000_000;
+        assert!(should_auto_activate_inline_ui_surface(
+            Some(app_started_at),
+            app_started_at,
+            true,
+            false,
+        ));
+        assert!(should_auto_activate_inline_ui_surface(
+            Some(app_started_at + 5_000),
+            app_started_at,
+            true,
+            false,
+        ));
+        // Once auto-activated (and potentially reclaimed later), do not silently respawn Chrome.
+        assert!(!should_auto_activate_inline_ui_surface(
+            Some(app_started_at + 5_000),
+            app_started_at,
+            true,
+            true,
+        ));
+        // Non-capable host never auto-activates.
+        assert!(!should_auto_activate_inline_ui_surface(
+            Some(app_started_at + 5_000),
+            app_started_at,
+            false,
+            false,
         ));
     }
 }

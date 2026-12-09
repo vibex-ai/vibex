@@ -53,10 +53,10 @@ use crate::process::{BrowserLaunchConfig, BrowserProcess};
 use crate::recording::BrowserRecorder;
 use crate::tools::{self, BrowserToolDefinition};
 
-/// How long an idle browser with no sessions survives before it is closed.
-pub const BROWSER_IDLE_TIMEOUT_MS: i64 = 120_000;
+/// How long an idle browser with no open tabs survives before it is closed.
+pub const BROWSER_IDLE_TIMEOUT_MS: i64 = 30_000;
 /// How often the idle reaper checks.
-pub const BROWSER_IDLE_SWEEP: Duration = Duration::from_secs(30);
+pub const BROWSER_IDLE_SWEEP: Duration = Duration::from_secs(10);
 /// Default viewport when the panel has not reported its size yet.
 pub const DEFAULT_VIEWPORT_WIDTH: u32 = 1280;
 pub const DEFAULT_VIEWPORT_HEIGHT: u32 = 800;
