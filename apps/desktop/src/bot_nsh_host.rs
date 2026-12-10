@@ -1190,8 +1190,9 @@ impl VibexWorkbench {
                 title,
                 member_bot_ids,
                 lead_bot_id,
+                reply_mode,
             } => {
-                self.create_bot_room_from_nsh(title, member_bot_ids, lead_bot_id, cx);
+                self.create_bot_room_from_nsh(title, member_bot_ids, lead_bot_id, reply_mode, cx);
             }
             BotSpaceCommand::UpdateRoom {
                 room_id,
@@ -2361,6 +2362,7 @@ impl VibexWorkbench {
         raw_title: String,
         member_bot_ids: Vec<BotId>,
         lead_bot_id: Option<BotId>,
+        reply_mode: Option<vibex_core::BotRoomReplyMode>,
         cx: &mut Context<Self>,
     ) {
         if member_bot_ids.is_empty() {
@@ -2405,7 +2407,7 @@ impl VibexWorkbench {
             member_bot_ids,
             lead_bot_id: lead,
             group_id: None,
-            reply_mode: None,
+            reply_mode,
         };
         self.bot_shell.action_error = None;
         cx.notify();

@@ -770,6 +770,7 @@ pub enum BotSpaceCommand {
         title: String,
         member_bot_ids: Vec<BotId>,
         lead_bot_id: Option<BotId>,
+        reply_mode: Option<BotRoomReplyMode>,
     },
     UpdateRoom {
         room_id: String,
@@ -788,12 +789,22 @@ pub enum BotSpaceCommand {
     ClearNotice,
 }
 
+/// Identifies which embedded Bot Space root should dismiss transient overlays
+/// (such as floating context menus or filter popovers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayDismissScope {
+    Sidebar,
+    Main,
+    All,
+}
+
 /// Shared handle placed into `nsh_engine::EngineContext` so [`crate::BotSidebarRoot`]
 /// and [`crate::BotMainRoot`] can both stream live snapshots from the GPUI host
 /// and dispatch typed commands back.
 pub struct BotSpaceBridge {
     latest: Mutex<BotSpaceSnapshot>,
     snapshot_subs: Mutex<Vec<UnboundedSender<BotSpaceSnapshot>>>,
+    dismiss_subs: Mutex<Vec<UnboundedSender<OverlayDismissScope>>>,
     command_tx: UnboundedSender<BotSpaceCommand>,
     animations_paused: AtomicBool,
     reduced_motion: AtomicBool,
@@ -807,6 +818,7 @@ impl BotSpaceBridge {
         let bridge = Arc::new(Self {
             latest: Mutex::new(initial),
             snapshot_subs: Mutex::new(Vec::new()),
+            dismiss_subs: Mutex::new(Vec::new()),
             command_tx,
             animations_paused: AtomicBool::new(false),
             reduced_motion: AtomicBool::new(initial_reduced_motion),
@@ -856,6 +868,22 @@ impl BotSpaceBridge {
     pub fn subscribe_snapshots(&self) -> UnboundedReceiver<BotSpaceSnapshot> {
         let (tx, rx) = mpsc::unbounded();
         if let Ok(mut subs) = self.snapshot_subs.lock() {
+            subs.push(tx);
+        }
+        rx
+    }
+
+    /// Notifies sibling NSH root views to close open context menus or popovers.
+    pub fn dismiss_overlays(&self, scope: OverlayDismissScope) {
+        if let Ok(mut subs) = self.dismiss_subs.lock() {
+            subs.retain(|tx| tx.unbounded_send(scope).is_ok());
+        }
+    }
+
+    /// Subscribes an NSH root view to cross-root overlay dismissal notifications.
+    pub fn subscribe_dismiss_overlays(&self) -> UnboundedReceiver<OverlayDismissScope> {
+        let (tx, rx) = mpsc::unbounded();
+        if let Ok(mut subs) = self.dismiss_subs.lock() {
             subs.push(tx);
         }
         rx

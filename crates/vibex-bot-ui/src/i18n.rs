@@ -3049,6 +3049,216 @@ const ROWS: &[TranslationRow] = &[
         "Somente @menções · use @Nome para chamar",
         "Только @упоминания · напишите @Имя для ответа"
     ),
+    row!(
+        "Reply",
+        "返信",
+        "답장",
+        "Antworten",
+        "Répondre",
+        "Responder",
+        "Responder",
+        "Ответить"
+    ),
+    row!(
+        "Copy selection",
+        "選択部分をコピー",
+        "선택 영역 복사",
+        "Auswahl kopieren",
+        "Copier la sélection",
+        "Copiar selección",
+        "Copiar seleção",
+        "Копировать выделенное"
+    ),
+    row!(
+        "Copy message",
+        "メッセージ全文をコピー",
+        "메시지 전체 복사",
+        "Nachricht kopieren",
+        "Copier le message",
+        "Copiar mensaje",
+        "Copiar mensagem",
+        "Копировать сообщение"
+    ),
+    row!(
+        "Select all",
+        "すべて選択",
+        "모두 선택",
+        "Alles auswählen",
+        "Tout sélectionner",
+        "Seleccionar todo",
+        "Selecionar tudo",
+        "Выделить всё"
+    ),
+    row!(
+        "Pick Bots to collaborate in one shared thread",
+        "同じスレッドで協力する Bot を選択してください",
+        "함께 협업할 Bot을 선택하세요",
+        "Wähle Bots für einen gemeinsamen Thread aus",
+        "Choisissez les Bots pour collaborer dans un fil commun",
+        "Elige Bots para colaborar en un hilo compartido",
+        "Escolha Bots para colaborar em uma conversa compartilhada",
+        "Выберите Bot для совместной работы в одном чате"
+    ),
+    row!(
+        "1 Bot selected · Add more or create right away",
+        "1 体の Bot を選択中 · 追加またはこのまま作成できます",
+        "Bot 1개 선택됨 · 더 추가하거나 바로 만들 수 있습니다",
+        "1 Bot ausgewählt · Weitere hinzufügen oder direkt erstellen",
+        "1 Bot sélectionné · Ajoutez-en d'autres ou créez dès maintenant",
+        "1 Bot seleccionado · Añade más o créalo ahora",
+        "1 Bot selecionado · Adicione mais ou crie agora",
+        "Выбран 1 Bot · Добавьте ещё или создайте сразу"
+    ),
+    row!(
+        "{count} Bots selected · First selected leads by default",
+        "{count} 体の Bot を選択中 · 最初に選んだ Bot がデフォルトで返信します",
+        "Bot {count}개 선택됨 · 첫 번째 Bot이 기본 응답을 맡습니다",
+        "{count} Bots ausgewählt · Der erste antwortet standardmäßig",
+        "{count} Bots sélectionnés · Le premier répond par défaut",
+        "{count} Bots seleccionados · El primero responde por defecto",
+        "{count} Bots selecionados · O primeiro responde por padrão",
+        "Выбрано Bot: {count} · Первый отвечает по умолчанию"
+    ),
+    row!(
+        "Group name (optional)",
+        "グループ名（任意）",
+        "그룹 이름 (선택)",
+        "Gruppenname (optional)",
+        "Nom du groupe (facultatif)",
+        "Nombre del grupo (opcional)",
+        "Nome do grupo (opcional)",
+        "Название группы (необязательно)"
+    ),
+    row!(
+        "All Bots",
+        "全 Bot が返信",
+        "모든 Bot",
+        "Alle Bots",
+        "Tous les Bots",
+        "Todos los Bots",
+        "Todos os Bots",
+        "Все Bot"
+    ),
+    row!(
+        "@Mentions only",
+        "@メンション時のみ",
+        "@멘션 시에만",
+        "Nur bei @Erwähnung",
+        "@Mentions uniquement",
+        "Solo @menciones",
+        "Somente @menções",
+        "Только @упоминания"
+    ),
+    row!(
+        "Default Bot replies unless you @mention another Bot.",
+        "別の Bot を @メンションしない限り、デフォルトの Bot が返信します。",
+        "다른 Bot을 @멘션하지 않으면 기본 Bot이 응답합니다.",
+        "Der Standard-Bot antwortet, sofern du keinen anderen Bot @erwähnst.",
+        "Le Bot principal répond sauf si vous @mentionnez un autre Bot.",
+        "El Bot principal responde salvo que @menciones a otro Bot.",
+        "O Bot principal responde, a menos que você @mencione outro Bot.",
+        "По умолчанию отвечает ведущий Bot, если не @упомянут другой."
+    ),
+    row!(
+        "All selected Bots reply together on every message.",
+        "メッセージごとに選択したすべての Bot が一斉に返信します。",
+        "모든 메시지에 선택된 모든 Bot이 함께 응답합니다.",
+        "Alle ausgewählten Bots antworten gemeinsam auf jede Nachricht.",
+        "Tous les Bots sélectionnés répondent ensemble à chaque message.",
+        "Todos los Bots seleccionados responden juntos a cada mensaje.",
+        "Todos os Bots selecionados respondem juntos a cada mensagem.",
+        "На каждое сообщение отвечают все выбранные Bot."
+    ),
+    row!(
+        "Bots stay quiet until explicitly @mentioned.",
+        "明示的に @メンションされるまで Bot は静かに待機します。",
+        "명시적으로 @멘션될 때까지 Bot은 조용히 대기합니다.",
+        "Bots bleiben still, bis sie ausdrücklich @erwähnt werden.",
+        "Les Bots restent silencieux jusqu'à être explicitement @mentionnés.",
+        "Los Bots permanecen en silencio hasta ser @mencionados explícitamente.",
+        "Os Bots ficam em silêncio até serem @mencionados explicitamente.",
+        "Bot молчат, пока их явно не @упомянут."
+    ),
+    row!(
+        "No matching Bots",
+        "一致する Bot がありません",
+        "일치하는 Bot이 없습니다",
+        "Keine passenden Bots",
+        "Aucun Bot correspondant",
+        "No hay Bots coincidentes",
+        "Nenhum Bot correspondente",
+        "Подходящих Bot не найдено"
+    ),
+    row!(
+        "Create Group ({count})",
+        "グループを作成 ({count})",
+        "그룹 만들기 ({count})",
+        "Gruppe erstellen ({count})",
+        "Créer le groupe ({count})",
+        "Crear grupo ({count})",
+        "Criar grupo ({count})",
+        "Создать группу ({count})"
+    ),
+    row!(
+        "Bot name…",
+        "Bot 名…",
+        "Bot 이름…",
+        "Bot-Name…",
+        "Nom du Bot…",
+        "Nombre del Bot…",
+        "Nome do Bot…",
+        "Имя Bot…"
+    ),
+    row!(
+        "Group name…",
+        "グループ名…",
+        "그룹 이름…",
+        "Gruppenname…",
+        "Nom du groupe…",
+        "Nombre del grupo…",
+        "Nome do grupo…",
+        "Название группы…"
+    ),
+    row!(
+        "Rename Bot",
+        "Bot 名を変更",
+        "Bot 이름 변경",
+        "Bot umbenennen",
+        "Renommer le Bot",
+        "Renombrar Bot",
+        "Renomear Bot",
+        "Переименовать Bot"
+    ),
+    row!(
+        "Rename Group",
+        "グループ名を変更",
+        "그룹 이름 변경",
+        "Gruppe umbenennen",
+        "Renommer le groupe",
+        "Renombrar grupo",
+        "Renomear grupo",
+        "Переименовать группу"
+    ),
+    row!(
+        "Create group",
+        "グループを作成",
+        "그룹 만들기",
+        "Gruppe erstellen",
+        "Créer un groupe",
+        "Crear grupo",
+        "Criar grupo",
+        "Создать группу"
+    ),
+    row!(
+        "New group chat",
+        "新しいグループチャット",
+        "새 그룹 채팅",
+        "Neuer Gruppenchat",
+        "Nouveau groupe de discussion",
+        "Nuevo chat grupal",
+        "Novo chat em grupo",
+        "Новый групповой чат"
+    ),
 ];
 
 pub fn lookup(locale: BotSpaceLocale, en: &str) -> Option<&'static str> {

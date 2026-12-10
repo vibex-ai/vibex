@@ -7,13 +7,15 @@ use std::{
 
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
-use vibex_core::{BotAvatar, BotExpressionState, BotId, BotRoomRecord, BotStatusSnapshot};
+use vibex_core::{
+    BotAvatar, BotExecutionPolicy, BotExpressionState, BotId, BotRoomRecord, BotStatusSnapshot,
+};
 
 use crate::{
     avatar::{AvatarLiveClock, bot_avatar_live_passive, bot_group_avatar},
     bridge::{
         BotSidebarGroup, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
-        BotSpaceViewTarget,
+        BotSpaceViewTarget, OverlayDismissScope,
     },
     controls::{format_time_hm, icon_btn, pill_button},
     icons,
@@ -53,6 +55,7 @@ pub enum SidebarContextTarget {
     Bot(BotId),
     Room(String),
     Group(String),
+    BlankArea,
 }
 
 /// Floating context menu placement and confirmation state.
@@ -65,7 +68,7 @@ pub struct SidebarContextMenuState {
 }
 
 /// Persistent UI state owned by [`crate::BotSidebarRoot`] so search, filters,
-/// sorting, drag-and-drop, context menus, multi-select, and inline group
+/// sorting, drag-and-drop, context menus, multi-select, and inline
 /// create/rename inputs stay intact across snapshot updates.
 #[derive(Clone, Copy)]
 pub struct BotSidebarSignals {
@@ -78,6 +81,10 @@ pub struct BotSidebarSignals {
     pub new_group_draft: Signal<String>,
     pub renaming_group_id: Signal<Option<String>>,
     pub renaming_group_draft: Signal<String>,
+    pub renaming_bot_id: Signal<Option<BotId>>,
+    pub renaming_bot_draft: Signal<String>,
+    pub renaming_room_id: Signal<Option<String>>,
+    pub renaming_room_draft: Signal<String>,
     pub multi_select_mode: Signal<bool>,
     pub selected_bot_ids: Signal<Vec<BotId>>,
     pub selection_anchor: Signal<Option<BotId>>,
@@ -109,6 +116,10 @@ impl BotSidebarSignals {
             new_group_draft: signal(String::new()),
             renaming_group_id: signal(None),
             renaming_group_draft: signal(String::new()),
+            renaming_bot_id: signal(None),
+            renaming_bot_draft: signal(String::new()),
+            renaming_room_id: signal(None),
+            renaming_room_draft: signal(String::new()),
             multi_select_mode: signal(false),
             selected_bot_ids: signal(Vec::new()),
             selection_anchor: signal(None),
@@ -124,12 +135,24 @@ impl BotSidebarSignals {
         }
     }
 
-    fn close_menus(&self) {
+    pub(crate) fn close_menus(&self) {
         if self.filter_menu_open.get_untracked() {
             self.filter_menu_open.set(false);
         }
         if self.context_menu.get_untracked().is_some() {
             self.context_menu.set(None);
+        }
+    }
+
+    fn clear_renames(&self) {
+        if self.renaming_group_id.get_untracked().is_some() {
+            self.renaming_group_id.set(None);
+        }
+        if self.renaming_bot_id.get_untracked().is_some() {
+            self.renaming_bot_id.set(None);
+        }
+        if self.renaming_room_id.get_untracked().is_some() {
+            self.renaming_room_id.set(None);
         }
     }
 
@@ -527,12 +550,16 @@ fn render_favorite_tile(
         );
     }
 
+    let b_ctx = bridge.clone();
+    let ctx_target_bg = ctx_target.clone();
+    let ctx_target_border = ctx_target.clone();
     let mut tile = view()
         .on_press(move |_ev: &PressEvent| {
             signals.close_menus();
             bridge.send(cmd.clone());
         })
         .on_context_menu(move |ev: &ContextMenuEvent| {
+            b_ctx.dismiss_overlays(OverlayDismissScope::Main);
             signals.filter_menu_open.set(false);
             signals.context_menu.set(Some(SidebarContextMenuState {
                 target: ctx_target.clone(),
@@ -544,6 +571,29 @@ fn render_favorite_tile(
         .px(px(if single_hero { 18.0 } else { 6.0 }))
         .py(px(if single_hero { 10.0 } else { 7.0 }))
         .rounded(px(16.0))
+        .border_1()
+        .border_color(move || {
+            let is_ctx = signals.context_menu.with(|m| {
+                matches!(m, Some(SidebarContextMenuState { target, .. }) if *target == ctx_target_border)
+            });
+            if is_ctx {
+                with_alpha(theme.fg, 0.16)
+            } else {
+                rgba(0x00000000).into()
+            }
+        })
+        .bg(move || {
+            let is_ctx = signals.context_menu.with(|m| {
+                matches!(m, Some(SidebarContextMenuState { target, .. }) if *target == ctx_target_bg)
+            });
+            if is_selected {
+                soft_tint
+            } else if is_ctx {
+                theme.surface_hover
+            } else {
+                rgba(0x00000000).into()
+            }
+        })
         .items_center()
         .gap(px(4.0))
         .cursor_pointer()
@@ -555,10 +605,6 @@ fn render_favorite_tile(
 
     if !single_hero {
         tile = tile.w(px(80.0)).min_w(px(0.0));
-    }
-
-    if is_selected {
-        tile = tile.bg(soft_tint);
     }
 
     tile = tile.child(avatar_frame).child(
@@ -599,6 +645,118 @@ fn render_bot_row(
     signals: BotSidebarSignals,
     avatar_clock: AvatarLiveClock,
 ) -> impl IntoElement {
+    let is_renaming = signals.renaming_bot_id.get().as_ref() == Some(&s.bot.id);
+    if is_renaming {
+        let draft = signals.renaming_bot_draft.get();
+        let bid_submit = s.bot.id.clone();
+        let bid_save = s.bot.id.clone();
+        let desc_submit = s.bot.description.clone();
+        let desc_save = s.bot.description.clone();
+        let tile_color = s.bot.avatar.tile_color;
+        let reply_style = s.bot.reply_style;
+        let autonomy_preset = s.bot.autonomy_preset;
+        let delegate_code_work =
+            matches!(s.bot.execution_policy, BotExecutionPolicy::DelegateCodeWork);
+        let b_submit = bridge.clone();
+        let b_save = bridge;
+
+        return view()
+            .w_full()
+            .px(px(9.0))
+            .py(px(7.0))
+            .rounded(px(12.0))
+            .bg(theme.surface_card)
+            .border_1()
+            .border_color(theme.primary)
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(bot_avatar_live_passive(
+                s.bot.id.as_str(),
+                &s.bot.avatar,
+                s.expression,
+                32.0,
+                theme.dark,
+                false,
+                avatar_clock,
+            ))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(7.0))
+                    .bg(theme.surface_subtle)
+                    .justify_center()
+                    .child(
+                        input()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .value(draft)
+                            .placeholder(locale.tr("Bot name…", "Bot 名称…", "Bot 名稱…"))
+                            .placeholder_color(theme.fg_muted)
+                            .caret_color(theme.primary)
+                            .text_size(px(12.5))
+                            .text_color(theme.fg)
+                            .on_change(move |v: &str| signals.renaming_bot_draft.set(v.to_string()))
+                            .on_submit(move |v: &str| {
+                                let name = v.trim().to_string();
+                                if !name.is_empty() {
+                                    b_submit.send(BotSpaceCommand::UpdateBotProfile {
+                                        bot_id: bid_submit.clone(),
+                                        name,
+                                        description: desc_submit.clone(),
+                                        custom_silhouette: None,
+                                        tile_color,
+                                        reply_style,
+                                        autonomy_preset,
+                                        delegate_code_work,
+                                    });
+                                }
+                                signals.renaming_bot_id.set(None);
+                            }),
+                    ),
+            )
+            .child(icon_btn(
+                icons::check(),
+                24.0,
+                12.0,
+                theme.primary,
+                theme.surface_hover,
+                None,
+                move || {
+                    let name = signals
+                        .renaming_bot_draft
+                        .get_untracked()
+                        .trim()
+                        .to_string();
+                    if !name.is_empty() {
+                        b_save.send(BotSpaceCommand::UpdateBotProfile {
+                            bot_id: bid_save.clone(),
+                            name,
+                            description: desc_save.clone(),
+                            custom_silhouette: None,
+                            tile_color,
+                            reply_style,
+                            autonomy_preset,
+                            delegate_code_work,
+                        });
+                    }
+                    signals.renaming_bot_id.set(None);
+                },
+            ))
+            .child(icon_btn(
+                icons::x_mark(),
+                24.0,
+                12.0,
+                theme.fg_muted,
+                theme.surface_hover,
+                None,
+                move || signals.renaming_bot_id.set(None),
+            ));
+    }
+
     let is_active_chat = matches!(&snap.target, BotSpaceViewTarget::Bot(id) if id == &s.bot.id);
     let is_multi_checked = selected_set.contains(&s.bot.id);
     let is_highlighted = if multi_select_active {
@@ -695,6 +853,9 @@ fn render_bot_row(
     let bot_id_press = s.bot.id.clone();
     let bot_id_down = s.bot.id.clone();
     let bot_id_ctx = s.bot.id.clone();
+    let bot_id_ctx_bg = s.bot.id.clone();
+    let bot_id_ctx_border = s.bot.id.clone();
+    let b_ctx = bridge.clone();
     let bot_name_drag = s.bot.name.clone();
     let active_target_bot_id = match &snap.target {
         BotSpaceViewTarget::Bot(id) => Some(id.clone()),
@@ -769,6 +930,7 @@ fn render_bot_row(
         })
         .on_context_menu(move |ev: &ContextMenuEvent| {
             signals.cancel_drag();
+            b_ctx.dismiss_overlays(OverlayDismissScope::Main);
             signals.filter_menu_open.set(false);
             signals.context_menu.set(Some(SidebarContextMenuState {
                 target: SidebarContextTarget::Bot(bot_id_ctx.clone()),
@@ -781,6 +943,41 @@ fn render_bot_row(
         .px(px(9.0))
         .py(px(7.5))
         .rounded(px(12.0))
+        .border_1()
+        .border_color(move || {
+            let is_ctx = signals.context_menu.with(|m| {
+                matches!(
+                    m,
+                    Some(SidebarContextMenuState {
+                        target: SidebarContextTarget::Bot(id),
+                        ..
+                    }) if id == &bot_id_ctx_border
+                )
+            });
+            if is_ctx {
+                with_alpha(theme.fg, 0.16)
+            } else {
+                rgba(0x00000000).into()
+            }
+        })
+        .bg(move || {
+            let is_ctx = signals.context_menu.with(|m| {
+                matches!(
+                    m,
+                    Some(SidebarContextMenuState {
+                        target: SidebarContextTarget::Bot(id),
+                        ..
+                    }) if id == &bot_id_ctx_bg
+                )
+            });
+            if is_highlighted {
+                row_bg
+            } else if is_ctx {
+                theme.surface_hover
+            } else {
+                rgba(0x00000000).into()
+            }
+        })
         .flex_row()
         .items_center()
         .gap(px(10.0))
@@ -791,7 +988,7 @@ fn render_bot_row(
         .active(|s| s.scale(0.985));
 
     if is_highlighted {
-        row = row.bg(row_bg).shadow_2xs();
+        row = row.shadow_2xs();
     } else {
         row = row.hover(move |s| s.bg(theme.surface_hover));
     }
@@ -935,13 +1132,6 @@ fn render_room_row(
     bridge: Arc<BotSpaceBridge>,
     signals: BotSidebarSignals,
 ) -> impl IntoElement {
-    let is_selected = matches!(&snap.target, BotSpaceViewTarget::Room(id) if id == &r.id);
-    let row_bg = if is_selected {
-        theme.surface_card
-    } else {
-        theme.sidebar_bg
-    };
-
     let members: Vec<(BotAvatar, BotExpressionState)> = r
         .member_bot_ids
         .iter()
@@ -949,6 +1139,113 @@ fn render_room_row(
         .take(3)
         .map(|s| (s.bot.avatar.clone(), s.expression))
         .collect();
+
+    let is_renaming = signals.renaming_room_id.get().as_deref() == Some(r.id.as_str());
+    if is_renaming {
+        let draft = signals.renaming_room_draft.get();
+        let rid_submit = r.id.clone();
+        let rid_save = r.id.clone();
+        let b_submit = bridge.clone();
+        let b_save = bridge;
+
+        return view()
+            .w_full()
+            .px(px(9.0))
+            .py(px(7.0))
+            .rounded(px(12.0))
+            .bg(theme.surface_card)
+            .border_1()
+            .border_color(theme.primary)
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(view().flex_shrink_0().child(bot_group_avatar(
+                &members,
+                34.0,
+                theme.surface_card,
+                theme.dark,
+            )))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(7.0))
+                    .bg(theme.surface_subtle)
+                    .justify_center()
+                    .child(
+                        input()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .value(draft)
+                            .placeholder(locale.tr("Group name…", "群聊名称…", "群聊名稱…"))
+                            .placeholder_color(theme.fg_muted)
+                            .caret_color(theme.primary)
+                            .text_size(px(12.5))
+                            .text_color(theme.fg)
+                            .on_change(move |v: &str| {
+                                signals.renaming_room_draft.set(v.to_string())
+                            })
+                            .on_submit(move |v: &str| {
+                                let title = v.trim().to_string();
+                                if !title.is_empty() {
+                                    b_submit.send(BotSpaceCommand::UpdateRoom {
+                                        room_id: rid_submit.clone(),
+                                        title: Some(title),
+                                        lead_bot_id: None,
+                                        sticky_bot_id: None,
+                                        member_bot_ids: None,
+                                        reply_mode: None,
+                                    });
+                                }
+                                signals.renaming_room_id.set(None);
+                            }),
+                    ),
+            )
+            .child(icon_btn(
+                icons::check(),
+                24.0,
+                12.0,
+                theme.primary,
+                theme.surface_hover,
+                None,
+                move || {
+                    let title = signals
+                        .renaming_room_draft
+                        .get_untracked()
+                        .trim()
+                        .to_string();
+                    if !title.is_empty() {
+                        b_save.send(BotSpaceCommand::UpdateRoom {
+                            room_id: rid_save.clone(),
+                            title: Some(title),
+                            lead_bot_id: None,
+                            sticky_bot_id: None,
+                            member_bot_ids: None,
+                            reply_mode: None,
+                        });
+                    }
+                    signals.renaming_room_id.set(None);
+                },
+            ))
+            .child(icon_btn(
+                icons::x_mark(),
+                24.0,
+                12.0,
+                theme.fg_muted,
+                theme.surface_hover,
+                None,
+                move || signals.renaming_room_id.set(None),
+            ));
+    }
+
+    let is_selected = matches!(&snap.target, BotSpaceViewTarget::Room(id) if id == &r.id);
+    let row_bg = if is_selected {
+        theme.surface_card
+    } else {
+        theme.sidebar_bg
+    };
 
     let preview_text = snap
         .room_previews
@@ -972,6 +1269,9 @@ fn render_room_row(
     let has_ts = !ts_label.is_empty();
     let room_id = r.id.clone();
     let room_id_ctx = r.id.clone();
+    let room_id_bg = r.id.clone();
+    let room_id_border = r.id.clone();
+    let b_ctx = bridge.clone();
 
     let mut row = view()
         .on_press(move |_ev: &PressEvent| {
@@ -979,6 +1279,7 @@ fn render_room_row(
             bridge.send(BotSpaceCommand::SelectRoom(room_id.clone()));
         })
         .on_context_menu(move |ev: &ContextMenuEvent| {
+            b_ctx.dismiss_overlays(OverlayDismissScope::Main);
             signals.cancel_drag();
             signals.filter_menu_open.set(false);
             signals.context_menu.set(Some(SidebarContextMenuState {
@@ -992,6 +1293,41 @@ fn render_room_row(
         .px(px(9.0))
         .py(px(7.5))
         .rounded(px(12.0))
+        .border_1()
+        .border_color(move || {
+            let is_ctx = signals.context_menu.with(|m| {
+                matches!(
+                    m,
+                    Some(SidebarContextMenuState {
+                        target: SidebarContextTarget::Room(id),
+                        ..
+                    }) if *id == room_id_border
+                )
+            });
+            if is_ctx {
+                with_alpha(theme.fg, 0.16)
+            } else {
+                rgba(0x00000000).into()
+            }
+        })
+        .bg(move || {
+            let is_ctx = signals.context_menu.with(|m| {
+                matches!(
+                    m,
+                    Some(SidebarContextMenuState {
+                        target: SidebarContextTarget::Room(id),
+                        ..
+                    }) if *id == room_id_bg
+                )
+            });
+            if is_selected {
+                theme.surface_card
+            } else if is_ctx {
+                theme.surface_hover
+            } else {
+                rgba(0x00000000).into()
+            }
+        })
         .flex_row()
         .items_center()
         .gap(px(10.0))
@@ -1002,7 +1338,7 @@ fn render_room_row(
         .active(|s| s.scale(0.985));
 
     if is_selected {
-        row = row.bg(theme.surface_card).shadow_2xs();
+        row = row.shadow_2xs();
     } else {
         row = row.hover(move |s| s.bg(theme.surface_hover));
     }
@@ -1180,9 +1516,11 @@ fn render_custom_group_header(
 
     let gid_toggle = group.id.clone();
     let gid_ctx = group.id.clone();
+    let gid_bg = group.id.clone();
     let gid_rename = group.id.clone();
     let gname_rename = group.name.clone();
     let gid_delete = group.id.clone();
+    let b_ctx = bridge.clone();
     let b_toggle = bridge.clone();
     let b_delete = bridge;
 
@@ -1194,6 +1532,7 @@ fn render_custom_group_header(
 
     let mut header = view()
         .on_context_menu(move |ev: &ContextMenuEvent| {
+            b_ctx.dismiss_overlays(OverlayDismissScope::Main);
             signals.cancel_drag();
             signals.filter_menu_open.set(false);
             signals.context_menu.set(Some(SidebarContextMenuState {
@@ -1207,6 +1546,23 @@ fn render_custom_group_header(
         .px(px(4.0))
         .pt(px(8.0))
         .pb(px(3.0))
+        .rounded(px(8.0))
+        .bg(move || {
+            let is_ctx = signals.context_menu.with(|m| {
+                matches!(
+                    m,
+                    Some(SidebarContextMenuState {
+                        target: SidebarContextTarget::Group(id),
+                        ..
+                    }) if *id == gid_bg
+                )
+            });
+            if is_ctx {
+                theme.surface_hover
+            } else {
+                rgba(0x00000000).into()
+            }
+        })
         .flex_row()
         .items_center()
         .justify_between()
@@ -1288,6 +1644,7 @@ fn render_custom_group_header(
                     theme.surface_hover,
                     None,
                     move || {
+                        signals.clear_renames();
                         signals.renaming_group_draft.set(gname_rename.clone());
                         signals.renaming_group_id.set(Some(gid_rename.clone()));
                     },
@@ -1323,6 +1680,7 @@ fn create_room_command_for_selection(selected_ids: &[BotId]) -> Option<BotSpaceC
         title: String::new(),
         member_bot_ids,
         lead_bot_id: Some(lead_bot_id),
+        reply_mode: None,
     })
 }
 
@@ -1633,17 +1991,28 @@ fn render_filter_menu_overlay(
     theme: SpaceTheme,
     signals: BotSidebarSignals,
 ) -> impl IntoElement {
+    let backdrop = view()
+        .absolute()
+        .inset(px(0.0))
+        .on_press_down(move |_ev: &PressEvent| signals.filter_menu_open.set(false))
+        .on_context_menu(move |_ev: &ContextMenuEvent| signals.filter_menu_open.set(false));
+
     let menu = view()
         .absolute()
         .top(px(40.0))
         .right(px(12.0))
+        .z_index(1)
         .w(px(176.0))
         .p(px(6.0))
         .rounded(px(12.0))
         .bg(theme.surface_elevated)
+        .border_1()
+        .border_color(theme.border)
         .shadow_xl()
         .gap(px(2.0))
+        .on_press_down(|_ev: &PressEvent| {})
         .on_press(|_ev: &PressEvent| {})
+        .on_context_menu(|_ev: &ContextMenuEvent| {})
         .child(
             view().px(px(8.0)).pt(px(2.0)).pb(px(4.0)).child(
                 text(locale.tr("Show", "显示会话", "顯示會話"))
@@ -1721,8 +2090,7 @@ fn render_filter_menu_overlay(
         .absolute()
         .inset(px(0.0))
         .z_index(30)
-        .on_press(move |_ev: &PressEvent| signals.filter_menu_open.set(false))
-        .on_context_menu(move |_ev: &ContextMenuEvent| signals.filter_menu_open.set(false))
+        .child(backdrop)
         .child(menu)
 }
 
@@ -1739,31 +2107,43 @@ fn render_context_menu_overlay(
 ) -> impl IntoElement {
     let menu_w = 196.0_f32;
     let estimated_h = match &menu_state.target {
-        SidebarContextTarget::Bot(_) => 220.0 + (snap.custom_groups.len() as f32) * 30.0,
-        SidebarContextTarget::Room(_) => 96.0,
+        SidebarContextTarget::Bot(_) => 252.0 + (snap.custom_groups.len() as f32) * 30.0,
+        SidebarContextTarget::Room(_) => 128.0,
         SidebarContextTarget::Group(_) => 126.0,
+        SidebarContextTarget::BlankArea => 82.0,
     };
     let (sw, sh) = signals.sidebar_size.get_untracked();
     let (left_px, top_px) = clamp_menu_position(
-        menu_state.x,
-        menu_state.y,
+        menu_state.x + 2.0,
+        menu_state.y + 2.0,
         menu_w,
-        estimated_h.min(sh - 16.0).max(96.0),
+        estimated_h.min(sh - 16.0).max(82.0),
         sw.max(220.0),
         sh.max(240.0),
     );
+
+    let backdrop = view()
+        .absolute()
+        .inset(px(0.0))
+        .on_press_down(move |_ev: &PressEvent| signals.context_menu.set(None))
+        .on_context_menu(move |_ev: &ContextMenuEvent| signals.context_menu.set(None));
 
     let mut card = view()
         .absolute()
         .left(px(left_px))
         .top(px(top_px))
+        .z_index(1)
         .w(px(menu_w))
         .p(px(6.0))
         .rounded(px(12.0))
         .bg(theme.surface_elevated)
+        .border_1()
+        .border_color(theme.border)
         .shadow_xl()
         .gap(px(2.0))
-        .on_press(|_ev: &PressEvent| {});
+        .on_press_down(|_ev: &PressEvent| {})
+        .on_press(|_ev: &PressEvent| {})
+        .on_context_menu(|_ev: &ContextMenuEvent| {});
 
     match &menu_state.target {
         SidebarContextTarget::Bot(bot_id) => {
@@ -1963,6 +2343,22 @@ fn render_context_menu_overlay(
                     },
                 ));
 
+                let bid_rename = bot_id.clone();
+                let bname_rename = status.bot.name.clone();
+                card = card.child(render_menu_row(
+                    locale.tr("Rename Bot", "重命名 Bot", "重新命名 Bot"),
+                    Some(icons::edit_pencil()),
+                    false,
+                    false,
+                    theme,
+                    move || {
+                        signals.clear_renames();
+                        signals.renaming_bot_draft.set(bname_rename.clone());
+                        signals.renaming_bot_id.set(Some(bid_rename.clone()));
+                        signals.context_menu.set(None);
+                    },
+                ));
+
                 let bid_multi = bot_id.clone();
                 card = card.child(render_menu_row(
                     if !multi_select_active {
@@ -2119,6 +2515,25 @@ fn render_context_menu_overlay(
                     signals.context_menu.set(None);
                 },
             ));
+
+            if let Some(room) = snap.rooms.iter().find(|r| &r.id == room_id) {
+                let rid_rename = room.id.clone();
+                let rtitle_rename = room.title.clone();
+                card = card.child(render_menu_row(
+                    locale.tr("Rename Group", "重命名群聊", "重新命名群聊"),
+                    Some(icons::edit_pencil()),
+                    false,
+                    false,
+                    theme,
+                    move || {
+                        signals.clear_renames();
+                        signals.renaming_room_draft.set(rtitle_rename.clone());
+                        signals.renaming_room_id.set(Some(rid_rename.clone()));
+                        signals.context_menu.set(None);
+                    },
+                ));
+            }
+
             card = card.child(render_menu_divider(theme));
             let delete_armed = menu_state.delete_armed;
             let menu_clone = menu_state.clone();
@@ -2182,6 +2597,7 @@ fn render_context_menu_overlay(
                     false,
                     theme,
                     move || {
+                        signals.clear_renames();
                         signals.renaming_group_draft.set(gname_rename.clone());
                         signals.renaming_group_id.set(Some(gid_rename.clone()));
                         signals.context_menu.set(None);
@@ -2206,15 +2622,93 @@ fn render_context_menu_overlay(
                 ));
             }
         }
+        SidebarContextTarget::BlankArea => {
+            card = card.child(render_menu_row(
+                locale.tr("Create group", "创建分组", "建立分組"),
+                Some(icons::folder_plus()),
+                false,
+                false,
+                theme,
+                move || {
+                    signals.context_menu.set(None);
+                    signals.new_group_draft.set(String::new());
+                    signals.new_group_open.set(true);
+                },
+            ));
+            let b_room = bridge;
+            card = card.child(render_menu_row(
+                locale.tr("New group chat", "新建群聊", "新建群聊"),
+                Some(icons::users()),
+                false,
+                false,
+                theme,
+                move || {
+                    signals.context_menu.set(None);
+                    b_room.send(BotSpaceCommand::OpenNewGroup);
+                },
+            ));
+        }
     }
 
     view()
         .absolute()
         .inset(px(0.0))
         .z_index(35)
-        .on_press(move |_ev: &PressEvent| signals.context_menu.set(None))
-        .on_context_menu(move |_ev: &ContextMenuEvent| signals.context_menu.set(None))
+        .child(backdrop)
         .child(card)
+}
+
+/// Independent overlay layer mounted as a sibling of `render_sidebar` inside
+/// `BotSidebarRoot`, so live streaming snapshot ticks never rebuild or drop an
+/// open filter popover or context menu mid-click.
+pub(crate) fn render_sidebar_overlays(
+    snapshot: Signal<BotSpaceSnapshot>,
+    bridge: Arc<BotSpaceBridge>,
+    signals: BotSidebarSignals,
+) -> impl IntoElement + use<> {
+    dynamic(move || {
+        let filter_open = signals.filter_menu_open.get();
+        let active_menu = signals.context_menu.get();
+        if !filter_open && active_menu.is_none() {
+            return view().into_element();
+        }
+        let snap = snapshot.get_untracked();
+        let theme = SpaceTheme::from_snapshot(&snap);
+        let locale = snap.locale;
+        let active_filter = signals.filter_tab.get_untracked().min(2);
+        let active_sort = signals.sort_mode.get_untracked();
+        let multi_select_active = signals.multi_select_mode.get_untracked();
+        let valid_selected_ids: Vec<BotId> = signals
+            .selected_bot_ids
+            .get_untracked()
+            .into_iter()
+            .filter(|id| snap.statuses.iter().any(|s| &s.bot.id == id))
+            .collect();
+
+        let mut layer = view().absolute().inset(px(0.0)).z_index(30);
+        if filter_open {
+            layer = layer.child(render_filter_menu_overlay(
+                active_filter,
+                active_sort,
+                locale,
+                theme,
+                signals,
+            ));
+        }
+        if let Some(ref menu_state) = active_menu {
+            layer = layer.child(render_context_menu_overlay(
+                menu_state,
+                &snap,
+                &valid_selected_ids,
+                multi_select_active,
+                locale,
+                theme,
+                bridge.clone(),
+                signals,
+            ));
+        }
+        layer.into_element()
+    })
 }
 
 pub fn render_sidebar(
@@ -2233,7 +2727,6 @@ pub fn render_sidebar(
     let multi_select_active = signals.multi_select_mode.get();
     let drag_active = signals.drag_active.get();
     let current_drop_target = signals.drop_target.get();
-    let active_context_menu = signals.context_menu.get();
 
     let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
         snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
@@ -2982,11 +3475,27 @@ pub fn render_sidebar(
     }
 
     let b_drop = bridge.clone();
+    let b_blank_ctx = bridge.clone();
+    let b_dismiss_main = bridge;
     let mut root = view()
         .relative()
         .w_full()
         .h_full()
         .bg(theme.sidebar_bg)
+        .on_press_down(move |_ev: &PressEvent| {
+            b_dismiss_main.dismiss_overlays(OverlayDismissScope::Main);
+        })
+        .on_context_menu(move |ev: &ContextMenuEvent| {
+            b_blank_ctx.dismiss_overlays(OverlayDismissScope::Main);
+            signals.cancel_drag();
+            signals.filter_menu_open.set(false);
+            signals.context_menu.set(Some(SidebarContextMenuState {
+                target: SidebarContextTarget::BlankArea,
+                x: ev.page_position.x.0,
+                y: ev.page_position.y.0,
+                delete_armed: false,
+            }));
+        })
         .on_layout(move |bounds: &Bounds<Points>| {
             signals
                 .sidebar_size
@@ -3014,6 +3523,7 @@ pub fn render_sidebar(
             }
         })
         .on_mouse_up(move |ev: &MouseEvent| {
+            b_drop.dismiss_overlays(OverlayDismissScope::Main);
             if ev.button != Some(MouseButton::Left) {
                 return;
             }
@@ -3041,29 +3551,6 @@ pub fn render_sidebar(
                 .child(favorites_section)
                 .child(list_col),
         );
-
-    if filter_menu_open {
-        root = root.child(render_filter_menu_overlay(
-            active_filter,
-            active_sort,
-            locale,
-            theme,
-            signals,
-        ));
-    }
-
-    if let Some(ref menu_state) = active_context_menu {
-        root = root.child(render_context_menu_overlay(
-            menu_state,
-            snap,
-            &valid_selected_ids,
-            multi_select_active,
-            locale,
-            theme,
-            bridge,
-            signals,
-        ));
-    }
 
     if drag_active && let Some(payload) = signals.drag_payload.get_untracked() {
         let target_hint = match &current_drop_target {
@@ -3229,10 +3716,12 @@ mod tests {
                 title,
                 member_bot_ids,
                 lead_bot_id,
+                reply_mode,
             }) => {
                 assert!(title.is_empty());
                 assert_eq!(member_bot_ids, vec![bid("b2"), bid("b1")]);
                 assert_eq!(lead_bot_id, Some(bid("b2")));
+                assert_eq!(reply_mode, None);
             }
             other => panic!("expected CreateRoom command, got {other:?}"),
         }

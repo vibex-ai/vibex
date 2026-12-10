@@ -22,14 +22,14 @@ use std::sync::Arc;
 
 use futures_util::StreamExt as _;
 use nsh_core::prelude::*;
-use vibex_core::BotId;
+use vibex_core::{BotId, BotRoomReplyMode};
 
 pub use crate::bridge::{
     BotBrandIcon, BotCreatingSnapshot, BotDocEditorSnapshot, BotDocTarget, BotFavoriteRuntimeModel,
     BotFilePreviewSnapshot, BotIdleCandidate, BotProjectChoice, BotRoomStreamingReply,
     BotRoutinePreset, BotSidebarGroup, BotSpaceAppearance, BotSpaceBridge, BotSpaceCommand,
     BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget, BotWorkspaceChoice,
-    BotWorkspaceFileItem, ThemeRgba,
+    BotWorkspaceFileItem, OverlayDismissScope, ThemeRgba,
 };
 
 use crate::{
@@ -82,9 +82,24 @@ pub fn BotSidebarRoot() -> impl IntoElement {
     let (bridge, snapshot) = use_bridge_snapshot();
     let sidebar_signals = BotSidebarSignals::new();
     let avatar_clock = avatar::use_avatar_clock();
+
+    let mut dismiss_rx = bridge.subscribe_dismiss_overlays();
+    spawn(async move {
+        while let Some(scope) = dismiss_rx.next().await {
+            if matches!(
+                scope,
+                OverlayDismissScope::Sidebar | OverlayDismissScope::All
+            ) {
+                sidebar_signals.close_menus();
+            }
+        }
+    });
+
     let bridge_render = bridge.clone();
+    let bridge_overlays = bridge;
 
     view()
+        .relative()
         .size_full()
         .style_with(move |s| {
             let weight = snapshot.with(|snap| snap.appearance.clamped_interface_font_weight());
@@ -101,6 +116,11 @@ pub fn BotSidebarRoot() -> impl IntoElement {
                 avatar_clock,
             )
         }))
+        .child(sidebar::render_sidebar_overlays(
+            snapshot,
+            bridge_overlays,
+            sidebar_signals,
+        ))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -153,10 +173,22 @@ fn resolve_main_stage_key(snap: &BotSpaceSnapshot) -> MainStageKey {
 pub fn BotMainRoot() -> impl IntoElement {
     let (bridge, snapshot) = use_bridge_snapshot();
 
-    // Propagate user code typography (family, size, weight) into all Markdown
-    // inline code spans and fenced code blocks rendered by `nsh_base::text_view`.
+    // Tune Markdown bubble rhythm (matching user-bubble 20.5px line height and
+    // comfortable paragraph/list spacing) and propagate user code typography
+    // into all inline code spans and fenced code blocks rendered by `text_view`.
     provide_context(
         nsh_base::TextViewParts::new()
+            .part(nsh_base::TextViewPart::Root, |s| {
+                s.line_height(px(20.5)).gap(px(7.0))
+            })
+            .part(nsh_base::TextViewPart::Paragraph, |s| {
+                s.line_height(px(20.5))
+            })
+            .part(nsh_base::TextViewPart::List, |s| s.gap(px(3.0)))
+            .part(nsh_base::TextViewPart::ListItem, |s| {
+                s.line_height(px(20.5))
+            })
+            .part(nsh_base::TextViewPart::ListItemContent, |s| s.gap(px(4.0)))
             .part(nsh_base::TextViewPart::Code, move |s| {
                 let app = snapshot.with(|snap| snap.appearance.clone());
                 let mut s = s
@@ -193,6 +225,8 @@ pub fn BotMainRoot() -> impl IntoElement {
 
     let composer_text = signal(String::new());
     let reply_quote = signal(Option::<(String, String)>::None);
+    let bubble_context_menu = signal(Option::<chat::BubbleContextMenuState>::None);
+    let main_stage_size = signal((960.0_f32, 720.0_f32));
     let quick_menu_open = signal(false);
     let runtime_menu_open = signal(false);
     let chat_runtime_picker = BotRuntimePickerSignals::new();
@@ -204,8 +238,21 @@ pub fn BotMainRoot() -> impl IntoElement {
     let new_group_selected = signal(Vec::<BotId>::new());
     let new_group_filter = signal(String::new());
     let new_group_title = signal(String::new());
+    let new_group_title_focused = signal(false);
+    let new_group_reply_mode = signal(BotRoomReplyMode::DefaultBot);
     let selected_idle_bots = signal(Vec::<BotId>::new());
     let avatar_clock = avatar::use_avatar_clock();
+
+    let mut dismiss_rx = bridge.subscribe_dismiss_overlays();
+    spawn(async move {
+        while let Some(scope) = dismiss_rx.next().await {
+            if matches!(scope, OverlayDismissScope::Main | OverlayDismissScope::All)
+                && bubble_context_menu.get_untracked().is_some()
+            {
+                bubble_context_menu.set(None);
+            }
+        }
+    });
 
     let stage_key = computed(move || snapshot.with(resolve_main_stage_key));
     let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
@@ -223,10 +270,12 @@ pub fn BotMainRoot() -> impl IntoElement {
             }
             if prev_key.is_some() {
                 reply_quote.set(None);
+                bubble_context_menu.set(None);
                 quick_menu_open.set(false);
                 runtime_menu_open.set(false);
                 chat_runtime_picker.reset();
                 inspector_signals.runtime_edit_open.set(false);
+                new_group_title_focused.set(false);
             }
         }
     });
@@ -255,6 +304,9 @@ pub fn BotMainRoot() -> impl IntoElement {
     let bridge_toast = bridge.clone();
     let bridge_preview = bridge.clone();
     let bridge_idle = bridge.clone();
+    let bridge_bubble_menu = bridge.clone();
+    let bridge_dismiss_press = bridge.clone();
+    let bridge_dismiss_ctx = bridge;
 
     let workspace_row = view()
         .size_full()
@@ -298,6 +350,7 @@ pub fn BotMainRoot() -> impl IntoElement {
                             b,
                             composer_text,
                             reply_quote,
+                            bubble_context_menu,
                             quick_menu_open,
                             runtime_menu_open,
                             chat_runtime_picker,
@@ -370,6 +423,7 @@ pub fn BotMainRoot() -> impl IntoElement {
                             b,
                             composer_text,
                             reply_quote,
+                            bubble_context_menu,
                             inspector_open,
                             inspector_signals.tab,
                             avatar_clock,
@@ -435,6 +489,8 @@ pub fn BotMainRoot() -> impl IntoElement {
                         new_group_selected,
                         new_group_filter,
                         new_group_title,
+                        new_group_title_focused,
+                        new_group_reply_mode,
                     )
                     .into_element()
                 })
@@ -496,14 +552,37 @@ pub fn BotMainRoot() -> impl IntoElement {
             }
         }));
 
+    let bridge_dismiss_up = bridge_dismiss_press.clone();
     view()
         .size_full()
         .relative()
+        .on_layout(move |bounds: &Bounds<Points>| {
+            main_stage_size.set((bounds.size.width.0, bounds.size.height.0));
+        })
+        .on_press_down(move |_ev: &PressEvent| {
+            bridge_dismiss_press.dismiss_overlays(OverlayDismissScope::Sidebar);
+        })
+        .on_mouse_up(move |_ev: &MouseEvent| {
+            bridge_dismiss_up.dismiss_overlays(OverlayDismissScope::Sidebar);
+        })
+        .on_context_menu(move |_ev: &ContextMenuEvent| {
+            bridge_dismiss_ctx.dismiss_overlays(OverlayDismissScope::Sidebar);
+            if bubble_context_menu.get_untracked().is_some() {
+                bubble_context_menu.set(None);
+            }
+        })
         .style_with(move |s| {
             let weight = snapshot.with(|snap| snap.appearance.clamped_interface_font_weight());
             s.font_weight(FontWeight(weight))
         })
         .child(workspace_row)
+        .child(chat::render_bubble_context_menu_overlay(
+            snapshot,
+            bridge_bubble_menu,
+            bubble_context_menu,
+            main_stage_size,
+            reply_quote,
+        ))
         // Floating Agent & Model popover triggered from the Right Inspector
         .child(when(
             move || inspector_open.get() && inspector_signals.runtime_edit_open.get(),
