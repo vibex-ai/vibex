@@ -48490,6 +48490,13 @@ impl VibexWorkbench {
     /// Opening first means the panel is brought forward with the tab the click
     /// named already on top, whether it is docked, floating, or popped out.
     fn open_code_file(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        let revealed_directory = self
+            .code_workbench
+            .update(cx, |workbench, cx| workbench.try_reveal_directory(&path, cx));
+        if revealed_directory {
+            self.reveal_file_in_right_rail(cx);
+            return;
+        }
         self.code_workbench.update(cx, |workbench, cx| {
             workbench.open_file(path, false, window, cx)
         });
@@ -135621,6 +135628,12 @@ mod tests {
                 .unwrap_or_else(|| panic!("{name} should remain inspectable"))
         };
         let open_file = body("open_code_file", "fn composer_attachment_workspace_root(");
+        let dir_checked = open_file
+            .find("workbench.try_reveal_directory(")
+            .expect("a directory link must check for directory reveal first");
+        let dir_revealed = open_file
+            .find("self.reveal_file_in_right_rail(cx)")
+            .expect("a directory link must open the right-rail Files panel");
         let opened = open_file
             .find("workbench.open_file(")
             .expect("the link has to open its file");
@@ -135628,9 +135641,8 @@ mod tests {
             .find("self.reveal_code_preview(cx)")
             .expect("the link has to bring the panel forward");
         assert!(
-            opened < revealed,
-            "the tab opens before the panel is revealed, or the reveal raises a host \
-             that still shows the previous file"
+            dir_checked < dir_revealed && dir_revealed < opened && opened < revealed,
+            "directories reveal in the Files right rail before any editor tab or preview panel opens"
         );
         let open_web = body("open_web_link", "fn open_composer_token_reference(");
         let web_opened = open_web

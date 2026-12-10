@@ -5325,6 +5325,7 @@ impl CodeWorkbench {
                     &failed_subtrees,
                 ) {
                     this.reconcile_file_selection();
+                    this.continue_file_search_directory_reveal(cx);
                     this.continue_file_tree_reveal(cx);
                     this.sync_directory_watch(cx);
                     cx.notify();
@@ -6865,6 +6866,9 @@ impl CodeWorkbench {
         let Some(path) = normalized_preview_path(&path) else {
             return;
         };
+        if self.try_reveal_directory(&path, cx) {
+            return;
+        }
         if self.opens_in_browser(&path) {
             self.open_local_page(path, pane_id, window, cx);
             return;
@@ -7604,10 +7608,82 @@ impl CodeWorkbench {
         true
     }
 
+    fn local_workspace_dir(&self) -> Option<PathBuf> {
+        self.workspace
+            .as_ref()
+            .filter(|workspace| self.is_local_authority && workspace.root.is_dir())
+            .map(|workspace| workspace.root.clone())
+            .or_else(|| self.local_workspace_root.clone())
+    }
+
+    fn workspace_directory_path(&self, path: &str) -> Option<String> {
+        let relative = if is_local_external_path(path) {
+            let root = self.local_workspace_dir()?;
+            let candidate = PathBuf::from(path.trim());
+            let stripped = candidate
+                .strip_prefix(&root)
+                .ok()
+                .map(Path::to_path_buf)
+                .or_else(|| {
+                    let canon_root = root.canonicalize().ok()?;
+                    let canon_candidate = candidate.canonicalize().ok()?;
+                    canon_candidate
+                        .strip_prefix(&canon_root)
+                        .ok()
+                        .map(Path::to_path_buf)
+                })?;
+            normalized_relative_path(&stripped.to_string_lossy())?
+        } else {
+            normalized_relative_path(path)?
+        };
+        if relative
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+        {
+            return None;
+        }
+        if let Some(entry) = self.file_tree.entry(&relative) {
+            return (entry.kind == FileEntryKind::Directory).then_some(relative);
+        }
+        let root = self.local_workspace_dir()?;
+        root.join(&relative).is_dir().then_some(relative)
+    }
+
+    /// If `path` names a directory inside the active workspace, opens the
+    /// right-rail Files panel on it and returns `true` so callers do not open
+    /// an editor tab for the folder.
+    pub(crate) fn try_reveal_directory(&mut self, path: &str, cx: &mut Context<Self>) -> bool {
+        let Some(directory) = self.workspace_directory_path(path) else {
+            return false;
+        };
+        self.reveal_directory_in_right_rail(directory, cx);
+        true
+    }
+
+    /// Selects and expands a workspace directory in the right-rail Files tree
+    /// and opens the right rail on the Files panel.
+    pub(crate) fn reveal_directory_in_right_rail(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(path) = normalized_relative_path(&path) else {
+            return;
+        };
+        self.selected_file_path = Some(path.clone());
+        self.pending_file_tree_reveal = None;
+        self.pending_file_search_directory_reveal = Some(path);
+        self.continue_file_search_directory_reveal(cx);
+        self.persist(cx);
+        if let Some(parent) = self.parent.clone() {
+            cx.defer(move |cx| {
+                let _ = parent.update(cx, |parent, cx| parent.reveal_file_in_right_rail(cx));
+            });
+        }
+        cx.notify();
+    }
+
     pub(crate) fn reveal_file_search_directory(&mut self, path: String, cx: &mut Context<Self>) {
         let Some(path) = normalized_relative_path(&path) else {
             return;
         };
+        self.pending_file_tree_reveal = None;
         self.pending_file_search_directory_reveal = Some(path);
         self.continue_file_search_directory_reveal(cx);
     }
@@ -7616,24 +7692,37 @@ impl CodeWorkbench {
         let Some(path) = self.pending_file_search_directory_reveal.clone() else {
             return;
         };
-        let path_chain = relative_directory_path_chain(&path);
+        let mut path_chain = vec![String::new()];
+        path_chain.extend(relative_directory_path_chain(&path));
         let loaded_chain = path_chain
             .iter()
             .take_while(|candidate| self.file_tree.contains_path(candidate))
             .cloned()
             .collect::<Vec<_>>();
         if self.file_tree.contains_path(&path) {
-            self.file_tree.set_chain_expanded(&path_chain, true);
+            let is_dir = self
+                .file_tree
+                .entry(&path)
+                .is_some_and(|entry| entry.kind == FileEntryKind::Directory);
+            if is_dir {
+                self.file_tree.set_chain_expanded(&path_chain, true);
+            } else {
+                let mut parent_chain = vec![String::new()];
+                parent_chain.extend(relative_directory_path_chain(relative_parent_path(&path)));
+                self.file_tree.set_chain_expanded(&parent_chain, true);
+            }
             self.file_tree.clear_selected_directory();
             self.file_tree.select(&path, false, false);
             if let Some(index) = self.file_tree.visible_row_position(&path) {
                 self.file_scroll
                     .scroll_to_item(index, gpui::ScrollStrategy::Center);
             }
-            if !matches!(
-                self.file_tree.load_state(&path),
-                FileTreeLoadState::Loaded | FileTreeLoadState::Loading
-            ) {
+            if is_dir
+                && !matches!(
+                    self.file_tree.load_state(&path),
+                    FileTreeLoadState::Loaded | FileTreeLoadState::Loading
+                )
+            {
                 self.load_tree_path(path.clone(), cx);
             }
             self.pending_file_search_directory_reveal = None;
@@ -9764,6 +9853,20 @@ impl CodeWorkbench {
                         }
                     }
                     Ok(Err(error)) => {
+                        if error.code == "file_path_not_file" && !is_local_external_path(&task_path)
+                        {
+                            this.presentations.remove(&task_path);
+                            if let Some(tab_id) = (PreviewTarget::File {
+                                path: task_path.clone(),
+                            })
+                            .normalize()
+                            .map(|target| target.tab_id())
+                            {
+                                this.close_tab(tab_id, true, cx);
+                            }
+                            this.reveal_directory_in_right_rail(task_path.clone(), cx);
+                            return;
+                        }
                         this.presentations
                             .insert(task_path.clone(), FilePresentation::backend_error(error));
                     }
@@ -10914,6 +11017,7 @@ impl CodeWorkbench {
             return;
         };
         self.selected_file_path = Some(path.clone());
+        self.pending_file_search_directory_reveal = None;
         self.pending_file_tree_reveal = Some(path);
         self.continue_file_tree_reveal(cx);
         self.persist(cx);
@@ -36155,6 +36259,68 @@ mod tests {
             assert!(this.file_tree.is_expanded(""));
             assert!(this.file_tree.selected_paths().contains("README.md"));
             assert!(this.file_tree.visible_row_position("README.md").is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn opening_a_directory_reveals_it_in_files_tree_instead_of_opening_an_editor_tab(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workbench, cx) = fixture_workbench(cx);
+        let initial_tabs = workbench.read_with(cx, |this, _| this.preview.tabs.len());
+
+        workbench.update(cx, |this, cx| {
+            this.file_tree.toggle_expanded("");
+            this.file_tree
+                .set_chain_expanded(&["assets".to_string()], false);
+            assert!(!this.file_tree.is_expanded(""));
+            assert!(!this.file_tree.is_expanded("assets"));
+            assert!(this.try_reveal_directory("assets", cx));
+            assert!(!this.try_reveal_directory("README.md", cx));
+        });
+
+        workbench.read_with(cx, |this, _| {
+            assert_eq!(
+                this.preview.tabs.len(),
+                initial_tabs,
+                "clicking a directory must not open an editor tab"
+            );
+            assert!(this.pending_file_search_directory_reveal.is_none());
+            assert!(this.file_tree.is_expanded(""));
+            assert!(this.file_tree.is_expanded("assets"));
+            assert!(this.file_tree.selected_paths().contains("assets"));
+            assert!(this.file_tree.visible_row_position("assets").is_some());
+            assert_eq!(this.selected_file_path.as_deref(), Some("assets"));
+        });
+    }
+
+    #[gpui::test]
+    fn opening_an_unloaded_local_nested_directory_parks_files_tree_reveal(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workbench, cx) = fixture_workbench(cx);
+        let dir = tempfile::tempdir().expect("temp workspace");
+        std::fs::create_dir_all(dir.path().join("flex-work-ai/docs")).expect("nested dir");
+        let root = dir.path().to_path_buf();
+
+        workbench.update(cx, |this, cx| {
+            this.is_local_authority = true;
+            this.local_workspace_root = Some(root.clone());
+            if let Some(workspace) = this.workspace.as_mut() {
+                workspace.root = root.clone();
+            }
+            assert!(this.try_reveal_directory("flex-work-ai/docs", cx));
+        });
+
+        workbench.read_with(cx, |this, _| {
+            assert!(
+                !this.preview.tabs.contains_key("file:flex-work-ai/docs"),
+                "nested directory must not create a file editor tab"
+            );
+            assert_eq!(
+                this.selected_file_path.as_deref(),
+                Some("flex-work-ai/docs")
+            );
         });
     }
 
