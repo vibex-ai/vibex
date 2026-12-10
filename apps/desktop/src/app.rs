@@ -18791,6 +18791,10 @@ impl VibexWorkbench {
         if self.remote_client.is_none() || self.remote_sidebar_queue_sync_disabled {
             return;
         }
+        let pending_new_session_id = self
+            .pending_new_session
+            .as_ref()
+            .map(|pending| &pending.session_id);
         let already_pending: BTreeSet<u64> = self
             .pending_remote_sidebar_mutations
             .iter()
@@ -18800,9 +18804,10 @@ impl VibexWorkbench {
             .composer_queue
             .iter()
             .filter(|message| {
-                !self
-                    .composer_queue_synced_remote_message_ids
-                    .contains(&message.id)
+                pending_new_session_id != Some(&message.session_id)
+                    && !self
+                        .composer_queue_synced_remote_message_ids
+                        .contains(&message.id)
                     && !already_pending.contains(&message.id)
             })
             .cloned()
@@ -27541,10 +27546,19 @@ impl VibexWorkbench {
                             this.load_agent_runtime_catalog(cx);
                         }
                         Ok(Err(error)) => {
-                            this.runtime_note_error = Some(format!(
-                                "Configured runtime catalog unavailable ({}: {})",
-                                error.code, error.message
-                            ));
+                            if error.code == "remote_rpc_concurrency_limit" {
+                                tracing::warn!(
+                                    target: "vibex_desktop",
+                                    error_code = %error.code,
+                                    error_message = %error.message,
+                                    "Configured runtime catalog deferred due to transient remote RPC concurrency limit"
+                                );
+                            } else {
+                                this.runtime_note_error = Some(format!(
+                                    "Configured runtime catalog unavailable ({}: {})",
+                                    error.code, error.message
+                                ));
+                            }
                             // This read is only the provisional half. A failure
                             // here must not leave the selectors on a catalogue
                             // without probe evidence: the runtime catalogue is a
@@ -45369,7 +45383,7 @@ impl VibexWorkbench {
         } else {
             locale::text("Open attachment", "打开附件", "開啟附件")
         };
-        let preview_attachment = composer_attachment.clone();
+        let preview_attachment = attachment.clone();
         let tab_path = (!is_image)
             .then(|| self.composer_attachment_tab_path(&composer_attachment))
             .flatten();
@@ -45406,7 +45420,7 @@ impl VibexWorkbench {
         if is_image {
             chip.cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_attachment_preview(preview_attachment.clone(), true, window, cx)
+                    this.open_message_attachment_preview(preview_attachment.clone(), window, cx)
                 }))
                 .into_any_element()
         } else if tab_path.is_some() {
@@ -46389,10 +46403,15 @@ impl VibexWorkbench {
         if !clipboard.is_supported() {
             return false;
         }
-        let Some((insertion, attachments, serial)) = vibex_message_composer_insertion(
+        let clipboard_bucket = self
+            .config
+            .as_ref()
+            .map(|config| config.home_dir.join("clipboard-attachments"));
+        let Some((insertion, attachments, serial)) = vibex_message_composer_insertion_in(
             &clipboard.text,
             &clipboard.attachments,
             self.composer_attachment_serial,
+            clipboard_bucket.as_deref(),
         ) else {
             return false;
         };
@@ -46490,10 +46509,15 @@ impl VibexWorkbench {
         if !clipboard.is_supported() || self.composer_queue_editing_id.is_none() {
             return false;
         }
-        let Some((insertion, attachments, serial)) = vibex_message_composer_insertion(
+        let clipboard_bucket = self
+            .config
+            .as_ref()
+            .map(|config| config.home_dir.join("clipboard-attachments"));
+        let Some((insertion, attachments, serial)) = vibex_message_composer_insertion_in(
             &clipboard.text,
             &clipboard.attachments,
             self.composer_attachment_serial,
+            clipboard_bucket.as_deref(),
         ) else {
             return false;
         };
@@ -46659,10 +46683,15 @@ impl VibexWorkbench {
         if !clipboard.is_supported() {
             return false;
         }
-        let Some((insertion, attachments, serial)) = vibex_message_composer_insertion(
+        let clipboard_bucket = self
+            .config
+            .as_ref()
+            .map(|config| config.home_dir.join("clipboard-attachments"));
+        let Some((insertion, attachments, serial)) = vibex_message_composer_insertion_in(
             &clipboard.text,
             &clipboard.attachments,
             self.composer_attachment_serial,
+            clipboard_bucket.as_deref(),
         ) else {
             return false;
         };
@@ -47551,6 +47580,13 @@ impl VibexWorkbench {
         }
         if let Some(attachment) = self
             .new_session_attachments
+            .iter_mut()
+            .find(|attachment| attachment.attachment.id == attachment_id)
+        {
+            attachment.attachment = updated_attachment.clone();
+        }
+        if let Some(attachment) = self
+            .composer_queue_edit_attachments
             .iter_mut()
             .find(|attachment| attachment.attachment.id == attachment_id)
         {
@@ -51296,6 +51332,15 @@ impl VibexWorkbench {
         // record of.
         self.composer_submission_locators
             .retain(|locator| locator.session_id != *session_id);
+        let had_queued_messages = self
+            .composer_queue
+            .iter()
+            .any(|message| message.session_id == *session_id);
+        if had_queued_messages {
+            self.composer_queue
+                .retain(|message| message.session_id != *session_id);
+            self.composer_queue_changed();
+        }
         self.set_session_turn_pending(session_id, false);
         self.forget_session_view(session_id.as_str());
         self.composer_drafts.forget(session_id.as_str());
@@ -52957,8 +53002,11 @@ impl VibexWorkbench {
                 mentions: mentions.clone(),
                 dispatch_key: mint_composer_queue_dispatch_key(),
             };
-            self.composer_queue.push(queued_message.clone());
-            self.enqueue_remote_composer_queue_message(&queued_message, cx);
+            self.composer_queue.push(queued_message);
+            // For remote authorities, wait until `create_session` succeeds
+            // (`NewSessionCreateSignal::SessionReady`) before sending
+            // `EnqueueScheduledSend`, because the remote host rejects scheduled
+            // sends for sessions that do not exist yet.
             self.start_message_schedule_timer(window, cx);
             self.publish_sidebar_invalidation();
             // The session was opened for this message, so the message is what
@@ -53387,6 +53435,7 @@ impl VibexWorkbench {
                                 this.pending_new_session = None;
                             }
                             this.upsert_session_snapshot(session);
+                            this.sync_unsynced_remote_composer_queue_messages(cx);
                             let initial_turn_interrupted = this
                                 .pending_initial_turn_interrupts
                                 .get(session_id.as_str())
@@ -101034,10 +101083,20 @@ fn composer_queue_edit_insertion(
     (insertion, inline_attachments, serial)
 }
 
+#[cfg(test)]
 fn vibex_message_composer_insertion(
     text: &str,
     attachments: &[MessageAttachment],
+    serial: u64,
+) -> Option<(String, Vec<InlineComposerAttachment>, u64)> {
+    vibex_message_composer_insertion_in(text, attachments, serial, None)
+}
+
+fn vibex_message_composer_insertion_in(
+    text: &str,
+    attachments: &[MessageAttachment],
     mut serial: u64,
+    clipboard_bucket: Option<&Path>,
 ) -> Option<(String, Vec<InlineComposerAttachment>, u64)> {
     if attachments.len() > VIBEX_MESSAGE_CLIPBOARD_MAX_ATTACHMENTS {
         return None;
@@ -101050,6 +101109,11 @@ fn vibex_message_composer_insertion(
             UserMessageInlineSegment::Attachment(attachment) => {
                 let mut composer_attachment =
                     composer_attachment_from_message(&attachment, String::new());
+                if composer_attachment.path.is_none()
+                    && let Some(path) = message_attachment_image_file(&attachment, clipboard_bucket)
+                {
+                    composer_attachment.path = Some(path.to_string_lossy().into_owned());
+                }
                 if !composer_attachment.is_image() || composer_attachment.path.is_none() {
                     return None;
                 }
@@ -165611,5 +165675,151 @@ mod route_picker_tests {
                 .expect("edited queued message must preserve image attachment URI");
             assert_eq!(saved_uri, format!("file://{materialized_path}"));
         });
+    }
+
+    #[test]
+    fn vibex_message_composer_insertion_materializes_data_image_attachments() {
+        let bucket = tempfile::tempdir().expect("temp clipboard bucket");
+        let mut png_bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        png_bytes.extend((0..256).map(|idx| (idx % 251) as u8));
+        let data_uri = format!(
+            "data:image/png;base64,{}",
+            BASE64_STANDARD.encode(&png_bytes)
+        );
+        let attachment = MessageAttachment {
+            label: "remote-shot.png".into(),
+            mime_type: Some("image/png".into()),
+            uri: Some(data_uri),
+            inline_text_offset: Some(6),
+        };
+
+        let (insertion, inline_attachments, serial) = vibex_message_composer_insertion_in(
+            "check this",
+            std::slice::from_ref(&attachment),
+            4,
+            Some(bucket.path()),
+        )
+        .expect("data:image/ clipboard attachment should materialize into composer insertion");
+        assert_eq!(serial, 5);
+        assert_eq!(inline_attachments.len(), 1);
+        let local_path = inline_attachments[0]
+            .attachment
+            .path
+            .as_deref()
+            .expect("materialized clipboard attachment should have a local path");
+        assert_eq!(
+            std::fs::read(local_path).expect("materialized file should be readable"),
+            png_bytes
+        );
+        let (round_trip_text, round_trip_attachments) =
+            composer_submission_payload(&insertion, &inline_attachments);
+        assert_eq!(round_trip_text, "check this");
+        assert_eq!(round_trip_attachments.len(), 1);
+        assert_eq!(
+            round_trip_attachments[0].uri.as_deref(),
+            Some(format!("file://{local_path}").as_str())
+        );
+        assert_eq!(round_trip_attachments[0].inline_text_offset, Some(6));
+    }
+
+    #[gpui::test]
+    fn open_message_attachment_preview_materializes_data_image_attachment(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct QueuePreviewProbe {
+            workbench: Entity<VibexWorkbench>,
+        }
+
+        impl Render for QueuePreviewProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let home = tempfile::tempdir().expect("temp home");
+        let (probe, cx) = cx.add_window_view(|window, cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            let workbench =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            QueuePreviewProbe { workbench }
+        });
+        let workbench = probe.read_with(cx, |probe, _| probe.workbench.clone());
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::new_rgba8(2, 2)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode 2x2 png");
+        let data_uri = format!(
+            "data:image/png;base64,{}",
+            BASE64_STANDARD.encode(&png_bytes)
+        );
+        let attachment = MessageAttachment {
+            label: "queued-remote.png".into(),
+            mime_type: Some("image/png".into()),
+            uri: Some(data_uri),
+            inline_text_offset: Some(0),
+        };
+
+        workbench.update_in(cx, |workbench: &mut VibexWorkbench, window, cx| {
+            workbench.config = Some(vibex_desktop_runtime::DesktopRuntimeConfig::isolated_test(
+                home.path(),
+            ));
+            workbench.open_message_attachment_preview(attachment, window, cx);
+            let preview = workbench
+                .attachment_image_preview
+                .as_ref()
+                .expect("data:image/ queued attachment should open preview");
+            assert_eq!(preview.attachment.label, "queued-remote.png");
+            let preview_path = preview
+                .attachment
+                .path
+                .as_deref()
+                .expect("preview should point at materialized local file");
+            assert_eq!(
+                std::fs::read(preview_path).expect("preview file should exist"),
+                png_bytes
+            );
+            assert!(workbench.agent_error.is_none());
+        });
+    }
+
+    #[test]
+    fn remote_scheduled_new_session_and_catalog_concurrency_invariants() {
+        let source = include_str!("app.rs");
+
+        let sync_unsynced = source
+            .split_once("    fn sync_unsynced_remote_composer_queue_messages(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    fn apply_remote_sidebar_organization_snapshot(")
+            })
+            .map(|(body, _)| body)
+            .expect("sync_unsynced_remote_composer_queue_messages should remain inspectable");
+        assert!(sync_unsynced.contains("pending_new_session"));
+
+        let session_ready = source
+            .split_once("\n                    NewSessionCreateSignal::SessionReady(\n")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n                    NewSessionCreateSignal::InitialTurnInterruptSettled(")
+            })
+            .map(|(body, _)| body)
+            .expect("SessionReady handler should remain inspectable");
+        assert!(session_ready.contains("this.sync_unsynced_remote_composer_queue_messages(cx);"));
+
+        let queue_chip = source
+            .split_once("    fn render_composer_queue_attachment_chip(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    fn render_composer_queue_inline_content(")
+            })
+            .map(|(body, _)| body)
+            .expect("render_composer_queue_attachment_chip should remain inspectable");
+        assert!(queue_chip.contains("this.open_message_attachment_preview("));
+
+        let configured_catalog = source
+            .split_once("    fn load_agent_configured_catalog(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn load_agent_overview("))
+            .map(|(body, _)| body)
+            .expect("load_agent_configured_catalog should remain inspectable");
+        assert!(configured_catalog.contains("remote_rpc_concurrency_limit"));
     }
 }

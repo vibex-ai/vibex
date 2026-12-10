@@ -167,6 +167,21 @@ use crate::transport::{
     RemoteInboundEvent, RemoteLifecycleSignal, RemoteTransport, RemoteTransportEvent,
 };
 
+/// Client-side ceiling for simultaneously in-flight RPCs on one remote
+/// connection. Kept below the gateway's default 32-slot limit so authority
+/// switch bursts queue smoothly in memory instead of tripping
+/// `remote_rpc_concurrency_limit`.
+#[cfg(not(target_family = "wasm"))]
+const DEFAULT_CLIENT_MAX_IN_FLIGHT_RPCS: usize = 24;
+
+/// Bounded retry backoff when the remote gateway still responds with
+/// `remote_rpc_concurrency_limit` (for instance when a server configures a
+/// lower per-connection ceiling). The gateway rejects concurrency-limit
+/// requests strictly before dispatching any handler, so retrying is safe for
+/// both reads and mutations.
+#[cfg(not(target_family = "wasm"))]
+const REMOTE_RPC_CONCURRENCY_RETRY_BACKOFF_MS: [u64; 4] = [50, 120, 250, 500];
+
 /// Typed remote adapter over one transport.  It owns no domain authority; all
 /// mutations are delegated to the PC RemoteGateway through the shared v2 RPC
 /// envelope.
@@ -175,6 +190,8 @@ pub struct WebRemoteBackend {
     capabilities: Arc<Mutex<BackendCapabilitySnapshot>>,
     unknown_mutation_queries: Arc<Mutex<BTreeMap<String, UnknownMutationQuery>>>,
     disconnect_drain: Arc<Mutex<DisconnectDrainState>>,
+    #[cfg(not(target_family = "wasm"))]
+    rpc_concurrency_slots: Arc<tokio::sync::Semaphore>,
     auth: RemoteAuthProof,
 }
 
@@ -338,6 +355,8 @@ impl Clone for WebRemoteBackend {
             capabilities: self.capabilities.clone(),
             unknown_mutation_queries: self.unknown_mutation_queries.clone(),
             disconnect_drain: self.disconnect_drain.clone(),
+            #[cfg(not(target_family = "wasm"))]
+            rpc_concurrency_slots: self.rpc_concurrency_slots.clone(),
             auth: self.auth.clone(),
         }
     }
@@ -350,6 +369,10 @@ impl WebRemoteBackend {
             capabilities: Arc::new(Mutex::new(remote_capabilities(None))),
             unknown_mutation_queries: Arc::new(Mutex::new(BTreeMap::new())),
             disconnect_drain: Arc::new(Mutex::new(DisconnectDrainState::default())),
+            #[cfg(not(target_family = "wasm"))]
+            rpc_concurrency_slots: Arc::new(tokio::sync::Semaphore::new(
+                DEFAULT_CLIENT_MAX_IN_FLIGHT_RPCS,
+            )),
             auth,
         }
     }
@@ -916,6 +939,33 @@ impl WebRemoteBackend {
                 expected_generation: generation,
             });
         }
+        #[cfg(not(target_family = "wasm"))]
+        let response = {
+            let mut attempt = 0usize;
+            loop {
+                let permit = self.rpc_concurrency_slots.acquire().await.map_err(|_| {
+                    BackendError::offline(
+                        "remote_rpc_client_closed",
+                        "remote RPC concurrency gate is closed",
+                    )
+                })?;
+                let result = self.transport.request(request.clone()).await;
+                drop(permit);
+                match result {
+                    Ok(response) => break response,
+                    Err(error)
+                        if error.code == "remote_rpc_concurrency_limit"
+                            && attempt < REMOTE_RPC_CONCURRENCY_RETRY_BACKOFF_MS.len() =>
+                    {
+                        let delay_ms = REMOTE_RPC_CONCURRENCY_RETRY_BACKOFF_MS[attempt];
+                        attempt += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        #[cfg(target_family = "wasm")]
         let response = self.transport.request(request).await?;
         response.payload.ok_or_else(|| {
             BackendError::failed(
@@ -11303,5 +11353,301 @@ mod tests {
             "remote_socket_down",
             "socket was closed before write"
         )));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn rpc_burst_is_paced_below_gateway_concurrency_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ConcurrencyTrackingTransport {
+            in_flight: Arc<AtomicUsize>,
+            max_in_flight: Arc<AtomicUsize>,
+            total_requests: Arc<AtomicUsize>,
+            server_limit: usize,
+        }
+
+        impl RemoteTransport for ConcurrencyTrackingTransport {
+            fn state(&self) -> crate::transport::RemoteConnectionSnapshot {
+                crate::transport::RemoteConnectionSnapshot {
+                    state: RemoteConnectionState::Online,
+                    ..Default::default()
+                }
+            }
+
+            fn server_info(&self) -> Option<vibex_core::RemoteServerInfoV2> {
+                None
+            }
+
+            fn gateway_info(&self) -> Option<crate::transport::RemoteGatewayInfo> {
+                None
+            }
+
+            fn connect(&self) -> BackendFuture<'_, vibex_core::RemoteServerInfoV2> {
+                MockTransport::unavailable()
+            }
+
+            fn disconnect(&self) -> BackendFuture<'_, ()> {
+                MockTransport::unavailable()
+            }
+
+            fn request(
+                &self,
+                request: vibex_core::RemoteRpcRequestV2,
+            ) -> BackendFuture<'_, vibex_core::RemoteRpcResponseV2> {
+                let in_flight = self.in_flight.clone();
+                let max_in_flight = self.max_in_flight.clone();
+                let total_requests = self.total_requests.clone();
+                let server_limit = self.server_limit;
+                Box::pin(async move {
+                    let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(current, Ordering::SeqCst);
+                    total_requests.fetch_add(1, Ordering::SeqCst);
+                    if current > server_limit {
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        return Err(BackendError::conflict(
+                            "remote_rpc_concurrency_limit",
+                            "remote RPC concurrency limit was reached",
+                        ));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    Ok(vibex_core::RemoteRpcResponseV2 {
+                        request_id: request.request_id,
+                        correlation_id: None,
+                        payload: Some(
+                            serde_json::to_value(vibex_core::RemoteProviderProfileListResponse {
+                                profiles: Vec::new(),
+                            })
+                            .unwrap(),
+                        ),
+                        error: None,
+                        metadata: Default::default(),
+                        completed_at_ms: unix_timestamp_ms(),
+                    })
+                })
+            }
+
+            fn subscribe(
+                &self,
+                _request: vibex_core::RemoteSubscribeRequestV2,
+            ) -> BackendFuture<'_, vibex_core::RemoteSubscriptionAcceptedV2> {
+                MockTransport::unavailable()
+            }
+
+            fn attach(
+                &self,
+                _request: vibex_core::RemoteAttachRequestV2,
+            ) -> BackendFuture<'_, vibex_core::RemoteAttachmentAcceptedV2> {
+                MockTransport::unavailable()
+            }
+
+            fn detach(&self, _attachment_id: String) -> BackendFuture<'_, ()> {
+                MockTransport::unavailable()
+            }
+
+            fn send_binary(&self, _frame: vibex_core::RemoteBinaryFrame) -> BackendFuture<'_, ()> {
+                MockTransport::unavailable()
+            }
+
+            fn next_event(&self) -> BackendFuture<'_, Option<RemoteTransportEvent>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn heartbeat(&self) -> BackendFuture<'_, ()> {
+                MockTransport::unavailable()
+            }
+
+            fn apply_lifecycle_signal(&self, _signal: RemoteLifecycleSignal) {}
+
+            fn cursors(&self) -> Vec<vibex_core::RemoteStreamCursor> {
+                Vec::new()
+            }
+        }
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let total_requests = Arc::new(AtomicUsize::new(0));
+        let transport = Arc::new(ConcurrencyTrackingTransport {
+            in_flight: in_flight.clone(),
+            max_in_flight: max_in_flight.clone(),
+            total_requests: total_requests.clone(),
+            server_limit: 32,
+        });
+        let backend = WebRemoteBackend::new(
+            transport,
+            RemoteAuthProof {
+                device_id: vibex_core::DeviceId::new(),
+                auth_token: "test-token".to_string(),
+            },
+        );
+
+        let mut handles = Vec::new();
+        for _ in 0..48 {
+            let cloned = backend.clone();
+            handles.push(tokio::spawn(async move { cloned.list_profiles().await }));
+        }
+        for handle in handles {
+            let profiles = handle
+                .await
+                .expect("task should join")
+                .expect("paced burst RPC should succeed without hitting gateway limit");
+            assert!(profiles.is_empty());
+        }
+        assert_eq!(total_requests.load(Ordering::SeqCst), 48);
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) <= super::DEFAULT_CLIENT_MAX_IN_FLIGHT_RPCS,
+            "client semaphore should cap in-flight RPCs at {} (observed {})",
+            super::DEFAULT_CLIENT_MAX_IN_FLIGHT_RPCS,
+            max_in_flight.load(Ordering::SeqCst)
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn rpc_retries_transient_remote_rpc_concurrency_limit_and_succeeds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TransientLimitTransport {
+            failures_remaining: Arc<AtomicUsize>,
+            attempts: Arc<AtomicUsize>,
+        }
+
+        impl RemoteTransport for TransientLimitTransport {
+            fn state(&self) -> crate::transport::RemoteConnectionSnapshot {
+                crate::transport::RemoteConnectionSnapshot {
+                    state: RemoteConnectionState::Online,
+                    ..Default::default()
+                }
+            }
+
+            fn server_info(&self) -> Option<vibex_core::RemoteServerInfoV2> {
+                None
+            }
+
+            fn gateway_info(&self) -> Option<crate::transport::RemoteGatewayInfo> {
+                None
+            }
+
+            fn connect(&self) -> BackendFuture<'_, vibex_core::RemoteServerInfoV2> {
+                MockTransport::unavailable()
+            }
+
+            fn disconnect(&self) -> BackendFuture<'_, ()> {
+                MockTransport::unavailable()
+            }
+
+            fn request(
+                &self,
+                request: vibex_core::RemoteRpcRequestV2,
+            ) -> BackendFuture<'_, vibex_core::RemoteRpcResponseV2> {
+                let failures_remaining = self.failures_remaining.clone();
+                let attempts = self.attempts.clone();
+                Box::pin(async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    if failures_remaining
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |rem| rem.checked_sub(1))
+                        .is_ok()
+                    {
+                        return Err(BackendError::conflict(
+                            "remote_rpc_concurrency_limit",
+                            "remote RPC concurrency limit was reached",
+                        ));
+                    }
+                    Ok(vibex_core::RemoteRpcResponseV2 {
+                        request_id: request.request_id,
+                        correlation_id: None,
+                        payload: Some(
+                            serde_json::to_value(vibex_core::RemoteProviderProfileListResponse {
+                                profiles: Vec::new(),
+                            })
+                            .unwrap(),
+                        ),
+                        error: None,
+                        metadata: Default::default(),
+                        completed_at_ms: unix_timestamp_ms(),
+                    })
+                })
+            }
+
+            fn subscribe(
+                &self,
+                _request: vibex_core::RemoteSubscribeRequestV2,
+            ) -> BackendFuture<'_, vibex_core::RemoteSubscriptionAcceptedV2> {
+                MockTransport::unavailable()
+            }
+
+            fn attach(
+                &self,
+                _request: vibex_core::RemoteAttachRequestV2,
+            ) -> BackendFuture<'_, vibex_core::RemoteAttachmentAcceptedV2> {
+                MockTransport::unavailable()
+            }
+
+            fn detach(&self, _attachment_id: String) -> BackendFuture<'_, ()> {
+                MockTransport::unavailable()
+            }
+
+            fn send_binary(&self, _frame: vibex_core::RemoteBinaryFrame) -> BackendFuture<'_, ()> {
+                MockTransport::unavailable()
+            }
+
+            fn next_event(&self) -> BackendFuture<'_, Option<RemoteTransportEvent>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn heartbeat(&self) -> BackendFuture<'_, ()> {
+                MockTransport::unavailable()
+            }
+
+            fn apply_lifecycle_signal(&self, _signal: RemoteLifecycleSignal) {}
+
+            fn cursors(&self) -> Vec<vibex_core::RemoteStreamCursor> {
+                Vec::new()
+            }
+        }
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let transport = Arc::new(TransientLimitTransport {
+            failures_remaining: Arc::new(AtomicUsize::new(2)),
+            attempts: attempts.clone(),
+        });
+        let backend = WebRemoteBackend::new(
+            transport,
+            RemoteAuthProof {
+                device_id: vibex_core::DeviceId::new(),
+                auth_token: "test-token".to_string(),
+            },
+        );
+
+        let profiles = backend
+            .list_profiles()
+            .await
+            .expect("transient concurrency limit should succeed after retry");
+        assert!(profiles.is_empty());
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        // Exhausting all retry attempts still surfaces the original error.
+        let exhausted_attempts = Arc::new(AtomicUsize::new(0));
+        let exhausted_transport = Arc::new(TransientLimitTransport {
+            failures_remaining: Arc::new(AtomicUsize::new(99)),
+            attempts: exhausted_attempts.clone(),
+        });
+        let exhausted_backend = WebRemoteBackend::new(
+            exhausted_transport,
+            RemoteAuthProof {
+                device_id: vibex_core::DeviceId::new(),
+                auth_token: "test-token".to_string(),
+            },
+        );
+        let err = exhausted_backend
+            .list_profiles()
+            .await
+            .expect_err("persistent concurrency limit should surface error once retries exhaust");
+        assert_eq!(err.code, "remote_rpc_concurrency_limit");
+        assert_eq!(
+            exhausted_attempts.load(Ordering::SeqCst),
+            1 + super::REMOTE_RPC_CONCURRENCY_RETRY_BACKOFF_MS.len()
+        );
     }
 }
