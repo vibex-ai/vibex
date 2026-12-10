@@ -1311,6 +1311,21 @@ fn render_custom_group_header(
     header
 }
 
+fn create_room_command_for_selection(selected_ids: &[BotId]) -> Option<BotSpaceCommand> {
+    let mut member_bot_ids = Vec::with_capacity(selected_ids.len());
+    for id in selected_ids {
+        if !member_bot_ids.iter().any(|existing| existing == id) {
+            member_bot_ids.push(id.clone());
+        }
+    }
+    let lead_bot_id = member_bot_ids.first().cloned()?;
+    Some(BotSpaceCommand::CreateRoom {
+        title: String::new(),
+        member_bot_ids,
+        lead_bot_id: Some(lead_bot_id),
+    })
+}
+
 fn render_multi_select_bar(
     snap: &BotSpaceSnapshot,
     selected_ids: &[BotId],
@@ -1416,6 +1431,8 @@ fn render_multi_select_bar(
         );
 
     if selected_count > 0 {
+        let sel_room = selected_ids.to_vec();
+        let b_room = bridge.clone();
         let sel_pause = selected_ids.to_vec();
         let b_pause = bridge.clone();
         let sel_pin = selected_ids.to_vec();
@@ -1434,7 +1451,21 @@ fn render_multi_select_bar(
             .flex_row()
             .flex_wrap()
             .items_center()
-            .gap(px(5.0));
+            .gap(px(5.0))
+            .child(pill_button(
+                locale.tr("Create Group", "建立群聊", "建立群聊"),
+                Some(icons::users()),
+                with_alpha(theme.primary, 0.14),
+                with_alpha(theme.primary, 0.24),
+                theme.primary,
+                None,
+                move || {
+                    if let Some(cmd) = create_room_command_for_selection(&sel_room) {
+                        b_room.send(cmd);
+                        signals.exit_multi_select();
+                    }
+                },
+            ));
 
         if !snap.custom_groups.is_empty() || any_grouped {
             actions = actions.child(pill_button(
@@ -1766,6 +1797,23 @@ fn render_context_menu_overlay(
                         .text_color(theme.fg_muted),
                     ),
                 );
+
+                let b_room = bridge.clone();
+                let ids_room = batch_ids.clone();
+                card = card.child(render_menu_row(
+                    locale.tr("Create Group", "建立群聊", "建立群聊"),
+                    Some(icons::users()),
+                    false,
+                    false,
+                    theme,
+                    move || {
+                        if let Some(cmd) = create_room_command_for_selection(&ids_room) {
+                            b_room.send(cmd);
+                            signals.exit_multi_select();
+                        }
+                        signals.context_menu.set(None);
+                    },
+                ));
 
                 let b_pause = bridge.clone();
                 let ids_pause = batch_ids.clone();
@@ -3111,6 +3159,7 @@ mod tests {
             active_workers: Vec::new(),
             needs_you: Vec::new(),
             pending_waits: Vec::new(),
+            pending_offers: Vec::new(),
             open_items: Vec::new(),
             unread_count: 0,
             first_look: None,
@@ -3168,6 +3217,25 @@ mod tests {
             drag_payload_bot_ids(&bid("b1"), true, &toggled),
             vec![bid("b1")]
         );
+    }
+
+    #[test]
+    fn create_room_command_builds_deduplicated_members_with_first_as_lead() {
+        assert!(create_room_command_for_selection(&[]).is_none());
+
+        let selected = vec![bid("b2"), bid("b1"), bid("b2")];
+        match create_room_command_for_selection(&selected) {
+            Some(BotSpaceCommand::CreateRoom {
+                title,
+                member_bot_ids,
+                lead_bot_id,
+            }) => {
+                assert!(title.is_empty());
+                assert_eq!(member_bot_ids, vec![bid("b2"), bid("b1")]);
+                assert_eq!(lead_bot_id, Some(bid("b2")));
+            }
+            other => panic!("expected CreateRoom command, got {other:?}"),
+        }
     }
 
     #[test]

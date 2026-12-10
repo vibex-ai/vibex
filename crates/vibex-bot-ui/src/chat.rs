@@ -5275,6 +5275,7 @@ pub fn render_room_chat_stage(
                 let is_thinking_placeholder = streaming.text.trim().is_empty();
                 let bubble = if is_thinking_placeholder {
                     view()
+                        .flex_shrink_0()
                         .px(px(15.0))
                         .py(px(12.0))
                         .rounded(px(19.0))
@@ -5293,8 +5294,9 @@ pub fn render_room_chat_stage(
                         .text_size(px(13.5))
                         .text_color(theme.fg);
                     view()
+                        .flex_shrink(1.0)
                         .min_w(px(0.0))
-                        .max_w(relative(1.0))
+                        .max_w(bot_max_w)
                         .overflow_hidden()
                         .px(px(15.0))
                         .py(px(10.0))
@@ -5304,17 +5306,24 @@ pub fn render_room_chat_stage(
                         .child(md_view)
                 };
 
-                let mut sender_header = view().pl(px(4.0)).flex_row().items_center().gap(px(6.0));
-                if let Some(st) = sender_status {
-                    sender_header = sender_header.child(bot_avatar_circle(
-                        &st.bot.avatar,
+                let avatar_slot = view()
+                    .w(px(ROOM_BOT_AVATAR_SIZE))
+                    .flex_shrink_0()
+                    .pt(px(2.0))
+                    .child(render_room_bot_avatar_badge(
+                        sender_status,
+                        &streaming.sender_label,
                         BotExpressionState::Working,
-                        18.0,
-                        theme.dark,
-                        false,
+                        true,
+                        accent,
+                        theme,
                     ));
-                }
-                sender_header = sender_header
+
+                let sender_header = view()
+                    .pl(px(4.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
                     .child(
                         text(streaming.sender_label.clone())
                             .text_size(px(11.5))
@@ -5330,18 +5339,27 @@ pub fn render_room_chat_stage(
                     );
 
                 let col = view()
-                    .flex_shrink(1.0)
+                    .flex_1()
                     .min_w(px(0.0))
-                    .max_w(bot_max_w)
                     .gap(px(3.0))
                     .child(sender_header)
-                    .child(bubble);
+                    .child(
+                        view()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .items_end()
+                            .child(bubble),
+                    );
                 stream = stream.child(
                     view()
                         .w_full()
                         .min_w(px(0.0))
                         .pt(px(13.0))
                         .flex_row()
+                        .items_start()
+                        .gap(px(10.0))
+                        .child(avatar_slot)
                         .child(col),
                 );
             }
@@ -5737,6 +5755,49 @@ pub fn render_room_chat_stage(
         .child(composer)
 }
 
+const ROOM_BOT_AVATAR_SIZE: f32 = 30.0;
+
+fn room_bot_fallback_monogram(sender_label: &str) -> String {
+    sender_label
+        .trim()
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().collect::<String>())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "B".to_string())
+}
+
+fn render_room_bot_avatar_badge(
+    sender_status: Option<&BotStatusSnapshot>,
+    sender_label: &str,
+    expression: BotExpressionState,
+    show_working_halo: bool,
+    accent: Hsla,
+    theme: SpaceTheme,
+) -> impl IntoElement {
+    let container = view()
+        .size(px(ROOM_BOT_AVATAR_SIZE))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center();
+    if let Some(st) = sender_status {
+        container.child(bot_avatar_circle(
+            &st.bot.avatar,
+            expression,
+            ROOM_BOT_AVATAR_SIZE,
+            theme.dark,
+            show_working_halo,
+        ))
+    } else {
+        container.rounded_full().bg(with_alpha(accent, 0.16)).child(
+            text(room_bot_fallback_monogram(sender_label))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(accent),
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_room_message_row(
     msg: &BotRoomMessage,
@@ -5846,6 +5907,7 @@ fn render_room_message_row(
             let mention_target = sender_status
                 .map(|s| format!("@{} ", s.bot.name))
                 .unwrap_or_else(|| format!("@{} ", msg.sender_label));
+            let mention_for_avatar = mention_target.clone();
             let b_copy = bridge.clone();
 
             let md_view = text_view()
@@ -5858,8 +5920,9 @@ fn render_room_message_row(
                 .text_color(theme.fg);
 
             let mut bubble = view()
+                .flex_shrink(1.0)
                 .min_w(px(0.0))
-                .max_w(relative(1.0))
+                .max_w(bot_max_w)
                 .overflow_hidden()
                 .px(px(15.0))
                 .py(px(10.0))
@@ -5875,34 +5938,35 @@ fn render_room_message_row(
                 bubble = bubble.rounded_bl(px(5.0));
             }
 
-            let mut col = view()
-                .flex_shrink(1.0)
-                .min_w(px(0.0))
-                .max_w(bot_max_w)
-                .gap(px(3.0));
-            if !same_as_prev {
-                col = col.child(
-                    button()
-                        .on_press(move || {
-                            let mut cur = composer_text.get();
-                            if !cur.is_empty() && !cur.ends_with(' ') {
-                                cur.push(' ');
-                            }
-                            cur.push_str(&mention_target);
-                            composer_text.set(cur);
-                        })
-                        .pl(px(4.0))
-                        .cursor_pointer()
-                        .hover(|s| s.opacity(0.8))
-                        .child(
-                            text(msg.sender_label.clone())
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(accent),
-                        ),
-                );
-            }
-            col = col.child(bubble);
+            let avatar_slot = if !same_as_prev {
+                view()
+                    .w(px(ROOM_BOT_AVATAR_SIZE))
+                    .flex_shrink_0()
+                    .pt(px(2.0))
+                    .child(
+                        button()
+                            .on_press(move || {
+                                let mut cur = composer_text.get();
+                                if !cur.is_empty() && !cur.ends_with(' ') {
+                                    cur.push(' ');
+                                }
+                                cur.push_str(&mention_for_avatar);
+                                composer_text.set(cur);
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.85))
+                            .child(render_room_bot_avatar_badge(
+                                sender_status,
+                                &msg.sender_label,
+                                BotExpressionState::Idle,
+                                false,
+                                accent,
+                                theme,
+                            )),
+                    )
+            } else {
+                view().w(px(ROOM_BOT_AVATAR_SIZE)).flex_shrink_0()
+            };
 
             let actions = view()
                 .flex_shrink_0()
@@ -5932,14 +5996,50 @@ fn render_room_message_row(
                     move || b_copy.send(BotSpaceCommand::CopyText(copy_txt.clone())),
                 ));
 
+            let mut col = view().flex_1().min_w(px(0.0)).gap(px(3.0));
+            if !same_as_prev {
+                col = col.child(
+                    view().flex_row().items_center().child(
+                        button()
+                            .on_press(move || {
+                                let mut cur = composer_text.get();
+                                if !cur.is_empty() && !cur.ends_with(' ') {
+                                    cur.push(' ');
+                                }
+                                cur.push_str(&mention_target);
+                                composer_text.set(cur);
+                            })
+                            .pl(px(4.0))
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.8))
+                            .child(
+                                text(msg.sender_label.clone())
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(accent),
+                            ),
+                    ),
+                );
+            }
+            col = col.child(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_end()
+                    .gap(px(8.0))
+                    .child(bubble)
+                    .child(actions),
+            );
+
             view()
                 .w_full()
                 .min_w(px(0.0))
                 .flex_row()
-                .items_end()
-                .gap(px(8.0))
+                .items_start()
+                .gap(px(10.0))
+                .child(avatar_slot)
                 .child(col)
-                .child(actions)
         }
     }
 }
@@ -8474,5 +8574,12 @@ mod tests {
         assert_eq!(plan.total_count, 3);
         assert_eq!(plan.running_step.as_deref(), Some("派发后台 Agent 跑测试"));
         assert!(!plan.all_completed);
+    }
+
+    #[test]
+    fn room_bot_fallback_monogram_handles_latin_cjk_and_blank_labels() {
+        assert_eq!(super::room_bot_fallback_monogram("小猫"), "小");
+        assert_eq!(super::room_bot_fallback_monogram("  atlas"), "A");
+        assert_eq!(super::room_bot_fallback_monogram("   "), "B");
     }
 }
