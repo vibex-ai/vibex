@@ -29,7 +29,9 @@ pub use crate::bridge::{
     BotFilePreviewSnapshot, BotIdleCandidate, BotProjectChoice, BotRoomStreamingReply,
     BotRoutinePreset, BotSidebarGroup, BotSpaceAppearance, BotSpaceBridge, BotSpaceCommand,
     BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget, BotWorkspaceChoice,
-    BotWorkspaceFileItem, OverlayDismissScope, ThemeRgba,
+    BotWorkspaceFileItem, DEFAULT_BOT_INSPECTOR_WIDTH, MAX_BOT_INSPECTOR_WIDTH,
+    MIN_BOT_CHAT_PANE_WIDTH, MIN_BOT_INSPECTOR_WIDTH, OverlayDismissScope, ThemeRgba,
+    clamp_bot_inspector_width,
 };
 
 use crate::{
@@ -231,6 +233,14 @@ pub fn BotMainRoot() -> impl IntoElement {
     let runtime_menu_open = signal(false);
     let chat_runtime_picker = BotRuntimePickerSignals::new();
     let inspector_open = signal(false);
+    let initial_inspector_width = snapshot.with_untracked(|s| {
+        clamp_bot_inspector_width(
+            s.inspector_width.unwrap_or(DEFAULT_BOT_INSPECTOR_WIDTH),
+            0.0,
+        )
+    });
+    let inspector_width = signal(initial_inspector_width);
+    let inspector_resizing = signal(false);
     let inspector_signals = BotInspectorSignals::new();
     let create_signals = BotCreateSignals::new();
     let last_stage_key = stored(Option::<MainStageKey>::None);
@@ -257,6 +267,19 @@ pub fn BotMainRoot() -> impl IntoElement {
     let stage_key = computed(move || snapshot.with(resolve_main_stage_key));
     let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
 
+    // Sync persisted inspector width from host snapshots when not actively dragging.
+    effect(move || {
+        let persisted = snapshot.with(|s| s.inspector_width);
+        if !inspector_resizing.get_untracked()
+            && let Some(width) = persisted
+        {
+            let clamped = clamp_bot_inspector_width(width, 0.0);
+            if (inspector_width.get_untracked() - clamped).abs() >= 0.5 {
+                inspector_width.set(clamped);
+            }
+        }
+    });
+
     // Reset transient composer overlays when switching between Bot/Group stages,
     // and clear Create Bot wizard state after a successful creation finishes.
     effect(move || {
@@ -275,6 +298,7 @@ pub fn BotMainRoot() -> impl IntoElement {
                 runtime_menu_open.set(false);
                 chat_runtime_picker.reset();
                 inspector_signals.runtime_edit_open.set(false);
+                inspector_resizing.set(false);
                 new_group_title_focused.set(false);
             }
         }
@@ -283,6 +307,7 @@ pub fn BotMainRoot() -> impl IntoElement {
     effect(move || {
         if !inspector_open.get() {
             inspector_signals.runtime_edit_open.set(false);
+            inspector_resizing.set(false);
         }
     });
 
@@ -339,6 +364,7 @@ pub fn BotMainRoot() -> impl IntoElement {
                 }
                 MainStageKey::DirectChat(bot_id) => {
                     let b_inspector = b.clone();
+                    let b_resize = b.clone();
                     let bid_inspector = bot_id.clone();
                     view()
                         .size_full()
@@ -358,60 +384,43 @@ pub fn BotMainRoot() -> impl IntoElement {
                             inspector_signals.tab,
                             avatar_clock,
                         ))
-                        .child(
-                            view()
-                                .h_full()
-                                .flex_shrink_0()
-                                .overflow_hidden()
-                                .w(move || {
-                                    if inspector_open.get() {
-                                        px(328.0)
+                        .child(render_inspector_drawer(
+                            inspector_open,
+                            inspector_width,
+                            inspector_resizing,
+                            main_stage_size,
+                            theme_memo,
+                            b_resize,
+                            move || {
+                                let b_i = b_inspector.clone();
+                                let bid = bid_inspector.clone();
+                                dynamic(move || {
+                                    let snap = snapshot.get();
+                                    let theme = SpaceTheme::from_snapshot(&snap);
+                                    if let Some(status) =
+                                        snap.statuses.iter().find(|s| s.bot.id == bid)
+                                    {
+                                        render_bot_inspector(
+                                            &snap,
+                                            status,
+                                            theme,
+                                            b_i.clone(),
+                                            inspector_signals,
+                                            inspector_open,
+                                            avatar_clock,
+                                        )
+                                        .into_element()
                                     } else {
-                                        px(0.0)
+                                        view().into_element()
                                     }
                                 })
-                                .opacity(move || {
-                                    if inspector_open.get() {
-                                        1.0_f32
-                                    } else {
-                                        0.0_f32
-                                    }
-                                })
-                                .transition_all()
-                                .duration(180.0)
-                                .ease_out()
-                                .child(when(
-                                    move || inspector_open.get(),
-                                    move || {
-                                        let b_i = b_inspector.clone();
-                                        let bid = bid_inspector.clone();
-                                        dynamic(move || {
-                                            let snap = snapshot.get();
-                                            let theme = SpaceTheme::from_snapshot(&snap);
-                                            if let Some(status) =
-                                                snap.statuses.iter().find(|s| s.bot.id == bid)
-                                            {
-                                                render_bot_inspector(
-                                                    &snap,
-                                                    status,
-                                                    theme,
-                                                    b_i.clone(),
-                                                    inspector_signals,
-                                                    inspector_open,
-                                                    avatar_clock,
-                                                )
-                                                .into_element()
-                                            } else {
-                                                view().into_element()
-                                            }
-                                        })
-                                    },
-                                )),
-                        )
+                            },
+                        ))
                         .into_element()
                 }
                 MainStageKey::RoomChat(room_id) => {
                     let b_inspector = b.clone();
+                    let b_resize = b.clone();
                     let rid_inspector = room_id.clone();
                     view()
                         .size_full()
@@ -428,55 +437,35 @@ pub fn BotMainRoot() -> impl IntoElement {
                             inspector_signals.tab,
                             avatar_clock,
                         ))
-                        .child(
-                            view()
-                                .h_full()
-                                .flex_shrink_0()
-                                .overflow_hidden()
-                                .w(move || {
-                                    if inspector_open.get() {
-                                        px(328.0)
+                        .child(render_inspector_drawer(
+                            inspector_open,
+                            inspector_width,
+                            inspector_resizing,
+                            main_stage_size,
+                            theme_memo,
+                            b_resize,
+                            move || {
+                                let b_i = b_inspector.clone();
+                                let rid = rid_inspector.clone();
+                                dynamic(move || {
+                                    let snap = snapshot.get();
+                                    let theme = SpaceTheme::from_snapshot(&snap);
+                                    if let Some(room) = snap.rooms.iter().find(|r| r.id == rid) {
+                                        render_room_inspector(
+                                            &snap,
+                                            room,
+                                            theme,
+                                            b_i.clone(),
+                                            inspector_signals,
+                                            inspector_open,
+                                        )
+                                        .into_element()
                                     } else {
-                                        px(0.0)
+                                        view().into_element()
                                     }
                                 })
-                                .opacity(move || {
-                                    if inspector_open.get() {
-                                        1.0_f32
-                                    } else {
-                                        0.0_f32
-                                    }
-                                })
-                                .transition_all()
-                                .duration(180.0)
-                                .ease_out()
-                                .child(when(
-                                    move || inspector_open.get(),
-                                    move || {
-                                        let b_i = b_inspector.clone();
-                                        let rid = rid_inspector.clone();
-                                        dynamic(move || {
-                                            let snap = snapshot.get();
-                                            let theme = SpaceTheme::from_snapshot(&snap);
-                                            if let Some(room) =
-                                                snap.rooms.iter().find(|r| r.id == rid)
-                                            {
-                                                render_room_inspector(
-                                                    &snap,
-                                                    room,
-                                                    theme,
-                                                    b_i.clone(),
-                                                    inspector_signals,
-                                                    inspector_open,
-                                                )
-                                                .into_element()
-                                            } else {
-                                                view().into_element()
-                                            }
-                                        })
-                                    },
-                                )),
-                        )
+                            },
+                        ))
                         .into_element()
                 }
                 MainStageKey::NewGroup => dynamic(move || {
@@ -576,6 +565,16 @@ pub fn BotMainRoot() -> impl IntoElement {
             s.font_weight(FontWeight(weight))
         })
         .child(workspace_row)
+        .child(when(
+            move || inspector_resizing.get(),
+            move || {
+                view()
+                    .absolute()
+                    .inset(px(0.0))
+                    .z_index(40)
+                    .cursor(Cursor::ColResize)
+            },
+        ))
         .child(chat::render_bubble_context_menu_overlay(
             snapshot,
             bridge_bubble_menu,
@@ -750,6 +749,150 @@ pub fn BotMainRoot() -> impl IntoElement {
                         view().into_element()
                     }
                 })
+            },
+        ))
+}
+
+fn render_inspector_drawer<F, E>(
+    inspector_open: Signal<bool>,
+    inspector_width: Signal<f32>,
+    inspector_resizing: Signal<bool>,
+    main_stage_size: Signal<(f32, f32)>,
+    theme_memo: Memo<SpaceTheme>,
+    bridge: Arc<BotSpaceBridge>,
+    render_inner: F,
+) -> impl IntoElement
+where
+    F: Fn() -> E + 'static,
+    E: IntoElement + 'static,
+{
+    view()
+        .relative()
+        .h_full()
+        .flex_shrink_0()
+        .w(move || {
+            if inspector_open.get() {
+                px(clamp_bot_inspector_width(
+                    inspector_width.get(),
+                    main_stage_size.get().0,
+                ))
+            } else {
+                px(0.0)
+            }
+        })
+        .opacity(move || {
+            if inspector_open.get() {
+                1.0_f32
+            } else {
+                0.0_f32
+            }
+        })
+        .transition_all()
+        .duration(move || {
+            if inspector_resizing.get() {
+                0.0_f32
+            } else {
+                180.0_f32
+            }
+        })
+        .ease_out()
+        .child(
+            view()
+                .size_full()
+                .overflow_hidden()
+                .child(when(move || inspector_open.get(), render_inner)),
+        )
+        .child(when(
+            move || inspector_open.get(),
+            move || {
+                let handle_hovered = signal(false);
+                let drag_start = stored(Option::<(f32, f32)>::None);
+                let last_tap_ms = stored(Option::<f64>::None);
+                let b_release = bridge.clone();
+                let b_terminate = bridge.clone();
+
+                view()
+                    .absolute()
+                    .top(px(0.0))
+                    .bottom(px(0.0))
+                    .left(px(-4.0))
+                    .w(px(9.0))
+                    .z_index(12)
+                    .cursor(Cursor::ColResize)
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_enter(move |_ev: &MouseEvent| handle_hovered.set(true))
+                    .on_mouse_leave(move |_ev: &MouseEvent| handle_hovered.set(false))
+                    .claim_touches(TouchClaim::on_start())
+                    .keep_touches(true)
+                    .on_responder_grant(move |ev: &ResponderEvent| {
+                        let stage_w = main_stage_size.get_untracked().0;
+                        let start_w =
+                            clamp_bot_inspector_width(inspector_width.get_untracked(), stage_w);
+                        drag_start.with(|slot| *slot = Some((ev.page.x.0, start_w)));
+                        inspector_resizing.set(true);
+                    })
+                    .on_responder_move(move |ev: &ResponderEvent| {
+                        let Some((start_x, start_w)) = drag_start.with(|slot| *slot) else {
+                            return;
+                        };
+                        let delta_x = ev.page.x.0 - start_x;
+                        let stage_w = main_stage_size.get_untracked().0;
+                        let next_w = clamp_bot_inspector_width(start_w - delta_x, stage_w);
+                        inspector_width.set(next_w);
+                    })
+                    .on_responder_release(move |ev: &ResponderEvent| {
+                        let start = drag_start.with(|slot| slot.take());
+                        inspector_resizing.set(false);
+                        let Some((start_x, start_w)) = start else {
+                            return;
+                        };
+                        let moved = (ev.page.x.0 - start_x).abs();
+                        let stage_w = main_stage_size.get_untracked().0;
+                        if moved < 3.0 {
+                            let is_double_click = last_tap_ms.with(|slot| {
+                                let hit = slot.is_some_and(|prev| ev.timestamp - prev <= 350.0);
+                                *slot = if hit { None } else { Some(ev.timestamp) };
+                                hit
+                            });
+                            if is_double_click {
+                                let reset_w =
+                                    clamp_bot_inspector_width(DEFAULT_BOT_INSPECTOR_WIDTH, stage_w);
+                                inspector_width.set(reset_w);
+                                b_release.send(BotSpaceCommand::SetInspectorWidth(
+                                    DEFAULT_BOT_INSPECTOR_WIDTH,
+                                ));
+                            }
+                            return;
+                        }
+                        last_tap_ms.with(|slot| *slot = None);
+                        let final_w =
+                            clamp_bot_inspector_width(start_w - (ev.page.x.0 - start_x), stage_w);
+                        inspector_width.set(final_w);
+                        if (final_w - start_w).abs() >= 1.0 {
+                            b_release.send(BotSpaceCommand::SetInspectorWidth(final_w));
+                        }
+                    })
+                    .on_responder_terminate(move |_ev: &ResponderEvent| {
+                        let start = drag_start.with(|slot| slot.take());
+                        inspector_resizing.set(false);
+                        if let Some((_, start_w)) = start {
+                            let cur = inspector_width.get_untracked();
+                            if (cur - start_w).abs() >= 1.0 {
+                                b_terminate.send(BotSpaceCommand::SetInspectorWidth(cur));
+                            }
+                        }
+                    })
+                    .child(view().w(px(2.0)).h_full().bg(move || {
+                        let theme = theme_memo.get();
+                        if inspector_resizing.get() {
+                            theme.primary
+                        } else if handle_hovered.get() {
+                            with_alpha(theme.fg, 0.22)
+                        } else {
+                            with_alpha(theme.fg, 0.0)
+                        }
+                    }))
             },
         ))
 }

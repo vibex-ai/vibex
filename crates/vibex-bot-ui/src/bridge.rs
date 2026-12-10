@@ -441,6 +441,35 @@ impl BotSpaceAppearance {
     }
 }
 
+/// Default width (in logical pixels) of the right Bot / Room Inspector drawer.
+pub const DEFAULT_BOT_INSPECTOR_WIDTH: f32 = 328.0;
+/// Minimum resizable width of the right Bot / Room Inspector drawer.
+pub const MIN_BOT_INSPECTOR_WIDTH: f32 = 280.0;
+/// Maximum resizable width of the right Bot / Room Inspector drawer.
+pub const MAX_BOT_INSPECTOR_WIDTH: f32 = 560.0;
+/// Minimum horizontal space preserved for the chat pane beside an open Inspector.
+pub const MIN_BOT_CHAT_PANE_WIDTH: f32 = 360.0;
+
+/// Clamps a requested Inspector drawer width into `[MIN_BOT_INSPECTOR_WIDTH, MAX_BOT_INSPECTOR_WIDTH]`
+/// while ensuring the adjacent chat pane retains at least [`MIN_BOT_CHAT_PANE_WIDTH`]
+/// whenever `stage_width` is known.
+pub fn clamp_bot_inspector_width(desired: f32, stage_width: f32) -> f32 {
+    let base = if desired.is_finite() {
+        desired
+    } else {
+        DEFAULT_BOT_INSPECTOR_WIDTH
+    };
+    let max_for_stage = if stage_width.is_finite() && stage_width > 0.0 {
+        (stage_width - MIN_BOT_CHAT_PANE_WIDTH).max(MIN_BOT_INSPECTOR_WIDTH)
+    } else {
+        MAX_BOT_INSPECTOR_WIDTH
+    };
+    base.clamp(
+        MIN_BOT_INSPECTOR_WIDTH,
+        MAX_BOT_INSPECTOR_WIDTH.min(max_for_stage),
+    )
+}
+
 /// Immutable state snapshot pushed from GPUI (`VibexWorkbench`) to NSH Bot roots.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BotSpaceSnapshot {
@@ -449,6 +478,7 @@ pub struct BotSpaceSnapshot {
     pub dark_mode: bool,
     pub theme_palette: Option<BotSpaceThemePalette>,
     pub appearance: BotSpaceAppearance,
+    pub inspector_width: Option<f32>,
     pub host_label: String,
     pub host_offline: bool,
     pub all_paused: bool,
@@ -564,6 +594,7 @@ pub enum BotSpaceCommand {
         bot_id: BotId,
         tag: Option<String>,
     },
+    SetInspectorWidth(f32),
     OpenWorkerSession(VibexSessionId),
     RefreshRuntimeCatalog,
     ToggleRuntimeModelFavorite {
@@ -965,5 +996,30 @@ mod tests {
 
         bridge.set_reduced_motion(true);
         assert!(bridge.reduced_motion());
+    }
+
+    #[test]
+    fn clamp_bot_inspector_width_respects_bounds_and_chat_pane_minimum() {
+        assert_eq!(
+            clamp_bot_inspector_width(200.0, 1200.0),
+            MIN_BOT_INSPECTOR_WIDTH
+        );
+        assert_eq!(
+            clamp_bot_inspector_width(800.0, 1200.0),
+            MAX_BOT_INSPECTOR_WIDTH
+        );
+        assert_eq!(clamp_bot_inspector_width(420.0, 1200.0), 420.0);
+        // Narrow stage (760px) preserves at least 360px for the chat pane -> max 400px inspector.
+        assert_eq!(clamp_bot_inspector_width(500.0, 760.0), 400.0);
+        // Very narrow stage falls back to minimum inspector width rather than panicking.
+        assert_eq!(
+            clamp_bot_inspector_width(500.0, 500.0),
+            MIN_BOT_INSPECTOR_WIDTH
+        );
+        // Non-finite desired width falls back to default.
+        assert_eq!(
+            clamp_bot_inspector_width(f32::NAN, 1200.0),
+            DEFAULT_BOT_INSPECTOR_WIDTH
+        );
     }
 }

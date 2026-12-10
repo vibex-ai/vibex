@@ -233,7 +233,7 @@ fn contact_action_tile(
     tile
 }
 
-/// Renders the 328px right Contact-Sheet Inspector for a Direct Bot.
+/// Renders the right Contact-Sheet Inspector for a Direct Bot.
 pub fn render_bot_inspector(
     snap: &BotSpaceSnapshot,
     status: &BotStatusSnapshot,
@@ -518,9 +518,9 @@ pub fn render_bot_inspector(
     };
 
     view()
-        .w(px(328.0))
+        .w_full()
+        .min_w(px(0.0))
         .h_full()
-        .flex_shrink_0()
         .bg(theme.inspector_bg)
         .border_l_1()
         .border_color(theme.border_subtle)
@@ -3192,7 +3192,7 @@ fn render_bot_computer_tab(
     container.child(files_card)
 }
 
-/// Renders the 328px right Inspector for a Multi-Bot Group Room.
+/// Renders the right Inspector for a Multi-Bot Group Room.
 pub fn render_room_inspector(
     snap: &BotSpaceSnapshot,
     room: &BotRoomRecord,
@@ -3746,9 +3746,9 @@ pub fn render_room_inspector(
     };
 
     view()
-        .w(px(328.0))
+        .w_full()
+        .min_w(px(0.0))
         .h_full()
-        .flex_shrink_0()
         .bg(theme.inspector_bg)
         .border_l_1()
         .border_color(theme.border_subtle)

@@ -709,6 +709,7 @@ impl VibexWorkbench {
             dark_mode,
             theme_palette,
             appearance,
+            inspector_width: self.ui_state.bot_sidebar.inspector_width.map(|w| w as f32),
             host_label,
             host_offline,
             all_paused,
@@ -948,6 +949,9 @@ impl VibexWorkbench {
             }
             BotSpaceCommand::SetBotTag { bot_id, tag } => {
                 self.set_bot_sidebar_tag(bot_id, tag, cx);
+            }
+            BotSpaceCommand::SetInspectorWidth(width) => {
+                self.set_bot_inspector_width(width, cx);
             }
             BotSpaceCommand::OpenWorkerSession(session_id) => {
                 self.bot_shell.nsh_subview = None;

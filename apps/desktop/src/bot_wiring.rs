@@ -1562,6 +1562,20 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    pub(super) fn set_bot_inspector_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        if !width.is_finite() {
+            return;
+        }
+        let clamped = width.round().clamp(280.0, 560.0) as u32;
+        if self.ui_state.bot_sidebar.inspector_width == Some(clamped) {
+            return;
+        }
+        self.ui_state.bot_sidebar.inspector_width = Some(clamped);
+        self.ui_state.bot_sidebar.normalize();
+        self.queue_ui_state();
+        cx.notify();
+    }
+
     pub(super) fn refresh_bot_room_messages(&mut self, room_id: String, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.clone() else {
             return;

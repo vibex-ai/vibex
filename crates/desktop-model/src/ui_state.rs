@@ -2135,7 +2135,8 @@ pub struct BotCustomGroupState {
 }
 
 /// Persisted organization preferences for the Bots sidebar (pinned favorites,
-/// custom Bot groups, per-Bot group assignment, and short Bot tags).
+/// custom Bot groups, per-Bot group assignment, short Bot tags, and right
+/// inspector drawer width).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct BotSidebarUiState {
@@ -2147,6 +2148,8 @@ pub struct BotSidebarUiState {
     pub bot_group_assignments: BTreeMap<String, String>,
     #[serde(default)]
     pub bot_tags: BTreeMap<String, String>,
+    #[serde(default)]
+    pub inspector_width: Option<u32>,
 }
 
 impl BotSidebarUiState {
@@ -2210,6 +2213,8 @@ impl BotSidebarUiState {
             .take(512)
             .collect();
         self.bot_tags = normalized_tags;
+
+        self.inspector_width = self.inspector_width.map(|w| w.clamp(280, 560));
     }
 }
 
@@ -5912,6 +5917,7 @@ mod tests {
             .bot_sidebar
             .bot_tags
             .insert("bot_2".to_string(), "   ".to_string());
+        state.bot_sidebar.inspector_width = Some(999);
 
         store.save(&state).unwrap();
         let reloaded = store.load_or_default(3_000).unwrap();
@@ -5930,5 +5936,6 @@ mod tests {
             Some("Research")
         );
         assert!(!sb.bot_tags.contains_key("bot_2"));
+        assert_eq!(sb.inspector_width, Some(560));
     }
 }
