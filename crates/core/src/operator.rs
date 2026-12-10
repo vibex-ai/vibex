@@ -7418,7 +7418,7 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                     },
                     "developer": {
                         "type": ["object", "null"],
-                        "description": "Partial patch for DeveloperUiState (`showFpsMonitor`, `imChannelsBeta`)."
+                        "description": "Partial patch for DeveloperUiState (`showFpsMonitor`, `imChannelsBeta`, `vibexBotBeta`)."
                     },
                     "networkProxy": {
                         "type": ["object", "null"],

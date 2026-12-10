@@ -868,6 +868,9 @@ impl VibexWorkbench {
 
     /// Opens the Create Bot studio home page inside the Bots workbench.
     pub(super) fn open_create_bot_home(&mut self, cx: &mut Context<Self>) {
+        if !self.ui_state.developer.vibex_bot_beta {
+            return;
+        }
         self.dismiss_sidebar_for_navigation();
         self.bot_shell.bot_mode = true;
         self.settings_open = false;

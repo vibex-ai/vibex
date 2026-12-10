@@ -759,6 +759,9 @@ impl VibexWorkbench {
     /// Opens a Bot by id directly inside the NSH Bots tab (used by `@Bot`
     /// inline token activations).
     pub(super) fn select_bot_by_id(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
+        if !self.ui_state.developer.vibex_bot_beta {
+            return;
+        }
         if !self.bot_shell.bot_mode {
             self.enter_bot_mode(cx);
         }
@@ -1293,6 +1296,9 @@ impl VibexWorkbench {
 
     /// Switches the workbench into the `Bots` tab.
     pub(super) fn enter_bot_mode(&mut self, cx: &mut Context<Self>) {
+        if !self.ui_state.developer.vibex_bot_beta {
+            return;
+        }
         if !self.bot_shell.bot_mode {
             // Remember the user's current Projects session before selecting any
             // Bot home session so switching back to Projects restores it cleanly.

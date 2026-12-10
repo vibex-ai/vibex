@@ -38988,7 +38988,8 @@ impl VibexWorkbench {
     }
 
     fn select_session(&mut self, session_id: VibexSessionId, cx: &mut Context<Self>) {
-        if !self.bot_shell.bot_mode
+        if self.ui_state.developer.vibex_bot_beta
+            && !self.bot_shell.bot_mode
             && let Some(bot_id) = self.bot_for_session(&session_id).map(|b| b.id.clone())
         {
             self.select_bot_by_id(bot_id, cx);
@@ -64604,7 +64605,7 @@ impl VibexWorkbench {
             self.settings_snapshot = None;
         }
         let strings = self.strings();
-        let bot_mode = self.bot_shell.bot_mode;
+        let bot_mode = self.ui_state.developer.vibex_bot_beta && self.bot_shell.bot_mode;
         let selected_session = self.selected_session().cloned();
         let show_session_context = !bot_mode
             && title_bar_session_context_visible(
@@ -65584,11 +65585,11 @@ impl VibexWorkbench {
 
     fn render_agent_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let strings = self.strings();
-        let management_selected =
-            !self.bot_shell.bot_mode && self.ui_state.workbench.active_tab == "management";
-        let usage_selected =
-            !self.bot_shell.bot_mode && self.ui_state.workbench.active_tab == "usage";
-        let top_action_label = if self.bot_shell.bot_mode {
+        let vibex_bot_beta = self.ui_state.developer.vibex_bot_beta;
+        let bot_mode = vibex_bot_beta && self.bot_shell.bot_mode;
+        let management_selected = !bot_mode && self.ui_state.workbench.active_tab == "management";
+        let usage_selected = !bot_mode && self.ui_state.workbench.active_tab == "usage";
+        let top_action_label = if bot_mode {
             locale::text("New Bot", "新建 Bot", "新建 Bot")
         } else {
             strings.sidebar_new_session
@@ -65610,7 +65611,7 @@ impl VibexWorkbench {
                     .label(top_action_label)
                     .child(div().flex_1())
                     .on_click(cx.listener(|this, _, window, cx| {
-                        if this.bot_shell.bot_mode {
+                        if this.ui_state.developer.vibex_bot_beta && this.bot_shell.bot_mode {
                             this.open_create_bot_home(cx);
                         } else {
                             this.open_new_session(None, window, cx);
@@ -65650,13 +65651,15 @@ impl VibexWorkbench {
                     .child(div().flex_1())
                     .on_click(cx.listener(|this, _, _, cx| this.open_usage(None, cx))),
             );
-        let mode_tabs = div()
-            .flex_none()
-            .px_4()
-            .pt_2()
-            .pb_1()
-            .child(self.render_sidebar_mode_tabs(cx));
-        if self.bot_shell.bot_mode {
+        let mode_tabs = vibex_bot_beta.then(|| {
+            div()
+                .flex_none()
+                .px_4()
+                .pt_2()
+                .pb_1()
+                .child(self.render_sidebar_mode_tabs(cx))
+        });
+        if bot_mode {
             return v_flex()
                 .id("agent-sidebar")
                 .size_full()
@@ -65665,7 +65668,7 @@ impl VibexWorkbench {
                 .bg(cx.theme().sidebar)
                 .text_color(cx.theme().sidebar_foreground)
                 .child(top_nav)
-                .child(mode_tabs)
+                .children(mode_tabs)
                 .child(self.render_bot_nsh_sidebar(window, cx))
                 .into_any_element();
         }
@@ -65764,7 +65767,7 @@ impl VibexWorkbench {
                 cx.listener(|this, _, _, cx| this.finish_sidebar_rename_on_blur(cx)),
             )
             .child(top_nav)
-            .child(mode_tabs)
+            .children(mode_tabs)
             .child(
                 h_flex()
                     .min_h(px(24.0))
@@ -96618,7 +96621,10 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let bot_mode = self.bot_shell.bot_mode;
+        if !self.ui_state.developer.vibex_bot_beta && self.bot_shell.bot_mode {
+            self.exit_bot_mode(cx);
+        }
+        let bot_mode = self.ui_state.developer.vibex_bot_beta && self.bot_shell.bot_mode;
         if !bot_mode && self.bot_shell.nsh_host.is_some() {
             self.stop_bot_nsh_host(cx);
         }
@@ -106785,10 +106791,15 @@ fn settings_section_for_query(query: &str) -> Option<SettingsSection> {
         "frame",
         "performance",
         "profiling",
+        "vibex bot",
+        "experimental",
+        "beta",
         "开发者",
         "開發者",
         "帧率",
         "幀率",
+        "实验",
+        "實驗",
     ]) {
         Some(SettingsSection::Developer)
     } else if matches(&[
@@ -107786,6 +107797,24 @@ fn settings_search_candidates(strings: &'static Strings) -> Vec<SettingsSearchCa
                 "帧率",
                 "幀率",
                 "性能",
+            ],
+        ),
+        settings_search_candidate(
+            SettingsSection::Developer,
+            locale::text("Vibex Bot (beta)", "Vibex Bot（Beta）", "Vibex Bot（Beta）"),
+            locale::text(
+                "Shows the Projects / Bots switcher in the left sidebar to access the Vibex Bot workspace. This feature is still experimental and stays hidden until enabled.",
+                "在左侧栏显示项目 / Bots 切换入口，用于访问 Vibex Bot 功能。该功能仍在实验中，开启后才会显示入口。",
+                "在左側欄顯示專案 / Bots 切換入口，用於存取 Vibex Bot 功能。此功能仍在實驗中，開啟後才會顯示入口。",
+            ),
+            &[
+                "vibex bot",
+                "bot",
+                "bots",
+                "beta",
+                "experimental",
+                "实验",
+                "實驗",
             ],
         ),
         settings_search_candidate(
@@ -111822,6 +111851,23 @@ impl FoundationSettings {
     fn set_show_fps_monitor(&mut self, enabled: bool, window: &Window, cx: &mut Context<Self>) {
         let _ = self.workbench.update(cx, |this, cx| {
             this.set_fps_monitor_enabled(enabled, window, cx)
+        });
+        cx.notify();
+    }
+
+    /// Opens or closes the Vibex Bot beta sidebar entry.
+    ///
+    /// Disabling the flag while the Bot workspace is active immediately exits
+    /// Bot mode and stops the Bot NSH host; render_shell also guards against
+    /// out-of-band state changes such as settings undo or manual edits.
+    fn set_vibex_bot_beta(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let _ = self.workbench.update(cx, |this, cx| {
+            this.ui_state.developer.vibex_bot_beta = enabled;
+            if !enabled && this.bot_shell.bot_mode {
+                this.exit_bot_mode(cx);
+            }
+            this.queue_ui_state();
+            cx.notify();
         });
         cx.notify();
     }
@@ -122747,6 +122793,15 @@ impl FoundationSettings {
                 "IM 頻道（Beta）",
             ))
             .on_click(cx.listener(|this, enabled, _, cx| this.set_im_channels_beta(*enabled, cx)));
+        let vibex_bot_switch = Switch::new("developer-vibex-bot-beta")
+            .small()
+            .checked(developer.vibex_bot_beta)
+            .tooltip(locale::text(
+                "Vibex Bot (beta)",
+                "Vibex Bot（Beta）",
+                "Vibex Bot（Beta）",
+            ))
+            .on_click(cx.listener(|this, enabled, _, cx| this.set_vibex_bot_beta(*enabled, cx)));
         settings_page(
             locale::text("Developer", "开发者", "開發者"),
             locale::text(
@@ -122768,17 +122823,38 @@ impl FoundationSettings {
                 )]),
                 SettingsGroup::new(
                     locale::text("Experimental features", "实验功能", "實驗功能"),
-                    vec![setting_row(
-                        locale::text("IM channels (beta)", "IM 频道（Beta）", "IM 頻道（Beta）"),
-                        locale::text(
-                            "Shows the IM channels entry in settings, where the Telegram and Lark bridges are configured. The bridges are unfinished, so the entry stays hidden until this is on.",
-                            "在设置中显示 IM 频道入口，用于配置 Telegram 与飞书/Lark 桥接。该功能尚未完成，开启后才会出现入口。",
-                            "在設定中顯示 IM 頻道入口，用於設定 Telegram 與 Lark 橋接。此功能尚未完成，開啟後才會出現入口。",
+                    vec![
+                        setting_row(
+                            locale::text(
+                                "IM channels (beta)",
+                                "IM 频道（Beta）",
+                                "IM 頻道（Beta）",
+                            ),
+                            locale::text(
+                                "Shows the IM channels entry in settings, where the Telegram and Lark bridges are configured. The bridges are unfinished, so the entry stays hidden until this is on.",
+                                "在设置中显示 IM 频道入口，用于配置 Telegram 与飞书/Lark 桥接。该功能尚未完成，开启后才会出现入口。",
+                                "在設定中顯示 IM 頻道入口，用於設定 Telegram 與 Lark 橋接。此功能尚未完成，開啟後才會出現入口。",
+                            ),
+                            im_channels_switch,
+                            stacked,
+                            cx,
                         ),
-                        im_channels_switch,
-                        stacked,
-                        cx,
-                    )],
+                        setting_row(
+                            locale::text(
+                                "Vibex Bot (beta)",
+                                "Vibex Bot（Beta）",
+                                "Vibex Bot（Beta）",
+                            ),
+                            locale::text(
+                                "Shows the Projects / Bots switcher in the left sidebar to access the Vibex Bot workspace. This feature is still experimental and stays hidden until enabled.",
+                                "在左侧栏显示项目 / Bots 切换入口，用于访问 Vibex Bot 功能。该功能仍在实验中，开启后才会显示入口。",
+                                "在左側欄顯示專案 / Bots 切換入口，用於存取 Vibex Bot 功能。此功能仍在實驗中，開啟後才會顯示入口。",
+                            ),
+                            vibex_bot_switch,
+                            stacked,
+                            cx,
+                        ),
+                    ],
                 ),
             ],
             cx,
@@ -155673,6 +155749,80 @@ mod tests {
             .expect("the settings renderer should remain inspectable");
         assert!(render.contains("self.active_section == SettingsSection::Channels"));
         assert!(render.contains("self.active_section = SettingsSection::General;"));
+    }
+
+    /// Vibex Bot is an experimental beta feature, so the left sidebar's
+    /// Projects/Bots mode switcher and Bot workspace entry points stay hidden
+    /// until the Developer -> Experimental features switch is turned on.
+    #[test]
+    fn developer_page_gates_the_vibex_bot_beta_entry() {
+        let source = include_str!("app.rs");
+        let developer_page = source
+            .split_once("    fn render_developer_page(")
+            .and_then(|(_, tail)| tail.split_once("\n}\n\nimpl Render for FoundationSettings"))
+            .map(|(body, _)| body)
+            .expect("developer settings page should remain inspectable");
+        assert!(developer_page.contains("Switch::new(\"developer-vibex-bot-beta\")"));
+        assert!(developer_page.contains("developer.vibex_bot_beta"));
+        assert!(developer_page.contains("set_vibex_bot_beta"));
+        assert!(
+            developer_page
+                .contains("locale::text(\"Experimental features\", \"实验功能\", \"實驗功能\")")
+        );
+
+        let switch = source
+            .split_once("    fn set_vibex_bot_beta(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Opens or closes the IM channel beta."))
+            .map(|(body, _)| body)
+            .expect("the Vibex Bot beta switch should remain inspectable");
+        assert!(switch.contains("this.ui_state.developer.vibex_bot_beta = enabled"));
+        assert!(switch.contains("this.exit_bot_mode(cx)"));
+        assert!(switch.contains("this.queue_ui_state()"));
+
+        let sidebar = source
+            .split_once("    fn render_agent_sidebar(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n        self.sidebar_visible_session_ids.clear();")
+            })
+            .map(|(body, _)| body)
+            .expect("agent sidebar should remain inspectable");
+        assert!(sidebar.contains("let vibex_bot_beta = self.ui_state.developer.vibex_bot_beta;"));
+        assert!(sidebar.contains("vibex_bot_beta.then(||"));
+        assert!(sidebar.contains(".children(mode_tabs)"));
+
+        let shell = source
+            .split_once("    fn render_shell(")
+            .and_then(|(_, tail)| tail.split_once("\n        let management_open ="))
+            .map(|(body, _)| body)
+            .expect("workbench shell should remain inspectable");
+        assert!(
+            shell.contains("if !self.ui_state.developer.vibex_bot_beta && self.bot_shell.bot_mode")
+        );
+        assert!(shell.contains("self.exit_bot_mode(cx)"));
+
+        let bot_wiring = include_str!("bot_wiring.rs");
+        for fn_sig in [
+            "    pub(super) fn select_bot_by_id(",
+            "    pub(super) fn enter_bot_mode(",
+        ] {
+            let body = bot_wiring
+                .split_once(fn_sig)
+                .and_then(|(_, tail)| tail.split_once("\n    }"))
+                .map(|(body, _)| body)
+                .expect("bot wiring entry should remain inspectable");
+            assert!(
+                body.contains("if !self.ui_state.developer.vibex_bot_beta"),
+                "{fn_sig} should guard against entering Bot mode while beta is off"
+            );
+        }
+
+        let bot_nsh_host = include_str!("bot_nsh_host.rs");
+        let open_create = bot_nsh_host
+            .split_once("    pub(super) fn open_create_bot_home(")
+            .and_then(|(_, tail)| tail.split_once("\n    }"))
+            .map(|(body, _)| body)
+            .expect("open_create_bot_home should remain inspectable");
+        assert!(open_create.contains("if !self.ui_state.developer.vibex_bot_beta"));
     }
 
     #[test]
