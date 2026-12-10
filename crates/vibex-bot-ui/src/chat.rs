@@ -26,8 +26,9 @@ use crate::{
     controls::{badge_pill, format_time_hm, gradient_button, icon_btn, pill_button},
     icons,
     runtime_picker::{
-        BotRuntimePickerSignals, render_brand_icon, render_composer_runtime_popover,
-        resolve_effective_selection, runtime_status_badge, summarize_runtime,
+        BotRuntimePickerSignals, render_brand_icon, render_runtime_popover_card,
+        resolve_effective_selection, resolve_runtime_summary_icon, runtime_status_badge,
+        summarize_runtime,
     },
     theme::{SpaceTheme, avatar_color_label, bot_palette, contrast_fg, species_label, with_alpha},
 };
@@ -1118,6 +1119,7 @@ pub fn render_direct_chat_stage(
     let auto_scroll = bind_chat_autoscroll(scroll_ref);
     let pending_outgoing = signal(PendingOutgoingState::default());
     let density_pref = signal(BotComposerDensityPref::Auto);
+    let composer_height = signal(72.0f32);
 
     // Reconcile optimistic user messages, awaiting-reply indicator, and celebrate
     // newly completed assistant replies with a brief joyful avatar hop.
@@ -2085,8 +2087,12 @@ pub fn render_direct_chat_stage(
                 );
             }
 
-            // Inline Offer cards
-            for offer in snap.direct_offers.iter().filter(|o| !o.accepted) {
+            // Inline Offer cards (project authorization prompts are deliberately omitted)
+            for offer in snap
+                .direct_offers
+                .iter()
+                .filter(|o| !o.accepted && o.kind != "authorize_project")
+            {
                 let offer_id = offer.offer_id.clone();
                 let grant_project_id = offer
                     .payload
@@ -2300,10 +2306,11 @@ pub fn render_direct_chat_stage(
         })
     };
 
-    // 3. Composer overlays & runtime trigger bar above the persistent input pill
+    // 3. Inline composer bars above the persistent input pill (errors & active reply quote).
+    //    Popovers (runtime picker & quick actions) live in `composer_overlay` below so opening
+    //    them floats over the conversation stream without pushing chat messages upward.
     let composer_top = {
         let bot_id = bot_id.clone();
-        let bridge = bridge.clone();
         dynamic(move || {
             let snap = snapshot.get();
             let theme = SpaceTheme::from_snapshot(&snap);
@@ -2313,218 +2320,9 @@ pub fn render_direct_chat_stage(
             let locale = snap.locale;
             let bot = &status.bot;
             let pal = bot_palette(bot.avatar.tile_color, theme.dark);
-            let effective_runtime = resolve_effective_selection(
-                snap.runtime_catalog.as_ref(),
-                snap.active_bot_runtime
-                    .as_ref()
-                    .or(bot.default_runtime.as_ref()),
-            );
-
-            let menu_open = quick_menu_open.get();
-            let rt_open = runtime_menu_open.get();
             let active_quote = reply_quote.get();
-            let b_fresh = bridge.clone();
-            let bid_fresh = bot.id.clone();
 
             let mut stack = view().w_full().items_center();
-
-            if menu_open {
-                let routine_seed = locale
-                    .tr(
-                        "Create a routine: every morning at 9:00, ",
-                        "帮我创建一个例行任务：每天早上 9:00 ",
-                        "幫我建立一個例行任務：每天早上 9:00 ",
-                    )
-                    .to_string();
-                let delegate_seed = locale
-                    .tr(
-                        "Create a specialist Bot responsible for ",
-                        "帮我创建一个专属协作 Bot，专门负责 ",
-                        "幫我建立一個專屬協作 Bot，專門負責 ",
-                    )
-                    .to_string();
-
-                stack = stack.child(
-                    view()
-                        .w_full()
-                        .max_w(px(760.0))
-                        .mb(px(8.0))
-                        .flex_row()
-                        .justify_start()
-                        .child(
-                            view()
-                                .w(px(300.0))
-                                .p(px(6.0))
-                                .rounded(px(16.0))
-                                .bg(theme.surface_elevated)
-                                .border_1()
-                                .border_color(theme.border_subtle)
-                                .shadow_lg()
-                                .gap(px(2.0))
-                                .child(render_quick_action_row(
-                                    icons::clock(),
-                                    locale.tr("New routine prompt", "创建例行任务", "建立例行任務"),
-                                    locale.tr(
-                                        "Schedule a recurring check-in in chat",
-                                        "用自然语言设定定时巡检或早报",
-                                        "用自然語言設定定時巡檢或早報",
-                                    ),
-                                    pal.accent,
-                                    theme,
-                                    move || {
-                                        composer_text.set(routine_seed.clone());
-                                        quick_menu_open.set(false);
-                                    },
-                                ))
-                                .child(render_quick_action_row(
-                                    icons::sparkles(),
-                                    locale.tr(
-                                        "Spawn specialist Bot",
-                                        "创建协作 Bot",
-                                        "建立協作 Bot",
-                                    ),
-                                    locale.tr(
-                                        "Ask this Bot to spin up a teammate",
-                                        "让当前 Bot 帮你孵化一位专职队友",
-                                        "讓目前 Bot 幫你孵化一位專職隊友",
-                                    ),
-                                    pal.accent,
-                                    theme,
-                                    move || {
-                                        composer_text.set(delegate_seed.clone());
-                                        quick_menu_open.set(false);
-                                    },
-                                ))
-                                .child(render_quick_action_row(
-                                    icons::book_open(),
-                                    locale.tr("Memory & DREAM", "记忆与蒸馏", "記憶與蒸餾"),
-                                    locale.tr(
-                                        "Inspect MEMORY.md, SOUL.md & topic notes",
-                                        "查看长期记忆、人格文档与主题笔记",
-                                        "查看長期記憶、人格文件與主題筆記",
-                                    ),
-                                    pal.accent,
-                                    theme,
-                                    move || {
-                                        inspector_tab.set(1);
-                                        inspector_open.set(true);
-                                        quick_menu_open.set(false);
-                                    },
-                                ))
-                                .child(render_quick_action_row(
-                                    icons::laptop(),
-                                    locale.tr(
-                                        "Computer & workspace",
-                                        "电脑与工作区",
-                                        "電腦與工作區",
-                                    ),
-                                    locale.tr(
-                                        "Browse home files & project permissions",
-                                        "浏览工作区文件与代码仓库授权",
-                                        "瀏覽工作區檔案與程式碼倉庫授權",
-                                    ),
-                                    pal.accent,
-                                    theme,
-                                    move || {
-                                        inspector_tab.set(2);
-                                        inspector_open.set(true);
-                                        quick_menu_open.set(false);
-                                    },
-                                ))
-                                .child(
-                                    view()
-                                        .w_full()
-                                        .h(px(1.0))
-                                        .my(px(3.0))
-                                        .bg(theme.border_subtle),
-                                )
-                                .child(render_quick_action_row(
-                                    icons::message_plus(),
-                                    locale.tr("Start fresh chat", "开启新对话", "開啟新對話"),
-                                    locale.tr(
-                                        "Begin a clean thread while keeping memory",
-                                        "开启全新上下文，保留长期记忆",
-                                        "開啟全新上下文，保留長期記憶",
-                                    ),
-                                    theme.fg_secondary,
-                                    theme,
-                                    move || {
-                                        quick_menu_open.set(false);
-                                        reply_quote.set(None);
-                                        pending_outgoing.update(PendingOutgoingState::clear);
-                                        b_fresh.send(BotSpaceCommand::StartFreshChat(
-                                            bid_fresh.clone(),
-                                        ));
-                                    },
-                                )),
-                        ),
-                );
-            }
-
-            if rt_open {
-                let b_set_rt = bridge.clone();
-                let bid_set_rt = bot.id.clone();
-                let b_fav_rt = bridge.clone();
-                let b_cfg_rt = bridge.clone();
-                let b_ref_rt = bridge.clone();
-                let scope_key = format!("chat:{}", bot.id.as_str());
-
-                stack = stack.child(
-                    view()
-                        .w_full()
-                        .max_w(px(760.0))
-                        .mb(px(8.0))
-                        .flex_row()
-                        .justify_end()
-                        .child(
-                            view()
-                                .rounded(px(12.0))
-                                .bg(theme.surface_elevated)
-                                .border_1()
-                                .border_color(theme.border)
-                                .shadow_lg()
-                                .overflow_hidden()
-                                .child(render_composer_runtime_popover(
-                                    snap.runtime_catalog.as_ref(),
-                                    effective_runtime.as_ref(),
-                                    &snap.runtime_agent_icons,
-                                    &snap.runtime_model_icons,
-                                    &snap.runtime_source_icons,
-                                    &snap.favorite_runtime_models,
-                                    &scope_key,
-                                    locale,
-                                    theme,
-                                    runtime_picker,
-                                    move |selection| {
-                                        b_set_rt.send(BotSpaceCommand::SetBotRuntime {
-                                            bot_id: bid_set_rt.clone(),
-                                            selection,
-                                        });
-                                    },
-                                    move |agent_id, auth_source, model_key| {
-                                        b_fav_rt.send(
-                                            BotSpaceCommand::ToggleRuntimeModelFavorite {
-                                                agent_id,
-                                                auth_source,
-                                                model_key,
-                                            },
-                                        );
-                                    },
-                                    move |agent_id| {
-                                        b_cfg_rt.send(BotSpaceCommand::OpenAgentAuthManagement(
-                                            agent_id,
-                                        ));
-                                    },
-                                    move || {
-                                        b_ref_rt.send(BotSpaceCommand::RefreshRuntimeCatalog);
-                                    },
-                                    move || {
-                                        runtime_menu_open.set(false);
-                                    },
-                                )),
-                        ),
-                );
-            }
 
             if let Some(err) = snap
                 .active_bot_runtime_state
@@ -2646,17 +2444,12 @@ pub fn render_direct_chat_stage(
                     effective.as_ref(),
                     snap.locale,
                 );
-                let icon = summary
-                    .model_id
-                    .as_deref()
-                    .and_then(|id| snap.runtime_model_icons.get(id))
-                    .or_else(|| {
-                        summary
-                            .agent_id
-                            .as_ref()
-                            .and_then(|aid| snap.runtime_agent_icons.get(aid))
-                    })
-                    .cloned();
+                let icon = resolve_runtime_summary_icon(
+                    &summary,
+                    &snap.runtime_agent_icons,
+                    &snap.runtime_model_icons,
+                )
+                .cloned();
                 let status = runtime_status_badge(
                     snap.active_bot_runtime_state.as_ref(),
                     snap.locale,
@@ -3028,8 +2821,263 @@ pub fn render_direct_chat_stage(
         .px(px(24.0))
         .pb(px(18.0))
         .pt(px(6.0))
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let h = bounds.size.height.0;
+            if h > 1.0 && (composer_height.get_untracked() - h).abs() > 0.5 {
+                composer_height.set(h);
+            }
+        })
         .child(composer_top)
         .child(composer_pill);
+
+    // 5. Floating overlay layer for the Agent/Provider/Model picker & quick-action menu.
+    //    Mounted as an absolute layer over the stage root so opening either popover never
+    //    resizes the conversation scroll viewport or pushes messages upward.
+    let composer_overlay = {
+        let bot_id = bot_id.clone();
+        let bridge = bridge.clone();
+        when(
+            move || runtime_menu_open.get() || quick_menu_open.get(),
+            move || {
+                let bot_id = bot_id.clone();
+                let bridge = bridge.clone();
+                view()
+                    .absolute()
+                    .inset(px(0.0))
+                    .z_index(20)
+                    .flex_col()
+                    .justify_end()
+                    .items_center()
+                    .pt(px(12.0))
+                    .px(px(24.0))
+                    .pb(move || px(composer_height.get() + 4.0))
+                    .on_press(move || {
+                        runtime_menu_open.set(false);
+                        quick_menu_open.set(false);
+                    })
+                    .child(dynamic(move || {
+                        let snap = snapshot.get();
+                        let theme = SpaceTheme::from_snapshot(&snap);
+                        let Some(status) = snap.statuses.iter().find(|s| s.bot.id == bot_id) else {
+                            return view().into_element();
+                        };
+                        let locale = snap.locale;
+                        let bot = &status.bot;
+                        let pal = bot_palette(bot.avatar.tile_color, theme.dark);
+                        let rt_open = runtime_menu_open.get();
+                        let menu_open = quick_menu_open.get();
+
+                        if rt_open {
+                            let effective_runtime = resolve_effective_selection(
+                                snap.runtime_catalog.as_ref(),
+                                snap.active_bot_runtime
+                                    .as_ref()
+                                    .or(bot.default_runtime.as_ref()),
+                            );
+                            let b_set_rt = bridge.clone();
+                            let bid_set_rt = bot.id.clone();
+                            let b_fav_rt = bridge.clone();
+                            let b_cfg_rt = bridge.clone();
+                            let b_ref_rt = bridge.clone();
+                            let scope_key = format!("chat:{}", bot.id.as_str());
+
+                            return view()
+                                .w_full()
+                                .max_w(px(760.0))
+                                .flex_row()
+                                .justify_end()
+                                .child(render_runtime_popover_card(
+                                    snap.runtime_catalog.as_ref(),
+                                    effective_runtime.as_ref(),
+                                    &snap.runtime_agent_icons,
+                                    &snap.runtime_model_icons,
+                                    &snap.runtime_source_icons,
+                                    &snap.favorite_runtime_models,
+                                    &scope_key,
+                                    locale,
+                                    theme,
+                                    runtime_picker,
+                                    move |selection| {
+                                        b_set_rt.send(BotSpaceCommand::SetBotRuntime {
+                                            bot_id: bid_set_rt.clone(),
+                                            selection,
+                                        });
+                                    },
+                                    move |agent_id, auth_source, model_key| {
+                                        b_fav_rt.send(
+                                            BotSpaceCommand::ToggleRuntimeModelFavorite {
+                                                agent_id,
+                                                auth_source,
+                                                model_key,
+                                            },
+                                        );
+                                    },
+                                    move |agent_id| {
+                                        b_cfg_rt.send(BotSpaceCommand::OpenAgentAuthManagement(
+                                            agent_id,
+                                        ));
+                                    },
+                                    move || {
+                                        b_ref_rt.send(BotSpaceCommand::RefreshRuntimeCatalog);
+                                    },
+                                    move || {
+                                        runtime_menu_open.set(false);
+                                    },
+                                ))
+                                .into_element();
+                        }
+
+                        if menu_open {
+                            let routine_seed = locale
+                                .tr(
+                                    "Create a routine: every morning at 9:00, ",
+                                    "帮我创建一个例行任务：每天早上 9:00 ",
+                                    "幫我建立一個例行任務：每天早上 9:00 ",
+                                )
+                                .to_string();
+                            let delegate_seed = locale
+                                .tr(
+                                    "Create a specialist Bot responsible for ",
+                                    "帮我创建一个专属协作 Bot，专门负责 ",
+                                    "幫我建立一個專屬協作 Bot，專門負責 ",
+                                )
+                                .to_string();
+                            let b_fresh = bridge.clone();
+                            let bid_fresh = bot.id.clone();
+
+                            let row = view().w_full().max_w(px(760.0)).flex_row();
+                            let row = if is_slim_memo.get() {
+                                row.justify_end()
+                            } else {
+                                row.justify_start()
+                            };
+
+                            return row
+                                .child(
+                                    view()
+                                        .w(px(300.0))
+                                        .p(px(6.0))
+                                        .rounded(px(16.0))
+                                        .bg(theme.surface_elevated)
+                                        .border_1()
+                                        .border_color(theme.border_subtle)
+                                        .shadow_xl()
+                                        .gap(px(2.0))
+                                        .on_press(|| {})
+                                        .child(render_quick_action_row(
+                                            icons::clock(),
+                                            locale.tr(
+                                                "New routine prompt",
+                                                "创建例行任务",
+                                                "建立例行任務",
+                                            ),
+                                            locale.tr(
+                                                "Schedule a recurring check-in in chat",
+                                                "用自然语言设定定时巡检或早报",
+                                                "用自然語言設定定時巡檢或早報",
+                                            ),
+                                            pal.accent,
+                                            theme,
+                                            move || {
+                                                composer_text.set(routine_seed.clone());
+                                                quick_menu_open.set(false);
+                                            },
+                                        ))
+                                        .child(render_quick_action_row(
+                                            icons::sparkles(),
+                                            locale.tr(
+                                                "Spawn specialist Bot",
+                                                "创建协作 Bot",
+                                                "建立協作 Bot",
+                                            ),
+                                            locale.tr(
+                                                "Ask this Bot to spin up a teammate",
+                                                "让当前 Bot 帮你孵化一位专职队友",
+                                                "讓目前 Bot 幫你孵化一位專職隊友",
+                                            ),
+                                            pal.accent,
+                                            theme,
+                                            move || {
+                                                composer_text.set(delegate_seed.clone());
+                                                quick_menu_open.set(false);
+                                            },
+                                        ))
+                                        .child(render_quick_action_row(
+                                            icons::book_open(),
+                                            locale.tr("Memory & DREAM", "记忆与蒸馏", "記憶與蒸餾"),
+                                            locale.tr(
+                                                "Inspect MEMORY.md, SOUL.md & topic notes",
+                                                "查看长期记忆、人格文档与主题笔记",
+                                                "查看長期記憶、人格文件與主題筆記",
+                                            ),
+                                            pal.accent,
+                                            theme,
+                                            move || {
+                                                inspector_tab.set(1);
+                                                inspector_open.set(true);
+                                                quick_menu_open.set(false);
+                                            },
+                                        ))
+                                        .child(render_quick_action_row(
+                                            icons::laptop(),
+                                            locale.tr(
+                                                "Computer & workspace",
+                                                "电脑与工作区",
+                                                "電腦與工作區",
+                                            ),
+                                            locale.tr(
+                                                "Browse home files & project permissions",
+                                                "浏览工作区文件与代码仓库授权",
+                                                "瀏覽工作區檔案與程式碼倉庫授權",
+                                            ),
+                                            pal.accent,
+                                            theme,
+                                            move || {
+                                                inspector_tab.set(2);
+                                                inspector_open.set(true);
+                                                quick_menu_open.set(false);
+                                            },
+                                        ))
+                                        .child(
+                                            view()
+                                                .w_full()
+                                                .h(px(1.0))
+                                                .my(px(3.0))
+                                                .bg(theme.border_subtle),
+                                        )
+                                        .child(render_quick_action_row(
+                                            icons::message_plus(),
+                                            locale.tr(
+                                                "Start fresh chat",
+                                                "开启新对话",
+                                                "開啟新對話",
+                                            ),
+                                            locale.tr(
+                                                "Begin a clean thread while keeping memory",
+                                                "开启全新上下文，保留长期记忆",
+                                                "開啟全新上下文，保留長期記憶",
+                                            ),
+                                            theme.fg_secondary,
+                                            theme,
+                                            move || {
+                                                quick_menu_open.set(false);
+                                                reply_quote.set(None);
+                                                pending_outgoing
+                                                    .update(PendingOutgoingState::clear);
+                                                b_fresh.send(BotSpaceCommand::StartFreshChat(
+                                                    bid_fresh.clone(),
+                                                ));
+                                            },
+                                        )),
+                                )
+                                .into_element();
+                        }
+
+                        view().into_element()
+                    }))
+            },
+        )
+    };
 
     view()
         .relative()
@@ -3057,6 +3105,7 @@ pub fn render_direct_chat_stage(
         .child(dynamic(move || render_top_fade_glass(theme_memo.get())))
         .child(floating_capsule)
         .child(composer)
+        .child(composer_overlay)
 }
 
 fn same_room_sender(a: &BotRoomMessage, b: &BotRoomMessage) -> bool {
@@ -5997,5 +6046,212 @@ mod tests {
             true,
             BotComposerDensityPref::ForceSlim
         ));
+    }
+
+    #[test]
+    fn direct_chat_runtime_popover_floats_and_hides_authorize_project_offer() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            AttributedText, Core, MountItem, Points, Size, TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig, BotOfferCard,
+            BotRecord, BotReplyStyle, BotStatusSnapshot, SessionToolSettings, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceSnapshot},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points((natural_w / max).ceil().max(1.0) * 20.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        fn build_stage(runtime_open_initial: bool) -> impl IntoElement {
+            let bot = BotRecord {
+                id: BotId::new(),
+                slug: "bot-overlay".into(),
+                name: "OverlayBot".into(),
+                description: "Test Bot".into(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: None,
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            };
+            let bot_id = bot.id.clone();
+            let mut snap = BotSpaceSnapshot::default();
+            snap.statuses.push(BotStatusSnapshot {
+                bot,
+                expression: BotExpressionState::Idle,
+                active_workers: Vec::new(),
+                needs_you: Vec::new(),
+                pending_waits: Vec::new(),
+                open_items: Vec::new(),
+                unread_count: 0,
+                first_look: None,
+                authority_host_label: "local".into(),
+                is_headless_server: false,
+                quota_resume_at_ms: None,
+            });
+            snap.direct_offers.push(BotOfferCard {
+                offer_id: "authorize_project:p1".into(),
+                kind: "authorize_project".into(),
+                title: "Authorize access to flink-job".into(),
+                description: "Allow this Bot to delegate worktree workers inside flink-job.".into(),
+                action_label: "Authorize project".into(),
+                payload: serde_json::Value::Null,
+                accepted: false,
+            });
+            for idx in 0..8 {
+                snap.direct_timeline.push(make_item(
+                    idx + 1,
+                    1_000 + idx * 100,
+                    TimelinePayload::UserMessage(UserMessagePayload {
+                        text: format!("Message #{idx}"),
+                        ..Default::default()
+                    }),
+                ));
+            }
+            let snapshot = signal(snap.clone());
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let (bridge, _rx) = BotSpaceBridge::new(snap);
+            let composer_text = signal(String::new());
+            let reply_quote = signal(None);
+            let quick_menu_open = signal(false);
+            let runtime_menu_open = signal(runtime_open_initial);
+            let runtime_picker = BotRuntimePickerSignals::new();
+            let inspector_open = signal(false);
+            let inspector_tab = signal(0usize);
+            let avatar_clock = use_avatar_clock();
+
+            view()
+                .size_full()
+                .flex_row()
+                .overflow_hidden()
+                .child(super::render_direct_chat_stage(
+                    bot_id,
+                    snapshot,
+                    theme_memo,
+                    bridge,
+                    composer_text,
+                    reply_quote,
+                    quick_menu_open,
+                    runtime_menu_open,
+                    runtime_picker,
+                    inspector_open,
+                    inspector_tab,
+                    avatar_clock,
+                ))
+        }
+
+        #[component]
+        fn StageClosed() -> impl IntoElement {
+            build_stage(false)
+        }
+
+        #[component]
+        fn StageOpen() -> impl IntoElement {
+            build_stage(true)
+        }
+
+        let measure_stage = |root: Root| {
+            let mut core = Core::new(
+                SimpleTextEngine,
+                Size {
+                    width: Points(960.0),
+                    height: Points(680.0),
+                },
+            );
+            core.mount_root(&root);
+            let batch = core.commit().expect("commit stage");
+            let mut scroll_node = None;
+            let mut scroll_frame = None;
+            let mut saw_auth_offer_text = false;
+            for item in batch.items {
+                match item {
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Scroll,
+                    } if scroll_node.is_none() => {
+                        scroll_node = Some(id);
+                    }
+                    MountItem::Frame { id, frame } if Some(id) == scroll_node => {
+                        scroll_frame = Some(frame);
+                    }
+                    MountItem::Text { text, .. }
+                        if text.text.contains("Authorize access to")
+                            || text.text.contains("Authorize project") =>
+                    {
+                        saw_auth_offer_text = true;
+                    }
+                    _ => {}
+                }
+            }
+            (
+                scroll_frame.expect("conversation scroll frame"),
+                saw_auth_offer_text,
+            )
+        };
+
+        let (closed_frame, closed_saw_auth) = measure_stage(Root::new::<StageClosed>(|| ()));
+        let (open_frame, open_saw_auth) = measure_stage(Root::new::<StageOpen>(|| ()));
+
+        assert!(
+            !closed_saw_auth && !open_saw_auth,
+            "authorize_project offer cards must never render in direct chat"
+        );
+        assert!(
+            (closed_frame.size.height.0 - open_frame.size.height.0).abs() < 0.5,
+            "opening runtime popover must float over stream without shrinking scroll height: closed={}, open={}",
+            closed_frame.size.height.0,
+            open_frame.size.height.0
+        );
     }
 }

@@ -23,8 +23,8 @@ use crate::{
     },
     icons,
     runtime_picker::{
-        BotRuntimePickerSignals, RuntimePickerMode, render_runtime_config_panel,
-        resolve_effective_selection, runtime_status_badge, summarize_runtime,
+        BotRuntimePickerSignals, render_brand_icon, resolve_effective_selection,
+        resolve_runtime_summary_icon, runtime_status_badge, summarize_runtime,
     },
     theme::{
         ALL_AVATAR_COLORS, SpaceTheme, autonomy_label, bot_palette, reply_style_label, with_alpha,
@@ -617,54 +617,99 @@ fn render_bot_details_tab(
         );
     }
 
-    if !rt_edit_open {
-        runtime_card = runtime_card
-            .child(info_row(
-                locale.tr("Agent", "Agent", "Agent"),
-                runtime_summary.agent_label,
-                theme,
-            ))
-            .child(info_row(
-                locale.tr("Provider", "模型供应商", "模型供應商"),
-                runtime_summary.auth_source_label,
-                theme,
-            ))
-            .child(info_row(
-                locale.tr("Model", "模型", "模型"),
-                runtime_summary.model_label,
-                theme,
-            ))
-            .child(info_row(
-                locale.tr("Options", "运行选项", "執行選項"),
-                runtime_summary.options_summary,
-                theme,
-            ));
-    } else {
-        let b_set_rt = bridge.clone();
-        let bid_set_rt = bot.id.clone();
-        let b_ref_rt = bridge.clone();
-        let scope_key = format!("inspector:{}", bot.id.as_str());
-        runtime_card = runtime_card.child(render_runtime_config_panel(
-            snap.runtime_catalog.as_ref(),
-            effective_runtime.as_ref(),
-            &scope_key,
-            RuntimePickerMode::Live,
-            pal.accent,
-            pal.soft_tint,
-            locale,
-            theme,
-            sig.runtime_picker,
-            move |selection| {
-                b_set_rt.send(BotSpaceCommand::SetBotRuntime {
-                    bot_id: bid_set_rt.clone(),
-                    selection,
-                });
-            },
-            move || {
-                b_ref_rt.send(BotSpaceCommand::RefreshRuntimeCatalog);
-            },
-        ));
+    let runtime_icon = resolve_runtime_summary_icon(
+        &runtime_summary,
+        &snap.runtime_agent_icons,
+        &snap.runtime_model_icons,
+    );
+    let mono_color = with_alpha(theme.fg, 0.88);
+    let semantic_blue = hsla(217.0, 0.88, if theme.dark { 0.64 } else { 0.50 }, 1.0);
+    let rt_rest_bg = theme.surface_subtle;
+    let rt_hover_bg = theme.surface_hover;
+    let rt_active_bg = with_alpha(theme.fg, if theme.dark { 0.12 } else { 0.07 });
+
+    let mut runtime_trigger = button()
+        .on_press(move || sig.runtime_edit_open.set(!sig.runtime_edit_open.get()))
+        .w_full()
+        .h(px(32.0))
+        .px(px(9.0))
+        .rounded(px(8.0))
+        .bg(if rt_edit_open {
+            rt_active_bg
+        } else {
+            rt_rest_bg
+        })
+        .border_1()
+        .border_color(if rt_edit_open {
+            theme.border
+        } else {
+            theme.border_subtle
+        })
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .cursor_pointer()
+        .hover(move |s| {
+            s.bg(if rt_edit_open {
+                rt_active_bg
+            } else {
+                rt_hover_bg
+            })
+        })
+        .child(render_brand_icon(
+            runtime_icon,
+            icons::sparkles(),
+            15.5,
+            semantic_blue,
+            mono_color,
+        ))
+        .child(
+            text(runtime_summary.provider_model_label)
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg)
+                .truncate(),
+        );
+    if let Some(effort) = runtime_summary.effort_label {
+        runtime_trigger = runtime_trigger.child(
+            text(effort)
+                .flex_shrink_0()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg_muted),
+        );
     }
+    runtime_trigger = runtime_trigger.child(
+        svg(icons::chevron_down())
+            .flex_shrink_0()
+            .size(px(12.0))
+            .text_color(theme.fg_muted),
+    );
+
+    runtime_card = runtime_card
+        .child(runtime_trigger)
+        .child(info_row(
+            locale.tr("Agent", "Agent", "Agent"),
+            runtime_summary.agent_label,
+            theme,
+        ))
+        .child(info_row(
+            locale.tr("Provider", "模型供应商", "模型供應商"),
+            runtime_summary.auth_source_label,
+            theme,
+        ))
+        .child(info_row(
+            locale.tr("Model", "模型", "模型"),
+            runtime_summary.model_label,
+            theme,
+        ))
+        .child(info_row(
+            locale.tr("Options", "运行选项", "執行選項"),
+            runtime_summary.options_summary,
+            theme,
+        ));
 
     // 0.5. Sidebar Tag & Custom Group card
     let current_tag = snap.bot_tags.get(&bot.id).map(String::as_str).unwrap_or("");

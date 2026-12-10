@@ -18,7 +18,6 @@ use gpui_component::{
     ActiveTheme as _, Icon, Sizable as _, h_flex,
     tab::{Tab, TabBar},
 };
-use vibex_bot::BotOfferSpec;
 use vibex_bot_ui::BotSpaceLocale;
 use vibex_core::{
     AgentSession, BotDreamReport, BotEvent, BotId, BotItemId, BotMemorySnapshot, BotNeedsYouEntry,
@@ -650,25 +649,8 @@ impl VibexWorkbench {
         true
     }
 
-    pub(super) fn build_inline_offer_cards(&self, bot: &BotRecord) -> Vec<BotOfferCard> {
-        let mut cards = Vec::new();
-        if bot.allowed_project_ids.is_empty() {
-            for (project, workspace) in &self.workspaces {
-                if self.is_bot_home_workspace_record(workspace) {
-                    continue;
-                }
-                let spec = BotOfferSpec::AuthorizeProject {
-                    project_id: project.id.clone(),
-                    project_name: project.name.clone(),
-                };
-                let card = spec.to_card(&bot.accepted_offers);
-                if !card.accepted {
-                    cards.push(card);
-                    break;
-                }
-            }
-        }
-        cards
+    pub(super) fn build_inline_offer_cards(&self, _bot: &BotRecord) -> Vec<BotOfferCard> {
+        Vec::new()
     }
 
     pub(super) fn delete_idle_bots_from_ui(&mut self, bot_ids: Vec<BotId>, cx: &mut Context<Self>) {

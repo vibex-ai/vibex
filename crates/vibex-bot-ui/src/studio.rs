@@ -30,8 +30,8 @@ use crate::{
     icons,
     inspector::styled_input,
     runtime_picker::{
-        BotRuntimePickerSignals, RuntimePickerMode, render_runtime_config_panel,
-        resolve_effective_selection, summarize_runtime,
+        BotRuntimePickerSignals, render_brand_icon, render_runtime_popover_card,
+        resolve_effective_selection, resolve_runtime_summary_icon, summarize_runtime,
     },
     theme::{
         ALL_AVATAR_COLORS, SpaceTheme, autonomy_label, bot_palette, reply_style_label, with_alpha,
@@ -456,6 +456,14 @@ pub fn render_create_bot_studio(
         },
     );
 
+    // Effective draft runtime selection (explicit override -> desktop default -> catalog fallback)
+    let cur_runtime = sig
+        .default_runtime
+        .get()
+        .or_else(|| snap.default_new_bot_runtime.clone());
+    let resolved_runtime =
+        resolve_effective_selection(snap.runtime_catalog.as_ref(), cur_runtime.as_ref());
+
     // Lower body: Phase 0 (Browsing invitation) vs Phase 1 (Minimalist Adoption Sheet)
     let lower_content = if let Some(active_preset) = selected_preset {
         let fallback_name = preset_label(&active_preset, locale).to_string();
@@ -652,22 +660,80 @@ pub fn render_create_bot_studio(
             None
         };
 
-        // Effective draft runtime selection (explicit override -> desktop default -> catalog fallback)
-        let cur_runtime = sig
-            .default_runtime
-            .get()
-            .or_else(|| snap.default_new_bot_runtime.clone());
-        let resolved_runtime =
-            resolve_effective_selection(snap.runtime_catalog.as_ref(), cur_runtime.as_ref());
         let runtime_summary = summarize_runtime(
             snap.runtime_catalog.as_ref(),
             resolved_runtime.as_ref(),
             locale,
         );
-        let runtime_chip_label = format!(
-            "{} · {}",
-            locale.tr("Model", "模型", "模型"),
-            runtime_summary.compact_label
+        let runtime_icon = resolve_runtime_summary_icon(
+            &runtime_summary,
+            &snap.runtime_agent_icons,
+            &snap.runtime_model_icons,
+        );
+        let rt_open = cur_tray == Some(AdoptionTray::Runtime);
+        let mono_color = with_alpha(theme.fg, 0.88);
+        let semantic_blue = hsla(217.0, 0.88, if theme.dark { 0.64 } else { 0.50 }, 1.0);
+        let rt_rest_bg = theme.surface_subtle;
+        let rt_hover_bg = theme.surface_hover;
+        let rt_active_bg = with_alpha(theme.fg, if theme.dark { 0.12 } else { 0.07 });
+        let mut runtime_trigger = button()
+            .on_press(move || {
+                let next = if sig
+                    .open_tray
+                    .with_untracked(|t| *t == Some(AdoptionTray::Runtime))
+                {
+                    None
+                } else {
+                    Some(AdoptionTray::Runtime)
+                };
+                sig.open_tray.set(next);
+            })
+            .h(px(30.0))
+            .max_w(px(280.0))
+            .px(px(10.0))
+            .rounded_full()
+            .bg(if rt_open { rt_active_bg } else { rt_rest_bg })
+            .border_1()
+            .border_color(if rt_open {
+                theme.border
+            } else {
+                theme.border_subtle
+            })
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(if rt_open { rt_active_bg } else { rt_hover_bg }))
+            .child(render_brand_icon(
+                runtime_icon,
+                icons::sparkles(),
+                15.0,
+                semantic_blue,
+                mono_color,
+            ))
+            .child(
+                text(runtime_summary.provider_model_label)
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg)
+                    .truncate(),
+            );
+        if let Some(effort) = runtime_summary.effort_label {
+            runtime_trigger = runtime_trigger.child(
+                text(effort)
+                    .flex_shrink_0()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg_muted),
+            );
+        }
+        runtime_trigger = runtime_trigger.child(
+            svg(icons::chevron_down())
+                .flex_shrink_0()
+                .size(px(12.0))
+                .text_color(theme.fg_muted),
         );
 
         // Single quiet inline preference bar
@@ -678,28 +744,7 @@ pub fn render_create_bot_studio(
             .items_center()
             .justify_center()
             .gap(px(7.0))
-            .child(quiet_chip(
-                runtime_chip_label,
-                if runtime_summary.has_selection {
-                    Some(pal.accent)
-                } else {
-                    None
-                },
-                Some(icons::cpu()),
-                cur_tray == Some(AdoptionTray::Runtime),
-                theme,
-                move || {
-                    let next = if sig
-                        .open_tray
-                        .with_untracked(|t| *t == Some(AdoptionTray::Runtime))
-                    {
-                        None
-                    } else {
-                        Some(AdoptionTray::Runtime)
-                    };
-                    sig.open_tray.set(next);
-                },
-            ))
+            .child(runtime_trigger)
             .child(quiet_chip(
                 format!(
                     "{} · {}",
@@ -794,39 +839,10 @@ pub fn render_create_bot_studio(
             ));
         }
 
-        // Shared single inline progressive-disclosure tray (only when a pref pill is open)
+        // Shared single inline progressive-disclosure tray (only when a pref pill is open;
+        // AdoptionTray::Runtime renders as a floating two-column overlay at the studio root).
         let active_tray_el = match cur_tray {
-            None => None,
-            Some(AdoptionTray::Runtime) => {
-                let b_refresh = bridge.clone();
-                Some(
-                    view()
-                        .w_full()
-                        .p(px(14.0))
-                        .rounded(px(14.0))
-                        .bg(theme.surface_subtle)
-                        .border_1()
-                        .border_color(theme.border_subtle)
-                        .gap(px(10.0))
-                        .child(render_runtime_config_panel(
-                            snap.runtime_catalog.as_ref(),
-                            resolved_runtime.as_ref(),
-                            "create-bot-studio",
-                            RuntimePickerMode::Draft,
-                            pal.accent,
-                            pal.soft_tint,
-                            locale,
-                            theme,
-                            sig.runtime_picker,
-                            move |selection| {
-                                sig.default_runtime.set(Some(selection));
-                            },
-                            move || {
-                                b_refresh.send(BotSpaceCommand::RefreshRuntimeCatalog);
-                            },
-                        )),
-                )
-            }
+            None | Some(AdoptionTray::Runtime) => None,
             Some(AdoptionTray::ReplyStyle) => {
                 let mut pills = view()
                     .w_full()
@@ -1003,7 +1019,7 @@ pub fn render_create_bot_studio(
         let submit_desc = cur_desc.trim().to_string();
         let submit_custom = cur_custom.or_else(|| Some(active_preset.spec.clone()));
         let submit_projects = cur_projects;
-        let submit_runtime = resolved_runtime;
+        let submit_runtime = resolved_runtime.clone();
 
         let adopt_cta = button()
             .on_mouse_enter(move |_ev: &MouseEvent| {
@@ -1256,7 +1272,8 @@ pub fn render_create_bot_studio(
             )
     };
 
-    view()
+    let mut root = view()
+        .relative()
         .flex_1()
         .min_w(px(0.0))
         .h_full()
@@ -1292,7 +1309,58 @@ pub fn render_create_bot_studio(
                     .child(stage)
                     .child(lower_content),
             ),
-        )
+        );
+
+    if cur_tray == Some(AdoptionTray::Runtime) {
+        let b_fav = bridge.clone();
+        let b_auth = bridge.clone();
+        let b_refresh = bridge;
+        root = root.child(
+            view()
+                .absolute()
+                .inset(px(0.0))
+                .z_index(20)
+                .bg(with_alpha(theme.canvas_bg, 0.42))
+                .items_center()
+                .justify_center()
+                .p(px(24.0))
+                .on_press(move || sig.open_tray.set(None))
+                .child(render_runtime_popover_card(
+                    snap.runtime_catalog.as_ref(),
+                    resolved_runtime.as_ref(),
+                    &snap.runtime_agent_icons,
+                    &snap.runtime_model_icons,
+                    &snap.runtime_source_icons,
+                    &snap.favorite_runtime_models,
+                    "create-bot-studio",
+                    locale,
+                    theme,
+                    sig.runtime_picker,
+                    move |selection| {
+                        sig.default_runtime.set(Some(selection));
+                    },
+                    move |agent_id, auth_source, model_key| {
+                        b_fav.send(BotSpaceCommand::ToggleRuntimeModelFavorite {
+                            agent_id,
+                            auth_source,
+                            model_key,
+                        });
+                    },
+                    move |agent_id| {
+                        sig.open_tray.set(None);
+                        b_auth.send(BotSpaceCommand::OpenAgentAuthManagement(agent_id));
+                    },
+                    move || {
+                        b_refresh.send(BotSpaceCommand::RefreshRuntimeCatalog);
+                    },
+                    move || {
+                        sig.open_tray.set(None);
+                    },
+                )),
+        );
+    }
+
+    root
 }
 
 /// Renders the full-canvas NSH editor for `MEMORY.md`, `SOUL.md`, and Topic Notes.
