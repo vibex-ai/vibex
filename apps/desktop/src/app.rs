@@ -1305,6 +1305,22 @@ const AGENT_PERMISSION_REVEAL_AIM: f32 = 0.0;
 /// Top padding of the virtual timeline list before the first render reports the
 /// window's rem size. The list's `py_4` resolves to one rem.
 const AGENT_TIMELINE_LIST_PADDING_TOP_PX: f32 = 16.0;
+/// Piecewise ease-out bands (`(height_px, start_alpha, end_alpha)`) for the
+/// top fade veil above the project session timeline.
+///
+/// Mirrors the Bot chat top fade veil: scrolled messages dissolve smoothly
+/// from transparent at the bottom of the veil to the opaque page background
+/// at `y = 0`, matching the borderless chrome above it without a hard clip
+/// edge. Each band height is a multiple of 4px so adjacent segments align on
+/// integer physical pixels across standard DPI scales (100%–200%), and the
+/// steepest attenuation stays within the list's top padding so the first turn
+/// remains crisp when scrolled to the top.
+const AGENT_TIMELINE_TOP_FADE_BANDS: [(f32, f32, f32); 4] = [
+    (8.0, 1.00, 0.54),
+    (8.0, 0.54, 0.22),
+    (12.0, 0.22, 0.06),
+    (20.0, 0.06, 0.00),
+];
 /// Horizontal padding of the virtual timeline list (`px_4`), on each side.
 /// Every session content column keeps it, whatever cap the session sets, so a
 /// full-width session is inset too rather than painted edge to edge.
@@ -11116,6 +11132,36 @@ fn skeleton_session_search(cx: &App) -> AnyElement {
                 )
         }))
         .into_any_element()
+}
+
+/// Renders the smooth ease-out translucent gradient veil pinned to the top
+/// edge of a project session's timeline viewport.
+///
+/// Uses non-interactive, abutting two-stop GPUI `linear_gradient` bands so
+/// pointer, wheel, text-selection, and context-menu events pass straight
+/// through to the underlying list, while wallpaper-faded backgrounds scale
+/// proportionally via `Hsla::opacity` without double-compounding alpha.
+fn render_timeline_top_fade_veil(background: Hsla) -> AnyElement {
+    let mut veil = v_flex()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .overflow_hidden();
+    for (height_px, from_alpha, to_alpha) in AGENT_TIMELINE_TOP_FADE_BANDS {
+        veil = veil.child(
+            div()
+                .w_full()
+                .h(px(height_px))
+                .flex_none()
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(background.opacity(from_alpha), 0.0),
+                    linear_color_stop(background.opacity(to_alpha), 1.0),
+                )),
+        );
+    }
+    veil.into_any_element()
 }
 
 /// Placeholder turns for a cold session open.
@@ -75958,6 +76004,7 @@ impl VibexWorkbench {
                 this.child(
                     v_flex()
                         .id("agent-timeline-context")
+                        .relative()
                         .size_full()
                         .min_h_0()
                         .min_w_0()
@@ -76141,6 +76188,7 @@ impl VibexWorkbench {
                             .py_4()
                             .gap_0(),
                         )
+                        .child(render_timeline_top_fade_veil(cx.theme().background))
                         .pinned_scrollbar(&self.timeline_scroll, ScrollbarAxis::Vertical)
                         .context_menu({
                             let menu_entity = cx.weak_entity();
@@ -162253,6 +162301,90 @@ mod tests {
             source.contains(
                 "fn sidebar_current_session_item(&self) -> Option<SidebarOrganizationItem>"
             )
+        );
+    }
+
+    #[test]
+    fn project_session_timeline_mounts_smooth_non_interactive_top_fade_veil() {
+        let total_height: f32 = AGENT_TIMELINE_TOP_FADE_BANDS
+            .iter()
+            .map(|(height, _, _)| *height)
+            .sum();
+        assert_eq!(total_height, 48.0);
+        assert_eq!(AGENT_TIMELINE_TOP_FADE_BANDS.first().unwrap().1, 1.0);
+        assert_eq!(AGENT_TIMELINE_TOP_FADE_BANDS.last().unwrap().2, 0.0);
+        for (height, from_alpha, to_alpha) in AGENT_TIMELINE_TOP_FADE_BANDS {
+            assert!(height > 0.0);
+            assert_eq!(
+                height % 4.0,
+                0.0,
+                "band heights should align on integer physical pixels across standard DPI scales"
+            );
+            assert!(from_alpha > to_alpha);
+            assert!((0.0..=1.0).contains(&from_alpha));
+            assert!((0.0..=1.0).contains(&to_alpha));
+        }
+        for pair in AGENT_TIMELINE_TOP_FADE_BANDS.windows(2) {
+            assert_eq!(
+                pair[0].2, pair[1].1,
+                "adjacent fade bands must share exact boundary alpha to avoid a visible seam"
+            );
+        }
+
+        let source = include_str!("app.rs");
+        let veil = source
+            .split_once("fn render_timeline_top_fade_veil(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n/// Placeholder turns for a cold session open.")
+            })
+            .map(|(body, _)| body)
+            .expect("timeline top fade helper should remain inspectable");
+        assert!(veil.contains(".absolute()"));
+        assert!(veil.contains(".top_0()"));
+        assert!(veil.contains(".left_0()"));
+        assert!(veil.contains(".right_0()"));
+        assert!(veil.contains("linear_gradient("));
+        assert!(veil.contains("background.opacity(from_alpha)"));
+        assert!(veil.contains("background.opacity(to_alpha)"));
+        assert!(
+            !veil.contains(".occlude()"),
+            "the top fade veil is purely visual and must not intercept pointer or wheel events"
+        );
+        assert!(!veil.contains(".on_mouse_down("));
+        assert!(!veil.contains(".on_scroll_wheel("));
+
+        let surface = source
+            .split_once("    fn render_timeline_surface(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_timeline_viewport("))
+            .map(|(body, _)| body)
+            .expect("timeline surface renderer should remain inspectable");
+        assert!(
+            surface
+                .contains(".id(\"agent-timeline-context\")\n                        .relative()"),
+            "the timeline context container must anchor the absolute top fade veil"
+        );
+        let list_pos = surface
+            .find("gpui::list(self.timeline_list.clone()")
+            .expect("scrolling transcript list should remain inspectable");
+        let veil_pos = surface
+            .find("render_timeline_top_fade_veil(cx.theme().background)")
+            .expect("project session timeline must mount the top fade veil");
+        let scrollbar_pos = surface
+            .find(".pinned_scrollbar(&self.timeline_scroll, ScrollbarAxis::Vertical)")
+            .expect("vertical scrollbar should remain inspectable");
+        assert!(
+            list_pos < veil_pos && veil_pos < scrollbar_pos,
+            "the fade veil must paint above scrolled messages and below the pinned scrollbar"
+        );
+
+        let group_panel = source
+            .split_once("    fn render_group_session_panel(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_new_session_panel("))
+            .map(|(body, _)| body)
+            .expect("group session panel should remain inspectable");
+        assert!(
+            !group_panel.contains("render_timeline_top_fade_veil("),
+            "the top fade veil is scoped to project sessions, not group sessions"
         );
     }
 }
