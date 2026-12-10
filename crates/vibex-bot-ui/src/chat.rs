@@ -980,8 +980,6 @@ fn render_optimistic_user_row(
         .py(px(9.5))
         .rounded(px(19.0))
         .bg(theme.user_bubble_bg)
-        .border_1()
-        .border_color(theme.border_subtle)
         .child(
             text(text_msg.to_string())
                 .min_w(px(0.0))
@@ -1457,8 +1455,6 @@ pub fn render_direct_chat_stage(
                         .px(px(13.0))
                         .rounded_full()
                         .bg(with_alpha(theme.surface_elevated, 0.96))
-                        .border_1()
-                        .border_color(theme.border_subtle)
                         .shadow_md()
                         .flex_row()
                         .items_center()
@@ -1529,9 +1525,7 @@ pub fn render_direct_chat_stage(
                         .px(px(14.0))
                         .py(px(8.0))
                         .rounded(px(14.0))
-                        .bg(with_alpha(theme.warning, 0.07))
-                        .border_1()
-                        .border_color(theme.border_subtle)
+                        .bg(with_alpha(theme.warning, 0.10))
                         .flex_row()
                         .flex_wrap()
                         .items_center()
@@ -1579,8 +1573,6 @@ pub fn render_direct_chat_stage(
                         .py(px(8.0))
                         .rounded(px(14.0))
                         .bg(theme.surface_subtle)
-                        .border_1()
-                        .border_color(theme.border_subtle)
                         .flex_row()
                         .flex_wrap()
                         .items_center()
@@ -1821,8 +1813,6 @@ pub fn render_direct_chat_stage(
                                     .py(px(9.5))
                                     .rounded(px(19.0))
                                     .bg(theme.user_bubble_bg)
-                                    .border_1()
-                                    .border_color(theme.border_subtle)
                                     .gap(px(6.0));
                                 if same_as_prev {
                                     bubble = bubble.rounded_tr(px(7.0));
@@ -1890,8 +1880,6 @@ pub fn render_direct_chat_stage(
                                             .px(px(6.0))
                                             .rounded_full()
                                             .bg(theme.surface_elevated)
-                                            .border_1()
-                                            .border_color(theme.border_subtle)
                                             .shadow_2xs()
                                             .flex_row()
                                             .items_center()
@@ -2151,8 +2139,6 @@ pub fn render_direct_chat_stage(
                     .p(px(14.0))
                     .rounded(px(16.0))
                     .bg(theme.surface_card)
-                    .border_1()
-                    .border_color(theme.border_strong)
                     .gap(px(9.0))
                     .child(
                         view()
@@ -2321,8 +2307,6 @@ pub fn render_direct_chat_stage(
                                 .p(px(14.0))
                                 .rounded(px(16.0))
                                 .bg(theme.surface_card)
-                                .border_1()
-                                .border_color(theme.border_subtle)
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
@@ -2563,9 +2547,7 @@ pub fn render_direct_chat_stage(
                         .px(px(12.0))
                         .py(px(7.0))
                         .rounded(px(12.0))
-                        .bg(with_alpha(theme.danger, 0.08))
-                        .border_1()
-                        .border_color(with_alpha(theme.danger, 0.22))
+                        .bg(with_alpha(theme.danger, 0.11))
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
@@ -3137,8 +3119,6 @@ pub fn render_direct_chat_stage(
                                         .p(px(6.0))
                                         .rounded(px(16.0))
                                         .bg(theme.surface_elevated)
-                                        .border_1()
-                                        .border_color(theme.border_subtle)
                                         .shadow_xl()
                                         .gap(px(2.0))
                                         .on_press(|| {})
@@ -3536,8 +3516,6 @@ pub fn render_room_chat_stage(
                         .px(px(13.0))
                         .rounded_full()
                         .bg(with_alpha(theme.surface_elevated, 0.96))
-                        .border_1()
-                        .border_color(theme.border_subtle)
                         .shadow_md()
                         .flex_row()
                         .items_center()
@@ -4174,8 +4152,6 @@ fn render_room_message_row(
                 .py(px(9.5))
                 .rounded(px(19.0))
                 .bg(theme.user_bubble_bg)
-                .border_1()
-                .border_color(theme.border_subtle)
                 .child(
                     text(msg.text.clone())
                         .min_w(px(0.0))
@@ -4401,8 +4377,6 @@ pub fn render_new_group_composer(
                     .py(px(3.0))
                     .rounded_full()
                     .bg(pal.soft_tint)
-                    .border_1()
-                    .border_color(pal.accent)
                     .cursor_pointer()
                     .child(bot_avatar_circle(
                         &st.bot.avatar,
@@ -4459,12 +4433,6 @@ pub fn render_new_group_composer(
                 } else {
                     theme.surface_card
                 })
-                .border_1()
-                .border_color(if is_sel {
-                    pal.accent
-                } else {
-                    theme.border_subtle
-                })
                 .flex_row()
                 .items_center()
                 .gap(px(11.0))
@@ -4515,8 +4483,6 @@ pub fn render_new_group_composer(
                         } else {
                             theme.surface_subtle
                         })
-                        .border_1()
-                        .border_color(if is_sel { pal.accent } else { theme.border })
                         .items_center()
                         .justify_center()
                         .child(when(
@@ -4800,8 +4766,6 @@ fn render_inline_bot_event_pill(
                 .py(px(5.0))
                 .rounded_full()
                 .bg(theme.surface_card)
-                .border_1()
-                .border_color(theme.border_subtle)
                 .shadow_2xs()
                 .cursor_pointer()
                 .transition_all()
@@ -4936,8 +4900,6 @@ fn render_inline_avatar_updated_card(
                 .py(px(9.0))
                 .rounded(px(16.0))
                 .bg(theme.surface_card)
-                .border_1()
-                .border_color(with_alpha(pal.accent, 0.28))
                 .shadow_2xs()
                 .cursor_pointer()
                 .transition_all()

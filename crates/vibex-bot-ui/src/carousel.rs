@@ -1264,8 +1264,6 @@ pub fn avatar_preset_carousel(
         .h(px(strip_height))
         .rounded(px(if compact { 12.0 } else { 14.0 }))
         .bg(strip_bg)
-        .border_1()
-        .border_color(theme.border_subtle)
         .overflow_hidden()
         .cursor(Cursor::Grab)
         .claim_touches(TouchClaim::on_move().ask(claim_avatar_orbit_drag))

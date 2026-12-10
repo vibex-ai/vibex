@@ -28,14 +28,12 @@ pub fn toggle_switch(
         .on_press(on_toggle)
         .w(px(38.0))
         .h(px(22.0))
-        .p(px(2.0))
+        .p(px(3.0))
         .rounded_full()
         .flex_shrink_0()
         .flex_row()
         .items_center()
         .bg(track_bg)
-        .border_1()
-        .border_color(if checked { accent } else { theme.border })
         .cursor_pointer()
         .transition_all()
         .duration(180.0)
@@ -85,14 +83,14 @@ pub fn icon_btn(
     btn.child(svg(icon).size(px(icon_px)).text_color(fg))
 }
 
-/// Soft elevated pill action button.
+/// Soft borderless solid-fill pill action button.
 pub fn pill_button(
     label: impl Into<String>,
     icon: Option<ImageSrc>,
     bg: Hsla,
     hover_bg: Hsla,
     fg: Hsla,
-    border: Option<Hsla>,
+    _border: Option<Hsla>,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     let label_str = label.into();
@@ -112,10 +110,6 @@ pub fn pill_button(
         .ease_out()
         .hover(move |s| s.bg(hover_bg))
         .active(|s| s.scale(0.96));
-
-    if let Some(b) = border {
-        btn = btn.border_1().border_color(b);
-    }
 
     if let Some(ic) = icon {
         btn = btn.child(svg(ic).size(px(13.0)).text_color(fg));
@@ -175,7 +169,7 @@ pub fn gradient_button(
     )
 }
 
-/// Compact pill segmented control (e.g., Details | Library | Computer).
+/// Compact borderless solid-fill segmented control (e.g., Details | Library | Computer).
 pub fn segmented_tabs(
     items: &[(&'static str, usize)],
     active: usize,
@@ -189,9 +183,7 @@ pub fn segmented_tabs(
         .p(px(3.0))
         .gap(px(2.0))
         .rounded(px(10.0))
-        .bg(theme.pill_track)
-        .border_1()
-        .border_color(theme.border_subtle);
+        .bg(theme.pill_track);
 
     for &(label, idx) in items {
         let is_active = idx == active;
@@ -210,11 +202,7 @@ pub fn segmented_tabs(
             .active(|s| s.scale(0.97));
 
         if is_active {
-            tab = tab
-                .bg(theme.surface_elevated)
-                .shadow_xs()
-                .border_1()
-                .border_color(theme.border_subtle);
+            tab = tab.bg(theme.surface_elevated).shadow_xs();
         } else {
             tab = tab.hover(move |s| s.bg(theme.surface_hover));
         }
@@ -239,7 +227,7 @@ pub fn section_header(title: &str, theme: SpaceTheme) -> impl IntoElement {
         .text_color(theme.fg_muted)
 }
 
-/// Selectable rounded choice chip (mascot species, reply style, autonomy, schedule preset).
+/// Selectable borderless rounded choice chip (mascot species, reply style, autonomy, schedule preset).
 pub fn choice_pill(
     label: impl Into<String>,
     selected: bool,
@@ -257,18 +245,16 @@ pub fn choice_pill(
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .border_1()
         .transition_all()
         .duration(140.0)
         .ease_out()
         .active(|s| s.scale(0.95));
 
     if selected {
-        btn = btn.bg(soft_tint).border_color(accent);
+        btn = btn.bg(soft_tint);
     } else {
         btn = btn
             .bg(theme.surface_subtle)
-            .border_color(theme.border_subtle)
             .hover(move |s| s.bg(theme.surface_hover));
     }
 

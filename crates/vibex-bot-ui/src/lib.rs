@@ -540,8 +540,6 @@ pub fn BotMainRoot() -> impl IntoElement {
                         } else {
                             theme.surface_elevated
                         })
-                        .border_1()
-                        .border_color(if is_err { theme.danger } else { theme.border })
                         .shadow_lg()
                         .flex_row()
                         .items_center()

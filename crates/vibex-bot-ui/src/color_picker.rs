@@ -538,9 +538,7 @@ pub fn render_color_picker_panel(
                 .size(px(28.0))
                 .flex_shrink_0()
                 .rounded(px(8.0))
-                .bg(current_hsla)
-                .border_1()
-                .border_color(theme.border_strong),
+                .bg(current_hsla),
         )
         .child(
             view()
@@ -639,8 +637,6 @@ pub fn render_color_picker_panel(
         .p(px(12.0))
         .rounded(px(14.0))
         .bg(theme.surface_elevated)
-        .border_1()
-        .border_color(theme.border)
         .shadow_md()
         .gap(px(10.0))
         .on_press(|| {})

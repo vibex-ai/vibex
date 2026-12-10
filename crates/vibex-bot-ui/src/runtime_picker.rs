@@ -753,8 +753,6 @@ pub fn render_runtime_popover_card(
     view()
         .rounded(px(12.0))
         .bg(theme.surface_elevated)
-        .border_1()
-        .border_color(theme.border)
         .shadow_xl()
         .overflow_hidden()
         .on_press(|| {})
@@ -831,7 +829,6 @@ pub fn render_composer_runtime_popover(
     let rest_bg = with_alpha(theme.surface_elevated, 0.0);
     let hover_bg = with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.05 });
     let selected_bg = with_alpha(theme.fg, if theme.dark { 0.11 } else { 0.06 });
-    let selected_ring = with_alpha(theme.fg, if theme.dark { 0.09 } else { 0.07 });
     let hairline = theme.border;
     let mono_icon_color = with_alpha(theme.fg, 0.88);
     let semantic_blue = hsla(217.0, 0.88, if theme.dark { 0.64 } else { 0.50 }, 1.0);
@@ -1322,7 +1319,7 @@ pub fn render_composer_runtime_popover(
                                 }),
                         );
 
-                    let mut row = view()
+                    let row = view()
                         .w_full()
                         .h(px(30.0))
                         .pl(px(22.0))
@@ -1335,9 +1332,6 @@ pub fn render_composer_runtime_popover(
                         .hover(move |s| s.bg(if is_selected { selected_bg } else { hover_bg }))
                         .child(pick_btn)
                         .child(star_btn);
-                    if is_selected {
-                        row = row.border_1().border_color(selected_ring);
-                    }
                     model_rows = model_rows.child(row);
                 }
                 group_block = group_block.child(model_rows);
@@ -1621,7 +1615,6 @@ fn render_docked_option_row(
     let rest_bg = with_alpha(theme.surface_elevated, 0.0);
     let hover_bg = with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.05 });
     let selected_bg = with_alpha(theme.fg, if theme.dark { 0.11 } else { 0.06 });
-    let selected_ring = with_alpha(theme.fg, if theme.dark { 0.09 } else { 0.07 });
 
     let mut right_cluster = view()
         .flex_shrink_0()
@@ -1673,9 +1666,6 @@ fn render_docked_option_row(
         );
     if is_default || is_selected {
         row = row.child(right_cluster);
-    }
-    if is_selected {
-        row = row.border_1().border_color(selected_ring);
     }
     row
 }

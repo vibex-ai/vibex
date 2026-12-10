@@ -336,8 +336,6 @@ pub fn render_bot_inspector(
                 .py(px(2.0))
                 .rounded(px(6.0))
                 .bg(theme.surface_subtle)
-                .border_1()
-                .border_color(theme.border_subtle)
                 .child(svg(icons::tag()).size(px(10.5)).text_color(theme.fg_muted))
                 .child(
                     text(current_tag.trim().to_string())
@@ -608,9 +606,7 @@ fn render_bot_details_tab(
                 .px(px(9.0))
                 .py(px(6.0))
                 .rounded(px(9.0))
-                .bg(with_alpha(theme.danger, 0.08))
-                .border_1()
-                .border_color(with_alpha(theme.danger, 0.22))
+                .bg(with_alpha(theme.danger, 0.11))
                 .child(text(msg).text_size(px(11.0)).text_color(theme.danger)),
         );
     }
@@ -636,12 +632,6 @@ fn render_bot_details_tab(
             rt_active_bg
         } else {
             rt_rest_bg
-        })
-        .border_1()
-        .border_color(if rt_edit_open {
-            theme.border
-        } else {
-            theme.border_subtle
         })
         .flex_row()
         .items_center()
@@ -1631,9 +1621,7 @@ fn render_bot_details_tab(
             .w_full()
             .p(px(11.0))
             .rounded(px(13.0))
-            .bg(with_alpha(theme.danger, 0.09))
-            .border_1()
-            .border_color(with_alpha(theme.danger, 0.25))
+            .bg(with_alpha(theme.danger, 0.10))
             .gap(px(8.0))
             .child(
                 text(locale.tr(
@@ -2887,8 +2875,6 @@ fn card_box(theme: SpaceTheme) -> View {
         .p(px(12.0))
         .rounded(px(14.0))
         .bg(theme.surface_card)
-        .border_1()
-        .border_color(theme.border_subtle)
         .gap(px(9.0))
 }
 

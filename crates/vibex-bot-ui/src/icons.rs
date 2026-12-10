@@ -238,3 +238,13 @@ pub fn minimize() -> ImageSrc {
         r#"<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" x2="21" y1="10" y2="3"/><line x1="3" x2="10" y1="21" y2="14"/>"#,
     )
 }
+
+pub fn filter() -> ImageSrc {
+    make(r#"<polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>"#)
+}
+
+pub fn list_checks() -> ImageSrc {
+    make(
+        r#"<path d="m3 7 2 2 4-4"/><path d="m3 17 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/>"#,
+    )
+}

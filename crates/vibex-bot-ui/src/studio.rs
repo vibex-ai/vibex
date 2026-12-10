@@ -280,14 +280,9 @@ fn quiet_chip(
 ) -> impl IntoElement {
     let label_str = label.into();
     let bg = if active {
+        theme.surface_active
+    } else {
         theme.surface_subtle
-    } else {
-        rgba(0x00000000).into()
-    };
-    let border_col = if active {
-        theme.border_strong
-    } else {
-        theme.border_subtle
     };
     let fg = if active { theme.fg } else { theme.fg_secondary };
 
@@ -297,15 +292,13 @@ fn quiet_chip(
         .px(px(11.0))
         .rounded_full()
         .bg(bg)
-        .border_1()
-        .border_color(border_col)
         .flex_row()
         .items_center()
         .gap(px(6.0))
         .cursor_pointer()
         .transition_all()
         .duration(140.0)
-        .hover(move |s| s.bg(theme.surface_hover).border_color(theme.border_strong))
+        .hover(move |s| s.bg(theme.surface_hover))
         .active(|s| s.scale(0.96));
 
     if let Some(col) = dot_color {
@@ -697,12 +690,6 @@ pub fn render_create_bot_studio(
             .px(px(10.0))
             .rounded_full()
             .bg(if rt_open { rt_active_bg } else { rt_rest_bg })
-            .border_1()
-            .border_color(if rt_open {
-                theme.border
-            } else {
-                theme.border_subtle
-            })
             .flex_row()
             .items_center()
             .gap(px(6.0))
@@ -878,8 +865,6 @@ pub fn render_create_bot_studio(
                         .p(px(14.0))
                         .rounded(px(14.0))
                         .bg(theme.surface_subtle)
-                        .border_1()
-                        .border_color(theme.border_subtle)
                         .items_center()
                         .gap(px(8.0))
                         .child(pills)
@@ -925,8 +910,6 @@ pub fn render_create_bot_studio(
                         .p(px(14.0))
                         .rounded(px(14.0))
                         .bg(theme.surface_subtle)
-                        .border_1()
-                        .border_color(theme.border_subtle)
                         .items_center()
                         .gap(px(8.0))
                         .child(pills)
@@ -952,9 +935,7 @@ pub fn render_create_bot_studio(
                             .px(px(10.0))
                             .py(px(7.0))
                             .rounded(px(10.0))
-                            .bg(theme.canvas_bg)
-                            .border_1()
-                            .border_color(theme.border_subtle)
+                            .bg(theme.surface_card)
                             .flex_row()
                             .items_center()
                             .justify_between()
@@ -994,8 +975,6 @@ pub fn render_create_bot_studio(
                         .p(px(12.0))
                         .rounded(px(14.0))
                         .bg(theme.surface_subtle)
-                        .border_1()
-                        .border_color(theme.border_subtle)
                         .gap(px(8.0))
                         .child(
                             text(locale.tr(
@@ -1512,8 +1491,6 @@ pub fn render_file_preview_modal(
                 .max_h(percentage(0.82))
                 .rounded(px(20.0))
                 .bg(theme.surface_elevated)
-                .border_1()
-                .border_color(theme.border)
                 .shadow_xl()
                 .overflow_hidden()
                 .on_press(|| {})
@@ -1558,7 +1535,7 @@ pub fn render_file_preview_modal(
                                     theme.surface_subtle,
                                     theme.surface_hover,
                                     theme.fg_secondary,
-                                    Some(theme.border_subtle),
+                                    None,
                                     move || {
                                         b_copy.send(BotSpaceCommand::CopyText(copy_body.clone()))
                                     },
@@ -1623,15 +1600,9 @@ pub fn render_idle_cleanup_modal(
                 .py(px(10.0))
                 .rounded(px(12.0))
                 .bg(if is_sel {
-                    with_alpha(theme.danger, 0.08)
+                    with_alpha(theme.danger, 0.14)
                 } else {
                     theme.surface_subtle
-                })
-                .border_1()
-                .border_color(if is_sel {
-                    theme.danger
-                } else {
-                    theme.border_subtle
                 })
                 .flex_row()
                 .items_center()
@@ -1671,8 +1642,6 @@ pub fn render_idle_cleanup_modal(
                 .max_w(px(460.0))
                 .rounded(px(20.0))
                 .bg(theme.surface_elevated)
-                .border_1()
-                .border_color(theme.border)
                 .shadow_xl()
                 .p(px(20.0))
                 .gap(px(14.0))

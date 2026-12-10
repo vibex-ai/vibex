@@ -11,13 +11,10 @@ use std::rc::Rc;
 
 use base64::Engine as _;
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement as _, ParentElement as _, Styled as _, Task, div,
-    px,
+    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Task, div, px,
 };
-use gpui_component::{
-    ActiveTheme as _, Icon, Sizable as _, h_flex,
-    tab::{Tab, TabBar},
-};
+use gpui_component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
 use vibex_bot_ui::BotSpaceLocale;
 use vibex_core::{
     AgentSession, BotDreamReport, BotEvent, BotId, BotItemId, BotMemorySnapshot, BotNeedsYouEntry,
@@ -1110,87 +1107,129 @@ impl VibexWorkbench {
             .unwrap_or_else(|| bot_text("This computer", "本机", "本機").to_string())
     }
 
-    /// Renders the full-width `gpui-component` filling-space segmented `TabBar`
-    /// at the top of the desktop left sidebar (`Projects | Bots`).
+    /// Renders the borderless solid-fill segmented mode switch at the top of the
+    /// desktop left sidebar (`Projects | Bots`) with a subtle, low-glare unread
+    /// indicator pill.
     pub(super) fn render_sidebar_mode_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
         let projects_label = text("Projects", "项目", "專案");
         let bots_label = bot_text("Bots", "Bots", "Bots");
+        let bot_mode = self.bot_shell.bot_mode;
         let total_unread = self.bot_shell.total_unread_count();
-        let bots_aria = if total_unread > 0 {
-            format!("{bots_label} ({total_unread})")
-        } else {
-            bots_label.to_string()
-        };
+        let theme = cx.theme();
+        let is_dark = theme.is_dark();
+        let track_bg = crate::theme::tab_strip_plate(theme);
+        let active_bg = theme.background;
+        let hover_bg = crate::theme::hover_wash(is_dark);
+        let active_fg = theme.foreground;
+        let inactive_fg = theme.muted_foreground;
+
         let unread_badge = (total_unread > 0).then(|| {
             let count_label = if total_unread > 99 {
                 "99+".to_string()
             } else {
                 total_unread.to_string()
             };
-            let badge_bg = cx.theme().success;
-            let badge_fg = if badge_bg.l > 0.64 {
-                gpui::rgb(0x111318).into()
+            let pill_bg = theme.success.opacity(if bot_mode {
+                if is_dark { 0.14 } else { 0.12 }
+            } else if is_dark {
+                0.18
             } else {
-                gpui::white()
-            };
+                0.15
+            });
             div()
                 .flex()
                 .items_center()
                 .justify_center()
                 .min_w(px(16.0))
                 .h(px(16.0))
-                .px(px(4.5))
+                .px(px(5.0))
                 .rounded_full()
-                .bg(badge_bg)
-                .text_color(badge_fg)
-                .text_size(px(10.0))
+                .bg(pill_bg)
+                .text_color(theme.success)
+                .text_size(px(10.5))
                 .line_height(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .child(count_label)
         });
-        let mut bots_content = h_flex()
+
+        let mut projects_tab = h_flex()
+            .id("sidebar-mode-tab-projects")
+            .flex_1()
+            .h_full()
+            .px(px(8.0))
+            .rounded(px(6.5))
             .items_center()
             .justify_center()
             .gap_1p5()
+            .cursor_pointer()
+            .text_size(px(12.5))
+            .font_weight(if !bot_mode {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(if !bot_mode { active_fg } else { inactive_fg })
+            .child(
+                Icon::default()
+                    .path("icons/vibex/message-lines-fill.svg")
+                    .small(),
+            )
+            .child(projects_label)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.exit_bot_mode(cx);
+            }));
+        if !bot_mode {
+            projects_tab = projects_tab.bg(active_bg).shadow_2xs();
+        } else {
+            projects_tab = projects_tab.hover(move |s| s.bg(hover_bg));
+        }
+
+        let mut bots_tab = h_flex()
+            .id("sidebar-mode-tab-bots")
+            .flex_1()
+            .h_full()
+            .px(px(8.0))
+            .rounded(px(6.5))
+            .items_center()
+            .justify_center()
+            .gap_1p5()
+            .cursor_pointer()
+            .text_size(px(12.5))
+            .font_weight(if bot_mode {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(if bot_mode { active_fg } else { inactive_fg })
             .child(
                 Icon::default()
                     .path("icons/vibex/bot-circle-fill.svg")
                     .small(),
             )
-            .child(bots_label);
+            .child(bots_label)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.enter_bot_mode(cx);
+            }));
         if let Some(badge) = unread_badge {
-            bots_content = bots_content.child(badge);
+            bots_tab = bots_tab.child(badge);
         }
-        TabBar::new("sidebar-mode-tabs")
-            .segmented()
-            .small()
+        if bot_mode {
+            bots_tab = bots_tab.bg(active_bg).shadow_2xs();
+        } else {
+            bots_tab = bots_tab.hover(move |s| s.bg(hover_bg));
+        }
+
+        h_flex()
+            .id("sidebar-mode-tabs")
             .w_full()
-            .selected_index(if self.bot_shell.bot_mode { 1 } else { 0 })
-            .children([
-                Tab::new().flex_1().aria_label(projects_label).child(
-                    h_flex()
-                        .items_center()
-                        .justify_center()
-                        .gap_1p5()
-                        .child(
-                            Icon::default()
-                                .path("icons/vibex/message-lines-fill.svg")
-                                .small(),
-                        )
-                        .child(projects_label),
-                ),
-                Tab::new()
-                    .flex_1()
-                    .aria_label(bots_aria)
-                    .child(bots_content),
-            ])
-            .on_click(cx.listener(|this, index: &usize, _, cx| {
-                if *index == 1 {
-                    this.enter_bot_mode(cx);
-                } else {
-                    this.exit_bot_mode(cx);
-                }
-            }))
+            .h(px(30.0))
+            .p(px(2.5))
+            .gap(px(2.0))
+            .rounded(px(9.0))
+            .bg(track_bg)
+            .items_center()
+            .child(projects_tab)
+            .child(bots_tab)
             .into_any_element()
     }
 
