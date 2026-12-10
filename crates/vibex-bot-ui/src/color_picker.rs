@@ -116,9 +116,10 @@ impl ColorPickerSignals {
     }
 
     /// Synchronizes picker fields from the active `BotAvatarColor` whenever it
-    /// changes externally (e.g. clicking one of the 10 preset swatches).
-    pub fn sync_from_color(&self, color: BotAvatarColor) {
-        let rgb_tuple = color.rgb();
+    /// changes externally (e.g. clicking one of the preset swatches or switching
+    /// light/dark theme for `BotAvatarColor::Monochrome`).
+    pub fn sync_from_color(&self, color: BotAvatarColor, dark: bool) {
+        let rgb_tuple = color.rgb_for_theme(dark);
         let already_synced = self.synced_rgb.with(|slot| *slot == Some(rgb_tuple));
         if already_synced {
             return;
@@ -311,7 +312,7 @@ pub fn render_color_picker_panel(
     on_pick: impl Fn(BotAvatarColor) + 'static,
     on_close: impl Fn() + 'static,
 ) -> impl IntoElement {
-    sig.sync_from_color(cur_color);
+    sig.sync_from_color(cur_color, theme.dark);
 
     let cur_h = sig.hue.get();
     let cur_s = sig.sat.get();

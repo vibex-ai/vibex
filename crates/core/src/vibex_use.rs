@@ -1962,7 +1962,7 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 "soul": string("Optional Markdown persona and operating rules for the new Bot's SOUL.md."),
                 "avatarColor": {
                     "type": "string",
-                    "enum": ["obsidian", "indigo", "slate", "sky", "teal", "emerald", "amber", "coral", "rose", "plum"]
+                    "enum": ["monochrome", "obsidian", "indigo", "slate", "sky", "teal", "emerald", "amber", "coral", "rose", "plum"]
                 },
                 "species": {
                     "type": "string",
@@ -2036,7 +2036,7 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 "targetBot": string("Optional Bot ID, slug, or display name. Defaults to the current Bot."),
                 "tileColor": {
                     "type": "string",
-                    "enum": ["obsidian", "indigo", "slate", "sky", "teal", "emerald", "amber", "coral", "rose", "plum"],
+                    "enum": ["monochrome", "obsidian", "indigo", "slate", "sky", "teal", "emerald", "amber", "coral", "rose", "plum"],
                     "description": "Optional palette color for the avatar body and backdrop tile."
                 },
                 "species": {

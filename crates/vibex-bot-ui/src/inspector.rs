@@ -1328,6 +1328,8 @@ fn render_bot_details_tab(
                     .border_2()
                     .border_color(if is_sel {
                         theme.fg
+                    } else if c == BotAvatarColor::Monochrome {
+                        with_alpha(theme.fg, 0.22)
                     } else {
                         rgba(0x00000000).into()
                     })

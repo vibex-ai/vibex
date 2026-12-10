@@ -4839,7 +4839,7 @@ fn render_inline_avatar_updated_card(
         ),
     };
 
-    let color_label = avatar_color_label(avatar.tile_color, locale);
+    let color_label = avatar_color_label(avatar.tile_color, theme.dark, locale);
     let rev_label = format!("v{}", avatar.revision);
     let peer_bot_id = (!is_self).then(|| event.bot_id.clone()).flatten();
     let b_click = bridge.clone();

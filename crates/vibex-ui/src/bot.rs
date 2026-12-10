@@ -20,7 +20,7 @@ pub struct BotColorPalette {
     pub needs_light_stroke: bool,
 }
 
-pub const BOT_COLOR_PALETTES: [BotColorPalette; 10] = [
+pub const BOT_COLOR_PALETTES: [BotColorPalette; 11] = [
     BotColorPalette {
         color: BotAvatarColor::Slate,
         label: "Slate",
@@ -119,6 +119,16 @@ pub const BOT_COLOR_PALETTES: [BotColorPalette; 10] = [
         accent_hex: "#94A3B8",
         accent_rgb: (0x94, 0xA3, 0xB8),
         foreground_hex: "#F8FAFC",
+        needs_light_stroke: true,
+    },
+    BotColorPalette {
+        color: BotAvatarColor::Monochrome,
+        label: "Monochrome",
+        tile_hex: "#18181B",
+        tile_rgb: (0x18, 0x18, 0x1B),
+        accent_hex: "#F4F4F5",
+        accent_rgb: (0xF4, 0xF4, 0xF5),
+        foreground_hex: "#FFFFFF",
         needs_light_stroke: true,
     },
 ];

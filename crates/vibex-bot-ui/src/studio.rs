@@ -595,7 +595,7 @@ pub fn render_create_bot_studio(
         }
         let desc_row = view().w_full().max_w(px(400.0)).child(desc_input_wrap);
 
-        // 10 matte swatch dots + rainbow custom color wheel trigger on one centered row
+        // Matte swatch dots (including theme-adaptive black/white) + rainbow custom color wheel trigger
         let mut color_row = view()
             .w_full()
             .flex_row()
@@ -606,6 +606,10 @@ pub fn render_create_bot_studio(
         for c in ALL_AVATAR_COLORS {
             let cp = bot_palette(c, theme.dark);
             let is_sel = cur_color == c;
+            let mut dot = view().size(px(15.0)).rounded_full().bg(cp.accent);
+            if c == BotAvatarColor::Monochrome {
+                dot = dot.border_1().border_color(with_alpha(theme.fg, 0.16));
+            }
             color_row = color_row.child(
                 button()
                     .on_press(move || sig.color.set(c))
@@ -624,7 +628,7 @@ pub fn render_create_bot_studio(
                     .duration(140.0)
                     .hover(|s| s.scale(1.14))
                     .active(|s| s.scale(0.92))
-                    .child(view().size(px(15.0)).rounded_full().bg(cp.accent)),
+                    .child(dot),
             );
         }
 
@@ -1058,7 +1062,14 @@ pub fn render_create_bot_studio(
             .duration(150.0)
             .hover(move |s| s.bg(theme.primary_hover).scale(1.02))
             .active(|s| s.scale(0.97))
-            .child(view().size(px(8.5)).rounded_full().bg(pal.accent))
+            .child(
+                view()
+                    .size(px(8.5))
+                    .rounded_full()
+                    .bg(pal.accent)
+                    .border_1()
+                    .border_color(with_alpha(theme.primary_fg, 0.28)),
+            )
             .child(
                 text(adopt_label)
                     .text_size(px(14.0))

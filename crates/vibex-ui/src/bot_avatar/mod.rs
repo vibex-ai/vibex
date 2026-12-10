@@ -1007,4 +1007,40 @@ mod tests {
         assert_eq!(deep.body_front, AvatarRgba::rgb(42, 24, 108));
         assert_eq!(deep.eye_ink, AvatarRgba::rgb(248, 250, 252));
     }
+
+    #[test]
+    fn monochrome_avatar_color_adapts_to_theme_and_appears_in_flagship_presets() {
+        let on_dark = AvatarRenderPalette::from_bot_color(BotAvatarColor::Monochrome, true);
+        assert!(
+            on_dark.body_front.r >= 240
+                && on_dark.body_front.g >= 240
+                && on_dark.body_front.b >= 240,
+            "Monochrome should render bright white on dark theme"
+        );
+        assert!(
+            on_dark.eye_ink.r <= 32 && on_dark.eye_ink.g <= 32 && on_dark.eye_ink.b <= 32,
+            "White Bot on dark theme should have dark contrasting eyes"
+        );
+
+        let on_light = AvatarRenderPalette::from_bot_color(BotAvatarColor::Monochrome, false);
+        assert!(
+            on_light.body_front.r <= 32
+                && on_light.body_front.g <= 32
+                && on_light.body_front.b <= 32,
+            "Monochrome should render crisp black on light theme"
+        );
+        assert!(
+            on_light.eye_ink.r >= 240 && on_light.eye_ink.g >= 240 && on_light.eye_ink.b >= 240,
+            "Black Bot on light theme should have bright contrasting eyes"
+        );
+
+        let presets = gallery_presets();
+        assert!(
+            presets
+                .iter()
+                .take(5)
+                .any(|p| p.default_color == BotAvatarColor::Monochrome),
+            "Opening Create Bot carousel lineup should include a theme-adaptive black/white preset"
+        );
+    }
 }

@@ -6138,6 +6138,9 @@ impl VibexUseService {
             "rose" => Ok(vibex_core::BotAvatarColor::Rose),
             "plum" => Ok(vibex_core::BotAvatarColor::Plum),
             "obsidian" => Ok(vibex_core::BotAvatarColor::Obsidian),
+            "monochrome" | "mono" | "black" | "white" | "ink" => {
+                Ok(vibex_core::BotAvatarColor::Monochrome)
+            }
             other => vibex_core::BotAvatarColor::from_rgb_code(raw).ok_or_else(|| {
                 VibexError::validation(
                     use_codes::REQUEST_INVALID,

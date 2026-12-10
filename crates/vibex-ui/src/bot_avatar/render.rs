@@ -132,6 +132,27 @@ impl AvatarRenderPalette {
                 };
                 (back, mid, front, crown, ink, catch)
             }
+            BotAvatarColor::Monochrome => {
+                if dark {
+                    (
+                        AvatarRgba::rgb(156, 163, 175),
+                        AvatarRgba::rgb(209, 213, 219),
+                        AvatarRgba::rgb(245, 245, 247),
+                        AvatarRgba::rgb(255, 255, 255),
+                        AvatarRgba::rgb(17, 17, 20),
+                        white.with_alpha(0.82),
+                    )
+                } else {
+                    (
+                        AvatarRgba::rgb(6, 6, 8),
+                        AvatarRgba::rgb(15, 15, 18),
+                        AvatarRgba::rgb(24, 24, 27),
+                        AvatarRgba::rgb(63, 63, 70),
+                        AvatarRgba::rgb(250, 250, 252),
+                        white.with_alpha(0.45),
+                    )
+                }
+            }
             BotAvatarColor::Obsidian => {
                 let mid = if dark {
                     AvatarRgba::rgb(52, 66, 88)
@@ -187,18 +208,55 @@ impl AvatarRenderPalette {
             }
         };
 
-        let ribbon_bands = [
-            (accent.mix(white, 0.35), tile.mix(accent, 0.4)),
-            (white.mix(accent, 0.45), accent),
-            (tile.mix(white, 0.22), accent.mix(white, 0.5)),
-        ];
+        let ribbon_bands = if color == BotAvatarColor::Monochrome {
+            if dark {
+                [
+                    (
+                        AvatarRgba::rgb(255, 255, 255),
+                        AvatarRgba::rgb(212, 212, 216),
+                    ),
+                    (
+                        AvatarRgba::rgb(244, 244, 245),
+                        AvatarRgba::rgb(161, 161, 170),
+                    ),
+                    (
+                        AvatarRgba::rgb(228, 228, 231),
+                        AvatarRgba::rgb(255, 255, 255),
+                    ),
+                ]
+            } else {
+                [
+                    (AvatarRgba::rgb(82, 82, 91), AvatarRgba::rgb(24, 24, 27)),
+                    (AvatarRgba::rgb(161, 161, 170), AvatarRgba::rgb(39, 39, 42)),
+                    (AvatarRgba::rgb(63, 63, 70), AvatarRgba::rgb(113, 113, 122)),
+                ]
+            }
+        } else {
+            [
+                (accent.mix(white, 0.35), tile.mix(accent, 0.4)),
+                (white.mix(accent, 0.45), accent),
+                (tile.mix(white, 0.22), accent.mix(white, 0.5)),
+            ]
+        };
 
-        let badge_bg = if dark {
+        let badge_bg = if color == BotAvatarColor::Monochrome {
+            if dark {
+                AvatarRgba::rgb(34, 36, 42)
+            } else {
+                AvatarRgba::rgb(238, 240, 244)
+            }
+        } else if dark {
             tile.mix(AvatarRgba::rgb(18, 22, 30), 0.76)
         } else {
             tile.mix(AvatarRgba::rgb(246, 248, 252), 0.84)
         };
-        let badge_border = if dark {
+        let badge_border = if color == BotAvatarColor::Monochrome {
+            if dark {
+                white.with_alpha(0.22)
+            } else {
+                AvatarRgba::rgb(24, 24, 27).with_alpha(0.18)
+            }
+        } else if dark {
             accent.mix(white, 0.22).with_alpha(0.28)
         } else {
             tile.with_alpha(0.22)

@@ -128,6 +128,8 @@ pub enum BotAvatarColor {
     Rose,
     Plum,
     Obsidian,
+    /// Theme-adaptive contrast monochrome: sleek black in light theme, crisp white in dark theme.
+    Monochrome,
     /// User-selected arbitrary sRGB color (serialized as `"#RRGGBB"`).
     Custom {
         r: u8,
@@ -137,7 +139,7 @@ pub enum BotAvatarColor {
 }
 
 impl BotAvatarColor {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Slate,
         Self::Indigo,
         Self::Sky,
@@ -148,6 +150,7 @@ impl BotAvatarColor {
         Self::Rose,
         Self::Plum,
         Self::Obsidian,
+        Self::Monochrome,
     ];
 
     /// Whether this color is a custom user-chosen sRGB value.
@@ -168,7 +171,18 @@ impl BotAvatarColor {
             Self::Rose => (0xF4, 0x3F, 0x5E),
             Self::Plum => (0xA8, 0x55, 0xF7),
             Self::Obsidian => (0x1E, 0x29, 0x3B),
+            Self::Monochrome => (0x18, 0x18, 0x1B),
             Self::Custom { r, g, b } => (r, g, b),
+        }
+    }
+
+    /// Theme-aware RGB triplet: resolves [`Self::Monochrome`] to crisp white on
+    /// dark themes and sleek black on light themes.
+    pub const fn rgb_for_theme(self, dark: bool) -> (u8, u8, u8) {
+        match self {
+            Self::Monochrome if dark => (0xF5, 0xF5, 0xF7),
+            Self::Monochrome => (0x18, 0x18, 0x1B),
+            other => other.rgb(),
         }
     }
 
@@ -226,7 +240,7 @@ impl BotAvatarColor {
     /// Whether the tile color is dark enough to warrant a subtle light stroke on dark surfaces.
     pub const fn is_dark(self) -> bool {
         match self {
-            Self::Slate | Self::Indigo | Self::Plum | Self::Obsidian => true,
+            Self::Slate | Self::Indigo | Self::Plum | Self::Obsidian | Self::Monochrome => true,
             Self::Sky | Self::Teal | Self::Emerald | Self::Amber | Self::Coral | Self::Rose => {
                 false
             }
@@ -268,6 +282,7 @@ impl Serialize for BotAvatarColor {
             Self::Rose => serializer.serialize_str("rose"),
             Self::Plum => serializer.serialize_str("plum"),
             Self::Obsidian => serializer.serialize_str("obsidian"),
+            Self::Monochrome => serializer.serialize_str("monochrome"),
             Self::Custom { r, g, b } => {
                 serializer.serialize_str(&format!("#{r:02X}{g:02X}{b:02X}"))
             }
@@ -293,6 +308,7 @@ impl<'de> Deserialize<'de> for BotAvatarColor {
             "rose" => Ok(Self::Rose),
             "plum" => Ok(Self::Plum),
             "obsidian" => Ok(Self::Obsidian),
+            "monochrome" | "mono" | "black" | "white" | "ink" => Ok(Self::Monochrome),
             _ => Self::from_rgb_code(&raw).ok_or_else(|| {
                 serde::de::Error::custom(format!(
                     "unknown BotAvatarColor '{raw}': expected preset name or hex/rgb code"
@@ -1902,9 +1918,18 @@ mod tests {
     #[test]
     fn dark_avatar_colors_match_expected_subset() {
         assert!(BotAvatarColor::Obsidian.is_dark());
+        assert!(BotAvatarColor::Monochrome.is_dark());
         assert!(BotAvatarColor::Indigo.is_dark());
         assert!(!BotAvatarColor::Amber.is_dark());
         assert!(!BotAvatarColor::Sky.is_dark());
+        assert_eq!(
+            BotAvatarColor::Monochrome.rgb_for_theme(false),
+            (0x18, 0x18, 0x1B)
+        );
+        assert_eq!(
+            BotAvatarColor::Monochrome.rgb_for_theme(true),
+            (0xF5, 0xF5, 0xF7)
+        );
         assert!(
             BotAvatarColor::Custom {
                 r: 24,
@@ -1954,6 +1979,18 @@ mod tests {
             let json = serde_json::to_string(&preset).unwrap();
             let decoded: BotAvatarColor = serde_json::from_str(&json).unwrap();
             assert_eq!(decoded, preset);
+        }
+
+        // Theme-adaptive monochrome accepts natural black/white aliases
+        for alias in [
+            "\"monochrome\"",
+            "\"mono\"",
+            "\"black\"",
+            "\"white\"",
+            "\"ink\"",
+        ] {
+            let decoded: BotAvatarColor = serde_json::from_str(alias).unwrap();
+            assert_eq!(decoded, BotAvatarColor::Monochrome);
         }
 
         // Custom RGB serializes as "#RRGGBB" and deserializes back identically

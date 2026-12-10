@@ -2909,6 +2909,26 @@ const ROWS: &[TranslationRow] = &[
         "Cristal",
         "Кристалл"
     ),
+    row!(
+        "Black",
+        "ブラック",
+        "블랙",
+        "Schwarz",
+        "Noir",
+        "Negro",
+        "Preto",
+        "Чёрный"
+    ),
+    row!(
+        "White",
+        "ホワイト",
+        "화이트",
+        "Weiß",
+        "Blanc",
+        "Blanco",
+        "Branco",
+        "Белый"
+    ),
 ];
 
 pub fn lookup(locale: BotSpaceLocale, en: &str) -> Option<&'static str> {

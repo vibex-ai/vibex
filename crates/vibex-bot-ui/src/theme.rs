@@ -380,6 +380,37 @@ pub fn bot_palette(color: BotAvatarColor, dark: bool) -> BotPalette {
             hex_to: "#0F172A",
             hex_highlight: "#CBD5E1",
         },
+        BotAvatarColor::Monochrome => {
+            if dark {
+                BotPalette {
+                    accent: rgb(0xF5F5F7).into(),
+                    grad_from: rgb(0xFFFFFF).into(),
+                    grad_to: rgb(0xD4D4D8).into(),
+                    bubble_from: rgb(0xF4F4F5).into(),
+                    bubble_to: rgb(0xE4E4E7).into(),
+                    bubble_fg: rgb(0x111114).into(),
+                    soft_tint: rgba(0xFFFFFF1F).into(),
+                    ring_glow: rgba(0xFFFFFF66).into(),
+                    hex_from: "#FFFFFF",
+                    hex_to: "#D4D4D8",
+                    hex_highlight: "#FFFFFF",
+                }
+            } else {
+                BotPalette {
+                    accent: rgb(0x18181B).into(),
+                    grad_from: rgb(0x3F3F46).into(),
+                    grad_to: rgb(0x09090B).into(),
+                    bubble_from: rgb(0x27272A).into(),
+                    bubble_to: rgb(0x18181B).into(),
+                    bubble_fg: rgb(0xFFFFFF).into(),
+                    soft_tint: rgba(0x18181B14).into(),
+                    ring_glow: rgba(0x18181B55).into(),
+                    hex_from: "#3F3F46",
+                    hex_to: "#09090B",
+                    hex_highlight: "#A1A1AA",
+                }
+            }
+        }
         BotAvatarColor::Custom { r, g, b } => {
             let mix = |a: u8, b_val: u8, t: f32| -> u8 {
                 ((a as f32) * (1.0 - t) + (b_val as f32) * t)
@@ -416,7 +447,7 @@ pub fn bot_palette(color: BotAvatarColor, dark: bool) -> BotPalette {
     }
 }
 
-pub const ALL_AVATAR_COLORS: [BotAvatarColor; 10] = [
+pub const ALL_AVATAR_COLORS: [BotAvatarColor; 11] = [
     BotAvatarColor::Sky,
     BotAvatarColor::Indigo,
     BotAvatarColor::Plum,
@@ -427,6 +458,7 @@ pub const ALL_AVATAR_COLORS: [BotAvatarColor; 10] = [
     BotAvatarColor::Teal,
     BotAvatarColor::Slate,
     BotAvatarColor::Obsidian,
+    BotAvatarColor::Monochrome,
 ];
 
 pub const ALL_MASCOT_SPECIES: [BotMascotSpecies; 6] = BotMascotSpecies::ALL;
@@ -442,7 +474,11 @@ pub fn species_label(sp: BotMascotSpecies, locale: BotSpaceLocale) -> &'static s
     }
 }
 
-pub fn avatar_color_label(color: BotAvatarColor, locale: BotSpaceLocale) -> &'static str {
+pub fn avatar_color_label(
+    color: BotAvatarColor,
+    dark: bool,
+    locale: BotSpaceLocale,
+) -> &'static str {
     match color {
         BotAvatarColor::Sky => locale.tr("Sky", "天蓝", "天藍"),
         BotAvatarColor::Indigo => locale.tr("Indigo", "靛蓝", "靛藍"),
@@ -454,6 +490,13 @@ pub fn avatar_color_label(color: BotAvatarColor, locale: BotSpaceLocale) -> &'st
         BotAvatarColor::Teal => locale.tr("Teal", "青碧", "青碧"),
         BotAvatarColor::Slate => locale.tr("Slate", "石板灰", "石板灰"),
         BotAvatarColor::Obsidian => locale.tr("Obsidian", "曜石黑", "曜石黑"),
+        BotAvatarColor::Monochrome => {
+            if dark {
+                locale.tr("White", "白色", "白色")
+            } else {
+                locale.tr("Black", "黑色", "黑色")
+            }
+        }
         BotAvatarColor::Custom { .. } => locale.tr("Custom", "自定义", "自訂"),
     }
 }
