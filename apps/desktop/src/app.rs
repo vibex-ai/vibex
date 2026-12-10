@@ -2755,6 +2755,34 @@ struct ParkedComposerQueueState {
     dispatch_fences: BTreeMap<String, ComposerQueueDispatchFence>,
 }
 
+/// Authority-scoped optimistic user messages and pending-turn bookkeeping
+/// parked while another authority is displayed.
+///
+/// Switching away from a remote authority clears the active timeline views and
+/// in-memory caches via [`VibexWorkbench::reset_authority_state`]. Unlike the
+/// local embedded runtime, a remote authority does not rehydrate in-flight
+/// optimistic rows from a local submission table on overview load, so without
+/// parking them per authority an optimistic user message would vanish until the
+/// authoritative `UserMessage` item arrives from the remote host.
+#[derive(Default)]
+struct ParkedOptimisticSubmissionState {
+    optimistic_user_messages: BTreeMap<String, Vec<OptimisticUserMessage>>,
+    remote_pending_submission_keys: BTreeMap<String, VibexSessionId>,
+    pending_agent_turn_session_ids: BTreeSet<String>,
+    pending_agent_turn_revisions: BTreeMap<String, PendingAgentTurnRevision>,
+    pending_new_session_titles: HashMap<String, String>,
+}
+
+impl ParkedOptimisticSubmissionState {
+    fn is_empty(&self) -> bool {
+        self.optimistic_user_messages.is_empty()
+            && self.remote_pending_submission_keys.is_empty()
+            && self.pending_agent_turn_session_ids.is_empty()
+            && self.pending_agent_turn_revisions.is_empty()
+            && self.pending_new_session_titles.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ComposerQueueInterruptBehavior {
     Pause,
@@ -14418,6 +14446,10 @@ pub struct VibexWorkbench {
     /// keyed by idempotency key to session id so terminal settlement cleans up
     /// only remote-originated projections without disturbing local retry rows.
     remote_pending_submission_keys: BTreeMap<String, VibexSessionId>,
+    /// Authority-scoped optimistic user messages and pending-turn state parked
+    /// while another authority is active, keyed by sidebar authority (`local`
+    /// or `server:<id>`).
+    parked_optimistic_submissions: BTreeMap<String, ParkedOptimisticSubmissionState>,
     startup_loading: bool,
     startup_loading_indicator_visible: bool,
     startup_loading_started_at: Instant,
@@ -16376,6 +16408,7 @@ impl VibexWorkbench {
             in_flight_interrupt_sessions: BTreeSet::new(),
             optimistic_user_messages: BTreeMap::new(),
             remote_pending_submission_keys: BTreeMap::new(),
+            parked_optimistic_submissions: BTreeMap::new(),
             startup_loading: true,
             startup_loading_indicator_visible: false,
             startup_loading_started_at: Instant::now(),
@@ -18306,6 +18339,135 @@ impl VibexWorkbench {
         self.composer_queue_steering_dispatches = parked.steering_dispatches;
         self.composer_queue_dispatch_fences = parked.dispatch_fences;
         self.remote_sidebar_queue_sync_disabled = false;
+    }
+
+    fn park_active_optimistic_submissions(&mut self, authority: &str) {
+        let parked = ParkedOptimisticSubmissionState {
+            optimistic_user_messages: std::mem::take(&mut self.optimistic_user_messages),
+            remote_pending_submission_keys: std::mem::take(
+                &mut self.remote_pending_submission_keys,
+            ),
+            pending_agent_turn_session_ids: std::mem::take(
+                &mut self.pending_agent_turn_session_ids,
+            ),
+            pending_agent_turn_revisions: std::mem::take(&mut self.pending_agent_turn_revisions),
+            pending_new_session_titles: std::mem::take(&mut self.pending_new_session_titles),
+        };
+        if parked.is_empty() {
+            return;
+        }
+        let slot = self
+            .parked_optimistic_submissions
+            .entry(authority.to_string())
+            .or_default();
+        for (session_id, rows) in parked.optimistic_user_messages {
+            let entry = slot.optimistic_user_messages.entry(session_id).or_default();
+            for row in rows {
+                let duplicate = entry.iter().any(|existing| {
+                    existing.item_id == row.item_id
+                        || row.message_idempotency_key.as_ref().is_some_and(|key| {
+                            existing.message_idempotency_key.as_ref() == Some(key)
+                        })
+                });
+                if !duplicate {
+                    entry.push(row);
+                }
+            }
+        }
+        slot.remote_pending_submission_keys
+            .extend(parked.remote_pending_submission_keys);
+        slot.pending_agent_turn_session_ids
+            .extend(parked.pending_agent_turn_session_ids);
+        slot.pending_agent_turn_revisions
+            .extend(parked.pending_agent_turn_revisions);
+        slot.pending_new_session_titles
+            .extend(parked.pending_new_session_titles);
+    }
+
+    fn restore_parked_optimistic_submissions(&mut self, authority: &str) {
+        let Some(parked) = self.parked_optimistic_submissions.remove(authority) else {
+            return;
+        };
+        for (session_id, rows) in parked.optimistic_user_messages {
+            let entry = self.optimistic_user_messages.entry(session_id).or_default();
+            for row in rows {
+                let duplicate = entry.iter().any(|existing| {
+                    existing.item_id == row.item_id
+                        || row.message_idempotency_key.as_ref().is_some_and(|key| {
+                            existing.message_idempotency_key.as_ref() == Some(key)
+                        })
+                });
+                if !duplicate {
+                    entry.push(row);
+                }
+            }
+        }
+        self.remote_pending_submission_keys
+            .extend(parked.remote_pending_submission_keys);
+        self.pending_agent_turn_session_ids
+            .extend(parked.pending_agent_turn_session_ids);
+        self.pending_agent_turn_revisions
+            .extend(parked.pending_agent_turn_revisions);
+        self.pending_new_session_titles
+            .extend(parked.pending_new_session_titles);
+    }
+
+    fn settle_parked_optimistic_submission(
+        &mut self,
+        authority: &str,
+        session_id: &VibexSessionId,
+        message_idempotency_key: &str,
+    ) {
+        let Some(parked) = self.parked_optimistic_submissions.get_mut(authority) else {
+            return;
+        };
+        if let Some(rows) = parked.optimistic_user_messages.get_mut(session_id.as_str()) {
+            rows.retain(|row| {
+                row.message_idempotency_key.as_deref() != Some(message_idempotency_key)
+            });
+            if rows.is_empty() {
+                parked.optimistic_user_messages.remove(session_id.as_str());
+            }
+        }
+        parked
+            .remote_pending_submission_keys
+            .remove(message_idempotency_key);
+        if !parked
+            .optimistic_user_messages
+            .contains_key(session_id.as_str())
+        {
+            parked
+                .pending_agent_turn_session_ids
+                .remove(session_id.as_str());
+            parked
+                .pending_agent_turn_revisions
+                .remove(session_id.as_str());
+        }
+        if parked.is_empty() {
+            self.parked_optimistic_submissions.remove(authority);
+        }
+    }
+
+    fn discard_parked_optimistic_session(&mut self, authority: &str, session_id: &VibexSessionId) {
+        let Some(parked) = self.parked_optimistic_submissions.get_mut(authority) else {
+            return;
+        };
+        parked.optimistic_user_messages.remove(session_id.as_str());
+        parked
+            .remote_pending_submission_keys
+            .retain(|_, sid| sid != session_id);
+        parked
+            .pending_agent_turn_session_ids
+            .remove(session_id.as_str());
+        parked
+            .pending_agent_turn_revisions
+            .remove(session_id.as_str());
+        parked
+            .pending_new_session_titles
+            .remove(session_id.as_str());
+        if parked.is_empty() {
+            self.parked_optimistic_submissions.remove(authority);
+        }
     }
 
     fn remap_local_composer_queue_message_id(&mut self, from: u64, to: u64) {
@@ -24742,7 +24904,8 @@ impl VibexWorkbench {
         self.sessions_loaded = false;
         self.selected_session_id = None;
         self.pending_new_session = None;
-        self.pending_new_session_titles.clear();
+        let active_authority = self.ui_state.sidebar.active_authority().to_string();
+        self.park_active_optimistic_submissions(&active_authority);
         self.authority_generation = self.authority_generation.wrapping_add(1);
         self.remote_sidebar_sync_generation = self.remote_sidebar_sync_generation.wrapping_add(1);
         self.remote_sidebar_mutation_epoch = self.remote_sidebar_mutation_epoch.wrapping_add(1);
@@ -24780,15 +24943,11 @@ impl VibexWorkbench {
         self.archived_sessions_loading_more = false;
         self.archived_sessions_error = None;
         self.archive_undo_notice = None;
-        self.pending_agent_turn_session_ids.clear();
-        self.pending_agent_turn_revisions.clear();
         self.session_turn_generations.clear();
         self.unread_agent_completion_session_ids.clear();
         self.unread_completion_watermarks.clear();
         self.pending_user_request_ids.clear();
         self.notified_timeline_sequences.clear();
-        self.optimistic_user_messages.clear();
-        self.remote_pending_submission_keys.clear();
         self.turn_stall_watches.clear();
         self.session_views.clear();
         self.session_view_lru.clear();
@@ -24930,6 +25089,10 @@ impl VibexWorkbench {
     }
 
     fn remove_runtime(&mut self, id: String, cx: &mut Context<Self>) {
+        let removed_authority = self
+            .runtime_registry
+            .remote(&id)
+            .map(|runtime| remote_authority_key(&runtime.credential));
         let matched_ssh_profile = self.ssh_profile_for_runtime(&id);
         let was_wsl = self
             .wsl_profiles
@@ -24981,6 +25144,10 @@ impl VibexWorkbench {
             self.activate_local_runtime(cx);
         } else {
             cx.notify();
+        }
+        if let Some(authority) = removed_authority {
+            self.parked_composer_queues.remove(&authority);
+            self.parked_optimistic_submissions.remove(&authority);
         }
         self.settings_view.update(cx, |settings, cx| {
             settings.reload_connections_profiles();
@@ -29885,14 +30052,17 @@ impl VibexWorkbench {
     /// folders.
     fn activate_sidebar_authority(&mut self, authority: &str, cx: &mut Context<Self>) {
         if self.ui_state.sidebar.active_authority() == authority {
+            self.restore_parked_optimistic_submissions(authority);
             return;
         }
         let previous_authority = self.ui_state.sidebar.active_authority().to_string();
         // Flush the live selection state into the arrangement being parked.
         self.queue_agent_ui_state();
         self.park_active_composer_queue(&previous_authority);
+        self.park_active_optimistic_submissions(&previous_authority);
         self.ui_state.sidebar.switch_authority(authority);
         self.restore_parked_composer_queue(authority);
+        self.restore_parked_optimistic_submissions(authority);
         self.delegated_collapsed_ids = self
             .ui_state
             .sidebar
@@ -36848,6 +37018,32 @@ impl VibexWorkbench {
             .map(|view| &view.timeline)
     }
 
+    fn session_view_has_paginated_past(
+        &self,
+        session_id: &VibexSessionId,
+        after_sequence: i64,
+    ) -> bool {
+        if self.timeline.session_id.as_ref() == Some(session_id) {
+            return self.timeline_has_older
+                && self
+                    .timeline
+                    .items
+                    .first()
+                    .is_some_and(|item| item.sequence > after_sequence);
+        }
+        self.session_views
+            .get(session_id.as_str())
+            .is_some_and(|view| {
+                view.timeline.session_id.as_ref() == Some(session_id)
+                    && view.timeline_has_older
+                    && view
+                        .timeline
+                        .items
+                        .first()
+                        .is_some_and(|item| item.sequence > after_sequence)
+            })
+    }
+
     fn optimistic_user_message_attachments_for_row(
         &self,
         row: &TimelineRow,
@@ -38001,6 +38197,12 @@ impl VibexWorkbench {
                                     ended_normally,
                                     cx,
                                 );
+                            }
+                            if !should_defer_timeline_streaming_work(
+                                &this.ui_state.workbench.active_tab,
+                                this.new_session_open,
+                            ) {
+                                this.rebuild_timeline_sizes();
                             }
                             if this.timeline_follow.following_bottom {
                                 this.request_timeline_scroll_to_latest();
@@ -43921,6 +44123,7 @@ impl VibexWorkbench {
         cx.notify();
         let submit_key = idempotency_key.clone();
         let submission_lookup_key = idempotency_key.clone();
+        let authority = self.ui_state.sidebar.active_authority().to_string();
         let authority_generation = self.authority_generation;
         let remote_disconnect_guard = self
             .remote_client
@@ -43973,9 +44176,6 @@ impl VibexWorkbench {
         cx.spawn_in(window, async move |entity, cx| {
             let outcome = runner.await;
             let _ = entity.update_in(cx, |this, window, cx| {
-                if this.authority_generation != authority_generation {
-                    return;
-                }
                 let timeout_harmless = matches!(
                     &outcome,
                     Ok((Err(error), session, submission))
@@ -43992,6 +44192,76 @@ impl VibexWorkbench {
                             && submission.status == MessageSubmissionStatus::Completed
                 );
                 let completed = matches!(&outcome, Ok((Ok(_), _, _))) || submission_completed;
+                if this.authority_generation != authority_generation {
+                    if this.ui_state.sidebar.active_authority() != authority {
+                        if completed || !timeout_harmless {
+                            this.settle_parked_optimistic_submission(
+                                &authority,
+                                &submitted_session_id,
+                                &submit_key,
+                            );
+                        }
+                        return;
+                    }
+                    let no_newer_turn_dispatched =
+                        this.session_turn_generation(&submitted_session_id) == 0;
+                    if completed {
+                        this.composer_submission_locators
+                            .retain(|locator| locator.message_idempotency_key != submit_key);
+                        this.composer_submission_states
+                            .retain(|state| state.message_idempotency_key != submit_key);
+                        if this
+                            .session_view_has_paginated_past(&submitted_session_id, after_sequence)
+                        {
+                            this.discard_optimistic_user_message(
+                                &submitted_session_id,
+                                &submit_key,
+                            );
+                        }
+                        if no_newer_turn_dispatched {
+                            if let Ok((_, Some(session), _)) = &outcome {
+                                this.upsert_session_snapshot(session.clone());
+                                this.reconcile_sidebar_state();
+                                this.publish_sidebar_invalidation();
+                            }
+                            this.set_session_turn_pending(&submitted_session_id, false);
+                            this.sync_auto_continue_for_session(&submitted_session_id, cx);
+                            if this.selected_session_id.as_ref() == Some(&submitted_session_id) {
+                                this.refresh_selected_agent_timeline(cx);
+                            }
+                        }
+                    } else if timeout_harmless {
+                        if no_newer_turn_dispatched
+                            && this.selected_session_id.as_ref() == Some(&submitted_session_id)
+                        {
+                            this.refresh_selected_agent_timeline(cx);
+                        }
+                    } else {
+                        this.discard_optimistic_user_message(&submitted_session_id, &submit_key);
+                        if no_newer_turn_dispatched {
+                            this.set_session_turn_pending(&submitted_session_id, false);
+                            if this.selected_session_id.as_ref() == Some(&submitted_session_id) {
+                                match &outcome {
+                                    Ok((Err(error), session, _)) => {
+                                        this.report_send_failure(
+                                            &submitted_session_id,
+                                            updated_at_ms_before_send,
+                                            session.as_ref(),
+                                            format!("{}: {}", error.code, error.message),
+                                        );
+                                    }
+                                    Err(error) => {
+                                        this.agent_error =
+                                            Some(format!("Agent action failed: {error}"));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
                 let turn_is_current =
                     this.session_turn_generation(&submitted_session_id) == turn_generation;
                 if completed {
@@ -43999,21 +44269,11 @@ impl VibexWorkbench {
                         .retain(|locator| locator.message_idempotency_key != submit_key);
                     this.composer_submission_states
                         .retain(|state| state.message_idempotency_key != submit_key);
-                    let active_for_optimistic = agent_turn_completion_is_active(
-                        this.session_generation,
-                        generation,
-                        this.selected_session_id.as_ref(),
-                        &submitted_session_id,
-                    );
-                    let window_paginated_past_send = this.timeline.session_id.as_ref()
-                        == Some(&submitted_session_id)
-                        && this.timeline_has_older
-                        && this
-                            .timeline
-                            .items
-                            .first()
-                            .is_some_and(|item| item.sequence > after_sequence);
-                    if !active_for_optimistic || window_paginated_past_send {
+                    // Only discard the optimistic row when the loaded timeline
+                    // window has already paginated past the send sequence; a
+                    // session switch (A -> B -> A) must keep the optimistic row
+                    // until the authoritative `UserMessage` reconciles it.
+                    if this.session_view_has_paginated_past(&submitted_session_id, after_sequence) {
                         this.discard_optimistic_user_message(&submitted_session_id, &submit_key);
                     }
                 }
@@ -44044,12 +44304,14 @@ impl VibexWorkbench {
                     this.selected_session_id.as_ref(),
                     &submitted_session_id,
                 );
-                if active {
+                let viewing_submitted_session =
+                    this.selected_session_id.as_ref() == Some(&submitted_session_id);
+                if completed || timeout_harmless {
+                    if viewing_submitted_session {
+                        this.refresh_selected_agent_timeline(cx);
+                    }
+                } else if active {
                     match &outcome {
-                        Ok((Ok(_), _, _)) => this.refresh_selected_agent_timeline(cx),
-                        Ok((Err(_), _, _)) if timeout_harmless => {
-                            this.refresh_selected_agent_timeline(cx);
-                        }
                         Ok((Err(error), session, _)) => {
                             this.report_send_failure(
                                 &submitted_session_id,
@@ -44061,6 +44323,7 @@ impl VibexWorkbench {
                         Err(error) => {
                             this.agent_error = Some(format!("Agent action failed: {error}"));
                         }
+                        _ => {}
                     }
                 }
                 if completed {
@@ -52608,11 +52871,13 @@ impl VibexWorkbench {
         }
         let pending_session_id = optimistic_session_id.clone();
         let backend = self.backend.clone();
+        let authority = self.ui_state.sidebar.active_authority().to_string();
         let authority_generation = self.authority_generation;
         let remote_disconnect_guard = self
             .remote_client
             .as_ref()
             .map(|client| client.backend.acquire_disconnect_guard());
+        let initial_optimistic_submit_key = initial_message_idempotency_key.clone();
         let submission_message_idempotency_key = initial_message_idempotency_key;
         let (created_tx, mut created_rx) = mpsc::unbounded_channel();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
@@ -53125,6 +53390,68 @@ impl VibexWorkbench {
                     this.set_session_turn_pending(session_id, false);
                 }
                 if this.authority_generation != authority_generation {
+                    if this.ui_state.sidebar.active_authority() != authority {
+                        match outcome {
+                            Ok(Ok((
+                                session_id,
+                                initial_message_sent,
+                                initial_message_error,
+                                _,
+                            ))) => {
+                                if (initial_message_sent || initial_message_error.is_some())
+                                    && let Some(key) = initial_optimistic_submit_key.as_deref()
+                                {
+                                    this.settle_parked_optimistic_submission(
+                                        &authority,
+                                        &session_id,
+                                        key,
+                                    );
+                                }
+                            }
+                            Ok(Err(_)) | Err(_) => {
+                                if created_session_id.is_none() {
+                                    this.discard_parked_optimistic_session(
+                                        &authority,
+                                        cleanup_session_id,
+                                    );
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    match outcome {
+                        Ok(Ok((session_id, initial_message_sent, _, refreshed_session))) => {
+                            let no_newer_turn_dispatched =
+                                this.session_turn_generation(&session_id) == 0;
+                            if has_initial_message
+                                && !initial_turn_interrupt_settled
+                                && no_newer_turn_dispatched
+                            {
+                                this.set_session_turn_pending(&session_id, false);
+                            }
+                            if let Some(session) = refreshed_session {
+                                this.upsert_session_snapshot(session);
+                                this.reconcile_sidebar_state();
+                                this.publish_sidebar_invalidation();
+                            }
+                            if initial_message_sent
+                                && this.selected_session_id.as_ref() == Some(&session_id)
+                            {
+                                this.refresh_selected_agent_timeline(cx);
+                            }
+                        }
+                        Ok(Err(_)) | Err(_) => {
+                            if created_session_id.is_none() {
+                                this.discard_optimistic_user_messages(cleanup_session_id);
+                                this.pending_new_session_titles
+                                    .remove(cleanup_session_id.as_str());
+                            }
+                            if this.session_turn_generation(cleanup_session_id) == 0 {
+                                this.set_session_turn_pending(cleanup_session_id, false);
+                            }
+                        }
+                    }
+                    cx.notify();
                     return;
                 }
                 match outcome {
@@ -53150,14 +53477,15 @@ impl VibexWorkbench {
                             this.upsert_session_snapshot(session);
                         }
                         this.sync_auto_continue_for_session(&session_id, cx);
-                        if turn_generation.is_some_and(|turn_generation| {
-                            agent_turn_completion_is_active(
-                                this.session_generation,
-                                turn_generation,
-                                this.selected_session_id.as_ref(),
-                                &session_id,
-                            )
-                        }) && initial_message_sent
+                        if initial_message_sent
+                            && (turn_generation.is_some_and(|turn_generation| {
+                                agent_turn_completion_is_active(
+                                    this.session_generation,
+                                    turn_generation,
+                                    this.selected_session_id.as_ref(),
+                                    &session_id,
+                                )
+                            }) || this.selected_session_id.as_ref() == Some(&session_id))
                         {
                             this.refresh_selected_agent_timeline(cx);
                         }
@@ -164604,5 +164932,413 @@ mod route_picker_tests {
             );
             assert_eq!(this.view_session_id.as_ref(), Some(&active_session));
         });
+    }
+
+    #[gpui::test]
+    fn remote_optimistic_user_message_survives_authority_switch_and_reconnect_round_trip(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            gpui_tokio::init(cx);
+            hint_layer::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let offline = Arc::new(vibex_backend::DisconnectedBackend);
+        let facade = BackendFacade::new(
+            vibex_backend::BackendCapabilitySnapshot::disconnected_v1(),
+            offline.clone(),
+            offline.clone(),
+            offline.clone(),
+            offline.clone(),
+            offline.clone(),
+            offline.clone(),
+            offline.clone(),
+            offline.clone(),
+            offline,
+        );
+        let workbench = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let ui_state = DesktopUiStateV1::default();
+            let view = cx.new(|cx| {
+                let mut view = VibexWorkbench::with_initial_state(None, ui_state, None, window, cx);
+                view.backend = Some(facade);
+                view
+            });
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+        let tokio_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        let remote_authority = "server:remote-optimistic-1";
+        let session_id = VibexSessionId::parse("session_remote_optimistic_roundtrip").unwrap();
+        let submit_key = "gpui:queued:remote-opt-1".to_string();
+
+        workbench.update(cx, |this, cx| {
+            this.activate_sidebar_authority(remote_authority, cx);
+            this.selected_session_id = Some(session_id.clone());
+            this.view_session_id = Some(session_id.clone());
+            this.install_optimistic_user_message(OptimisticUserMessage {
+                session_id: session_id.clone(),
+                message_idempotency_key: Some(submit_key.clone()),
+                item_id: TimelineItemId::new(),
+                after_sequence: 0,
+                submitted_at_ms: 1000,
+                text: "刚刚发送的乐观消息".into(),
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+            });
+            this.set_session_turn_pending(&session_id, true);
+            this.pending_new_session_titles
+                .insert(session_id.as_str().to_string(), "刚刚发送的乐观消息".into());
+            this.rebuild_timeline_sizes();
+            assert_eq!(this.conversation_turns_cached().len(), 1);
+
+            // Switch away to local using the exact order `activate_local_runtime` uses:
+            // `reset_authority_state` runs BEFORE `activate_sidebar_authority`.
+            this.reset_authority_state(cx);
+            this.activate_sidebar_authority(SidebarUiState::LOCAL_AUTHORITY, cx);
+            assert!(
+                this.optimistic_user_messages.is_empty(),
+                "local authority must not inherit remote optimistic rows"
+            );
+            assert!(this.pending_agent_turn_session_ids.is_empty());
+            assert!(this.pending_new_session_titles.is_empty());
+            assert!(
+                this.parked_optimistic_submissions
+                    .contains_key(remote_authority),
+                "remote optimistic rows must be parked under the remote authority"
+            );
+
+            // Switch back to the remote authority using the exact order `install_remote_client`
+            // uses: `reset_authority_state` runs BEFORE `activate_sidebar_authority`.
+            this.reset_authority_state(cx);
+            this.activate_sidebar_authority(remote_authority, cx);
+            assert_eq!(
+                this.optimistic_user_messages
+                    .get(session_id.as_str())
+                    .map(Vec::len),
+                Some(1),
+                "switching back to remote must restore parked optimistic user messages"
+            );
+            assert!(this.pending_agent_turn_session_ids.contains(session_id.as_str()));
+            assert_eq!(
+                this.pending_new_session_titles
+                    .get(session_id.as_str())
+                    .map(String::as_str),
+                Some("刚刚发送的乐观消息")
+            );
+
+            // Selecting the session must immediately project the optimistic user message.
+            this.select_session_with_history(session_id.clone(), false, cx);
+            assert!(
+                !this.agent_loading,
+                "pending optimistic row should render immediately without a blank loader"
+            );
+            assert_eq!(this.conversation_turns_cached().len(), 1);
+            assert_eq!(this.conversation_turns_render_cache.borrow().len(), 1);
+
+            // An intermediate empty remote timeline install (before the server persists the
+            // authoritative UserMessage) followed by `rebuild_timeline_sizes` must keep the
+            // optimistic user message rendered in both caches.
+            let updates = this.begin_timeline_load();
+            let empty_prepared = tokio_rt
+                .block_on(timeline_loading::PreparedTimeline::prepare(
+                    session_id.clone(),
+                    Vec::new(),
+                    Some(AgentSessionState::Idle),
+                    true,
+                    ReasoningDisplayMode::LatestAtBottom,
+                ))
+                .expect("prepare empty remote timeline");
+            assert!(matches!(
+                this.install_prepared_timeline(empty_prepared, &mut updates.borrow_mut()),
+                timeline_loading::TimelineInstall::Installed
+            ));
+            this.rebuild_timeline_sizes();
+            {
+                let rendered = this.conversation_turns_render_cache.borrow();
+                assert_eq!(
+                    rendered.len(),
+                    1,
+                    "remote timeline install must keep pending optimistic user message visible"
+                );
+                assert_eq!(
+                    rendered[0].user_row.as_ref().map(|row| row.body.as_str()),
+                    Some("刚刚发送的乐观消息")
+                );
+            }
+
+            // Same-authority reconnect (`reset_authority_state` then `activate_sidebar_authority`
+            // with the same authority) must also restore the optimistic user message.
+            this.reset_authority_state(cx);
+            this.activate_sidebar_authority(remote_authority, cx);
+            assert_eq!(
+                this.optimistic_user_messages
+                    .get(session_id.as_str())
+                    .map(Vec::len),
+                Some(1),
+                "same-authority reconnect must restore parked optimistic user messages"
+            );
+
+            // Once the authoritative UserMessage lands, the optimistic row retires cleanly.
+            this.select_session_with_history(session_id.clone(), false, cx);
+            let updates = this.begin_timeline_load();
+            let authoritative_item = vibex_core::TimelineItem {
+                id: vibex_core::TimelineItemId::new(),
+                session_id: session_id.clone(),
+                sequence: 1,
+                timestamp_ms: 1050,
+                source: vibex_core::TimelineSource::User,
+                kind: vibex_core::TimelineItemKind::UserMessage,
+                correlation_id: None,
+                provider_correlation_id: None,
+                redaction_state: vibex_core::TimelineRedactionState::None,
+                execution_attribution: None,
+                payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+                payload: vibex_core::TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "刚刚发送的乐观消息".into(),
+                    ..Default::default()
+                }),
+            };
+            let authoritative_prepared = tokio_rt
+                .block_on(timeline_loading::PreparedTimeline::prepare(
+                    session_id.clone(),
+                    vec![authoritative_item],
+                    Some(AgentSessionState::Running),
+                    true,
+                    ReasoningDisplayMode::LatestAtBottom,
+                ))
+                .expect("prepare authoritative remote timeline");
+            assert!(matches!(
+                this.install_prepared_timeline(authoritative_prepared, &mut updates.borrow_mut()),
+                timeline_loading::TimelineInstall::Installed
+            ));
+            this.rebuild_timeline_sizes();
+            assert!(
+                !this.optimistic_user_messages.contains_key(session_id.as_str()),
+                "authoritative UserMessage must retire the optimistic user message"
+            );
+            assert_eq!(this.conversation_turns_render_cache.borrow().len(), 1);
+
+            // Detached completion while parked on another authority settles the parked row so
+            // it cannot reappear as a stale ghost when switching back.
+            let stale_key = "gpui:queued:remote-opt-2".to_string();
+            this.install_optimistic_user_message(OptimisticUserMessage {
+                session_id: session_id.clone(),
+                message_idempotency_key: Some(stale_key.clone()),
+                item_id: TimelineItemId::new(),
+                after_sequence: 1,
+                submitted_at_ms: 2000,
+                text: "后台完成的乐观消息".into(),
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+            });
+            this.set_session_turn_pending(&session_id, true);
+            this.reset_authority_state(cx);
+            this.activate_sidebar_authority(SidebarUiState::LOCAL_AUTHORITY, cx);
+            this.settle_parked_optimistic_submission(remote_authority, &session_id, &stale_key);
+            assert!(
+                !this.parked_optimistic_submissions
+                    .contains_key(remote_authority)
+                    || this
+                        .parked_optimistic_submissions
+                        .get(remote_authority)
+                        .is_some_and(|parked| {
+                            !parked
+                                .optimistic_user_messages
+                                .contains_key(session_id.as_str())
+                                && !parked
+                                    .pending_agent_turn_session_ids
+                                    .contains(session_id.as_str())
+                        }),
+                "settling a parked remote submission must clear both optimistic row and pending turn"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn remote_optimistic_user_message_survives_same_authority_session_switch_and_remote_timeline_install(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            gpui_tokio::init(cx);
+            hint_layer::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let offline = Arc::new(vibex_backend::DisconnectedBackend);
+        let facade = BackendFacade::new(
+            vibex_backend::BackendCapabilitySnapshot::disconnected_v1(),
+            offline.clone(),
+            offline.clone(),
+            offline.clone(),
+            offline.clone(),
+            offline.clone(),
+            offline.clone(),
+            offline.clone(),
+            offline.clone(),
+            offline,
+        );
+        let workbench = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let ui_state = DesktopUiStateV1::default();
+            let view = cx.new(|cx| {
+                let mut view = VibexWorkbench::with_initial_state(None, ui_state, None, window, cx);
+                view.backend = Some(facade);
+                view
+            });
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+        let tokio_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        let session_a = VibexSessionId::parse("session_remote_switch_a").unwrap();
+        let session_b = VibexSessionId::parse("session_remote_switch_b").unwrap();
+
+        workbench.update(cx, |this, cx| {
+            this.activate_sidebar_authority("server:remote-switch-1", cx);
+            this.selected_session_id = Some(session_a.clone());
+            this.view_session_id = Some(session_a.clone());
+            this.timeline.session_id = Some(session_a.clone());
+            this.timeline.items = vec![vibex_core::TimelineItem {
+                id: vibex_core::TimelineItemId::new(),
+                session_id: session_a.clone(),
+                sequence: 1,
+                timestamp_ms: 100,
+                source: vibex_core::TimelineSource::User,
+                kind: vibex_core::TimelineItemKind::UserMessage,
+                correlation_id: None,
+                provider_correlation_id: None,
+                redaction_state: vibex_core::TimelineRedactionState::None,
+                execution_attribution: None,
+                payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+                payload: vibex_core::TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "旧消息".into(),
+                    ..Default::default()
+                }),
+            }];
+            this.timeline.revision = 1;
+
+            this.install_optimistic_user_message(OptimisticUserMessage {
+                session_id: session_a.clone(),
+                message_idempotency_key: Some("gpui:queued:switch-a".into()),
+                item_id: TimelineItemId::new(),
+                after_sequence: 1,
+                submitted_at_ms: 200,
+                text: "切走再切回不能消失".into(),
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+            });
+            this.rebuild_timeline_sizes();
+            let generation_before_switch = this.session_generation;
+            assert_eq!(this.conversation_turns_render_cache.borrow().len(), 2);
+
+            // Switch Session A -> Session B -> Session A within the same remote instance.
+            this.select_session_with_history(session_b.clone(), false, cx);
+            this.select_session_with_history(session_a.clone(), false, cx);
+            assert!(this.session_generation > generation_before_switch);
+            assert_eq!(
+                this.optimistic_user_messages
+                    .get(session_a.as_str())
+                    .map(Vec::len),
+                Some(1)
+            );
+            assert_eq!(this.conversation_turns_cached().len(), 2);
+            {
+                let rendered = this.conversation_turns_render_cache.borrow();
+                assert_eq!(rendered.len(), 2);
+                assert_eq!(
+                    rendered[1].user_row.as_ref().map(|row| row.body.as_str()),
+                    Some("切走再切回不能消失")
+                );
+            }
+
+            // Not paginated past send sequence while seq 1 is still in the window.
+            assert!(!this.session_view_has_paginated_past(&session_a, 1));
+
+            // Remote timeline reload returning only sequence 1 + rebuild_timeline_sizes must
+            // keep the optimistic message visible until sequence 2 arrives.
+            let updates = this.begin_timeline_load();
+            let unchanged_prepared = tokio_rt
+                .block_on(timeline_loading::PreparedTimeline::prepare(
+                    session_a.clone(),
+                    this.timeline.items.clone(),
+                    Some(AgentSessionState::Running),
+                    true,
+                    ReasoningDisplayMode::LatestAtBottom,
+                ))
+                .expect("prepare pre-confirmation timeline");
+            assert!(matches!(
+                this.install_prepared_timeline(unchanged_prepared, &mut updates.borrow_mut()),
+                timeline_loading::TimelineInstall::Installed
+            ));
+            this.rebuild_timeline_sizes();
+            {
+                let rendered = this.conversation_turns_render_cache.borrow();
+                assert_eq!(rendered.len(), 2);
+                assert_eq!(
+                    rendered[1].user_row.as_ref().map(|row| row.body.as_str()),
+                    Some("切走再切回不能消失")
+                );
+            }
+
+            // Only a paginated window whose oldest item is strictly newer than after_sequence
+            // reports `session_view_has_paginated_past == true`.
+            this.timeline_has_older = true;
+            this.timeline.items[0].sequence = 5;
+            assert!(this.session_view_has_paginated_past(&session_a, 1));
+        });
+
+        let source = include_str!("app.rs");
+        let dispatch_remote_start = source
+            .find("fn dispatch_composer_message_remote(")
+            .expect("dispatch_composer_message_remote exists");
+        let dispatch_remote_end = source[dispatch_remote_start..]
+            .find("fn dispatch_composer_message(")
+            .map(|offset| dispatch_remote_start + offset)
+            .expect("dispatch_composer_message follows dispatch_composer_message_remote");
+        let dispatch_remote = &source[dispatch_remote_start..dispatch_remote_end];
+        assert!(
+            !dispatch_remote.contains("!active_for_optimistic"),
+            "dispatch_composer_message_remote must not discard optimistic user messages on session switch"
+        );
+        assert!(
+            dispatch_remote.contains(
+                "this.session_view_has_paginated_past(&submitted_session_id, after_sequence)"
+            ),
+            "dispatch_composer_message_remote should only discard completed optimistic rows when paginated past"
+        );
+
+        let load_remote_start = source
+            .find("fn load_agent_session_timeline_remote(")
+            .expect("load_agent_session_timeline_remote exists");
+        let load_remote_end = source[load_remote_start..]
+            .find("fn load_agent_session_timeline(")
+            .map(|offset| load_remote_start + offset)
+            .expect("load_agent_session_timeline follows load_agent_session_timeline_remote");
+        let load_remote = &source[load_remote_start..load_remote_end];
+        assert!(
+            load_remote.contains("this.rebuild_timeline_sizes();"),
+            "load_agent_session_timeline_remote must rebuild timeline sizes after install_prepared_timeline"
+        );
     }
 }
