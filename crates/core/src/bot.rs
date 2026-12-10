@@ -78,30 +78,7 @@ impl BotTemplateId {
     ];
 }
 
-/// Built-in vector mascot species rendered as layered SVGs across clients.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BotMascotSpecies {
-    Fox,
-    Owl,
-    Otter,
-    Cat,
-    Bear,
-    Robot,
-}
-
-impl BotMascotSpecies {
-    pub const ALL: [Self; 6] = [
-        Self::Fox,
-        Self::Owl,
-        Self::Otter,
-        Self::Cat,
-        Self::Bear,
-        Self::Robot,
-    ];
-}
-
-/// Functional role outfit overlaid on a Bot mascot for instant visual recognition.
+/// Functional role outfit overlaid on a Bot avatar for instant visual recognition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BotOutfitId {
@@ -386,13 +363,32 @@ pub struct BotSilhouetteSpec {
     pub eyes: BotSilhouetteEyes,
 }
 
+/// Default 3D silhouette used whenever a Bot has no custom silhouette specified
+/// (matches the flagship `preset-orb` spherical silhouette).
+pub fn default_bot_silhouette() -> BotSilhouetteSpec {
+    BotSilhouetteSpec {
+        id: "preset-orb".to_string(),
+        name: "Orb".to_string(),
+        body_path: "M 50 14 A 36 36 0 1 1 50 86 A 36 36 0 1 1 50 14 Z".to_string(),
+        eyes: BotSilhouetteEyes {
+            x: 50.0,
+            y: 50.0,
+            spacing: 22.0,
+            scale: 1.12,
+        },
+    }
+}
+
+impl Default for BotSilhouetteSpec {
+    fn default() -> Self {
+        default_bot_silhouette()
+    }
+}
+
 /// Visual source for a Bot avatar.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BotAvatarKind {
-    Mascot {
-        species: BotMascotSpecies,
-    },
     Silhouette {
         spec: BotSilhouetteSpec,
     },
@@ -406,10 +402,49 @@ pub enum BotAvatarKind {
     },
 }
 
+impl<'de> Deserialize<'de> for BotAvatarKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum WireBotAvatarKind {
+            Silhouette {
+                spec: BotSilhouetteSpec,
+            },
+            CustomImage {
+                asset_path: String,
+                #[serde(default)]
+                crop: BotAvatarCrop,
+            },
+            Emoji {
+                emoji: String,
+            },
+            /// Legacy built-in mascot records stored in older databases migrate
+            /// seamlessly onto the default 3D silhouette.
+            Mascot {
+                #[serde(default)]
+                #[allow(dead_code)]
+                species: Option<String>,
+            },
+        }
+
+        match WireBotAvatarKind::deserialize(deserializer)? {
+            WireBotAvatarKind::Silhouette { spec } => Ok(Self::Silhouette { spec }),
+            WireBotAvatarKind::CustomImage { asset_path, crop } => {
+                Ok(Self::CustomImage { asset_path, crop })
+            }
+            WireBotAvatarKind::Emoji { emoji } => Ok(Self::Emoji { emoji }),
+            WireBotAvatarKind::Mascot { .. } => Ok(Self::default()),
+        }
+    }
+}
+
 impl Default for BotAvatarKind {
     fn default() -> Self {
-        Self::Mascot {
-            species: BotMascotSpecies::Fox,
+        Self::Silhouette {
+            spec: default_bot_silhouette(),
         }
     }
 }
@@ -2154,5 +2189,18 @@ mod tests {
         .unwrap();
         assert_eq!(parsed_legacy.kind, BotTimelineEventKind::CreatedBot);
         assert!(parsed_legacy.avatar.is_none());
+    }
+
+    #[test]
+    fn legacy_mascot_avatar_kind_deserializes_to_default_silhouette() {
+        let legacy_json = r#"{"kind":{"type":"mascot","species":"fox"},"tileColor":"indigo","outfit":null,"revision":1}"#;
+        let parsed: BotAvatar = serde_json::from_str(legacy_json).expect("legacy mascot parses");
+        assert_eq!(
+            parsed.kind,
+            BotAvatarKind::Silhouette {
+                spec: default_bot_silhouette(),
+            }
+        );
+        assert_eq!(parsed.tile_color, BotAvatarColor::Indigo);
     }
 }

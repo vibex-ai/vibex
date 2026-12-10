@@ -8,11 +8,11 @@ use nsh_core::prelude::*;
 use vibex_bot::{build_smart_snooze_presets, is_item_stale, partition_bot_items};
 use vibex_core::{
     BotAutonomyPreset, BotAvatar, BotAvatarColor, BotAvatarKind, BotExecutionPolicy,
-    BotExpressionState, BotId, BotItemFilter, BotItemStatus, BotMascotSpecies, BotMemoryScope,
-    BotPeerMessageKind, BotReplyStyle, BotRoomRecord, BotSilhouetteSpec, BotStatusSnapshot,
-    BotSuggestionStatus, BotWaitKind, ScheduledTaskStatus, unix_timestamp_ms,
+    BotExpressionState, BotId, BotItemFilter, BotItemStatus, BotMemoryScope, BotPeerMessageKind,
+    BotReplyStyle, BotRoomRecord, BotSilhouetteSpec, BotStatusSnapshot, BotSuggestionStatus,
+    BotWaitKind, ScheduledTaskStatus, default_bot_silhouette, unix_timestamp_ms,
 };
-use vibex_ui::bot_avatar::{mascot_silhouette, parse_silhouette_json, to_silhouette_json};
+use vibex_ui::bot_avatar::{parse_silhouette_json, to_silhouette_json};
 
 use crate::{
     avatar::{AvatarLiveClock, bot_avatar_circle, bot_avatar_live, bot_group_avatar},
@@ -48,7 +48,6 @@ pub struct BotInspectorSignals {
     pub profile_synced_avatar_revision: Signal<u64>,
     pub profile_name: Signal<String>,
     pub profile_desc: Signal<String>,
-    pub profile_species: Signal<BotMascotSpecies>,
     pub profile_custom_silhouette: Signal<Option<BotSilhouetteSpec>>,
     pub profile_json_open: Signal<bool>,
     pub profile_json_text: Signal<String>,
@@ -89,7 +88,6 @@ impl BotInspectorSignals {
             profile_synced_avatar_revision: signal(0u64),
             profile_name: signal(String::new()),
             profile_desc: signal(String::new()),
-            profile_species: signal(BotMascotSpecies::Fox),
             profile_custom_silhouette: signal(None),
             profile_json_open: signal(false),
             profile_json_text: signal(String::new()),
@@ -118,18 +116,11 @@ impl BotInspectorSignals {
 
     fn sync_avatar_fields(&self, avatar: &BotAvatar) {
         match &avatar.kind {
-            BotAvatarKind::Mascot { species } => {
-                self.profile_species.set(*species);
-                self.profile_custom_silhouette.set(None);
-                self.profile_json_text.set(String::new());
-            }
             BotAvatarKind::Silhouette { spec } => {
-                self.profile_species.set(BotMascotSpecies::Fox);
                 self.profile_custom_silhouette.set(Some(spec.clone()));
                 self.profile_json_text.set(to_silhouette_json(spec));
             }
             BotAvatarKind::CustomImage { .. } | BotAvatarKind::Emoji { .. } => {
-                self.profile_species.set(BotMascotSpecies::Fox);
                 self.profile_custom_silhouette.set(None);
                 self.profile_json_text.set(String::new());
             }
@@ -260,7 +251,6 @@ pub fn render_bot_inspector(
     let locale = snap.locale;
     let bot = &status.bot;
     let preview_color = sig.profile_color.get();
-    let preview_species = sig.profile_species.get();
     let preview_custom = sig.profile_custom_silhouette.get();
     let active_tab = sig.tab.get().min(2);
     let has_soul_drift = snap
@@ -273,14 +263,7 @@ pub fn render_bot_inspector(
     let hero_avatar = BotAvatar {
         kind: match preview_custom {
             Some(spec) => BotAvatarKind::Silhouette { spec },
-            None => match &bot.avatar.kind {
-                BotAvatarKind::Emoji { emoji } => BotAvatarKind::Emoji {
-                    emoji: emoji.clone(),
-                },
-                _ => BotAvatarKind::Mascot {
-                    species: preview_species,
-                },
-            },
+            None => bot.avatar.kind.clone(),
         },
         tile_color: preview_color,
         outfit: bot.avatar.outfit,
@@ -1338,7 +1321,6 @@ fn render_bot_details_tab(
     } else {
         let cur_name = sig.profile_name.get();
         let cur_desc = sig.profile_desc.get();
-        let cur_species = sig.profile_species.get();
         let cur_custom = sig.profile_custom_silhouette.get();
         let cur_json_open = sig.profile_json_open.get();
         let cur_json_text = sig.profile_json_text.get();
@@ -1424,9 +1406,7 @@ fn render_bot_details_tab(
             },
         );
 
-        let template_source = cur_custom
-            .clone()
-            .unwrap_or_else(|| mascot_silhouette(cur_species));
+        let template_source = cur_custom.clone().unwrap_or_else(default_bot_silhouette);
         let template_json = to_silhouette_json(&template_source);
         let custom_silhouette_section = {
             let mut wrap = view().w_full().gap(px(6.0));
@@ -1629,7 +1609,6 @@ fn render_bot_details_tab(
                                 bot_id: bid_save.clone(),
                                 name: save_name.trim().to_string(),
                                 description: save_desc.trim().to_string(),
-                                species: cur_species,
                                 custom_silhouette: save_custom.clone(),
                                 tile_color: cur_color,
                                 reply_style: cur_reply,

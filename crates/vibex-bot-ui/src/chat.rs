@@ -49,8 +49,7 @@ use crate::{
         summarize_runtime,
     },
     theme::{
-        BotPalette, SpaceTheme, avatar_color_label, bot_palette, contrast_fg, mix_hsla,
-        species_label, with_alpha,
+        BotPalette, SpaceTheme, avatar_color_label, bot_palette, contrast_fg, mix_hsla, with_alpha,
     },
 };
 
@@ -6464,10 +6463,6 @@ fn render_inline_avatar_updated_card(
         BotAvatarKind::Silhouette { spec } => (
             spec.name.clone(),
             locale.tr("3D Silhouette", "3D 轮廓", "3D 輪廓"),
-        ),
-        BotAvatarKind::Mascot { species } => (
-            species_label(*species, locale).to_string(),
-            locale.tr("Mascot", "内置形象", "內建形象"),
         ),
         BotAvatarKind::Emoji { emoji } => (emoji.clone(), locale.tr("Emoji", "表情", "表情")),
         BotAvatarKind::CustomImage { .. } => (

@@ -1392,7 +1392,7 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
             "Update this Bot's (or another named Bot's) visual avatar — either by sculpting a \
              custom 2D monochrome SVG silhouette in a 0 0 100 100 viewBox with parametric eyes \
              (the renderer infers 3D volume, lighting, blinking, gaze, and live state motion \
-             automatically), switching to a built-in mascot preset, or changing its palette color."
+             automatically), or changing its palette color."
         }
     }
 }
@@ -1964,11 +1964,6 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                     "type": "string",
                     "enum": ["monochrome", "obsidian", "indigo", "slate", "sky", "teal", "emerald", "amber", "coral", "rose", "plum"]
                 },
-                "species": {
-                    "type": "string",
-                    "enum": ["fox", "cat", "bear", "otter", "owl", "robot"],
-                    "description": "Optional built-in mascot preset. Mutually exclusive with silhouette."
-                },
                 "silhouette": {
                     "type": "object",
                     "description": "Optional custom monochrome silhouette in a 0 0 100 100 viewBox with parametric eyes.",
@@ -2039,14 +2034,9 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                     "enum": ["monochrome", "obsidian", "indigo", "slate", "sky", "teal", "emerald", "amber", "coral", "rose", "plum"],
                     "description": "Optional palette color for the avatar body and backdrop tile."
                 },
-                "species": {
-                    "type": "string",
-                    "enum": ["fox", "cat", "bear", "otter", "owl", "robot"],
-                    "description": "Optional built-in mascot preset. Mutually exclusive with silhouette."
-                },
                 "silhouette": {
                     "type": "object",
-                    "description": "Custom geometry-only monochrome silhouette in a 0 0 100 100 viewBox. Mutually exclusive with species.",
+                    "description": "Custom geometry-only monochrome silhouette in a 0 0 100 100 viewBox.",
                     "properties": {
                         "id": string("Optional stable kebab-case identifier (for example 'cloud-cat')."),
                         "name": string("Short display label for this silhouette."),

@@ -1,10 +1,9 @@
-//! Built-in engineering Bot templates with curated `SOUL.md` defaults,
-//! mascot visual presets, and safety defaults.
+//! Built-in engineering Bot templates with curated `SOUL.md` defaults
+//! and safety defaults.
 
 use vibex_core::{
     AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotAvatarColor, BotAvatarKind,
-    BotExecutionPolicy, BotMascotSpecies, BotOutfitId, BotReplyStyle, BotTemplateId,
-    PermissionMode,
+    BotExecutionPolicy, BotOutfitId, BotReplyStyle, BotTemplateId, PermissionMode,
 };
 
 /// Preset specification for one built-in engineering Bot template.
@@ -14,7 +13,6 @@ pub struct BotTemplateSpec {
     pub display_name: &'static str,
     pub short_description: &'static str,
     pub default_name: &'static str,
-    pub default_species: BotMascotSpecies,
     pub default_outfit: Option<BotOutfitId>,
     pub default_color: BotAvatarColor,
     pub default_reply_style: BotReplyStyle,
@@ -25,9 +23,7 @@ pub struct BotTemplateSpec {
 impl BotTemplateSpec {
     pub fn default_avatar(&self) -> BotAvatar {
         BotAvatar {
-            kind: BotAvatarKind::Mascot {
-                species: self.default_species,
-            },
+            kind: BotAvatarKind::default(),
             tile_color: self.default_color,
             outfit: self.default_outfit,
             revision: 1,
@@ -140,7 +136,6 @@ const TEMPLATES: &[BotTemplateSpec] = &[
         display_name: "Engineering Partner",
         short_description: "Decomposes features and delegates code work to isolated worktrees.",
         default_name: "Engineering Partner",
-        default_species: BotMascotSpecies::Fox,
         default_outfit: Some(BotOutfitId::Headphones),
         default_color: BotAvatarColor::Indigo,
         default_reply_style: BotReplyStyle::Concise,
@@ -152,7 +147,6 @@ const TEMPLATES: &[BotTemplateSpec] = &[
         display_name: "PR Reviewer",
         short_description: "Audits diffs for correctness, safety, and regressions.",
         default_name: "PR Reviewer",
-        default_species: BotMascotSpecies::Owl,
         default_outfit: Some(BotOutfitId::Reviewer),
         default_color: BotAvatarColor::Slate,
         default_reply_style: BotReplyStyle::BulletPoints,
@@ -164,7 +158,6 @@ const TEMPLATES: &[BotTemplateSpec] = &[
         display_name: "Bug Detective",
         short_description: "Reproduces failures, traces root causes, and prepares targeted fixes.",
         default_name: "Bug Detective",
-        default_species: BotMascotSpecies::Cat,
         default_outfit: Some(BotOutfitId::Detective),
         default_color: BotAvatarColor::Teal,
         default_reply_style: BotReplyStyle::Concise,
@@ -176,7 +169,6 @@ const TEMPLATES: &[BotTemplateSpec] = &[
         display_name: "Repo Health Watcher",
         short_description: "Watches build health, flaky checks, and stale branches quietly.",
         default_name: "Repo Health Watcher",
-        default_species: BotMascotSpecies::Bear,
         default_outfit: Some(BotOutfitId::HardHat),
         default_color: BotAvatarColor::Amber,
         default_reply_style: BotReplyStyle::BulletPoints,
@@ -188,7 +180,6 @@ const TEMPLATES: &[BotTemplateSpec] = &[
         display_name: "Release Assistant",
         short_description: "Coordinates release checklists, notes, and pre-tag verification.",
         default_name: "Release Assistant",
-        default_species: BotMascotSpecies::Otter,
         default_outfit: Some(BotOutfitId::Release),
         default_color: BotAvatarColor::Emerald,
         default_reply_style: BotReplyStyle::WarmDetailed,
@@ -200,7 +191,6 @@ const TEMPLATES: &[BotTemplateSpec] = &[
         display_name: "Custom",
         short_description: "Start with a clean slate and define your own persona and rules.",
         default_name: "Custom Bot",
-        default_species: BotMascotSpecies::Robot,
         default_outfit: Some(BotOutfitId::Headphones),
         default_color: BotAvatarColor::Sky,
         default_reply_style: BotReplyStyle::Concise,

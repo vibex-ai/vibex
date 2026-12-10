@@ -6215,24 +6215,6 @@ impl VibexUseService {
         }
     }
 
-    fn parse_mascot_species(raw: &str) -> VibexResult<vibex_core::BotMascotSpecies> {
-        let normalized = raw.trim().to_ascii_lowercase();
-        match normalized.as_str() {
-            "fox" => Ok(vibex_core::BotMascotSpecies::Fox),
-            "owl" => Ok(vibex_core::BotMascotSpecies::Owl),
-            "otter" => Ok(vibex_core::BotMascotSpecies::Otter),
-            "cat" => Ok(vibex_core::BotMascotSpecies::Cat),
-            "bear" => Ok(vibex_core::BotMascotSpecies::Bear),
-            "robot" => Ok(vibex_core::BotMascotSpecies::Robot),
-            other => Err(VibexError::validation(
-                use_codes::REQUEST_INVALID,
-                format!(
-                    "invalid species '{other}'; expected one of: fox, cat, bear, otter, owl, robot"
-                ),
-            )),
-        }
-    }
-
     fn slugify_silhouette_id(raw: &str) -> String {
         let mut out = String::with_capacity(raw.len().min(64));
         let mut last_dash = false;
@@ -6412,21 +6394,7 @@ impl VibexUseService {
             Option<vibex_core::bot::silhouette::ValidatedSilhouette>,
         )>,
     > {
-        let species = optional_string(arguments, "species", 32);
         let silhouette_val = arguments.get("silhouette").filter(|v| !v.is_null());
-        if species.is_some() && silhouette_val.is_some() {
-            return Err(VibexError::validation(
-                use_codes::REQUEST_INVALID,
-                "provide either 'species' or 'silhouette', not both",
-            ));
-        }
-        if let Some(raw_species) = species {
-            let parsed = Self::parse_mascot_species(&raw_species)?;
-            return Ok(Some((
-                vibex_core::BotAvatarKind::Mascot { species: parsed },
-                None,
-            )));
-        }
         if let Some(raw_silhouette) = silhouette_val {
             let (spec, validated) = Self::parse_silhouette_spec(raw_silhouette, fallback_name)?;
             return Ok(Some((
@@ -6460,7 +6428,7 @@ impl VibexUseService {
         if tile_color.is_none() && kind_update.is_none() {
             return Err(VibexError::validation(
                 use_codes::REQUEST_INVALID,
-                "provide at least one of 'silhouette', 'species', or 'tileColor'",
+                "provide at least one of 'silhouette' or 'tileColor'",
             ));
         }
 
@@ -6506,7 +6474,6 @@ impl VibexUseService {
 
         let avatar_title = match &updated.avatar.kind {
             vibex_core::BotAvatarKind::Silhouette { spec } => Some(spec.name.clone()),
-            vibex_core::BotAvatarKind::Mascot { species } => Some(format!("{species:?}")),
             vibex_core::BotAvatarKind::Emoji { emoji } => Some(emoji.clone()),
             vibex_core::BotAvatarKind::CustomImage { .. } => None,
         };
@@ -7880,13 +7847,6 @@ mod tests {
             "eyes": { "x": 50, "y": 50, "spacing": 16 }
         });
         assert!(VibexUseService::parse_silhouette_spec(&markup, None).is_err());
-
-        // Mutually exclusive species + silhouette is rejected
-        let both = serde_json::json!({
-            "species": "fox",
-            "silhouette": valid
-        });
-        assert!(VibexUseService::parse_optional_avatar_kind(&both, None).is_err());
 
         // Color palette includes rose
         assert_eq!(

@@ -1595,7 +1595,7 @@ impl BotRoomMessageRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vibex_core::{BotAvatar, BotAvatarColor, BotMascotSpecies, BotOutfitId, BotReplyStyle};
+    use vibex_core::{BotAvatar, BotAvatarColor, BotOutfitId, BotReplyStyle};
 
     fn migrated_conn() -> Connection {
         let mut conn = Connection::open_in_memory().unwrap();
@@ -1613,9 +1613,7 @@ mod tests {
             description: "Delegates code work".to_string(),
             template_id: Some(BotTemplateId::EngineeringPartner),
             avatar: BotAvatar {
-                kind: vibex_core::BotAvatarKind::Mascot {
-                    species: BotMascotSpecies::Fox,
-                },
+                kind: vibex_core::BotAvatarKind::default(),
                 tile_color: BotAvatarColor::Indigo,
                 outfit: Some(BotOutfitId::Headphones),
                 revision: 1,

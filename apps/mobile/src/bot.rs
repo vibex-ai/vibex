@@ -18,11 +18,11 @@ use vibex_backend::{
     AgentBackend, BackendError, BackendErrorKind, BotBackend, MutationRequest, WorkspaceSummary,
 };
 use vibex_core::{
-    ApprovalResponder, BotAvatar, BotAvatarKind, BotExpressionState, BotId, BotInboxMarkState,
-    BotItemId, BotMascotSpecies, BotMemorySnapshot, BotNeedsYouEntry, BotRecord, BotRoomRecord,
-    BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest, BotUpNextSuggestion,
-    FirstLookStepStatus, PermissionResolution, PermissionResponseKind, ProjectId, RequestId,
-    ResolvePermissionRequest, UpdateBotRequest, WorkspaceId,
+    ApprovalResponder, BotAvatar, BotExpressionState, BotId, BotInboxMarkState, BotItemId,
+    BotMemorySnapshot, BotNeedsYouEntry, BotRecord, BotRoomRecord, BotStatusSnapshot,
+    BotSuggestionStatus, BotTodayDigest, BotUpNextSuggestion, FirstLookStepStatus,
+    PermissionResolution, PermissionResponseKind, ProjectId, RequestId, ResolvePermissionRequest,
+    UpdateBotRequest, WorkspaceId,
 };
 
 use crate::session::detach;
@@ -39,7 +39,7 @@ use vibex_mobile_ui::{
     },
 };
 use vibex_ui::{
-    bot_composite_svg_markup, bot_expression_label_for_locale, bot_item_status_label_for_locale,
+    bot_expression_label_for_locale, bot_item_status_label_for_locale,
     bot_snooze_preset_label_for_locale,
 };
 
@@ -1025,19 +1025,7 @@ fn now_utc_ms() -> i64 {
 
 /// Renders the Bot's volumetric SVG markup for native mobile image rendering.
 pub(crate) fn bot_avatar_svg(avatar: &BotAvatar, expression: BotExpressionState) -> String {
-    match &avatar.kind {
-        BotAvatarKind::Silhouette { .. } | BotAvatarKind::Mascot { .. } => {
-            vibex_ui::bot_avatar::render_bot_avatar_svg(avatar, expression, false, 96)
-        }
-        BotAvatarKind::CustomImage { .. } | BotAvatarKind::Emoji { .. } => {
-            bot_composite_svg_markup(
-                BotMascotSpecies::Fox,
-                avatar.outfit,
-                expression,
-                avatar.tile_color,
-            )
-        }
-    }
+    vibex_ui::bot_avatar::render_bot_avatar_svg(avatar, expression, false, 96)
 }
 
 /// Extracts the `ProjectId` from an `authorize_project:<project_id>` offer key.
@@ -1388,9 +1376,7 @@ mod tests {
             description: "Release coordinator".to_owned(),
             template_id: None,
             avatar: BotAvatar {
-                kind: BotAvatarKind::Mascot {
-                    species: BotMascotSpecies::Fox,
-                },
+                kind: vibex_core::BotAvatarKind::default(),
                 tile_color: BotAvatarColor::Indigo,
                 outfit: Some(BotOutfitId::Release),
                 revision: 1,
@@ -1419,11 +1405,9 @@ mod tests {
     }
 
     #[test]
-    fn bot_avatar_svg_composes_mascot_layers() {
+    fn bot_avatar_svg_renders_volumetric_silhouette() {
         let avatar = BotAvatar {
-            kind: BotAvatarKind::Mascot {
-                species: BotMascotSpecies::Owl,
-            },
+            kind: vibex_core::BotAvatarKind::default(),
             tile_color: BotAvatarColor::Teal,
             outfit: Some(BotOutfitId::Reviewer),
             revision: 1,

@@ -29,8 +29,8 @@ pub use render::{
 pub use spec::{
     AVATAR_VIEWBOX_SIZE, BASE_EYE_RADIUS, BotSilhouetteBodyJson, BotSilhouetteJson,
     MIN_EYE_EDGE_CLEARANCE, PresetAvatarSpec, ValidatedSilhouette, gallery_presets,
-    gallery_silhouette_by_id, gallery_silhouettes, mascot_silhouette, parse_silhouette_json,
-    to_silhouette_json, validate_silhouette,
+    gallery_silhouette_by_id, gallery_silhouettes, parse_silhouette_json, to_silhouette_json,
+    validate_silhouette,
 };
 pub use volume::{
     AvatarVolume, DEFAULT_AVATAR_DEPTH, EyeAnchor, EyePlane, EyeShape, PartSlice, SliceFillRule,
@@ -39,27 +39,23 @@ pub use volume::{
 };
 
 use vibex_core::{
-    BotAvatar, BotAvatarKind, BotExpressionState, BotMascotSpecies, BotSilhouetteSpec,
+    BotAvatar, BotAvatarKind, BotExpressionState, BotSilhouetteSpec, default_bot_silhouette,
 };
 
 /// Resolves a [`BotAvatar`] to its procedural silhouette specification.
 ///
-/// - `Mascot` resolves to the built-in species silhouette.
-/// - `Silhouette` uses the validated custom silhouette (falling back to Fox if malformed).
-/// - `Emoji` / `CustomImage` fall back to Fox if a procedural silhouette is requested.
+/// - `Silhouette` uses the validated silhouette (falling back to the default Orb if malformed).
+/// - `Emoji` / `CustomImage` fall back to the default Orb if a procedural silhouette is requested.
 pub fn resolve_bot_silhouette(avatar: &BotAvatar) -> BotSilhouetteSpec {
     match &avatar.kind {
-        BotAvatarKind::Mascot { species } => mascot_silhouette(*species),
         BotAvatarKind::Silhouette { spec } => {
             if validate_silhouette(spec).is_ok() {
                 spec.clone()
             } else {
-                mascot_silhouette(BotMascotSpecies::Fox)
+                default_bot_silhouette()
             }
         }
-        BotAvatarKind::CustomImage { .. } | BotAvatarKind::Emoji { .. } => {
-            mascot_silhouette(BotMascotSpecies::Fox)
-        }
+        BotAvatarKind::CustomImage { .. } | BotAvatarKind::Emoji { .. } => default_bot_silhouette(),
     }
 }
 
@@ -86,7 +82,7 @@ pub fn project_bot_avatar_frame(
 /// Renders a crisp static standalone SVG for a [`BotAvatar`] at the given expression state.
 ///
 /// For `Emoji` avatars, renders a clean circular badge with the emoji glyph;
-/// for `Mascot` and `Silhouette` avatars, renders the volumetric 3D avatar frame.
+/// for `Silhouette` (and fallback) avatars, renders the volumetric 3D avatar frame.
 pub fn render_bot_avatar_svg(
     avatar: &BotAvatar,
     expression: BotExpressionState,
@@ -179,23 +175,6 @@ fn escape_xml_text(s: &str) -> String {
 mod tests {
     use super::*;
     use vibex_core::{BotAvatarColor, BotSilhouetteEyes};
-
-    #[test]
-    fn all_mascot_species_silhouettes_pass_strict_validation() {
-        for species in BotMascotSpecies::ALL {
-            let spec = mascot_silhouette(species);
-            let validated = validate_silhouette(&spec).unwrap_or_else(|errs| {
-                panic!("species {species:?} failed validation: {errs:?}");
-            });
-            assert!(validated.net_area > 500.0, "{species:?} area too small");
-            let vol = build_volume(&validated.spec, DEFAULT_AVATAR_DEPTH);
-            assert!(
-                vol.z_slices.len() >= 5,
-                "{species:?} produced too few z-slices"
-            );
-            assert!(!vol.x_slices.is_empty(), "{species:?} produced no x-slices");
-        }
-    }
 
     #[test]
     fn all_gallery_presets_pass_strict_validation() {
@@ -577,11 +556,11 @@ mod tests {
 
     #[test]
     fn custom_silhouette_json_roundtrip_and_rejection() {
-        let fox = mascot_silhouette(BotMascotSpecies::Fox);
-        let json = to_silhouette_json(&fox);
+        let orb = default_bot_silhouette();
+        let json = to_silhouette_json(&orb);
         let parsed = parse_silhouette_json(&json).expect("roundtrip parses");
-        assert_eq!(parsed.spec.id, fox.id);
-        assert_eq!(parsed.spec.eyes, fox.eyes);
+        assert_eq!(parsed.spec.id, orb.id);
+        assert_eq!(parsed.spec.eyes, orb.eyes);
 
         // Reject eyes placed outside the silhouette
         let bad = BotSilhouetteSpec {
@@ -651,9 +630,7 @@ mod tests {
     #[test]
     fn all_expression_states_render_valid_svg_markup() {
         let avatar = BotAvatar {
-            kind: BotAvatarKind::Mascot {
-                species: BotMascotSpecies::Owl,
-            },
+            kind: BotAvatarKind::default(),
             tile_color: BotAvatarColor::Indigo,
             outfit: None,
             revision: 1,
@@ -882,13 +859,9 @@ mod tests {
     }
 
     #[test]
-    fn drag_orbit_angles_render_all_presets_and_mascots_cleanly() {
+    fn drag_orbit_angles_render_all_presets_cleanly() {
         let palette = AvatarRenderPalette::from_bot_color(BotAvatarColor::Amber, true);
-        let mut specs: Vec<BotSilhouetteSpec> =
-            gallery_presets().into_iter().map(|p| p.spec).collect();
-        for species in BotMascotSpecies::ALL {
-            specs.push(mascot_silhouette(species));
-        }
+        let specs: Vec<BotSilhouetteSpec> = gallery_presets().into_iter().map(|p| p.spec).collect();
 
         for spec in specs {
             let vol = build_volume(&spec, DEFAULT_AVATAR_DEPTH);

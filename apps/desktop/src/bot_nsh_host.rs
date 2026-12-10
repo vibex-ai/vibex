@@ -989,7 +989,6 @@ impl VibexWorkbench {
             BotSpaceCommand::CreateBot {
                 name,
                 description,
-                species,
                 custom_silhouette,
                 tile_color,
                 reply_style,
@@ -1001,7 +1000,6 @@ impl VibexWorkbench {
                 self.create_bot_from_nsh(
                     name,
                     description,
-                    species,
                     custom_silhouette,
                     tile_color,
                     reply_style,
@@ -1019,7 +1017,6 @@ impl VibexWorkbench {
                 bot_id,
                 name,
                 description,
-                species,
                 custom_silhouette,
                 tile_color,
                 reply_style,
@@ -1030,7 +1027,6 @@ impl VibexWorkbench {
                     bot_id,
                     name,
                     description,
-                    species,
                     custom_silhouette,
                     tile_color,
                     reply_style,
@@ -1437,7 +1433,6 @@ impl VibexWorkbench {
         &mut self,
         name: String,
         description: String,
-        species: vibex_core::BotMascotSpecies,
         custom_silhouette: Option<vibex_core::BotSilhouetteSpec>,
         tile_color: vibex_core::BotAvatarColor,
         reply_style: vibex_core::BotReplyStyle,
@@ -1498,7 +1493,7 @@ impl VibexWorkbench {
                     return;
                 }
             },
-            None => BotAvatarKind::Mascot { species },
+            None => BotAvatarKind::default(),
         };
 
         if self.bot_shell.creating_bot.is_some() {
@@ -1679,7 +1674,6 @@ impl VibexWorkbench {
         bot_id: BotId,
         name: String,
         description: String,
-        species: vibex_core::BotMascotSpecies,
         custom_silhouette: Option<vibex_core::BotSilhouetteSpec>,
         tile_color: vibex_core::BotAvatarColor,
         reply_style: vibex_core::BotReplyStyle,
@@ -1703,6 +1697,8 @@ impl VibexWorkbench {
             cx.notify();
             return;
         }
+        let fallback_project_id = self.projects_for_bot_ui().first().map(|p| p.id.clone());
+        let current_bot = self.bot_shell.bots.iter().find(|b| b.id == bot_id).cloned();
         let avatar_kind = match custom_silhouette {
             Some(spec) => match vibex_ui::bot_avatar::validate_silhouette(&spec) {
                 Ok(valid) => BotAvatarKind::Silhouette { spec: valid.spec },
@@ -1712,10 +1708,11 @@ impl VibexWorkbench {
                     return;
                 }
             },
-            None => BotAvatarKind::Mascot { species },
+            None => current_bot
+                .as_ref()
+                .map(|b| b.avatar.kind.clone())
+                .unwrap_or_default(),
         };
-        let fallback_project_id = self.projects_for_bot_ui().first().map(|p| p.id.clone());
-        let current_bot = self.bot_shell.bots.iter().find(|b| b.id == bot_id).cloned();
         let outfit = current_bot.as_ref().and_then(|b| b.avatar.outfit);
         let revision = current_bot
             .as_ref()

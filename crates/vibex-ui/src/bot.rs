@@ -3,7 +3,7 @@
 
 use vibex_core::{
     BotAutonomyPreset, BotAvatarColor, BotExecutionPolicy, BotExpressionState, BotItemFilter,
-    BotItemStatus, BotMascotSpecies, BotOutfitId, BotReplyStyle, BotTemplateId,
+    BotItemStatus, BotOutfitId, BotReplyStyle, BotTemplateId,
 };
 use vibex_locale::locale::Locale;
 
@@ -195,21 +195,6 @@ pub fn bot_expression_tone(state: BotExpressionState) -> BotExpressionTone {
     }
 }
 
-pub fn bot_species_label(species: BotMascotSpecies) -> &'static str {
-    bot_species_label_for_locale(species, Locale::En)
-}
-
-pub fn bot_species_label_for_locale(species: BotMascotSpecies, locale: Locale) -> &'static str {
-    match species {
-        BotMascotSpecies::Fox => locale.text("Fox", "狐狸", "狐狸"),
-        BotMascotSpecies::Owl => locale.text("Owl", "猫头鹰", "貓頭鷹"),
-        BotMascotSpecies::Otter => locale.text("Otter", "水獭", "水獺"),
-        BotMascotSpecies::Cat => locale.text("Cat", "猫咪", "貓咪"),
-        BotMascotSpecies::Bear => locale.text("Bear", "小熊", "小熊"),
-        BotMascotSpecies::Robot => locale.text("Robot", "机器人", "機器人"),
-    }
-}
-
 pub fn bot_outfit_label(outfit: BotOutfitId) -> &'static str {
     bot_outfit_label_for_locale(outfit, Locale::En)
 }
@@ -302,18 +287,6 @@ pub fn bot_execution_policy_label_for_locale(
             "直接在工作区执行",
             "直接在工作區執行",
         ),
-    }
-}
-
-/// Asset path for the layered SVG mascot species base layer.
-pub fn bot_species_svg_path(species: BotMascotSpecies) -> &'static str {
-    match species {
-        BotMascotSpecies::Fox => "bots/species/fox.svg",
-        BotMascotSpecies::Owl => "bots/species/owl.svg",
-        BotMascotSpecies::Otter => "bots/species/otter.svg",
-        BotMascotSpecies::Cat => "bots/species/cat.svg",
-        BotMascotSpecies::Bear => "bots/species/bear.svg",
-        BotMascotSpecies::Robot => "bots/species/robot.svg",
     }
 }
 
@@ -417,63 +390,12 @@ impl BotAvatarMotionHint {
     }
 }
 
-/// Builds a concise, style-consistent prompt for optional AI-generated Bot
-/// avatars (`P2-T10`) constrained to flat vector mascot portraits with clean
-/// silhouettes that stay legible at `20px`.
-pub fn build_ai_avatar_prompt(
-    name: &str,
-    species: BotMascotSpecies,
-    outfit: Option<BotOutfitId>,
-    color: BotAvatarColor,
-) -> String {
-    let palette = bot_color_palette(color);
-    let tile_hex = if color.is_custom() {
-        color.to_hex()
-    } else {
-        palette.tile_hex.to_string()
-    };
-    let species_label = bot_species_label(species).to_lowercase();
-    let outfit_clause = outfit
-        .map(|o| format!(" wearing a {}", bot_outfit_label(o).to_lowercase()))
-        .unwrap_or_default();
-    format!(
-        "Minimalist flat vector mascot portrait for an engineering assistant named {name}: \
-         friendly {species_label}{outfit_clause}, crisp geometric shapes, centered on a rounded \
-         {tile} tile, high contrast, zero text, legible at 20x20px.",
-        tile = tile_hex
-    )
-}
-
 /// Width of the subtle Bot identity accent stripe on Bot-owned cards (px).
 pub const BOT_CARD_ACCENT_STRIPE_PX: f32 = 2.0;
 
 /// Embedded layered SVG assets shared across GPUI desktop (`AssetSource`) and
 /// native mobile (`ImageSrc::svg_markup`).
 pub const BOT_SVG_ASSETS: &[(&str, &[u8])] = &[
-    (
-        "bots/species/fox.svg",
-        include_bytes!("../assets/bots/species/fox.svg"),
-    ),
-    (
-        "bots/species/owl.svg",
-        include_bytes!("../assets/bots/species/owl.svg"),
-    ),
-    (
-        "bots/species/otter.svg",
-        include_bytes!("../assets/bots/species/otter.svg"),
-    ),
-    (
-        "bots/species/cat.svg",
-        include_bytes!("../assets/bots/species/cat.svg"),
-    ),
-    (
-        "bots/species/bear.svg",
-        include_bytes!("../assets/bots/species/bear.svg"),
-    ),
-    (
-        "bots/species/robot.svg",
-        include_bytes!("../assets/bots/species/robot.svg"),
-    ),
     (
         "bots/outfits/headphones.svg",
         include_bytes!("../assets/bots/outfits/headphones.svg"),
@@ -536,59 +458,6 @@ pub fn bot_svg_markup(path: &str) -> Option<&'static str> {
         .and_then(|(_, bytes)| std::str::from_utf8(bytes).ok())
 }
 
-fn strip_svg_wrapper(markup: &str) -> &str {
-    let start = markup.find('>').map(|idx| idx + 1).unwrap_or(0);
-    let end = markup.rfind("</svg>").unwrap_or(markup.len());
-    if start < end { &markup[start..end] } else { "" }
-}
-
-/// Compose the rounded identity tile, species, outfit, and expression layers
-/// into a single self-contained `64x64` SVG document for platforms that render
-/// one vector image per avatar (such as native mobile UIKit/Android).
-pub fn bot_composite_svg_markup(
-    species: BotMascotSpecies,
-    outfit: Option<BotOutfitId>,
-    expression: BotExpressionState,
-    color: BotAvatarColor,
-) -> String {
-    let palette = bot_color_palette(color);
-    let tile_hex = if color.is_custom() {
-        color.to_hex()
-    } else {
-        palette.tile_hex.to_string()
-    };
-    let species_inner = bot_svg_markup(bot_species_svg_path(species))
-        .map(strip_svg_wrapper)
-        .unwrap_or_default();
-    let outfit_inner = outfit
-        .and_then(|o| bot_svg_markup(bot_outfit_svg_path(o)))
-        .map(strip_svg_wrapper)
-        .unwrap_or_default();
-    let expr_inner = bot_svg_markup(bot_expression_svg_path(expression))
-        .map(strip_svg_wrapper)
-        .unwrap_or_default();
-    let stroke = if palette.needs_light_stroke {
-        r#" stroke="rgba(255,255,255,0.22)" stroke-width="1.5""#
-    } else {
-        ""
-    };
-    format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64"><rect x="1" y="1" width="62" height="62" rx="14" fill="{tile}"{stroke}/>{species_inner}{outfit_inner}{expr_inner}</svg>"#,
-        tile = tile_hex,
-    )
-}
-
-/// Synthesizes a `256x256` square SVG avatar suitable for IM platform profile
-/// sync (Telegram / Discord / Slack / Feishu) from the Bot's idle visual identity.
-pub fn bot_im_avatar_svg_markup(
-    species: BotMascotSpecies,
-    outfit: Option<BotOutfitId>,
-    color: BotAvatarColor,
-) -> String {
-    let base = bot_composite_svg_markup(species, outfit, BotExpressionState::Idle, color);
-    base.replace(r#"width="64" height="64""#, r#"width="256" height="256""#)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -605,11 +474,6 @@ mod tests {
         for template in BotTemplateId::ALL {
             let label = bot_template_label(template);
             assert!(!label.ends_with('…') && !label.ends_with("..."));
-        }
-        for species in BotMascotSpecies::ALL {
-            let path = bot_species_svg_path(species);
-            assert!(path.starts_with("bots/species/"));
-            assert!(bot_svg_markup(path).is_some(), "missing {path}");
         }
         for outfit in BotOutfitId::ALL {
             let path = bot_outfit_svg_path(outfit);
@@ -638,22 +502,6 @@ mod tests {
         let full = BotAvatarMotionHint::for_state(BotExpressionState::Celebration, false);
         assert!(full.allow_hover_blink);
         assert!(full.allow_completion_pulse);
-
-        let prompt = build_ai_avatar_prompt(
-            "Nova",
-            BotMascotSpecies::Fox,
-            Some(BotOutfitId::Headphones),
-            BotAvatarColor::Indigo,
-        );
-        assert!(prompt.contains("Nova"));
-        assert!(prompt.contains("#4338CA"));
-
-        let im_svg = bot_im_avatar_svg_markup(
-            BotMascotSpecies::Owl,
-            Some(BotOutfitId::Reviewer),
-            BotAvatarColor::Teal,
-        );
-        assert!(im_svg.contains(r#"width="256" height="256""#));
     }
 
     #[test]

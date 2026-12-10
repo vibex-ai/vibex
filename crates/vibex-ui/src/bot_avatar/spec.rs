@@ -1,8 +1,8 @@
-//! Silhouette specification schema, strict geometry validation, and built-in
-//! procedural avatar silhouettes (all 6 mascot species + geometric gallery).
+//! Silhouette specification schema, strict geometry validation, and curated
+//! procedural avatar silhouette gallery presets.
 
 use serde::{Deserialize, Serialize};
-use vibex_core::{BotAvatarColor, BotMascotSpecies, BotSilhouetteEyes, BotSilhouetteSpec};
+use vibex_core::{BotAvatarColor, BotSilhouetteEyes, BotSilhouetteSpec};
 
 use super::motion::BotIdlePersonality;
 
@@ -113,88 +113,6 @@ pub fn parse_silhouette_json(raw: &str) -> Result<ValidatedSilhouette, Vec<Strin
 /// Serializes a `BotSilhouetteSpec` into pretty interchange JSON.
 pub fn to_silhouette_json(spec: &BotSilhouetteSpec) -> String {
     serde_json::to_string_pretty(&BotSilhouetteJson::from(spec)).unwrap_or_default()
-}
-
-/// Built-in mascot silhouette for each `BotMascotSpecies`.
-///
-/// Silhouettes are authored as clean closed subpaths in the `0 0 100 100`
-/// viewBox (`nonzero` fill rule) so symmetric heads revolve smoothly in 3D
-/// while ears and accents inflate into cohesive volumetric forms.
-pub fn mascot_silhouette(species: BotMascotSpecies) -> BotSilhouetteSpec {
-    match species {
-        BotMascotSpecies::Fox => BotSilhouetteSpec {
-            id: "mascot-fox".to_string(),
-            name: "Fox".to_string(),
-            // Symmetric wide-cheeked fox head + two soft outward-tilted fox ears
-            body_path: "M 50 28 C 72 28 86 39 86 56 C 86 73 71 86 50 86 C 29 86 14 73 14 56 C 14 39 28 28 50 28 Z M 17 44 C 15 30 16 12 22 10 C 29 8 37 18 42 32 L 30 45 Z M 58 32 C 63 18 71 8 78 10 C 84 12 85 30 83 44 L 70 45 Z".to_string(),
-            eyes: BotSilhouetteEyes {
-                x: 50.0,
-                y: 56.0,
-                spacing: 22.0,
-                scale: 1.04,
-            },
-        },
-        BotMascotSpecies::Cat => BotSilhouetteSpec {
-            id: "mascot-cat".to_string(),
-            name: "Cat".to_string(),
-            // Plush symmetric mochi cat head + two chunky rounded cat ears
-            body_path: "M 50 27 C 73 27 87 38 87 56 C 87 74 72 86 50 86 C 28 86 13 74 13 56 C 13 38 27 27 50 27 Z M 16 42 C 14 29 15 12 21 11 C 28 10 35 19 41 31 L 29 44 Z M 59 31 C 65 19 72 10 79 11 C 85 12 86 29 84 42 L 71 44 Z".to_string(),
-            eyes: BotSilhouetteEyes {
-                x: 50.0,
-                y: 56.0,
-                spacing: 22.0,
-                scale: 1.05,
-            },
-        },
-        BotMascotSpecies::Bear => BotSilhouetteSpec {
-            id: "mascot-bear".to_string(),
-            name: "Bear".to_string(),
-            // Plump symmetric teddy head + two round spherical bear ears
-            body_path: "M 50 24 C 72 24 86 36 86 55 C 86 74 72 86 50 86 C 28 86 14 74 14 55 C 14 36 28 24 50 24 Z M 23 13 A 12 12 0 1 1 23 37 A 12 12 0 1 1 23 13 Z M 77 13 A 12 12 0 1 1 77 37 A 12 12 0 1 1 77 13 Z".to_string(),
-            eyes: BotSilhouetteEyes {
-                x: 50.0,
-                y: 55.0,
-                spacing: 22.0,
-                scale: 1.02,
-            },
-        },
-        BotMascotSpecies::Otter => BotSilhouetteSpec {
-            id: "mascot-otter".to_string(),
-            name: "Otter".to_string(),
-            // Broad friendly otter head + two low round side ears
-            body_path: "M 50 20 C 73 20 87 34 87 54 C 87 74 72 86 50 86 C 28 86 13 74 13 54 C 13 34 27 20 50 20 Z M 15 36 A 8 8 0 1 1 15 52 A 8 8 0 1 1 15 36 Z M 85 36 A 8 8 0 1 1 85 52 A 8 8 0 1 1 85 36 Z".to_string(),
-            eyes: BotSilhouetteEyes {
-                x: 50.0,
-                y: 53.0,
-                spacing: 22.0,
-                scale: 1.02,
-            },
-        },
-        BotMascotSpecies::Owl => BotSilhouetteSpec {
-            id: "mascot-owl".to_string(),
-            name: "Owl".to_string(),
-            // Smooth ovoid owl body + two curved feather tufts
-            body_path: "M 50 22 C 71 22 85 36 85 55 C 85 75 70 88 50 88 C 30 88 15 75 15 55 C 15 36 29 22 50 22 Z M 19 36 C 16 25 18 12 24 12 C 30 12 37 19 42 29 L 30 39 Z M 58 29 C 63 19 70 12 76 12 C 82 12 84 25 81 36 L 70 39 Z".to_string(),
-            eyes: BotSilhouetteEyes {
-                x: 50.0,
-                y: 52.0,
-                spacing: 23.0,
-                scale: 1.08,
-            },
-        },
-        BotMascotSpecies::Robot => BotSilhouetteSpec {
-            id: "mascot-robot".to_string(),
-            name: "Robot".to_string(),
-            // Chunky rounded squircle body + centered cylindrical top antenna nub
-            body_path: "M 29 24 H 71 C 80 24 86 30 86 39 V 71 C 86 80 80 86 71 86 H 29 C 20 86 14 80 14 71 V 39 C 14 30 20 24 29 24 Z M 50 11 C 55 11 58 14 58 18 C 58 21 56 22 55 24 V 30 H 45 V 24 C 44 22 42 21 42 18 C 42 14 45 11 50 11 Z".to_string(),
-            eyes: BotSilhouetteEyes {
-                x: 50.0,
-                y: 55.0,
-                spacing: 23.0,
-                scale: 1.04,
-            },
-        },
-    }
 }
 
 /// Curated lineup of 15 expressive, color-varied preset avatars shown in the

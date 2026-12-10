@@ -16,7 +16,7 @@ use super::path::{
     Bounds2D, Pt, edge_distance, extract_level_contours, parse_svg_path_to_polygons, poly_winding,
     polygons_bounds, seg_dist_sq, signed_area, simplify_closed_loop,
 };
-use super::spec::{BASE_EYE_RADIUS, MIN_EYE_EDGE_CLEARANCE, mascot_silhouette};
+use super::spec::{BASE_EYE_RADIUS, MIN_EYE_EDGE_CLEARANCE};
 
 /// Default depth reference passed by callers (maps to `depth_scale = 1.0`).
 pub const DEFAULT_AVATAR_DEPTH: f32 = 11.5;
@@ -203,13 +203,13 @@ pub enum EyeShape {
 /// lively visual variety instead of every Bot sharing identical oval eyes.
 pub fn eye_shape_for_silhouette_id(id: &str) -> EyeShape {
     match id {
-        "preset-capsule" | "preset-sprout" | "preset-cube" | "preset-drop" | "preset-gem"
-        | "mascot-robot" => EyeShape::TallBar,
-        "preset-orb" | "preset-kitty" | "preset-star" | "preset-ghost" | "preset-crown"
-        | "mascot-cat" | "mascot-fox" => EyeShape::BoldPill,
-        "preset-puppy" | "preset-heart" | "preset-clover" | "mascot-bear" | "mascot-otter" => {
-            EyeShape::RoundDot
+        "preset-capsule" | "preset-sprout" | "preset-cube" | "preset-drop" | "preset-gem" => {
+            EyeShape::TallBar
         }
+        "preset-orb" | "preset-kitty" | "preset-star" | "preset-ghost" | "preset-crown" => {
+            EyeShape::BoldPill
+        }
+        "preset-puppy" | "preset-heart" | "preset-clover" => EyeShape::RoundDot,
         _ => EyeShape::SoftOval,
     }
 }
@@ -359,7 +359,7 @@ pub fn build_volume(spec: &BotSilhouetteSpec, depth: f32) -> AvatarVolume {
     let (resolved_spec, polygons) = match parse_svg_path_to_polygons(&spec.body_path) {
         Ok(polys) if !polys.is_empty() => (spec.clone(), polys),
         _ => {
-            let fallback = mascot_silhouette(vibex_core::BotMascotSpecies::Fox);
+            let fallback = vibex_core::default_bot_silhouette();
             let polys = parse_svg_path_to_polygons(&fallback.body_path).unwrap_or_default();
             (fallback, polys)
         }

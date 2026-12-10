@@ -2,7 +2,7 @@
 //! gradient palettes for the NSH Bot Space.
 
 use nsh_core::prelude::*;
-use vibex_core::{BotAutonomyPreset, BotAvatarColor, BotMascotSpecies, BotReplyStyle};
+use vibex_core::{BotAutonomyPreset, BotAvatarColor, BotReplyStyle};
 
 use crate::bridge::{BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, ThemeRgba};
 
@@ -485,19 +485,6 @@ pub const ALL_AVATAR_COLORS: [BotAvatarColor; 11] = [
     BotAvatarColor::Obsidian,
     BotAvatarColor::Monochrome,
 ];
-
-pub const ALL_MASCOT_SPECIES: [BotMascotSpecies; 6] = BotMascotSpecies::ALL;
-
-pub fn species_label(sp: BotMascotSpecies, locale: BotSpaceLocale) -> &'static str {
-    match sp {
-        BotMascotSpecies::Fox => locale.tr("Fox", "狐狸", "狐狸"),
-        BotMascotSpecies::Owl => locale.tr("Owl", "猫头鹰", "貓頭鷹"),
-        BotMascotSpecies::Otter => locale.tr("Otter", "水獭", "水獺"),
-        BotMascotSpecies::Cat => locale.tr("Cat", "猫咪", "貓咪"),
-        BotMascotSpecies::Bear => locale.tr("Bear", "小熊", "小熊"),
-        BotMascotSpecies::Robot => locale.tr("Robot", "机器人", "機器人"),
-    }
-}
 
 pub fn avatar_color_label(
     color: BotAvatarColor,

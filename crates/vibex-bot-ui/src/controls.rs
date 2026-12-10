@@ -227,7 +227,7 @@ pub fn section_header(title: &str, theme: SpaceTheme) -> impl IntoElement {
         .text_color(theme.fg_muted)
 }
 
-/// Selectable borderless rounded choice chip (mascot species, reply style, autonomy, schedule preset).
+/// Selectable borderless rounded choice chip (reply style, autonomy, schedule preset).
 pub fn choice_pill(
     label: impl Into<String>,
     selected: bool,

@@ -420,8 +420,8 @@ mod tests {
     use crossterm::event::KeyModifiers;
     use vibex_core::{
         AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotAvatarColor, BotAvatarKind,
-        BotExecutionPolicy, BotLookAroundConfig, BotMascotSpecies, BotMemoryConfig, BotRecord,
-        BotReplyStyle, BotStatusSnapshot, SessionToolSettings, WorkspaceId,
+        BotExecutionPolicy, BotLookAroundConfig, BotMemoryConfig, BotRecord, BotReplyStyle,
+        BotStatusSnapshot, SessionToolSettings, WorkspaceId,
     };
 
     fn sample_bot(name: &str, paused: bool) -> BotRecord {
@@ -432,9 +432,7 @@ mod tests {
             description: "TUI test bot".to_string(),
             template_id: None,
             avatar: BotAvatar {
-                kind: BotAvatarKind::Mascot {
-                    species: BotMascotSpecies::Fox,
-                },
+                kind: BotAvatarKind::default(),
                 tile_color: BotAvatarColor::Indigo,
                 outfit: None,
                 revision: 1,

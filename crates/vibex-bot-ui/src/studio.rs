@@ -10,8 +10,8 @@ use nsh_core::{
     prelude::*,
 };
 use vibex_core::{
-    BotAutonomyPreset, BotAvatarColor, BotId, BotMascotSpecies, BotReplyStyle, BotSilhouetteSpec,
-    ProjectId, SessionRuntimeSelection,
+    BotAutonomyPreset, BotAvatarColor, BotId, BotReplyStyle, BotSilhouetteSpec, ProjectId,
+    SessionRuntimeSelection,
 };
 use vibex_ui::bot_avatar::{
     AvatarMood, AvatarMotionState, AvatarRenderPalette, DEFAULT_AVATAR_DEPTH, compute_pose,
@@ -55,7 +55,6 @@ pub struct BotCreateSignals {
     pub name_focused: Signal<bool>,
     pub description: Signal<String>,
     pub desc_focused: Signal<bool>,
-    pub species: Signal<BotMascotSpecies>,
     /// `None` = Phase 0 browsing parade; `Some(idx)` = Phase 1 adoption sheet.
     pub selected_preset_idx: Signal<Option<usize>>,
     pub custom_silhouette: Signal<Option<BotSilhouetteSpec>>,
@@ -87,7 +86,6 @@ impl BotCreateSignals {
             name_focused: signal(false),
             description: signal(String::new()),
             desc_focused: signal(false),
-            species: signal(BotMascotSpecies::Fox),
             selected_preset_idx: signal(None),
             custom_silhouette: signal(None),
             preview_motion: signal(AvatarMotionState::Idle),
@@ -117,7 +115,6 @@ impl BotCreateSignals {
         self.name_focused.set(false);
         self.description.set(String::new());
         self.desc_focused.set(false);
-        self.species.set(BotMascotSpecies::Fox);
         self.selected_preset_idx.set(None);
         self.custom_silhouette.set(None);
         self.preview_motion.set(AvatarMotionState::Idle);
@@ -342,7 +339,6 @@ pub fn render_create_bot_studio(
     let cur_name_focused = sig.name_focused.get();
     let cur_desc = sig.description.get();
     let cur_desc_focused = sig.desc_focused.get();
-    let cur_species = sig.species.get();
     let cur_custom = sig.custom_silhouette.get();
     let cur_preview_motion = sig.preview_motion.get();
     let cur_color = sig.color.get();
@@ -1017,7 +1013,6 @@ pub fn render_create_bot_studio(
                 b_create.send(BotSpaceCommand::CreateBot {
                     name: submit_name.clone(),
                     description: submit_desc.clone(),
-                    species: cur_species,
                     custom_silhouette: submit_custom.clone(),
                     tile_color: cur_color,
                     reply_style: cur_reply,
@@ -1090,7 +1085,6 @@ pub fn render_create_bot_studio(
                     "跟进 PR、委派专项修复并汇总代码库变更。",
                     "跟進 PR、委派專項修復並彙總程式碼庫變更。",
                 ),
-                BotMascotSpecies::Fox,
                 "preset-cube",
                 BotAvatarColor::Indigo,
                 BotReplyStyle::Concise,
@@ -1103,7 +1097,6 @@ pub fn render_create_bot_studio(
                     "梳理技术方案、对比选型并沉淀主题笔记。",
                     "梳理技術方案、對比選型並沉澱主題筆記。",
                 ),
-                BotMascotSpecies::Owl,
                 "preset-gem",
                 BotAvatarColor::Teal,
                 BotReplyStyle::BulletPoints,
@@ -1116,7 +1109,6 @@ pub fn render_create_bot_studio(
                     "运行每日早报、协调其他 Bot 并梳理事项优先级。",
                     "執行每日早報、協調其他 Bot 並梳理事項優先級。",
                 ),
-                BotMascotSpecies::Cat,
                 "preset-kitty",
                 BotAvatarColor::Amber,
                 BotReplyStyle::WarmDetailed,
@@ -1131,7 +1123,7 @@ pub fn render_create_bot_studio(
             .items_center()
             .justify_center()
             .gap(px(8.0));
-        for (a_name, a_desc, a_sp, a_preset_id, a_col, a_rs, a_au) in archetypes {
+        for (a_name, a_desc, a_preset_id, a_col, a_rs, a_au) in archetypes {
             let matched = presets
                 .iter()
                 .enumerate()
@@ -1147,7 +1139,6 @@ pub fn render_create_bot_studio(
                     let now = avatar_clock.peek_time_secs();
                     sig.name.set(a_name.to_string());
                     sig.description.set(a_desc.to_string());
-                    sig.species.set(a_sp);
                     sig.color.set(a_col);
                     sig.reply_style.set(a_rs);
                     sig.autonomy.set(a_au);

@@ -13,14 +13,14 @@ use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use vibex_core::{
     AgentId, AgentSessionRuntimeSelectionState, BotAutonomyPreset, BotAvatar, BotAvatarColor,
     BotBtwResponse, BotDreamReport, BotExpressionState, BotId, BotInboxMarkState, BotItemId,
-    BotItemStatus, BotMascotSpecies, BotMemoryScope, BotMemorySnapshot, BotOfferCard,
-    BotPeerMessageKind, BotReplyStyle, BotRoomMessage, BotRoomRecord, BotSilhouetteSpec,
-    BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest,
-    BotUpNextSuggestion, BotWaitId, DismissUiSurfaceRequest, PermissionResponseKind, ProjectId,
-    ResolveElicitationRequest, RuntimeAuthSource, ScheduledTask, ScheduledTaskDailySchedule,
-    ScheduledTaskId, ScheduledTaskIntervalSchedule, ScheduledTaskOneShotSchedule,
-    ScheduledTaskSchedule, SessionRuntimeOptionCatalog, SessionRuntimeSelection,
-    SubmitUiSurfaceRequest, TimelineItem, VibexSessionId, WorkspaceId,
+    BotItemStatus, BotMemoryScope, BotMemorySnapshot, BotOfferCard, BotPeerMessageKind,
+    BotReplyStyle, BotRoomMessage, BotRoomRecord, BotSilhouetteSpec, BotSoulDriftResolution,
+    BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest, BotUpNextSuggestion, BotWaitId,
+    DismissUiSurfaceRequest, PermissionResponseKind, ProjectId, ResolveElicitationRequest,
+    RuntimeAuthSource, ScheduledTask, ScheduledTaskDailySchedule, ScheduledTaskId,
+    ScheduledTaskIntervalSchedule, ScheduledTaskOneShotSchedule, ScheduledTaskSchedule,
+    SessionRuntimeOptionCatalog, SessionRuntimeSelection, SubmitUiSurfaceRequest, TimelineItem,
+    VibexSessionId, WorkspaceId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -591,7 +591,6 @@ pub enum BotSpaceCommand {
     CreateBot {
         name: String,
         description: String,
-        species: BotMascotSpecies,
         custom_silhouette: Option<BotSilhouetteSpec>,
         tile_color: BotAvatarColor,
         reply_style: BotReplyStyle,
@@ -608,7 +607,6 @@ pub enum BotSpaceCommand {
         bot_id: BotId,
         name: String,
         description: String,
-        species: BotMascotSpecies,
         custom_silhouette: Option<BotSilhouetteSpec>,
         tile_color: BotAvatarColor,
         reply_style: BotReplyStyle,
