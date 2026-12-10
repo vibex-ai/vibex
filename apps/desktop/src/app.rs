@@ -14952,7 +14952,13 @@ impl VibexWorkbench {
             let inline_candidates = self
                 .conversation_turns_cache
                 .iter()
-                .filter_map(|turn| turn.user_row.as_ref())
+                .flat_map(|turn| {
+                    turn.user_row.iter().chain(
+                        turn.process_rows
+                            .iter()
+                            .filter(|row| row.kind == TimelineRowKind::UserMessage),
+                    )
+                })
                 .filter(|row| {
                     !self.timeline_detail_in_flight.contains(&row.id)
                         && !candidates.contains(&row.id)
@@ -15054,14 +15060,27 @@ impl VibexWorkbench {
         // what keeps a pane's budget from being spent twice on one read and
         // never returned: two of those and that session stops reading detail.
         self.release_timeline_detail_in_flight(session_id, row_id);
-        if self.selected_session_id.as_ref() != Some(session_id)
-            || self.session_generation != generation
-            || self.view_session_id.as_ref() != Some(session_id)
-        {
-            // A detail that missed its own view is not applied to another one.
-            // Its row is still open, so the next render asks for it again.
+        if self.session_generation != generation {
             return;
         }
+        if self.view_session_id.as_ref() == Some(session_id) {
+            self.apply_timeline_detail_to_borrowed_view(row_id, session_id, outcome);
+        } else if self.session_views.contains_key(session_id.as_str()) {
+            // A session group pane reads detail for its own parked view while
+            // another pane holds the selection. Borrow that pane's view to
+            // install the hydrated payload instead of dropping it and looping.
+            self.with_session_view(session_id, |this| {
+                this.apply_timeline_detail_to_borrowed_view(row_id, session_id, outcome);
+            });
+        }
+    }
+
+    fn apply_timeline_detail_to_borrowed_view(
+        &mut self,
+        row_id: &str,
+        session_id: &VibexSessionId,
+        outcome: vibex_core::VibexResult<vibex_core::TimelineItem>,
+    ) {
         let item = match outcome {
             Ok(item) => {
                 self.timeline_inline_attachment_detail_failed
@@ -164433,6 +164452,157 @@ mod route_picker_tests {
             );
             assert_eq!(this.composer_queue[0].id, 42);
             assert!(this.composer_queue_synced_remote_message_ids.contains(&42));
+        });
+    }
+
+    #[gpui::test]
+    fn finish_timeline_detail_hydrates_remote_host_local_images_in_active_and_parked_views(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(hint_layer::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let workbench = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let ui_state = DesktopUiStateV1::default();
+            let view =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+        let active_session = VibexSessionId::parse("session_active_img_detail").unwrap();
+        let parked_session = VibexSessionId::parse("session_parked_img_detail").unwrap();
+
+        let make_host_item = |session_id: &VibexSessionId, seq: i64| {
+            vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::new(),
+            session_id: session_id.clone(),
+            sequence: seq,
+            timestamp_ms: seq * 100,
+            source: vibex_core::TimelineSource::User,
+            kind: vibex_core::TimelineItemKind::UserMessage,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload: vibex_core::TimelinePayload::UserMessage(UserMessagePayload {
+                text: "看图".into(),
+                attachments: vec![MessageAttachment {
+                    label: "粘贴的图片.png".into(),
+                    mime_type: None,
+                    uri: Some(
+                        "file:///home/remote/.local/share/vibex/clipboard-attachments/clipboard-image-1.png"
+                            .into(),
+                    ),
+                    inline_text_offset: Some(0),
+                }],
+                ..Default::default()
+            }),
+        }
+        };
+
+        let active_raw = make_host_item(&active_session, 1);
+        let active_summary = active_raw.clone().into_remote_summary();
+        let mut active_hydrated = active_raw;
+        if let vibex_core::TimelinePayload::UserMessage(msg) = &mut active_hydrated.payload {
+            msg.attachments[0].uri =
+                Some("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==".into());
+            msg.attachments[0].mime_type = Some("image/png".into());
+        }
+
+        let parked_raw = make_host_item(&parked_session, 1);
+        let parked_summary = parked_raw.clone().into_remote_summary();
+        let mut parked_hydrated = parked_raw;
+        if let vibex_core::TimelinePayload::UserMessage(msg) = &mut parked_hydrated.payload {
+            msg.attachments[0].uri =
+                Some("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==".into());
+            msg.attachments[0].mime_type = Some("image/png".into());
+        }
+
+        assert!(timeline_item_needs_inline_attachment_detail(
+            &active_summary
+        ));
+        assert!(timeline_item_needs_inline_attachment_detail(
+            &parked_summary
+        ));
+
+        workbench.update(cx, |this, _cx| {
+            this.selected_session_id = Some(active_session.clone());
+            this.view_session_id = Some(active_session.clone());
+            this.timeline.session_id = Some(active_session.clone());
+            this.timeline.items = vec![active_summary.clone()];
+            this.timeline.revision = 1;
+            let generation = this.session_generation;
+
+            let mut parked_view = SessionView::new(this.ui_state.session.content_width);
+            parked_view.timeline.session_id = Some(parked_session.clone());
+            parked_view.timeline.items = vec![parked_summary.clone()];
+            parked_view.timeline.revision = 1;
+            parked_view
+                .timeline_detail_in_flight
+                .insert("row-parked".into());
+            this.session_views
+                .insert(parked_session.as_str().to_string(), parked_view);
+
+            // Active view receives hydrated detail.
+            this.timeline_detail_in_flight.insert("row-active".into());
+            this.finish_timeline_detail(
+                "row-active",
+                &active_session,
+                generation,
+                Ok(active_hydrated.clone()),
+            );
+            assert!(!this.timeline_detail_in_flight.contains("row-active"));
+            assert!(this.timeline.items[0].has_complete_payload());
+            let hydrated_attachment = match &this.timeline.items[0].payload {
+                vibex_core::TimelinePayload::UserMessage(msg) => msg.attachments[0].clone(),
+                _ => panic!("expected UserMessage"),
+            };
+            assert!(
+                hydrated_attachment
+                    .uri
+                    .as_deref()
+                    .is_some_and(|uri| uri.starts_with("data:image/png;base64,"))
+            );
+            assert!(
+                matches!(
+                    this.user_message_attachment_thumbnail(&hydrated_attachment),
+                    Some(UserMessageThumbnailSource::Decoded(_))
+                ),
+                "hydrated remote image must decode into a thumbnail"
+            );
+
+            // Parked group-pane view also receives hydrated detail while active_session stays selected.
+            this.finish_timeline_detail(
+                "row-parked",
+                &parked_session,
+                generation,
+                Ok(parked_hydrated.clone()),
+            );
+            let parked = this
+                .session_views
+                .get(parked_session.as_str())
+                .expect("parked view remains stored");
+            assert!(!parked.timeline_detail_in_flight.contains("row-parked"));
+            assert!(parked.timeline.items[0].has_complete_payload());
+            let vibex_core::TimelinePayload::UserMessage(parked_msg) =
+                &parked.timeline.items[0].payload
+            else {
+                panic!("expected UserMessage");
+            };
+            assert!(
+                parked_msg.attachments[0]
+                    .uri
+                    .as_deref()
+                    .is_some_and(|uri| uri.starts_with("data:image/png;base64,"))
+            );
+            assert_eq!(this.view_session_id.as_ref(), Some(&active_session));
         });
     }
 }

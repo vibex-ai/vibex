@@ -6025,7 +6025,8 @@ async fn dispatch_agent_request(
                 Some(request_id),
                 correlation_id,
             )?;
-            let item = manager.fetch_timeline_item(request.request).await?;
+            let mut item = manager.fetch_timeline_item(request.request).await?;
+            inline_remote_timeline_item_image_attachments(&mut item).await;
             serde_json::to_value(RemoteAgentTimelineItemFetchResponse { item })
                 .map_err(remote_payload_encode_error)
         }
@@ -9088,7 +9089,89 @@ async fn catch_up_agent_timeline(
     })
 }
 
-fn remote_timeline_event(event: TimelineLiveEvent) -> VibexResult<RemoteLiveEventEnvelope> {
+/// Maximum total raw image bytes inlined into a single remote `FetchTimelineItem`
+/// response (~13.3 MiB base64, safely under the 16 MiB Relay frame limit).
+const MAX_REMOTE_INLINE_ITEM_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+
+fn remote_host_local_image_path_and_mime(
+    attachment: &vibex_core::MessageAttachment,
+) -> Option<(PathBuf, String)> {
+    let mime = vibex_core::host_local_image_attachment_mime(attachment)?;
+    let uri = attachment.uri.as_deref()?.trim();
+    let path = if let Ok(url) = url::Url::parse(uri)
+        && url.scheme().eq_ignore_ascii_case("file")
+    {
+        url.to_file_path().ok().or_else(|| {
+            (uri.len() >= 7 && uri[..7].eq_ignore_ascii_case("file://"))
+                .then(|| PathBuf::from(&uri[7..]))
+        })?
+    } else if uri.len() >= 7 && uri[..7].eq_ignore_ascii_case("file://") {
+        PathBuf::from(&uri[7..])
+    } else {
+        PathBuf::from(uri)
+    };
+    Some((path, mime))
+}
+
+/// Replaces host-local image attachment paths on a `UserMessage` detail item
+/// with `data:<mime>;base64,...` URIs so remote clients (SSH, LAN, Relay,
+/// mobile) can display pictures from sessions created locally on the host.
+async fn inline_remote_timeline_item_image_attachments(item: &mut vibex_core::TimelineItem) {
+    use base64::Engine as _;
+
+    let vibex_core::TimelinePayload::UserMessage(message) = &mut item.payload else {
+        return;
+    };
+    let existing_inline_raw_bytes: u64 = message
+        .attachments
+        .iter()
+        .filter_map(|attachment| attachment.uri.as_deref().map(str::trim))
+        .filter(|uri| uri.len() >= 5 && uri[..5].eq_ignore_ascii_case("data:"))
+        .map(|uri| ((uri.len() as u64) * 3) / 4)
+        .sum();
+    let mut remaining_budget =
+        MAX_REMOTE_INLINE_ITEM_IMAGE_BYTES.saturating_sub(existing_inline_raw_bytes);
+
+    for attachment in message.attachments.iter_mut() {
+        if remaining_budget == 0 {
+            break;
+        }
+        let Some((path, mime)) = remote_host_local_image_path_and_mime(attachment) else {
+            continue;
+        };
+        let Ok(metadata) = tokio::fs::metadata(&path).await else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > remaining_budget {
+            continue;
+        }
+        let Ok(bytes) = tokio::fs::read(&path).await else {
+            continue;
+        };
+        let byte_len = bytes.len() as u64;
+        if byte_len == 0 || byte_len > remaining_budget {
+            continue;
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        remaining_budget = remaining_budget.saturating_sub(byte_len);
+        attachment.uri = Some(format!("data:{mime};base64,{encoded}"));
+        if attachment
+            .mime_type
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
+        {
+            attachment.mime_type = Some(mime);
+        }
+    }
+}
+
+fn remote_timeline_event(mut event: TimelineLiveEvent) -> VibexResult<RemoteLiveEventEnvelope> {
+    if matches!(
+        event.item.payload,
+        vibex_core::TimelinePayload::UserMessage(_)
+    ) {
+        event.item = event.item.into_remote_summary();
+    }
     let sequence = u64::try_from(event.sequence).map_err(|_| {
         VibexError::new(
             ErrorCategory::Remote,
@@ -14042,5 +14125,172 @@ mod tests {
         )
         .await;
         assert!(unavailable.payload.is_none());
+    }
+
+    #[tokio::test]
+    async fn remote_fetch_timeline_and_item_inline_host_local_image_attachments() {
+        use base64::Engine as _;
+
+        let (db_path, manager) = test_agent_manager("host-local-images");
+        let reader = pair_device(&db_path, RemoteDevicePermissionLevel::ReadOnly, "Reader");
+        let session = create_mock_session(&manager, "host-local-images").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let png_bytes = vec![137_u8, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4];
+        let image_path = dir.path().join("粘贴的图片 1.png");
+        std::fs::write(&image_path, &png_bytes).unwrap();
+        let missing_path = dir.path().join("deleted.png");
+        let text_file_path = dir.path().join("notes.rs");
+        std::fs::write(&text_file_path, b"fn main() {}").unwrap();
+
+        let item = {
+            let mut conn = open_database(manager.database_path()).unwrap();
+            TimelineRepository::append(
+                &mut conn,
+                &session.id,
+                vibex_core::TimelineSource::User,
+                vibex_core::TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                    text: "look at these".into(),
+                    attachments: vec![
+                        vibex_core::MessageAttachment {
+                            label: "粘贴的图片.png".into(),
+                            mime_type: None,
+                            uri: Some(format!("file://{}", image_path.to_string_lossy())),
+                            inline_text_offset: Some(0),
+                        },
+                        vibex_core::MessageAttachment {
+                            label: "notes.rs".into(),
+                            mime_type: Some("text/plain".into()),
+                            uri: Some(format!("file://{}", text_file_path.to_string_lossy())),
+                            inline_text_offset: None,
+                        },
+                        vibex_core::MessageAttachment {
+                            label: "deleted.png".into(),
+                            mime_type: Some("image/png".into()),
+                            uri: Some(format!("file://{}", missing_path.to_string_lossy())),
+                            inline_text_offset: None,
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                None,
+                None,
+                vibex_core::TimelineRedactionState::None,
+            )
+            .unwrap()
+        };
+
+        let dispatcher =
+            RemoteDispatcher::with_agent_manager(RemoteServiceConfig::loopback_disabled(), manager);
+        let router = build_router_with_dispatcher(dispatcher);
+
+        // 1. FetchTimeline returns summary markers for host-local images while keeping
+        //    non-image file URIs untouched.
+        let page_envelope = post_agent(
+            router.clone(),
+            RemoteAgentRequest::FetchTimeline(vibex_core::RemoteAgentTimelineFetchRequest {
+                auth: reader.clone(),
+                request: FetchTimelineRequest {
+                    session_id: session.id.clone(),
+                    after_sequence: None,
+                    before_sequence: None,
+                    limit: 50,
+                    max_turns: None,
+                    max_bytes: None,
+                },
+            }),
+        )
+        .await;
+        let page_response: RemoteAgentTimelineFetchResponse =
+            serde_json::from_value(page_envelope.payload.unwrap()).unwrap();
+        assert_eq!(page_response.page.items.len(), 1);
+        let summary_item = &page_response.page.items[0];
+        assert_eq!(
+            summary_item.payload_depth,
+            vibex_core::TimelinePayloadDepth::Summary
+        );
+        let vibex_core::TimelinePayload::UserMessage(summary_msg) = &summary_item.payload else {
+            panic!("expected UserMessage summary");
+        };
+        assert_eq!(
+            summary_msg.attachments[0].uri.as_deref(),
+            Some("vibex-inline-attachment://0")
+        );
+        assert_eq!(
+            summary_msg.attachments[0].mime_type.as_deref(),
+            Some("image/png")
+        );
+        assert_eq!(
+            summary_msg.attachments[1].uri.as_deref(),
+            Some(format!("file://{}", text_file_path.to_string_lossy()).as_str())
+        );
+        assert_eq!(
+            summary_msg.attachments[2].uri.as_deref(),
+            Some("vibex-inline-attachment://2")
+        );
+
+        // 2. FetchTimelineItem reads the host-local image into a data: URL,
+        //    preserves non-image files, and gracefully skips missing files.
+        let detail_envelope = post_agent(
+            router,
+            RemoteAgentRequest::FetchTimelineItem(
+                vibex_core::RemoteAgentTimelineItemFetchRequest {
+                    auth: reader,
+                    request: vibex_core::FetchTimelineItemRequest {
+                        session_id: session.id.clone(),
+                        sequence: item.sequence,
+                    },
+                },
+            ),
+        )
+        .await;
+        let detail_response: RemoteAgentTimelineItemFetchResponse =
+            serde_json::from_value(detail_envelope.payload.unwrap()).unwrap();
+        let expected_data_uri = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+        );
+        let vibex_core::TimelinePayload::UserMessage(detail_msg) = &detail_response.item.payload
+        else {
+            panic!("expected UserMessage detail");
+        };
+        assert_eq!(
+            detail_msg.attachments[0].uri.as_deref(),
+            Some(expected_data_uri.as_str())
+        );
+        assert_eq!(
+            detail_msg.attachments[0].mime_type.as_deref(),
+            Some("image/png")
+        );
+        assert_eq!(
+            detail_msg.attachments[1].uri.as_deref(),
+            Some(format!("file://{}", text_file_path.to_string_lossy()).as_str())
+        );
+        assert_eq!(
+            detail_msg.attachments[2].uri.as_deref(),
+            Some(format!("file://{}", missing_path.to_string_lossy()).as_str())
+        );
+
+        // 3. Live UserMessage events also rewrite host-local images to summary markers
+        //    so remote subscribers hydrate them instead of reading local disk paths.
+        let live_envelope = remote_timeline_event(TimelineLiveEvent {
+            session_id: session.id.clone(),
+            sequence: item.sequence,
+            item,
+        })
+        .unwrap();
+        let live_event: TimelineLiveEvent =
+            serde_json::from_value(live_envelope.payload.unwrap()).unwrap();
+        assert_eq!(
+            live_event.item.payload_depth,
+            vibex_core::TimelinePayloadDepth::Summary
+        );
+        let vibex_core::TimelinePayload::UserMessage(live_msg) = &live_event.item.payload else {
+            panic!("expected UserMessage live event");
+        };
+        assert_eq!(
+            live_msg.attachments[0].uri.as_deref(),
+            Some("vibex-inline-attachment://0")
+        );
     }
 }

@@ -1347,24 +1347,37 @@ impl TimelineItem {
         self
     }
 
-    /// A summary for a client that pays for every byte on the wire.
+    /// A summary for a client that pays for every byte on the wire or does not
+    /// share the host's filesystem.
     ///
     /// The ordinary summary keeps a user message's inline `data:` attachment
-    /// because the desktop can read it straight from the item. A paired phone
-    /// cannot, and would download the picture with every timeline window, so
-    /// the remote read replaces the payload with a bounded marker. Opening the
-    /// attachment reads the one detail item, which still carries the bytes.
+    /// and host-local `file://` picture paths because the local desktop reads
+    /// them straight from the item. A remote client (SSH, LAN, Relay, phone)
+    /// would either download megabytes on every timeline window or fail to open
+    /// a path that only exists on the host, so the remote read replaces both
+    /// with a bounded marker. Opening or hydrating the item calls the detail
+    /// read, which carries the picture bytes as a `data:` URL.
     pub fn into_remote_summary(self) -> Self {
         let mut item = self.into_summary();
         let mut stripped = false;
         if let TimelinePayload::UserMessage(message) = &mut item.payload {
             for (index, attachment) in message.attachments.iter_mut().enumerate() {
-                if attachment
-                    .uri
-                    .as_deref()
-                    .is_some_and(|uri| uri.starts_with("data:"))
-                {
+                let is_inline_data =
+                    attachment.uri.as_deref().map(str::trim).is_some_and(|uri| {
+                        uri.len() >= 5 && uri[..5].eq_ignore_ascii_case("data:")
+                    });
+                if is_inline_data {
                     attachment.uri = Some(format!("{INLINE_ATTACHMENT_URI_PREFIX}{index}"));
+                    stripped = true;
+                } else if let Some(inferred_mime) = host_local_image_attachment_mime(attachment) {
+                    attachment.uri = Some(format!("{INLINE_ATTACHMENT_URI_PREFIX}{index}"));
+                    if attachment
+                        .mime_type
+                        .as_deref()
+                        .is_none_or(|value| value.trim().is_empty())
+                    {
+                        attachment.mime_type = Some(inferred_mime);
+                    }
                     stripped = true;
                 }
             }
@@ -1376,16 +1389,81 @@ impl TimelineItem {
     }
 }
 
-/// The URI a summary read puts in place of an inline `data:` attachment.
+/// The URI a summary read puts in place of an inline `data:` or host-local
+/// image attachment.
 ///
-/// The bytes stay in the authoritative detail row; a summary page only names
-/// the attachment and its position, so a client that wants the picture asks
-/// for that one item instead of downloading it with every timeline window.
+/// The bytes stay on the authoritative host; a summary page only names the
+/// attachment and its position, so a remote client that wants the picture asks
+/// for that one detail item instead of downloading bytes on every timeline
+/// window or trying to read a host-local path from its own disk.
 pub const INLINE_ATTACHMENT_URI_PREFIX: &str = "vibex-inline-attachment://";
 
 pub fn inline_attachment_index(uri: &str) -> Option<usize> {
     uri.strip_prefix(INLINE_ATTACHMENT_URI_PREFIX)
         .and_then(|index| index.parse().ok())
+}
+
+/// Infers an image MIME type from a path or `file://` URI string's extension.
+pub fn infer_image_mime_from_path(path: &str) -> Option<&'static str> {
+    let trimmed = path.split(['?', '#']).next().unwrap_or(path).trim();
+    let filename = trimmed.rsplit(['/', '\\']).next()?;
+    let (_, ext) = filename.rsplit_once('.')?;
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/x-icon"),
+        "tif" | "tiff" => Some("image/tiff"),
+        "svg" => Some("image/svg+xml"),
+        "pbm" => Some("image/x-portable-bitmap"),
+        "pgm" => Some("image/x-portable-graymap"),
+        "ppm" => Some("image/x-portable-pixmap"),
+        "pnm" => Some("image/x-portable-anymap"),
+        _ => None,
+    }
+}
+
+/// Returns the image MIME type when `attachment` references a host-local image
+/// file (`file://...` or an absolute POSIX/Windows filesystem path) that a
+/// remote client cannot read from its own disk.
+pub fn host_local_image_attachment_mime(attachment: &MessageAttachment) -> Option<String> {
+    let uri = attachment.uri.as_deref()?.trim();
+    if uri.is_empty()
+        || (uri.len() >= 5 && uri[..5].eq_ignore_ascii_case("data:"))
+        || (uri.len() >= 7 && uri[..7].eq_ignore_ascii_case("http://"))
+        || (uri.len() >= 8 && uri[..8].eq_ignore_ascii_case("https://"))
+        || uri.starts_with(crate::UI_SURFACE_QUOTE_URI_PREFIX)
+        || uri.starts_with(INLINE_ATTACHMENT_URI_PREFIX)
+    {
+        return None;
+    }
+    let path_part = if uri.len() >= 7 && uri[..7].eq_ignore_ascii_case("file://") {
+        &uri[7..]
+    } else if uri.starts_with('/') || uri.starts_with("\\\\") {
+        uri
+    } else {
+        let bytes = uri.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            uri
+        } else {
+            return None;
+        }
+    };
+    if let Some(mime) = attachment
+        .mime_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| value.len() >= 6 && value[..6].eq_ignore_ascii_case("image/"))
+    {
+        return Some(mime.to_ascii_lowercase());
+    }
+    infer_image_mime_from_path(path_part).map(str::to_string)
 }
 
 impl TimelinePayload {
@@ -2104,6 +2182,93 @@ mod tests {
         assert!(
             remote.payload.approximate_bytes() < complete_bytes / 2,
             "the remote summary must not carry the inline payload"
+        );
+    }
+
+    #[test]
+    fn remote_summary_replaces_host_local_image_paths_but_preserves_non_image_files() {
+        let item = TimelineItem {
+            id: TimelineItemId::new(),
+            session_id: VibexSessionId::new(),
+            sequence: 2,
+            timestamp_ms: 2,
+            source: TimelineSource::User,
+            kind: TimelineItemKind::UserMessage,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: TimelinePayloadDepth::Detail,
+            payload: TimelinePayload::UserMessage(UserMessagePayload {
+                text: "compare these".into(),
+                attachments: vec![
+                    MessageAttachment {
+                        label: "粘贴的图片.png".into(),
+                        mime_type: None,
+                        uri: Some(
+                            "file:///home/remote/.local/share/vibex/clipboard-attachments/clipboard-image-abc.png"
+                                .into(),
+                        ),
+                        inline_text_offset: Some(0),
+                    },
+                    MessageAttachment {
+                        label: "shot.webp".into(),
+                        mime_type: Some("image/webp".into()),
+                        uri: Some("/home/remote/shot.webp".into()),
+                        inline_text_offset: Some(1),
+                    },
+                    MessageAttachment {
+                        label: "main.rs".into(),
+                        mime_type: Some("text/plain".into()),
+                        uri: Some("file:///home/remote/repo/src/main.rs".into()),
+                        inline_text_offset: None,
+                    },
+                ],
+                mentions: Vec::new(),
+                delivery: UserMessageDelivery::Prompt,
+                provenance: crate::MessageProvenance::HumanInput,
+            }),
+        };
+
+        // Ordinary local summary leaves local paths untouched and keeps Detail depth.
+        let local = item.clone().into_summary();
+        assert_eq!(local.payload_depth, TimelinePayloadDepth::Detail);
+        let TimelinePayload::UserMessage(local_message) = &local.payload else {
+            panic!("expected user message");
+        };
+        assert_eq!(
+            local_message.attachments[0].uri.as_deref(),
+            Some(
+                "file:///home/remote/.local/share/vibex/clipboard-attachments/clipboard-image-abc.png"
+            )
+        );
+
+        // Remote summary replaces host-local image paths with inline markers and
+        // populates inferred image MIME types, while keeping non-image paths intact.
+        let remote = item.into_remote_summary();
+        assert_eq!(remote.payload_depth, TimelinePayloadDepth::Summary);
+        let TimelinePayload::UserMessage(remote_message) = &remote.payload else {
+            panic!("expected user message");
+        };
+        assert_eq!(
+            remote_message.attachments[0].uri.as_deref(),
+            Some("vibex-inline-attachment://0")
+        );
+        assert_eq!(
+            remote_message.attachments[0].mime_type.as_deref(),
+            Some("image/png")
+        );
+        assert_eq!(
+            remote_message.attachments[1].uri.as_deref(),
+            Some("vibex-inline-attachment://1")
+        );
+        assert_eq!(
+            remote_message.attachments[1].mime_type.as_deref(),
+            Some("image/webp")
+        );
+        assert_eq!(
+            remote_message.attachments[2].uri.as_deref(),
+            Some("file:///home/remote/repo/src/main.rs")
         );
     }
 
