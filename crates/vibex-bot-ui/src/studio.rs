@@ -22,7 +22,7 @@ use crate::{
     avatar::{AvatarLiveClock, claim_avatar_orbit_drag, paint_avatar_frame_into, with_orbit_state},
     bridge::{
         BotCreatingSnapshot, BotDocEditorSnapshot, BotDocTarget, BotFilePreviewSnapshot,
-        BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
+        BotSpaceAppearance, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
     },
     carousel::{AvatarCarouselSignals, bot_adoption_stage, preset_label},
     color_picker::{ColorPickerSignals, rainbow_color_trigger, render_color_picker_panel},
@@ -1304,10 +1304,15 @@ pub fn render_doc_editor(
     doc: &BotDocEditorSnapshot,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
+    appearance: &BotSpaceAppearance,
     bridge: Arc<BotSpaceBridge>,
     sig: BotDocEditorSignals,
 ) -> impl IntoElement {
     sig.sync_from(doc);
+
+    let code_family = SharedString::from(appearance.code_font_family_or_default().to_string());
+    let code_px = appearance.code_font_base_px();
+    let code_weight = FontWeight(appearance.clamped_code_font_weight());
 
     let cur_title = sig.title.get();
     let cur_content = sig.content.get();
@@ -1456,7 +1461,9 @@ pub fn render_doc_editor(
                                 ))
                                 .placeholder_color(theme.fg_muted)
                                 .caret_color(theme.primary)
-                                .text_size(px(13.0))
+                                .font_family(code_family)
+                                .text_size(px(code_px))
+                                .font_weight(code_weight)
                                 .text_color(theme.fg)
                                 .on_change(move |v: &str| sig.content.set(v.to_string())),
                         ),
@@ -1469,8 +1476,13 @@ pub fn render_file_preview_modal(
     preview: &BotFilePreviewSnapshot,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
+    appearance: &BotSpaceAppearance,
     bridge: Arc<BotSpaceBridge>,
 ) -> impl IntoElement {
+    let code_family = SharedString::from(appearance.code_font_family_or_default().to_string());
+    let code_px = appearance.code_font_base_px();
+    let code_weight = FontWeight(appearance.clamped_code_font_weight());
+
     let b_close_bg = bridge.clone();
     let b_close_btn = bridge.clone();
     let b_copy = bridge.clone();
@@ -1519,6 +1531,7 @@ pub fn render_file_preview_modal(
                                 )
                                 .child(
                                     text(preview.path.clone())
+                                        .font_family(code_family.clone())
                                         .text_size(px(11.0))
                                         .text_color(theme.fg_muted)
                                         .truncate(),
@@ -1555,8 +1568,10 @@ pub fn render_file_preview_modal(
                     scroll().flex_1().min_h(px(0.0)).child(
                         view().w_full().p(px(18.0)).child(
                             text(preview.content.clone())
-                                .text_size(px(12.5))
-                                .line_height(px(19.0))
+                                .font_family(code_family)
+                                .text_size(px(code_px))
+                                .line_height(px(code_px * 1.5))
+                                .font_weight(code_weight)
                                 .text_color(theme.fg_secondary),
                         ),
                     ),
@@ -1795,7 +1810,7 @@ pub fn render_creating_bot_stage(
         })
         .child(
             canvas(move || {
-                let reduced = reduce_motion();
+                let reduced = crate::effective_reduce_motion();
                 let t = avatar_clock.time_secs();
                 avatar_clock.observe_repaint();
                 let cx = STAGE_W * 0.5;
@@ -1885,7 +1900,7 @@ pub fn render_creating_bot_stage(
 
     // Smooth 3-dot wave progress indicator underneath the caption
     let dots_canvas = canvas(move || {
-        let reduced = reduce_motion();
+        let reduced = crate::effective_reduce_motion();
         let t = avatar_clock.time_secs();
         let mut p = Painter::new();
         for i in 0..3 {

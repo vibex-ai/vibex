@@ -115,7 +115,7 @@ pub fn use_avatar_clock() -> AvatarLiveClock {
             let paused = reduce_motion()
                 || bridge
                     .as_ref()
-                    .is_some_and(|bridge| bridge.animations_paused());
+                    .is_some_and(|bridge| bridge.animations_paused() || bridge.reduced_motion());
             if paused {
                 timer(Duration::from_millis(250)).await;
                 continue;
@@ -124,7 +124,7 @@ pub fn use_avatar_clock() -> AvatarLiveClock {
             let still_paused = reduce_motion()
                 || bridge
                     .as_ref()
-                    .is_some_and(|bridge| bridge.animations_paused());
+                    .is_some_and(|bridge| bridge.animations_paused() || bridge.reduced_motion());
             if !still_paused {
                 elapsed += 0.033;
                 time_secs.set(elapsed);
@@ -757,7 +757,7 @@ fn render_bot_avatar_live(
         ))
         .child(
             canvas(move || {
-                let reduced = reduce_motion();
+                let reduced = crate::effective_reduce_motion();
                 let t = clock.time_secs.get();
                 clock.observe_repaint();
                 let mood = if !reduced && t < clock.cheering_until.get() {

@@ -566,6 +566,12 @@ pub fn render_color_picker_panel(
                         ))
                         .placeholder_color(with_alpha(theme.fg_muted, 0.72))
                         .caret_color(theme.fg)
+                        .font_family(move || {
+                            nsh_base::theme()
+                                .font_mono
+                                .clone()
+                                .unwrap_or_else(|| SharedString::from("monospace"))
+                        })
                         .text_size(px(12.0))
                         .text_color(theme.fg)
                         .on_change(move |raw: &str| {
@@ -612,6 +618,12 @@ pub fn render_color_picker_panel(
                     .min_w(px(0.0))
                     .value(value)
                     .caret_color(theme.fg)
+                    .font_family(move || {
+                        nsh_base::theme()
+                            .font_mono
+                            .clone()
+                            .unwrap_or_else(|| SharedString::from("monospace"))
+                    })
                     .text_size(px(12.0))
                     .text_color(theme.fg)
                     .on_change(move |raw: &str| {

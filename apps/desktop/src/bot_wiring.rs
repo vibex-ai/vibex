@@ -1204,8 +1204,8 @@ impl VibexWorkbench {
                 .rounded_full()
                 .bg(pill_bg)
                 .text_color(theme.success)
-                .text_size(px(10.5))
-                .line_height(px(12.0))
+                .text_size(crate::typography::ui_rems(10.5))
+                .line_height(crate::typography::ui_rems(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .child(count_label)
         });
@@ -1220,7 +1220,7 @@ impl VibexWorkbench {
             .justify_center()
             .gap_1p5()
             .cursor_pointer()
-            .text_size(px(12.5))
+            .text_size(crate::typography::ui_rems(12.5))
             .font_weight(if !bot_mode {
                 FontWeight::MEDIUM
             } else {
@@ -1252,7 +1252,7 @@ impl VibexWorkbench {
             .justify_center()
             .gap_1p5()
             .cursor_pointer()
-            .text_size(px(12.5))
+            .text_size(crate::typography::ui_rems(12.5))
             .font_weight(if bot_mode {
                 FontWeight::MEDIUM
             } else {

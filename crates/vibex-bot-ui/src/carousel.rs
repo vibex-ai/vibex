@@ -647,7 +647,7 @@ pub fn bot_adoption_stage(
         })
         .child(
             canvas(move || {
-                let reduced = reduce_motion();
+                let reduced = crate::effective_reduce_motion();
                 let now = clock.time_secs();
                 let _ = carousel.bump.get();
 
@@ -1396,7 +1396,7 @@ pub fn avatar_preset_carousel(
         })
         .child(
             canvas(move || {
-                let reduced = reduce_motion();
+                let reduced = crate::effective_reduce_motion();
                 let now = clock.time_secs();
                 let _ = carousel.bump.get();
 

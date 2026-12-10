@@ -20,9 +20,9 @@ use vibex_bot::redact_secrets;
 use vibex_bot_ui::{
     BotBrandIcon, BotDocEditorSnapshot, BotDocTarget, BotFavoriteRuntimeModel,
     BotFilePreviewSnapshot, BotIdleCandidate, BotMainRoot, BotProjectChoice, BotRoomStreamingReply,
-    BotRoutinePreset, BotSidebarGroup, BotSidebarRoot, BotSpaceBridge, BotSpaceCommand,
-    BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget, BotWorkspaceChoice,
-    BotWorkspaceFileItem, ThemeRgba,
+    BotRoutinePreset, BotSidebarGroup, BotSidebarRoot, BotSpaceAppearance, BotSpaceBridge,
+    BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
+    BotWorkspaceChoice, BotWorkspaceFileItem, ThemeRgba,
 };
 use vibex_core::{
     AgentId, AgentSessionRuntimeSelectionState, BotAvatar, BotAvatarKind, BotExecutionPolicy,
@@ -70,13 +70,18 @@ pub(super) struct BotNshHostState {
     pub bridge: Arc<BotSpaceBridge>,
     pub _command_task: Task<()>,
     pub last_dark: bool,
+    pub last_theme_overrides: Option<String>,
+    pub last_font_scale: f32,
+    pub last_nsh_locale: Option<nsh_core::platform::Locale>,
+    pub text_system_font_count: usize,
     pub last_snapshot: Option<BotSpaceSnapshot>,
     pub revision: u64,
 }
 
 impl VibexWorkbench {
     /// Initializes (once) and synchronizes both embedded NSH views (`sidebar_view`
-    /// and `main_view`) against the latest workbench state and theme mode.
+    /// and `main_view`) against the latest workbench state, typography, scale,
+    /// locale, and theme mode.
     fn ensure_bot_nsh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Keep the active Direct Bot preview aligned with the loaded session timeline.
         if let Some(BotSpaceTarget::Bot(bot_id)) = self.bot_shell.space_target.clone() {
@@ -131,16 +136,34 @@ impl VibexWorkbench {
             }
         }
 
+        // On Linux, selecting a previously unloaded system font registers it
+        // into GPUI's TextSystem at runtime. Recreating the embedded NSH host
+        // refreshes GpuiTextEngine's cached font table so the new family resolves.
+        let text_system_font_count = cx.text_system().all_font_names().len();
+        if self
+            .bot_shell
+            .nsh_host
+            .as_ref()
+            .is_some_and(|host| host.text_system_font_count != text_system_font_count)
+        {
+            self.stop_bot_nsh_host(cx);
+        }
+
         let is_dark = cx.theme().is_dark();
-        let animations_paused = crate::motion::reduced_motion(cx)
-            || crate::motion::pauses_while_inactive(!window.is_window_active());
+        let reduced_motion = crate::motion::reduced_motion(cx);
+        let animations_paused =
+            reduced_motion || crate::motion::pauses_while_inactive(!window.is_window_active());
         let snapshot = self.build_bot_space_snapshot(cx);
+        let font_scale = snapshot.appearance.ui_font_scale();
+        let nsh_locale = bot_locale_to_nsh_locale(snapshot.locale);
+        let theme_overrides_json = build_bot_nsh_theme_overrides_json(&snapshot.appearance, cx);
 
         if self.bot_shell.nsh_host.is_none() {
             let mut initial = snapshot.clone();
             initial.revision = 1;
             let (bridge, mut command_rx) = BotSpaceBridge::new(initial);
             bridge.set_animations_paused(animations_paused);
+            bridge.set_reduced_motion(reduced_motion);
 
             let appearance = if is_dark {
                 nsh_platform_gpui::Appearance::Dark
@@ -155,6 +178,7 @@ impl VibexWorkbench {
                 context: nsh_core::element::EngineContext::default().with(bridge.clone()),
                 ..Default::default()
             };
+            let sidebar_overrides = theme_overrides_json.clone();
             let sidebar_view = cx.new(|cx| {
                 let view = nsh_platform_gpui::AppView::new(sidebar_options, window, cx);
                 let mut root =
@@ -163,6 +187,9 @@ impl VibexWorkbench {
                     root = root.tokens(tokens);
                 }
                 view.load(nsh_platform_gpui::App::Rust(root));
+                let _ = view.set_theme_overrides(Some(&sidebar_overrides), cx);
+                view.set_font_scale(Some(font_scale), cx);
+                view.set_locale(nsh_locale, cx);
                 view
             });
 
@@ -173,6 +200,7 @@ impl VibexWorkbench {
                 context: nsh_core::element::EngineContext::default().with(bridge.clone()),
                 ..Default::default()
             };
+            let main_overrides = theme_overrides_json.clone();
             let main_view = cx.new(|cx| {
                 let view = nsh_platform_gpui::AppView::new(main_options, window, cx);
                 let mut root =
@@ -181,6 +209,9 @@ impl VibexWorkbench {
                     root = root.tokens(tokens);
                 }
                 view.load(nsh_platform_gpui::App::Rust(root));
+                let _ = view.set_theme_overrides(Some(&main_overrides), cx);
+                view.set_font_scale(Some(font_scale), cx);
+                view.set_locale(nsh_locale, cx);
                 view
             });
 
@@ -201,11 +232,16 @@ impl VibexWorkbench {
                 bridge,
                 _command_task: command_task,
                 last_dark: is_dark,
+                last_theme_overrides: Some(theme_overrides_json),
+                last_font_scale: font_scale,
+                last_nsh_locale: nsh_locale,
+                text_system_font_count,
                 last_snapshot: Some(snapshot),
                 revision: 1,
             });
         } else if let Some(host) = self.bot_shell.nsh_host.as_mut() {
             host.bridge.set_animations_paused(animations_paused);
+            host.bridge.set_reduced_motion(reduced_motion);
             if host.last_dark != is_dark {
                 host.last_dark = is_dark;
                 let appearance = if is_dark {
@@ -218,6 +254,36 @@ impl VibexWorkbench {
                 });
                 host.main_view.update(cx, |v, cx| {
                     v.set_appearance(appearance, cx);
+                });
+            }
+
+            if host.last_theme_overrides.as_deref() != Some(theme_overrides_json.as_str()) {
+                host.last_theme_overrides = Some(theme_overrides_json.clone());
+                host.sidebar_view.update(cx, |v, cx| {
+                    let _ = v.set_theme_overrides(Some(&theme_overrides_json), cx);
+                });
+                host.main_view.update(cx, |v, cx| {
+                    let _ = v.set_theme_overrides(Some(&theme_overrides_json), cx);
+                });
+            }
+
+            if (host.last_font_scale - font_scale).abs() > 1e-4 {
+                host.last_font_scale = font_scale;
+                host.sidebar_view.update(cx, |v, cx| {
+                    v.set_font_scale(Some(font_scale), cx);
+                });
+                host.main_view.update(cx, |v, cx| {
+                    v.set_font_scale(Some(font_scale), cx);
+                });
+            }
+
+            if host.last_nsh_locale != nsh_locale {
+                host.last_nsh_locale = nsh_locale;
+                host.sidebar_view.update(cx, |v, cx| {
+                    v.set_locale(nsh_locale, cx);
+                });
+                host.main_view.update(cx, |v, cx| {
+                    v.set_locale(nsh_locale, cx);
                 });
             }
 
@@ -336,10 +402,39 @@ impl VibexWorkbench {
             .or_else(|| self.default_new_bot_runtime_fallback())
     }
 
+    fn build_bot_space_appearance(&self, cx: &Context<Self>) -> BotSpaceAppearance {
+        let app = &self.ui_state.appearance;
+        let theme = cx.theme();
+        let interface_font_family = resolve_nsh_interface_font_family(theme.font_family.as_ref());
+        let code_font_family = resolve_nsh_code_font_family(theme.mono_font_family.as_ref());
+        let content_max_width_px =
+            super::session_content_max_width(self.ui_state.session.content_width);
+        let command_enter_to_send = matches!(
+            self.ui_state.composer.message_send_key,
+            vibex_desktop_model::MessageSendKey::CommandEnter
+        );
+
+        BotSpaceAppearance {
+            interface_font_family,
+            interface_font_size_px: app.interface_font.size,
+            interface_font_weight: app.interface_font.weight,
+            code_font_family,
+            code_font_size_px: app.code_font.size,
+            code_font_weight: app.code_font.weight,
+            window_scale_percent: app.window_scale_percent,
+            reduced_motion: crate::motion::reduced_motion(cx),
+            high_contrast: app.high_contrast,
+            content_max_width_px,
+            command_enter_to_send,
+            message_reactions_enabled: self.ui_state.message_reactions.enabled,
+        }
+    }
+
     fn build_bot_space_snapshot(&self, cx: &Context<Self>) -> BotSpaceSnapshot {
         let locale = current_bot_locale();
         let dark_mode = cx.theme().is_dark();
         let theme_palette = Some(build_bot_theme_palette(cx));
+        let appearance = self.build_bot_space_appearance(cx);
         let host_label = self.bot_host_label();
         let host_offline = self.bot_host_is_offline();
         let all_paused = !self.bot_shell.bots.is_empty()
@@ -603,6 +698,7 @@ impl VibexWorkbench {
             locale,
             dark_mode,
             theme_palette,
+            appearance,
             host_label,
             host_offline,
             all_paused,
@@ -2440,4 +2536,320 @@ fn strip_btw_command(input: &str) -> Option<&str> {
     }
     let question = rest.trim();
     (!question.is_empty()).then_some(question)
+}
+
+fn resolve_nsh_interface_font_family(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case(".SystemUIFont")
+        || trimmed.eq_ignore_ascii_case("platform_default")
+        || trimmed.eq_ignore_ascii_case("system-ui")
+        || trimmed.eq_ignore_ascii_case("sans-serif")
+    {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn resolve_nsh_code_font_family(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    let candidate = if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("platform_monospace")
+        || trimmed.eq_ignore_ascii_case("monospace")
+    {
+        crate::theme::default_mono_font_family().to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let clean = candidate
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_string())
+    }
+}
+
+fn bot_locale_to_nsh_locale(locale: BotSpaceLocale) -> Option<nsh_core::platform::Locale> {
+    let tag = match locale {
+        BotSpaceLocale::En => "en-US",
+        BotSpaceLocale::ZhCn => "zh-CN",
+        BotSpaceLocale::ZhTw => "zh-TW",
+        BotSpaceLocale::Ja => "ja-JP",
+        BotSpaceLocale::Ko => "ko-KR",
+        BotSpaceLocale::De => "de-DE",
+        BotSpaceLocale::Fr => "fr-FR",
+        BotSpaceLocale::Es => "es-ES",
+        BotSpaceLocale::PtBr => "pt-BR",
+        BotSpaceLocale::Ru => "ru-RU",
+    };
+    nsh_core::platform::Locale::parse(tag)
+}
+
+fn hsla_to_css_hex(color: gpui::Hsla) -> String {
+    let rgba: gpui::Rgba = color.into();
+    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let a = (rgba.a.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if a >= 254 {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    } else {
+        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+    }
+}
+
+struct NshThemeOverrideColors {
+    background: String,
+    foreground: String,
+    card: String,
+    card_foreground: String,
+    popover: String,
+    popover_foreground: String,
+    primary: String,
+    primary_foreground: String,
+    secondary: String,
+    secondary_foreground: String,
+    muted: String,
+    muted_foreground: String,
+    accent: String,
+    accent_foreground: String,
+    destructive: String,
+    destructive_foreground: String,
+    border: String,
+    input: String,
+    ring: String,
+}
+
+fn format_bot_nsh_theme_overrides_json(
+    appearance: &BotSpaceAppearance,
+    colors: &NshThemeOverrideColors,
+) -> String {
+    let mut theme = serde_json::Map::new();
+    theme.insert(
+        "background".to_string(),
+        serde_json::Value::String(colors.background.clone()),
+    );
+    theme.insert(
+        "foreground".to_string(),
+        serde_json::Value::String(colors.foreground.clone()),
+    );
+    theme.insert(
+        "card".to_string(),
+        serde_json::Value::String(colors.card.clone()),
+    );
+    theme.insert(
+        "card-foreground".to_string(),
+        serde_json::Value::String(colors.card_foreground.clone()),
+    );
+    theme.insert(
+        "popover".to_string(),
+        serde_json::Value::String(colors.popover.clone()),
+    );
+    theme.insert(
+        "popover-foreground".to_string(),
+        serde_json::Value::String(colors.popover_foreground.clone()),
+    );
+    theme.insert(
+        "primary".to_string(),
+        serde_json::Value::String(colors.primary.clone()),
+    );
+    theme.insert(
+        "primary-foreground".to_string(),
+        serde_json::Value::String(colors.primary_foreground.clone()),
+    );
+    theme.insert(
+        "secondary".to_string(),
+        serde_json::Value::String(colors.secondary.clone()),
+    );
+    theme.insert(
+        "secondary-foreground".to_string(),
+        serde_json::Value::String(colors.secondary_foreground.clone()),
+    );
+    theme.insert(
+        "muted".to_string(),
+        serde_json::Value::String(colors.muted.clone()),
+    );
+    theme.insert(
+        "muted-foreground".to_string(),
+        serde_json::Value::String(colors.muted_foreground.clone()),
+    );
+    theme.insert(
+        "accent".to_string(),
+        serde_json::Value::String(colors.accent.clone()),
+    );
+    theme.insert(
+        "accent-foreground".to_string(),
+        serde_json::Value::String(colors.accent_foreground.clone()),
+    );
+    theme.insert(
+        "destructive".to_string(),
+        serde_json::Value::String(colors.destructive.clone()),
+    );
+    theme.insert(
+        "destructive-foreground".to_string(),
+        serde_json::Value::String(colors.destructive_foreground.clone()),
+    );
+    theme.insert(
+        "border".to_string(),
+        serde_json::Value::String(colors.border.clone()),
+    );
+    theme.insert(
+        "input".to_string(),
+        serde_json::Value::String(colors.input.clone()),
+    );
+    theme.insert(
+        "ring".to_string(),
+        serde_json::Value::String(colors.ring.clone()),
+    );
+
+    if let Some(sans) = appearance.interface_font_family.as_deref()
+        && !sans.trim().is_empty()
+    {
+        theme.insert(
+            "font-sans".to_string(),
+            serde_json::Value::String(sans.trim().to_string()),
+        );
+    }
+    if let Some(mono) = appearance.code_font_family.as_deref()
+        && !mono.trim().is_empty()
+    {
+        theme.insert(
+            "font-mono".to_string(),
+            serde_json::Value::String(mono.trim().to_string()),
+        );
+    }
+
+    serde_json::json!({
+        "cssVars": {
+            "theme": theme,
+        }
+    })
+    .to_string()
+}
+
+fn build_bot_nsh_theme_overrides_json<T>(
+    appearance: &BotSpaceAppearance,
+    cx: &Context<T>,
+) -> String {
+    let t = cx.theme();
+    let is_dark = t.is_dark();
+    let colors = NshThemeOverrideColors {
+        background: hsla_to_css_hex(t.background),
+        foreground: hsla_to_css_hex(t.foreground),
+        card: hsla_to_css_hex(crate::theme::semantic_color("card", is_dark)),
+        card_foreground: hsla_to_css_hex(t.foreground),
+        popover: hsla_to_css_hex(t.popover),
+        popover_foreground: hsla_to_css_hex(t.popover_foreground),
+        primary: hsla_to_css_hex(t.primary),
+        primary_foreground: hsla_to_css_hex(t.primary_foreground),
+        secondary: hsla_to_css_hex(t.secondary),
+        secondary_foreground: hsla_to_css_hex(t.secondary_foreground),
+        muted: hsla_to_css_hex(t.muted),
+        muted_foreground: hsla_to_css_hex(t.muted_foreground),
+        accent: hsla_to_css_hex(t.accent),
+        accent_foreground: hsla_to_css_hex(t.accent_foreground),
+        destructive: hsla_to_css_hex(t.danger),
+        destructive_foreground: hsla_to_css_hex(t.danger_foreground),
+        border: hsla_to_css_hex(t.border),
+        input: hsla_to_css_hex(t.input),
+        ring: hsla_to_css_hex(t.ring),
+    };
+    format_bot_nsh_theme_overrides_json(appearance, &colors)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_colors() -> NshThemeOverrideColors {
+        NshThemeOverrideColors {
+            background: "#121214".to_string(),
+            foreground: "#f4f4f6".to_string(),
+            card: "#1a1a1d".to_string(),
+            card_foreground: "#f4f4f6".to_string(),
+            popover: "#1d1d21".to_string(),
+            popover_foreground: "#f4f4f6".to_string(),
+            primary: "#3b82f6".to_string(),
+            primary_foreground: "#ffffff".to_string(),
+            secondary: "#26262b".to_string(),
+            secondary_foreground: "#e4e4e7".to_string(),
+            muted: "#222227".to_string(),
+            muted_foreground: "#a1a1aa".to_string(),
+            accent: "#2a2a30".to_string(),
+            accent_foreground: "#f4f4f6".to_string(),
+            destructive: "#ef4444".to_string(),
+            destructive_foreground: "#ffffff".to_string(),
+            border: "#32323a".to_string(),
+            input: "#26262b".to_string(),
+            ring: "#60a5fa".to_string(),
+        }
+    }
+
+    #[test]
+    fn bot_locale_maps_all_locales_to_nsh_locale() {
+        for locale in BotSpaceLocale::ALL {
+            assert!(
+                bot_locale_to_nsh_locale(locale).is_some(),
+                "expected nsh locale for {locale:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_nsh_interface_font_filters_platform_sentinels() {
+        assert_eq!(resolve_nsh_interface_font_family(""), None);
+        assert_eq!(resolve_nsh_interface_font_family(".SystemUIFont"), None);
+        assert_eq!(resolve_nsh_interface_font_family("platform_default"), None);
+        assert_eq!(resolve_nsh_interface_font_family("system-ui"), None);
+        assert_eq!(
+            resolve_nsh_interface_font_family("\"Inter\""),
+            Some("Inter".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_nsh_code_font_falls_back_to_default_mono() {
+        let fallback = resolve_nsh_code_font_family("platform_monospace");
+        assert!(fallback.is_some());
+        assert_eq!(
+            resolve_nsh_code_font_family("JetBrains Mono"),
+            Some("JetBrains Mono".to_string())
+        );
+    }
+
+    #[test]
+    fn theme_overrides_json_parses_with_nsh_base_and_preserves_fonts() {
+        let appearance = BotSpaceAppearance {
+            interface_font_family: Some("Inter".to_string()),
+            code_font_family: Some("JetBrains Mono".to_string()),
+            ..BotSpaceAppearance::default()
+        };
+        let json = format_bot_nsh_theme_overrides_json(&appearance, &sample_colors());
+        let parsed = nsh_base::theme_overrides(&json).expect("valid nsh theme overrides JSON");
+        assert_eq!(parsed.font("font-sans").map(AsRef::as_ref), Some("Inter"));
+        assert_eq!(
+            parsed.font("font-mono").map(AsRef::as_ref),
+            Some("JetBrains Mono")
+        );
+        assert!(parsed.color("background").is_some());
+        assert!(!parsed.is_empty());
+
+        let system_default = BotSpaceAppearance {
+            interface_font_family: None,
+            code_font_family: Some("JetBrains Mono".to_string()),
+            ..BotSpaceAppearance::default()
+        };
+        let default_json = format_bot_nsh_theme_overrides_json(&system_default, &sample_colors());
+        let default_parsed =
+            nsh_base::theme_overrides(&default_json).expect("valid default nsh overrides JSON");
+        assert_eq!(default_parsed.font("font-sans"), None);
+        assert_eq!(
+            default_parsed.font("font-mono").map(AsRef::as_ref),
+            Some("JetBrains Mono")
+        );
+    }
 }

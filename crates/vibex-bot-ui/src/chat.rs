@@ -22,7 +22,9 @@ use crate::{
         AvatarLiveClock, bot_avatar_circle, bot_avatar_live_passive,
         bot_avatar_live_passive_motion, bot_group_avatar,
     },
-    bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot},
+    bridge::{
+        BotSpaceAppearance, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
+    },
     controls::{badge_pill, format_time_hm, gradient_button, icon_btn, pill_button},
     icons,
     runtime_picker::{
@@ -35,6 +37,27 @@ use crate::{
         with_alpha,
     },
 };
+
+fn content_max_w_length(appearance: &BotSpaceAppearance) -> Length {
+    match appearance.resolved_content_max_width() {
+        Some(w) => Length::from(px(w)),
+        None => Length::from(relative(1.0)),
+    }
+}
+
+fn bot_bubble_max_w_length(appearance: &BotSpaceAppearance) -> Length {
+    match appearance.bot_bubble_max_width() {
+        Some(w) => Length::from(px(w)),
+        None => Length::from(percentage(0.86)),
+    }
+}
+
+fn user_bubble_max_w_length(appearance: &BotSpaceAppearance) -> Length {
+    match appearance.user_bubble_max_width() {
+        Some(w) => Length::from(px(w)),
+        None => Length::from(percentage(0.76)),
+    }
+}
 
 /// User override for Bot chat composer density (mirrors desktop session Slim/Full modes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -135,6 +158,7 @@ fn render_quote_preview_bar(
     quote: (String, String),
     accent: Hsla,
     soft_tint: Hsla,
+    max_w: Length,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
     on_dismiss: impl Fn() + 'static,
@@ -148,7 +172,7 @@ fn render_quote_preview_bar(
     );
     view()
         .w_full()
-        .max_w(px(760.0))
+        .max_w(max_w)
         .mb(px(6.0))
         .px(px(12.0))
         .py(px(7.0))
@@ -922,7 +946,7 @@ fn typing_dot_wave(time_secs: f32, index: usize, reduced: bool) -> (f32, f32) {
 
 fn render_typing_dots_canvas(dot_color: Hsla, avatar_clock: AvatarLiveClock) -> impl IntoElement {
     canvas(move || {
-        let reduced = reduce_motion();
+        let reduced = crate::effective_reduce_motion();
         let t = avatar_clock.time_secs();
         let mut p = Painter::new();
         for i in 0..3 {
@@ -970,6 +994,7 @@ fn render_optimistic_user_row(
     top_gap: Points,
     same_as_prev: bool,
     same_as_next: bool,
+    user_max_w: Length,
     theme: SpaceTheme,
 ) -> impl IntoElement {
     let mut bubble = view()
@@ -1001,7 +1026,7 @@ fn render_optimistic_user_row(
         .relative()
         .flex_shrink(1.0)
         .min_w(px(0.0))
-        .max_w(px(530.0))
+        .max_w(user_max_w)
         .child(bubble);
 
     view()
@@ -1689,7 +1714,14 @@ pub fn render_direct_chat_stage(
                 is_working,
                 snap.action_error.as_deref(),
             );
-            let user_reactions = collect_user_message_reactions(&snap.direct_timeline);
+            let content_max_w = content_max_w_length(&snap.appearance);
+            let bot_max_w = bot_bubble_max_w_length(&snap.appearance);
+            let user_max_w = user_bubble_max_w_length(&snap.appearance);
+            let user_reactions = if snap.appearance.message_reactions_enabled {
+                collect_user_message_reactions(&snap.direct_timeline)
+            } else {
+                HashMap::new()
+            };
 
             let show_typing_early =
                 (is_working || effective_pending.awaiting_reply) && !has_active_streaming;
@@ -1701,7 +1733,7 @@ pub fn render_direct_chat_stage(
             let mut stream = view()
                 .w_full()
                 .min_w(px(0.0))
-                .max_w(px(760.0))
+                .max_w(content_max_w)
                 .px(px(24.0))
                 .pt(if is_initial_empty {
                     px(48.0)
@@ -1773,7 +1805,7 @@ pub fn render_direct_chat_stage(
                         let mut bubble = view()
                             .flex_shrink(1.0)
                             .min_w(px(0.0))
-                            .max_w(px(620.0))
+                            .max_w(bot_max_w)
                             .overflow_hidden()
                             .px(px(15.0))
                             .py(px(10.0))
@@ -1865,7 +1897,7 @@ pub fn render_direct_chat_stage(
                                     .relative()
                                     .flex_shrink(1.0)
                                     .min_w(px(0.0))
-                                    .max_w(px(530.0))
+                                    .max_w(user_max_w)
                                     .child(bubble);
 
                                 let has_reaction = reaction.is_some();
@@ -1944,7 +1976,7 @@ pub fn render_direct_chat_stage(
                                 let mut bubble = view()
                                     .flex_shrink(1.0)
                                     .min_w(px(0.0))
-                                    .max_w(px(620.0))
+                                    .max_w(bot_max_w)
                                     .overflow_hidden()
                                     .px(px(15.0))
                                     .py(px(10.0))
@@ -2108,6 +2140,7 @@ pub fn render_direct_chat_stage(
                     top_gap,
                     same_as_prev,
                     same_as_next,
+                    user_max_w,
                     theme,
                 ));
             }
@@ -2682,6 +2715,7 @@ pub fn render_direct_chat_stage(
                 return view().into_element();
             };
             let locale = snap.locale;
+            let content_max_w = content_max_w_length(&snap.appearance);
             let bot = &status.bot;
             let pal = bot_palette(bot.avatar.tile_color, theme.dark);
             let active_quote = reply_quote.get();
@@ -2702,7 +2736,7 @@ pub fn render_direct_chat_stage(
                 stack = stack.child(
                     view()
                         .w_full()
-                        .max_w(px(760.0))
+                        .max_w(content_max_w)
                         .mb(px(6.0))
                         .px(px(12.0))
                         .py(px(7.0))
@@ -2732,6 +2766,7 @@ pub fn render_direct_chat_stage(
                     q,
                     pal.accent,
                     pal.soft_tint,
+                    content_max_w,
                     locale,
                     theme,
                     move || reply_quote.set(None),
@@ -2775,6 +2810,25 @@ pub fn render_direct_chat_stage(
         let has_quote = reply_quote.with(|q| q.is_some());
         composer_text.with(|t| bot_composer_is_slim(t, has_quote, BotComposerDensityPref::Auto))
     });
+    let content_max_w_memo =
+        computed(move || snapshot.with(|s| content_max_w_length(&s.appearance)));
+    let command_enter_memo =
+        computed(move || snapshot.with(|s| s.appearance.command_enter_to_send));
+    let dispatch_mod_enter = dispatch_direct_send.clone();
+    on_key_with(
+        "mod+enter",
+        KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            over_focused: nsh_core::keymap::OverFocused::Always,
+            ..Default::default()
+        },
+        move |_| {
+            if composer_focused.get_untracked() && !is_sending_memo.get_untracked() {
+                let raw = composer_text.get_untracked();
+                dispatch_mod_enter(&raw, true);
+            }
+        },
+    );
     let dispatch_sub = dispatch_direct_send.clone();
     let dispatch_btn_top = dispatch_direct_send.clone();
     let dispatch_btn_bottom = dispatch_direct_send;
@@ -3041,7 +3095,7 @@ pub fn render_direct_chat_stage(
     let composer_pill = view()
         .w_full()
         .min_w(px(0.0))
-        .max_w(px(760.0))
+        .max_w(move || content_max_w_memo.get())
         .px(move || {
             if is_slim_memo.get() {
                 px(10.0)
@@ -3111,7 +3165,13 @@ pub fn render_direct_chat_stage(
                         .py(move || if is_slim_memo.get() { px(6.0) } else { px(3.0) })
                         .px(px(6.0))
                         .multiline(true)
-                        .submit_behavior(SubmitBehavior::Submit)
+                        .submit_behavior(move || {
+                            if command_enter_memo.get() {
+                                SubmitBehavior::Newline
+                            } else {
+                                SubmitBehavior::Submit
+                            }
+                        })
                         .value(move || composer_text.get())
                         .placeholder(move || {
                             let st = composer_style_memo.get();
@@ -3186,6 +3246,7 @@ pub fn render_direct_chat_stage(
                             return view().into_element();
                         };
                         let locale = snap.locale;
+                        let content_max_w = content_max_w_length(&snap.appearance);
                         let bot = &status.bot;
                         let rt_open = runtime_menu_open.get();
                         let menu_open = quick_menu_open.get();
@@ -3206,7 +3267,7 @@ pub fn render_direct_chat_stage(
 
                             return view()
                                 .w_full()
-                                .max_w(px(760.0))
+                                .max_w(content_max_w)
                                 .flex_row()
                                 .justify_end()
                                 .child(render_runtime_popover_card(
@@ -3270,7 +3331,7 @@ pub fn render_direct_chat_stage(
 
                             return view()
                                 .w_full()
-                                .max_w(px(760.0))
+                                .max_w(content_max_w)
                                 .flex_row()
                                 .justify_start()
                                 .child(
@@ -3756,10 +3817,14 @@ pub fn render_room_chat_stage(
                 snap.action_error.as_deref(),
             );
 
+            let content_max_w = content_max_w_length(&snap.appearance);
+            let bot_max_w = bot_bubble_max_w_length(&snap.appearance);
+            let user_max_w = user_bubble_max_w_length(&snap.appearance);
+
             let mut stream = view()
                 .w_full()
                 .min_w(px(0.0))
-                .max_w(px(760.0))
+                .max_w(content_max_w)
                 .px(px(24.0))
                 .pt(px(104.0))
                 .pb(px(18.0));
@@ -3807,6 +3872,8 @@ pub fn render_room_chat_stage(
                         same_as_prev,
                         same_as_next,
                         &status_by_id,
+                        bot_max_w,
+                        user_max_w,
                         locale,
                         theme,
                         bridge.clone(),
@@ -3841,6 +3908,7 @@ pub fn render_room_chat_stage(
                     top_gap,
                     same_as_prev,
                     same_as_next,
+                    user_max_w,
                     theme,
                 ));
             }
@@ -3911,7 +3979,7 @@ pub fn render_room_chat_stage(
                 let col = view()
                     .flex_shrink(1.0)
                     .min_w(px(0.0))
-                    .max_w(px(620.0))
+                    .max_w(bot_max_w)
                     .gap(px(3.0))
                     .child(sender_header)
                     .child(bubble);
@@ -3983,12 +4051,13 @@ pub fn render_room_chat_stage(
                 return view().into_element();
             };
             let locale = snap.locale;
+            let content_max_w = content_max_w_length(&snap.appearance);
             let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
                 snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
 
             let mut mention_strip = view()
                 .w_full()
-                .max_w(px(760.0))
+                .max_w(content_max_w)
                 .pb(px(6.0))
                 .flex_row()
                 .flex_wrap()
@@ -4080,6 +4149,7 @@ pub fn render_room_chat_stage(
                     q,
                     theme.primary,
                     theme.surface_subtle,
+                    content_max_w,
                     locale,
                     theme,
                     move || reply_quote.set(None),
@@ -4101,6 +4171,25 @@ pub fn render_room_chat_stage(
         composer_text
             .with(|text| bot_composer_is_slim(text, has_quote, BotComposerDensityPref::Auto))
     });
+    let content_max_w_memo =
+        computed(move || snapshot.with(|s| content_max_w_length(&s.appearance)));
+    let command_enter_memo =
+        computed(move || snapshot.with(|s| s.appearance.command_enter_to_send));
+    let dispatch_mod_enter = dispatch_room_send.clone();
+    on_key_with(
+        "mod+enter",
+        KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            over_focused: nsh_core::keymap::OverFocused::Always,
+            ..Default::default()
+        },
+        move |_| {
+            if composer_focused.get_untracked() && !is_sending_memo.get_untracked() {
+                let raw = composer_text.get_untracked();
+                dispatch_mod_enter(&raw);
+            }
+        },
+    );
     let dispatch_sub = dispatch_room_send.clone();
     let dispatch_btn_top = dispatch_room_send.clone();
     let dispatch_btn_bottom = dispatch_room_send;
@@ -4155,7 +4244,7 @@ pub fn render_room_chat_stage(
     let composer_pill = view()
         .w_full()
         .min_w(px(0.0))
-        .max_w(px(760.0))
+        .max_w(move || content_max_w_memo.get())
         .px(move || {
             if is_slim_memo.get() {
                 px(10.0)
@@ -4223,7 +4312,13 @@ pub fn render_room_chat_stage(
                         .py(move || if is_slim_memo.get() { px(6.0) } else { px(3.0) })
                         .px(px(6.0))
                         .multiline(true)
-                        .submit_behavior(SubmitBehavior::Submit)
+                        .submit_behavior(move || {
+                            if command_enter_memo.get() {
+                                SubmitBehavior::Newline
+                            } else {
+                                SubmitBehavior::Submit
+                            }
+                        })
                         .value(move || composer_text.get())
                         .placeholder(move || {
                             locale_memo
@@ -4295,6 +4390,8 @@ fn render_room_message_row(
     same_as_prev: bool,
     same_as_next: bool,
     status_by_id: &HashMap<&BotId, &BotStatusSnapshot>,
+    bot_max_w: Length,
+    user_max_w: Length,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
@@ -4306,7 +4403,7 @@ fn render_room_message_row(
             let mut bubble = view()
                 .flex_shrink(1.0)
                 .min_w(px(0.0))
-                .max_w(px(530.0))
+                .max_w(user_max_w)
                 .overflow_hidden()
                 .px(px(14.0))
                 .py(px(9.5))
@@ -4428,7 +4525,7 @@ fn render_room_message_row(
             let mut col = view()
                 .flex_shrink(1.0)
                 .min_w(px(0.0))
-                .max_w(px(620.0))
+                .max_w(bot_max_w)
                 .gap(px(3.0));
             if !same_as_prev {
                 col = col.child(

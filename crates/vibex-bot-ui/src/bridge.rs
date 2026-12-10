@@ -330,6 +330,116 @@ pub struct BotCreatingSnapshot {
     pub avatar: BotAvatar,
 }
 
+/// User appearance, typography, layout, and interaction preferences mirrored
+/// from Vibex Desktop settings into the embedded NSH Bot Space views.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BotSpaceAppearance {
+    /// Interface font family (`None` uses the platform system UI font).
+    pub interface_font_family: Option<String>,
+    /// Base interface font size in px before window scaling (Vibex default: 14).
+    pub interface_font_size_px: u16,
+    /// Base interface font weight (`100..=900`, Vibex default: `400`).
+    pub interface_font_weight: u16,
+    /// Code/monospace font family (`None` uses the platform default monospace font).
+    pub code_font_family: Option<String>,
+    /// Base code font size in px before window scaling (Vibex default: 13).
+    pub code_font_size_px: u16,
+    /// Code font weight (`100..=900`, Vibex default: `400`).
+    pub code_font_weight: u16,
+    /// Global UI zoom percentage (`50..=200`, Vibex default: `100`).
+    pub window_scale_percent: u16,
+    /// Whether reduced motion is enabled in Vibex Appearance settings.
+    pub reduced_motion: bool,
+    /// Whether high contrast theme mode is enabled.
+    pub high_contrast: bool,
+    /// Maximum chat stream/composer width in px (`None` means Full width).
+    pub content_max_width_px: Option<f32>,
+    /// Whether `Cmd/Ctrl+Enter` sends messages (`Enter` inserts a newline).
+    pub command_enter_to_send: bool,
+    /// Whether Bot message reaction badges are displayed.
+    pub message_reactions_enabled: bool,
+}
+
+impl Default for BotSpaceAppearance {
+    fn default() -> Self {
+        Self {
+            interface_font_family: None,
+            interface_font_size_px: 14,
+            interface_font_weight: 400,
+            code_font_family: None,
+            code_font_size_px: 13,
+            code_font_weight: 400,
+            window_scale_percent: 100,
+            reduced_motion: false,
+            high_contrast: false,
+            content_max_width_px: Some(760.0),
+            command_enter_to_send: false,
+            message_reactions_enabled: true,
+        }
+    }
+}
+
+impl BotSpaceAppearance {
+    /// Combined NSH `font_scale` multiplier matching Vibex Desktop's scaled
+    /// interface font size (`interface_font_size_px / 14.0 * window_scale`).
+    pub fn ui_font_scale(&self) -> f32 {
+        let base_size = f32::from(self.interface_font_size_px.clamp(8, 32));
+        let zoom = f32::from(self.window_scale_percent.clamp(50, 200)) / 100.0;
+        ((base_size / 14.0) * zoom).clamp(0.5, 3.0)
+    }
+
+    /// Unscaled NSH point size for code surfaces (fenced code blocks, Markdown
+    /// doc editor, workspace file preview) so that once NSH multiplies by
+    /// [`Self::ui_font_scale`], the final rendered size equals
+    /// `code_font_size_px * window_scale_percent / 100.0`.
+    pub fn code_font_base_px(&self) -> f32 {
+        let zoom = f32::from(self.window_scale_percent.clamp(50, 200)) / 100.0;
+        let target_px = f32::from(self.code_font_size_px.clamp(8, 32)) * zoom;
+        (target_px / self.ui_font_scale()).clamp(6.0, 48.0)
+    }
+
+    /// Unscaled NSH point size for inline Markdown `code` spans.
+    pub fn markdown_inline_code_px(&self) -> f32 {
+        (self.code_font_base_px() * 0.94).clamp(6.0, 46.0)
+    }
+
+    /// Resolved monospace font family name, falling back to `"monospace"`.
+    pub fn code_font_family_or_default(&self) -> &str {
+        self.code_font_family
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("monospace")
+    }
+
+    /// Clamped interface font weight (`100..=900`).
+    pub fn clamped_interface_font_weight(&self) -> u16 {
+        self.interface_font_weight.clamp(100, 900)
+    }
+
+    /// Clamped code font weight (`100..=900`).
+    pub fn clamped_code_font_weight(&self) -> u16 {
+        self.code_font_weight.clamp(100, 900)
+    }
+
+    /// Resolved maximum chat stream / composer width (`None` = Full width).
+    pub fn resolved_content_max_width(&self) -> Option<f32> {
+        self.content_max_width_px.map(|w| w.max(360.0))
+    }
+
+    /// Resolved maximum Bot reply bubble width in px (`None` = Full width).
+    pub fn bot_bubble_max_width(&self) -> Option<f32> {
+        self.resolved_content_max_width()
+            .map(|w| (w - 140.0).max(280.0))
+    }
+
+    /// Resolved maximum User message bubble width in px (`None` = Full width).
+    pub fn user_bubble_max_width(&self) -> Option<f32> {
+        self.resolved_content_max_width()
+            .map(|w| (w - 230.0).max(240.0))
+    }
+}
+
 /// Immutable state snapshot pushed from GPUI (`VibexWorkbench`) to NSH Bot roots.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BotSpaceSnapshot {
@@ -337,6 +447,7 @@ pub struct BotSpaceSnapshot {
     pub locale: BotSpaceLocale,
     pub dark_mode: bool,
     pub theme_palette: Option<BotSpaceThemePalette>,
+    pub appearance: BotSpaceAppearance,
     pub host_label: String,
     pub host_offline: bool,
     pub all_paused: bool,
@@ -673,17 +784,20 @@ pub struct BotSpaceBridge {
     snapshot_subs: Mutex<Vec<UnboundedSender<BotSpaceSnapshot>>>,
     command_tx: UnboundedSender<BotSpaceCommand>,
     animations_paused: AtomicBool,
+    reduced_motion: AtomicBool,
 }
 
 impl BotSpaceBridge {
     /// Creates a new bridge and returns `(bridge_for_nsh, command_rx_for_gpui)`.
     pub fn new(initial: BotSpaceSnapshot) -> (Arc<Self>, UnboundedReceiver<BotSpaceCommand>) {
+        let initial_reduced_motion = initial.appearance.reduced_motion;
         let (command_tx, command_rx) = mpsc::unbounded();
         let bridge = Arc::new(Self {
             latest: Mutex::new(initial),
             snapshot_subs: Mutex::new(Vec::new()),
             command_tx,
             animations_paused: AtomicBool::new(false),
+            reduced_motion: AtomicBool::new(initial_reduced_motion),
         });
         (bridge, command_rx)
     }
@@ -699,8 +813,20 @@ impl BotSpaceBridge {
         self.animations_paused.load(Ordering::Relaxed)
     }
 
+    /// Signals whether the user enabled Reduced Motion in Vibex Appearance settings.
+    pub fn set_reduced_motion(&self, reduced: bool) {
+        self.reduced_motion.store(reduced, Ordering::Relaxed);
+    }
+
+    /// Returns whether Vibex Reduced Motion is currently enabled.
+    pub fn reduced_motion(&self) -> bool {
+        self.reduced_motion.load(Ordering::Relaxed)
+    }
+
     /// Called by the GPUI host whenever Bot Space state changes.
     pub fn push_snapshot(&self, snapshot: BotSpaceSnapshot) {
+        self.reduced_motion
+            .store(snapshot.appearance.reduced_motion, Ordering::Relaxed);
         if let Ok(mut guard) = self.latest.lock() {
             *guard = snapshot.clone();
         }
@@ -726,5 +852,78 @@ impl BotSpaceBridge {
     /// Called by NSH components to send a command back to the GPUI host.
     pub fn send(&self, cmd: BotSpaceCommand) {
         let _ = self.command_tx.unbounded_send(cmd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appearance_scales_interface_and_code_fonts_without_double_scaling() {
+        let def = BotSpaceAppearance::default();
+        assert!((def.ui_font_scale() - 1.0).abs() < 1e-4);
+        assert!((def.code_font_base_px() - 13.0).abs() < 1e-4);
+        assert!((def.code_font_base_px() * def.ui_font_scale() - 13.0).abs() < 1e-4);
+
+        // Changing interface font size scales UI text without altering rendered code font size.
+        let bigger_ui = BotSpaceAppearance {
+            interface_font_size_px: 18,
+            code_font_size_px: 13,
+            window_scale_percent: 100,
+            ..Default::default()
+        };
+        assert!((bigger_ui.ui_font_scale() - (18.0 / 14.0)).abs() < 1e-4);
+        assert!((bigger_ui.code_font_base_px() * bigger_ui.ui_font_scale() - 13.0).abs() < 1e-3);
+
+        // Window zoom scales both interface and code font sizes linearly.
+        let zoomed = BotSpaceAppearance {
+            interface_font_size_px: 16,
+            code_font_size_px: 15,
+            window_scale_percent: 125,
+            ..Default::default()
+        };
+        assert!((zoomed.ui_font_scale() - ((16.0 / 14.0) * 1.25)).abs() < 1e-4);
+        assert!((zoomed.code_font_base_px() * zoomed.ui_font_scale() - (15.0 * 1.25)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn appearance_content_and_bubble_widths_adapt_to_width_mode() {
+        let def = BotSpaceAppearance::default();
+        assert_eq!(def.resolved_content_max_width(), Some(760.0));
+        assert_eq!(def.bot_bubble_max_width(), Some(620.0));
+        assert_eq!(def.user_bubble_max_width(), Some(530.0));
+
+        let standard = BotSpaceAppearance {
+            content_max_width_px: Some(1024.0),
+            ..Default::default()
+        };
+        assert_eq!(standard.resolved_content_max_width(), Some(1024.0));
+        assert_eq!(standard.bot_bubble_max_width(), Some(884.0));
+        assert_eq!(standard.user_bubble_max_width(), Some(794.0));
+
+        let full = BotSpaceAppearance {
+            content_max_width_px: None,
+            ..Default::default()
+        };
+        assert_eq!(full.resolved_content_max_width(), None);
+        assert_eq!(full.bot_bubble_max_width(), None);
+        assert_eq!(full.user_bubble_max_width(), None);
+    }
+
+    #[test]
+    fn bridge_syncs_reduced_motion_from_snapshot_and_setter() {
+        let mut initial = BotSpaceSnapshot::default();
+        initial.appearance.reduced_motion = true;
+        let (bridge, _rx) = BotSpaceBridge::new(initial);
+        assert!(bridge.reduced_motion());
+
+        let mut next = BotSpaceSnapshot::default();
+        next.appearance.reduced_motion = false;
+        bridge.push_snapshot(next);
+        assert!(!bridge.reduced_motion());
+
+        bridge.set_reduced_motion(true);
+        assert!(bridge.reduced_motion());
     }
 }

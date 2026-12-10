@@ -26,8 +26,8 @@ use vibex_core::BotId;
 pub use crate::bridge::{
     BotBrandIcon, BotCreatingSnapshot, BotDocEditorSnapshot, BotDocTarget, BotFavoriteRuntimeModel,
     BotFilePreviewSnapshot, BotIdleCandidate, BotProjectChoice, BotRoomStreamingReply,
-    BotRoutinePreset, BotSidebarGroup, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale,
-    BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget, BotWorkspaceChoice,
+    BotRoutinePreset, BotSidebarGroup, BotSpaceAppearance, BotSpaceBridge, BotSpaceCommand,
+    BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget, BotWorkspaceChoice,
     BotWorkspaceFileItem, ThemeRgba,
 };
 
@@ -44,6 +44,13 @@ use crate::{
     },
     theme::{SpaceTheme, with_alpha},
 };
+
+/// Returns whether animations should be reduced, combining the host OS
+/// preference with Vibex's in-app `appearance.reduced_motion` setting.
+pub(crate) fn effective_reduce_motion() -> bool {
+    reduce_motion()
+        || engine_context::<Arc<BotSpaceBridge>>().is_some_and(|bridge| bridge.reduced_motion())
+}
 
 fn use_bridge_snapshot() -> (Arc<BotSpaceBridge>, Signal<BotSpaceSnapshot>) {
     let bridge: Arc<BotSpaceBridge> = engine_context::<Arc<BotSpaceBridge>>()
@@ -76,17 +83,23 @@ pub fn BotSidebarRoot() -> impl IntoElement {
     let avatar_clock = avatar::use_avatar_clock();
     let bridge_render = bridge.clone();
 
-    view().size_full().child(dynamic(move || {
-        let snap = snapshot.get();
-        let theme = SpaceTheme::from_snapshot(&snap);
-        sidebar::render_sidebar(
-            &snap,
-            theme,
-            bridge_render.clone(),
-            sidebar_signals,
-            avatar_clock,
-        )
-    }))
+    view()
+        .size_full()
+        .style_with(move |s| {
+            let weight = snapshot.with(|snap| snap.appearance.clamped_interface_font_weight());
+            s.font_weight(FontWeight(weight))
+        })
+        .child(dynamic(move || {
+            let snap = snapshot.get();
+            let theme = SpaceTheme::from_snapshot(&snap);
+            sidebar::render_sidebar(
+                &snap,
+                theme,
+                bridge_render.clone(),
+                sidebar_signals,
+                avatar_clock,
+            )
+        }))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -138,6 +151,44 @@ fn resolve_main_stage_key(snap: &BotSpaceSnapshot) -> MainStageKey {
 #[component]
 pub fn BotMainRoot() -> impl IntoElement {
     let (bridge, snapshot) = use_bridge_snapshot();
+
+    // Propagate user code typography (family, size, weight) into all Markdown
+    // inline code spans and fenced code blocks rendered by `nsh_base::text_view`.
+    provide_context(
+        nsh_base::TextViewParts::new()
+            .part(nsh_base::TextViewPart::Code, move |s| {
+                let app = snapshot.with(|snap| snap.appearance.clone());
+                let mut s = s
+                    .text_size(px(app.markdown_inline_code_px()))
+                    .font_weight(FontWeight(app.clamped_code_font_weight()));
+                if let Some(family) = app
+                    .code_font_family
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|f| !f.is_empty())
+                {
+                    s = s.font_family(SharedString::from(family.to_string()));
+                }
+                s
+            })
+            .part(nsh_base::TextViewPart::CodeBlockCode, move |s| {
+                let app = snapshot.with(|snap| snap.appearance.clone());
+                let code_px = app.code_font_base_px();
+                let mut s = s
+                    .text_size(px(code_px))
+                    .line_height(px(code_px * 1.5))
+                    .font_weight(FontWeight(app.clamped_code_font_weight()));
+                if let Some(family) = app
+                    .code_font_family
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|f| !f.is_empty())
+                {
+                    s = s.font_family(SharedString::from(family.to_string()));
+                }
+                s
+            }),
+    );
 
     let composer_text = signal(String::new());
     let reply_quote = signal(Option::<(String, String)>::None);
@@ -405,8 +456,15 @@ pub fn BotMainRoot() -> impl IntoElement {
                     let snap = snapshot.get();
                     let theme = SpaceTheme::from_snapshot(&snap);
                     if let Some(doc) = &snap.doc_editor {
-                        render_doc_editor(doc, snap.locale, theme, b.clone(), doc_signals)
-                            .into_element()
+                        render_doc_editor(
+                            doc,
+                            snap.locale,
+                            theme,
+                            &snap.appearance,
+                            b.clone(),
+                            doc_signals,
+                        )
+                        .into_element()
                     } else {
                         render_create_bot_studio(
                             &snap,
@@ -440,6 +498,10 @@ pub fn BotMainRoot() -> impl IntoElement {
     view()
         .size_full()
         .relative()
+        .style_with(move |s| {
+            let weight = snapshot.with(|snap| snap.appearance.clamped_interface_font_weight());
+            s.font_weight(FontWeight(weight))
+        })
         .child(workspace_row)
         // Floating Agent & Model popover triggered from the Right Inspector
         .child(when(
@@ -579,8 +641,14 @@ pub fn BotMainRoot() -> impl IntoElement {
                     let snap = snapshot.get();
                     let theme = SpaceTheme::from_snapshot(&snap);
                     if let Some(preview) = &snap.file_preview {
-                        render_file_preview_modal(preview, snap.locale, theme, b_prev.clone())
-                            .into_element()
+                        render_file_preview_modal(
+                            preview,
+                            snap.locale,
+                            theme,
+                            &snap.appearance,
+                            b_prev.clone(),
+                        )
+                        .into_element()
                     } else {
                         view().into_element()
                     }
