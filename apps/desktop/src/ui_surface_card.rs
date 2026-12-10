@@ -1322,19 +1322,24 @@ impl VibexWorkbench {
 
         let header = h_flex()
             .w_full()
+            .min_w_0()
             .items_center()
             .justify_between()
             .gap_2()
             .child(
                 v_flex()
                     .min_w_0()
+                    .flex_1()
                     .gap(px(2.0))
                     .child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
                             .items_center()
                             .gap_2()
                             .child(
                                 div()
+                                    .flex_none()
                                     .px(px(6.0))
                                     .py(px(1.0))
                                     .rounded(px(4.0))
@@ -1346,6 +1351,8 @@ impl VibexWorkbench {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_sm()
                                     .font_semibold()
                                     .text_color(cx.theme().foreground)
@@ -1354,6 +1361,7 @@ impl VibexWorkbench {
                             .when(surface.revision > 1, |this| {
                                 this.child(
                                     div()
+                                        .flex_none()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
                                         .child(format!("v{}", surface.revision)),
@@ -1363,6 +1371,9 @@ impl VibexWorkbench {
                     .when_some(surface.subtitle.clone(), |this, subtitle| {
                         this.child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(subtitle),
@@ -1518,6 +1529,8 @@ impl VibexWorkbench {
 
         let footer = h_flex()
             .w_full()
+            .min_w_0()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap_2()
@@ -1526,6 +1539,9 @@ impl VibexWorkbench {
             .border_color(cx.theme().border.opacity(0.6))
             .child(
                 div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(if is_mcp_app {
@@ -1544,6 +1560,7 @@ impl VibexWorkbench {
             )
             .child(
                 h_flex()
+                    .flex_none()
                     .items_center()
                     .gap_1()
                     .child(
@@ -1584,6 +1601,7 @@ impl VibexWorkbench {
             .id(row.id.clone())
             .w_full()
             .min_w_0()
+            .overflow_hidden()
             .rounded_lg()
             .border_1()
             .border_color(cx.theme().border)
@@ -1600,6 +1618,8 @@ impl VibexWorkbench {
                         div()
                             .w_full()
                             .min_w_0()
+                            .whitespace_normal()
+                            .overflow_hidden()
                             .text_xs()
                             .line_height(relative(1.45))
                             .text_color(cx.theme().muted_foreground)
@@ -1838,6 +1858,8 @@ impl VibexWorkbench {
             div()
                 .w_full()
                 .min_w_0()
+                .whitespace_normal()
+                .overflow_hidden()
                 .rounded_md()
                 .border_1()
                 .border_color(cx.theme().border)
@@ -1861,6 +1883,8 @@ impl VibexWorkbench {
             div()
                 .w_full()
                 .min_w_0()
+                .whitespace_normal()
+                .overflow_hidden()
                 .text_sm()
                 .line_height(relative(1.5))
                 .text_color(cx.theme().foreground)
@@ -1883,6 +1907,8 @@ impl VibexWorkbench {
         let footer = is_waiting.then(|| {
             h_flex()
                 .w_full()
+                .min_w_0()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap_2()
@@ -1891,6 +1917,9 @@ impl VibexWorkbench {
                 .border_color(cx.theme().border.opacity(0.6))
                 .child(
                     div()
+                        .min_w_0()
+                        .flex_1()
+                        .whitespace_normal()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(if surface.interaction == UiInteractionMode::Blocking {
@@ -1905,6 +1934,7 @@ impl VibexWorkbench {
                 )
                 .child(
                     h_flex()
+                        .flex_none()
                         .items_center()
                         .gap_2()
                         .child(
@@ -1947,6 +1977,7 @@ impl VibexWorkbench {
             .id(row.id.clone())
             .w_full()
             .min_w_0()
+            .overflow_hidden()
             .gap_3()
             .rounded_lg()
             .border_1()
@@ -1959,6 +1990,8 @@ impl VibexWorkbench {
                     div()
                         .w_full()
                         .min_w_0()
+                        .whitespace_normal()
+                        .overflow_hidden()
                         .text_xs()
                         .line_height(relative(1.45))
                         .text_color(cx.theme().muted_foreground)
@@ -1970,6 +2003,9 @@ impl VibexWorkbench {
                 this.child(
                     div()
                         .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .overflow_hidden()
                         .rounded_md()
                         .border_1()
                         .border_color(cx.theme().danger.opacity(0.45))
@@ -2009,6 +2045,7 @@ impl VibexWorkbench {
             .id(row.id.clone())
             .w_full()
             .min_w_0()
+            .overflow_hidden()
             .items_center()
             .gap_2()
             .rounded_md()
@@ -2123,16 +2160,19 @@ impl VibexWorkbench {
                 gap,
                 children,
             } => {
-                let cols = usize::from((*columns).clamp(1, 4));
+                let seen_width = f32::from(self.timeline_list_seen_width);
+                let available_width = (seen_width > 0.0).then(|| (seen_width - 64.0).max(0.0));
+                let cols = effective_grid_columns(*columns, available_width);
                 let spacing = ui_gap_px(*gap);
                 let mut rows = Vec::new();
                 for chunk in children.chunks(cols) {
                     let row_items: Vec<AnyElement> = chunk
                         .iter()
                         .map(|child| {
-                            div()
+                            v_flex()
                                 .min_w_0()
                                 .flex_1()
+                                .overflow_hidden()
                                 .child(self.render_ui_node(
                                     surface,
                                     child,
@@ -2175,6 +2215,7 @@ impl VibexWorkbench {
                 v_flex()
                     .w_full()
                     .min_w_0()
+                    .overflow_hidden()
                     .gap_2()
                     .rounded_md()
                     .border_1()
@@ -2183,9 +2224,14 @@ impl VibexWorkbench {
                     .p_2p5()
                     .child(
                         v_flex()
+                            .w_full()
+                            .min_w_0()
                             .gap_0p5()
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .whitespace_normal()
                                     .text_sm()
                                     .font_semibold()
                                     .text_color(cx.theme().foreground)
@@ -2194,6 +2240,9 @@ impl VibexWorkbench {
                             .when_some(subtitle.clone(), |this, sub| {
                                 this.child(
                                     div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .whitespace_normal()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
                                         .child(sub),
@@ -2218,6 +2267,8 @@ impl VibexWorkbench {
                 let mut el = div()
                     .w_full()
                     .min_w_0()
+                    .whitespace_normal()
+                    .overflow_hidden()
                     .text_sm()
                     .line_height(relative(1.5))
                     .text_color(color);
@@ -2242,49 +2293,16 @@ impl VibexWorkbench {
                 tone,
             } => {
                 let tone_color = ui_tone_color(*tone, cx);
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(cx.theme().border.opacity(0.75))
-                    .bg(cx.theme().background.opacity(0.65))
-                    .px_3()
-                    .py_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(label.clone()),
-                    )
-                    .child(
-                        h_flex()
-                            .items_baseline()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_semibold()
-                                    .text_color(cx.theme().foreground)
-                                    .child(value.clone()),
-                            )
-                            .when_some(delta.clone(), |this, delta_text| {
-                                this.child(
-                                    div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(tone_color)
-                                        .child(delta_text),
-                                )
-                            }),
-                    )
+                render_metric_card(label, value, delta.as_deref(), tone_color, cx)
                     .into_any_element()
             }
             UiNodeKind::Badge { label, tone } => {
                 let tone_color = ui_tone_color(*tone, cx);
                 div()
                     .flex_none()
+                    .max_w_full()
+                    .min_w_0()
+                    .truncate()
                     .rounded_full()
                     .px_2()
                     .py(px(2.0))
@@ -2298,6 +2316,7 @@ impl VibexWorkbench {
             UiNodeKind::Kv { items } => v_flex()
                 .w_full()
                 .min_w_0()
+                .overflow_hidden()
                 .rounded_md()
                 .border_1()
                 .border_color(cx.theme().border.opacity(0.7))
@@ -2325,6 +2344,8 @@ impl VibexWorkbench {
                             div()
                                 .min_w_0()
                                 .max_w(relative(0.42))
+                                .whitespace_normal()
+                                .overflow_hidden()
                                 .text_xs()
                                 .line_height(relative(1.45))
                                 .text_color(cx.theme().muted_foreground)
@@ -2334,6 +2355,8 @@ impl VibexWorkbench {
                             div()
                                 .min_w_0()
                                 .flex_1()
+                                .whitespace_normal()
+                                .overflow_hidden()
                                 .when(!align_left, |this| this.text_right())
                                 .text_xs()
                                 .line_height(relative(1.45))
@@ -2370,6 +2393,7 @@ impl VibexWorkbench {
                             .children(columns.iter().enumerate().map(|(col_idx, col)| {
                                 let weight = col_weights.get(col_idx).copied().unwrap_or(1.0);
                                 flex_column_cell(weight)
+                                    .whitespace_normal()
                                     .overflow_hidden()
                                     .text_xs()
                                     .line_height(relative(1.4))
@@ -2432,6 +2456,7 @@ impl VibexWorkbench {
                                         let cell =
                                             row_cells.get(col_idx).cloned().unwrap_or_default();
                                         flex_column_cell(weight)
+                                            .whitespace_normal()
                                             .overflow_hidden()
                                             .text_xs()
                                             .line_height(relative(1.45))
@@ -2632,6 +2657,9 @@ impl VibexWorkbench {
                                                             })
                                                             .child(
                                                                 div()
+                                                                    .w_full()
+                                                                    .min_w_0()
+                                                                    .whitespace_normal()
                                                                     .text_xs()
                                                                     .font_semibold()
                                                                     .text_color(
@@ -2643,6 +2671,8 @@ impl VibexWorkbench {
                                                                 div()
                                                                     .w_full()
                                                                     .min_w_0()
+                                                                    .whitespace_normal()
+                                                                    .overflow_hidden()
                                                                     .text_xs()
                                                                     .line_height(relative(1.55))
                                                                     .text_color(
@@ -2663,6 +2693,7 @@ impl VibexWorkbench {
                 v_flex()
                     .w_full()
                     .min_w_0()
+                    .overflow_hidden()
                     .gap_1()
                     .rounded_md()
                     .border_1()
@@ -2674,6 +2705,9 @@ impl VibexWorkbench {
                     .when_some(title.clone(), |this, heading| {
                         this.child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(tone_color)
@@ -2684,6 +2718,8 @@ impl VibexWorkbench {
                         div()
                             .w_full()
                             .min_w_0()
+                            .whitespace_normal()
+                            .overflow_hidden()
                             .text_sm()
                             .line_height(relative(1.45))
                             .text_color(cx.theme().foreground)
@@ -2706,6 +2742,7 @@ impl VibexWorkbench {
                 Button::new(format!("ui-surface-file:{surface_id}:{}", node.id))
                     .xsmall()
                     .secondary()
+                    .max_w_full()
                     .icon(IconName::File)
                     .label(display)
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -2743,6 +2780,9 @@ impl VibexWorkbench {
                     .when_some(description.clone(), |this, desc| {
                         this.child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(desc),
@@ -2762,6 +2802,9 @@ impl VibexWorkbench {
                             }
                         } else {
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(recorded_value)
@@ -2770,6 +2813,9 @@ impl VibexWorkbench {
                     } else {
                         div()
                             .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .overflow_hidden()
                             .rounded_md()
                             .border_1()
                             .border_color(cx.theme().border.opacity(0.6))
@@ -2786,7 +2832,15 @@ impl VibexWorkbench {
                             .into_any_element()
                     })
                     .when_some(field_error, |this, err| {
-                        this.child(div().text_xs().text_color(cx.theme().danger).child(err))
+                        this.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .child(err),
+                        )
                     })
                     .into_any_element()
             }
@@ -2824,6 +2878,9 @@ impl VibexWorkbench {
                     .when_some(description.clone(), |this, desc| {
                         this.child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(desc),
@@ -2839,6 +2896,7 @@ impl VibexWorkbench {
                                 "ui-surface-select:{surface_id}:{state_key}:{idx}"
                             ))
                             .small()
+                            .max_w_full()
                             .disabled(!interactive || self.agent_action_pending)
                             .label(opt.label.clone());
                             let btn = if is_selected {
@@ -2854,7 +2912,15 @@ impl VibexWorkbench {
                         }),
                     ))
                     .when_some(field_error, |this, err| {
-                        this.child(div().text_xs().text_color(cx.theme().danger).child(err))
+                        this.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .child(err),
+                        )
                     })
                     .into_any_element()
             }
@@ -2897,6 +2963,9 @@ impl VibexWorkbench {
                     .when_some(description.clone(), |this, desc| {
                         this.child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(desc),
@@ -2912,6 +2981,7 @@ impl VibexWorkbench {
                                 "ui-surface-check:{surface_id}:{state_key}:{idx}"
                             ))
                             .small()
+                            .max_w_full()
                             .disabled(!interactive || self.agent_action_pending)
                             .label(opt.label.clone());
                             let btn = if is_checked {
@@ -2927,7 +2997,15 @@ impl VibexWorkbench {
                         }),
                     ))
                     .when_some(field_error, |this, err| {
-                        this.child(div().text_xs().text_color(cx.theme().danger).child(err))
+                        this.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .child(err),
+                        )
                     })
                     .into_any_element()
             }
@@ -2945,6 +3023,7 @@ impl VibexWorkbench {
                     node.id
                 ))
                 .small()
+                .max_w_full()
                 .label(label.clone())
                 .disabled(!interactive || self.agent_action_pending);
                 let btn = match kind {
@@ -2990,6 +3069,7 @@ impl VibexWorkbench {
                         let btn =
                             Button::new(format!("ui-surface-tab:{surface_id}:{}:{idx}", node.id))
                                 .xsmall()
+                                .max_w_full()
                                 .label(tab.label.clone());
                         let btn = if is_active {
                             btn.primary()
@@ -3059,6 +3139,7 @@ impl VibexWorkbench {
                 let mut container = v_flex()
                     .w_full()
                     .min_w_0()
+                    .overflow_hidden()
                     .gap_2()
                     .rounded_md()
                     .border_1()
@@ -3068,11 +3149,15 @@ impl VibexWorkbench {
                 container = container.child(
                     h_flex()
                         .w_full()
+                        .min_w_0()
                         .items_center()
                         .justify_between()
                         .gap_2()
                         .child(
                             div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(cx.theme().foreground)
@@ -3084,6 +3169,7 @@ impl VibexWorkbench {
                         )
                         .child(
                             div()
+                                .flex_none()
                                 .rounded_full()
                                 .px_1p5()
                                 .py(px(1.0))
@@ -3108,21 +3194,26 @@ impl VibexWorkbench {
                 }
 
                 if series.len() > 1 || matches!(kind, UiChartKind::Line | UiChartKind::Area) {
-                    container = container.child(h_flex().flex_wrap().gap_3().children(
-                        series.iter().map(|s| {
-                            let color = ui_chart_color(s.color_slot, cx);
-                            h_flex()
-                                .items_center()
-                                .gap_1()
-                                .child(div().size(px(8.0)).rounded_full().bg(color))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(s.name.clone()),
-                                )
-                        }),
-                    ));
+                    container =
+                        container.child(h_flex().w_full().min_w_0().flex_wrap().gap_3().children(
+                            series.iter().map(|s| {
+                                let color = ui_chart_color(s.color_slot, cx);
+                                h_flex()
+                                    .min_w_0()
+                                    .max_w_full()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(div().flex_none().size(px(8.0)).rounded_full().bg(color))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .whitespace_normal()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(s.name.clone()),
+                                    )
+                            }),
+                        ));
                 }
 
                 match kind {
@@ -3158,6 +3249,7 @@ impl VibexWorkbench {
                                         let pos_frac = if val.get() > 0.0 { frac } else { 0.0 };
                                         h_flex()
                                             .flex_1()
+                                            .min_w_0()
                                             .h(px(10.0))
                                             .rounded_sm()
                                             .bg(cx.theme().secondary.opacity(0.65))
@@ -3192,6 +3284,7 @@ impl VibexWorkbench {
                                     } else {
                                         div()
                                             .flex_1()
+                                            .min_w_0()
                                             .h(px(10.0))
                                             .rounded_sm()
                                             .bg(cx.theme().secondary.opacity(0.65))
@@ -3199,22 +3292,33 @@ impl VibexWorkbench {
                                             .child(div().w(relative(frac)).h_full().bg(color))
                                             .into_any_element()
                                     };
-                                    h_flex().w_full().items_center().gap_2().child(track).child(
-                                        div()
-                                            .flex_none()
-                                            .w(px(72.0))
-                                            .text_right()
-                                            .text_xs()
-                                            .font_family(cx.theme().mono_font_family.clone())
-                                            .text_color(cx.theme().foreground)
-                                            .child(format!("{val}{unit_suffix}")),
-                                    )
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(track)
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .w(px(72.0))
+                                                .truncate()
+                                                .text_right()
+                                                .text_xs()
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_color(cx.theme().foreground)
+                                                .child(format!("{val}{unit_suffix}")),
+                                        )
                                 });
                                 v_flex()
                                     .w_full()
+                                    .min_w_0()
                                     .gap_0p5()
                                     .child(
                                         div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .whitespace_normal()
                                             .text_xs()
                                             .text_color(cx.theme().muted_foreground)
                                             .child(lbl.clone()),
@@ -3297,7 +3401,10 @@ impl VibexWorkbench {
                             .child(
                                 h_flex()
                                     .w_full()
+                                    .min_w_0()
+                                    .flex_wrap()
                                     .justify_between()
+                                    .gap_2()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(format!(
@@ -3358,16 +3465,28 @@ impl VibexWorkbench {
                                 let color = ui_chart_color(((idx % 6) + 1) as u8, cx);
                                 h_flex()
                                     .w_full()
+                                    .min_w_0()
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
                                     .child(
                                         h_flex()
+                                            .min_w_0()
+                                            .flex_1()
                                             .items_center()
                                             .gap_1p5()
-                                            .child(div().size(px(8.0)).rounded_full().bg(color))
                                             .child(
                                                 div()
+                                                    .flex_none()
+                                                    .size(px(8.0))
+                                                    .rounded_full()
+                                                    .bg(color),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .whitespace_normal()
                                                     .text_xs()
                                                     .text_color(cx.theme().foreground)
                                                     .child(lbl.clone()),
@@ -3375,6 +3494,7 @@ impl VibexWorkbench {
                                     )
                                     .child(
                                         div()
+                                            .flex_none()
                                             .text_xs()
                                             .font_family(cx.theme().mono_font_family.clone())
                                             .text_color(cx.theme().muted_foreground)
@@ -3403,11 +3523,15 @@ impl VibexWorkbench {
                     .child(
                         h_flex()
                             .w_full()
+                            .min_w_0()
                             .items_center()
                             .justify_between()
                             .gap_2()
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .whitespace_normal()
                                     .text_xs()
                                     .font_medium()
                                     .text_color(cx.theme().foreground)
@@ -3415,6 +3539,7 @@ impl VibexWorkbench {
                             )
                             .child(
                                 div()
+                                    .flex_none()
                                     .text_xs()
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .text_color(cx.theme().muted_foreground)
@@ -3448,8 +3573,10 @@ impl VibexWorkbench {
                 if let Some(header) = header_text {
                     let mut bar = h_flex()
                         .w_full()
+                        .min_w_0()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .px_2p5()
                         .py_1()
                         .bg(cx.theme().secondary.opacity(0.75))
@@ -3457,6 +3584,9 @@ impl VibexWorkbench {
                         .border_color(cx.theme().border.opacity(0.6))
                         .child(
                             div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
                                 .text_xs()
                                 .font_family(cx.theme().mono_font_family.clone())
                                 .font_medium()
@@ -3489,6 +3619,8 @@ impl VibexWorkbench {
                     };
                     div()
                         .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
                         .px_2p5()
                         .py(px(1.0))
                         .bg(bg)
@@ -3546,11 +3678,19 @@ impl VibexWorkbench {
                     .child(
                         h_flex()
                             .w_full()
+                            .min_w_0()
                             .items_center()
                             .justify_between()
-                            .child(render_field_label(label, false, cx))
+                            .gap_2()
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(render_field_label(label, false, cx)),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
                                     .text_xs()
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .font_semibold()
@@ -3561,6 +3701,9 @@ impl VibexWorkbench {
                     .when_some(description.clone(), |this, desc| {
                         this.child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(desc),
@@ -3569,6 +3712,7 @@ impl VibexWorkbench {
                     .child(
                         h_flex()
                             .w_full()
+                            .min_w_0()
                             .items_center()
                             .gap_2()
                             .child(
@@ -3595,6 +3739,7 @@ impl VibexWorkbench {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .h(px(8.0))
                                     .rounded_full()
                                     .bg(cx.theme().secondary)
@@ -3624,33 +3769,42 @@ impl VibexWorkbench {
                             ),
                     )
                     .when(interactive, |this| {
-                        this.child(h_flex().w_full().justify_between().gap_1().children(
-                            presets.iter().enumerate().map(|(idx, ratio)| {
-                                let raw = min_v + (max_v - min_v) * ratio;
-                                let snapped = (min_v + ((raw - min_v) / step_v).round() * step_v)
-                                    .clamp(min_v, max_v);
-                                let lbl = UiNumber::new(snapped)
-                                    .map(|n| format!("{n}{suffix}"))
-                                    .unwrap_or_default();
-                                let sid = sid_preset.clone();
-                                let sk = sk_preset.clone();
-                                Button::new(format!(
-                                    "ui-surface-slider-tick:{surface_id}:{state_key}:{idx}"
-                                ))
-                                .xsmall()
-                                .ghost()
-                                .disabled(self.agent_action_pending)
-                                .label(lbl)
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        let form =
-                                            this.ui_surface_forms.entry(sid.clone()).or_default();
-                                        form.set_number(sk.clone(), snapped);
-                                        cx.notify();
-                                    },
-                                ))
-                            }),
-                        ))
+                        this.child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .flex_wrap()
+                                .justify_between()
+                                .gap_1()
+                                .children(presets.iter().enumerate().map(|(idx, ratio)| {
+                                    let raw = min_v + (max_v - min_v) * ratio;
+                                    let snapped = (min_v
+                                        + ((raw - min_v) / step_v).round() * step_v)
+                                        .clamp(min_v, max_v);
+                                    let lbl = UiNumber::new(snapped)
+                                        .map(|n| format!("{n}{suffix}"))
+                                        .unwrap_or_default();
+                                    let sid = sid_preset.clone();
+                                    let sk = sk_preset.clone();
+                                    Button::new(format!(
+                                        "ui-surface-slider-tick:{surface_id}:{state_key}:{idx}"
+                                    ))
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(self.agent_action_pending)
+                                    .label(lbl)
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            let form = this
+                                                .ui_surface_forms
+                                                .entry(sid.clone())
+                                                .or_default();
+                                            form.set_number(sk.clone(), snapped);
+                                            cx.notify();
+                                        },
+                                    ))
+                                })),
+                        )
                     })
                     .into_any_element()
             }
@@ -3687,6 +3841,7 @@ impl VibexWorkbench {
                 h_flex()
                     .w_full()
                     .min_w_0()
+                    .overflow_hidden()
                     .items_center()
                     .justify_between()
                     .gap_3()
@@ -3705,6 +3860,9 @@ impl VibexWorkbench {
                             .when_some(description.clone(), |this, desc| {
                                 this.child(
                                     div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .whitespace_normal()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
                                         .child(desc),
@@ -3767,6 +3925,9 @@ impl VibexWorkbench {
                     .when_some(description.clone(), |this, desc| {
                         this.child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(desc),
@@ -3775,6 +3936,7 @@ impl VibexWorkbench {
                     .child(if interactive {
                         h_flex()
                             .w_full()
+                            .min_w_0()
                             .items_center()
                             .gap_1p5()
                             .child(
@@ -3814,12 +3976,15 @@ impl VibexWorkbench {
                                     self.ui_surface_inputs.get(&key)
                                 {
                                     div()
+                                        .min_w_0()
                                         .flex_1()
                                         .child(Input::new(entity).small())
                                         .into_any_element()
                                 } else {
                                     div()
+                                        .min_w_0()
                                         .flex_1()
+                                        .whitespace_normal()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
                                         .child(recorded_value.clone())
@@ -3861,6 +4026,7 @@ impl VibexWorkbench {
                             .when_some(suffix, |this, unit_lbl| {
                                 this.child(
                                     div()
+                                        .flex_none()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
                                         .child(unit_lbl),
@@ -3870,6 +4036,9 @@ impl VibexWorkbench {
                     } else {
                         div()
                             .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .overflow_hidden()
                             .rounded_md()
                             .border_1()
                             .border_color(cx.theme().border.opacity(0.6))
@@ -3888,11 +4057,128 @@ impl VibexWorkbench {
                             .into_any_element()
                     })
                     .when_some(field_error, |this, err| {
-                        this.child(div().text_xs().text_color(cx.theme().danger).child(err))
+                        this.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .child(err),
+                        )
                     })
                     .into_any_element()
             }
         }
+    }
+}
+
+fn effective_grid_columns(requested: u8, available_width_px: Option<f32>) -> usize {
+    let requested = usize::from(requested.clamp(1, 4));
+    let Some(width) = available_width_px.filter(|w| w.is_finite() && *w > 0.0) else {
+        return requested;
+    };
+    let max_fit = ((width / 180.0).floor() as usize).clamp(1, 4);
+    requested.min(max_fit)
+}
+
+fn render_metric_card(
+    label: &str,
+    value: &str,
+    delta: Option<&str>,
+    tone_color: gpui::Hsla,
+    cx: &gpui::App,
+) -> gpui::Div {
+    render_metric_card_with_debug_prefix(label, value, delta, tone_color, None, cx)
+}
+
+fn render_metric_card_with_debug_prefix(
+    label: &str,
+    value: &str,
+    delta: Option<&str>,
+    tone_color: gpui::Hsla,
+    debug_prefix: Option<&str>,
+    cx: &gpui::App,
+) -> gpui::Div {
+    let label_el = {
+        let el = div()
+            .w_full()
+            .min_w_0()
+            .whitespace_normal()
+            .text_xs()
+            .line_height(relative(1.4))
+            .text_color(cx.theme().muted_foreground)
+            .child(SharedString::from(label.to_string()));
+        if let Some(prefix) = debug_prefix {
+            let selector = format!("{prefix}-label");
+            el.debug_selector(move || selector.clone())
+        } else {
+            el
+        }
+    };
+    let value_el = {
+        let el = div()
+            .min_w_0()
+            .max_w_full()
+            .whitespace_normal()
+            .text_lg()
+            .line_height(relative(1.25))
+            .font_semibold()
+            .text_color(cx.theme().foreground)
+            .child(SharedString::from(value.to_string()));
+        if let Some(prefix) = debug_prefix {
+            let selector = format!("{prefix}-value");
+            el.debug_selector(move || selector.clone())
+        } else {
+            el
+        }
+    };
+    let card = v_flex()
+        .w_full()
+        .h_full()
+        .min_w_0()
+        .overflow_hidden()
+        .gap_1()
+        .rounded_md()
+        .border_1()
+        .border_color(cx.theme().border.opacity(0.75))
+        .bg(cx.theme().background.opacity(0.65))
+        .px_3()
+        .py_2()
+        .child(label_el)
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .items_baseline()
+                .gap_x_2()
+                .gap_y_0p5()
+                .child(value_el)
+                .when_some(delta, |this, delta_text| {
+                    let delta_el = div()
+                        .min_w_0()
+                        .max_w_full()
+                        .whitespace_normal()
+                        .text_xs()
+                        .line_height(relative(1.4))
+                        .font_medium()
+                        .text_color(tone_color)
+                        .child(SharedString::from(delta_text.to_string()));
+                    let delta_el = if let Some(prefix) = debug_prefix {
+                        let selector = format!("{prefix}-delta");
+                        delta_el.debug_selector(move || selector.clone())
+                    } else {
+                        delta_el
+                    };
+                    this.child(delta_el)
+                }),
+        );
+    if let Some(prefix) = debug_prefix {
+        let selector = format!("{prefix}-card");
+        card.debug_selector(move || selector.clone())
+    } else {
+        card
     }
 }
 
@@ -3963,17 +4249,27 @@ fn ui_tone_color(tone: UiSemanticTone, cx: &Context<VibexWorkbench>) -> gpui::Hs
 
 fn render_field_label(label: &str, required: bool, cx: &Context<VibexWorkbench>) -> AnyElement {
     h_flex()
+        .w_full()
+        .min_w_0()
         .items_center()
         .gap_1()
         .child(
             div()
+                .min_w_0()
+                .whitespace_normal()
                 .text_xs()
                 .font_medium()
                 .text_color(cx.theme().foreground)
                 .child(SharedString::from(label.to_string())),
         )
         .when(required, |this| {
-            this.child(div().text_xs().text_color(cx.theme().danger).child("*"))
+            this.child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(cx.theme().danger)
+                    .child("*"),
+            )
         })
         .into_any_element()
 }
@@ -4245,5 +4541,157 @@ mod tests {
             false,
             false,
         ));
+    }
+
+    #[test]
+    fn effective_grid_columns_adapts_to_narrow_viewports() {
+        assert_eq!(effective_grid_columns(4, None), 4);
+        assert_eq!(effective_grid_columns(4, Some(0.0)), 4);
+        assert_eq!(effective_grid_columns(4, Some(820.0)), 4);
+        assert_eq!(effective_grid_columns(4, Some(600.0)), 3);
+        assert_eq!(effective_grid_columns(4, Some(420.0)), 2);
+        assert_eq!(effective_grid_columns(4, Some(300.0)), 1);
+        assert_eq!(effective_grid_columns(2, Some(820.0)), 2);
+        assert_eq!(effective_grid_columns(0, Some(820.0)), 1);
+        assert_eq!(effective_grid_columns(9, Some(1200.0)), 4);
+    }
+
+    #[gpui::test]
+    fn metric_grid_cards_keep_long_values_and_deltas_within_card_bounds(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct MetricGridHost;
+
+        impl gpui::Render for MetricGridHost {
+            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let metrics = [
+                    (
+                        "m0",
+                        "REQ-05 资料完整性检查",
+                        "降级可用",
+                        Some("字段非空 + 生效合同"),
+                    ),
+                    (
+                        "m1",
+                        "REQ-06 资料上传提醒",
+                        "降级可用",
+                        Some("双模式网关已建，子Agent未挂载"),
+                    ),
+                    (
+                        "m2",
+                        "内置校验规则数",
+                        "9 条通用规则",
+                        Some("7必填 + 2选填（未细分维度）"),
+                    ),
+                    (
+                        "m3",
+                        "REQ-06 通知开关",
+                        "notice.enabled=false",
+                        Some("默认 CHAT_FALLBACK"),
+                    ),
+                ];
+                let tone_color = cx.theme().warning;
+                v_flex()
+                    .w(px(800.0))
+                    .gap_3()
+                    .p_3()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_stretch()
+                            .gap_2()
+                            .children(metrics.into_iter().map(|(prefix, label, value, delta)| {
+                                v_flex().min_w_0().flex_1().overflow_hidden().child(
+                                    render_metric_card_with_debug_prefix(
+                                        label,
+                                        value,
+                                        delta,
+                                        tone_color,
+                                        Some(prefix),
+                                        cx,
+                                    ),
+                                )
+                            })),
+                    )
+                    .child(render_metric_card_with_debug_prefix(
+                        "Latency",
+                        "42ms",
+                        Some("+3%"),
+                        cx.theme().success,
+                        Some("standalone"),
+                        cx,
+                    ))
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let (_, cx) = cx.add_window_view(|_, _| MetricGridHost);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        let mut prev_right = None;
+        let mut first_card_height = None;
+        for (card_sel, label_sel, value_sel, delta_sel) in [
+            ("m0-card", "m0-label", "m0-value", "m0-delta"),
+            ("m1-card", "m1-label", "m1-value", "m1-delta"),
+            ("m2-card", "m2-label", "m2-value", "m2-delta"),
+            ("m3-card", "m3-label", "m3-value", "m3-delta"),
+        ] {
+            let card = cx
+                .debug_bounds(card_sel)
+                .unwrap_or_else(|| panic!("missing bounds for {card_sel}"));
+            assert!(card.size.width > px(0.0) && card.size.height > px(0.0));
+            if let Some(prev) = prev_right {
+                assert!(
+                    card.left() >= prev - px(0.5),
+                    "{card_sel} overlapped previous card: prev_right={prev:?}, left={:?}",
+                    card.left()
+                );
+            }
+            prev_right = Some(card.right());
+            if let Some(expected_h) = first_card_height {
+                assert!(
+                    (card.size.height - expected_h).abs() <= px(1.0),
+                    "grid row cards should stretch to equal height: expected={expected_h:?}, got={:?}",
+                    card.size.height
+                );
+            } else {
+                first_card_height = Some(card.size.height);
+            }
+
+            for part_sel in [label_sel, value_sel, delta_sel] {
+                let bounds = cx
+                    .debug_bounds(part_sel)
+                    .unwrap_or_else(|| panic!("missing bounds for {part_sel}"));
+                assert!(
+                    bounds.left() >= card.left() - px(0.5)
+                        && bounds.right() <= card.right() + px(0.5)
+                        && bounds.bottom() <= card.bottom() + px(0.5),
+                    "{part_sel} overflowed {card_sel}: part={bounds:?}, card={card:?}"
+                );
+            }
+        }
+
+        let standalone_card = cx
+            .debug_bounds("standalone-card")
+            .expect("missing bounds for standalone-card");
+        assert!(
+            standalone_card.size.height > px(20.0),
+            "standalone metric card should keep natural height, got {standalone_card:?}"
+        );
+        let standalone_val = cx
+            .debug_bounds("standalone-value")
+            .expect("missing bounds for standalone-value");
+        let standalone_delta = cx
+            .debug_bounds("standalone-delta")
+            .expect("missing bounds for standalone-delta");
+        assert!(
+            standalone_delta.left() >= standalone_val.right() - px(0.5),
+            "short value + delta should stay on the same row: val={standalone_val:?}, delta={standalone_delta:?}"
+        );
     }
 }
