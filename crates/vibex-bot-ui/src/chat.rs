@@ -2124,11 +2124,25 @@ pub fn render_direct_chat_stage(
                 ));
             }
 
-            // Inline Needs-You cards
+            // Inline Needs-You cards (both Bot inbox items and pending tool approvals)
             for entry in status.needs_you.iter() {
                 let item_id = entry.item_id.clone();
-                let b_dismiss = bridge.clone();
-                let bid = bot.id.clone();
+                let approval_request_id = entry.approval_request_id.clone();
+                let approval_session_id = entry
+                    .worker_session_id
+                    .clone()
+                    .unwrap_or_else(|| entry.session_id.clone());
+                let detail_text = if entry.detail.starts_with("Approval required (") {
+                    locale
+                        .tr(
+                            "This Bot wants to run a tool and is waiting for your confirmation.",
+                            "Bot 正在请求调用工具，需要你的确认后继续。",
+                            "Bot 正在請求呼叫工具，需要你的確認後繼續。",
+                        )
+                        .to_string()
+                } else {
+                    entry.detail.clone()
+                };
                 let mut card = view()
                     .flex_shrink(1.0)
                     .w_full()
@@ -2138,8 +2152,8 @@ pub fn render_direct_chat_stage(
                     .rounded(px(16.0))
                     .bg(theme.surface_card)
                     .border_1()
-                    .border_color(with_alpha(pal.accent, 0.45))
-                    .gap(px(8.0))
+                    .border_color(theme.border_strong)
+                    .gap(px(9.0))
                     .child(
                         view()
                             .w_full()
@@ -2154,31 +2168,108 @@ pub fn render_direct_chat_stage(
                                     .min_w(px(0.0))
                                     .text_size(px(13.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.fg),
+                                    .text_color(theme.fg)
+                                    .truncate(),
                             )
                             .child(badge_pill(
                                 locale.tr("Needs you", "待确认", "待確認"),
-                                pal.soft_tint,
-                                pal.accent,
+                                with_alpha(theme.warning, 0.14),
+                                theme.warning,
                             )),
                     );
 
-                if !entry.detail.trim().is_empty() {
+                if !detail_text.trim().is_empty() {
                     card = card.child(
-                        text(entry.detail.clone())
+                        text(detail_text)
                             .text_size(px(12.5))
                             .text_color(theme.fg_secondary),
                     );
                 }
 
-                if let Some(iid) = item_id {
+                if let Some(req_id) = approval_request_id {
+                    let b_deny = bridge.clone();
+                    let bid_deny = bot.id.clone();
+                    let sid_deny = approval_session_id.clone();
+                    let rid_deny = req_id.clone();
+
+                    let b_always = bridge.clone();
+                    let bid_always = bot.id.clone();
+                    let sid_always = approval_session_id.clone();
+                    let rid_always = req_id.clone();
+
+                    let b_allow = bridge.clone();
+                    let bid_allow = bot.id.clone();
+                    let sid_allow = approval_session_id;
+                    let rid_allow = req_id;
+
+                    card = card.child(
+                        view()
+                            .w_full()
+                            .pt(px(2.0))
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .child(pill_button(
+                                locale.tr("Deny", "拒绝", "拒絕"),
+                                Some(icons::x_mark()),
+                                with_alpha(theme.danger, 0.08),
+                                with_alpha(theme.danger, 0.16),
+                                theme.danger,
+                                None,
+                                move || {
+                                    b_deny.send(BotSpaceCommand::ResolvePermission {
+                                        bot_id: bid_deny.clone(),
+                                        session_id: sid_deny.clone(),
+                                        request_id: rid_deny.clone(),
+                                        response: vibex_core::PermissionResponseKind::Deny,
+                                    })
+                                },
+                            ))
+                            .child(pill_button(
+                                locale.tr("Always allow", "本会话始终允许", "本會話始終允許"),
+                                None,
+                                theme.surface_subtle,
+                                theme.surface_hover,
+                                theme.fg_secondary,
+                                Some(theme.border),
+                                move || {
+                                    b_always.send(BotSpaceCommand::ResolvePermission {
+                                        bot_id: bid_always.clone(),
+                                        session_id: sid_always.clone(),
+                                        request_id: rid_always.clone(),
+                                        response: vibex_core::PermissionResponseKind::AlwaysAllowForSession,
+                                    })
+                                },
+                            ))
+                            .child(pill_button(
+                                locale.tr("Allow", "允许", "允許"),
+                                Some(icons::check()),
+                                theme.primary,
+                                theme.primary_hover,
+                                theme.primary_fg,
+                                None,
+                                move || {
+                                    b_allow.send(BotSpaceCommand::ResolvePermission {
+                                        bot_id: bid_allow.clone(),
+                                        session_id: sid_allow.clone(),
+                                        request_id: rid_allow.clone(),
+                                        response: vibex_core::PermissionResponseKind::Approve,
+                                    })
+                                },
+                            )),
+                    );
+                } else if let Some(iid) = item_id {
+                    let b_dismiss = bridge.clone();
+                    let bid = bot.id.clone();
                     card = card.child(view().w_full().flex_row().justify_end().child(pill_button(
                         locale.tr("Mark resolved", "标记已处理", "標記已處理"),
                         Some(icons::check()),
-                        pal.soft_tint,
+                        theme.surface_subtle,
                         theme.surface_hover,
-                        pal.accent,
-                        None,
+                        theme.fg,
+                        Some(theme.border),
                         move || {
                             b_dismiss.send(BotSpaceCommand::DismissNeedsYou {
                                 bot_id: bid.clone(),
@@ -2273,9 +2364,15 @@ pub fn render_direct_chat_stage(
             }
 
             // Immediate 3-dot generating indicator (appears immediately on send
-            // and stays visible until the first streamed token or final reply arrives)
-            let show_typing =
-                (is_working || effective_pending.awaiting_reply) && !has_active_streaming;
+            // and stays visible until the first streamed token, a blocking approval
+            // prompt, or final reply arrives)
+            let has_pending_approval = status
+                .needs_you
+                .iter()
+                .any(|entry| entry.approval_request_id.is_some());
+            let show_typing = (is_working || effective_pending.awaiting_reply)
+                && !has_active_streaming
+                && !has_pending_approval;
             if show_typing {
                 stream = stream.child(render_typing_indicator(theme, avatar_clock));
             }

@@ -813,6 +813,68 @@ impl VibexWorkbench {
         }));
     }
 
+    pub(super) fn resolve_bot_permission_from_ui(
+        &mut self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        request_id: String,
+        response: vibex_core::PermissionResponseKind,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Ok(parsed_request_id) = vibex_core::RequestId::parse(request_id) else {
+            return;
+        };
+        let resolved_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or_default();
+        self.bot_shell.action_error = None;
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .agent()
+                .resolve_permission(vibex_backend::MutationRequest::new(
+                    vibex_core::ResolvePermissionRequest {
+                        session_id: session_id.clone(),
+                        request_id: parsed_request_id.clone(),
+                        resolution: vibex_core::PermissionResolution {
+                            request_id: parsed_request_id,
+                            session_id,
+                            response,
+                            responder_device_id: None,
+                            provider_resolution_id: None,
+                            note: None,
+                            resolved_at_ms,
+                            responder: Some(vibex_core::ApprovalResponder::Human),
+                        },
+                    },
+                ))
+                .await
+        });
+        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(_)) => {}
+                    // Stale permission rows from before a restart are already resolved in SQLite
+                    // even if the previous ACP process is gone; refresh silently to clear the card.
+                    Ok(Err(err)) if err.code == "acp_permission_process_missing" => {}
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                this.refresh_bots_snapshot(cx);
+                this.refresh_bot_detail(bot_id, cx);
+                cx.notify();
+            });
+        }));
+    }
+
     pub(super) fn accept_bot_offer_from_ui(
         &mut self,
         bot_id: BotId,

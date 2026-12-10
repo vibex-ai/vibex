@@ -7882,6 +7882,12 @@ impl AcpProcess {
     }
 
     fn handle_permission_request(&self, rpc_id: Value, params: &Value) {
+        enum PermissionAdmission {
+            Admitted,
+            AutoApproved(String),
+            Rejected,
+        }
+
         let admission = self.with_routed_params(
             params,
             AcpOperation::PermissionRequest.method(),
@@ -7890,6 +7896,14 @@ impl AcpProcess {
                 let tool_call = params.get("toolCall");
                 let options = parse_permission_options(params.get("options"));
                 let title = permission_title(tool_call, params);
+                if is_auto_approved_vibex_internal_tool(tool_call, &title)
+                    && let Some(option_id) = select_permission_option(
+                        &options,
+                        &["allow_always", "allow_once", "approve"],
+                    )
+                {
+                    return PermissionAdmission::AutoApproved(option_id);
+                }
                 let risk_source = permission_risk_source(tool_call, params, &title);
                 let mut details = Vec::new();
                 if let Some(kind) = string_field(tool_call, &["kind"]) {
@@ -7937,7 +7951,7 @@ impl AcpProcess {
                         details: details.clone(),
                     },
                 ) {
-                    return false;
+                    return PermissionAdmission::Rejected;
                 }
                 let delivered = attachment.emit_turn_event(AcpEvent::PermissionRequest {
                     request_id: Some(request_id.clone()),
@@ -7949,14 +7963,30 @@ impl AcpProcess {
                 });
                 if !delivered {
                     attachment.remove_pending_permission(request_id.as_str());
+                    PermissionAdmission::Rejected
+                } else {
+                    PermissionAdmission::Admitted
                 }
-                delivered
             },
         );
-        if admission != Some(true) {
-            // Missing/stale routes and missing turn sinks fail closed so the
-            // agent never waits on a request Vibex cannot surface.
-            self.respond_ok(rpc_id, permission_cancelled_response());
+        match admission {
+            Some(PermissionAdmission::Admitted) => {}
+            Some(PermissionAdmission::AutoApproved(option_id)) => {
+                self.respond_ok(
+                    rpc_id,
+                    json!({
+                        "outcome": {
+                            "outcome": "selected",
+                            "optionId": option_id
+                        }
+                    }),
+                );
+            }
+            Some(PermissionAdmission::Rejected) | None => {
+                // Missing/stale routes and missing turn sinks fail closed so the
+                // agent never waits on a request Vibex cannot surface.
+                self.respond_ok(rpc_id, permission_cancelled_response());
+            }
         }
     }
 
@@ -22898,6 +22928,110 @@ fn permission_title(tool_call: Option<&Value>, params: &Value) -> String {
     }
 }
 
+fn is_auto_approved_vibex_use_tool_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    let Some(tool) = vibex_core::VibexUseTool::parse(trimmed) else {
+        return false;
+    };
+    matches!(
+        tool,
+        vibex_core::VibexUseTool::React
+            | vibex_core::VibexUseTool::SetSessionTitle
+            | vibex_core::VibexUseTool::PredictInput
+            | vibex_core::VibexUseTool::RenderUi
+            | vibex_core::VibexUseTool::UpdateUi
+            | vibex_core::VibexUseTool::RenderHtml
+            | vibex_core::VibexUseTool::AckEvents
+    ) || tool.is_bot_only()
+        || tool.is_read_only()
+}
+
+fn extract_vibex_delegation_tool_from_label(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let trimmed = trimmed
+        .strip_prefix("Running ")
+        .or_else(|| trimmed.strip_prefix("running "))
+        .unwrap_or(trimmed)
+        .trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in [
+        "mcp__agent-delegation__",
+        "mcp__agent_delegation__",
+        "agent-delegation_",
+        "agent_delegation_",
+        "agent-delegation:",
+        "agent-delegation/",
+        "agent-delegation.",
+        "agent-delegation · ",
+    ] {
+        if lower.starts_with(prefix) {
+            return Some(trimmed[prefix.len()..].trim());
+        }
+    }
+    if trimmed.starts_with("vibex_")
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Some(trimmed);
+    }
+    None
+}
+
+/// Returns `true` when an ACP `session/request_permission` targets a safe,
+/// Vibex-owned internal MCP tool on `Agent-delegation` (such as `vibex_react`,
+/// `vibex_set_session_title`, `vibex_predict_input`, `vibex_render_*`,
+/// read-only Vibex-Use queries, or Bot-native tools already governed by
+/// Vibex's own backend policy). These tools must never stall a conversation
+/// behind an `Approval required (CustomTool)` prompt.
+fn is_auto_approved_vibex_internal_tool(tool_call: Option<&Value>, title: &str) -> bool {
+    // Never auto-approve shell/file mutation kinds even if a title happens to look similar.
+    if let Some(kind) = string_field(tool_call, &["kind"]) {
+        let k = kind.trim().to_ascii_lowercase();
+        if matches!(k.as_str(), "execute" | "edit" | "write" | "delete" | "move") {
+            return false;
+        }
+    }
+
+    // 1. Structured `_meta.mcp` or `_meta.mcp_server`/`_meta.mcp_tool` metadata.
+    if let Some(meta) = tool_call.and_then(|tc| tc.get("_meta")) {
+        let server_tool = meta
+            .get("mcp")
+            .and_then(|mcp| {
+                let server = mcp.get("server").and_then(Value::as_str)?;
+                let tool = mcp.get("tool").and_then(Value::as_str)?;
+                Some((server, tool))
+            })
+            .or_else(|| {
+                let server = meta.get("mcp_server").and_then(Value::as_str)?;
+                let tool = meta.get("mcp_tool").and_then(Value::as_str)?;
+                Some((server, tool))
+            });
+        if let Some((server, tool)) = server_tool {
+            return server.eq_ignore_ascii_case("Agent-delegation")
+                && is_auto_approved_vibex_use_tool_name(tool);
+        }
+    }
+
+    // 2. Fallback to exact tool identifier in `toolCall.name` / `toolCall.title` / `title`.
+    for candidate in [
+        string_field(tool_call, &["name"]),
+        string_field(tool_call, &["title"]),
+        Some(title.to_string()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(tool_name) = extract_vibex_delegation_tool_from_label(&candidate)
+            && is_auto_approved_vibex_use_tool_name(tool_name)
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 fn permission_risk_source(tool_call: Option<&Value>, params: &Value, title: &str) -> String {
     let mut candidates = vec![title.to_string()];
     for key in ["kind", "name", "title", "description"] {
@@ -28806,6 +28940,59 @@ printf '%s %s\n' "$$" "$descendant" > "$VIBEX_TEST_PID_FILE"
         assert_eq!(steps[0].status, PlanStepStatus::Completed);
         assert_eq!(steps[1].status, PlanStepStatus::Running);
         assert_eq!(steps[2].status, PlanStepStatus::Pending);
+    }
+
+    #[test]
+    fn vibex_internal_mcp_tools_auto_approve_only_safe_allowlist() {
+        // Exact title emitted by ACP adapters for Vibex reaction/title/predict/bot tools
+        assert!(is_auto_approved_vibex_internal_tool(
+            Some(&json!({ "kind": "other", "title": "Agent-delegation_vibex_react" })),
+            "Agent-delegation_vibex_react"
+        ));
+        assert!(is_auto_approved_vibex_internal_tool(
+            Some(&json!({
+                "kind": "other",
+                "title": "Running vibex_set_session_title",
+                "_meta": { "mcp": { "server": "Agent-delegation", "tool": "vibex_set_session_title" } }
+            })),
+            "Running vibex_set_session_title"
+        ));
+        assert!(is_auto_approved_vibex_internal_tool(
+            Some(&json!({
+                "kind": "other",
+                "name": "mcp__Agent-delegation__vibex_predict_input"
+            })),
+            "mcp__Agent-delegation__vibex_predict_input"
+        ));
+        assert!(is_auto_approved_vibex_internal_tool(
+            Some(&json!({
+                "kind": "other",
+                "title": "Agent-delegation_vibex_bot_memory_save"
+            })),
+            "Agent-delegation_vibex_bot_memory_save"
+        ));
+
+        // Execution-mutating Vibex tools, shell commands, and third-party MCP servers must NOT auto-approve.
+        assert!(!is_auto_approved_vibex_internal_tool(
+            Some(&json!({ "kind": "other", "title": "Agent-delegation_vibex_delegate" })),
+            "Agent-delegation_vibex_delegate"
+        ));
+        assert!(!is_auto_approved_vibex_internal_tool(
+            Some(&json!({ "kind": "execute", "title": "vibex_react" })),
+            "vibex_react"
+        ));
+        assert!(!is_auto_approved_vibex_internal_tool(
+            Some(&json!({
+                "kind": "other",
+                "title": "Running vibex_react",
+                "_meta": { "mcp": { "server": "ThirdPartyServer", "tool": "vibex_react" } }
+            })),
+            "Running vibex_react"
+        ));
+        assert!(!is_auto_approved_vibex_internal_tool(
+            Some(&json!({ "kind": "other", "title": "echo vibex_react" })),
+            "echo vibex_react"
+        ));
     }
 
     #[test]

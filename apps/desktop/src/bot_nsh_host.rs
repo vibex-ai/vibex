@@ -905,6 +905,14 @@ impl VibexWorkbench {
             BotSpaceCommand::DismissNeedsYou { bot_id, item_id } => {
                 self.dismiss_bot_item_from_ui(bot_id, item_id, cx);
             }
+            BotSpaceCommand::ResolvePermission {
+                bot_id,
+                session_id,
+                request_id,
+                response,
+            } => {
+                self.resolve_bot_permission_from_ui(bot_id, session_id, request_id, response, cx);
+            }
             BotSpaceCommand::CreateRoutine {
                 bot_id,
                 title,

@@ -14,10 +14,10 @@ use vibex_core::{
     AgentId, AgentSessionRuntimeSelectionState, BotAutonomyPreset, BotAvatar, BotAvatarColor,
     BotDreamReport, BotExpressionState, BotId, BotItemId, BotMascotSpecies, BotMemorySnapshot,
     BotOfferCard, BotReplyStyle, BotRoomMessage, BotRoomRecord, BotSilhouetteSpec,
-    BotSoulDriftResolution, BotStatusSnapshot, ProjectId, RuntimeAuthSource, ScheduledTask,
-    ScheduledTaskDailySchedule, ScheduledTaskId, ScheduledTaskIntervalSchedule,
-    ScheduledTaskOneShotSchedule, ScheduledTaskSchedule, SessionRuntimeOptionCatalog,
-    SessionRuntimeSelection, TimelineItem, VibexSessionId,
+    BotSoulDriftResolution, BotStatusSnapshot, PermissionResponseKind, ProjectId,
+    RuntimeAuthSource, ScheduledTask, ScheduledTaskDailySchedule, ScheduledTaskId,
+    ScheduledTaskIntervalSchedule, ScheduledTaskOneShotSchedule, ScheduledTaskSchedule,
+    SessionRuntimeOptionCatalog, SessionRuntimeSelection, TimelineItem, VibexSessionId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -502,6 +502,12 @@ pub enum BotSpaceCommand {
     DismissNeedsYou {
         bot_id: BotId,
         item_id: BotItemId,
+    },
+    ResolvePermission {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        request_id: String,
+        response: PermissionResponseKind,
     },
 
     CreateRoutine {
