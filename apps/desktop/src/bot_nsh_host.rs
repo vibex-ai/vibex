@@ -101,7 +101,17 @@ impl VibexWorkbench {
                             TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
                                 Some((msg.text.trim().to_string(), item.timestamp_ms))
                             }
-                            TimelinePayload::UserMessage(msg) if !msg.text.trim().is_empty() => {
+                            TimelinePayload::UserMessage(msg)
+                                if !msg.text.trim().is_empty()
+                                    && !matches!(
+                                        &msg.provenance,
+                                        vibex_core::MessageProvenance::SystemContinuation {
+                                            policy_id,
+                                            ..
+                                        } if policy_id
+                                            == vibex_core::BOT_FIRST_LOOK_GREETING_POLICY_ID
+                                    ) =>
+                            {
                                 Some((msg.text.trim().to_string(), item.timestamp_ms))
                             }
                             _ => None,
@@ -1081,6 +1091,15 @@ impl VibexWorkbench {
             BotSpaceCommand::CancelWait { bot_id, wait_id } => {
                 self.cancel_bot_wait_from_ui(bot_id, wait_id, cx);
             }
+            BotSpaceCommand::ResolveElicitation { bot_id, request } => {
+                self.resolve_bot_elicitation_from_nsh(bot_id, request, cx);
+            }
+            BotSpaceCommand::SubmitUiSurface { bot_id, request } => {
+                self.submit_bot_ui_surface_from_nsh(bot_id, request, cx);
+            }
+            BotSpaceCommand::DismissUiSurface { bot_id, request } => {
+                self.dismiss_bot_ui_surface_from_nsh(bot_id, request, cx);
+            }
             BotSpaceCommand::CreateRoutine {
                 bot_id,
                 title,
@@ -1744,6 +1763,114 @@ impl VibexWorkbench {
                         );
                         this.refresh_bots_snapshot(cx);
                         this.refresh_bot_detail(bid, cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn resolve_bot_elicitation_from_nsh(
+        &mut self,
+        bot_id: BotId,
+        request: vibex_core::ResolveElicitationRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bot_shell.action_error = None;
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .agent()
+                .resolve_elicitation(vibex_backend::MutationRequest::new(request))
+                .await
+        });
+        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(_)) => {
+                        this.refresh_bots_snapshot(cx);
+                        this.refresh_bot_detail(bot_id, cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn submit_bot_ui_surface_from_nsh(
+        &mut self,
+        bot_id: BotId,
+        request: vibex_core::SubmitUiSurfaceRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bot_shell.action_error = None;
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .agent()
+                .submit_ui_surface(vibex_backend::MutationRequest::new(request))
+                .await
+        });
+        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(_)) => {
+                        this.refresh_bots_snapshot(cx);
+                        this.refresh_bot_detail(bot_id, cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn dismiss_bot_ui_surface_from_nsh(
+        &mut self,
+        bot_id: BotId,
+        request: vibex_core::DismissUiSurfaceRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bot_shell.action_error = None;
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .agent()
+                .dismiss_ui_surface(vibex_backend::MutationRequest::new(request))
+                .await
+        });
+        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(_)) => {
+                        this.refresh_bots_snapshot(cx);
+                        this.refresh_bot_detail(bot_id, cx);
                     }
                     Ok(Err(err)) => {
                         this.bot_shell.action_error = Some(err.message);

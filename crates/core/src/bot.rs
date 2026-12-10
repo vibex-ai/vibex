@@ -49,6 +49,12 @@ pub const BOT_CHECK_BACK_MAX_PER_BOT: usize = 50;
 /// for quiet routine turns.
 pub const BOT_NOOP_CORRELATION_PREFIX: &str = "vibex:bot:noop:";
 
+/// System-continuation policy ID for a newly created Bot's proactive opening greeting.
+///
+/// Carried on `MessageProvenance::SystemContinuation { policy_id, .. }` so Bot chat UIs
+/// hide the internal bootstrap trigger and surface only the Bot's opening greeting bubble.
+pub const BOT_FIRST_LOOK_GREETING_POLICY_ID: &str = "bot:first_look_greeting";
+
 /// Built-in engineering templates offered when creating a new Bot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

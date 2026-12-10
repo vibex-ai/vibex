@@ -28,9 +28,10 @@ use vibex_bot::{
     templates::{default_execution_policy, safety_for_autonomy_preset},
 };
 use vibex_core::{
-    AgentDelegation, AgentDelegationId, AgentId, AgentMessagePhase, AgentSession,
-    AgentSessionSafety, AgentSessionState, BOT_CHECK_BACK_MAX_MS, BOT_CHECK_BACK_MAX_PER_BOT,
-    BOT_CHECK_BACK_MAX_PER_SESSION, BOT_CHECK_BACK_MIN_MS, BOT_NOOP_CORRELATION_PREFIX,
+    AgentDelegation, AgentDelegationId, AgentId, AgentMessagePayload, AgentMessagePhase,
+    AgentSession, AgentSessionSafety, AgentSessionState, BOT_CHECK_BACK_MAX_MS,
+    BOT_CHECK_BACK_MAX_PER_BOT, BOT_CHECK_BACK_MAX_PER_SESSION, BOT_CHECK_BACK_MIN_MS,
+    BOT_FIRST_LOOK_GREETING_POLICY_ID, BOT_NOOP_CORRELATION_PREFIX,
     BOT_TIMELINE_EVENT_CORRELATION_PREFIX, BotAutonomyPreset, BotBtwForkRequest, BotBtwRequest,
     BotBtwResponse, BotDreamReport, BotEvent, BotExecutionPolicy, BotExportBundleResult,
     BotExpressionState, BotId, BotInboxMark, BotInboxMarkState, BotInputAuthority, BotItem,
@@ -120,7 +121,18 @@ impl BotHandle {
     }
 
     pub async fn create_bot(&self, request: CreateBotRequest) -> VibexResult<BotRecord> {
-        self.service.create_bot(request).await
+        let bot = self.service.create_bot(request).await?;
+        if !cfg!(test)
+            && bot.home_session_id.is_some()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let service = Arc::clone(&self.service);
+            let bot_id = bot.id.clone();
+            handle.spawn(async move {
+                service.send_initial_greeting(&bot_id).await;
+            });
+        }
+        Ok(bot)
     }
 
     pub fn list_bots(&self, include_archived: bool) -> VibexResult<Vec<BotRecord>> {
@@ -1310,6 +1322,117 @@ impl BotService {
         self.emit(BotEvent::BotCreated { bot: bot.clone() });
         self.emit(BotEvent::FirstLookUpdated { snapshot });
         Ok(bot)
+    }
+
+    /// Triggers the newly adopted Bot to say the first message proactively via
+    /// its configured LLM runtime, falling back to a warm persona greeting when
+    /// the runtime is offline or unauthenticated.
+    async fn send_initial_greeting(&self, bot_id: &BotId) {
+        let Ok(bot) = self.get_bot(bot_id) else {
+            return;
+        };
+        if bot.archived_at_ms.is_some() || bot.paused {
+            return;
+        }
+        let Some(home_session_id) = bot.home_session_id.clone() else {
+            return;
+        };
+
+        // Guard idempotency: skip if the user already spoke or a greeting already landed.
+        let allowed_labels = {
+            let Ok(conn) = self.open() else {
+                return;
+            };
+            if let Ok(page) = TimelineRepository::fetch_before(&conn, &home_session_id, None, 20)
+                && page.items.iter().any(|item| match &item.payload {
+                    TimelinePayload::AgentMessage(msg) => !msg.text.trim().is_empty(),
+                    TimelinePayload::UserMessage(msg) => !matches!(
+                        &msg.provenance,
+                        MessageProvenance::SystemContinuation { policy_id, .. }
+                            if policy_id == BOT_FIRST_LOOK_GREETING_POLICY_ID
+                    ),
+                    _ => false,
+                })
+            {
+                return;
+            }
+            self.resolve_allowed_project_labels(&conn, &bot)
+                .unwrap_or_default()
+        };
+
+        let greeting_prompt = build_initial_greeting_prompt(&bot, &allowed_labels);
+        let source_kind = BOT_FIRST_LOOK_GREETING_POLICY_ID
+            .strip_prefix("bot:")
+            .unwrap_or("first_look_greeting");
+
+        let outcome = self
+            .send_bot_message(
+                bot_id,
+                Some(home_session_id.clone()),
+                greeting_prompt,
+                Vec::new(),
+                "Vibex",
+                source_kind,
+                BotInputAuthority::OwnerRoutine,
+            )
+            .await;
+
+        let produced_agent_reply = match &outcome {
+            Ok(items) => items.iter().any(|item| {
+                matches!(
+                    &item.payload,
+                    TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty()
+                )
+            }),
+            Err(err) => {
+                tracing::debug!(
+                    target: "vibex_bot",
+                    bot_id = %bot_id.as_str(),
+                    error_code = %err.code,
+                    "live LLM initial greeting unavailable; using persona fallback"
+                );
+                false
+            }
+        };
+
+        if !produced_agent_reply {
+            let _ = self.append_fallback_initial_greeting(&bot, &home_session_id, &allowed_labels);
+        }
+    }
+
+    fn append_fallback_initial_greeting(
+        &self,
+        bot: &BotRecord,
+        session_id: &VibexSessionId,
+        allowed_project_labels: &[(String, String)],
+    ) -> VibexResult<Option<TimelineItem>> {
+        let mut conn = self.open()?;
+        if let Ok(page) = TimelineRepository::fetch_before(&conn, session_id, None, 20)
+            && page.items.iter().any(|item| {
+                matches!(
+                    &item.payload,
+                    TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty()
+                )
+            })
+        {
+            return Ok(None);
+        }
+        let greeting_text = build_fallback_initial_greeting(bot, allowed_project_labels);
+        let correlation = format!("{BOT_FIRST_LOOK_GREETING_POLICY_ID}:fallback");
+        let item = TimelineRepository::append(
+            &mut conn,
+            session_id,
+            TimelineSource::Agent,
+            TimelinePayload::AgentMessage(AgentMessagePayload {
+                text: greeting_text,
+                is_final: true,
+            }),
+            None,
+            Some(&correlation),
+            TimelineRedactionState::None,
+        )?;
+        self.manager.publish_external_timeline_item(item.clone())?;
+        Ok(Some(item))
     }
 
     fn list_bots(&self, include_archived: bool) -> VibexResult<Vec<BotRecord>> {
@@ -5121,6 +5244,100 @@ fn parse_retry_delay_ms(lower: &str) -> Option<i64> {
     None
 }
 
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|ch| {
+        matches!(
+            ch as u32,
+            0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
+        )
+    })
+}
+
+fn build_initial_greeting_prompt(
+    bot: &BotRecord,
+    allowed_project_labels: &[(String, String)],
+) -> String {
+    let prefer_zh =
+        contains_cjk(&bot.name) || contains_cjk(&bot.description) || contains_cjk(&bot.soul);
+    let repo_summary = if allowed_project_labels.is_empty() {
+        if prefer_zh {
+            "目前尚未绑定项目仓库".to_string()
+        } else {
+            "no repositories bound yet".to_string()
+        }
+    } else {
+        let names = allowed_project_labels
+            .iter()
+            .map(|(_, name)| name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if prefer_zh {
+            format!("已授权项目：{names}")
+        } else {
+            format!("authorized repositories: {names}")
+        }
+    };
+
+    if prefer_zh {
+        format!(
+            "你刚刚被主人领养，主人正第一次打开与你的聊天窗口。请你以「{name}」的身份主动发第一句话打招呼（2–3 句自然口语，像真人搭档一样轻松亲切，不要列死板的功能说明书）。结合你的定位与当前状态（{repo_summary}）简单说一下你能帮主人协调哪些事，最后用一句轻松的问题问问现在想先从哪件事开始。本次仅打招呼，不要调用任何工具，也不要声称已经读过文件或跑过测试。",
+            name = bot.name.trim(),
+        )
+    } else {
+        format!(
+            "You were just adopted and the owner just opened your chat for the very first time. Send the opening greeting proactively as {name} in 2–3 warm, natural sentences — like a real teammate saying hi, not a stiff feature manual. Briefly mention how you can help coordinate work ({repo_summary}) and end with a friendly question asking what they'd like to tackle first. Just say hi for now — do not run tools or claim to have read files or run tests.",
+            name = bot.name.trim(),
+        )
+    }
+}
+
+fn build_fallback_initial_greeting(
+    bot: &BotRecord,
+    allowed_project_labels: &[(String, String)],
+) -> String {
+    let name = bot.name.trim();
+    let desc = bot.description.trim();
+    let prefer_zh = contains_cjk(name) || contains_cjk(desc) || contains_cjk(&bot.soul);
+    let repo_names: Vec<&str> = allowed_project_labels
+        .iter()
+        .map(|(_, label)| label.as_str())
+        .collect();
+
+    if prefer_zh {
+        let repo_clause = if repo_names.is_empty() {
+            String::new()
+        } else {
+            format!("，已经可以帮你盯着 {}", repo_names.join("、"))
+        };
+        let role_clause =
+            if desc.is_empty() || desc.eq_ignore_ascii_case("Persistent engineering Bot") {
+                "平时可以帮你统筹后台 Agent、拆解任务、跟进进度和安排例行巡检".to_string()
+            } else {
+                format!("专注在「{desc}」这块帮你分担和协调")
+            };
+        format!(
+            "嗨，我是 {name}！刚报到就位，{role_clause}{repo_clause}。今天想先从哪件事开始？直接告诉我，或者点下面几个建议都行。"
+        )
+    } else {
+        let repo_clause = if repo_names.is_empty() {
+            String::new()
+        } else {
+            format!(", with access to {}", repo_names.join(", "))
+        };
+        let role_clause = if desc.is_empty()
+            || desc.eq_ignore_ascii_case("Persistent engineering Bot")
+        {
+            "I can help coordinate coding Agents, track tasks, and keep routines running smoothly"
+                .to_string()
+        } else {
+            format!("I'm here to help with {desc}")
+        };
+        format!(
+            "Hey! I'm {name}, all settled in{repo_clause}. {role_clause}. What would you like to tackle first?"
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6535,6 +6752,92 @@ mod tests {
         assert!(
             detect_quota_exhaustion("syntax_error", "syntax error near line 12", now_ms).is_none()
         );
+
+        let _ = runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bot_fallback_initial_greeting_appends_once_and_respects_language() {
+        let home = test_tempdir();
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let bots = runtime.bots();
+
+        let created = bots
+            .create_bot(CreateBotRequest {
+                name: "圆宝".to_string(),
+                description: Some("工程协调小搭档".to_string()),
+                template_id: None,
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create zh bot");
+
+        let prompt = build_initial_greeting_prompt(&created, &[]);
+        assert!(prompt.contains("圆宝"));
+        assert!(prompt.contains("打招呼"));
+
+        let fallback = build_fallback_initial_greeting(&created, &[]);
+        assert!(fallback.contains("圆宝"));
+        assert!(fallback.contains("工程协调小搭档"));
+
+        let home_sid = match created.home_session_id.clone() {
+            Some(sid) => sid,
+            None => {
+                let mut conn = bots.service.open().expect("open db");
+                let (home_project, home_ws) =
+                    WorkspaceRepository::get(&conn, &created.home_workspace_id)
+                        .expect("get home ws")
+                        .expect("home ws exists");
+                let sid = VibexSessionId::new();
+                let now = unix_timestamp_ms();
+                let session = AgentSession {
+                    id: sid.clone(),
+                    title: format!("{} Home", created.name),
+                    project_id: home_project.id,
+                    workspace_id: home_ws.id.clone(),
+                    workspace_root: home_ws.root_path.clone(),
+                    workspace_mode: WorkspaceMode::CurrentCheckout,
+                    agent_id: AgentId::parse("codex").expect("agent id"),
+                    transport: vibex_core::SessionTransport::Acp,
+                    terminal: None,
+                    tools: SessionToolSettings::default(),
+                    state: AgentSessionState::Idle,
+                    safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                    last_message_at_ms: now,
+                    archived_at_ms: None,
+                    deleted_at_ms: None,
+                };
+                TimelineRepository::insert_session_and_append_many(&mut conn, &session, &[])
+                    .expect("seed home session");
+                BotRepository::set_home_session(&conn, &created.id, Some(&sid))
+                    .expect("link home session");
+                sid
+            }
+        };
+        let first = bots
+            .service
+            .append_fallback_initial_greeting(&created, &home_sid, &[])
+            .expect("append fallback");
+        assert!(first.is_some());
+        // Second call must be idempotent and skip once an AgentMessage exists.
+        let second = bots
+            .service
+            .append_fallback_initial_greeting(&created, &home_sid, &[])
+            .expect("idempotent second fallback");
+        assert!(second.is_none());
 
         let _ = runtime.shutdown().await;
     }

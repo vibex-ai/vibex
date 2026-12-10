@@ -1,7 +1,13 @@
 //! Center IM chat stage for Direct Bot conversations, Multi-Bot Group Rooms,
 //! and the inline `To:` New Group composer, rendered in Native Shell (`nsh`).
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 
 use nsh_base::{
     button, input,
@@ -9,13 +15,19 @@ use nsh_base::{
 };
 use nsh_core::prelude::*;
 use vibex_core::{
-    AgentMessagePhase, BotAvatar, BotAvatarKind, BotExpressionState, BotId, BotInboxMarkState,
-    BotRoomMessage, BotRoomSenderKind, BotSoulDriftResolution, BotStatusSnapshot,
-    BotTimelineEventKind, BotTimelineEventPayload, ProjectId, TimelineItem, TimelinePayload,
-    VIBEX_USE_REACTION_CORRELATION_PREFIX,
+    AgentMessagePhase, BOT_FIRST_LOOK_GREETING_POLICY_ID, BotAvatar, BotAvatarKind,
+    BotExpressionState, BotId, BotInboxMarkState, BotRoomMessage, BotRoomSenderKind,
+    BotSoulDriftResolution, BotStatusSnapshot, BotTimelineEventKind, BotTimelineEventPayload,
+    BotWorkerSummary, CommandStatus, ElicitationResolution, FileOperationKind, MessageProvenance,
+    PlanStepPayload, PlanStepStatus, ProjectId, TimelineItem, TimelinePayload, ToolCallStatus,
+    UiSurfaceId, UserMessagePayload, VIBEX_USE_REACTION_CORRELATION_PREFIX,
 };
 
-use vibex_ui::bot_avatar::{AvatarMood, AvatarMotionState, GazeTarget};
+use vibex_ui::{
+    agent::ElicitationFormDraft,
+    bot_avatar::{AvatarMood, AvatarMotionState, GazeTarget},
+    ui_surface::{UiSurfaceFormState, resolve_session_ui_surfaces},
+};
 
 use crate::{
     avatar::{
@@ -26,6 +38,10 @@ use crate::{
         BotSpaceAppearance, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
     },
     controls::{badge_pill, format_time_hm, gradient_button, icon_btn, pill_button},
+    forms::{
+        humanize_permission_card, humanize_tool_activity, render_bot_elicitation_card,
+        render_bot_ui_surface_card,
+    },
     icons,
     runtime_picker::{
         BotRuntimePickerSignals, render_brand_icon, render_runtime_popover_card,
@@ -33,8 +49,8 @@ use crate::{
         summarize_runtime,
     },
     theme::{
-        SpaceTheme, avatar_color_label, bot_palette, contrast_fg, mix_hsla, species_label,
-        with_alpha,
+        BotPalette, SpaceTheme, avatar_color_label, bot_palette, contrast_fg, mix_hsla,
+        species_label, with_alpha,
     },
 };
 
@@ -266,10 +282,19 @@ fn render_quick_action_row(
         )
 }
 
+fn is_internal_greeting_trigger(msg: &UserMessagePayload) -> bool {
+    matches!(
+        &msg.provenance,
+        MessageProvenance::SystemContinuation { policy_id, .. }
+            if policy_id == BOT_FIRST_LOOK_GREETING_POLICY_ID
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum DirectEntryKind {
     User,
     Bot,
+    Form,
     System,
 }
 
@@ -278,6 +303,10 @@ enum DirectRenderEntry {
     TimelineItem {
         orig_idx: usize,
         kind: DirectEntryKind,
+        ts_ms: i64,
+    },
+    UiSurface {
+        surface_id: UiSurfaceId,
         ts_ms: i64,
     },
     StreamingBot {
@@ -290,13 +319,16 @@ impl DirectRenderEntry {
     fn kind(&self) -> DirectEntryKind {
         match self {
             Self::TimelineItem { kind, .. } => *kind,
+            Self::UiSurface { .. } => DirectEntryKind::Form,
             Self::StreamingBot { .. } => DirectEntryKind::Bot,
         }
     }
 
     fn ts_ms(&self) -> i64 {
         match self {
-            Self::TimelineItem { ts_ms, .. } | Self::StreamingBot { ts_ms, .. } => *ts_ms,
+            Self::TimelineItem { ts_ms, .. }
+            | Self::UiSurface { ts_ms, .. }
+            | Self::StreamingBot { ts_ms, .. } => *ts_ms,
         }
     }
 }
@@ -304,9 +336,12 @@ impl DirectRenderEntry {
 /// Projects raw direct-session timeline items into visible render entries,
 /// coalescing incremental [`TimelinePayload::AgentMessageDelta`] chunks into a
 /// live streaming Bot bubble whenever no finalized [`TimelinePayload::AgentMessage`]
-/// has superseded that turn yet.
+/// has superseded that turn yet. Internal greeting bootstrap prompts are hidden,
+/// while interactive elicitation forms and deduplicated `UiSurface` cards are
+/// surfaced inline.
 fn collect_direct_chat_entries(timeline: &[TimelineItem]) -> (Vec<DirectRenderEntry>, bool) {
     let mut entries = Vec::new();
+    let mut ui_surface_positions: HashMap<UiSurfaceId, usize> = HashMap::new();
     let mut pending_text = String::new();
     let mut pending_ts: Option<i64> = None;
     let mut pending_saw_final_answer = false;
@@ -330,15 +365,17 @@ fn collect_direct_chat_entries(timeline: &[TimelineItem]) -> (Vec<DirectRenderEn
     for (idx, item) in timeline.iter().enumerate() {
         match &item.payload {
             TimelinePayload::UserMessage(msg) => {
-                if msg.text.trim().is_empty() && msg.attachments.is_empty() {
-                    continue;
-                }
                 flush_pending(
                     &mut entries,
                     &mut pending_text,
                     &mut pending_ts,
                     &mut pending_saw_final_answer,
                 );
+                if is_internal_greeting_trigger(msg)
+                    || (msg.text.trim().is_empty() && msg.attachments.is_empty())
+                {
+                    continue;
+                }
                 entries.push(DirectRenderEntry::TimelineItem {
                     orig_idx: idx,
                     kind: DirectEntryKind::User,
@@ -373,6 +410,35 @@ fn collect_direct_chat_entries(timeline: &[TimelineItem]) -> (Vec<DirectRenderEn
                     kind: DirectEntryKind::Bot,
                     ts_ms: item.timestamp_ms,
                 });
+            }
+            TimelinePayload::ElicitationRequest(_) => {
+                flush_pending(
+                    &mut entries,
+                    &mut pending_text,
+                    &mut pending_ts,
+                    &mut pending_saw_final_answer,
+                );
+                entries.push(DirectRenderEntry::TimelineItem {
+                    orig_idx: idx,
+                    kind: DirectEntryKind::Form,
+                    ts_ms: item.timestamp_ms,
+                });
+            }
+            TimelinePayload::UiSurface(payload) => {
+                flush_pending(
+                    &mut entries,
+                    &mut pending_text,
+                    &mut pending_ts,
+                    &mut pending_saw_final_answer,
+                );
+                if !ui_surface_positions.contains_key(&payload.surface_id) {
+                    let pos = entries.len();
+                    ui_surface_positions.insert(payload.surface_id.clone(), pos);
+                    entries.push(DirectRenderEntry::UiSurface {
+                        surface_id: payload.surface_id.clone(),
+                        ts_ms: item.timestamp_ms,
+                    });
+                }
             }
             TimelinePayload::SystemNotice(notice) => {
                 if BotTimelineEventPayload::try_parse_from_notice(
@@ -416,6 +482,994 @@ fn collect_direct_chat_entries(timeline: &[TimelineItem]) -> (Vec<DirectRenderEn
     let has_active_streaming =
         matches!(entries.last(), Some(DirectRenderEntry::StreamingBot { .. }));
     (entries, has_active_streaming)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BotToolActivityState {
+    Running,
+    Completed,
+    Failed,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct BotToolActivityRow {
+    key: String,
+    label: String,
+    detail: Option<String>,
+    state: BotToolActivityState,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+struct TurnToolActivitySummary {
+    turn_key: i64,
+    items: Vec<BotToolActivityRow>,
+    running_count: usize,
+    failed_count: usize,
+}
+
+impl TurnToolActivitySummary {
+    fn headline(&self, is_working: bool, locale: BotSpaceLocale) -> String {
+        if let Some(active) = self
+            .items
+            .iter()
+            .rev()
+            .find(|row| row.state == BotToolActivityState::Running)
+        {
+            if self.running_count > 1 {
+                return format!("{} (+{})", active.label, self.running_count - 1);
+            }
+            return active.label.clone();
+        }
+        if is_working {
+            return locale
+                .tr(
+                    "Thinking through your request…",
+                    "正在思考并梳理回复…",
+                    "正在思考並梳理回覆…",
+                )
+                .to_string();
+        }
+        if self.items.len() == 1 {
+            return self.items[0].label.clone();
+        }
+        if !self.items.is_empty() {
+            return locale.tr_fmt(
+                "Completed {n} steps",
+                "本轮已完成 {n} 项操作",
+                "本輪已完成 {n} 項操作",
+                &[("n", self.items.len().to_string())],
+            );
+        }
+        String::new()
+    }
+}
+
+fn clean_activity_detail(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || trimmed.starts_with("Agent-delegation_")
+        || trimmed.starts_with("Embedded-browser_")
+        || trimmed.starts_with("Phone-virtual-screen_")
+    {
+        return None;
+    }
+    let single_line = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = single_line.chars();
+    for _ in 0..64 {
+        if let Some(ch) = chars.next() {
+            out.push(ch);
+        } else {
+            return Some(out);
+        }
+    }
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    Some(out)
+}
+
+fn tool_status_to_activity_state(status: ToolCallStatus) -> BotToolActivityState {
+    match status {
+        ToolCallStatus::Started | ToolCallStatus::Progress => BotToolActivityState::Running,
+        ToolCallStatus::Completed => BotToolActivityState::Completed,
+        ToolCallStatus::Failed => BotToolActivityState::Failed,
+    }
+}
+
+/// Collects humanized tool/worker activity for the current open turn so the
+/// Bot chat can display a compact mini-Bot status pill above the composer
+/// instead of flooding the message stream with raw tool-call cards.
+fn collect_turn_tool_activities(
+    timeline: &[TimelineItem],
+    active_workers: &[BotWorkerSummary],
+    locale: BotSpaceLocale,
+) -> TurnToolActivitySummary {
+    let turn_start = timeline
+        .iter()
+        .rposition(|item| matches!(item.payload, TimelinePayload::UserMessage(_)))
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let turn_key = turn_start
+        .checked_sub(1)
+        .and_then(|idx| timeline.get(idx))
+        .map(|item| item.sequence)
+        .unwrap_or(0);
+
+    let mut items: Vec<BotToolActivityRow> = Vec::new();
+    let mut index_by_key: HashMap<String, usize> = HashMap::new();
+
+    let upsert = |items: &mut Vec<BotToolActivityRow>,
+                  index_by_key: &mut HashMap<String, usize>,
+                  row: BotToolActivityRow| {
+        if let Some(&pos) = index_by_key.get(&row.key) {
+            items[pos] = row;
+        } else {
+            let pos = items.len();
+            index_by_key.insert(row.key.clone(), pos);
+            items.push(row);
+        }
+    };
+
+    for item in &timeline[turn_start..] {
+        match &item.payload {
+            TimelinePayload::ToolCall(tc) => {
+                let state = tool_status_to_activity_state(tc.status);
+                let Some(label) = humanize_tool_activity(
+                    &tc.tool_name,
+                    &tc.summary,
+                    state == BotToolActivityState::Running,
+                    locale,
+                ) else {
+                    continue;
+                };
+                let key = if tc.tool_call_id.trim().is_empty() {
+                    format!("tool-seq:{}", item.sequence)
+                } else {
+                    format!("tool:{}", tc.tool_call_id)
+                };
+                let detail = clean_activity_detail(&tc.summary)
+                    .or_else(|| tc.input_summary.as_deref().and_then(clean_activity_detail))
+                    .filter(|d| !d.eq_ignore_ascii_case(tc.tool_name.trim()) && d != &label);
+                upsert(
+                    &mut items,
+                    &mut index_by_key,
+                    BotToolActivityRow {
+                        key,
+                        label,
+                        detail,
+                        state,
+                    },
+                );
+            }
+            TimelinePayload::Command(cmd) => {
+                let state = match cmd.status {
+                    CommandStatus::Started => BotToolActivityState::Running,
+                    CommandStatus::Completed => BotToolActivityState::Completed,
+                    CommandStatus::Failed => BotToolActivityState::Failed,
+                };
+                let label = match state {
+                    BotToolActivityState::Running => locale
+                        .tr(
+                            "Running a command…",
+                            "正在执行终端命令…",
+                            "正在執行終端命令…",
+                        )
+                        .to_string(),
+                    BotToolActivityState::Completed => locale
+                        .tr("Ran a command", "已执行终端命令", "已執行終端命令")
+                        .to_string(),
+                    BotToolActivityState::Failed => locale
+                        .tr(
+                            "Command ran into an issue",
+                            "终端命令执行失败",
+                            "終端命令執行失敗",
+                        )
+                        .to_string(),
+                };
+                let key = item
+                    .provider_correlation_id
+                    .as_deref()
+                    .map(|c| format!("cmd-corr:{c}"))
+                    .unwrap_or_else(|| format!("cmd:{}", cmd.command.trim()));
+                upsert(
+                    &mut items,
+                    &mut index_by_key,
+                    BotToolActivityRow {
+                        key,
+                        label,
+                        detail: clean_activity_detail(&cmd.command),
+                        state,
+                    },
+                );
+            }
+            TimelinePayload::FileOperation(op) => {
+                let label = match op.operation {
+                    FileOperationKind::Read => locale.tr("Read a file", "已查阅文件", "已查閱檔案"),
+                    FileOperationKind::Write => {
+                        locale.tr("Wrote a file", "已写入文件", "已寫入檔案")
+                    }
+                    FileOperationKind::Edit => {
+                        locale.tr("Updated a file", "已修改文件", "已修改檔案")
+                    }
+                    FileOperationKind::Delete => {
+                        locale.tr("Removed a file", "已删除文件", "已刪除檔案")
+                    }
+                    FileOperationKind::Move => {
+                        locale.tr("Moved a file", "已移动文件", "已移動檔案")
+                    }
+                }
+                .to_string();
+                let basename = std::path::Path::new(op.path.trim())
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
+                    .or_else(|| clean_activity_detail(&op.path));
+                let key = format!("file:{:?}:{}", op.operation, op.path.trim());
+                upsert(
+                    &mut items,
+                    &mut index_by_key,
+                    BotToolActivityRow {
+                        key,
+                        label,
+                        detail: basename,
+                        state: BotToolActivityState::Completed,
+                    },
+                );
+            }
+            TimelinePayload::WebSearch(ws) => {
+                let state = tool_status_to_activity_state(ws.status);
+                let label = match state {
+                    BotToolActivityState::Running => locale
+                        .tr(
+                            "Searching the web…",
+                            "正在检索网页信息…",
+                            "正在檢索網頁資訊…",
+                        )
+                        .to_string(),
+                    BotToolActivityState::Completed => locale
+                        .tr("Searched the web", "已检索网页信息", "已檢索網頁資訊")
+                        .to_string(),
+                    BotToolActivityState::Failed => locale
+                        .tr("Web search failed", "网页检索失败", "網頁檢索失敗")
+                        .to_string(),
+                };
+                upsert(
+                    &mut items,
+                    &mut index_by_key,
+                    BotToolActivityRow {
+                        key: format!("search:{}", ws.query.trim()),
+                        label,
+                        detail: clean_activity_detail(&ws.query),
+                        state,
+                    },
+                );
+            }
+            TimelinePayload::ImageGeneration(img) => {
+                let state = tool_status_to_activity_state(img.status);
+                let label = match state {
+                    BotToolActivityState::Running => locale
+                        .tr(
+                            "Generating an image…",
+                            "正在生成图片素材…",
+                            "正在生成圖片素材…",
+                        )
+                        .to_string(),
+                    BotToolActivityState::Completed => locale
+                        .tr("Generated an image", "已生成图片素材", "已生成圖片素材")
+                        .to_string(),
+                    BotToolActivityState::Failed => locale
+                        .tr("Image generation failed", "图片生成失败", "圖片生成失敗")
+                        .to_string(),
+                };
+                upsert(
+                    &mut items,
+                    &mut index_by_key,
+                    BotToolActivityRow {
+                        key: format!("image:{}", item.id.as_str()),
+                        label,
+                        detail: clean_activity_detail(&img.summary),
+                        state,
+                    },
+                );
+            }
+            TimelinePayload::Collaboration(collab) => {
+                let state = tool_status_to_activity_state(collab.status);
+                let label = match state {
+                    BotToolActivityState::Running => locale
+                        .tr(
+                            "Coordinating with a background Agent…",
+                            "正在与协作 Agent 联动…",
+                            "正在與協作 Agent 聯動…",
+                        )
+                        .to_string(),
+                    BotToolActivityState::Completed => locale
+                        .tr(
+                            "Coordinated with a background Agent",
+                            "已与协作 Agent 完成联动",
+                            "已與協作 Agent 完成聯動",
+                        )
+                        .to_string(),
+                    BotToolActivityState::Failed => locale
+                        .tr(
+                            "Agent coordination ran into an issue",
+                            "协作 Agent 处理遇到问题",
+                            "協作 Agent 處理遇到問題",
+                        )
+                        .to_string(),
+                };
+                let key = collab
+                    .delegation_id
+                    .as_ref()
+                    .map(|id| format!("collab:{}", id.as_str()))
+                    .unwrap_or_else(|| format!("collab-seq:{}", item.sequence));
+                upsert(
+                    &mut items,
+                    &mut index_by_key,
+                    BotToolActivityRow {
+                        key,
+                        label,
+                        detail: collab
+                            .agent_label
+                            .as_deref()
+                            .and_then(clean_activity_detail)
+                            .or_else(|| clean_activity_detail(&collab.summary)),
+                        state,
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+
+    for worker in active_workers {
+        let title = worker.title.trim();
+        let label = if title.is_empty() {
+            locale
+                .tr(
+                    "Background Agent is working…",
+                    "后台工程 Agent 正在执行任务…",
+                    "後台工程 Agent 正在執行任務…",
+                )
+                .to_string()
+        } else {
+            locale.tr_fmt(
+                "Background Agent: {title}",
+                "后台 Agent 处理中：{title}",
+                "後台 Agent 處理中：{title}",
+                &[("title", title.to_string())],
+            )
+        };
+        upsert(
+            &mut items,
+            &mut index_by_key,
+            BotToolActivityRow {
+                key: format!("worker:{}", worker.delegation_id.as_str()),
+                label,
+                detail: clean_activity_detail(&worker.status),
+                state: BotToolActivityState::Running,
+            },
+        );
+    }
+
+    let running_count = items
+        .iter()
+        .filter(|r| r.state == BotToolActivityState::Running)
+        .count();
+    let failed_count = items
+        .iter()
+        .filter(|r| r.state == BotToolActivityState::Failed)
+        .count();
+
+    TurnToolActivitySummary {
+        turn_key,
+        items,
+        running_count,
+        failed_count,
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct BotActivePlan {
+    plan_key: String,
+    title: String,
+    steps: Vec<PlanStepPayload>,
+    completed_count: usize,
+    total_count: usize,
+    running_step: Option<String>,
+    all_completed: bool,
+}
+
+/// Extracts the latest non-empty `Plan` or `TodoUpdate` from the Bot's direct
+/// timeline so it can be pinned as a sleek collapsible checklist above the
+/// composer instead of scrolling out of sight.
+fn collect_active_plan(timeline: &[TimelineItem]) -> Option<BotActivePlan> {
+    for item in timeline.iter().rev() {
+        let (raw_title, steps) = match &item.payload {
+            TimelinePayload::Plan(plan) if !plan.steps.is_empty() => {
+                (plan.title.as_str(), plan.steps.clone())
+            }
+            TimelinePayload::TodoUpdate(todo) if !todo.items.is_empty() => {
+                (todo.title.as_str(), todo.items.clone())
+            }
+            _ => continue,
+        };
+
+        let total_count = steps.len();
+        let completed_count = steps
+            .iter()
+            .filter(|s| s.status == PlanStepStatus::Completed)
+            .count();
+        let running_step = steps
+            .iter()
+            .find(|s| s.status == PlanStepStatus::Running)
+            .or_else(|| steps.iter().find(|s| s.status == PlanStepStatus::Pending))
+            .map(|s| s.title.clone());
+        let all_completed = total_count > 0 && completed_count == total_count;
+
+        return Some(BotActivePlan {
+            plan_key: format!("plan:{}", item.id.as_str()),
+            title: raw_title.trim().to_string(),
+            steps,
+            completed_count,
+            total_count,
+            running_step,
+            all_completed,
+        });
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_bot_plan_dock(
+    plan: &BotActivePlan,
+    pal: BotPalette,
+    theme: SpaceTheme,
+    locale: BotSpaceLocale,
+    max_w: Length,
+    plan_collapsed_override: Signal<Option<(String, bool)>>,
+    dismissed_plan_key: Signal<Option<String>>,
+) -> AnyElement {
+    let is_collapsed = match plan_collapsed_override.get() {
+        Some((ref key, collapsed)) if key == &plan.plan_key => collapsed,
+        _ => plan.all_completed,
+    };
+
+    let heading = if plan.title.is_empty() {
+        locale.tr("Plan", "当前计划", "目前計畫").to_string()
+    } else {
+        plan.title.clone()
+    };
+
+    let progress_pct = if plan.total_count == 0 {
+        0.0
+    } else {
+        (plan.completed_count as f32 / plan.total_count as f32).clamp(0.0, 1.0)
+    };
+    let progress_text = format!("{}/{}", plan.completed_count, plan.total_count);
+    let collapsed_hint = if plan.all_completed {
+        locale
+            .tr(
+                "All steps completed",
+                "计划步骤已全部完成",
+                "計畫步驟已全部完成",
+            )
+            .to_string()
+    } else {
+        plan.running_step.clone().unwrap_or_default()
+    };
+
+    let toggle_key = plan.plan_key.clone();
+    let next_collapsed = !is_collapsed;
+    let dismiss_key = plan.plan_key.clone();
+
+    let mut header_row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .px(px(12.0))
+        .py(px(8.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            button()
+                .on_press(move || {
+                    plan_collapsed_override.set(Some((toggle_key.clone(), next_collapsed)));
+                })
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .cursor_pointer()
+                .child(
+                    view()
+                        .size(px(20.0))
+                        .rounded(px(6.0))
+                        .bg(if plan.all_completed {
+                            with_alpha(theme.success, 0.14)
+                        } else {
+                            pal.soft_tint
+                        })
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(
+                            svg(if plan.all_completed {
+                                icons::check()
+                            } else {
+                                icons::list_checks()
+                            })
+                            .size(px(12.0))
+                            .text_color(if plan.all_completed {
+                                theme.success
+                            } else {
+                                pal.accent
+                            }),
+                        ),
+                )
+                .child(
+                    text(heading)
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.fg)
+                        .flex_shrink_0(),
+                )
+                .child(if is_collapsed && !collapsed_hint.is_empty() {
+                    text(format!("· {collapsed_hint}"))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(11.5))
+                        .text_color(theme.fg_muted)
+                        .truncate()
+                        .into_element()
+                } else {
+                    view().flex_1().into_element()
+                })
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_shrink_0()
+                        .child(
+                            view()
+                                .w(px(40.0))
+                                .h(px(4.0))
+                                .rounded_full()
+                                .bg(theme.surface_subtle)
+                                .overflow_hidden()
+                                .child(
+                                    view()
+                                        .h_full()
+                                        .w(percentage(progress_pct))
+                                        .rounded_full()
+                                        .bg(if plan.all_completed {
+                                            theme.success
+                                        } else {
+                                            pal.accent
+                                        }),
+                                ),
+                        )
+                        .child(
+                            text(progress_text)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_muted),
+                        )
+                        .child(
+                            svg(if is_collapsed {
+                                icons::chevron_up()
+                            } else {
+                                icons::chevron_down()
+                            })
+                            .size(px(12.0))
+                            .text_color(theme.fg_muted),
+                        ),
+                ),
+        );
+
+    if plan.all_completed {
+        header_row = header_row.child(icon_btn(
+            icons::x_mark(),
+            20.0,
+            11.0,
+            theme.fg_muted,
+            theme.surface_hover,
+            None,
+            move || dismissed_plan_key.set(Some(dismiss_key.clone())),
+        ));
+    }
+
+    let mut card = view()
+        .w_full()
+        .max_w(max_w)
+        .mb(px(6.0))
+        .rounded(px(14.0))
+        .bg(theme.surface_card)
+        .border(px(1.0))
+        .border_color(theme.border_subtle)
+        .overflow_hidden()
+        .child(header_row);
+
+    if !is_collapsed {
+        let mut steps_col = view().w_full().px(px(12.0)).pb(px(9.0)).gap(px(5.0));
+        for step in &plan.steps {
+            let (icon_el, title_color, weight) = match step.status {
+                PlanStepStatus::Completed => (
+                    view()
+                        .size(px(15.0))
+                        .rounded_full()
+                        .bg(with_alpha(theme.success, 0.16))
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(svg(icons::check()).size(px(9.5)).text_color(theme.success))
+                        .into_element(),
+                    theme.fg_muted,
+                    FontWeight::NORMAL,
+                ),
+                PlanStepStatus::Running => (
+                    view()
+                        .size(px(15.0))
+                        .rounded_full()
+                        .bg(pal.soft_tint)
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(
+                            view()
+                                .size(px(6.5))
+                                .rounded_full()
+                                .bg(pal.accent)
+                                .animate_pulse(),
+                        )
+                        .into_element(),
+                    theme.fg,
+                    FontWeight::MEDIUM,
+                ),
+                PlanStepStatus::Failed => (
+                    view()
+                        .size(px(15.0))
+                        .rounded_full()
+                        .bg(with_alpha(theme.danger, 0.14))
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(
+                            svg(icons::alert_triangle())
+                                .size(px(9.5))
+                                .text_color(theme.danger),
+                        )
+                        .into_element(),
+                    theme.danger,
+                    FontWeight::MEDIUM,
+                ),
+                PlanStepStatus::Pending => (
+                    view()
+                        .size(px(15.0))
+                        .rounded_full()
+                        .border(px(1.5))
+                        .border_color(theme.border)
+                        .flex_shrink_0()
+                        .into_element(),
+                    theme.fg_secondary,
+                    FontWeight::NORMAL,
+                ),
+            };
+
+            steps_col = steps_col.child(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(icon_el)
+                    .child(
+                        text(step.title.clone())
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(12.0))
+                            .font_weight(weight)
+                            .text_color(title_color)
+                            .truncate(),
+                    ),
+            );
+        }
+
+        card = card
+            .child(view().w_full().h(px(1.0)).bg(theme.border_subtle))
+            .child(
+                scroll()
+                    .w_full()
+                    .max_h(px(164.0))
+                    .pt(px(7.0))
+                    .child(steps_col),
+            );
+    }
+
+    card.into_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_bot_tool_activity_bar(
+    bot_id: &BotId,
+    avatar: &BotAvatar,
+    expression: BotExpressionState,
+    activity: &TurnToolActivitySummary,
+    is_working: bool,
+    pal: BotPalette,
+    theme: SpaceTheme,
+    locale: BotSpaceLocale,
+    max_w: Length,
+    tool_drawer_open: Signal<bool>,
+    avatar_clock: AvatarLiveClock,
+) -> AnyElement {
+    let has_items = !activity.items.is_empty();
+    let is_running = activity.running_count > 0 || is_working;
+    let headline = activity.headline(is_working, locale);
+    let drawer_open = has_items && tool_drawer_open.get();
+
+    let mini_motion = if is_running {
+        AvatarMotionState::Working
+    } else if activity.failed_count > 0 {
+        AvatarMotionState::Blocked
+    } else {
+        AvatarMotionState::Idle
+    };
+
+    let mut wrapper = view().w_full().max_w(max_w).mb(px(6.0)).items_start();
+
+    if drawer_open {
+        let mut list = view().w_full().p(px(10.0)).gap(px(6.0));
+        for row in &activity.items {
+            let dot = match row.state {
+                BotToolActivityState::Running => view()
+                    .size(px(14.0))
+                    .rounded_full()
+                    .bg(pal.soft_tint)
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(
+                        view()
+                            .size(px(6.0))
+                            .rounded_full()
+                            .bg(pal.accent)
+                            .animate_pulse(),
+                    )
+                    .into_element(),
+                BotToolActivityState::Completed => view()
+                    .size(px(14.0))
+                    .rounded_full()
+                    .bg(with_alpha(theme.success, 0.14))
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(svg(icons::check()).size(px(9.0)).text_color(theme.success))
+                    .into_element(),
+                BotToolActivityState::Failed => view()
+                    .size(px(14.0))
+                    .rounded_full()
+                    .bg(with_alpha(theme.danger, 0.14))
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(
+                        svg(icons::alert_triangle())
+                            .size(px(9.0))
+                            .text_color(theme.danger),
+                    )
+                    .into_element(),
+            };
+
+            let mut text_col = view().flex_1().min_w(px(0.0)).gap(px(1.0)).child(
+                text(row.label.clone())
+                    .text_size(px(12.0))
+                    .font_weight(if row.state == BotToolActivityState::Running {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if row.state == BotToolActivityState::Failed {
+                        theme.danger
+                    } else if row.state == BotToolActivityState::Running {
+                        theme.fg
+                    } else {
+                        theme.fg_secondary
+                    })
+                    .truncate(),
+            );
+            if let Some(detail) = row.detail.as_ref() {
+                text_col = text_col.child(
+                    text(detail.clone())
+                        .text_size(px(11.0))
+                        .text_color(theme.fg_muted)
+                        .truncate(),
+                );
+            }
+
+            list = list.child(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(dot)
+                    .child(text_col),
+            );
+        }
+
+        let header_title = locale.tr("Recent activity", "本轮动态", "本輪動態");
+        wrapper = wrapper.child(
+            view()
+                .w_full()
+                .max_w(px(420.0))
+                .mb(px(6.0))
+                .rounded(px(14.0))
+                .bg(theme.surface_card)
+                .border(px(1.0))
+                .border_color(theme.border_subtle)
+                .shadow_sm()
+                .overflow_hidden()
+                .child(
+                    view()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(6.5))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            text(header_title)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg_muted),
+                        )
+                        .child(icon_btn(
+                            icons::x_mark(),
+                            18.0,
+                            10.0,
+                            theme.fg_muted,
+                            theme.surface_hover,
+                            None,
+                            move || tool_drawer_open.set(false),
+                        )),
+                )
+                .child(view().w_full().h(px(1.0)).bg(theme.border_subtle))
+                .child(scroll().w_full().max_h(px(168.0)).child(list)),
+        );
+    }
+
+    let pill_border = if is_running {
+        with_alpha(pal.accent, 0.36)
+    } else {
+        theme.border_subtle
+    };
+    let pill_bg = theme.surface_card;
+    let pill_hover = theme.surface_hover;
+
+    let mut pill_content = view()
+        .flex_row()
+        .items_center()
+        .gap(px(7.0))
+        .min_w(px(0.0))
+        .child(bot_avatar_live_passive_motion(
+            bot_id.as_str(),
+            avatar,
+            expression,
+            mini_motion,
+            AvatarMood::Neutral,
+            None,
+            22.0,
+            theme.dark,
+            false,
+            avatar_clock,
+        ))
+        .child(
+            text(headline)
+                .max_w(px(320.0))
+                .text_size(px(12.0))
+                .font_weight(if is_running {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if is_running {
+                    theme.fg
+                } else {
+                    theme.fg_secondary
+                })
+                .truncate(),
+        );
+
+    if has_items {
+        let count_text = if activity.running_count > 0 {
+            format!(
+                "{}/{}",
+                activity.items.len().saturating_sub(activity.running_count),
+                activity.items.len()
+            )
+        } else {
+            activity.items.len().to_string()
+        };
+        pill_content = pill_content
+            .child(
+                view()
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded_full()
+                    .bg(if is_running {
+                        pal.soft_tint
+                    } else {
+                        theme.surface_subtle
+                    })
+                    .child(
+                        text(count_text)
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_running {
+                                pal.accent
+                            } else {
+                                theme.fg_muted
+                            }),
+                    ),
+            )
+            .child(
+                svg(if drawer_open {
+                    icons::chevron_down()
+                } else {
+                    icons::chevron_up()
+                })
+                .size(px(11.5))
+                .text_color(theme.fg_muted),
+            );
+    }
+
+    let pill: AnyElement = if has_items {
+        button()
+            .on_press(move || tool_drawer_open.update(|v| *v = !*v))
+            .h(px(30.0))
+            .pl(px(5.0))
+            .pr(px(10.0))
+            .rounded_full()
+            .bg(pill_bg)
+            .border(px(1.0))
+            .border_color(pill_border)
+            .flex_row()
+            .items_center()
+            .cursor_pointer()
+            .transition_all()
+            .duration(130.0)
+            .ease_out()
+            .hover(move |s| s.bg(pill_hover))
+            .active(|s| s.scale(0.98))
+            .child(pill_content)
+            .into_element()
+    } else {
+        view()
+            .h(px(30.0))
+            .pl(px(5.0))
+            .pr(px(11.0))
+            .rounded_full()
+            .bg(pill_bg)
+            .border(px(1.0))
+            .border_color(pill_border)
+            .flex_row()
+            .items_center()
+            .child(pill_content)
+            .into_element()
+    };
+
+    wrapper.child(pill).into_element()
 }
 
 /// Collects the latest emoji reaction attached to each user message item ID
@@ -885,7 +1939,8 @@ fn direct_timeline_counts(timeline: &[TimelineItem]) -> (usize, usize) {
     for item in timeline {
         match &item.payload {
             TimelinePayload::UserMessage(msg)
-                if !msg.text.trim().is_empty() || !msg.attachments.is_empty() =>
+                if !is_internal_greeting_trigger(msg)
+                    && (!msg.text.trim().is_empty() || !msg.attachments.is_empty()) =>
             {
                 user_count += 1;
             }
@@ -1119,11 +2174,16 @@ fn derive_direct_avatar_behavior_with_session_state(
         }
     }
 
+    let has_blocking_ui_surface = resolve_session_ui_surfaces(timeline)
+        .values()
+        .any(|surface| surface.is_blocking() && !surface.is_settled());
+
     if !status.needs_you.is_empty()
         || matches!(status.expression, BotExpressionState::NeedsYou)
         || has_action_error
         || has_soul_drift
         || pending_approval_depth > 0
+        || has_blocking_ui_surface
     {
         return (AvatarMotionState::Blocked, AvatarMood::Neutral, None);
     }
@@ -1214,6 +2274,13 @@ pub fn render_direct_chat_stage(
     let pending_outgoing = signal(PendingOutgoingState::default());
     let composer_focused = signal(false);
     let composer_height = signal(72.0f32);
+    let elicitation_drafts = signal(HashMap::<String, ElicitationFormDraft>::new());
+    let elicitation_errors = signal(HashMap::<String, String>::new());
+    let ui_surface_forms = signal(HashMap::<String, UiSurfaceFormState>::new());
+    let tool_drawer_open = signal(false);
+    let plan_collapsed_override = signal(Option::<(String, bool)>::None);
+    let dismissed_plan_key = signal(Option::<String>::None);
+    let expanded_approval_tech = signal(HashSet::<String>::new());
 
     // Reconcile optimistic user messages, awaiting-reply indicator, and celebrate
     // newly completed assistant replies with a brief joyful avatar hop.
@@ -1722,9 +2789,33 @@ pub fn render_direct_chat_stage(
             } else {
                 HashMap::new()
             };
+            let elicitation_resolutions: HashMap<&str, &ElicitationResolution> = snap
+                .direct_timeline
+                .iter()
+                .filter_map(|item| match &item.payload {
+                    TimelinePayload::ElicitationResolution(res) => {
+                        Some((res.request_id.as_str(), res))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let resolved_ui_surfaces = resolve_session_ui_surfaces(&snap.direct_timeline);
+            let has_pending_elicitation = snap.direct_timeline.iter().any(|item| {
+                matches!(
+                    &item.payload,
+                    TimelinePayload::ElicitationRequest(req)
+                        if req.status == vibex_core::ElicitationRequestStatus::Pending
+                            && !elicitation_resolutions.contains_key(req.id.as_str())
+                )
+            });
+            let has_blocking_ui_surface = resolved_ui_surfaces
+                .values()
+                .any(|surface| surface.is_blocking() && !surface.is_settled());
+            let has_blocking_form = has_pending_elicitation || has_blocking_ui_surface;
 
-            let show_typing_early =
-                (is_working || effective_pending.awaiting_reply) && !has_active_streaming;
+            let show_typing_early = (is_working || effective_pending.awaiting_reply)
+                && !has_active_streaming
+                && !has_blocking_form;
             let is_initial_empty = visible_entries.is_empty()
                 && effective_pending.optimistic_messages.is_empty()
                 && status.needs_you.is_empty()
@@ -1762,13 +2853,13 @@ pub fn render_direct_chat_stage(
                 let same_as_prev = !show_time
                     && pos > 0
                     && visible_entries[pos - 1].kind() == kind
-                    && kind != DirectEntryKind::System;
+                    && !matches!(kind, DirectEntryKind::System | DirectEntryKind::Form);
                 let next_has_time_break = pos + 1 < visible_entries.len()
                     && visible_entries[pos + 1].ts_ms().saturating_sub(ts_ms) > 15 * 60 * 1_000;
                 let same_as_next = if pos + 1 < visible_entries.len() {
                     !next_has_time_break
                         && visible_entries[pos + 1].kind() == kind
-                        && kind != DirectEntryKind::System
+                        && !matches!(kind, DirectEntryKind::System | DirectEntryKind::Form)
                 } else {
                     kind == DirectEntryKind::User
                         && !effective_pending.optimistic_messages.is_empty()
@@ -1790,6 +2881,30 @@ pub fn render_direct_chat_stage(
                 };
 
                 match entry {
+                    DirectRenderEntry::UiSurface { surface_id, .. } => {
+                        if let Some(resolved) = resolved_ui_surfaces.get(surface_id) {
+                            stream = stream.child(
+                                view()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .pt(top_gap)
+                                    .flex_row()
+                                    .justify_start()
+                                    .child(render_bot_ui_surface_card(
+                                        resolved,
+                                        bot.home_session_id.clone(),
+                                        bot.id.clone(),
+                                        pal,
+                                        theme,
+                                        &snap.appearance,
+                                        locale,
+                                        bot_max_w,
+                                        bridge.clone(),
+                                        ui_surface_forms,
+                                    )),
+                            );
+                        }
+                    }
                     DirectRenderEntry::StreamingBot {
                         text: live_text, ..
                     } => {
@@ -2074,6 +3189,31 @@ pub fn render_direct_chat_stage(
                                     }
                                 }
                             }
+                            TimelinePayload::ElicitationRequest(req) => {
+                                let resolution =
+                                    elicitation_resolutions.get(req.id.as_str()).copied();
+                                stream = stream.child(
+                                    view()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .pt(top_gap)
+                                        .flex_row()
+                                        .justify_start()
+                                        .child(render_bot_elicitation_card(
+                                            req,
+                                            resolution,
+                                            bot.id.clone(),
+                                            &bot.name,
+                                            pal,
+                                            theme,
+                                            locale,
+                                            bot_max_w,
+                                            bridge.clone(),
+                                            elicitation_drafts,
+                                            elicitation_errors,
+                                        )),
+                                );
+                            }
                             TimelinePayload::Error(err) => {
                                 stream = stream.child(
                                     view()
@@ -2146,6 +3286,7 @@ pub fn render_direct_chat_stage(
             }
 
             // Inline Needs-You cards (both Bot inbox items and pending tool approvals)
+            let expanded_tech = expanded_approval_tech.get();
             for entry in status.needs_you.iter() {
                 let item_id = entry.item_id.clone();
                 let approval_request_id = entry.approval_request_id.clone();
@@ -2153,25 +3294,27 @@ pub fn render_direct_chat_stage(
                     .worker_session_id
                     .clone()
                     .unwrap_or_else(|| entry.session_id.clone());
-                let detail_text = if entry.detail.starts_with("Approval required (") {
-                    locale
-                        .tr(
-                            "This Bot wants to run a tool and is waiting for your confirmation.",
-                            "Bot 正在请求调用工具，需要你的确认后继续。",
-                            "Bot 正在請求呼叫工具，需要你的確認後繼續。",
-                        )
-                        .to_string()
+                let (display_title, detail_text, tech_ref) = if approval_request_id.is_some() {
+                    humanize_permission_card(&bot.name, &entry.title, &entry.detail, locale)
                 } else {
-                    entry.detail.clone()
+                    (entry.title.clone(), entry.detail.clone(), None)
                 };
+                let tech_key = approval_request_id
+                    .as_ref()
+                    .map(|id| id.as_str().to_string())
+                    .unwrap_or_else(|| entry.title.clone());
+                let show_tech = expanded_tech.contains(&tech_key);
+
                 let mut card = view()
                     .flex_shrink(1.0)
                     .w_full()
                     .min_w(px(0.0))
                     .max_w(px(540.0))
                     .p(px(14.0))
-                    .rounded(px(16.0))
+                    .rounded(px(18.0))
                     .bg(theme.surface_card)
+                    .border(px(1.0))
+                    .border_color(with_alpha(pal.accent, 0.28))
                     .gap(px(9.0))
                     .child(
                         view()
@@ -2182,18 +3325,40 @@ pub fn render_direct_chat_stage(
                             .justify_between()
                             .gap(px(8.0))
                             .child(
-                                text(entry.title.clone())
+                                view()
                                     .flex_1()
                                     .min_w(px(0.0))
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.fg)
-                                    .truncate(),
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        view()
+                                            .size(px(22.0))
+                                            .rounded(px(7.0))
+                                            .bg(pal.soft_tint)
+                                            .items_center()
+                                            .justify_center()
+                                            .flex_shrink_0()
+                                            .child(
+                                                svg(icons::shield_alert())
+                                                    .size(px(12.5))
+                                                    .text_color(pal.accent),
+                                            ),
+                                    )
+                                    .child(
+                                        text(display_title)
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.fg)
+                                            .truncate(),
+                                    ),
                             )
                             .child(badge_pill(
-                                locale.tr("Needs you", "待确认", "待確認"),
-                                with_alpha(theme.warning, 0.14),
-                                theme.warning,
+                                locale.tr("Quick check", "请你确认", "請你確認"),
+                                pal.soft_tint,
+                                pal.accent,
                             )),
                     );
 
@@ -2202,6 +3367,61 @@ pub fn render_direct_chat_stage(
                         text(detail_text)
                             .text_size(px(12.5))
                             .text_color(theme.fg_secondary),
+                    );
+                }
+
+                if let Some(tech) = tech_ref {
+                    let toggle_key = tech_key.clone();
+                    let label = if show_tech {
+                        locale.tr("Hide tool details", "收起技术详情", "收起技術詳情")
+                    } else {
+                        locale.tr("Tool details", "查看工具详情", "檢視工具詳情")
+                    };
+                    card = card.child(
+                        view()
+                            .w_full()
+                            .gap(px(4.0))
+                            .child(
+                                button()
+                                    .on_press(move || {
+                                        expanded_approval_tech.update(|set| {
+                                            if !set.remove(&toggle_key) {
+                                                set.insert(toggle_key.clone());
+                                            }
+                                        });
+                                    })
+                                    .self_start()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .cursor_pointer()
+                                    .child(
+                                        text(label).text_size(px(11.0)).text_color(theme.fg_muted),
+                                    )
+                                    .child(
+                                        svg(if show_tech {
+                                            icons::chevron_up()
+                                        } else {
+                                            icons::chevron_down()
+                                        })
+                                        .size(px(10.5))
+                                        .text_color(theme.fg_muted),
+                                    ),
+                            )
+                            .child(if show_tech {
+                                view()
+                                    .w_full()
+                                    .px(px(9.0))
+                                    .py(px(5.5))
+                                    .rounded(px(8.0))
+                                    .bg(theme.surface_subtle)
+                                    .child(
+                                        text(tech).text_size(px(11.0)).text_color(theme.fg_muted),
+                                    )
+                                    .into_element()
+                            } else {
+                                view().into_element()
+                            }),
                     );
                 }
 
@@ -2231,11 +3451,11 @@ pub fn render_direct_chat_stage(
                             .justify_end()
                             .gap(px(6.0))
                             .child(pill_button(
-                                locale.tr("Deny", "拒绝", "拒絕"),
+                                locale.tr("Not now", "暂时不用", "暫時不用"),
                                 Some(icons::x_mark()),
-                                with_alpha(theme.danger, 0.08),
-                                with_alpha(theme.danger, 0.16),
-                                theme.danger,
+                                theme.surface_subtle,
+                                theme.surface_hover,
+                                theme.fg_secondary,
                                 None,
                                 move || {
                                     b_deny.send(BotSpaceCommand::ResolvePermission {
@@ -2247,7 +3467,7 @@ pub fn render_direct_chat_stage(
                                 },
                             ))
                             .child(pill_button(
-                                locale.tr("Always allow", "本会话始终允许", "本會話始終允許"),
+                                locale.tr("Always in this chat", "本对话始终允许", "本對話始終允許"),
                                 None,
                                 theme.surface_subtle,
                                 theme.surface_hover,
@@ -2262,13 +3482,13 @@ pub fn render_direct_chat_stage(
                                     })
                                 },
                             ))
-                            .child(pill_button(
-                                locale.tr("Allow", "允许", "允許"),
+                            .child(gradient_button(
+                                locale.tr("Allow", "好的，允许", "好的，允許"),
                                 Some(icons::check()),
-                                theme.primary,
-                                theme.primary_hover,
-                                theme.primary_fg,
-                                None,
+                                pal.grad_from,
+                                pal.grad_to,
+                                pal.bubble_fg,
+                                false,
                                 move || {
                                     b_allow.send(BotSpaceCommand::ResolvePermission {
                                         bot_id: bid_allow.clone(),
@@ -2541,7 +3761,7 @@ pub fn render_direct_chat_stage(
             }
 
             // Immediate 3-dot generating indicator (appears immediately on send
-            // and stays visible until the first streamed token, a blocking approval
+            // and stays visible until the first streamed token, a blocking approval/form
             // prompt, or final reply arrives)
             let has_pending_approval = status
                 .needs_you
@@ -2549,9 +3769,98 @@ pub fn render_direct_chat_stage(
                 .any(|entry| entry.approval_request_id.is_some());
             let show_typing = (is_working || effective_pending.awaiting_reply)
                 && !has_active_streaming
-                && !has_pending_approval;
+                && !has_pending_approval
+                && !has_blocking_form;
             if show_typing {
                 stream = stream.child(render_typing_indicator(theme, avatar_clock));
+            }
+
+            // Proactive greeting quick-reply chips: right after a newly created Bot
+            // sends its opening hello and before the user has typed their first turn,
+            // offer lightweight one-tap replies directly under the greeting bubble.
+            if rendered_count > 0
+                && persisted_user_count == 0
+                && optimistic_len == 0
+                && !has_active_streaming
+                && !show_typing
+                && status.needs_you.is_empty()
+                && !has_blocking_form
+            {
+                let quick_replies = [
+                    (
+                        icons::laptop(),
+                        locale.tr(
+                            "Check my workspaces & active tasks",
+                            "看看我当前的工作区和项目",
+                            "看看我目前的工作區和專案",
+                        ),
+                    ),
+                    (
+                        icons::clock(),
+                        locale.tr(
+                            "Set up a daily morning briefing",
+                            "帮我建一个每天早上的简报任务",
+                            "幫我建一個每天早上的簡報任務",
+                        ),
+                    ),
+                    (
+                        icons::sparkles(),
+                        locale.tr(
+                            "Remember my working preferences",
+                            "先记一下我的工作偏好",
+                            "先記一下我的工作偏好",
+                        ),
+                    ),
+                    (
+                        icons::users(),
+                        locale.tr(
+                            "What can you delegate for me?",
+                            "聊聊你能帮我分担哪些事",
+                            "聊聊你能幫我分擔哪些事",
+                        ),
+                    ),
+                ];
+
+                let mut chips_row = view()
+                    .w_full()
+                    .max_w(bot_max_w)
+                    .pt(px(10.0))
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(7.0));
+                for (ic, prompt_str) in quick_replies {
+                    let dispatch = dispatch_starter.clone();
+                    let txt = prompt_str.to_string();
+                    chips_row = chips_row.child(
+                        button()
+                            .on_press(move || dispatch(&txt, false))
+                            .px(px(11.5))
+                            .py(px(6.5))
+                            .rounded_full()
+                            .bg(theme.surface_subtle)
+                            .border(px(1.0))
+                            .border_color(theme.border_subtle)
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .transition_all()
+                            .duration(130.0)
+                            .ease_out()
+                            .hover(move |s| {
+                                s.bg(pal.soft_tint)
+                                    .border_color(with_alpha(pal.accent, 0.35))
+                            })
+                            .active(|s| s.scale(0.97))
+                            .child(svg(ic).size(px(12.0)).text_color(pal.accent))
+                            .child(
+                                text(prompt_str)
+                                    .text_size(px(12.0))
+                                    .text_color(theme.fg_secondary),
+                            ),
+                    );
+                }
+                stream = stream.child(chips_row);
             }
 
             // Empty state hero with live pettable floating character + conversational starters
@@ -2703,7 +4012,9 @@ pub fn render_direct_chat_stage(
         })
     };
 
-    // 3. Inline composer bars above the persistent input pill (errors & active reply quote).
+    // 3. Inline composer docks above the persistent input pill:
+    //    actionable runtime errors, pinned collapsible Plan checklist,
+    //    top-left live mini-Bot + expandable tool activity pill, and active reply quote.
     //    Popovers (runtime picker & quick actions) live in `composer_overlay` below so opening
     //    them floats over the conversation stream without pushing chat messages upward.
     let composer_top = {
@@ -2719,6 +4030,16 @@ pub fn render_direct_chat_stage(
             let bot = &status.bot;
             let pal = bot_palette(bot.avatar.tile_color, theme.dark);
             let active_quote = reply_quote.get();
+            let is_working = snap.is_direct_bot_generating(&bot_id, status);
+            let (_, has_active_streaming) = collect_direct_chat_entries(&snap.direct_timeline);
+            let has_pending_approval = status
+                .needs_you
+                .iter()
+                .any(|entry| entry.approval_request_id.is_some());
+            let active_plan = collect_active_plan(&snap.direct_timeline);
+            let dismissed_key = dismissed_plan_key.get();
+            let activity =
+                collect_turn_tool_activities(&snap.direct_timeline, &status.active_workers, locale);
 
             let mut stack = view().w_full().items_center();
 
@@ -2759,6 +4080,39 @@ pub fn render_direct_chat_stage(
                                 .truncate(),
                         ),
                 );
+            }
+
+            if let Some(plan) = active_plan.as_ref()
+                && dismissed_key.as_deref() != Some(plan.plan_key.as_str())
+            {
+                stack = stack.child(render_bot_plan_dock(
+                    plan,
+                    pal,
+                    theme,
+                    locale,
+                    content_max_w,
+                    plan_collapsed_override,
+                    dismissed_plan_key,
+                ));
+            }
+
+            let show_activity_bar = !activity.items.is_empty()
+                || activity.running_count > 0
+                || (is_working && !has_active_streaming && !has_pending_approval);
+            if show_activity_bar {
+                stack = stack.child(render_bot_tool_activity_bar(
+                    &bot.id,
+                    &bot.avatar,
+                    status.expression,
+                    &activity,
+                    is_working && !has_active_streaming,
+                    pal,
+                    theme,
+                    locale,
+                    content_max_w,
+                    tool_drawer_open,
+                    avatar_clock,
+                ));
             }
 
             if let Some(q) = active_quote {
@@ -6875,5 +8229,255 @@ mod tests {
             motion_running,
             vibex_ui::bot_avatar::AvatarMotionState::Thinking
         );
+    }
+
+    #[test]
+    fn direct_entries_hide_internal_greeting_trigger_and_surface_deduped_forms() {
+        use vibex_core::{
+            AgentMessagePayload, BOT_FIRST_LOOK_GREETING_POLICY_ID, ElicitationRequest,
+            ElicitationRequestStatus, MessageProvenance, RequestId, TimelinePayload,
+            UiInteractionMode, UiSurfaceId, UiSurfaceMode, UiSurfacePayload, UiSurfaceStatus,
+            UserMessagePayload, VibexSessionId,
+        };
+
+        let session_id = VibexSessionId::new();
+        let surface_id = UiSurfaceId::new();
+        let timeline = vec![
+            make_item(
+                1,
+                1_000,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "Internal greeting bootstrap prompt".into(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
+                    delivery: Default::default(),
+                    provenance: MessageProvenance::SystemContinuation {
+                        policy_id: BOT_FIRST_LOOK_GREETING_POLICY_ID.into(),
+                        trigger_event_id: String::new(),
+                    },
+                }),
+            ),
+            make_item(
+                2,
+                1_500,
+                TimelinePayload::AgentMessage(AgentMessagePayload {
+                    text: "嗨，我是你的专属小助手，有什么事随时找我！".into(),
+                    is_final: true,
+                }),
+            ),
+            make_item(
+                3,
+                2_000,
+                TimelinePayload::ElicitationRequest(ElicitationRequest {
+                    id: RequestId::new(),
+                    session_id: session_id.clone(),
+                    provider_request_id: None,
+                    tool_call_id: None,
+                    message: "你更喜欢哪种汇报节奏？".into(),
+                    title: Some("选择节奏".into()),
+                    description: None,
+                    fields: Vec::new(),
+                    status: ElicitationRequestStatus::Pending,
+                    requested_at_ms: 2_000,
+                }),
+            ),
+            make_item(
+                4,
+                2_500,
+                TimelinePayload::UiSurface(UiSurfacePayload {
+                    surface_id: surface_id.clone(),
+                    revision: 1,
+                    mode: UiSurfaceMode::Spec,
+                    interaction: UiInteractionMode::Blocking,
+                    status: UiSurfaceStatus::Waiting,
+                    title: "偏好设置".into(),
+                    subtitle: None,
+                    origin_label: "Bot".into(),
+                    spec: None,
+                    html_meta: None,
+                    fallback_markdown: String::new(),
+                    pinned: false,
+                }),
+            ),
+            make_item(
+                5,
+                2_800,
+                TimelinePayload::UiSurface(UiSurfacePayload {
+                    surface_id: surface_id.clone(),
+                    revision: 2,
+                    mode: UiSurfaceMode::Spec,
+                    interaction: UiInteractionMode::Blocking,
+                    status: UiSurfaceStatus::Waiting,
+                    title: "偏好设置（已更新）".into(),
+                    subtitle: None,
+                    origin_label: "Bot".into(),
+                    spec: None,
+                    html_meta: None,
+                    fallback_markdown: String::new(),
+                    pinned: false,
+                }),
+            ),
+        ];
+
+        let (entries, has_streaming) = super::collect_direct_chat_entries(&timeline);
+        assert!(!has_streaming);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].kind(), super::DirectEntryKind::Bot);
+        assert_eq!(entries[1].kind(), super::DirectEntryKind::Form);
+        assert!(matches!(
+            &entries[2],
+            super::DirectRenderEntry::UiSurface { surface_id: sid, .. } if sid == &surface_id
+        ));
+
+        // Internal greeting trigger must NOT count as a human user turn.
+        let (user_count, reply_count) = super::direct_timeline_counts(&timeline);
+        assert_eq!(user_count, 0);
+        assert_eq!(reply_count, 1);
+    }
+
+    #[test]
+    fn turn_tool_activities_coalesce_updates_suppress_predict_and_include_workers() {
+        use vibex_core::{
+            AgentDelegationId, BotId, BotWorkerSummary, TimelinePayload, ToolCallPayload,
+            ToolCallStatus, UserMessagePayload,
+        };
+
+        let timeline = vec![
+            make_item(
+                1,
+                1_000,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "帮我查一下今天的 PR".into(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
+                    delivery: Default::default(),
+                    provenance: Default::default(),
+                }),
+            ),
+            make_item(
+                2,
+                1_100,
+                TimelinePayload::ToolCall(ToolCallPayload {
+                    tool_call_id: "tc_predict".into(),
+                    tool_name: "Agent-delegation_vibex_predict_input".into(),
+                    status: ToolCallStatus::Completed,
+                    summary: "predict".into(),
+                    input_summary: None,
+                    output_summary: None,
+                    raw_extension: None,
+                }),
+            ),
+            make_item(
+                3,
+                1_200,
+                TimelinePayload::ToolCall(ToolCallPayload {
+                    tool_call_id: "tc_delegate".into(),
+                    tool_name: "Agent-delegation_vibex_delegate".into(),
+                    status: ToolCallStatus::Started,
+                    summary: "Inspect open PRs".into(),
+                    input_summary: None,
+                    output_summary: None,
+                    raw_extension: None,
+                }),
+            ),
+            make_item(
+                4,
+                1_600,
+                TimelinePayload::ToolCall(ToolCallPayload {
+                    tool_call_id: "tc_delegate".into(),
+                    tool_name: "Agent-delegation_vibex_delegate".into(),
+                    status: ToolCallStatus::Completed,
+                    summary: "Inspect open PRs".into(),
+                    input_summary: None,
+                    output_summary: None,
+                    raw_extension: None,
+                }),
+            ),
+        ];
+
+        let workers = vec![BotWorkerSummary {
+            delegation_id: AgentDelegationId::new(),
+            bot_id: BotId::new(),
+            item_id: None,
+            item_number: None,
+            child_session_id: None,
+            project_id: None,
+            workspace_id: None,
+            title: "PR 巡检任务".into(),
+            status: "running".into(),
+            needs_attention: false,
+            human_controlled: false,
+            updated_at_ms: 1_700,
+        }];
+
+        let summary = super::collect_turn_tool_activities(
+            &timeline,
+            &workers,
+            crate::bridge::BotSpaceLocale::ZhCn,
+        );
+        // `vibex_predict_input` is suppressed, `tc_delegate` is coalesced to 1 completed row,
+        // and the active background worker adds 1 running row.
+        assert_eq!(summary.items.len(), 2);
+        assert_eq!(summary.running_count, 1);
+        assert_eq!(
+            summary.items[0].state,
+            super::BotToolActivityState::Completed
+        );
+        assert_eq!(summary.items[1].state, super::BotToolActivityState::Running);
+        assert!(
+            summary
+                .headline(true, crate::bridge::BotSpaceLocale::ZhCn)
+                .contains("PR 巡检任务")
+        );
+    }
+
+    #[test]
+    fn active_plan_picks_latest_plan_or_todo_and_tracks_completion() {
+        use vibex_core::{
+            PlanPayload, PlanStepPayload, PlanStepStatus, TimelinePayload, TodoUpdatePayload,
+        };
+
+        let timeline = vec![
+            make_item(
+                1,
+                1_000,
+                TimelinePayload::Plan(PlanPayload {
+                    title: "旧计划".into(),
+                    steps: vec![PlanStepPayload {
+                        title: "步骤 A".into(),
+                        status: PlanStepStatus::Completed,
+                    }],
+                }),
+            ),
+            make_item(
+                2,
+                2_000,
+                TimelinePayload::TodoUpdate(TodoUpdatePayload {
+                    title: "本周发布计划".into(),
+                    items: vec![
+                        PlanStepPayload {
+                            title: "核对变更日志".into(),
+                            status: PlanStepStatus::Completed,
+                        },
+                        PlanStepPayload {
+                            title: "派发后台 Agent 跑测试".into(),
+                            status: PlanStepStatus::Running,
+                        },
+                        PlanStepPayload {
+                            title: "汇总结果给用户".into(),
+                            status: PlanStepStatus::Pending,
+                        },
+                    ],
+                    raw_extension: None,
+                }),
+            ),
+        ];
+
+        let plan = super::collect_active_plan(&timeline).expect("active plan");
+        assert_eq!(plan.title, "本周发布计划");
+        assert_eq!(plan.completed_count, 1);
+        assert_eq!(plan.total_count, 3);
+        assert_eq!(plan.running_step.as_deref(), Some("派发后台 Agent 跑测试"));
+        assert!(!plan.all_completed);
     }
 }

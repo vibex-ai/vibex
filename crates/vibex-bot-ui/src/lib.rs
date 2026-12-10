@@ -9,6 +9,7 @@ pub mod carousel;
 pub mod chat;
 pub mod color_picker;
 pub mod controls;
+pub mod forms;
 pub mod i18n;
 pub mod icons;
 pub mod inspector;

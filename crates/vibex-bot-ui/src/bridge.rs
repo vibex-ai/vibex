@@ -16,10 +16,11 @@ use vibex_core::{
     BotItemStatus, BotMascotSpecies, BotMemoryScope, BotMemorySnapshot, BotOfferCard,
     BotPeerMessageKind, BotReplyStyle, BotRoomMessage, BotRoomRecord, BotSilhouetteSpec,
     BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest,
-    BotUpNextSuggestion, BotWaitId, PermissionResponseKind, ProjectId, RuntimeAuthSource,
-    ScheduledTask, ScheduledTaskDailySchedule, ScheduledTaskId, ScheduledTaskIntervalSchedule,
-    ScheduledTaskOneShotSchedule, ScheduledTaskSchedule, SessionRuntimeOptionCatalog,
-    SessionRuntimeSelection, TimelineItem, VibexSessionId, WorkspaceId,
+    BotUpNextSuggestion, BotWaitId, DismissUiSurfaceRequest, PermissionResponseKind, ProjectId,
+    ResolveElicitationRequest, RuntimeAuthSource, ScheduledTask, ScheduledTaskDailySchedule,
+    ScheduledTaskId, ScheduledTaskIntervalSchedule, ScheduledTaskOneShotSchedule,
+    ScheduledTaskSchedule, SessionRuntimeOptionCatalog, SessionRuntimeSelection,
+    SubmitUiSurfaceRequest, TimelineItem, VibexSessionId, WorkspaceId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -682,6 +683,18 @@ pub enum BotSpaceCommand {
         to_bot_id: BotId,
         kind: BotPeerMessageKind,
         message: String,
+    },
+    ResolveElicitation {
+        bot_id: BotId,
+        request: ResolveElicitationRequest,
+    },
+    SubmitUiSurface {
+        bot_id: BotId,
+        request: SubmitUiSurfaceRequest,
+    },
+    DismissUiSurface {
+        bot_id: BotId,
+        request: DismissUiSurfaceRequest,
     },
 
     CreateRoutine {
