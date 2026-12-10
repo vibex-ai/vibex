@@ -20,7 +20,9 @@ use super::launch::LaunchConfig;
 use super::launchd::{self, LaunchdError};
 use super::pairing::{self, PairingError, PairingOutcome};
 use super::provisioning_run::{ProvisioningEffectError, ProvisioningEffects};
-use super::supervisor::{self, ServerStatus, SupervisorError};
+use super::supervisor::{
+    self, RemoteHomeConflictPolicy, RemoteHomeInspection, ServerStatus, SupervisorError,
+};
 use super::tunnel::{TunnelError, TunnelProcess, TunnelSpec};
 use crate::remote_client::{DesktopRemoteCredential, DesktopRuntimeRegistryStore};
 
@@ -66,6 +68,9 @@ pub struct SshProvisioningEffects {
     runtime_id: Option<String>,
     tunnel_ready_timeout: Duration,
     upload_progress: Option<UploadProgressTracker>,
+    conflict_policy: RemoteHomeConflictPolicy,
+    home_conflict: Option<RemoteHomeInspection>,
+    attached_to_existing_owner: bool,
 }
 
 impl SshProvisioningEffects {
@@ -110,12 +115,32 @@ impl SshProvisioningEffects {
             runtime_id: None,
             tunnel_ready_timeout: Duration::from_secs(10),
             upload_progress: None,
+            conflict_policy: RemoteHomeConflictPolicy::Ask,
+            home_conflict: None,
+            attached_to_existing_owner: false,
         })
     }
 
     pub fn with_upload_progress(mut self, tracker: UploadProgressTracker) -> Self {
         self.upload_progress = Some(tracker);
         self
+    }
+
+    pub fn with_conflict_policy(mut self, policy: RemoteHomeConflictPolicy) -> Self {
+        self.conflict_policy = policy;
+        self
+    }
+
+    pub fn home_conflict(&self) -> Option<&RemoteHomeInspection> {
+        self.home_conflict.as_ref()
+    }
+
+    pub fn attached_to_existing_owner(&self) -> bool {
+        self.attached_to_existing_owner
+    }
+
+    pub fn tunnel_spec(&self) -> &TunnelSpec {
+        &self.tunnel_spec
     }
 
     pub fn environment(&self) -> Option<&RemoteEnvironment> {
@@ -152,6 +177,14 @@ impl SshProvisioningEffects {
 
     pub fn take_tunnel_process(&mut self) -> Option<TunnelProcess> {
         self.tunnel.take()
+    }
+
+    fn attempt_start(&self) -> Result<ServerStatus, ProvisioningEffectError> {
+        if let Some(label) = self.launch.launch_agent_label.as_deref() {
+            launchd::ensure_started(&self.command, &self.launch, label).map_err(map_launchd)
+        } else {
+            supervisor::ensure_started(&self.command, &self.launch).map_err(map_supervisor)
+        }
     }
 }
 
@@ -193,6 +226,8 @@ impl ProvisioningEffects for SshProvisioningEffects {
     }
 
     async fn start(&mut self) -> Result<(), ProvisioningEffectError> {
+        self.home_conflict = None;
+        self.attached_to_existing_owner = false;
         let installed_fresh_binary = self
             .installed
             .as_ref()
@@ -216,10 +251,67 @@ impl ProvisioningEffects for SshProvisioningEffects {
             }
             supervisor::ensure_stopped(&self.command, &self.launch).map_err(map_supervisor)?;
         }
-        let status = if let Some(label) = self.launch.launch_agent_label.as_deref() {
-            launchd::ensure_started(&self.command, &self.launch, label).map_err(map_launchd)?
-        } else {
-            supervisor::ensure_started(&self.command, &self.launch).map_err(map_supervisor)?
+        let status = match self.attempt_start() {
+            Ok(status) => status,
+            Err(error) if error.code == "ssh_runtime_home_locked" => match self.conflict_policy {
+                RemoteHomeConflictPolicy::Ask => {
+                    self.home_conflict =
+                        supervisor::inspect_remote_home(&self.command, &self.launch).ok();
+                    return Err(error);
+                }
+                RemoteHomeConflictPolicy::Attach => {
+                    let gateway =
+                        supervisor::ensure_remote_local_gateway(&self.command, &self.launch)
+                            .map_err(map_supervisor)?;
+                    // Ensure `runtime.env` points at `self.launch.runtime_home`
+                    // so `pairing-code --json` reads the target home's DB and
+                    // identity without starting a competing server process.
+                    super::launch::write_env(&self.command, &self.launch).map_err(|err| {
+                        ProvisioningEffectError::new(err.code, err.message).retryable(err.retryable)
+                    })?;
+                    self.tunnel_spec.remote_port = gateway.port;
+                    self.attached_to_existing_owner = true;
+                    let inspected =
+                        supervisor::inspect_remote_home(&self.command, &self.launch).ok();
+                    ServerStatus {
+                        schema_version: supervisor::STATUS_SCHEMA_VERSION.to_string(),
+                        running: true,
+                        pid: inspected.as_ref().and_then(|item| item.process_id),
+                        port: gateway.port,
+                        version: inspected
+                            .as_ref()
+                            .and_then(|item| item.version.clone())
+                            .unwrap_or_else(|| expected_version.to_string()),
+                        home: self.launch.runtime_home.clone(),
+                        health: "ok".to_string(),
+                        owner_kind: inspected.as_ref().and_then(|item| item.owner_kind.clone()),
+                        local_gateway_port: Some(gateway.port),
+                        attachable: Some(true),
+                        controllable: inspected.as_ref().map(|item| item.controllable),
+                    }
+                }
+                RemoteHomeConflictPolicy::TakeOver => {
+                    let outcome = supervisor::takeover_remote_home(
+                        &self.command,
+                        &self.launch,
+                        "vibex-ssh-remote",
+                        true,
+                        15_000,
+                    )
+                    .map_err(map_supervisor)?;
+                    if !matches!(outcome.status.as_str(), "yielded" | "already_free") {
+                        self.home_conflict = outcome.inspection;
+                        return Err(ProvisioningEffectError::new(
+                            "ssh_runtime_home_takeover_failed",
+                            outcome.reason.unwrap_or_else(|| {
+                                "the remote home owner declined to hand over ownership".to_string()
+                            }),
+                        ));
+                    }
+                    self.attempt_start()?
+                }
+            },
+            Err(error) => return Err(error),
         };
         self.runtime_status = Some(status);
         Ok(())

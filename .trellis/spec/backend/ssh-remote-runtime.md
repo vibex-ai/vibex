@@ -158,8 +158,12 @@ launch::LaunchConfig::new(remote_home, remote_install_root, workspace_roots, por
   desktop data under `~/.vibex/desktop-<channel>`. `ssh_connection::homes`
   scans for those candidates with a fixed script (probing `.vibex-runtime.lock`
   via `flock`, falling back to `perl` `Fcntl::flock` and `python3` `fcntl.flock`
-  on macOS where `flock` CLI is absent) and reports each one's database and lock
-  state; a directory whose `.vibex-runtime.lock` is held is never adoptable.
+  on macOS where `flock` CLI is absent) and reports each one's database, lock
+  state, and non-secret owner metadata from `.vibex-runtime-owner.json` (never
+  reading `controlEndpoint.token`). A legacy locked directory without
+  cooperative metadata is not adoptable; a directory held by a cooperative
+  owner (`desktop`, `server`, or `tui`) is adoptable and triggers the explicit
+  Attach vs Take Over flow below.
   Because `runtime_identity`, TLS certificate, and trusted devices live in that
   directory's database/relay files, a different home is a different server:
   saving a change drops the profile's `registered_runtime_id` so the next
@@ -697,6 +701,112 @@ VibexWorkbench::mark_runtime_active(id, cx)
 
 - `app::tests::a_newly_paired_ssh_runtime_reaches_the_remote_instance_list` —
   the reload precedes activation, and the upsert fallback is present.
+
+## Scenario: Cooperative `VIBEX_HOME` ownership handover and attachment
+
+### 1. Scope / Trigger
+
+- Any change to `.vibex-runtime-owner.json`, `vibex-server home` CLI
+  subcommands, `RemoteHomeConflictPolicy`, local desktop `HomeLocked` /
+  `Yielded` flows, or TUI authority yield and auto-reattach.
+
+### 2. Signatures
+
+```rust
+// crates/desktop-runtime/src/home_owner.rs
+pub const RUNTIME_OWNER_FILE: &str = ".vibex-runtime-owner.json";
+HomeOwnerControlHandle::install(config: HomeOwnerControlConfig, hooks: Arc<dyn HomeOwnerControlHooks>) -> VibexResult<Self>
+inspect_home_owner(home: &Path) -> VibexResult<HomeOwnerInspection>
+request_home_yield(home: &Path, force: bool, requester: &str, timeout: Duration) -> VibexResult<HomeYieldOutcome>
+request_ensure_local_gateway(home: &Path) -> VibexResult<HomeLocalGatewayRecord>
+wait_for_home_lock_free(home: &Path, timeout: Duration) -> bool
+wait_for_successor_owner(home: &Path, excluded_pid: u32, timeout: Duration) -> Option<HomeOwnerRecord>
+
+// apps/server/src/main.rs
+// vibex-server home inspect [--json] [--timeout-ms <ms>]
+// vibex-server home yield [--force] [--requester <label>] [--timeout-ms <ms>] [--json]
+// vibex-server home ensure-gateway [--timeout-ms <ms>] [--json]
+
+// apps/desktop/src/ssh_connection/supervisor.rs
+pub enum RemoteHomeConflictPolicy { Ask, Attach, TakeOver }
+inspect_remote_home(command, config) -> Result<RemoteHomeInspection, SupervisorError>
+takeover_remote_home(command, config, requester, force, timeout_ms) -> Result<RemoteHomeYieldOutcome, SupervisorError>
+ensure_remote_local_gateway(command, config) -> Result<RemoteHomeGateway, SupervisorError>
+```
+
+### 3. Contracts
+
+- **Single authority, cooperative handover.** Only one process holds
+  `<home>/.vibex-runtime.lock` at a time. Every authoritative host
+  (`vibex-desktop`, `vibex-server`, and `vibex` TUI authority) publishes
+  `<home>/.vibex-runtime-owner.json` atomically with mode `0600` alongside a
+  `127.0.0.1:0` authenticated control server (`inspect`, `ensure_local_gateway`,
+  `yield_home`) protected by a 256-bit per-process random token (redacted in
+  `Debug`, verified in constant time, never printed or exposed over SSH).
+- **Cryptographic identity continuity.** Desktop, `vibex-server`, and TUI
+  authority all derive their TLS certificate and `server_id` from the same
+  `<home>/relay/desktop-identity.json` and share `trusted_devices` in SQLite
+  WAL. Switching between attaching to a live desktop/TUI gateway and running
+  `vibex-server` on the same home requires no re-pairing once paired.
+- **SSH conflict policy is explicit.** When `SshProvisioningEffects` or
+  `begin_ssh_restore` encounters a home held by another cooperative owner:
+  - `Ask` (default): inspect the remote owner and return
+    `ssh_runtime_home_locked` with `RemoteHomeInspection` so the UI asks the
+    user to choose **Attach without interrupting** or **Take over as background
+    server**.
+  - `Attach`: call `vibex-server home ensure-gateway` (ensuring a loopback
+    Remote v2 listener is active, using ephemeral port `0` fallback if the
+    preferred port is busy), write `runtime.env` pointing at `runtime_home` so
+    `pairing-code --json` reads the right home, and forward the SSH tunnel to
+    the returned loopback gateway port without stopping the owner.
+  - `TakeOver`: call `vibex-server home yield --force` (falling back to
+    verified legacy `server-state.json` termination when appropriate), wait for
+    `.vibex-runtime.lock` to clear, then start `vibex-server` normally.
+- **Post-yield client reattachment.** When `vibex-desktop` or TUI authority
+  yields ownership:
+  - If desktop is currently **parked** (viewing a remote instance), it silently
+    retires the parked embedded runtime without disturbing the active remote
+    view.
+  - Otherwise, desktop or TUI releases the lock, waits up to 15 seconds via
+    `wait_for_successor_owner` for the new host's loopback `localGateway`, and
+    automatically attaches as a local client. Desktop persists its private
+    same-machine credential at `<home>/local-clients/desktop-local-attach.json`
+    (`0600`) so `DesktopRuntimeRegistry` stays free of synthetic entries, and
+    reclaims local ownership automatically if the external host later exits.
+- **Supervisor safety.** `launchd` plists inject `VIBEX_SUPERVISOR_KIND=launchd`
+  and `VIBEX_SUPERVISOR_AUTO_RESTARTS=false` (`KeepAlive: false`), so a yielded
+  LaunchAgent server exits cleanly without respawning and fighting the new
+  owner for the lock.
+
+### 4. Validation & Error Matrix
+
+| Condition | Behaviour |
+| --- | --- |
+| Remote home held by cooperative owner, policy `Ask` | `ssh_runtime_home_locked` + `RemoteHomeInspection` → user choice dialog |
+| Remote home held by cooperative owner, policy `Attach` | `ensure-gateway` → tunnel forwards to live owner's loopback gateway |
+| Remote home held by cooperative owner, policy `TakeOver` | `home yield --force` → wait lock free → start `vibex-server` |
+| Local desktop launch sees locked home | `RuntimeStatus::HomeLocked` with activity summary + Attach / Take over / Retry |
+| Active desktop/TUI yields to successor | waits up to 15s for successor `localGateway` → auto-attaches as local client |
+| Successor does not expose a gateway in time | desktop enters `RuntimeStatus::Yielded` with Reattach / Reclaim actions |
+
+### 5. Good / Base / Bad
+
+- Good: inspect via `vibex-server home inspect --json` (which reads the
+  `0600` owner file locally on the remote host) and never ship
+  `controlEndpoint.token` over stdout or SSH.
+- Base: `HOME_SCAN_SCRIPT` parses only non-secret owner fields (`ownerKind`,
+  `version`, `localGateway.port`, `controlEndpoint.port`).
+- Bad: killing an arbitrary PID from `.vibex-runtime.lock`, or reading/printing
+  `controlEndpoint.token` in any scan script or log.
+
+### 6. Tests Required
+
+- `vibex_desktop_runtime::home_owner::tests::*` — `0600` permissions, constant-time
+  token auth, `inspect` / `ensure_local_gateway` / `yield_home`, safe `Drop`,
+  and `wait_for_successor_owner`.
+- `vibex_desktop::local_home_attach::tests::probe_and_take_over_work_against_cooperative_owner`.
+- `vibex_desktop::ssh_connection::homes::tests::cooperative_busy_home_parses_metadata_and_is_adoptable`.
+- `vibex_client::seat::tests::locked_home_message_offers_every_way_out`.
 
 ## Testing Gotchas
 

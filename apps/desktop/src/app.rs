@@ -268,6 +268,10 @@ use crate::image_editor::{
     apply_mosaic, apply_rectangle, apply_text,
 };
 use crate::local_history_import::LocalHistoryImportDialog;
+use crate::local_home_attach::{
+    LocalAttachedRuntime, LocalHomeLockOwner, bootstrap_local_desktop_attachment,
+    probe_local_home_owner, take_over_local_home,
+};
 use crate::locale::{self, Strings};
 use crate::management::{ManagementCenter, ManagementEvent};
 use crate::motion::{self, hover_blend, hover_listener};
@@ -290,11 +294,12 @@ use crate::spinner::Spinner;
 use crate::ssh_connection::{
     LaunchConfig, MIN_FREE_KB, ProvisioningRunOutcome, ProvisioningService,
     ProvisioningServiceEvent, ProvisioningSnapshot, ProvisioningStatus, ProvisioningStep,
-    SshCommand, SshConnectionProfile, SshDestination, SshHostEntry, SshMacOsLifecycle,
-    SshProfileStore, SshProvisioningEffects, SshRuntimeChannel, SshUpgradePolicy, TunnelProcess,
-    TunnelSpec, UploadProgressTracker, default_ssh_config_path, discover_default_hosts,
-    download_server_artifact_for_os, normalized_server_os, probe, resolve_effective_default,
-    select_local_port, select_server_artifact_for_os, supervisor,
+    RemoteHomeConflictPolicy, RemoteHomeInspection, SshCommand, SshConnectionProfile,
+    SshDestination, SshHostEntry, SshMacOsLifecycle, SshProfileStore, SshProvisioningEffects,
+    SshRuntimeChannel, SshUpgradePolicy, TunnelProcess, TunnelSpec, UploadProgressTracker,
+    default_ssh_config_path, discover_default_hosts, download_server_artifact_for_os,
+    normalized_server_os, probe, resolve_effective_default, select_local_port,
+    select_server_artifact_for_os, supervisor,
     wsl::WslCommand,
     wsl_profile::{WslConnectionProfile, WslProfileStore},
     wsl_provision::{WslProvisionStage, WslProvisioner},
@@ -303,13 +308,124 @@ use crate::terminal_surface::{TerminalSurface, available_shells, bind_terminal_k
 use crate::typography as type_scale;
 use crate::usage::UsageView;
 use crate::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH, resize_seam, theme};
+use vibex_desktop_runtime::{
+    HomeLocalGatewayRecord, HomeOwnerControlConfig, HomeOwnerControlHandle, HomeOwnerControlHooks,
+    HomeOwnerInspection, HomeOwnerKind, HomeYieldOutcome, home_lock_is_free,
+    wait_for_successor_owner,
+};
 use vibex_remote_client::{RemoteConnectionState, WebRemoteBackend};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RuntimeStatus {
     Starting,
     Ready,
-    Failed { code: String, message: String },
+    Failed {
+        code: String,
+        message: String,
+    },
+    HomeLocked {
+        code: String,
+        message: String,
+        owner: LocalHomeLockOwner,
+        action_pending: bool,
+        action_error: Option<String>,
+    },
+    Yielded {
+        requester: String,
+        awaiting_successor: bool,
+        detail: String,
+        error: Option<String>,
+    },
+}
+
+type DesktopHomeYieldMessage = (String, std::sync::mpsc::SyncSender<()>);
+
+struct DesktopHomeControlHooks {
+    runtime: Arc<DesktopRuntime>,
+    application_id: String,
+    tokio_handle: tokio::runtime::Handle,
+    parked: Arc<std::sync::atomic::AtomicBool>,
+    yield_tx: std::sync::mpsc::Sender<DesktopHomeYieldMessage>,
+}
+
+impl HomeOwnerControlHooks for DesktopHomeControlHooks {
+    fn inspect(&self) -> HomeOwnerInspection {
+        let activity = self.tokio_handle.block_on(self.runtime.activity_summary());
+        let local_gateway = self.runtime.local_gateway_record();
+        HomeOwnerInspection {
+            owner_kind: HomeOwnerKind::Desktop,
+            instance_id: String::new(),
+            application_id: self.application_id.clone(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            process_id: std::process::id(),
+            active_agent_turns: activity.active_agent_turns,
+            active_terminals: activity.active_terminals,
+            connected_clients: activity.connected_clients,
+            is_parked: self.parked.load(std::sync::atomic::Ordering::Acquire),
+            can_attach: true,
+            can_yield: true,
+            local_gateway,
+            supervisor: None,
+        }
+    }
+
+    fn request_yield(&self, force: bool, requester: String) -> HomeYieldOutcome {
+        let inspection = self.inspect();
+        if !force
+            && !inspection.is_parked
+            && (inspection.active_agent_turns > 0 || inspection.connected_clients > 0)
+        {
+            return HomeYieldOutcome::Busy { inspection };
+        }
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        if self.yield_tx.send((requester, ack_tx)).is_err() {
+            return HomeYieldOutcome::Rejected {
+                reason: "desktop workbench is shutting down".to_string(),
+            };
+        }
+        match ack_rx.recv_timeout(Duration::from_secs(12)) {
+            Ok(()) => HomeYieldOutcome::Yielded,
+            Err(_) => HomeYieldOutcome::Rejected {
+                reason: "desktop workbench did not finish releasing the home lock in time"
+                    .to_string(),
+            },
+        }
+    }
+
+    fn ensure_local_gateway(&self) -> Result<HomeLocalGatewayRecord, String> {
+        self.tokio_handle
+            .block_on(self.runtime.ensure_local_client_gateway())
+            .map_err(|error| format!("{}: {}", error.code, error.message))
+    }
+}
+
+#[derive(Clone)]
+enum SshHomeConflictTarget {
+    Provisioning {
+        profile_id: String,
+    },
+    Restore {
+        runtime: Box<RegisteredRuntime>,
+        profile: Box<SshConnectionProfile>,
+        origin: RuntimeConnectOrigin,
+    },
+}
+
+fn home_owner_kind_display_label(kind: Option<&str>) -> &'static str {
+    match kind {
+        Some("desktop") => locale::text("Vibex Desktop", "Vibex 桌面端", "Vibex 桌面端"),
+        Some("server") => locale::text(
+            "Vibex Background Server",
+            "Vibex 后台服务",
+            "Vibex 背景服務",
+        ),
+        Some("tui") => locale::text("Vibex TUI", "Vibex 终端 (TUI)", "Vibex 終端 (TUI)"),
+        _ => locale::text(
+            "Another Vibex instance",
+            "另一个 Vibex 实例",
+            "另一個 Vibex 實例",
+        ),
+    }
 }
 
 /// A paired remote runtime driving this workbench. Holds the runtime's
@@ -13501,6 +13617,24 @@ pub struct VibexWorkbench {
     session_terminal_error: Option<String>,
     config: Option<DesktopRuntimeConfig>,
     runtime: Option<Arc<DesktopRuntime>>,
+    /// Same-machine client attachment backing the local seat when another Vibex
+    /// host (such as `vibex-server` or TUI authority) owns `VIBEX_HOME`.
+    local_attached: Option<LocalAttachedRuntime>,
+    /// Cooperative loopback control channel published while this desktop holds
+    /// `<home>/.vibex-runtime.lock`.
+    home_owner_control: Option<HomeOwnerControlHandle>,
+    /// Reflects whether the embedded local runtime is currently parked behind
+    /// an active remote session so incoming `yield_home` requests can retire it
+    /// silently without disturbing the active remote view.
+    home_owner_parked: Arc<std::sync::atomic::AtomicBool>,
+    /// Receives cooperative `yield_home` requests from the control channel.
+    home_yield_task: Option<Task<()>>,
+    /// Watches the home lock while locally attached so the workbench can
+    /// reclaim local ownership once the external host exits.
+    local_attached_watch_task: Option<Task<()>>,
+    /// One-shot conflict policy override chosen by the user in the SSH home
+    /// conflict dialog for a specific profile id.
+    ssh_conflict_policy_overrides: HashMap<String, RemoteHomeConflictPolicy>,
     /// The computer-use runtime, kept so the panel can be opened from anywhere
     /// without going back through the backend facade: it is a local-only
     /// authority, exactly like the runtime's terminal manager.
@@ -16051,6 +16185,12 @@ impl VibexWorkbench {
             session_terminal_error: None,
             config,
             runtime: None,
+            local_attached: None,
+            home_owner_control: None,
+            home_owner_parked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            home_yield_task: None,
+            local_attached_watch_task: None,
+            ssh_conflict_policy_overrides: HashMap::new(),
             computer_runtime: None,
             computer_tokio: None,
             computer_attention_task: None,
@@ -17546,11 +17686,14 @@ impl VibexWorkbench {
             if let Some(pending) = pending_shutdown {
                 let _ = tokio::time::timeout(RUNTIME_RETIRE_WAIT, pending).await;
             }
+            let home_dir = config.home_dir.clone();
             let runtime = match DesktopRuntime::start_with_home_lock_retry(config).await {
                 Ok(runtime) => runtime,
                 Err(error) => {
                     Self::log_desktop_startup_stage_end("desktop_boot", boot_started, Some(&error));
-                    return Err(error);
+                    let locked_owner = (error.code == "desktop_runtime_home_locked")
+                        .then(|| probe_local_home_owner(&home_dir));
+                    return Err((error, locked_owner));
                 }
             };
             // The runtime owns the home lock at this point.  Keep all UI-state
@@ -17574,7 +17717,11 @@ impl VibexWorkbench {
             };
             Self::log_desktop_startup_stage_end("ui_state_load", ui_state_started, None);
             Self::log_desktop_startup_stage_end("desktop_boot", boot_started, None);
-            Ok::<_, vibex_core::VibexError>((runtime, loaded_state, persistence_note))
+            Ok::<_, (vibex_core::VibexError, Option<LocalHomeLockOwner>)>((
+                runtime,
+                loaded_state,
+                persistence_note,
+            ))
         });
         self.boot_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
@@ -17614,7 +17761,18 @@ impl VibexWorkbench {
                             }
                             this.install_local_runtime(runtime, cx);
                         }
-                        Ok(Err(error)) => {
+                        Ok(Err((error, Some(owner)))) => {
+                            eprintln!("vibex-foundation: runtime-home-locked code={}", error.code);
+                            this.finish_startup_loading(cx);
+                            this.runtime_status = RuntimeStatus::HomeLocked {
+                                code: error.code,
+                                message: error.message,
+                                owner,
+                                action_pending: false,
+                                action_error: None,
+                            };
+                        }
+                        Ok(Err((error, None))) => {
                             eprintln!("vibex-foundation: runtime-failed code={}", error.code);
                             this.finish_startup_loading(cx);
                             this.runtime_status = RuntimeStatus::Failed {
@@ -20566,8 +20724,22 @@ impl VibexWorkbench {
                     let (english, chinese, traditional) = runtime_home_kind_labels(candidate.kind);
                     let is_selected = current_home == candidate.path;
                     let adoptable = candidate.adoptable();
+                    let cooperative_busy = candidate.is_cooperative_busy();
                     let status_label = if is_selected {
                         locale::text("Selected", "已选择", "已選擇")
+                    } else if cooperative_busy {
+                        match candidate.owner_kind.as_deref() {
+                            Some("desktop") => {
+                                locale::text("Desktop running", "桌面端运行中", "桌面端執行中")
+                            }
+                            Some("server") => {
+                                locale::text("Server running", "后台服务运行中", "背景服務執行中")
+                            }
+                            Some("tui") => {
+                                locale::text("TUI running", "TUI 运行中", "TUI 執行中")
+                            }
+                            _ => locale::text("Running · switchable", "运行中 · 可切换", "執行中 · 可切換"),
+                        }
                     } else if adoptable {
                         locale::text("Use", "选用", "選用")
                     } else if candidate.has_database {
@@ -20577,6 +20749,8 @@ impl VibexWorkbench {
                     };
                     let status_color = if is_selected {
                         cx.theme().foreground
+                    } else if cooperative_busy {
+                        cx.theme().warning
                     } else if adoptable {
                         cx.theme().success
                     } else {
@@ -22457,6 +22631,10 @@ impl VibexWorkbench {
             self.fail_ssh_provisioning_start("the SSH profile was not found".to_string(), cx);
             return;
         };
+        let conflict_policy = self
+            .ssh_conflict_policy_overrides
+            .remove(&profile_id)
+            .unwrap_or(RemoteHomeConflictPolicy::Ask);
         let home = config.home_dir.clone();
         // The dialog reads this before the first real snapshot exists, so the
         // click that started the run has something on screen immediately.
@@ -22566,7 +22744,8 @@ impl VibexWorkbench {
                 unix_timestamp_ms(),
             )
             .map_err(|error| format!("{}: {}", error.code, error.message))?
-            .with_upload_progress(upload_progress.clone());
+            .with_upload_progress(upload_progress.clone())
+            .with_conflict_policy(conflict_policy);
             Ok::<(SshProvisioningEffects, String, UploadProgressTracker), String>((
                 effects,
                 profile.id,
@@ -23229,7 +23408,12 @@ impl VibexWorkbench {
                     .runtime_status()
                     .map(|status| status.version.clone());
                 let profile_id = snapshot.profile_id.clone();
-                let tunnel_spec = self.ssh_tunnel_spec_for_profile(&profile_id);
+                let tunnel_spec = if effects.attached_to_existing_owner() {
+                    Some(effects.tunnel_spec().clone())
+                } else {
+                    self.ssh_tunnel_spec_for_profile(&profile_id)
+                        .or_else(|| Some(effects.tunnel_spec().clone()))
+                };
                 let tunnel = effects.take_tunnel_process();
                 match (tunnel, tunnel_spec) {
                     (Some(tunnel), Some(spec)) => self.adopt_ssh_tunnel(tunnel, spec, cx),
@@ -23251,12 +23435,30 @@ impl VibexWorkbench {
                 cx.notify();
             }
             Ok(ProvisioningRunOutcome::Failed(snapshot)) => {
+                let home_locked = snapshot
+                    .failure
+                    .as_ref()
+                    .is_some_and(|failure| failure.code == "ssh_runtime_home_locked");
+                let home_conflict = effects.home_conflict().cloned();
                 self.ssh_provisioning_snapshot = Some(snapshot.clone());
                 let error = snapshot
                     .failure
                     .as_ref()
                     .map(|failure| format!("{}: {}", failure.code, failure.message));
                 self.ssh_provisioning_error = error.clone();
+                self.sync_ssh_provisioning_settings(cx);
+                if home_locked
+                    && self.open_ssh_home_conflict_dialog(
+                        SshHomeConflictTarget::Provisioning {
+                            profile_id: snapshot.profile_id.clone(),
+                        },
+                        home_conflict,
+                        cx,
+                    )
+                {
+                    cx.notify();
+                    return;
+                }
                 // The progress dialog closes itself on a terminal attempt, so a
                 // failure that only lived there would vanish with it and leave
                 // the row at "Offline / Not installed" with no explanation. It
@@ -23264,7 +23466,6 @@ impl VibexWorkbench {
                 if let Some(error) = error {
                     self.queue_settings_operation_notice(SettingsOperationNotice::error(error), cx);
                 }
-                self.sync_ssh_provisioning_settings(cx);
                 cx.notify();
             }
             Ok(ProvisioningRunOutcome::Cancelled(snapshot))
@@ -23962,6 +24163,23 @@ impl VibexWorkbench {
         origin: RuntimeConnectOrigin,
         cx: &mut Context<Self>,
     ) {
+        self.begin_ssh_restore_with_policy(
+            runtime,
+            profile,
+            origin,
+            RemoteHomeConflictPolicy::Ask,
+            cx,
+        );
+    }
+
+    fn begin_ssh_restore_with_policy(
+        &mut self,
+        runtime: RegisteredRuntime,
+        profile: SshConnectionProfile,
+        origin: RuntimeConnectOrigin,
+        conflict_policy: RemoteHomeConflictPolicy,
+        cx: &mut Context<Self>,
+    ) {
         if self.runtime_switch_pending.is_some() {
             return;
         }
@@ -23969,7 +24187,9 @@ impl VibexWorkbench {
         // would only fight the running forward for the loopback port, so a live
         // tunnel that already reaches this profile is reused and the restore
         // goes straight to the client handshake.
-        if self.ssh_tunnel_reaches_profile(&profile) {
+        if conflict_policy == RemoteHomeConflictPolicy::Ask
+            && self.ssh_tunnel_reaches_profile(&profile)
+        {
             self.runtime_status = RuntimeStatus::Starting;
             self.runtime_note = Some(
                 locale::text(
@@ -24067,18 +24287,80 @@ impl VibexWorkbench {
             .to_string(),
         );
         self.sync_connections_live_status(cx);
-        let spawn_spec = spec.clone();
-        let monitor_spec = spec;
+        let mut spawn_spec = spec;
+        let profile_for_conflict = profile.clone();
+        enum SshRestoreError {
+            HomeLocked {
+                message: String,
+                inspection: Option<RemoteHomeInspection>,
+            },
+            Other(String),
+        }
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            if let Some(label) = launch.launch_agent_label.as_deref() {
-                crate::ssh_connection::launchd::ensure_started(&command, &launch, label)
-                    .map_err(|error| format!("{}: {}", error.code, error.message))?;
-            } else {
-                supervisor::ensure_started(&command, &launch)
-                    .map_err(|error| format!("{}: {}", error.code, error.message))?;
+            let start_once = |command: &SshCommand, launch: &LaunchConfig| {
+                if let Some(label) = launch.launch_agent_label.as_deref() {
+                    crate::ssh_connection::launchd::ensure_started(command, launch, label)
+                        .map_err(|error| (error.code, error.message))
+                } else {
+                    supervisor::ensure_started(command, launch)
+                        .map_err(|error| (error.code, error.message))
+                }
+            };
+            match start_once(&command, &launch) {
+                Ok(_) => {}
+                Err((code, message)) if code == "ssh_runtime_home_locked" => {
+                    match conflict_policy {
+                        RemoteHomeConflictPolicy::Ask => {
+                            let inspection =
+                                supervisor::inspect_remote_home(&command, &launch).ok();
+                            return Err(SshRestoreError::HomeLocked {
+                                message: format!("{code}: {message}"),
+                                inspection,
+                            });
+                        }
+                        RemoteHomeConflictPolicy::Attach => {
+                            let gateway =
+                                supervisor::ensure_remote_local_gateway(&command, &launch)
+                                    .map_err(|error| {
+                                        SshRestoreError::Other(format!(
+                                            "{}: {}",
+                                            error.code, error.message
+                                        ))
+                                    })?;
+                            spawn_spec.remote_port = gateway.port;
+                        }
+                        RemoteHomeConflictPolicy::TakeOver => {
+                            let outcome = supervisor::takeover_remote_home(
+                                &command,
+                                &launch,
+                                "vibex-ssh-remote",
+                                true,
+                                15_000,
+                            )
+                            .map_err(|error| {
+                                SshRestoreError::Other(format!("{}: {}", error.code, error.message))
+                            })?;
+                            if !matches!(outcome.status.as_str(), "yielded" | "already_free") {
+                                return Err(SshRestoreError::Other(outcome.reason.unwrap_or_else(
+                                    || {
+                                        "the remote home owner declined to hand over ownership"
+                                            .to_string()
+                                    },
+                                )));
+                            }
+                            start_once(&command, &launch).map_err(|(code, msg)| {
+                                SshRestoreError::Other(format!("{code}: {msg}"))
+                            })?;
+                        }
+                    }
+                }
+                Err((code, message)) => {
+                    return Err(SshRestoreError::Other(format!("{code}: {message}")));
+                }
             }
-            let mut tunnel = TunnelProcess::spawn(&spawn_spec)
-                .map_err(|error| format!("{}: {}", error.code, error.message))?;
+            let mut tunnel = TunnelProcess::spawn(&spawn_spec).map_err(|error| {
+                SshRestoreError::Other(format!("{}: {}", error.code, error.message))
+            })?;
             // Wait until the forward actually accepts connections before the
             // client probes it. A fixed sleep raced a slow SSH handshake, and
             // the direct probe then failed with `remote_candidates_unreachable`
@@ -24094,19 +24376,47 @@ impl VibexWorkbench {
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            Ok::<TunnelProcess, String>(tunnel)
+            Ok::<(TunnelProcess, TunnelSpec), SshRestoreError>((tunnel, spawn_spec))
         });
         self.boot_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
                     match outcome {
-                        Ok(Ok(tunnel)) => {
+                        Ok(Ok((tunnel, monitor_spec))) => {
                             this.runtime_switch_pending = None;
                             this.adopt_ssh_tunnel(tunnel, monitor_spec, cx);
                             this.begin_remote_connect(runtime, origin, cx);
                         }
-                        Ok(Err(error)) => {
+                        Ok(Err(SshRestoreError::HomeLocked {
+                            message,
+                            inspection,
+                        })) => {
+                            this.runtime_switch_pending = None;
+                            let opened = this.open_ssh_home_conflict_dialog(
+                                SshHomeConflictTarget::Restore {
+                                    runtime: Box::new(runtime.clone()),
+                                    profile: Box::new(profile_for_conflict),
+                                    origin,
+                                },
+                                inspection,
+                                cx,
+                            );
+                            if !opened {
+                                this.finish_runtime_connect_failure(
+                                    BackendError::offline("ssh_runtime_home_locked", message),
+                                    origin,
+                                    cx,
+                                );
+                            } else {
+                                this.runtime_note = None;
+                                if this.runtime.is_some() || this.local_attached.is_some() {
+                                    this.runtime_status = RuntimeStatus::Ready;
+                                }
+                                this.sync_connections_live_status(cx);
+                            }
+                        }
+                        Ok(Err(SshRestoreError::Other(error))) => {
                             this.finish_runtime_connect_failure(
                                 BackendError::offline("ssh_boot_failed", error),
                                 origin,
@@ -24131,6 +24441,270 @@ impl VibexWorkbench {
             },
         ));
         cx.notify();
+    }
+
+    /// Opens a confirmation dialog when an SSH connection targets a remote
+    /// `VIBEX_HOME` currently held by another Vibex instance (e.g., remote
+    /// Desktop or TUI), letting the user choose between attaching without
+    /// interruption and taking over as `vibex-server`.
+    fn open_ssh_home_conflict_dialog(
+        &mut self,
+        target: SshHomeConflictTarget,
+        inspection: Option<RemoteHomeInspection>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(window_handle) = self.window_handle else {
+            return false;
+        };
+        let workbench = cx.weak_entity();
+        let owner_label = home_owner_kind_display_label(
+            inspection
+                .as_ref()
+                .and_then(|item| item.owner_kind.as_deref()),
+        );
+        let version_suffix = inspection
+            .as_ref()
+            .and_then(|item| item.version.as_deref())
+            .filter(|version| !version.trim().is_empty())
+            .map(|version| format!(" v{version}"))
+            .unwrap_or_default();
+        let home_path = inspection
+            .as_ref()
+            .map(|item| item.home.clone())
+            .unwrap_or_default();
+        let can_attach = inspection
+            .as_ref()
+            .is_none_or(|item| item.can_attach || item.local_gateway.is_some());
+        let can_yield = inspection
+            .as_ref()
+            .is_none_or(|item| item.can_yield || item.controllable);
+        let active_turns = inspection
+            .as_ref()
+            .map(|item| item.active_agent_turns)
+            .unwrap_or(0);
+        let active_terminals = inspection
+            .as_ref()
+            .map(|item| item.active_terminals)
+            .unwrap_or(0);
+        let connected_clients = inspection
+            .as_ref()
+            .map(|item| item.connected_clients)
+            .unwrap_or(0);
+        let controllable = inspection.as_ref().is_some_and(|item| item.controllable);
+
+        let _ = window_handle.update(cx, |_, window, cx| {
+            let target_attach = target.clone();
+            let target_takeover = target;
+            let wb_attach = workbench.clone();
+            let wb_takeover = workbench;
+            window.open_dialog(cx, move |dialog, _, cx| {
+                let target_attach = target_attach.clone();
+                let target_takeover = target_takeover.clone();
+                let wb_attach = wb_attach.clone();
+                let wb_takeover = wb_takeover.clone();
+                let mono_font = cx.theme().mono_font_family.clone();
+                let has_active_work = active_turns > 0 || active_terminals > 0 || connected_clients > 0;
+
+                let mut body = v_flex()
+                    .w_full()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().foreground)
+                            .whitespace_normal()
+                            .child(format!(
+                                "{}{} {}",
+                                owner_label,
+                                version_suffix,
+                                locale::text(
+                                    "is currently using this Vibex home directory on the remote host.",
+                                    "正在远端主机上使用此 Vibex 数据目录。",
+                                    "正在遠端主機上使用此 Vibex 資料目錄。",
+                                )
+                            )),
+                    );
+
+                if !home_path.is_empty() {
+                    body = body.child(
+                        div()
+                            .w_full()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(cx.theme().radius)
+                            .bg(cx.theme().secondary.opacity(0.60))
+                            .font_family(mono_font)
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .truncate()
+                            .child(home_path.clone()),
+                    );
+                }
+
+                if controllable {
+                    body = body.child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(cx.theme().radius)
+                                    .bg(cx.theme().secondary)
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .child(format!(
+                                        "{}: {}",
+                                        locale::text("Running Agent turns", "运行中 Agent", "執行中 Agent"),
+                                        active_turns
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(cx.theme().radius)
+                                    .bg(cx.theme().secondary)
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .child(format!(
+                                        "{}: {}",
+                                        locale::text("Active terminals", "活跃终端", "活躍終端"),
+                                        active_terminals
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(cx.theme().radius)
+                                    .bg(cx.theme().secondary)
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .child(format!(
+                                        "{}: {}",
+                                        locale::text("Connected clients", "已连客户端", "已連用戶端"),
+                                        connected_clients
+                                    )),
+                            ),
+                    );
+                }
+
+                body = body.child(
+                    div()
+                        .text_xs()
+                        .text_color(if has_active_work {
+                            cx.theme().warning
+                        } else {
+                            cx.theme().muted_foreground
+                        })
+                        .whitespace_normal()
+                        .child(locale::text(
+                            "Attach without interrupting to share the live host right away, or take over to switch this home to the background server (the remote desktop/TUI will release the lock and re-attach as a local client).",
+                            "选择「直接附着使用」可在不打断现有会话与终端的情况下立即共享连接；选择「接管为后台服务」将优雅让出锁并切换为独立后台服务（远端桌面端或 TUI 会自动转为本地客户端附着）。",
+                            "選擇「直接附著使用」可在不中斷現有工作階段與終端的情況下立即共用連線；選擇「接管為背景服務」將優雅讓出鎖並切換為獨立背景服務（遠端桌面端或 TUI 會自動轉為本機用戶端附著）。",
+                        )),
+                );
+
+                let mut footer = h_flex().w_full().justify_end().gap_2().child(
+                    Button::new("ssh-home-conflict-cancel")
+                        .label(locale::text("Cancel", "取消", "取消"))
+                        .on_click(|_, window, cx| {
+                            window.close_dialog(cx);
+                        }),
+                );
+                if can_yield {
+                    let target_takeover = target_takeover.clone();
+                    let wb_takeover = wb_takeover.clone();
+                    footer = footer.child(
+                        Button::new("ssh-home-conflict-takeover")
+                            .label(locale::text(
+                                "Take over as background server",
+                                "接管为后台服务",
+                                "接管為背景服務",
+                            ))
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                let target = target_takeover.clone();
+                                let _ = wb_takeover.update(cx, |this, cx| match target {
+                                    SshHomeConflictTarget::Provisioning { profile_id } => {
+                                        this.ssh_conflict_policy_overrides.insert(
+                                            profile_id.clone(),
+                                            RemoteHomeConflictPolicy::TakeOver,
+                                        );
+                                        this.start_ssh_profile_provisioning(profile_id, cx);
+                                    }
+                                    SshHomeConflictTarget::Restore {
+                                        runtime,
+                                        profile,
+                                        origin,
+                                    } => {
+                                        this.begin_ssh_restore_with_policy(
+                                            *runtime,
+                                            *profile,
+                                            origin,
+                                            RemoteHomeConflictPolicy::TakeOver,
+                                            cx,
+                                        );
+                                    }
+                                });
+                            }),
+                    );
+                }
+                if can_attach {
+                    let target_attach = target_attach.clone();
+                    let wb_attach = wb_attach.clone();
+                    footer = footer.child(
+                        Button::new("ssh-home-conflict-attach")
+                            .primary()
+                            .label(locale::text(
+                                "Attach without interrupting",
+                                "直接附着使用",
+                                "直接附著使用",
+                            ))
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                let target = target_attach.clone();
+                                let _ = wb_attach.update(cx, |this, cx| match target {
+                                    SshHomeConflictTarget::Provisioning { profile_id } => {
+                                        this.ssh_conflict_policy_overrides.insert(
+                                            profile_id.clone(),
+                                            RemoteHomeConflictPolicy::Attach,
+                                        );
+                                        this.start_ssh_profile_provisioning(profile_id, cx);
+                                    }
+                                    SshHomeConflictTarget::Restore {
+                                        runtime,
+                                        profile,
+                                        origin,
+                                    } => {
+                                        this.begin_ssh_restore_with_policy(
+                                            *runtime,
+                                            *profile,
+                                            origin,
+                                            RemoteHomeConflictPolicy::Attach,
+                                            cx,
+                                        );
+                                    }
+                                });
+                            }),
+                    );
+                }
+
+                dialog
+                    .w(px(480.0))
+                    .title(locale::text(
+                        "Remote Vibex home is in use",
+                        "远端 Vibex 目录正在使用中",
+                        "遠端 Vibex 目錄正在使用中",
+                    ))
+                    .child(body)
+                    .footer(footer)
+            });
+        });
+        true
     }
 
     /// Claims a pairing link or code, registers the runtime, and connects it.
@@ -24425,6 +24999,7 @@ impl VibexWorkbench {
     /// Shared by the first boot and by switching back from a remote runtime,
     /// which is why it neither starts nor stops the runtime itself.
     fn install_local_runtime(&mut self, runtime: Arc<DesktopRuntime>, cx: &mut Context<Self>) {
+        self.disconnect_local_attached(cx);
         self.timeline_inline_attachment_detail_failed.clear();
         self.runtime_status = RuntimeStatus::Ready;
         self.runtime_note = None;
@@ -24511,6 +25086,7 @@ impl VibexWorkbench {
         // Center is rendering.
         self.apply_agent_tool_preferences(cx);
         self.apply_computer_settings(cx);
+        self.install_home_owner_control(runtime, cx);
         cx.notify();
     }
 
@@ -24856,6 +25432,9 @@ impl VibexWorkbench {
     /// keeps serving its own paired devices, and the bridge now answers them
     /// from the parked embedded arrangement instead of the displayed one.
     fn park_local_runtime(&mut self, cx: &mut Context<Self>) {
+        self.home_owner_parked
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.disconnect_local_attached(cx);
         self.computer_attention_task = None;
         self.browser_control_task = None;
         self.phone_control_task = None;
@@ -24880,6 +25459,539 @@ impl VibexWorkbench {
         self.usage_view
             .update(cx, |usage, cx| usage.clear_backend(cx));
         self.reset_authority_state(cx);
+    }
+
+    fn disconnect_local_attached(&mut self, cx: &mut Context<Self>) -> bool {
+        self.local_attached_watch_task = None;
+        let Some(attached) = self.local_attached.take() else {
+            return false;
+        };
+        gpui_tokio::Tokio::handle(cx).spawn(async move {
+            let _ = attached.backend.disconnect().await;
+        });
+        true
+    }
+
+    fn install_home_owner_control(&mut self, runtime: Arc<DesktopRuntime>, cx: &mut Context<Self>) {
+        self.home_owner_parked
+            .store(false, std::sync::atomic::Ordering::Release);
+        if self.home_owner_control.is_some() {
+            return;
+        }
+        let Some(config) = self.config.clone() else {
+            return;
+        };
+        let (yield_tx, yield_rx) = std::sync::mpsc::channel::<DesktopHomeYieldMessage>();
+        let hooks = Arc::new(DesktopHomeControlHooks {
+            runtime: runtime.clone(),
+            application_id: config.application_id.clone(),
+            tokio_handle: gpui_tokio::Tokio::handle(cx),
+            parked: self.home_owner_parked.clone(),
+            yield_tx,
+        });
+        match HomeOwnerControlHandle::install(
+            HomeOwnerControlConfig {
+                home_dir: config.home_dir.clone(),
+                owner_kind: HomeOwnerKind::Desktop,
+                application_id: config.application_id.clone(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                local_gateway: runtime.local_gateway_record(),
+                supervisor: None,
+            },
+            hooks,
+        ) {
+            Ok(handle) => {
+                runtime.set_home_owner_gateway_publisher(Some(handle.gateway_publisher()));
+                self.home_owner_control = Some(handle);
+                self.home_yield_task = Some(cx.spawn(
+                    async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                        let received = cx
+                            .background_executor()
+                            .spawn(async move { yield_rx.recv().ok() })
+                            .await;
+                        if let Some((requester, ack_tx)) = received {
+                            let _ = entity.update(cx, |this, cx| {
+                                this.handle_home_yield_request(requester, ack_tx, cx);
+                            });
+                        }
+                    },
+                ));
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "vibex_desktop",
+                    error_code = %error.code,
+                    error_message = %error.message,
+                    "Could not start cooperative home-owner control channel"
+                );
+            }
+        }
+    }
+
+    fn handle_home_yield_request(
+        &mut self,
+        requester: String,
+        ack_tx: std::sync::mpsc::SyncSender<()>,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_instance_id = self
+            .home_owner_control
+            .as_ref()
+            .map(|handle| handle.instance_id().to_string());
+        let control_handle = self.home_owner_control.take();
+        self.home_yield_task = None;
+        let was_parked = !self.runtime_registry.is_local_active();
+        if !was_parked {
+            self.runtime_status = RuntimeStatus::Yielded {
+                requester: requester.clone(),
+                awaiting_successor: true,
+                detail: locale::text(
+                    "Handed over this Vibex home. Waiting for the new host to start so desktop can re-attach as a local client.",
+                    "已让出当前 Vibex 目录控制权，正在等待新实例就绪并自动以本地客户端身份附着。",
+                    "已讓出目前 Vibex 目錄控制權，正在等待新實例就緒並自動以本機用戶端身分附著。",
+                )
+                .to_string(),
+                error: None,
+            };
+            self.park_local_runtime(cx);
+        }
+        self.retire_local_runtime(cx);
+        let pending_shutdown = self.runtime_shutdown_done.take();
+        let home_dir = self.config.as_ref().map(|config| config.home_dir.clone());
+        let tokio_handle = gpui_tokio::Tokio::handle(cx);
+        let waiter = gpui_tokio::Tokio::spawn(cx, async move {
+            if let Some(pending) = pending_shutdown {
+                let _ = tokio::time::timeout(RUNTIME_RETIRE_WAIT, pending).await;
+            }
+            // Acknowledge yield only after `.vibex-runtime.lock` is released.
+            let _ = ack_tx.send(());
+            // Allow the loopback control socket to flush its JSON reply before
+            // tearing down the control listener thread.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = tokio_handle
+                .spawn_blocking(move || {
+                    drop(control_handle);
+                })
+                .await;
+            if was_parked {
+                return None;
+            }
+            let home_dir = home_dir?;
+            tokio_handle
+                .spawn_blocking(move || {
+                    wait_for_successor_owner(
+                        &home_dir,
+                        prev_instance_id.as_deref(),
+                        Duration::from_secs(15),
+                    )
+                })
+                .await
+                .ok()
+                .flatten()
+        });
+        if !was_parked {
+            self.boot_task = Some(cx.spawn(
+                async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                    let successor = waiter.await.ok().flatten();
+                    let _ = entity.update(cx, |this, cx| {
+                        if !matches!(this.runtime_status, RuntimeStatus::Yielded { .. }) {
+                            return;
+                        }
+                        if let Some(record) = successor {
+                            this.attach_to_local_home_owner(
+                                Some(record.owner_kind),
+                                record.local_gateway,
+                                cx,
+                            );
+                        } else {
+                            this.runtime_status = RuntimeStatus::Yielded {
+                                requester,
+                                awaiting_successor: false,
+                                detail: locale::text(
+                                    "The new host did not publish a local gateway within 15 seconds. You can try attaching again or reclaim local desktop ownership.",
+                                    "新实例未在 15 秒内就绪。你可以稍后重新尝试附着，或直接接回本地桌面控制权。",
+                                    "新實例未在 15 秒內就緒。你可以稍後重新嘗試附著，或直接接回本機桌面控制權。",
+                                )
+                                .to_string(),
+                                error: None,
+                            };
+                            cx.notify();
+                        }
+                    });
+                },
+            ));
+        } else {
+            self.retired_runtime_shutdowns
+                .push(cx.spawn(async move |_, _| {
+                    let _ = waiter.await;
+                }));
+        }
+        cx.notify();
+    }
+
+    fn attach_to_local_home_owner(
+        &mut self,
+        owner_kind: Option<HomeOwnerKind>,
+        local_gateway: Option<HomeLocalGatewayRecord>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(config) = self.config.clone() else {
+            return;
+        };
+        match &mut self.runtime_status {
+            RuntimeStatus::HomeLocked {
+                action_pending,
+                action_error,
+                ..
+            } => {
+                *action_pending = true;
+                *action_error = None;
+            }
+            RuntimeStatus::Yielded {
+                awaiting_successor,
+                error,
+                ..
+            } => {
+                *awaiting_successor = true;
+                *error = None;
+            }
+            _ => {
+                self.runtime_status = RuntimeStatus::Starting;
+            }
+        }
+        self.runtime_note = Some(
+            locale::text(
+                "Attaching to the running local Vibex host…",
+                "正在以本地客户端身份附着到运行中的 Vibex 实例…",
+                "正在以本機用戶端身分附著到執行中的 Vibex 實例…",
+            )
+            .to_string(),
+        );
+        cx.notify();
+        let home_dir = config.home_dir.clone();
+        let database_path = config.database_path.clone();
+        let ui_path = ui_state_path(&home_dir);
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let attached = bootstrap_local_desktop_attachment(
+                &home_dir,
+                &database_path,
+                owner_kind,
+                local_gateway,
+            )
+            .await?;
+            let loaded_state = UiStateStore::new(ui_path.clone())
+                .load_or_default(unix_timestamp_ms())
+                .ok()
+                .map(|load| load.state);
+            Ok::<_, vibex_core::VibexError>((attached, loaded_state, ui_path))
+        });
+        self.boot_task = Some(cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    match outcome {
+                        Ok(Ok((attached, loaded_state, ui_path))) => {
+                            if let Some(state) = loaded_state {
+                                this.ui_writer = Some(ThrottledUiStateWriter::new(
+                                    UiStateStore::new(ui_path),
+                                    200,
+                                ));
+                                this.apply_loaded_ui_state(state, cx);
+                                crate::system_tray::update_locale(this.resolved_locale(), cx);
+                            }
+                            this.install_local_attached_runtime(attached, cx);
+                        }
+                        Ok(Err(error)) => {
+                            this.runtime_note = None;
+                            let detail = format!("{}: {}", error.code, error.message);
+                            match &mut this.runtime_status {
+                                RuntimeStatus::HomeLocked {
+                                    action_pending,
+                                    action_error,
+                                    ..
+                                } => {
+                                    *action_pending = false;
+                                    *action_error = Some(detail);
+                                }
+                                RuntimeStatus::Yielded {
+                                    awaiting_successor,
+                                    error,
+                                    ..
+                                } => {
+                                    *awaiting_successor = false;
+                                    *error = Some(detail);
+                                }
+                                _ => {
+                                    this.runtime_status = RuntimeStatus::Failed {
+                                        code: error.code,
+                                        message: error.message,
+                                    };
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            this.runtime_note = None;
+                            match &mut this.runtime_status {
+                                RuntimeStatus::HomeLocked {
+                                    action_pending,
+                                    action_error,
+                                    ..
+                                } => {
+                                    *action_pending = false;
+                                    *action_error = Some(error.to_string());
+                                }
+                                RuntimeStatus::Yielded {
+                                    awaiting_successor,
+                                    error: err_slot,
+                                    ..
+                                } => {
+                                    *awaiting_successor = false;
+                                    *err_slot = Some(error.to_string());
+                                }
+                                _ => {
+                                    this.runtime_status = RuntimeStatus::Failed {
+                                        code: "local_home_attach_task_failed".to_string(),
+                                        message: error.to_string(),
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            },
+        ));
+    }
+
+    fn install_local_attached_runtime(
+        &mut self,
+        attached: LocalAttachedRuntime,
+        cx: &mut Context<Self>,
+    ) {
+        self.disconnect_remote_client(cx);
+        self.disconnect_local_attached(cx);
+        self.timeline_inline_attachment_detail_failed.clear();
+        let backend = attached.backend.clone();
+        let facade = attached.facade.clone();
+        let owner_kind = attached.owner_kind;
+        self.local_attached = Some(attached);
+        self.activate_sidebar_authority(SidebarUiState::LOCAL_AUTHORITY, cx);
+        self.shared_workflow = Some(AgentFileGitController::from_facade(&facade));
+        self.shared_terminal = Some(TerminalWorkflowController::new(
+            facade.terminal().clone(),
+            TerminalWorkflowCapabilities::from_backend(&facade.capabilities()),
+        ));
+        self.shared_management = Some(ManagementWorkflowController::new(
+            facade.management().clone(),
+            facade.device().clone(),
+            ManagementWorkflowCapabilities::from_backend(&facade.capabilities()),
+        ));
+        self.usage_view
+            .update(cx, |usage, cx| usage.set_backend(facade.clone(), cx));
+        let tokio_runtime = gpui_tokio::Tokio::handle(cx);
+        let remote_terminal_transport = crate::code_workbench::remote_terminal_surface_transport(
+            facade.terminal().clone(),
+            tokio_runtime.clone(),
+        );
+        let remote_browser_transport = crate::code_workbench::remote_browser_surface_transport(
+            facade.browser().clone(),
+            tokio_runtime.clone(),
+        );
+        let remote_ui_browser_transport = self.ensure_remote_ui_browser_transport(tokio_runtime);
+        self.new_session_workspace
+            .clear(RequestId::new().to_string(), PathBuf::new());
+        self.code_workbench.update(cx, |workbench, cx| {
+            workbench.set_local_authority(false, cx);
+            workbench.set_backend(facade.clone(), cx);
+            workbench.set_terminal_transport(Some(remote_terminal_transport), cx);
+            workbench.set_browser_transport(
+                Some(crate::code_workbench::BrowserSurfaceTransport::transport(
+                    &remote_browser_transport,
+                )),
+                cx,
+            );
+            workbench.set_ui_surface_browser_transport(remote_ui_browser_transport, cx);
+        });
+        self.management_view.update(cx, |management, cx| {
+            management.set_backend(facade.clone(), cx)
+        });
+        self.sync_agent_tool_state(cx);
+        self.backend = Some(facade);
+        self.sync_bots_from_backend(cx);
+        self.attach_remote_event_stream(backend, cx);
+        self.load_agent_overview(cx);
+        self.runtime_status = RuntimeStatus::Ready;
+        self.runtime_note = Some(format!(
+            "{} · {}",
+            locale::text("Attached locally", "已本地附着", "已本機附著"),
+            home_owner_kind_display_label(Some(owner_kind.as_str())),
+        ));
+        self.mark_runtime_active(LOCAL_RUNTIME_ID, cx);
+        self.finish_startup_loading(cx);
+
+        // Watch for the external local owner exiting cleanly; once it drops the
+        // home lock and the loopback connection goes down, automatically
+        // reclaim embedded local ownership.
+        if let Some(home_dir) = self.config.as_ref().map(|config| config.home_dir.clone()) {
+            self.local_attached_watch_task = Some(cx.spawn(
+                async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                    loop {
+                        cx.background_executor().timer(Duration::from_secs(3)).await;
+                        let should_probe = entity
+                            .read_with(cx, |this, _| {
+                                this.local_attached.as_ref().is_some_and(|attached| {
+                                    this.runtime_registry.is_local_active()
+                                        && !matches!(
+                                            attached.backend.connection_state().state,
+                                            RemoteConnectionState::Online
+                                                | RemoteConnectionState::Degraded
+                                        )
+                                })
+                            })
+                            .unwrap_or(false);
+                        if !should_probe {
+                            let still_attached = entity
+                                .read_with(cx, |this, _| this.local_attached.is_some())
+                                .unwrap_or(false);
+                            if !still_attached {
+                                break;
+                            }
+                            continue;
+                        }
+                        let probe_home = home_dir.clone();
+                        let lock_free = cx
+                            .background_executor()
+                            .spawn(async move { home_lock_is_free(&probe_home) })
+                            .await;
+                        if lock_free {
+                            let _ = entity.update(cx, |this, cx| {
+                                if this.local_attached.is_some()
+                                    && this.runtime_registry.is_local_active()
+                                {
+                                    this.disconnect_local_attached(cx);
+                                    this.boot_local_runtime(cx);
+                                }
+                            });
+                            break;
+                        }
+                    }
+                },
+            ));
+        }
+        cx.notify();
+    }
+
+    fn take_over_local_home_from_ui(&mut self, force: bool, cx: &mut Context<Self>) {
+        let Some(home_dir) = self.config.as_ref().map(|config| config.home_dir.clone()) else {
+            return;
+        };
+        let from_runtime_manager = matches!(self.runtime_status, RuntimeStatus::Ready);
+        match &mut self.runtime_status {
+            RuntimeStatus::HomeLocked {
+                action_pending,
+                action_error,
+                ..
+            } => {
+                *action_pending = true;
+                *action_error = None;
+            }
+            RuntimeStatus::Yielded {
+                awaiting_successor,
+                error,
+                ..
+            } => {
+                *awaiting_successor = true;
+                *error = None;
+            }
+            _ => {}
+        }
+        self.runtime_note = Some(
+            locale::text(
+                "Requesting local Vibex home handover…",
+                "正在请求接管本地 Vibex 目录控制权…",
+                "正在請求接管本機 Vibex 目錄控制權…",
+            )
+            .to_string(),
+        );
+        cx.notify();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            tokio::task::spawn_blocking(move || {
+                take_over_local_home(&home_dir, "vibex-desktop", force, Duration::from_secs(15))
+            })
+            .await
+            .map_err(|error| {
+                vibex_core::VibexError::process(
+                    "local_home_takeover_task_failed",
+                    error.to_string(),
+                )
+            })?
+        });
+        self.boot_task = Some(cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    match outcome {
+                        Ok(Ok(())) => {
+                            this.disconnect_local_attached(cx);
+                            this.boot_local_runtime(cx);
+                        }
+                        Ok(Err(error)) => {
+                            this.runtime_note = None;
+                            let detail = format!("{}: {}", error.code, error.message);
+                            if from_runtime_manager {
+                                this.queue_settings_operation_notice(
+                                    SettingsOperationNotice::error(detail),
+                                    cx,
+                                );
+                            } else {
+                                match &mut this.runtime_status {
+                                    RuntimeStatus::HomeLocked {
+                                        action_pending,
+                                        action_error,
+                                        ..
+                                    } => {
+                                        *action_pending = false;
+                                        *action_error = Some(detail);
+                                    }
+                                    RuntimeStatus::Yielded {
+                                        awaiting_successor,
+                                        error: err_slot,
+                                        ..
+                                    } => {
+                                        *awaiting_successor = false;
+                                        *err_slot = Some(detail);
+                                    }
+                                    _ => {
+                                        this.runtime_status = RuntimeStatus::Failed {
+                                            code: error.code,
+                                            message: error.message,
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            this.runtime_note = None;
+                            if from_runtime_manager {
+                                this.queue_settings_operation_notice(
+                                    SettingsOperationNotice::error(error.to_string()),
+                                    cx,
+                                );
+                            } else if let RuntimeStatus::HomeLocked {
+                                action_pending,
+                                action_error,
+                                ..
+                            } = &mut this.runtime_status
+                            {
+                                *action_pending = false;
+                                *action_error = Some(error.to_string());
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            },
+        ));
     }
 
     /// The embedded runtime, but only while it is the authority on screen.
@@ -25345,9 +26457,16 @@ impl VibexWorkbench {
         self.runtime_heartbeat_task = None;
         self.agent_load_task = None;
         self.agent_projection_task = None;
+        self.home_yield_task = None;
+        if let Some(control_handle) = self.home_owner_control.take() {
+            let _ = std::thread::Builder::new()
+                .name("vibex-home-owner-drop".to_string())
+                .spawn(move || drop(control_handle));
+        }
         let Some(runtime) = self.runtime.take() else {
             return;
         };
+        runtime.set_home_owner_gateway_publisher(None);
         let (done_tx, done_rx) = oneshot::channel();
         self.runtime_shutdown_done = Some(done_rx);
         let shutdown = gpui_tokio::Tokio::spawn(cx, async move {
@@ -25523,6 +26642,49 @@ impl VibexWorkbench {
             false,
             cx,
         ));
+
+        if let Some(attached) = self.local_attached.as_ref() {
+            let host_label = home_owner_kind_display_label(Some(attached.owner_kind.as_str()));
+            rows.push(
+                h_flex()
+                    .w_full()
+                    .mt_1()
+                    .px_2p5()
+                    .py_1p5()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .rounded(cx.theme().radius)
+                    .bg(cx.theme().secondary.opacity(0.60))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "{} · {}",
+                                locale::text("Hosted by", "当前托管方", "目前託管方"),
+                                host_label
+                            )),
+                    )
+                    .child(
+                        Button::new("takeover-local-home-from-manager")
+                            .xsmall()
+                            .label(locale::text(
+                                "Take over locally",
+                                "接管到本地桌面",
+                                "接管至本機桌面",
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_runtime_manager(cx);
+                                this.take_over_local_home_from_ui(true, cx);
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
 
         // Progress the manager reports in place — connecting, restoring,
         // upgrading. A failed action never lands here: it is handed to the
@@ -27016,11 +28178,30 @@ impl VibexWorkbench {
     /// row's status lane and the last connection to the detail stage, so
     /// repeating either here would say the same thing twice in one row.
     fn local_runtime_meta(&self) -> String {
-        self.config
+        let base = self
+            .config
             .as_ref()
             .and_then(|config| config.home_dir.file_name())
             .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(attached) = self.local_attached.as_ref() {
+            let suffix = match attached.owner_kind {
+                HomeOwnerKind::Server => locale::text(
+                    "Hosted by background server",
+                    "后台服务托管",
+                    "背景服務託管",
+                ),
+                HomeOwnerKind::Tui => locale::text("Hosted by TUI", "TUI 托管", "TUI 託管"),
+                HomeOwnerKind::Desktop => locale::text("Attached locally", "本地附着", "本機附著"),
+            };
+            if base.is_empty() {
+                suffix.to_string()
+            } else {
+                format!("{base} · {suffix}")
+            }
+        } else {
+            base
+        }
     }
 
     fn remote_runtime_meta(&self, runtime: &RegisteredRuntime) -> String {
@@ -27115,10 +28296,45 @@ impl VibexWorkbench {
     fn runtime_state(&self, target: RuntimeTarget<'_>) -> RuntimeStatePresentation {
         match target {
             RuntimeTarget::Local => {
+                if let Some(attached) = self.local_attached.as_ref() {
+                    return match attached.backend.connection_state().state {
+                        RemoteConnectionState::Online => RuntimeStatePresentation::Ready,
+                        RemoteConnectionState::Degraded => RuntimeStatePresentation::Degraded,
+                        RemoteConnectionState::Reconnecting => {
+                            RuntimeStatePresentation::Reconnecting
+                        }
+                        RemoteConnectionState::Offline => RuntimeStatePresentation::Offline,
+                        RemoteConnectionState::Revoked => RuntimeStatePresentation::Revoked,
+                        RemoteConnectionState::Incompatible => {
+                            RuntimeStatePresentation::Incompatible
+                        }
+                        RemoteConnectionState::Idle
+                        | RemoteConnectionState::Resolving
+                        | RemoteConnectionState::Probing
+                        | RemoteConnectionState::Connecting
+                        | RemoteConnectionState::Authenticating
+                        | RemoteConnectionState::Syncing => RuntimeStatePresentation::Connecting,
+                    };
+                }
                 let running = self.runtime.is_some();
                 match (&self.runtime_status, running) {
                     (RuntimeStatus::Starting, _) => RuntimeStatePresentation::Connecting,
                     (RuntimeStatus::Failed { .. }, _) => RuntimeStatePresentation::Failed,
+                    (RuntimeStatus::HomeLocked { .. }, _) => RuntimeStatePresentation::Degraded,
+                    (
+                        RuntimeStatus::Yielded {
+                            awaiting_successor: true,
+                            ..
+                        },
+                        _,
+                    ) => RuntimeStatePresentation::Connecting,
+                    (
+                        RuntimeStatus::Yielded {
+                            awaiting_successor: false,
+                            ..
+                        },
+                        _,
+                    ) => RuntimeStatePresentation::Stopped,
                     (RuntimeStatus::Ready, true) => RuntimeStatePresentation::Ready,
                     (RuntimeStatus::Ready, false) => RuntimeStatePresentation::Stopped,
                 }
@@ -48490,9 +49706,9 @@ impl VibexWorkbench {
     /// Opening first means the panel is brought forward with the tab the click
     /// named already on top, whether it is docked, floating, or popped out.
     fn open_code_file(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        let revealed_directory = self
-            .code_workbench
-            .update(cx, |workbench, cx| workbench.try_reveal_directory(&path, cx));
+        let revealed_directory = self.code_workbench.update(cx, |workbench, cx| {
+            workbench.try_reveal_directory(&path, cx)
+        });
         if revealed_directory {
             self.reveal_file_in_right_rail(cx);
             return;
@@ -93837,6 +95053,371 @@ impl VibexWorkbench {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn render_runtime_home_locked(
+        &mut self,
+        code: String,
+        message: String,
+        owner: LocalHomeLockOwner,
+        action_pending: bool,
+        action_error: Option<String>,
+        strings: &'static Strings,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let owner_label = home_owner_kind_display_label(owner.owner_kind.map(|k| k.as_str()));
+        let owner_summary = match (owner.version.as_deref(), owner.process_id) {
+            (Some(version), Some(pid)) => format!("{owner_label} · v{version} · PID {pid}"),
+            (Some(version), None) => format!("{owner_label} · v{version}"),
+            (None, Some(pid)) => format!("{owner_label} · PID {pid}"),
+            (None, None) => owner_label.to_string(),
+        };
+        let attach_owner_kind = owner.owner_kind;
+        let attach_gateway = owner.local_gateway.clone();
+        let has_active_work = owner.has_active_work();
+        let can_attach = owner.can_attach;
+        let can_yield = owner.can_yield;
+        let controllable = owner.controllable;
+        let active_agent_turns = owner.active_agent_turns;
+        let active_terminals = owner.active_terminals;
+        let connected_clients = owner.connected_clients;
+        let status_note = self.runtime_note.clone();
+
+        v_flex()
+            .id("foundation-runtime-home-locked")
+            .size_full()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(520.0))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().secondary)
+                    .p_5()
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .font_semibold()
+                                    .text_base()
+                                    .text_color(cx.theme().foreground)
+                                    .child(locale::text(
+                                        "Vibex home is in use by another instance",
+                                        "当前 Vibex 数据目录正由其他实例占用",
+                                        "目前 Vibex 資料目錄正由其他實例佔用",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(owner_summary),
+                            ),
+                    )
+                    .when(controllable, |this| {
+                        this.child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .rounded_sm()
+                                        .bg(cx.theme().background)
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .px_2()
+                                        .py_1()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!(
+                                            "{}: {active_agent_turns}",
+                                            locale::text(
+                                                "Active Agent turns",
+                                                "运行中 Agent 任务",
+                                                "執行中 Agent 任務",
+                                            )
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .rounded_sm()
+                                        .bg(cx.theme().background)
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .px_2()
+                                        .py_1()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!(
+                                            "{}: {active_terminals}",
+                                            locale::text("Terminals", "终端会话", "終端工作階段")
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .rounded_sm()
+                                        .bg(cx.theme().background)
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .px_2()
+                                        .py_1()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!(
+                                            "{}: {connected_clients}",
+                                            locale::text(
+                                                "Connected clients",
+                                                "已连接客户端",
+                                                "已連線用戶端",
+                                            )
+                                        )),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(if has_active_work {
+                                cx.theme().warning
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .child(if has_active_work {
+                                locale::text(
+                                    "The running host has active work. Attach as a local client to work seamlessly without interrupting it, or take over ownership locally (the host will yield and reattach as a client).",
+                                    "当前宿主实例有正在进行的任务。建议直接附着使用，不会中断运行中的会话；也可以将控制权接管到本地桌面端。",
+                                    "目前宿主實例有正在進行的任務。建議直接附著使用，不會中斷執行中的工作階段；也可以將控制權接管到本機桌面端。",
+                                )
+                                .to_string()
+                            } else if can_attach || can_yield {
+                                locale::text(
+                                    "You can attach directly as a local client without restarting the host, or take over ownership in this desktop window.",
+                                    "你可以直接以本地客户端身份附着使用，或将目录控制权优雅接管到当前桌面端。",
+                                    "你可以直接以本機用戶端身分附著使用，或將目錄控制權優雅接管到目前桌面端。",
+                                )
+                                .to_string()
+                            } else {
+                                locale::localize_error_message(&format!("{code}: {message}"))
+                            }),
+                    )
+                    .when(action_pending, |this| {
+                        this.child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(Spinner::new().xsmall())
+                                .child(status_note.unwrap_or_else(|| {
+                                    locale::text(
+                                        "Switching home ownership…",
+                                        "正在切换目录使用权…",
+                                        "正在切換目錄使用權…",
+                                    )
+                                    .to_string()
+                                })),
+                        )
+                    })
+                    .when_some(action_error, |this, error| {
+                        this.child(
+                            div()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(cx.theme().danger)
+                                .px_3()
+                                .py_2()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .child(locale::localize_error_message(&error)),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .when(can_attach, |this| {
+                                let gateway = attach_gateway.clone();
+                                this.child(
+                                    Button::new("local-home-attach")
+                                        .primary()
+                                        .disabled(action_pending)
+                                        .label(locale::text(
+                                            "Attach without interrupting",
+                                            "直接附着使用",
+                                            "直接附著使用",
+                                        ))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.attach_to_local_home_owner(
+                                                attach_owner_kind,
+                                                gateway.clone(),
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .when(can_yield, |this| {
+                                this.child(
+                                    Button::new("local-home-takeover")
+                                        .secondary()
+                                        .disabled(action_pending)
+                                        .label(locale::text(
+                                            "Take over locally",
+                                            "接管到本地桌面",
+                                            "接管到本機桌面",
+                                        ))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.take_over_local_home_from_ui(true, cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("local-home-retry")
+                                    .ghost()
+                                    .disabled(action_pending)
+                                    .label(strings.retry)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.begin_runtime_start(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_runtime_yielded(
+        &mut self,
+        requester: String,
+        awaiting_successor: bool,
+        detail: String,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        v_flex()
+            .id("foundation-runtime-yielded")
+            .size_full()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(500.0))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().secondary)
+                    .p_5()
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(awaiting_successor, |this| {
+                                        this.child(Spinner::new().xsmall())
+                                    })
+                                    .child(
+                                        div()
+                                            .font_semibold()
+                                            .text_base()
+                                            .text_color(cx.theme().foreground)
+                                            .child(if awaiting_successor {
+                                                locale::text(
+                                                    "Local home ownership handed over",
+                                                    "已让出本地目录控制权",
+                                                    "已讓出本機目錄控制權",
+                                                )
+                                            } else {
+                                                locale::text(
+                                                    "Waiting for local Vibex host",
+                                                    "本地目录控制权已让出",
+                                                    "本機目錄控制權已讓出",
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "{}: {requester}",
+                                        locale::text("Requested by", "接管方", "接管方")
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(detail),
+                    )
+                    .when_some(error, |this, err| {
+                        this.child(
+                            div()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(cx.theme().danger)
+                                .px_3()
+                                .py_2()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .child(locale::localize_error_message(&err)),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .when(!awaiting_successor, |this| {
+                                this.child(
+                                    Button::new("yielded-reattach")
+                                        .primary()
+                                        .label(locale::text(
+                                            "Attach to host",
+                                            "重新附着",
+                                            "重新附著",
+                                        ))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.attach_to_local_home_owner(None, None, cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("yielded-reclaim-local")
+                                    .secondary()
+                                    .label(if awaiting_successor {
+                                        locale::text(
+                                            "Cancel and reclaim locally",
+                                            "取消并接回本地",
+                                            "取消並接回本機",
+                                        )
+                                    } else {
+                                        locale::text(
+                                            "Reclaim local ownership",
+                                            "接回本地控制权",
+                                            "接回本機控制權",
+                                        )
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.home_yield_task = None;
+                                        this.take_over_local_home_from_ui(true, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_sidebar_resize_handle(
         &mut self,
         visibility: WorkbenchVisibility,
@@ -121881,6 +123462,27 @@ impl Render for VibexWorkbench {
             RuntimeStatus::Failed { code, message } => {
                 self.render_runtime_failure(code, message, strings, cx)
             }
+            RuntimeStatus::HomeLocked {
+                code,
+                message,
+                owner,
+                action_pending,
+                action_error,
+            } => self.render_runtime_home_locked(
+                code,
+                message,
+                owner,
+                action_pending,
+                action_error,
+                strings,
+                cx,
+            ),
+            RuntimeStatus::Yielded {
+                requester,
+                awaiting_successor,
+                detail,
+                error,
+            } => self.render_runtime_yielded(requester, awaiting_successor, detail, error, cx),
             RuntimeStatus::Starting | RuntimeStatus::Ready => {
                 self.render_shell(visibility, strings, window, cx)
             }
@@ -165760,7 +167362,10 @@ mod route_picker_tests {
         let workbench = probe.read_with(cx, |probe, _| probe.workbench.clone());
         let mut png_bytes = Vec::new();
         image::DynamicImage::new_rgba8(2, 2)
-            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
             .expect("encode 2x2 png");
         let data_uri = format!(
             "data:image/png;base64,{}",
@@ -165812,7 +167417,9 @@ mod route_picker_tests {
         let session_ready = source
             .split_once("\n                    NewSessionCreateSignal::SessionReady(\n")
             .and_then(|(_, tail)| {
-                tail.split_once("\n                    NewSessionCreateSignal::InitialTurnInterruptSettled(")
+                tail.split_once(
+                    "\n                    NewSessionCreateSignal::InitialTurnInterruptSettled(",
+                )
             })
             .map(|(body, _)| body)
             .expect("SessionReady handler should remain inspectable");
@@ -165820,9 +167427,7 @@ mod route_picker_tests {
 
         let queue_chip = source
             .split_once("    fn render_composer_queue_attachment_chip(")
-            .and_then(|(_, tail)| {
-                tail.split_once("\n    fn render_composer_queue_inline_content(")
-            })
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_composer_queue_inline_content("))
             .map(|(body, _)| body)
             .expect("render_composer_queue_attachment_chip should remain inspectable");
         assert!(queue_chip.contains("this.open_message_attachment_preview("));

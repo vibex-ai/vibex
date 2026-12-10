@@ -17,7 +17,8 @@
 //! client and must not know how to start or reach a runtime.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
 use vibex_backend::{BackendFacade, NativeBackend};
 use vibex_core::{
@@ -26,6 +27,9 @@ use vibex_core::{
 };
 use vibex_desktop_runtime::{
     DesktopHomeLock, DesktopRuntime, DesktopRuntimeConfig, DesktopRuntimeFacade,
+    HomeLocalGatewayRecord, HomeOwnerControlConfig, HomeOwnerControlHandle, HomeOwnerControlHooks,
+    HomeOwnerInspection, HomeOwnerKind, HomeRuntimeActivity, HomeYieldOutcome,
+    read_live_home_owner,
 };
 use vibex_remote::{RemoteIdentityStore, RemoteTrustService};
 use vibex_remote_client::{
@@ -33,7 +37,9 @@ use vibex_remote_client::{
     RemoteClientConfig, WebRemoteBackend, claim_pairing_code_link_with_identity,
     claim_pairing_code_with_identity, claim_pairing_code_with_identity_and_certificate,
 };
-use vibex_tui::SeatKind;
+use vibex_tui::{SeatKind, YieldSignal};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Errors that describe an actionable situation rather than a stack trace.
 #[derive(Debug)]
@@ -106,6 +112,11 @@ pub struct Seat {
     /// The home this client resolved. The authority seat keeps a handle to the
     /// runtime so the home lock lives as long as the process.
     pub home: PathBuf,
+    /// Cooperative home-yield signal populated for authority seats.
+    pub yield_signal: Option<YieldSignal>,
+    owner_instance_id: Option<String>,
+    owner_control: StdMutex<Option<HomeOwnerControlHandle>>,
+    yield_waiters: Arc<StdMutex<Vec<std::sync::mpsc::Sender<()>>>>,
     _runtime: Option<Arc<DesktopRuntime>>,
 }
 
@@ -231,9 +242,30 @@ pub fn loopback_endpoint(flavour: HomeFlavour) -> String {
         .unwrap_or_else(|| SERVER_LOOPBACK.to_string())
 }
 
-/// The endpoints a failure message should name, in the order they were dialled.
-fn local_endpoint_list(flavour: HomeFlavour) -> Vec<String> {
-    local_candidates(flavour)
+/// Home-aware local attachment candidates: puts the live owner's published
+/// `localGateway` (from `.vibex-runtime-owner.json`) first so dynamic loopback
+/// ports and mixed desktop/server homes are discovered without guessing.
+fn local_candidates_for_home(home: &Path, flavour: HomeFlavour) -> Vec<LocalCandidate> {
+    let mut candidates = Vec::new();
+    if let Some(owner) = read_live_home_owner(home)
+        && let Some(gateway) = owner.local_gateway
+        && !gateway.endpoint.trim().is_empty()
+    {
+        candidates.push(LocalCandidate {
+            endpoint: gateway.endpoint,
+            pinned: gateway.pinned_certificate,
+        });
+    }
+    for candidate in local_candidates(flavour) {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    candidates
+}
+
+fn local_endpoint_list_for_home(home: &Path, flavour: HomeFlavour) -> Vec<String> {
+    local_candidates_for_home(home, flavour)
         .into_iter()
         .map(|candidate| candidate.endpoint)
         .collect()
@@ -257,7 +289,7 @@ impl Seat {
                 Some(seat) => return Ok(seat),
                 None if request.prefer_authority => {
                     return Err(SeatError::HomeLocked {
-                        endpoints: local_endpoint_list(HomeFlavour::of(&home)),
+                        endpoints: local_endpoint_list_for_home(&home, HomeFlavour::of(&home)),
                         home,
                         detail: "`--local` was requested, so no client endpoint was dialled"
                             .to_string(),
@@ -303,7 +335,7 @@ impl Seat {
                 // client knows: the lock is the signal, so report the actionable
                 // message rather than the last connection error alone.
                 Err(SeatError::HomeLocked {
-                    endpoints: local_endpoint_list(HomeFlavour::of(&home)),
+                    endpoints: local_endpoint_list_for_home(&home, HomeFlavour::of(&home)),
                     home,
                     detail: format!("{url}: {detail}"),
                 })
@@ -346,6 +378,7 @@ impl Seat {
         // Read before the config is moved into the runtime: which flavour this
         // home is decides what the pairing page may offer.
         let runtime_kind = config.remote_gateway.server_kind;
+        let application_id = config.application_id.clone();
         let runtime =
             DesktopRuntime::start(config)
                 .await
@@ -353,12 +386,43 @@ impl Seat {
                     detail: format!("could not start the runtime: {error}"),
                 })?;
         runtime.start_headless_sidebar_organization_bridge();
+        let yield_signal = YieldSignal::new();
+        let yield_waiters = Arc::new(StdMutex::new(Vec::<std::sync::mpsc::Sender<()>>::new()));
+        let hooks = Arc::new(TuiHomeControlHooks {
+            runtime: Arc::clone(&runtime),
+            tokio_handle: tokio::runtime::Handle::current(),
+            application_id: application_id.clone(),
+            yield_signal: yield_signal.clone(),
+            yield_waiters: Arc::clone(&yield_waiters),
+        });
+        let (owner_instance_id, owner_control) = match HomeOwnerControlHandle::install(
+            HomeOwnerControlConfig {
+                home_dir: home.clone(),
+                owner_kind: HomeOwnerKind::Tui,
+                application_id,
+                version: VERSION.to_string(),
+                local_gateway: runtime.local_gateway_record(),
+                supervisor: None,
+            },
+            hooks,
+        ) {
+            Ok(handle) => {
+                let instance_id = handle.instance_id().to_string();
+                runtime.set_home_owner_gateway_publisher(Some(handle.gateway_publisher()));
+                (Some(instance_id), Some(handle))
+            }
+            Err(_) => (None, None),
+        };
         let facade = Arc::new(NativeBackend::new(runtime.clone())).facade();
         Ok(Self {
             kind: SeatKind::Authority,
             runtime_kind,
             facade,
             home,
+            yield_signal: Some(yield_signal),
+            owner_instance_id,
+            owner_control: StdMutex::new(owner_control),
+            yield_waiters,
             _runtime: Some(runtime),
         })
     }
@@ -475,7 +539,7 @@ impl Seat {
             .map_err(|error| SeatError::Environment {
                 detail: format!("could not read the runtime identity: {error}"),
             })?;
-        let candidates = local_candidates(HomeFlavour::of(&home));
+        let candidates = local_candidates_for_home(&home, HomeFlavour::of(&home));
 
         // The runtime is running, so the database is shared. WAL mode plus the
         // runtime's own 15 s busy timeout make a short-lived read safe, and this
@@ -490,7 +554,7 @@ impl Seat {
         })?;
 
         let mut last = SeatError::Unreachable {
-            url: local_endpoint_list(HomeFlavour::of(&home)).join(", "),
+            url: local_endpoint_list_for_home(&home, HomeFlavour::of(&home)).join(", "),
             detail: "no local endpoint is configured for this home".to_string(),
         };
         for candidate in candidates {
@@ -614,15 +678,91 @@ impl Seat {
             runtime_kind,
             facade,
             home: home.to_path_buf(),
+            yield_signal: None,
+            owner_instance_id: None,
+            owner_control: StdMutex::new(None),
+            yield_waiters: Arc::new(StdMutex::new(Vec::new())),
             _runtime: None,
         })
     }
 
-    /// Shut down an authority runtime cleanly.
+    /// Unique instance id of this seat's published owner control handle, if any.
+    pub fn owner_instance_id(&self) -> Option<&str> {
+        self.owner_instance_id.as_deref()
+    }
+
+    /// Shut down an authority runtime cleanly and release cooperative control.
     pub async fn shutdown(&self) {
         if let Some(runtime) = &self._runtime {
+            runtime.set_home_owner_gateway_publisher(None);
             let _ = runtime.shutdown().await;
         }
+        if let Ok(mut waiters) = self.yield_waiters.lock() {
+            for tx in waiters.drain(..) {
+                let _ = tx.send(());
+            }
+        }
+        if let Ok(mut control) = self.owner_control.lock() {
+            drop(control.take());
+        }
+    }
+}
+
+struct TuiHomeControlHooks {
+    runtime: Arc<DesktopRuntime>,
+    tokio_handle: tokio::runtime::Handle,
+    application_id: String,
+    yield_signal: YieldSignal,
+    yield_waiters: Arc<StdMutex<Vec<std::sync::mpsc::Sender<()>>>>,
+}
+
+impl TuiHomeControlHooks {
+    fn build_inspection(&self, activity: HomeRuntimeActivity) -> HomeOwnerInspection {
+        let local_gateway = self.runtime.local_gateway_record();
+        HomeOwnerInspection {
+            instance_id: String::new(),
+            owner_kind: HomeOwnerKind::Tui,
+            application_id: self.application_id.clone(),
+            version: VERSION.to_string(),
+            process_id: std::process::id(),
+            active_agent_turns: activity.active_agent_turns,
+            active_terminals: activity.active_terminals,
+            connected_clients: activity.connected_clients,
+            is_parked: false,
+            can_attach: true,
+            can_yield: true,
+            local_gateway,
+            supervisor: None,
+        }
+    }
+}
+
+impl HomeOwnerControlHooks for TuiHomeControlHooks {
+    fn inspect(&self) -> HomeOwnerInspection {
+        let activity = self.tokio_handle.block_on(self.runtime.activity_summary());
+        self.build_inspection(activity)
+    }
+
+    fn request_yield(&self, force: bool, _requester: String) -> HomeYieldOutcome {
+        let activity = self.tokio_handle.block_on(self.runtime.activity_summary());
+        if !force && (activity.active_agent_turns > 0 || activity.connected_clients > 0) {
+            return HomeYieldOutcome::Busy {
+                inspection: self.build_inspection(activity),
+            };
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Ok(mut waiters) = self.yield_waiters.lock() {
+            waiters.push(tx);
+        }
+        self.yield_signal.trigger();
+        let _ = rx.recv_timeout(Duration::from_secs(12));
+        HomeYieldOutcome::Yielded
+    }
+
+    fn ensure_local_gateway(&self) -> Result<HomeLocalGatewayRecord, String> {
+        self.tokio_handle
+            .block_on(self.runtime.ensure_local_client_gateway())
+            .map_err(|error| error.message)
     }
 }
 
@@ -756,17 +896,23 @@ pub fn probe(home: &Path) -> SeatProbe {
         }
         Err(error) if error.code == "desktop_runtime_home_locked" => {
             let credential = credential_path(home);
+            let live_owner_endpoint = read_live_home_owner(home)
+                .and_then(|record| record.local_gateway.map(|gateway| gateway.endpoint));
             let (detail, endpoint) = if credential.exists() {
                 (
                     "a runtime owns this home; `vibex` would attach with the saved credential"
                         .to_string(),
-                    Some(read_saved_url(&credential).unwrap_or_else(|| loopback_endpoint(flavour))),
+                    Some(
+                        live_owner_endpoint
+                            .or_else(|| read_saved_url(&credential))
+                            .unwrap_or_else(|| loopback_endpoint(flavour)),
+                    ),
                 )
             } else {
                 (
                     "a runtime owns this home and no local credential exists yet; `vibex` would mint one over loopback, which needs the runtime to accept local clients"
                         .to_string(),
-                    Some(loopback_endpoint(flavour)),
+                    Some(live_owner_endpoint.unwrap_or_else(|| loopback_endpoint(flavour))),
                 )
             };
             SeatProbe {
@@ -1118,9 +1264,10 @@ mod tests {
 
     #[test]
     fn locked_home_message_offers_every_way_out() {
+        let home = PathBuf::from("/home/dev/.vibex/desktop-preview");
         let error = SeatError::HomeLocked {
-            home: PathBuf::from("/home/dev/.vibex/desktop-preview"),
-            endpoints: local_endpoint_list(HomeFlavour::Preview),
+            endpoints: local_endpoint_list_for_home(&home, HomeFlavour::Preview),
+            home,
             detail: "http://127.0.0.1:1428: connection refused".to_string(),
         };
         let text = error.to_string();

@@ -108,12 +108,34 @@ pub struct RemoteRuntimeHome {
     /// Modification time of the database, in milliseconds. Informational: the
     /// picker sorts on it so the reader's most recent data comes first.
     pub last_used_ms: Option<i64>,
+    /// Owner kind (`desktop`, `server`, `tui`) advertised by a cooperative
+    /// `.vibex-runtime-owner.json` while `lock == HomeLockState::Busy`.
+    pub owner_kind: Option<String>,
+    /// Owner version advertised by a cooperative `.vibex-runtime-owner.json`.
+    pub owner_version: Option<String>,
+    /// Loopback gateway port advertised by the live owner, when available.
+    pub local_gateway_port: Option<u16>,
+    /// Whether the live owner exposes a cooperative loopback control endpoint
+    /// (allowing `inspect`, `ensure_local_gateway`, and `yield_home`).
+    pub controllable: bool,
 }
 
 impl RemoteRuntimeHome {
-    /// Whether a runtime may be pointed at this directory right now.
+    /// Whether a runtime may be pointed at this directory right now — either
+    /// because the lock is free/unknown, or because a cooperative live owner
+    /// can be attached to or asked to hand over.
     pub const fn adoptable(&self) -> bool {
-        self.has_database && !matches!(self.lock, HomeLockState::Busy)
+        self.has_database
+            && (!matches!(self.lock, HomeLockState::Busy)
+                || self.local_gateway_port.is_some()
+                || self.controllable)
+    }
+
+    /// Whether another cooperative Vibex process holds the home lock right now
+    /// (so selecting this home will offer an Attach vs Take Over choice).
+    pub const fn is_cooperative_busy(&self) -> bool {
+        matches!(self.lock, HomeLockState::Busy)
+            && (self.local_gateway_port.is_some() || self.controllable)
     }
 }
 
@@ -141,10 +163,13 @@ impl std::error::Error for HomeScanError {}
 /// The fixed scan script. `$1` is the install root, so no path is interpolated
 /// into the script text.
 ///
-/// Every candidate is reported with the same four facts. `flock -n` is the only
-/// reliable probe for "is a runtime using this home": the lock file can outlive
-/// its owner, so its mere presence is not an answer, and a host without
-/// `flock` reports `unknown` rather than guessing.
+/// Every candidate is reported with the same base facts, plus optional
+/// non-secret cooperative owner metadata (`owner`, `owner_ver`, `gw_port`,
+/// `ctrl`) when the lock is busy and `.vibex-runtime-owner.json` is present.
+/// The control token is never read or printed.
+/// `flock -n` is the only reliable probe for "is a runtime using this home":
+/// the lock file can outlive its owner, so its mere presence is not an answer,
+/// and a host without `flock` reports `unknown` rather than guessing.
 pub const HOME_SCAN_SCRIPT: &str = r#"set -eu
 root=$1
 lock_state() {
@@ -192,6 +217,63 @@ database_stamp() {
     printf '0'
   fi
 }
+owner_meta() {
+  meta="$1/.vibex-runtime-owner.json"
+  if [ ! -f "$meta" ]; then
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import json, sys
+try:
+ d = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+except Exception:
+ sys.exit(0)
+if not isinstance(d, dict):
+ sys.exit(0)
+parts = []
+ok = d.get("ownerKind")
+if isinstance(ok, str) and ok:
+ parts.append("owner=" + ok.replace("\t", "").replace("\n", ""))
+ver = d.get("version")
+if isinstance(ver, str) and ver:
+ parts.append("owner_ver=" + ver.replace("\t", "").replace("\n", ""))
+gw = d.get("localGateway")
+if isinstance(gw, dict):
+ port = gw.get("port")
+ if isinstance(port, int) and port > 0:
+  parts.append("gw_port=" + str(port))
+ctrl = d.get("controlEndpoint")
+if isinstance(ctrl, dict) and isinstance(ctrl.get("port"), int) and ctrl.get("port") > 0:
+ parts.append("ctrl=yes")
+if parts:
+ sys.stdout.write("\t" + "\t".join(parts))
+' "$meta" 2>/dev/null || true
+  elif command -v perl >/dev/null 2>&1; then
+    perl -MJSON::PP=decode_json -e '
+local $/;
+open(my $f, "<", $ARGV[0]) or exit 0;
+my $raw = <$f>;
+my $d = eval { decode_json($raw) };
+exit 0 if !$d || ref($d) ne "HASH";
+my @p;
+if (defined $d->{ownerKind} && !ref($d->{ownerKind}) && length($d->{ownerKind})) {
+  (my $v = $d->{ownerKind}) =~ tr/\t\r\n//d;
+  push @p, "owner=$v";
+}
+if (defined $d->{version} && !ref($d->{version}) && length($d->{version})) {
+  (my $v = $d->{version}) =~ tr/\t\r\n//d;
+  push @p, "owner_ver=$v";
+}
+if (ref($d->{localGateway}) eq "HASH" && defined $d->{localGateway}{port} && $d->{localGateway}{port} =~ /^[0-9]+$/ && $d->{localGateway}{port} > 0) {
+  push @p, "gw_port=" . $d->{localGateway}{port};
+}
+if (ref($d->{controlEndpoint}) eq "HASH" && defined $d->{controlEndpoint}{port} && $d->{controlEndpoint}{port} =~ /^[0-9]+$/ && $d->{controlEndpoint}{port} > 0) {
+  push @p, "ctrl=yes";
+}
+print "\t" . join("\t", @p) if @p;
+' "$meta" 2>/dev/null || true
+  fi
+}
 report() {
   path=$1
   if [ ! -d "$path" ]; then
@@ -202,8 +284,13 @@ report() {
   else
     db=no
   fi
-  printf 'home=%s\tkind=%s\tdb=%s\tlock=%s\tmtime=%s\n' \
-    "$path" "$2" "$db" "$(lock_state "$path")" "$(database_stamp "$path")"
+  lstate=$(lock_state "$path")
+  extra=""
+  if [ "$lstate" = "busy" ]; then
+    extra=$(owner_meta "$path")
+  fi
+  printf 'home=%s\tkind=%s\tdb=%s\tlock=%s\tmtime=%s%s\n' \
+    "$path" "$2" "$db" "$lstate" "$(database_stamp "$path")" "$extra"
 }
 report "$root/home" managed
 report "$HOME/.vibex/desktop-stable" desktop_stable
@@ -253,6 +340,10 @@ pub fn parse_scan_output(stdout: &str) -> Vec<RemoteRuntimeHome> {
         let mut has_database = false;
         let mut lock = HomeLockState::Unknown;
         let mut last_used_ms: Option<i64> = None;
+        let mut owner_kind: Option<String> = None;
+        let mut owner_version: Option<String> = None;
+        let mut local_gateway_port: Option<u16> = None;
+        let mut controllable = false;
         for field in line.split('\t') {
             let Some((key, value)) = field.split_once('=') else {
                 continue;
@@ -274,6 +365,12 @@ pub fn parse_scan_output(stdout: &str) -> Vec<RemoteRuntimeHome> {
                         .filter(|seconds| *seconds > 0)
                         .map(|seconds| seconds.saturating_mul(1000));
                 }
+                "owner" if !value.is_empty() => owner_kind = Some(value.to_string()),
+                "owner_ver" if !value.is_empty() => owner_version = Some(value.to_string()),
+                "gw_port" => {
+                    local_gateway_port = value.parse::<u16>().ok().filter(|port| *port > 0);
+                }
+                "ctrl" => controllable = value == "yes",
                 _ => {}
             }
         }
@@ -295,6 +392,10 @@ pub fn parse_scan_output(stdout: &str) -> Vec<RemoteRuntimeHome> {
             has_database,
             lock,
             last_used_ms,
+            owner_kind,
+            owner_version,
+            local_gateway_port,
+            controllable,
         });
         if homes.len() >= MAX_HOMES {
             break;
@@ -390,6 +491,22 @@ home=/home/dev/.vibex/desktop-stable\tkind=desktop_stable\tdb=yes\tlock=free\tmt
         assert!(script.contains("fcntl.flock"));
         // The install root arrives as an argument, never interpolated.
         assert!(script.contains("root=$1"));
+    }
+
+    #[test]
+    fn cooperative_busy_home_parses_metadata_and_is_adoptable() {
+        let homes = parse_scan_output(
+            "home=/home/dev/.vibex/desktop-stable\tkind=desktop_stable\tdb=yes\tlock=busy\tmtime=1800000000\towner=desktop\towner_ver=0.1.14\tgw_port=1429\tctrl=yes\n\
+scan=ok\n",
+        );
+        assert_eq!(homes.len(), 1);
+        assert_eq!(homes[0].lock, HomeLockState::Busy);
+        assert_eq!(homes[0].owner_kind.as_deref(), Some("desktop"));
+        assert_eq!(homes[0].owner_version.as_deref(), Some("0.1.14"));
+        assert_eq!(homes[0].local_gateway_port, Some(1429));
+        assert!(homes[0].controllable);
+        assert!(homes[0].is_cooperative_busy());
+        assert!(homes[0].adoptable());
     }
 
     #[test]

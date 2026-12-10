@@ -55,6 +55,11 @@ pub enum ExitReason {
     /// Ending the run is all this crate can do about it: becoming the authority
     /// means starting the runtime, which is the composition root's job.
     Handover,
+    /// Another Vibex host asked this authority process to release the home lock.
+    ///
+    /// Ending the run lets the composition root shut down its embedded runtime,
+    /// release `.vibex-runtime.lock`, and reattach to the successor as a client.
+    Yielded,
 }
 
 /// Run the interface until the user quits.
@@ -428,6 +433,9 @@ fn event_loop(
         }
         if app.handover_requested {
             return Ok(ExitReason::Handover);
+        }
+        if app.yield_requested() {
+            return Ok(ExitReason::Yielded);
         }
         if reason == ExitReason::ConnectionLost {
             return Ok(reason);

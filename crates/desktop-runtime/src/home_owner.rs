@@ -1,0 +1,1258 @@
+//! Cooperative runtime-home ownership discovery and same-machine control channel.
+//!
+//! `<home>/.vibex-runtime.lock` enforces the single-authority invariant: at most
+//! one `DesktopRuntime` process owns a Vibex home at a time. This module adds
+//! the cooperative layer beside that lock so Desktop, `vibex-server`, and the
+//! TUI can discover who currently holds a home, inspect live activity, attach
+//! without interrupting running work, or request a graceful ownership handover.
+//!
+//! Security boundary:
+//! - `<home>/.vibex-runtime-owner.json` is written atomically with mode `0600`.
+//! - The control listener binds `127.0.0.1:0` and verifies a per-launch secret
+//!   token in constant time. The token is redacted from `Debug` and must never
+//!   be echoed to stdout, SSH scan output, or logs.
+//! - Callers never trust `.vibex-runtime-owner.json` unless `.vibex-runtime.lock`
+//!   is actually held, so a stale file left after a crash cannot redirect
+//!   control requests to an unrelated process.
+
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use vibex_core::{RequestId, VibexError, VibexResult, unix_timestamp_ms};
+
+use crate::home_lock::home_lock_is_free;
+
+pub const RUNTIME_OWNER_FILE: &str = ".vibex-runtime-owner.json";
+const RUNTIME_OWNER_TEMP_FILE: &str = ".vibex-runtime-owner.json.tmp";
+pub const RUNTIME_OWNER_SCHEMA_VERSION: &str = "vibex-runtime-owner.v1";
+pub const RUNTIME_CONTROL_SCHEMA_VERSION: &str = "vibex-runtime-control.v1";
+
+const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_YIELD_IO_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CONTROL_LINE_BYTES: u64 = 64 * 1024;
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Which product host currently owns a runtime home.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HomeOwnerKind {
+    Desktop,
+    Server,
+    Tui,
+}
+
+impl HomeOwnerKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Server => "server",
+            Self::Tui => "tui",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "desktop" => Some(Self::Desktop),
+            "server" => Some(Self::Server),
+            "tui" => Some(Self::Tui),
+            _ => None,
+        }
+    }
+}
+
+/// Loopback gateway endpoint exposed by the current home owner for same-machine
+/// or SSH-tunnel attachment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeLocalGatewayRecord {
+    pub endpoint: String,
+    pub port: u16,
+    pub tls_mode: String,
+    #[serde(default)]
+    pub pinned_certificate: bool,
+}
+
+/// Loopback control channel endpoint for inspecting or asking the current owner
+/// to yield the home lock.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeControlEndpoint {
+    pub port: u16,
+    pub token: String,
+}
+
+impl fmt::Debug for HomeControlEndpoint {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HomeControlEndpoint")
+            .field("port", &self.port)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Optional OS service supervisor metadata (for example macOS LaunchAgent or
+/// systemd) so callers know whether stopping the owner may trigger a restart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeSupervisorInfo {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub auto_restarts: bool,
+}
+
+/// Durable metadata published at `<home>/.vibex-runtime-owner.json` while a
+/// host holds `.vibex-runtime.lock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeOwnerRecord {
+    pub schema_version: String,
+    pub instance_id: String,
+    pub owner_kind: HomeOwnerKind,
+    pub application_id: String,
+    pub version: String,
+    pub process_id: u32,
+    pub started_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_gateway: Option<HomeLocalGatewayRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_endpoint: Option<HomeControlEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor: Option<HomeSupervisorInfo>,
+}
+
+/// Live activity snapshot of a running `DesktopRuntime`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeRuntimeActivity {
+    pub active_agent_turns: usize,
+    pub active_terminals: usize,
+    pub connected_clients: usize,
+}
+
+/// Live inspection snapshot returned by the owner's control channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeOwnerInspection {
+    pub instance_id: String,
+    pub owner_kind: HomeOwnerKind,
+    pub application_id: String,
+    pub version: String,
+    pub process_id: u32,
+    pub active_agent_turns: usize,
+    pub active_terminals: usize,
+    pub connected_clients: usize,
+    pub is_parked: bool,
+    pub can_attach: bool,
+    pub can_yield: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_gateway: Option<HomeLocalGatewayRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor: Option<HomeSupervisorInfo>,
+}
+
+/// Result of asking the current owner to yield the home lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HomeYieldOutcome {
+    /// The owner retired/stopped its runtime and released `.vibex-runtime.lock`.
+    Yielded,
+    /// The owner has active work and `force` was false; caller should ask the
+    /// user before retrying with `force = true`.
+    Busy { inspection: HomeOwnerInspection },
+    /// The owner refused the handover request.
+    Rejected { reason: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum HomeControlAction {
+    Inspect,
+    YieldHome { force: bool, requester: String },
+    EnsureLocalGateway,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HomeControlRequest {
+    schema_version: String,
+    token: String,
+    #[serde(flatten)]
+    action: HomeControlAction,
+}
+
+impl fmt::Debug for HomeControlRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HomeControlRequest")
+            .field("schema_version", &self.schema_version)
+            .field("token", &"<redacted>")
+            .field("action", &self.action)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HomeControlResponse {
+    schema_version: String,
+    status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inspection: Option<HomeOwnerInspection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_gateway: Option<HomeLocalGatewayRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+impl HomeControlResponse {
+    fn ok_inspect(inspection: HomeOwnerInspection) -> Self {
+        Self {
+            schema_version: RUNTIME_CONTROL_SCHEMA_VERSION.to_string(),
+            status: "ok".to_string(),
+            inspection: Some(inspection),
+            local_gateway: None,
+            reason: None,
+        }
+    }
+
+    fn ok_gateway(gateway: HomeLocalGatewayRecord) -> Self {
+        Self {
+            schema_version: RUNTIME_CONTROL_SCHEMA_VERSION.to_string(),
+            status: "ok".to_string(),
+            inspection: None,
+            local_gateway: Some(gateway),
+            reason: None,
+        }
+    }
+
+    fn yielded() -> Self {
+        Self {
+            schema_version: RUNTIME_CONTROL_SCHEMA_VERSION.to_string(),
+            status: "yielded".to_string(),
+            inspection: None,
+            local_gateway: None,
+            reason: None,
+        }
+    }
+
+    fn busy(inspection: HomeOwnerInspection) -> Self {
+        Self {
+            schema_version: RUNTIME_CONTROL_SCHEMA_VERSION.to_string(),
+            status: "busy".to_string(),
+            inspection: Some(inspection),
+            local_gateway: None,
+            reason: None,
+        }
+    }
+
+    fn rejected(reason: impl Into<String>) -> Self {
+        Self {
+            schema_version: RUNTIME_CONTROL_SCHEMA_VERSION.to_string(),
+            status: "rejected".to_string(),
+            inspection: None,
+            local_gateway: None,
+            reason: Some(reason.into()),
+        }
+    }
+}
+
+/// Host-implemented callbacks invoked by [`HomeOwnerControlHandle`] when a
+/// same-machine peer inspects or asks to take over the home.
+pub trait HomeOwnerControlHooks: Send + Sync + 'static {
+    fn inspect(&self) -> HomeOwnerInspection;
+
+    /// Releases `.vibex-runtime.lock` before returning [`HomeYieldOutcome::Yielded`].
+    fn request_yield(&self, force: bool, requester: String) -> HomeYieldOutcome;
+
+    /// Ensures a loopback gateway is listening for attachment and returns its
+    /// descriptor.
+    fn ensure_local_gateway(&self) -> Result<HomeLocalGatewayRecord, String>;
+}
+
+/// Host registration of `<home>/.vibex-runtime-owner.json` plus its loopback
+/// control listener.
+pub struct HomeOwnerControlHandle {
+    instance_id: String,
+    record_path: PathBuf,
+    record: Arc<Mutex<HomeOwnerRecord>>,
+    port: u16,
+    shutdown: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl fmt::Debug for HomeOwnerControlHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HomeOwnerControlHandle")
+            .field("instance_id", &self.instance_id)
+            .field("record_path", &self.record_path)
+            .field("port", &self.port)
+            .finish()
+    }
+}
+
+/// Thread-safe handle allowing a runtime or connectivity controller to update
+/// the published `localGateway` descriptor without owning the control handle.
+#[derive(Clone)]
+pub struct HomeOwnerGatewayPublisher {
+    record_path: PathBuf,
+    record: Arc<Mutex<HomeOwnerRecord>>,
+}
+
+impl HomeOwnerGatewayPublisher {
+    pub fn update_local_gateway(&self, gateway: Option<HomeLocalGatewayRecord>) {
+        if let Ok(mut guard) = self.record.lock() {
+            if guard.local_gateway == gateway {
+                return;
+            }
+            guard.local_gateway = gateway;
+            let _ = write_owner_record(&self.record_path, &guard);
+        }
+    }
+}
+
+/// Construction parameters for [`HomeOwnerControlHandle::install`].
+#[derive(Debug, Clone)]
+pub struct HomeOwnerControlConfig {
+    pub home_dir: PathBuf,
+    pub owner_kind: HomeOwnerKind,
+    pub application_id: String,
+    pub version: String,
+    pub local_gateway: Option<HomeLocalGatewayRecord>,
+    pub supervisor: Option<HomeSupervisorInfo>,
+}
+
+impl HomeOwnerControlHandle {
+    pub fn install(
+        config: HomeOwnerControlConfig,
+        hooks: Arc<dyn HomeOwnerControlHooks>,
+    ) -> VibexResult<Self> {
+        fs::create_dir_all(&config.home_dir).map_err(|error| {
+            VibexError::storage(
+                "home_owner_dir_create_failed",
+                "failed to create runtime home directory for owner metadata",
+            )
+            .with_diagnostic("errorKind", format!("{:?}", error.kind()))
+        })?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|error| {
+            VibexError::process(
+                "home_owner_control_bind_failed",
+                "failed to bind loopback home control listener",
+            )
+            .with_diagnostic("errorKind", format!("{:?}", error.kind()))
+        })?;
+        let port = listener
+            .local_addr()
+            .map_err(|error| {
+                VibexError::process(
+                    "home_owner_control_addr_failed",
+                    "failed to read home control listener port",
+                )
+                .with_diagnostic("errorKind", format!("{:?}", error.kind()))
+            })?
+            .port();
+        let instance_id = RequestId::new().to_string();
+        let token = new_control_token();
+        let record_path = config.home_dir.join(RUNTIME_OWNER_FILE);
+        let record = HomeOwnerRecord {
+            schema_version: RUNTIME_OWNER_SCHEMA_VERSION.to_string(),
+            instance_id: instance_id.clone(),
+            owner_kind: config.owner_kind,
+            application_id: config.application_id,
+            version: config.version,
+            process_id: std::process::id(),
+            started_at_ms: unix_timestamp_ms(),
+            local_gateway: config.local_gateway,
+            control_endpoint: Some(HomeControlEndpoint {
+                port,
+                token: token.clone(),
+            }),
+            supervisor: config.supervisor,
+        };
+        let shared_record = Arc::new(Mutex::new(record.clone()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = Arc::clone(&shutdown);
+        let worker_record = Arc::clone(&shared_record);
+        let worker_path = record_path.clone();
+        let worker = std::thread::Builder::new()
+            .name("vibex-home-control".to_string())
+            .spawn(move || {
+                serve_control_loop(
+                    listener,
+                    token,
+                    hooks,
+                    worker_record,
+                    worker_path,
+                    worker_shutdown,
+                );
+            })
+            .map_err(|error| {
+                VibexError::process(
+                    "home_owner_control_thread_failed",
+                    "failed to start home control listener thread",
+                )
+                .with_diagnostic("errorKind", format!("{:?}", error.kind()))
+            })?;
+
+        write_owner_record(&record_path, &record).map_err(|error| {
+            shutdown.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, port));
+            VibexError::storage(
+                "home_owner_record_write_failed",
+                "failed to publish runtime home owner metadata",
+            )
+            .with_diagnostic("errorKind", format!("{:?}", error.kind()))
+        })?;
+
+        Ok(Self {
+            instance_id,
+            record_path,
+            record: shared_record,
+            port,
+            shutdown,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    pub fn gateway_publisher(&self) -> HomeOwnerGatewayPublisher {
+        HomeOwnerGatewayPublisher {
+            record_path: self.record_path.clone(),
+            record: Arc::clone(&self.record),
+        }
+    }
+
+    pub fn update_local_gateway(&self, gateway: Option<HomeLocalGatewayRecord>) {
+        self.gateway_publisher().update_local_gateway(gateway);
+    }
+
+    pub fn snapshot(&self) -> Option<HomeOwnerRecord> {
+        self.record.lock().ok().map(|guard| guard.clone())
+    }
+}
+
+impl Drop for HomeOwnerControlHandle {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        // Wake the blocking `accept()` loop cleanly.
+        let _ = TcpStream::connect_timeout(
+            &SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)),
+            Duration::from_millis(100),
+        );
+        // Only remove the record if it still belongs to this instance so we
+        // never clobber a successor that already took over the home.
+        let ours = read_home_owner_path(&self.record_path)
+            .is_some_and(|existing| existing.instance_id == self.instance_id);
+        if ours {
+            let _ = fs::remove_file(&self.record_path);
+        }
+        if let Some(worker) = self.worker.take() {
+            // Avoid deadlocking if Drop is somehow triggered from the worker thread.
+            if worker.thread().id() != std::thread::current().id() {
+                let _ = worker.join();
+            }
+        }
+    }
+}
+
+/// Reads `<home>/.vibex-runtime-owner.json` without probing the home lock.
+pub fn read_home_owner(home: &Path) -> Option<HomeOwnerRecord> {
+    read_home_owner_path(&home.join(RUNTIME_OWNER_FILE))
+}
+
+fn read_home_owner_path(path: &Path) -> Option<HomeOwnerRecord> {
+    let raw = fs::read_to_string(path).ok()?;
+    let record: HomeOwnerRecord = serde_json::from_str(&raw).ok()?;
+    if record.schema_version != RUNTIME_OWNER_SCHEMA_VERSION || record.instance_id.trim().is_empty()
+    {
+        return None;
+    }
+    Some(record)
+}
+
+/// Reads `<home>/.vibex-runtime-owner.json` only when `.vibex-runtime.lock` is
+/// actually held, ignoring stale files left behind by crashed processes.
+pub fn read_live_home_owner(home: &Path) -> Option<HomeOwnerRecord> {
+    if home_lock_is_free(home) {
+        return None;
+    }
+    read_home_owner(home)
+}
+
+/// Queries live inspection metadata from the current owner's control channel.
+pub fn inspect_home_owner(home: &Path) -> VibexResult<HomeOwnerInspection> {
+    let record = live_controllable_record(home)?;
+    let endpoint = record.control_endpoint.as_ref().ok_or_else(|| {
+        VibexError::capability(
+            "home_owner_not_controllable",
+            "the current runtime home owner does not expose a control channel",
+        )
+    })?;
+    let response = send_control_request(endpoint, HomeControlAction::Inspect, CONTROL_IO_TIMEOUT)?;
+    if response.status == "ok"
+        && let Some(inspection) = response.inspection
+    {
+        return Ok(inspection);
+    }
+    Err(VibexError::process(
+        "home_owner_inspect_rejected",
+        response
+            .reason
+            .unwrap_or_else(|| "the current runtime home owner rejected inspection".to_string()),
+    ))
+}
+
+/// Requests the current home owner to yield `.vibex-runtime.lock`.
+pub fn request_home_yield(
+    home: &Path,
+    force: bool,
+    requester: &str,
+    timeout: Duration,
+) -> VibexResult<HomeYieldOutcome> {
+    let record = live_controllable_record(home)?;
+    let endpoint = record.control_endpoint.as_ref().ok_or_else(|| {
+        VibexError::capability(
+            "home_owner_not_controllable",
+            "the current runtime home owner does not expose a control channel",
+        )
+    })?;
+    let io_timeout = timeout.max(DEFAULT_YIELD_IO_TIMEOUT);
+    let response = send_control_request(
+        endpoint,
+        HomeControlAction::YieldHome {
+            force,
+            requester: requester.to_string(),
+        },
+        io_timeout,
+    )?;
+    match response.status.as_str() {
+        "yielded" => Ok(HomeYieldOutcome::Yielded),
+        "busy" => match response.inspection {
+            Some(inspection) => Ok(HomeYieldOutcome::Busy { inspection }),
+            None => Err(VibexError::conflict(
+                "home_owner_busy",
+                "the current runtime home owner is busy",
+            )),
+        },
+        _ => Ok(HomeYieldOutcome::Rejected {
+            reason: response
+                .reason
+                .unwrap_or_else(|| "the current runtime home owner refused to yield".to_string()),
+        }),
+    }
+}
+
+/// Requests the current home owner to ensure a loopback gateway is listening.
+pub fn request_ensure_local_gateway(home: &Path) -> VibexResult<HomeLocalGatewayRecord> {
+    let record = live_controllable_record(home)?;
+    let endpoint = record.control_endpoint.as_ref().ok_or_else(|| {
+        VibexError::capability(
+            "home_owner_not_controllable",
+            "the current runtime home owner does not expose a control channel",
+        )
+    })?;
+    let response = send_control_request(
+        endpoint,
+        HomeControlAction::EnsureLocalGateway,
+        CONTROL_IO_TIMEOUT,
+    )?;
+    if response.status == "ok"
+        && let Some(gateway) = response.local_gateway
+    {
+        return Ok(gateway);
+    }
+    Err(VibexError::process(
+        "home_owner_gateway_unavailable",
+        response.reason.unwrap_or_else(|| {
+            "the current runtime home owner could not enable a local gateway".to_string()
+        }),
+    ))
+}
+
+/// Polls until `<home>/.vibex-runtime.lock` is free or `timeout` elapses.
+pub fn wait_for_home_lock_free(home: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if home_lock_is_free(home) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// Polls until a new live owner (with a different `instance_id` when supplied)
+/// holds the home lock and exposes a reachable `localGateway`.
+pub fn wait_for_successor_owner(
+    home: &Path,
+    previous_instance_id: Option<&str>,
+    timeout: Duration,
+) -> Option<HomeOwnerRecord> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(record) = read_live_home_owner(home) {
+            let is_new = previous_instance_id.is_none_or(|prev| record.instance_id != prev);
+            if is_new
+                && let Some(gateway) = &record.local_gateway
+                && gateway.port > 0
+                && TcpStream::connect_timeout(
+                    &SocketAddr::from((Ipv4Addr::LOCALHOST, gateway.port)),
+                    Duration::from_millis(250),
+                )
+                .is_ok()
+            {
+                return Some(record);
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// Same-machine bootstrap material minted directly from the shared WAL
+/// database and runtime identity file so a local client (Desktop or TUI) can
+/// attach to an already-running owner of the same `VIBEX_HOME`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LocalAttachBootstrapMaterial {
+    pub pairing_code: String,
+    pub pinned_certificate_base64: String,
+    pub server_id: String,
+    pub server_identity_public_key: String,
+}
+
+impl fmt::Debug for LocalAttachBootstrapMaterial {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LocalAttachBootstrapMaterial")
+            .field("pairing_code", &"<redacted>")
+            .field("pinned_certificate_base64", &"<redacted>")
+            .field("server_id", &self.server_id)
+            .field(
+                "server_identity_public_key",
+                &self.server_identity_public_key,
+            )
+            .finish()
+    }
+}
+
+/// Mints a short-lived local `FullControl` pairing code and derives the pinned
+/// TLS certificate from `<home>/relay/desktop-identity.json` without acquiring
+/// `.vibex-runtime.lock`.
+pub fn prepare_local_attach_bootstrap(
+    home: &Path,
+    database_path: &Path,
+) -> VibexResult<LocalAttachBootstrapMaterial> {
+    let identity = vibex_remote::RemoteIdentityStore::new(home.join("relay/desktop-identity.json"))
+        .load_or_create()?;
+    let pinned_certificate_base64 = vibex_remote::pinned_tls_certificate_base64(&identity)?;
+    let mut connection = vibex_db::open_database(database_path)?;
+    vibex_db::apply_migrations(&mut connection)?;
+    let response = vibex_remote::RemoteTrustService::create_pairing_code(
+        &connection,
+        vibex_core::RemoteCreatePairingCodeRequest {
+            permission_level: vibex_core::RemoteDevicePermissionLevel::FullControl,
+            ttl_ms: Some(120_000),
+        },
+    )?;
+    Ok(LocalAttachBootstrapMaterial {
+        pairing_code: response.pairing_code,
+        pinned_certificate_base64,
+        server_id: identity.server_id().to_string(),
+        server_identity_public_key: identity.public_key_base64().to_string(),
+    })
+}
+
+/// Metadata read from `<home>/server-state.json` when a legacy `vibex-server`
+/// owns the home without `.vibex-runtime-owner.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyServerState {
+    pub pid: u32,
+    pub port: u16,
+    pub version: String,
+    #[serde(default)]
+    pub started_at_ms: i64,
+}
+
+/// Returns the legacy `server-state.json` metadata only when the home lock is
+/// currently held and `pid` is verified to be a live `vibex-server serve`
+/// process.
+pub fn read_verified_legacy_server(home: &Path) -> Option<LegacyServerState> {
+    if home_lock_is_free(home) {
+        return None;
+    }
+    let raw = fs::read(home.join("server-state.json")).ok()?;
+    let state: LegacyServerState = serde_json::from_slice(&raw).ok()?;
+    if legacy_server_process_matches(state.pid) {
+        Some(state)
+    } else {
+        None
+    }
+}
+
+/// Gracefully stops a verified legacy `vibex-server` holding `home` via
+/// `SIGTERM` and waits for `.vibex-runtime.lock` to clear.
+pub fn terminate_verified_legacy_server(home: &Path, timeout: Duration) -> VibexResult<bool> {
+    let Some(state) = read_verified_legacy_server(home) else {
+        return Ok(false);
+    };
+    #[cfg(unix)]
+    {
+        let result = unsafe { libc::kill(state.pid as i32, libc::SIGTERM) };
+        if result != 0 {
+            return Err(VibexError::process(
+                "legacy_server_signal_failed",
+                "failed to signal the running vibex-server process",
+            ));
+        }
+        Ok(wait_for_home_lock_free(home, timeout))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (state, timeout);
+        Ok(false)
+    }
+}
+
+#[cfg(unix)]
+fn process_is_alive(pid: u32) -> bool {
+    pid > 0 && unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+#[cfg(target_os = "linux")]
+fn legacy_server_process_matches(pid: u32) -> bool {
+    if !process_is_alive(pid) {
+        return false;
+    }
+    let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    let arguments = raw
+        .split(|byte| *byte == 0)
+        .filter(|argument| !argument.is_empty())
+        .collect::<Vec<_>>();
+    let Some(executable) = arguments.first() else {
+        return false;
+    };
+    if !executable.ends_with(b"vibex-server") {
+        return false;
+    }
+    arguments
+        .get(1)
+        .is_none_or(|command| *command == b"serve".as_slice())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn legacy_server_process_matches(pid: u32) -> bool {
+    if !process_is_alive(pid) {
+        return false;
+    }
+    let Ok(output) = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "command="])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let command = String::from_utf8_lossy(&output.stdout);
+    let mut arguments = command.split_whitespace();
+    let Some(executable) = arguments.next() else {
+        return false;
+    };
+    if !executable.ends_with("vibex-server") {
+        return false;
+    }
+    arguments.next().is_none_or(|argument| argument == "serve")
+}
+
+#[cfg(not(unix))]
+fn legacy_server_process_matches(_pid: u32) -> bool {
+    false
+}
+
+fn live_controllable_record(home: &Path) -> VibexResult<HomeOwnerRecord> {
+    if home_lock_is_free(home) {
+        return Err(VibexError::conflict(
+            "home_owner_not_running",
+            "no runtime currently holds this Vibex home",
+        ));
+    }
+    read_home_owner(home).ok_or_else(|| {
+        VibexError::capability(
+            "home_owner_metadata_missing",
+            "the runtime holding this home predates cooperative ownership control",
+        )
+    })
+}
+
+fn send_control_request(
+    endpoint: &HomeControlEndpoint,
+    action: HomeControlAction,
+    timeout: Duration,
+) -> VibexResult<HomeControlResponse> {
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint.port));
+    let mut stream = TcpStream::connect_timeout(&address, CONTROL_IO_TIMEOUT).map_err(|error| {
+        VibexError::process(
+            "home_owner_control_unreachable",
+            "could not reach the current runtime home owner's control channel",
+        )
+        .with_diagnostic("errorKind", format!("{:?}", error.kind()))
+    })?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(CONTROL_IO_TIMEOUT));
+    let request = HomeControlRequest {
+        schema_version: RUNTIME_CONTROL_SCHEMA_VERSION.to_string(),
+        token: endpoint.token.clone(),
+        action,
+    };
+    serde_json::to_writer(&mut stream, &request)
+        .and_then(|_| stream.write_all(b"\n").map_err(serde_json::Error::io))
+        .and_then(|_| stream.flush().map_err(serde_json::Error::io))
+        .map_err(|_| {
+            VibexError::process(
+                "home_owner_control_write_failed",
+                "failed to send request to the runtime home owner",
+            )
+        })?;
+    let mut reader = BufReader::new(stream);
+    let line = read_bounded_line(&mut reader).map_err(|error| {
+        VibexError::process(
+            "home_owner_control_read_failed",
+            "did not receive a response from the runtime home owner",
+        )
+        .with_diagnostic("errorKind", format!("{:?}", error.kind()))
+    })?;
+    let response: HomeControlResponse = serde_json::from_str(&line).map_err(|_| {
+        VibexError::process(
+            "home_owner_control_invalid_response",
+            "the runtime home owner returned a malformed control response",
+        )
+    })?;
+    if response.schema_version != RUNTIME_CONTROL_SCHEMA_VERSION {
+        return Err(VibexError::process(
+            "home_owner_control_schema_mismatch",
+            "the runtime home owner returned an unsupported control schema",
+        ));
+    }
+    Ok(response)
+}
+
+fn serve_control_loop(
+    listener: TcpListener,
+    token: String,
+    hooks: Arc<dyn HomeOwnerControlHooks>,
+    record: Arc<Mutex<HomeOwnerRecord>>,
+    record_path: PathBuf,
+    shutdown: Arc<AtomicBool>,
+) {
+    for stream in listener.incoming().flatten() {
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        let should_continue =
+            serve_control_connection(stream, &token, &hooks, &record, &record_path);
+        if !should_continue || shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+    }
+}
+
+fn serve_control_connection(
+    mut stream: TcpStream,
+    expected_token: &str,
+    hooks: &Arc<dyn HomeOwnerControlHooks>,
+    record: &Arc<Mutex<HomeOwnerRecord>>,
+    record_path: &Path,
+) -> bool {
+    let _ = stream.set_read_timeout(Some(CONTROL_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CONTROL_IO_TIMEOUT));
+    let Some(request) = read_control_request(&stream) else {
+        let _ = write_control_response(&mut stream, &HomeControlResponse::rejected("malformed"));
+        return true;
+    };
+    if request.schema_version != RUNTIME_CONTROL_SCHEMA_VERSION
+        || !constant_time_eq(&request.token, expected_token)
+    {
+        let _ = write_control_response(&mut stream, &HomeControlResponse::rejected("unauthorized"));
+        return true;
+    }
+
+    match request.action {
+        HomeControlAction::Inspect => {
+            let mut inspection = hooks.inspect();
+            if inspection.instance_id.is_empty()
+                && let Ok(guard) = record.lock()
+            {
+                inspection.instance_id = guard.instance_id.clone();
+            }
+            let _ =
+                write_control_response(&mut stream, &HomeControlResponse::ok_inspect(inspection));
+            true
+        }
+        HomeControlAction::EnsureLocalGateway => match hooks.ensure_local_gateway() {
+            Ok(gateway) => {
+                if let Ok(mut guard) = record.lock() {
+                    guard.local_gateway = Some(gateway.clone());
+                    let _ = write_owner_record(record_path, &guard);
+                }
+                let _ =
+                    write_control_response(&mut stream, &HomeControlResponse::ok_gateway(gateway));
+                true
+            }
+            Err(reason) => {
+                let _ = write_control_response(&mut stream, &HomeControlResponse::rejected(reason));
+                true
+            }
+        },
+        HomeControlAction::YieldHome { force, requester } => {
+            let _ = stream.set_write_timeout(Some(DEFAULT_YIELD_IO_TIMEOUT));
+            match hooks.request_yield(force, requester) {
+                HomeYieldOutcome::Yielded => {
+                    let _ = write_control_response(&mut stream, &HomeControlResponse::yielded());
+                    false
+                }
+                HomeYieldOutcome::Busy { mut inspection } => {
+                    if inspection.instance_id.is_empty()
+                        && let Ok(guard) = record.lock()
+                    {
+                        inspection.instance_id = guard.instance_id.clone();
+                    }
+                    let _ =
+                        write_control_response(&mut stream, &HomeControlResponse::busy(inspection));
+                    true
+                }
+                HomeYieldOutcome::Rejected { reason } => {
+                    let _ =
+                        write_control_response(&mut stream, &HomeControlResponse::rejected(reason));
+                    true
+                }
+            }
+        }
+    }
+}
+
+fn read_control_request(stream: &TcpStream) -> Option<HomeControlRequest> {
+    let mut reader = BufReader::new(stream.try_clone().ok()?);
+    let line = read_bounded_line(&mut reader).ok()?;
+    serde_json::from_str(&line).ok()
+}
+
+fn read_bounded_line(reader: &mut BufReader<TcpStream>) -> io::Result<String> {
+    let mut line = String::new();
+    let read = reader.take(MAX_CONTROL_LINE_BYTES).read_line(&mut line)?;
+    if read == 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(line)
+}
+
+fn write_control_response(
+    stream: &mut TcpStream,
+    response: &HomeControlResponse,
+) -> io::Result<()> {
+    serde_json::to_writer(&mut *stream, response).map_err(io::Error::other)?;
+    stream.write_all(b"\n")?;
+    stream.flush()
+}
+
+fn constant_time_eq(candidate: &str, expected: &str) -> bool {
+    candidate.len() == expected.len()
+        && candidate
+            .bytes()
+            .zip(expected.bytes())
+            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+            == 0
+}
+
+fn new_control_token() -> String {
+    format!("{}-{}", RequestId::new(), RequestId::new())
+}
+
+fn write_owner_record(path: &Path, record: &HomeOwnerRecord) -> io::Result<()> {
+    let temporary = path.with_file_name(RUNTIME_OWNER_TEMP_FILE);
+    let mut file = create_private(&temporary)?;
+    let bytes = serde_json::to_vec(record).map_err(io::Error::other)?;
+    file.write_all(&bytes)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    drop(file);
+    replace_file(&temporary, path)?;
+    if let Some(parent) = path.parent() {
+        let _ = File::open(parent).and_then(|directory| directory.sync_all());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
+    fs::rename(source, destination)
+}
+
+#[cfg(target_os = "windows")]
+fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
+    match fs::remove_file(destination) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    fs::rename(source, destination)
+}
+
+#[cfg_attr(not(unix), allow(unused_mut))]
+fn create_private(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::home_lock::DesktopHomeLock;
+
+    struct FakeHooks {
+        busy: AtomicBool,
+        lock: Mutex<Option<DesktopHomeLock>>,
+        gateway: Mutex<Option<HomeLocalGatewayRecord>>,
+        yielded_requester: Mutex<Option<String>>,
+    }
+
+    impl FakeHooks {
+        fn new(lock: DesktopHomeLock, busy: bool) -> Self {
+            Self {
+                busy: AtomicBool::new(busy),
+                lock: Mutex::new(Some(lock)),
+                gateway: Mutex::new(Some(HomeLocalGatewayRecord {
+                    endpoint: "https://127.0.0.1:1429".to_string(),
+                    port: 1429,
+                    tls_mode: "pinned_certificate".to_string(),
+                    pinned_certificate: true,
+                })),
+                yielded_requester: Mutex::new(None),
+            }
+        }
+    }
+
+    impl HomeOwnerControlHooks for FakeHooks {
+        fn inspect(&self) -> HomeOwnerInspection {
+            let busy = self.busy.load(Ordering::SeqCst);
+            HomeOwnerInspection {
+                instance_id: "inst-test".to_string(),
+                owner_kind: HomeOwnerKind::Desktop,
+                application_id: "dev.vibex.desktop.test".to_string(),
+                version: "0.1.14".to_string(),
+                process_id: std::process::id(),
+                active_agent_turns: usize::from(busy),
+                active_terminals: 2,
+                connected_clients: 1,
+                is_parked: false,
+                can_attach: true,
+                can_yield: true,
+                local_gateway: self.gateway.lock().unwrap().clone(),
+                supervisor: None,
+            }
+        }
+
+        fn request_yield(&self, force: bool, requester: String) -> HomeYieldOutcome {
+            if !force && self.busy.load(Ordering::SeqCst) {
+                return HomeYieldOutcome::Busy {
+                    inspection: self.inspect(),
+                };
+            }
+            *self.yielded_requester.lock().unwrap() = Some(requester);
+            // Release the home lock before replying Yielded.
+            self.lock.lock().unwrap().take();
+            HomeYieldOutcome::Yielded
+        }
+
+        fn ensure_local_gateway(&self) -> Result<HomeLocalGatewayRecord, String> {
+            let gw = HomeLocalGatewayRecord {
+                endpoint: "https://127.0.0.1:41429".to_string(),
+                port: 41429,
+                tls_mode: "pinned_certificate".to_string(),
+                pinned_certificate: true,
+            };
+            *self.gateway.lock().unwrap() = Some(gw.clone());
+            Ok(gw)
+        }
+    }
+
+    #[test]
+    fn owner_record_is_private_redacts_token_and_answers_inspect_and_yield() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = DesktopHomeLock::acquire(dir.path(), "dev.vibex.desktop.test").unwrap();
+        let hooks = Arc::new(FakeHooks::new(lock, true));
+        let handle = HomeOwnerControlHandle::install(
+            HomeOwnerControlConfig {
+                home_dir: dir.path().to_path_buf(),
+                owner_kind: HomeOwnerKind::Desktop,
+                application_id: "dev.vibex.desktop.test".to_string(),
+                version: "0.1.14".to_string(),
+                local_gateway: Some(HomeLocalGatewayRecord {
+                    endpoint: "https://127.0.0.1:1429".to_string(),
+                    port: 1429,
+                    tls_mode: "pinned_certificate".to_string(),
+                    pinned_certificate: true,
+                }),
+                supervisor: None,
+            },
+            hooks.clone(),
+        )
+        .unwrap();
+
+        let record = read_live_home_owner(dir.path()).expect("live owner record");
+        let debug = format!("{record:?}");
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains(&record.control_endpoint.as_ref().unwrap().token));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(dir.path().join(RUNTIME_OWNER_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let inspected = inspect_home_owner(dir.path()).unwrap();
+        assert_eq!(inspected.owner_kind, HomeOwnerKind::Desktop);
+        assert_eq!(inspected.active_agent_turns, 1);
+        assert_eq!(inspected.active_terminals, 2);
+
+        // Without force, a busy owner returns Busy rather than dropping the lock.
+        let outcome =
+            request_home_yield(dir.path(), false, "ssh-remote", Duration::from_secs(2)).unwrap();
+        assert!(matches!(outcome, HomeYieldOutcome::Busy { .. }));
+        assert!(!home_lock_is_free(dir.path()));
+
+        // Ensuring local gateway updates the record on disk.
+        let gw = request_ensure_local_gateway(dir.path()).unwrap();
+        assert_eq!(gw.port, 41429);
+        assert_eq!(
+            read_live_home_owner(dir.path())
+                .unwrap()
+                .local_gateway
+                .unwrap()
+                .port,
+            41429
+        );
+
+        // With force, the owner drops the lock and returns Yielded.
+        let outcome =
+            request_home_yield(dir.path(), true, "ssh-remote", Duration::from_secs(2)).unwrap();
+        assert_eq!(outcome, HomeYieldOutcome::Yielded);
+        assert!(home_lock_is_free(dir.path()));
+        assert_eq!(
+            hooks.yielded_requester.lock().unwrap().as_deref(),
+            Some("ssh-remote")
+        );
+
+        drop(handle);
+        assert!(!dir.path().join(RUNTIME_OWNER_FILE).exists());
+    }
+
+    #[test]
+    fn unauthorized_control_request_is_rejected_and_stale_file_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = DesktopHomeLock::acquire(dir.path(), "dev.vibex.desktop.test").unwrap();
+        let hooks = Arc::new(FakeHooks::new(lock, false));
+        let handle = HomeOwnerControlHandle::install(
+            HomeOwnerControlConfig {
+                home_dir: dir.path().to_path_buf(),
+                owner_kind: HomeOwnerKind::Server,
+                application_id: "dev.vibex.server".to_string(),
+                version: "0.1.14".to_string(),
+                local_gateway: None,
+                supervisor: None,
+            },
+            hooks.clone(),
+        )
+        .unwrap();
+
+        let record = read_live_home_owner(dir.path()).unwrap();
+        let mut wrong = record.control_endpoint.clone().unwrap();
+        wrong.token = "definitely-not-the-token".to_string();
+        let response = send_control_request(
+            &wrong,
+            HomeControlAction::YieldHome {
+                force: true,
+                requester: "intruder".to_string(),
+            },
+            CONTROL_IO_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(response.status, "rejected");
+        assert!(!home_lock_is_free(dir.path()));
+
+        // Drop the lock without dropping the file: read_live_home_owner must ignore it.
+        hooks.lock.lock().unwrap().take();
+        assert!(home_lock_is_free(dir.path()));
+        assert!(read_live_home_owner(dir.path()).is_none());
+        drop(handle);
+    }
+
+    #[test]
+    fn wait_for_successor_detects_new_owner_with_listening_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let _lock = DesktopHomeLock::acquire(dir.path(), "dev.vibex.server").unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let gw_port = listener.local_addr().unwrap().port();
+        let record = HomeOwnerRecord {
+            schema_version: RUNTIME_OWNER_SCHEMA_VERSION.to_string(),
+            instance_id: "successor-1".to_string(),
+            owner_kind: HomeOwnerKind::Server,
+            application_id: "dev.vibex.server".to_string(),
+            version: "0.1.14".to_string(),
+            process_id: std::process::id(),
+            started_at_ms: unix_timestamp_ms(),
+            local_gateway: Some(HomeLocalGatewayRecord {
+                endpoint: format!("https://127.0.0.1:{gw_port}"),
+                port: gw_port,
+                tls_mode: "pinned_certificate".to_string(),
+                pinned_certificate: true,
+            }),
+            control_endpoint: None,
+            supervisor: None,
+        };
+        write_owner_record(&dir.path().join(RUNTIME_OWNER_FILE), &record).unwrap();
+
+        let found =
+            wait_for_successor_owner(dir.path(), Some("previous-0"), Duration::from_secs(2))
+                .expect("successor should be detected");
+        assert_eq!(found.instance_id, "successor-1");
+        assert_eq!(found.local_gateway.unwrap().port, gw_port);
+        drop(listener);
+    }
+}

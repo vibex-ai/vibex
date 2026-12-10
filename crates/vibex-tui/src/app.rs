@@ -1242,6 +1242,8 @@ pub struct App {
     pub handover: Option<crate::HandoverOffer>,
     /// The offer as the last frame drew it, so a change repaints once.
     handover_seen: bool,
+    /// Cooperative home-yield signal set by an authority host.
+    pub yield_signal: Option<crate::YieldSignal>,
     pub workspace_rows: Vec<vibex_backend::WorkspaceSummary>,
     pub workspace_browse: Option<vibex_core::RemoteWorkspaceDirectoryListing>,
     pub text_view: Option<(String, String)>,
@@ -2179,6 +2181,7 @@ impl App {
                 .as_ref()
                 .is_some_and(crate::HandoverOffer::is_available),
             handover: options.handover,
+            yield_signal: None,
             workspace_rows: Vec::new(),
             workspace_browse: None,
             text_view: None,
@@ -2278,6 +2281,16 @@ impl App {
         app.navigate_to(Page::NewSession);
         app.focus = Focus::Composer;
         app
+    }
+
+    pub fn set_yield_signal(&mut self, signal: Option<crate::YieldSignal>) {
+        self.yield_signal = signal;
+    }
+
+    pub fn yield_requested(&self) -> bool {
+        self.yield_signal
+            .as_ref()
+            .is_some_and(crate::YieldSignal::is_triggered)
     }
 
     /// The directory this client was started in, when it is one.

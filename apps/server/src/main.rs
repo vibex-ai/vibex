@@ -4,6 +4,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,10 @@ use vibex_core::{
 use vibex_db::{apply_migrations, open_database};
 use vibex_desktop_runtime::{
     DESKTOP_RUNTIME_LOCK_FILE, DesktopRuntime, DesktopRuntimeConfig, DesktopRuntimeFacade,
-    home_lock_is_free,
+    HomeLocalGatewayRecord, HomeOwnerControlConfig, HomeOwnerControlHandle, HomeOwnerControlHooks,
+    HomeOwnerInspection, HomeOwnerKind, HomeRuntimeActivity, HomeSupervisorInfo, HomeYieldOutcome,
+    home_lock_is_free, inspect_home_owner, read_live_home_owner, request_ensure_local_gateway,
+    request_home_yield, wait_for_home_lock_free,
 };
 use vibex_remote::{RemoteIdentity, RemoteIdentityStore, RemoteTrustService};
 
@@ -26,6 +30,10 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SERVER_STATE_FILE: &str = "server-state.json";
 const PAIRING_SCHEMA_VERSION: &str = "vibex-server-pairing.v1";
 const STATUS_SCHEMA_VERSION: &str = "vibex-server-status.v1";
+const HOME_INSPECT_SCHEMA_VERSION: &str = "vibex-home-inspect.v1";
+const HOME_YIELD_SCHEMA_VERSION: &str = "vibex-home-yield.v1";
+const HOME_GATEWAY_SCHEMA_VERSION: &str = "vibex-home-gateway.v1";
+const DEFAULT_HOME_YIELD_TIMEOUT_MS: u64 = 15_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -108,6 +116,59 @@ struct StatusJson {
     version: String,
     home: String,
     health: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_gateway_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attachable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    controllable: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HomeInspectJson {
+    schema_version: &'static str,
+    home: String,
+    locked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    process_id: Option<u32>,
+    active_agent_turns: usize,
+    active_terminals: usize,
+    connected_clients: usize,
+    is_parked: bool,
+    can_attach: bool,
+    can_yield: bool,
+    controllable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_gateway: Option<HomeLocalGatewayRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    supervisor: Option<HomeSupervisorInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HomeYieldJson {
+    schema_version: &'static str,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inspection: Option<HomeInspectJson>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HomeGatewayJson {
+    schema_version: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_kind: Option<String>,
+    local_gateway: HomeLocalGatewayRecord,
 }
 
 #[derive(Serialize)]
@@ -293,9 +354,26 @@ fn main() -> Result<(), Box<dyn Error>> {
         Command::Tui { local } => run_async(tui(local))?,
         Command::Status { json } => status(json)?,
         Command::Stop => stop()?,
+        Command::Home(home_cmd) => home_command(home_cmd)?,
         Command::Revoke { device_id, reason } => revoke(&device_id, reason.as_deref())?,
     }
     Ok(())
+}
+
+#[derive(Debug)]
+enum HomeCommand {
+    Inspect {
+        json: bool,
+    },
+    Yield {
+        json: bool,
+        force: bool,
+        requester: String,
+        timeout_ms: u64,
+    },
+    EnsureGateway {
+        json: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -315,6 +393,7 @@ enum Command {
         json: bool,
     },
     Stop,
+    Home(HomeCommand),
     PairingCode {
         permission: RemoteDevicePermissionLevel,
         ttl_ms: Option<u32>,
@@ -347,6 +426,46 @@ impl Command {
                 json: args.iter().any(|arg| arg == "--json"),
             }),
             "stop" => Ok(Self::Stop),
+            "home" => {
+                let sub = args.get(1).map(String::as_str).ok_or_else(|| {
+                    VibexError::validation(
+                        "server_home_subcommand_missing",
+                        "home requires a subcommand: inspect, yield, or ensure-gateway",
+                    )
+                })?;
+                let json = args.iter().any(|arg| arg == "--json");
+                match sub {
+                    "inspect" => Ok(Self::Home(HomeCommand::Inspect { json })),
+                    "yield" => {
+                        let force = args.iter().any(|arg| arg == "--force");
+                        let requester = option_value(&args, "--requester")
+                            .filter(|value| !value.trim().is_empty())
+                            .unwrap_or_else(|| "vibex-server".to_string());
+                        let timeout_ms = option_value(&args, "--timeout-ms")
+                            .map(|value| {
+                                value.parse::<u64>().map_err(|_| {
+                                    VibexError::validation(
+                                        "server_home_timeout_invalid",
+                                        "--timeout-ms must be an unsigned integer",
+                                    )
+                                })
+                            })
+                            .transpose()?
+                            .unwrap_or(DEFAULT_HOME_YIELD_TIMEOUT_MS);
+                        Ok(Self::Home(HomeCommand::Yield {
+                            json,
+                            force,
+                            requester,
+                            timeout_ms,
+                        }))
+                    }
+                    "ensure-gateway" => Ok(Self::Home(HomeCommand::EnsureGateway { json })),
+                    _ => Err(VibexError::validation(
+                        "server_home_subcommand_unknown",
+                        "unknown home subcommand; expected inspect, yield, or ensure-gateway",
+                    )),
+                }
+            }
             "tui" => Ok(Self::Tui {
                 local: args.iter().any(|arg| arg == "--local"),
             }),
@@ -392,6 +511,85 @@ impl Command {
     }
 }
 
+struct ServerHomeControlHooks {
+    runtime: Arc<DesktopRuntime>,
+    tokio_handle: tokio::runtime::Handle,
+    application_id: String,
+    supervisor: Option<HomeSupervisorInfo>,
+    yield_notify: Arc<tokio::sync::Notify>,
+    yield_waiters: Arc<StdMutex<Vec<std::sync::mpsc::Sender<()>>>>,
+}
+
+impl ServerHomeControlHooks {
+    fn build_inspection(&self, activity: HomeRuntimeActivity) -> HomeOwnerInspection {
+        let local_gateway = self.runtime.local_gateway_record();
+        HomeOwnerInspection {
+            instance_id: String::new(),
+            owner_kind: HomeOwnerKind::Server,
+            application_id: self.application_id.clone(),
+            version: VERSION.to_string(),
+            process_id: std::process::id(),
+            active_agent_turns: activity.active_agent_turns,
+            active_terminals: activity.active_terminals,
+            connected_clients: activity.connected_clients,
+            is_parked: false,
+            can_attach: local_gateway.is_some(),
+            can_yield: true,
+            local_gateway,
+            supervisor: self.supervisor.clone(),
+        }
+    }
+}
+
+impl HomeOwnerControlHooks for ServerHomeControlHooks {
+    fn inspect(&self) -> HomeOwnerInspection {
+        let activity = self.tokio_handle.block_on(self.runtime.activity_summary());
+        self.build_inspection(activity)
+    }
+
+    fn request_yield(&self, force: bool, _requester: String) -> HomeYieldOutcome {
+        let activity = self.tokio_handle.block_on(self.runtime.activity_summary());
+        if !force && (activity.active_agent_turns > 0 || activity.connected_clients > 0) {
+            return HomeYieldOutcome::Busy {
+                inspection: self.build_inspection(activity),
+            };
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Ok(mut waiters) = self.yield_waiters.lock() {
+            waiters.push(tx);
+        }
+        self.yield_notify.notify_waiters();
+        let _ = rx.recv_timeout(Duration::from_secs(12));
+        HomeYieldOutcome::Yielded
+    }
+
+    fn ensure_local_gateway(&self) -> Result<HomeLocalGatewayRecord, String> {
+        self.runtime.local_gateway_record().ok_or_else(|| {
+            "headless server does not have an active local gateway listener".to_string()
+        })
+    }
+}
+
+fn supervisor_from_env() -> Option<HomeSupervisorInfo> {
+    let kind = std::env::var("VIBEX_SUPERVISOR_KIND")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())?;
+    let label = std::env::var("VIBEX_SUPERVISOR_LABEL")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let auto_restarts = std::env::var("VIBEX_SUPERVISOR_AUTO_RESTARTS")
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes"));
+    Some(HomeSupervisorInfo {
+        kind,
+        label,
+        auto_restarts,
+    })
+}
+
 async fn serve(print_pairing: bool) -> Result<(), Box<dyn Error>> {
     let config = headless_config()?;
     config_check(&config)?;
@@ -410,7 +608,38 @@ async fn serve(print_pairing: bool) -> Result<(), Box<dyn Error>> {
         .bound_addr
         .map(|address| address.port())
         .unwrap_or_else(|| configured_port(&config));
-    let _state = ServerStateGuard::install(&config, port)?;
+    let state_guard = ServerStateGuard::install(&config, port)?;
+    let supervisor = supervisor_from_env();
+    let yield_notify = Arc::new(tokio::sync::Notify::new());
+    let yield_waiters = Arc::new(StdMutex::new(Vec::<std::sync::mpsc::Sender<()>>::new()));
+    let hooks = Arc::new(ServerHomeControlHooks {
+        runtime: Arc::clone(&runtime),
+        tokio_handle: tokio::runtime::Handle::current(),
+        application_id: config.application_id.clone(),
+        supervisor: supervisor.clone(),
+        yield_notify: Arc::clone(&yield_notify),
+        yield_waiters: Arc::clone(&yield_waiters),
+    });
+    let owner_control = match HomeOwnerControlHandle::install(
+        HomeOwnerControlConfig {
+            home_dir: config.home_dir.clone(),
+            owner_kind: HomeOwnerKind::Server,
+            application_id: config.application_id.clone(),
+            version: VERSION.to_string(),
+            local_gateway: runtime.local_gateway_record(),
+            supervisor,
+        },
+        hooks,
+    ) {
+        Ok(handle) => {
+            runtime.set_home_owner_gateway_publisher(Some(handle.gateway_publisher()));
+            Some(handle)
+        }
+        Err(error) => {
+            eprintln!("home_owner_control=unavailable error_code={}", error.code);
+            None
+        }
+    };
     let identity = runtime.remote().gateway().identity()?;
     println!("server_id={}", identity.server_id());
     println!("pid={}", std::process::id());
@@ -434,8 +663,24 @@ async fn serve(print_pairing: bool) -> Result<(), Box<dyn Error>> {
         }
     }
     println!("runtime=ready");
-    wait_for_shutdown_signal().await?;
+    let yielded = tokio::select! {
+        result = wait_for_shutdown_signal() => {
+            result?;
+            false
+        }
+        _ = yield_notify.notified() => true,
+    };
+    runtime.set_home_owner_gateway_publisher(None);
     runtime.shutdown().await?;
+    drop(state_guard);
+    if yielded && let Ok(mut waiters) = yield_waiters.lock() {
+        for tx in waiters.drain(..) {
+            let _ = tx.send(());
+        }
+    }
+    // Dropping `owner_control` joins the control worker thread, ensuring any
+    // in-flight `yield_home` response flushes cleanly before this process exits.
+    drop(owner_control);
     println!("runtime=stopped");
     Ok(())
 }
@@ -468,6 +713,7 @@ async fn tui(local: bool) -> Result<(), Box<dyn Error>> {
     let options = vibex_tui::TuiOptions {
         seat: seat.kind,
         runtime_kind: seat.runtime_kind,
+        yield_signal: seat.yield_signal.clone(),
         ..vibex_tui::TuiOptions::default()
     };
     let result = vibex_tui::run(seat.facade.clone(), options);
@@ -754,6 +1000,20 @@ fn status(json: bool) -> Result<(), VibexError> {
         VERSION.to_string()
     };
 
+    let owner = read_live_home_owner(&config.home_dir);
+    let owner_kind = owner
+        .as_ref()
+        .map(|record| record.owner_kind.as_str().to_string());
+    let local_gateway_port = owner
+        .as_ref()
+        .and_then(|record| record.local_gateway.as_ref().map(|gw| gw.port));
+    let controllable = owner
+        .as_ref()
+        .map(|record| record.control_endpoint.is_some());
+    let attachable = owner
+        .as_ref()
+        .map(|record| record.local_gateway.is_some() || record.control_endpoint.is_some());
+
     if json {
         let payload = StatusJson {
             schema_version: STATUS_SCHEMA_VERSION,
@@ -763,6 +1023,10 @@ fn status(json: bool) -> Result<(), VibexError> {
             version: reported_version,
             home: config.home_dir.to_string_lossy().into_owned(),
             health,
+            owner_kind,
+            local_gateway_port,
+            attachable,
+            controllable,
         };
         println!(
             "{}",
@@ -782,6 +1046,12 @@ fn status(json: bool) -> Result<(), VibexError> {
         println!("version={reported_version}");
         println!("home={}", config.home_dir.display());
         println!("health={health}");
+        if let Some(kind) = owner_kind {
+            println!("owner_kind={kind}");
+        }
+        if let Some(gw_port) = local_gateway_port {
+            println!("local_gateway_port={gw_port}");
+        }
         println!(
             "configured_bind={}",
             config.remote_gateway.service.bind_addr
@@ -1166,9 +1436,401 @@ fn parse_permission(value: &str) -> Result<RemoteDevicePermissionLevel, VibexErr
     }
 }
 
+fn home_command(command: HomeCommand) -> Result<(), VibexError> {
+    let config = headless_config()?;
+    config_check(&config)?;
+    fs::create_dir_all(&config.home_dir).map_err(|_| {
+        VibexError::storage(
+            "server_state_directory_failed",
+            "the runtime state directory could not be created",
+        )
+    })?;
+    match command {
+        HomeCommand::Inspect { json } => home_inspect(&config, json),
+        HomeCommand::Yield {
+            json,
+            force,
+            requester,
+            timeout_ms,
+        } => home_yield(&config, json, force, &requester, timeout_ms),
+        HomeCommand::EnsureGateway { json } => home_ensure_gateway(&config, json),
+    }
+}
+
+fn read_lock_owner_metadata(config: &DesktopRuntimeConfig) -> Option<HomeLockOwner> {
+    let raw = fs::read(config.home_dir.join(DESKTOP_RUNTIME_LOCK_FILE)).ok()?;
+    serde_json::from_slice::<HomeLockOwner>(&raw).ok()
+}
+
+fn infer_owner_kind_from_application_id(application_id: &str) -> &'static str {
+    if application_id.contains("server") {
+        "server"
+    } else if application_id.contains("tui") {
+        "tui"
+    } else if application_id.contains("desktop") {
+        "desktop"
+    } else {
+        "unknown"
+    }
+}
+
+fn synthesized_server_gateway(
+    config: &DesktopRuntimeConfig,
+    port: u16,
+) -> Option<HomeLocalGatewayRecord> {
+    if port == 0 {
+        return None;
+    }
+    let tls_policy = config.remote_gateway.tls_policy;
+    let scheme = if tls_policy.requires_https() {
+        "https"
+    } else {
+        "http"
+    };
+    Some(HomeLocalGatewayRecord {
+        endpoint: format!("{scheme}://127.0.0.1:{port}"),
+        port,
+        tls_mode: tls_policy.wire_name().to_string(),
+        pinned_certificate: tls_policy == vibex_remote::RemoteGatewayTlsPolicy::PinnedCertificate,
+    })
+}
+
+fn inspect_from_live_owner(
+    home_display: String,
+    inspection: HomeOwnerInspection,
+) -> HomeInspectJson {
+    let can_attach = inspection.can_attach || inspection.local_gateway.is_some();
+    HomeInspectJson {
+        schema_version: HOME_INSPECT_SCHEMA_VERSION,
+        home: home_display,
+        locked: true,
+        owner_kind: Some(inspection.owner_kind.as_str().to_string()),
+        version: Some(inspection.version),
+        process_id: Some(inspection.process_id),
+        active_agent_turns: inspection.active_agent_turns,
+        active_terminals: inspection.active_terminals,
+        connected_clients: inspection.connected_clients,
+        is_parked: inspection.is_parked,
+        can_attach,
+        can_yield: inspection.can_yield,
+        controllable: true,
+        local_gateway: inspection.local_gateway,
+        supervisor: inspection.supervisor,
+    }
+}
+
+fn build_home_inspect_json(config: &DesktopRuntimeConfig) -> Result<HomeInspectJson, VibexError> {
+    let home_display = config.home_dir.to_string_lossy().into_owned();
+    if let Ok(inspection) = inspect_home_owner(&config.home_dir) {
+        return Ok(inspect_from_live_owner(home_display, inspection));
+    }
+    let lock_held = home_lock_held(config)?;
+    if !lock_held {
+        return Ok(HomeInspectJson {
+            schema_version: HOME_INSPECT_SCHEMA_VERSION,
+            home: home_display,
+            locked: false,
+            owner_kind: None,
+            version: None,
+            process_id: None,
+            active_agent_turns: 0,
+            active_terminals: 0,
+            connected_clients: 0,
+            is_parked: false,
+            can_attach: false,
+            can_yield: false,
+            controllable: false,
+            local_gateway: None,
+            supervisor: None,
+        });
+    }
+    if let Some(record) = read_live_home_owner(&config.home_dir) {
+        return Ok(HomeInspectJson {
+            schema_version: HOME_INSPECT_SCHEMA_VERSION,
+            home: home_display,
+            locked: true,
+            owner_kind: Some(record.owner_kind.as_str().to_string()),
+            version: Some(record.version),
+            process_id: Some(record.process_id),
+            active_agent_turns: 0,
+            active_terminals: 0,
+            connected_clients: 0,
+            is_parked: false,
+            can_attach: record.local_gateway.is_some(),
+            can_yield: false,
+            controllable: false,
+            local_gateway: record.local_gateway,
+            supervisor: record.supervisor,
+        });
+    }
+    if let Some(state) = read_server_state(config)?
+        && process_matches(state.pid)
+    {
+        let gateway = (probe_health(config, state.port) == "ok")
+            .then(|| synthesized_server_gateway(config, state.port))
+            .flatten();
+        return Ok(HomeInspectJson {
+            schema_version: HOME_INSPECT_SCHEMA_VERSION,
+            home: home_display,
+            locked: true,
+            owner_kind: Some("server".to_string()),
+            version: Some(state.version),
+            process_id: Some(state.pid),
+            active_agent_turns: 0,
+            active_terminals: 0,
+            connected_clients: 0,
+            is_parked: false,
+            can_attach: gateway.is_some(),
+            can_yield: true,
+            controllable: false,
+            local_gateway: gateway,
+            supervisor: None,
+        });
+    }
+    let lock_owner = read_lock_owner_metadata(config);
+    Ok(HomeInspectJson {
+        schema_version: HOME_INSPECT_SCHEMA_VERSION,
+        home: home_display,
+        locked: true,
+        owner_kind: lock_owner
+            .as_ref()
+            .map(|owner| infer_owner_kind_from_application_id(&owner.application_id).to_string()),
+        version: None,
+        process_id: lock_owner.map(|owner| owner.process_id),
+        active_agent_turns: 0,
+        active_terminals: 0,
+        connected_clients: 0,
+        is_parked: false,
+        can_attach: false,
+        can_yield: false,
+        controllable: false,
+        local_gateway: None,
+        supervisor: None,
+    })
+}
+
+fn home_inspect(config: &DesktopRuntimeConfig, json: bool) -> Result<(), VibexError> {
+    let payload = build_home_inspect_json(config)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&payload).map_err(|_| {
+                VibexError::storage(
+                    "server_home_inspect_encode_failed",
+                    "home inspection payload could not be encoded",
+                )
+            })?
+        );
+    } else {
+        println!("locked={}", payload.locked);
+        if let Some(kind) = &payload.owner_kind {
+            println!("owner_kind={kind}");
+        }
+        if let Some(version) = &payload.version {
+            println!("version={version}");
+        }
+        if let Some(pid) = payload.process_id {
+            println!("process_id={pid}");
+        }
+        println!("active_agent_turns={}", payload.active_agent_turns);
+        println!("active_terminals={}", payload.active_terminals);
+        println!("connected_clients={}", payload.connected_clients);
+        println!("can_attach={}", payload.can_attach);
+        println!("can_yield={}", payload.can_yield);
+        println!("controllable={}", payload.controllable);
+        if let Some(gateway) = &payload.local_gateway {
+            println!("local_gateway_port={}", gateway.port);
+            println!("local_gateway_endpoint={}", gateway.endpoint);
+        }
+    }
+    Ok(())
+}
+
+fn emit_home_yield_result(json: bool, payload: &HomeYieldJson) -> Result<(), VibexError> {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(payload).map_err(|_| {
+                VibexError::storage(
+                    "server_home_yield_encode_failed",
+                    "home yield response could not be encoded",
+                )
+            })?
+        );
+    } else {
+        println!("status={}", payload.status);
+        if let Some(reason) = &payload.reason {
+            println!("reason={reason}");
+        }
+    }
+    Ok(())
+}
+
+fn home_yield(
+    config: &DesktopRuntimeConfig,
+    json: bool,
+    force: bool,
+    requester: &str,
+    timeout_ms: u64,
+) -> Result<(), VibexError> {
+    if !home_lock_held(config)? {
+        return emit_home_yield_result(
+            json,
+            &HomeYieldJson {
+                schema_version: HOME_YIELD_SCHEMA_VERSION,
+                status: "already_free",
+                reason: None,
+                inspection: None,
+            },
+        );
+    }
+    let timeout = Duration::from_millis(timeout_ms.max(1_000));
+    let home_display = config.home_dir.to_string_lossy().into_owned();
+    if read_live_home_owner(&config.home_dir)
+        .and_then(|record| record.control_endpoint)
+        .is_some()
+    {
+        match request_home_yield(&config.home_dir, force, requester, timeout)? {
+            HomeYieldOutcome::Yielded => {
+                if !wait_for_home_lock_free(&config.home_dir, timeout) {
+                    return Err(VibexError::conflict(
+                        "server_home_yield_timeout",
+                        "the current home owner acknowledged yield but did not release the lock in time",
+                    ));
+                }
+                return emit_home_yield_result(
+                    json,
+                    &HomeYieldJson {
+                        schema_version: HOME_YIELD_SCHEMA_VERSION,
+                        status: "yielded",
+                        reason: None,
+                        inspection: None,
+                    },
+                );
+            }
+            HomeYieldOutcome::Busy { inspection } => {
+                return emit_home_yield_result(
+                    json,
+                    &HomeYieldJson {
+                        schema_version: HOME_YIELD_SCHEMA_VERSION,
+                        status: "busy",
+                        reason: Some(
+                            "the current home owner has active work; pass --force to take over"
+                                .to_string(),
+                        ),
+                        inspection: Some(inspect_from_live_owner(home_display, inspection)),
+                    },
+                );
+            }
+            HomeYieldOutcome::Rejected { reason } => {
+                return emit_home_yield_result(
+                    json,
+                    &HomeYieldJson {
+                        schema_version: HOME_YIELD_SCHEMA_VERSION,
+                        status: "rejected",
+                        reason: Some(reason),
+                        inspection: None,
+                    },
+                );
+            }
+        }
+    }
+
+    // Legacy fallback: a verified older `vibex-server` without a control channel
+    // can still be asked to exit cleanly via SIGTERM.
+    if let Some(state) = read_server_state(config)?
+        && process_matches(state.pid)
+    {
+        terminate_process(state.pid)?;
+        if wait_for_home_lock_free(&config.home_dir, timeout) {
+            return emit_home_yield_result(
+                json,
+                &HomeYieldJson {
+                    schema_version: HOME_YIELD_SCHEMA_VERSION,
+                    status: "yielded",
+                    reason: None,
+                    inspection: None,
+                },
+            );
+        }
+        return Err(VibexError::conflict(
+            "server_home_yield_timeout",
+            "the legacy server did not release the home lock in time",
+        ));
+    }
+
+    emit_home_yield_result(
+        json,
+        &HomeYieldJson {
+            schema_version: HOME_YIELD_SCHEMA_VERSION,
+            status: "rejected",
+            reason: Some(
+                "the current home owner does not expose a cooperative control channel".to_string(),
+            ),
+            inspection: Some(build_home_inspect_json(config)?),
+        },
+    )
+}
+
+fn home_ensure_gateway(config: &DesktopRuntimeConfig, json: bool) -> Result<(), VibexError> {
+    let owner = read_live_home_owner(&config.home_dir);
+    let owner_kind = owner
+        .as_ref()
+        .map(|record| record.owner_kind.as_str().to_string());
+    let local_gateway = if let Some(record) = &owner {
+        if record.control_endpoint.is_some() {
+            request_ensure_local_gateway(&config.home_dir)?
+        } else if let Some(gateway) = record.local_gateway.clone() {
+            gateway
+        } else {
+            return Err(VibexError::conflict(
+                "server_home_gateway_unavailable",
+                "the current home owner has no local gateway and no control channel",
+            ));
+        }
+    } else if let Some(state) = read_server_state(config)?
+        && process_matches(state.pid)
+        && probe_health(config, state.port) == "ok"
+        && let Some(gateway) = synthesized_server_gateway(config, state.port)
+    {
+        gateway
+    } else {
+        return Err(VibexError::conflict(
+            "server_home_gateway_unavailable",
+            "no running home owner exposes an attachable local gateway",
+        ));
+    };
+
+    if json {
+        let payload = HomeGatewayJson {
+            schema_version: HOME_GATEWAY_SCHEMA_VERSION,
+            owner_kind,
+            local_gateway,
+        };
+        println!(
+            "{}",
+            serde_json::to_string(&payload).map_err(|_| {
+                VibexError::storage(
+                    "server_home_gateway_encode_failed",
+                    "home gateway response could not be encoded",
+                )
+            })?
+        );
+    } else {
+        if let Some(kind) = owner_kind {
+            println!("owner_kind={kind}");
+        }
+        println!("local_gateway_port={}", local_gateway.port);
+        println!("local_gateway_endpoint={}", local_gateway.endpoint);
+        println!("tls_mode={}", local_gateway.tls_mode);
+        println!("pinned_certificate={}", local_gateway.pinned_certificate);
+    }
+    Ok(())
+}
+
 fn print_help() {
     println!("vibex-server {VERSION}");
-    println!("Usage: vibex-server [serve|status|stop|pairing-code|revoke|config-check|tui]");
+    println!("Usage: vibex-server [serve|status|stop|home|pairing-code|revoke|config-check|tui]");
     println!("  --agent-delegation-mcp                run the Agent delegation MCP stdio sidecar");
     println!("  --browser-mcp                         run the embedded browser MCP stdio sidecar");
     println!(
@@ -1181,6 +1843,14 @@ fn print_help() {
     println!("                                       mint a one-time code plus its pairing link");
     println!("  status [--json]                      report runtime state and loopback health");
     println!("  stop                                 stop the runtime owned by this home");
+    println!("  home inspect [--json]                inspect who owns VIBEX_HOME and its activity");
+    println!("  home yield [--force] [--requester NAME] [--timeout-ms N] [--json]");
+    println!(
+        "                                       ask the current home owner to release the lock"
+    );
+    println!(
+        "  home ensure-gateway [--json]         ensure the current owner exposes a loopback gateway"
+    );
     println!("  revoke DEVICE_ID [--reason TEXT]     revoke a paired device");
     im_cli::print_help();
     operator_cli::print_help();
@@ -1234,6 +1904,10 @@ mod tests {
             version: VERSION.to_string(),
             home: "/tmp/vibex".to_string(),
             health: "ok",
+            owner_kind: None,
+            local_gateway_port: None,
+            attachable: None,
+            controllable: None,
         };
         let value: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&payload).unwrap()).unwrap();
@@ -1242,6 +1916,7 @@ mod tests {
         assert_eq!(value["pid"], 7);
         assert_eq!(value["port"], 8765);
         assert_eq!(value["health"], "ok");
+        assert!(value.get("ownerKind").is_none());
     }
 
     #[cfg(target_os = "linux")]
@@ -1300,6 +1975,43 @@ mod tests {
         assert!(matches!(
             Command::parse(vec!["pairing-code".to_string(), "--json".to_string()]).unwrap(),
             Command::PairingCode { json: true, .. }
+        ));
+        assert!(matches!(
+            Command::parse(vec![
+                "home".to_string(),
+                "inspect".to_string(),
+                "--json".to_string()
+            ])
+            .unwrap(),
+            Command::Home(HomeCommand::Inspect { json: true })
+        ));
+        assert!(matches!(
+            Command::parse(vec![
+                "home".to_string(),
+                "yield".to_string(),
+                "--force".to_string(),
+                "--requester".to_string(),
+                "ssh-remote".to_string(),
+                "--timeout-ms".to_string(),
+                "9000".to_string(),
+                "--json".to_string(),
+            ])
+            .unwrap(),
+            Command::Home(HomeCommand::Yield {
+                json: true,
+                force: true,
+                timeout_ms: 9000,
+                ..
+            })
+        ));
+        assert!(matches!(
+            Command::parse(vec![
+                "home".to_string(),
+                "ensure-gateway".to_string(),
+                "--json".to_string()
+            ])
+            .unwrap(),
+            Command::Home(HomeCommand::EnsureGateway { json: true })
         ));
     }
 }

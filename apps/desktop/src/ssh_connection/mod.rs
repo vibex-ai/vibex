@@ -78,9 +78,11 @@ pub use reconnect::{
 };
 pub use service::{ProvisioningService, ProvisioningServiceError, ProvisioningServiceEvent};
 pub use supervisor::{
-    DEFAULT_REMOTE_PORT, MAX_PORT_ATTEMPTS, PORT_SCRIPT, ServerStatus, StopOutcome,
-    SupervisorError, candidate_remote_ports, ensure_started, ensure_stopped, parse_status,
-    select_free_port, status, stop,
+    DEFAULT_REMOTE_PORT, MAX_PORT_ATTEMPTS, PORT_SCRIPT, RemoteHomeConflictPolicy,
+    RemoteHomeGateway, RemoteHomeInspection, RemoteHomeYieldOutcome, ServerStatus, StopOutcome,
+    SupervisorError, candidate_remote_ports, ensure_remote_local_gateway, ensure_started,
+    ensure_stopped, inspect_remote_home, parse_status, select_free_port, status, stop,
+    takeover_remote_home,
 };
 pub use tunnel::{
     TunnelBackoff, TunnelError, TunnelProcess, TunnelSpec, TunnelState, TunnelSupervisor,

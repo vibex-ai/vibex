@@ -41,8 +41,10 @@ fn main() {
         // harness cannot: its backend is a disconnected one that never offers
         // the home, so a handover would be a state this seat cannot reach, and
         // saying so beats exiting quietly on a reason nothing asked for.
-        Ok(ExitReason::Handover) => {
-            eprintln!("unexpected_handover: the harness backend cannot offer a runtime home");
+        Ok(ExitReason::Handover) | Ok(ExitReason::Yielded) => {
+            eprintln!(
+                "unexpected_handover: the harness backend cannot offer or yield a runtime home"
+            );
             std::process::exit(1);
         }
         Err(error) => {

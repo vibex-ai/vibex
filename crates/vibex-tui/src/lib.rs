@@ -128,6 +128,10 @@ pub struct TuiOptions {
     /// host watches, flips the flag, and the interface offers the key while it
     /// is set.
     pub handover: Option<HandoverOffer>,
+    /// Set by an authority host so a cooperative `yield_home` request can exit
+    /// the event loop cleanly with [`ExitReason::Yielded`] and let the host
+    /// release the home lock and reattach as a local client.
+    pub yield_signal: Option<YieldSignal>,
     pub theme_id: Option<String>,
     pub mode: Option<vibex_ui::GpuiThemeMode>,
     pub locale: Option<Locale>,
@@ -162,12 +166,35 @@ impl HandoverOffer {
     }
 }
 
+/// Signal flipped by an authority host when another Vibex process requests
+/// cooperative ownership of the runtime home.
+#[derive(Debug, Clone, Default)]
+pub struct YieldSignal {
+    triggered: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl YieldSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn trigger(&self) {
+        self.triggered
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn is_triggered(&self) -> bool {
+        self.triggered.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 impl Default for TuiOptions {
     fn default() -> Self {
         Self {
             seat: SeatKind::Remote,
             runtime_kind: vibex_core::RemoteServerKind::Unknown,
             handover: None,
+            yield_signal: None,
             theme_id: None,
             mode: None,
             locale: None,
@@ -277,6 +304,7 @@ pub fn run(facade: BackendFacade, options: TuiOptions) -> BackendResult<ExitReas
             notify_path: App::notification_preferences_path(),
         },
     );
+    app.set_yield_signal(options.yield_signal.clone());
     let result = run::run_loop(&mut app, &worker, &mut messages);
     worker.shutdown();
     result
@@ -293,6 +321,7 @@ mod tests {
             seat: SeatKind::Remote,
             runtime_kind: vibex_core::RemoteServerKind::Unknown,
             handover: None,
+            yield_signal: None,
             theme_id: None,
             mode: None,
             locale: None,

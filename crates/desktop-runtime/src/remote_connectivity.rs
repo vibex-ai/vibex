@@ -38,6 +38,7 @@ use vibex_remote::{
     RemoteGatewayTlsPolicy,
 };
 
+use crate::home_owner::{HomeLocalGatewayRecord, HomeOwnerGatewayPublisher};
 use crate::relay::{RelayClientRuntime, RelayClientSettingsUpdate};
 use crate::{
     LanPairingAdvertiser, MdnsLanPairingAdvertiser, MdnsZeroConfigLanPairingAdvertiser,
@@ -1702,6 +1703,7 @@ struct ControllerInner {
     pairing_operation: Mutex<()>,
     gateway_operation: Mutex<()>,
     state: Mutex<ControllerState>,
+    home_owner_gateway_publisher: std::sync::Mutex<Option<HomeOwnerGatewayPublisher>>,
 }
 
 struct PublicationAdapters {
@@ -1865,12 +1867,41 @@ impl RemoteConnectivityController {
                     methods,
                     initial_error,
                 }),
+                home_owner_gateway_publisher: std::sync::Mutex::new(None),
             }),
         })
     }
 
     fn is_headless(&self) -> bool {
         self.inner.gateway.current_config().server_kind == vibex_core::RemoteServerKind::Headless
+    }
+
+    pub fn set_home_owner_gateway_publisher(&self, publisher: Option<HomeOwnerGatewayPublisher>) {
+        let mut slot = self
+            .inner
+            .home_owner_gateway_publisher
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = publisher;
+        drop(slot);
+        self.publish_local_gateway_update();
+    }
+
+    pub fn current_local_gateway_record(&self) -> Option<HomeLocalGatewayRecord> {
+        gateway_local_record(&self.inner.gateway)
+    }
+
+    pub(crate) fn publish_local_gateway_update(&self) {
+        let publisher = self
+            .inner
+            .home_owner_gateway_publisher
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(publisher) = publisher {
+            let record = self.current_local_gateway_record();
+            publisher.update_local_gateway(record);
+        }
     }
 
     pub fn store(&self) -> RemoteConnectivityStore {
@@ -2178,6 +2209,7 @@ impl RemoteConnectivityController {
             .gateway
             .start_local_lan_gateway(self.inner.local_lan_port)
             .await?;
+        self.publish_local_gateway_update();
         let snapshot = match self
             .inner
             .gateway
@@ -2491,6 +2523,7 @@ impl RemoteConnectivityController {
                 .gateway
                 .start_local_lan_gateway(self.inner.local_lan_port)
                 .await?;
+            self.publish_local_gateway_update();
         }
         if tailscale_settings.desired_enabled {
             self.reconcile_tailscale(tailscale_settings).await;
@@ -3210,30 +3243,38 @@ impl RemoteConnectivityController {
                 .gateway
                 .start_local_lan_gateway(self.inner.local_lan_port)
                 .await?;
+            self.publish_local_gateway_update();
             return Ok(());
         }
         if local_clients_enabled {
-            if let Err(error) = self
+            let primary = self
                 .inner
                 .gateway
                 .start_local_client_gateway(self.inner.local_lan_port)
-                .await
-            {
-                // Port 1429 being taken is a real problem for the client on this
-                // machine, but it is not a remote-access failure and the callers
-                // here are mid-way through reconciling routes. The snapshot
-                // reports `listening: false`, which is what the settings surface
-                // shows, so the honest failure stays visible without taking down
-                // methods that were just reconciled.
-                tracing::warn!(
-                    target: "vibex_desktop",
-                    error_code = %error.code,
-                    "local client listener could not start"
-                );
+                .await;
+            if let Err(error) = primary {
+                // When another Vibex channel already owns port 1429, fall back
+                // to an ephemeral loopback port and publish it in
+                // `.vibex-runtime-owner.json` so same-machine and SSH clients
+                // can still attach to this home without port collisions.
+                let fallback = if self.inner.local_lan_port != 0 {
+                    self.inner.gateway.start_local_client_gateway(0).await
+                } else {
+                    Err(error)
+                };
+                if let Err(fallback_error) = fallback {
+                    tracing::warn!(
+                        target: "vibex_desktop",
+                        error_code = %fallback_error.code,
+                        "local client listener could not start"
+                    );
+                }
             }
+            self.publish_local_gateway_update();
             return Ok(());
         }
         self.inner.gateway.stop_local_lan_gateway().await;
+        self.publish_local_gateway_update();
         Ok(())
     }
 
@@ -3813,6 +3854,44 @@ impl RemoteConnectivityController {
             .collect();
         self.configure_gateway_locked(routes, origins, true).await
     }
+}
+
+pub(crate) fn gateway_local_record(gateway: &RemoteGateway) -> Option<HomeLocalGatewayRecord> {
+    if let Some(info) = gateway.local_lan_gateway_info() {
+        let port = info.bound_addr.port();
+        return Some(HomeLocalGatewayRecord {
+            endpoint: format!("https://127.0.0.1:{port}"),
+            port,
+            tls_mode: RemoteGatewayTlsPolicy::PinnedCertificate
+                .wire_name()
+                .to_string(),
+            pinned_certificate: true,
+        });
+    }
+    let status = gateway.status();
+    if !status.running {
+        return None;
+    }
+    let bound_addr = status.bound_addr?;
+    let tls_policy = gateway.current_config().tls_policy;
+    let scheme = match tls_policy {
+        RemoteGatewayTlsPolicy::LoopbackHttp | RemoteGatewayTlsPolicy::TrustedHttpsProxy => "http",
+        RemoteGatewayTlsPolicy::PinnedCertificate | RemoteGatewayTlsPolicy::ServerCertificate => {
+            "https"
+        }
+    };
+    let host = if bound_addr.is_ipv6() && !bound_addr.ip().is_unspecified() {
+        "[::1]"
+    } else {
+        "127.0.0.1"
+    };
+    let port = bound_addr.port();
+    Some(HomeLocalGatewayRecord {
+        endpoint: format!("{scheme}://{host}:{port}"),
+        port,
+        tls_mode: tls_policy.wire_name().to_string(),
+        pinned_certificate: matches!(tls_policy, RemoteGatewayTlsPolicy::PinnedCertificate),
+    })
 }
 
 /// Same-machine client access is on unless someone turns it off.

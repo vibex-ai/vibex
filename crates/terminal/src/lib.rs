@@ -234,6 +234,26 @@ impl TerminalManager {
         Ok(visible)
     }
 
+    /// Counts currently running PTY sessions across all workspaces.
+    pub fn active_count(&self) -> usize {
+        let Ok(sessions) = self.lock_sessions() else {
+            return 0;
+        };
+        let runtimes = sessions.values().cloned().collect::<Vec<_>>();
+        drop(sessions);
+        let mut running = 0;
+        for handle in runtimes {
+            let Ok(mut runtime) = lock_runtime(&handle) else {
+                continue;
+            };
+            let _ = refresh_exit_status(&mut runtime);
+            if runtime.session.status == TerminalStatus::Running {
+                running += 1;
+            }
+        }
+        running
+    }
+
     pub fn create(
         &self,
         workspace_root: impl AsRef<Path>,

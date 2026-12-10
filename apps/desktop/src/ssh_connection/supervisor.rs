@@ -25,6 +25,82 @@ const STATUS_POLL: Duration = Duration::from_millis(100);
 pub const DEFAULT_REMOTE_PORT: u16 = 8765;
 pub const MAX_PORT_ATTEMPTS: u16 = 10;
 pub const STATUS_SCHEMA_VERSION: &str = "vibex-server-status.v1";
+pub const HOME_INSPECT_SCHEMA_VERSION: &str = "vibex-server-home-inspect.v1";
+pub const HOME_YIELD_SCHEMA_VERSION: &str = "vibex-server-home-yield.v1";
+pub const HOME_GATEWAY_SCHEMA_VERSION: &str = "vibex-server-home-gateway.v1";
+
+/// How SSH provisioning / restore handles a remote `VIBEX_HOME` currently
+/// locked by another Vibex host (such as the host's own desktop app or TUI).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RemoteHomeConflictPolicy {
+    /// Fail with `ssh_runtime_home_locked` and attach a [`RemoteHomeInspection`]
+    /// so the UI can let the user choose between attaching and taking over.
+    #[default]
+    Ask,
+    /// Leave the existing remote owner running, ensure its loopback gateway is
+    /// listening, and point the SSH tunnel directly at that gateway.
+    Attach,
+    /// Cooperatively ask the existing owner to yield `.vibex-runtime.lock`
+    /// (`vibex-server home yield --force`) and start `vibex-server` on the home.
+    TakeOver,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteHomeGateway {
+    pub endpoint: String,
+    pub port: u16,
+    pub tls_mode: String,
+    pub pinned_certificate: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteHomeInspection {
+    pub schema_version: String,
+    pub home: String,
+    pub locked: bool,
+    #[serde(default)]
+    pub owner_kind: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub process_id: Option<u32>,
+    #[serde(default)]
+    pub active_agent_turns: usize,
+    #[serde(default)]
+    pub active_terminals: usize,
+    #[serde(default)]
+    pub connected_clients: usize,
+    #[serde(default)]
+    pub is_parked: bool,
+    #[serde(default)]
+    pub can_attach: bool,
+    #[serde(default)]
+    pub can_yield: bool,
+    #[serde(default)]
+    pub controllable: bool,
+    #[serde(default)]
+    pub local_gateway: Option<RemoteHomeGateway>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteHomeYieldOutcome {
+    pub schema_version: String,
+    pub status: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub inspection: Option<RemoteHomeInspection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteHomeGatewayEnvelope {
+    schema_version: String,
+    gateway: RemoteHomeGateway,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,6 +112,14 @@ pub struct ServerStatus {
     pub version: String,
     pub home: String,
     pub health: String,
+    #[serde(default)]
+    pub owner_kind: Option<String>,
+    #[serde(default)]
+    pub local_gateway_port: Option<u16>,
+    #[serde(default)]
+    pub attachable: Option<bool>,
+    #[serde(default)]
+    pub controllable: Option<bool>,
 }
 
 impl ServerStatus {
@@ -407,6 +491,108 @@ pub fn ensure_stopped(
     }
 }
 
+/// Inspects whoever currently owns `config.runtime_home` on the remote host
+/// via `vibex-server home inspect --json`.
+pub fn inspect_remote_home(
+    command: &SshCommand,
+    config: &LaunchConfig,
+) -> Result<RemoteHomeInspection, SupervisorError> {
+    let output = run_script(
+        command,
+        HOME_INSPECT_SCRIPT,
+        &[config.binary.clone(), config.runtime_home.clone()],
+        STATUS_TIMEOUT,
+    )?;
+    let inspection: RemoteHomeInspection =
+        serde_json::from_str(&output.stdout_lossy()).map_err(|_| {
+            SupervisorError::new(
+                "ssh_runtime_home_inspect_invalid",
+                "the remote runtime returned invalid home inspection JSON",
+            )
+        })?;
+    if inspection.schema_version != HOME_INSPECT_SCHEMA_VERSION {
+        return Err(SupervisorError::new(
+            "ssh_runtime_home_inspect_schema_invalid",
+            "the remote runtime returned an unsupported home inspection schema",
+        ));
+    }
+    Ok(inspection)
+}
+
+/// Cooperatively asks the current owner of `config.runtime_home` to release
+/// `.vibex-runtime.lock` via `vibex-server home yield --json`.
+pub fn takeover_remote_home(
+    command: &SshCommand,
+    config: &LaunchConfig,
+    requester: &str,
+    force: bool,
+    timeout_ms: u64,
+) -> Result<RemoteHomeYieldOutcome, SupervisorError> {
+    let force_flag = if force { "1" } else { "0" };
+    let ssh_timeout = Duration::from_millis(timeout_ms.saturating_add(15_000)).max(STATUS_TIMEOUT);
+    let output = run_script(
+        command,
+        HOME_YIELD_SCRIPT,
+        &[
+            config.binary.clone(),
+            config.runtime_home.clone(),
+            requester.to_string(),
+            force_flag.to_string(),
+            timeout_ms.to_string(),
+        ],
+        ssh_timeout,
+    )?;
+    let outcome: RemoteHomeYieldOutcome =
+        serde_json::from_str(&output.stdout_lossy()).map_err(|_| {
+            SupervisorError::new(
+                "ssh_runtime_home_yield_invalid",
+                "the remote runtime returned invalid home handover JSON",
+            )
+        })?;
+    if outcome.schema_version != HOME_YIELD_SCHEMA_VERSION {
+        return Err(SupervisorError::new(
+            "ssh_runtime_home_yield_schema_invalid",
+            "the remote runtime returned an unsupported home handover schema",
+        ));
+    }
+    Ok(outcome)
+}
+
+/// Ensures the current owner of `config.runtime_home` has an active loopback
+/// client gateway via `vibex-server home ensure-gateway --json` and returns
+/// the gateway port/endpoint for SSH port forwarding.
+pub fn ensure_remote_local_gateway(
+    command: &SshCommand,
+    config: &LaunchConfig,
+) -> Result<RemoteHomeGateway, SupervisorError> {
+    let output = run_script(
+        command,
+        HOME_ENSURE_GATEWAY_SCRIPT,
+        &[config.binary.clone(), config.runtime_home.clone()],
+        STATUS_TIMEOUT,
+    )?;
+    let envelope: RemoteHomeGatewayEnvelope = serde_json::from_str(&output.stdout_lossy())
+        .map_err(|_| {
+            SupervisorError::new(
+                "ssh_runtime_home_gateway_invalid",
+                "the remote runtime returned invalid local gateway JSON",
+            )
+        })?;
+    if envelope.schema_version != HOME_GATEWAY_SCHEMA_VERSION {
+        return Err(SupervisorError::new(
+            "ssh_runtime_home_gateway_schema_invalid",
+            "the remote runtime returned an unsupported local gateway schema",
+        ));
+    }
+    if envelope.gateway.port == 0 {
+        return Err(SupervisorError::new(
+            "ssh_runtime_home_gateway_port_invalid",
+            "the remote home owner reported an invalid local gateway port",
+        ));
+    }
+    Ok(envelope.gateway)
+}
+
 pub const STATUS_SCRIPT: &str = r#"set -eu
 envfile=$1
 binary=$2
@@ -423,6 +609,35 @@ set -a
 . "$envfile"
 set +a
 "$binary" stop
+"#;
+
+pub const HOME_INSPECT_SCRIPT: &str = r#"set -eu
+binary=$1
+home=$2
+VIBEX_HOME="$home" VIBEX_DB_PATH="$home/vibex.db" VIBEX_ACQUIRE_HOME_LOCK="true" \
+  "$binary" home inspect --json
+"#;
+
+pub const HOME_YIELD_SCRIPT: &str = r#"set -eu
+binary=$1
+home=$2
+requester=$3
+force=$4
+timeout_ms=$5
+if [ "$force" = "1" ]; then
+  VIBEX_HOME="$home" VIBEX_DB_PATH="$home/vibex.db" VIBEX_ACQUIRE_HOME_LOCK="true" \
+    "$binary" home yield --json --force --requester "$requester" --timeout-ms "$timeout_ms"
+else
+  VIBEX_HOME="$home" VIBEX_DB_PATH="$home/vibex.db" VIBEX_ACQUIRE_HOME_LOCK="true" \
+    "$binary" home yield --json --requester "$requester" --timeout-ms "$timeout_ms"
+fi
+"#;
+
+pub const HOME_ENSURE_GATEWAY_SCRIPT: &str = r#"set -eu
+binary=$1
+home=$2
+VIBEX_HOME="$home" VIBEX_DB_PATH="$home/vibex.db" VIBEX_ACQUIRE_HOME_LOCK="true" \
+  "$binary" home ensure-gateway --json
 "#;
 
 pub const PORT_SCRIPT: &str = r#"set -eu

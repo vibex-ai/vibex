@@ -203,12 +203,15 @@ fn run(arguments: Vec<String>) -> Result<ExitCode, Failure> {
         seat: seat.kind,
         runtime_kind: seat.runtime_kind,
         handover,
+        yield_signal: seat.yield_signal.clone(),
         ..TuiOptions::default()
     };
     if let Some(theme) = theme {
         options.theme_id = Some(theme);
     }
 
+    let previous_owner_id = seat.owner_instance_id().map(str::to_string);
+    let seat_home = seat.home.clone();
     let result = vibex_tui::run(seat.facade.clone(), options);
     runtime.block_on(seat.shutdown());
 
@@ -217,6 +220,21 @@ fn run(arguments: Vec<String>) -> Result<ExitCode, Failure> {
     // the same home, one flag more.
     if matches!(result, Ok(ExitReason::Handover)) {
         return restart_as_authority(&arguments);
+    }
+
+    // Another Vibex host took over this home cooperatively. Wait briefly for
+    // the successor to publish its local gateway, then reattach as a client.
+    if matches!(result, Ok(ExitReason::Yielded)) {
+        let successor = vibex_desktop_runtime::wait_for_successor_owner(
+            &seat_home,
+            previous_owner_id.as_deref(),
+            std::time::Duration::from_secs(15),
+        );
+        if successor.is_some() || !vibex_desktop_runtime::home_lock_is_free(&seat_home) {
+            return restart_as_remote(&arguments);
+        }
+        eprintln!("Home ownership was yielded and no successor started within 15 seconds.");
+        return Ok(ExitCode::SUCCESS);
     }
 
     match result {
@@ -228,7 +246,7 @@ fn run(arguments: Vec<String>) -> Result<ExitCode, Failure> {
             Ok(ExitCode::SUCCESS)
         }
         // Answered above, before the runtime was shut down.
-        Ok(ExitReason::Handover) => Ok(ExitCode::SUCCESS),
+        Ok(ExitReason::Handover) | Ok(ExitReason::Yielded) => Ok(ExitCode::SUCCESS),
         Err(error) => Err(Failure::Message(format!(
             "{}: {}",
             error.code, error.message
@@ -269,6 +287,28 @@ fn restart_as_authority(arguments: &[String]) -> Result<ExitCode, Failure> {
     let status = std::process::Command::new(executable)
         .args(arguments)
         .arg("--take-over")
+        .status()
+        .map_err(|error| Failure::Message(format!("could not restart the client: {error}")))?;
+    Ok(if status.success() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// Restart this client in remote-attach mode after yielding authority of the
+/// home to a successor runtime.
+fn restart_as_remote(arguments: &[String]) -> Result<ExitCode, Failure> {
+    let executable = std::env::current_exe()
+        .map_err(|error| Failure::Message(format!("could not find this executable: {error}")))?;
+    let filtered = arguments
+        .iter()
+        .filter(|arg| !matches!(arg.as_str(), "--local" | "--take-over" | "--remote"))
+        .cloned()
+        .collect::<Vec<_>>();
+    let status = std::process::Command::new(executable)
+        .args(filtered)
+        .arg("--remote")
         .status()
         .map_err(|error| Failure::Message(format!("could not restart the client: {error}")))?;
     Ok(if status.success() {

@@ -239,6 +239,17 @@ fn plist_content(config: &LaunchConfig, label: &str) -> String {
             xml_escape(&value)
         ));
     }
+    for (key, value) in [
+        ("VIBEX_SUPERVISOR_KIND", "launchd"),
+        ("VIBEX_SUPERVISOR_LABEL", label),
+        ("VIBEX_SUPERVISOR_AUTO_RESTARTS", "false"),
+    ] {
+        env.push_str(&format!(
+            "    <key>{}</key>\n    <string>{}</string>\n",
+            xml_escape(key),
+            xml_escape(value)
+        ));
+    }
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

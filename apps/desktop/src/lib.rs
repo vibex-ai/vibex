@@ -20,6 +20,7 @@ pub mod hint_layer;
 pub mod im_channels;
 pub mod image_editor;
 pub mod local_history_import;
+pub mod local_home_attach;
 pub mod local_preview;
 pub mod locale;
 pub mod management;

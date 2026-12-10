@@ -15,6 +15,7 @@ mod computer;
 mod events;
 mod fixture;
 mod home_lock;
+mod home_owner;
 mod im_channel;
 mod lan_pairing;
 mod management;
@@ -115,6 +116,16 @@ pub use events::{
 };
 pub use fixture::FixtureDesktopRuntime;
 pub use home_lock::{DESKTOP_RUNTIME_LOCK_FILE, DesktopHomeLock, home_lock_is_free};
+pub use home_owner::{
+    HomeControlEndpoint, HomeLocalGatewayRecord, HomeOwnerControlConfig, HomeOwnerControlHandle,
+    HomeOwnerControlHooks, HomeOwnerGatewayPublisher, HomeOwnerInspection, HomeOwnerKind,
+    HomeOwnerRecord, HomeRuntimeActivity, HomeSupervisorInfo, HomeYieldOutcome, LegacyServerState,
+    LocalAttachBootstrapMaterial, RUNTIME_CONTROL_SCHEMA_VERSION, RUNTIME_OWNER_FILE,
+    RUNTIME_OWNER_SCHEMA_VERSION, inspect_home_owner, prepare_local_attach_bootstrap,
+    read_home_owner, read_live_home_owner, read_verified_legacy_server,
+    request_ensure_local_gateway, request_home_yield, terminate_verified_legacy_server,
+    wait_for_home_lock_free, wait_for_successor_owner,
+};
 pub use lan_pairing::{
     LAN_PAIRING_SERVICE_TYPE, LanPairingAdvertiser, MdnsLanPairingAdvertiser,
     MdnsZeroConfigLanPairingAdvertiser, ZeroConfigLanPairingAdvertiser,
@@ -5663,6 +5674,68 @@ impl DesktopRuntime {
 
     pub fn remote_connectivity(&self) -> RemoteConnectivityController {
         self.remote.connectivity()
+    }
+
+    pub fn set_home_owner_gateway_publisher(&self, publisher: Option<HomeOwnerGatewayPublisher>) {
+        self.remote
+            .connectivity()
+            .set_home_owner_gateway_publisher(publisher);
+    }
+
+    pub fn local_gateway_record(&self) -> Option<HomeLocalGatewayRecord> {
+        remote_connectivity::gateway_local_record(&self.remote.gateway())
+    }
+
+    pub async fn ensure_local_client_gateway(&self) -> VibexResult<HomeLocalGatewayRecord> {
+        self.ensure_accepting_actions()?;
+        if let Some(record) = self.local_gateway_record() {
+            return Ok(record);
+        }
+        let gateway = self.remote.gateway();
+        let primary = gateway
+            .start_local_client_gateway(remote_connectivity::LOCAL_LAN_GATEWAY_PORT)
+            .await;
+        let info = match primary {
+            Ok(info) => info,
+            Err(_) => gateway.start_local_client_gateway(0).await?,
+        };
+        self.remote.connectivity().publish_local_gateway_update();
+        let port = info.bound_addr.port();
+        Ok(HomeLocalGatewayRecord {
+            endpoint: format!("https://127.0.0.1:{port}"),
+            port,
+            tls_mode: RemoteGatewayTlsPolicy::PinnedCertificate
+                .wire_name()
+                .to_string(),
+            pinned_certificate: true,
+        })
+    }
+
+    pub async fn activity_summary(&self) -> HomeRuntimeActivity {
+        let active_agent_turns = self
+            .agent
+            .list_sessions(false)
+            .await
+            .map(|sessions| {
+                sessions
+                    .iter()
+                    .filter(|session| {
+                        matches!(
+                            session.state,
+                            vibex_core::AgentSessionState::Running
+                                | vibex_core::AgentSessionState::Initializing
+                        )
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        let active_terminals = self.terminals.manager().active_count();
+        let connected_clients = self.remote.gateway().status().active_connections;
+        HomeRuntimeActivity {
+            active_agent_turns,
+            active_terminals,
+            connected_clients,
+        }
     }
 
     pub fn relay(&self) -> RelayClientRuntime {
