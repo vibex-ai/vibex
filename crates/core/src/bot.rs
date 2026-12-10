@@ -44,6 +44,11 @@ pub const BOT_CHECK_BACK_MAX_PER_SESSION: usize = 10;
 /// Maximum pending `check_back` waits per Bot.
 pub const BOT_CHECK_BACK_MAX_PER_BOT: usize = 50;
 
+/// Correlation prefix written on system notices emitted by `vibex_bot_noop` so
+/// Desktop, IM, and remote surfaces suppress unread counters and chat echoes
+/// for quiet routine turns.
+pub const BOT_NOOP_CORRELATION_PREFIX: &str = "vibex:bot:noop:";
+
 /// Built-in engineering templates offered when creating a new Bot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -913,6 +918,8 @@ pub struct BotStatusSnapshot {
     pub is_headless_server: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_resume_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_offers: Vec<BotOfferCard>,
 }
 
 /// Request to create a new Bot.
@@ -1062,6 +1069,11 @@ pub enum BotEvent {
     RoomReplyCompleted {
         room_id: String,
         bot_id: BotId,
+    },
+    NoopTurn {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        reason: String,
     },
 }
 

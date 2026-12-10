@@ -12,12 +12,13 @@ use std::{
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use vibex_core::{
     AgentId, AgentSessionRuntimeSelectionState, BotAutonomyPreset, BotAvatar, BotAvatarColor,
-    BotDreamReport, BotExpressionState, BotId, BotItemId, BotMascotSpecies, BotMemorySnapshot,
-    BotOfferCard, BotReplyStyle, BotRoomMessage, BotRoomRecord, BotSilhouetteSpec,
-    BotSoulDriftResolution, BotStatusSnapshot, PermissionResponseKind, ProjectId,
-    RuntimeAuthSource, ScheduledTask, ScheduledTaskDailySchedule, ScheduledTaskId,
-    ScheduledTaskIntervalSchedule, ScheduledTaskOneShotSchedule, ScheduledTaskSchedule,
-    SessionRuntimeOptionCatalog, SessionRuntimeSelection, TimelineItem, VibexSessionId,
+    BotDreamReport, BotExpressionState, BotId, BotItemId, BotItemStatus, BotMascotSpecies,
+    BotMemoryScope, BotMemorySnapshot, BotOfferCard, BotReplyStyle, BotRoomMessage, BotRoomRecord,
+    BotSilhouetteSpec, BotSoulDriftResolution, BotStatusSnapshot, BotWaitId,
+    PermissionResponseKind, ProjectId, RuntimeAuthSource, ScheduledTask, ScheduledTaskDailySchedule,
+    ScheduledTaskId, ScheduledTaskIntervalSchedule, ScheduledTaskOneShotSchedule,
+    ScheduledTaskSchedule, SessionRuntimeOptionCatalog, SessionRuntimeSelection, TimelineItem,
+    VibexSessionId, WorkspaceId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -209,6 +210,16 @@ pub struct BotProjectChoice {
     pub root_path: String,
 }
 
+/// Real user workspace/worktree eligible for `Hand to bot` workspace transfer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotWorkspaceChoice {
+    pub workspace_id: WorkspaceId,
+    pub project_id: ProjectId,
+    pub project_name: String,
+    pub label: String,
+    pub root_path: String,
+}
+
 /// One entry in the Bot's Computer workspace file browser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotWorkspaceFileItem {
@@ -364,6 +375,7 @@ pub struct BotSpaceSnapshot {
     pub room_streaming_replies: Vec<BotRoomStreamingReply>,
 
     pub projects: Vec<BotProjectChoice>,
+    pub workspaces: Vec<BotWorkspaceChoice>,
     pub idle_bots: Vec<BotIdleCandidate>,
     pub idle_review_open: bool,
     pub doc_editor: Option<BotDocEditorSnapshot>,
@@ -451,6 +463,10 @@ pub enum BotSpaceCommand {
         desired_runtime: Option<SessionRuntimeSelection>,
     },
     StartFreshChat(BotId),
+    CreateBotThread {
+        bot_id: BotId,
+        title: Option<String>,
+    },
     SendRoomMessage {
         room_id: String,
         text: String,
@@ -490,6 +506,7 @@ pub enum BotSpaceCommand {
     TogglePauseAll,
     DeleteBot(BotId),
     ExportBundle(BotId),
+    ImportBundleFromDisk,
     ResolveSoulDrift {
         bot_id: BotId,
         resolution: BotSoulDriftResolution,
@@ -508,6 +525,20 @@ pub enum BotSpaceCommand {
         session_id: VibexSessionId,
         request_id: String,
         response: PermissionResponseKind,
+    },
+    UpdateItemStatus {
+        bot_id: BotId,
+        item_id: BotItemId,
+        status: BotItemStatus,
+    },
+    SnoozeItem {
+        bot_id: BotId,
+        item_id: BotItemId,
+        until_ms: i64,
+    },
+    CancelWait {
+        bot_id: BotId,
+        wait_id: BotWaitId,
     },
 
     CreateRoutine {
@@ -545,6 +576,16 @@ pub enum BotSpaceCommand {
         content: String,
     },
     CloseDocEditor,
+    UndoMemory {
+        bot_id: BotId,
+        journal_id: String,
+    },
+    ForgetMemory {
+        bot_id: BotId,
+        scope: BotMemoryScope,
+        topic: Option<String>,
+        query: String,
+    },
     RunDream {
         bot_id: BotId,
         dry_run: bool,
@@ -554,6 +595,11 @@ pub enum BotSpaceCommand {
         bot_id: BotId,
         project_id: ProjectId,
         grant: bool,
+    },
+    HandOverWorkspace {
+        bot_id: BotId,
+        workspace_id: WorkspaceId,
+        goal: Option<String>,
     },
     BrowseWorkspaceDir {
         bot_id: BotId,

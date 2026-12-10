@@ -498,6 +498,7 @@ mod tests {
             authority_host_label: "local".to_string(),
             is_headless_server: false,
             quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
         };
         let proj = BotSidebarProjection::build(&[bot], &[status], None);
         let section = TuiBotSidebarSection::from_projection(&proj, true);
@@ -602,6 +603,7 @@ mod tests {
             authority_host_label: "local".to_string(),
             is_headless_server: false,
             quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
         };
         let proj = BotSidebarProjection::build(&[lead.clone()], &[status], None);
         let room = vibex_core::BotRoomRecord {

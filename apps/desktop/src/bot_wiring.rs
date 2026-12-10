@@ -17,12 +17,13 @@ use gpui::{
 use gpui_component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
 use vibex_bot_ui::BotSpaceLocale;
 use vibex_core::{
-    AgentSession, BotDreamReport, BotEvent, BotId, BotItemId, BotMemorySnapshot, BotNeedsYouEntry,
-    BotOfferCard, BotRecord, BotRoomMessage, BotRoomRecord, BotRoomSenderKind, BotSessionLink,
-    BotSoulDriftResolution, BotStatusSnapshot, MessageAttachment, ProjectId, ProjectRecord,
-    ScheduledTask, ScheduledTaskId, SendBotMessageRequest, SessionRuntimeSelection,
-    TimelineLiveEvent, TimelinePayload, UpdateBotRequest, VibexSessionId, WorkspaceId,
-    WorkspaceRecord,
+    AgentSession, BOT_NOOP_CORRELATION_PREFIX, BotDreamReport, BotEvent, BotId, BotItemId,
+    BotItemStatus, BotMemoryScope, BotMemorySnapshot, BotNeedsYouEntry, BotOfferCard, BotRecord,
+    BotRoomMessage, BotRoomRecord, BotRoomSenderKind, BotSessionLink, BotSoulDriftResolution,
+    BotStatusSnapshot, BotWaitId, ForgetBotMemoryRequest, HandOverTarget, HandOverWorkspaceRequest,
+    MessageAttachment, ProjectId, ProjectRecord, ScheduledTask, ScheduledTaskId,
+    SendBotMessageRequest, SessionRuntimeSelection, TimelineLiveEvent, TimelinePayload,
+    UpdateBotRequest, VibexSessionId, WorkspaceId, WorkspaceRecord,
 };
 use vibex_desktop_model::should_hide_bot_worktree;
 use vibex_remote_client::RemoteConnectionState;
@@ -93,6 +94,9 @@ pub(super) struct BotShellState {
     /// Highest timeline sequence already accounted for per Bot home session so
     /// replayed events never double-count Bot unread badges.
     pub bot_unread_watermarks: BTreeMap<String, i64>,
+    /// Bot sessions whose current turn called `vibex_bot_noop` so final replies
+    /// do not increment unread counts or overwrite sidebar previews.
+    pub noop_sessions: HashSet<VibexSessionId>,
     /// Live in-flight streaming replies inside group rooms:
     /// `(room_id, bot_id) -> (sender_label, accumulated_text)`.
     pub room_streaming_replies: HashMap<(String, BotId), (String, String)>,
@@ -323,6 +327,9 @@ impl VibexWorkbench {
                         this.refresh_bots_snapshot(cx);
                         cx.notify();
                     }
+                    BotEvent::NoopTurn { session_id, .. } => {
+                        this.bot_shell.noop_sessions.insert(session_id);
+                    }
                     _ => {
                         this.refresh_bots_snapshot(cx);
                         if let Some(bot_id) = this.bot_shell.selected_bot_id.clone() {
@@ -350,6 +357,27 @@ impl VibexWorkbench {
         for event in events {
             if !timeline_live_event_is_well_formed(event) {
                 continue;
+            }
+            match &event.item.payload {
+                TimelinePayload::UserMessage(_) => {
+                    self.bot_shell.noop_sessions.remove(&event.session_id);
+                    continue;
+                }
+                TimelinePayload::SystemNotice(_) => {
+                    if event
+                        .item
+                        .provider_correlation_id
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with(BOT_NOOP_CORRELATION_PREFIX))
+                    {
+                        self.bot_shell
+                            .noop_sessions
+                            .insert(event.session_id.clone());
+                    }
+                    continue;
+                }
+                TimelinePayload::AgentMessage(_) => {}
+                _ => continue,
             }
             let TimelinePayload::AgentMessage(msg) = &event.item.payload else {
                 continue;
@@ -381,6 +409,10 @@ impl VibexWorkbench {
             self.bot_shell
                 .bot_unread_watermarks
                 .insert(key, event.sequence);
+
+            if self.bot_shell.noop_sessions.remove(&event.session_id) {
+                continue;
+            }
 
             let viewing_bot = self.bot_shell.bot_mode
                 && self.bot_shell.space_target.as_ref()
@@ -671,8 +703,20 @@ impl VibexWorkbench {
         true
     }
 
-    pub(super) fn build_inline_offer_cards(&self, _bot: &BotRecord) -> Vec<BotOfferCard> {
-        Vec::new()
+    pub(super) fn build_inline_offer_cards(&self, bot: &BotRecord) -> Vec<BotOfferCard> {
+        self.bot_shell
+            .statuses
+            .iter()
+            .find(|status| status.bot.id == bot.id)
+            .map(|status| {
+                status
+                    .pending_offers
+                    .iter()
+                    .filter(|card| !card.accepted && !bot.accepted_offers.contains(&card.offer_id))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub(super) fn delete_idle_bots_from_ui(&mut self, bot_ids: Vec<BotId>, cx: &mut Context<Self>) {
@@ -1636,6 +1680,358 @@ impl VibexWorkbench {
                         this.bot_shell.selected_room_messages.clear();
                     }
                     this.refresh_bots_snapshot(cx);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn undo_bot_memory_from_ui(
+        &mut self,
+        bot_id: BotId,
+        journal_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bot_shell.action_error = None;
+        let bid = bot_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.bot().undo_memory(bot_id, journal_id).await
+        });
+        self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(_)) => {
+                        this.bot_shell.copy_notice = Some(
+                            bot_text(
+                                "Memory change undone.",
+                                "已撤销记忆变更。",
+                                "已復原記憶變更。",
+                            )
+                            .to_string(),
+                        );
+                        this.refresh_bot_detail(bid, cx);
+                        this.refresh_bots_snapshot(cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn forget_bot_memory_from_ui(
+        &mut self,
+        bot_id: BotId,
+        scope: BotMemoryScope,
+        topic: Option<String>,
+        query: String,
+        cx: &mut Context<Self>,
+    ) {
+        let target = query.trim().to_string();
+        if target.is_empty() {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bot_shell.action_error = None;
+        let bid = bot_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .forget_memory(ForgetBotMemoryRequest {
+                    bot_id,
+                    scope,
+                    topic,
+                    target,
+                })
+                .await
+        });
+        self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(Some(_))) => {
+                        this.bot_shell.copy_notice = Some(
+                            bot_text(
+                                "Removed matching memory entry.",
+                                "已遗忘匹配的记忆条目。",
+                                "已遺忘相符的記憶條目。",
+                            )
+                            .to_string(),
+                        );
+                        this.refresh_bot_detail(bid, cx);
+                        this.refresh_bots_snapshot(cx);
+                    }
+                    Ok(Ok(None)) => {
+                        this.bot_shell.copy_notice = Some(
+                            bot_text(
+                                "No matching memory lines found.",
+                                "未找到匹配的记忆条目。",
+                                "未找到相符的記憶條目。",
+                            )
+                            .to_string(),
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn import_bot_bundle_from_ui(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bot_shell.action_error = None;
+        let picker_title = bot_text("Import Bot Bundle", "导入 Bot 导出包", "匯入 Bot 匯出套件");
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let Some(file) = rfd::AsyncFileDialog::new()
+                .set_title(picker_title)
+                .add_filter("Vibex Bot Bundle", &["zip", "vibex-bot", "bot"])
+                .pick_file()
+                .await
+            else {
+                return Ok::<Option<BotRecord>, String>(None);
+            };
+            let bytes = std::fs::read(file.path()).map_err(|err| err.to_string())?;
+            let archive_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            backend
+                .bot()
+                .import_bundle(archive_base64, None)
+                .await
+                .map(Some)
+                .map_err(|err| err.message)
+        });
+        self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(Some(bot))) => {
+                        let name = bot.name.clone();
+                        let bot_id = bot.id.clone();
+                        this.bot_shell.export_notice = Some(bot_text_filled(
+                            "Imported bot \"{name}\".",
+                            "已导入 Bot「{name}」。",
+                            "已匯入 Bot「{name}」。",
+                            &[("name", name)],
+                        ));
+                        this.refresh_bots_snapshot(cx);
+                        this.select_bot_space_bot(bot_id, cx);
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err);
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn hand_over_workspace_to_bot_from_ui(
+        &mut self,
+        bot_id: BotId,
+        workspace_id: WorkspaceId,
+        goal: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bot_shell.action_error = None;
+        let bid = bot_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .hand_over_workspace(HandOverWorkspaceRequest {
+                    workspace_id,
+                    target: HandOverTarget::ExistingBot { bot_id },
+                    goal,
+                })
+                .await
+        });
+        self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(outcome)) => {
+                        this.bot_shell.copy_notice = Some(bot_text_filled(
+                            "Handed workspace over to {name}.",
+                            "已将工作区移交给 {name}。",
+                            "已將工作區移交給 {name}。",
+                            &[("name", outcome.bot.name.clone())],
+                        ));
+                        this.refresh_bots_snapshot(cx);
+                        this.refresh_bot_detail(bid, cx);
+                        this.load_agent_overview(cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn create_bot_thread_from_ui(
+        &mut self,
+        bot_id: BotId,
+        title: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bot_shell.action_error = None;
+        let bid = bot_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.bot().create_bot_thread(bot_id, title).await
+        });
+        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(session)) => {
+                        this.bot_shell
+                            .session_to_bot
+                            .insert(session.id.clone(), bid.clone());
+                        if !this.sessions.iter().any(|s| s.id == session.id) {
+                            this.sessions.insert(0, session.clone());
+                        }
+                        this.bot_shell.copy_notice = Some(
+                            bot_text(
+                                "Created bot thread.",
+                                "已创建 Bot 话题线程。",
+                                "已建立 Bot 話題執行緒。",
+                            )
+                            .to_string(),
+                        );
+                        this.bot_shell.nsh_subview = None;
+                        this.exit_bot_mode(cx);
+                        if this.ui_state.workbench.active_tab != "agent" {
+                            this.ui_state.workbench.active_tab = "agent".to_string();
+                        }
+                        this.select_session(session.id, cx);
+                        this.refresh_bots_snapshot(cx);
+                        this.load_agent_overview(cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn cancel_bot_wait_from_ui(
+        &mut self,
+        bot_id: BotId,
+        wait_id: BotWaitId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bot_shell.action_error = None;
+        let bid = bot_id.clone();
+        let runner =
+            gpui_tokio::Tokio::spawn(cx, async move { backend.bot().cancel_wait(wait_id).await });
+        self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(Err(err)) = result {
+                    this.bot_shell.action_error = Some(err.message);
+                } else {
+                    this.refresh_bots_snapshot(cx);
+                    this.refresh_bot_detail(bid, cx);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn update_bot_item_status_from_ui(
+        &mut self,
+        bot_id: BotId,
+        item_id: BotItemId,
+        status: BotItemStatus,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bot_shell.action_error = None;
+        let bid = bot_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .update_item_status(item_id, status, None)
+                .await
+        });
+        self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(Err(err)) = result {
+                    this.bot_shell.action_error = Some(err.message);
+                } else {
+                    this.refresh_bots_snapshot(cx);
+                    this.refresh_bot_detail(bid, cx);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn snooze_bot_item_from_ui(
+        &mut self,
+        bot_id: BotId,
+        item_id: BotItemId,
+        until_ms: i64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bot_shell.action_error = None;
+        let bid = bot_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.bot().snooze_item(item_id, until_ms).await
+        });
+        self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(Err(err)) = result {
+                    this.bot_shell.action_error = Some(err.message);
+                } else {
+                    this.refresh_bots_snapshot(cx);
+                    this.refresh_bot_detail(bid, cx);
                 }
                 cx.notify();
             });

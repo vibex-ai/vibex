@@ -1674,6 +1674,36 @@ impl VibexUseService {
             }
         };
 
+        if let Some(link) =
+            vibex_db::BotSessionRepository::get_by_session(&conn, &actor.session_id)?
+            && let Some(bot) = vibex_db::BotRepository::get(&conn, &link.bot_id)?
+            && !bot.allowed_project_ids.is_empty()
+        {
+            let target_session_id = existing.as_ref().unwrap_or(&actor.session_id);
+            if let Ok(Some(target_session)) = SessionRepository::get(&conn, target_session_id)
+                && target_session.workspace_id != bot.home_workspace_id
+                && !bot.allowed_project_ids.contains(&target_session.project_id)
+            {
+                let error = VibexError::validation(
+                    "bot_project_not_allowed",
+                    format!(
+                        "Bot '{}' is not authorized to delegate work in project '{}'. Ask the owner to grant project access first.",
+                        bot.name,
+                        target_session.project_id.as_str()
+                    ),
+                )
+                .with_diagnostic("botId", bot.id.as_str())
+                .with_diagnostic("projectId", target_session.project_id.as_str());
+                self.settle_operation(
+                    &conn,
+                    &operation,
+                    VibexUseOperationState::Failed,
+                    Some(&error),
+                )?;
+                return Err(error);
+            }
+        }
+
         let started = if let Some(session_id) = existing {
             if vibex_db::BotSessionRepository::get_by_session(&conn, &actor.session_id)?.is_none()
                 && vibex_db::BotSessionRepository::get_by_session(&conn, &session_id)?.is_some()
@@ -1767,7 +1797,7 @@ impl VibexUseService {
             }
         };
 
-        if let Some(link) =
+        if let Some(_link) =
             vibex_db::BotSessionRepository::get_by_session(&conn, &actor.session_id)?
         {
             let collaboration_kind = match arguments
@@ -1785,21 +1815,6 @@ impl VibexUseService {
                 vibex_core::DelegationWakeMode::AutoWakeParent,
                 collaboration_kind,
             );
-            if let Ok(Some(child)) = SessionRepository::get(&conn, &started.child_session_id) {
-                if let Some(bot) = vibex_db::BotRepository::get(&conn, &link.bot_id)? {
-                    if !bot.allowed_project_ids.is_empty()
-                        && child.workspace_id != bot.home_workspace_id
-                        && !bot.allowed_project_ids.contains(&child.project_id)
-                    {
-                        tracing::warn!(
-                            target: "vibex_bot",
-                            bot_id = %bot.id.as_str(),
-                            project_id = %child.project_id.as_str(),
-                            "bot delegated to project outside allowed_project_ids"
-                        );
-                    }
-                }
-            }
         }
 
         self.record_operation_resource(
@@ -5508,6 +5523,12 @@ impl VibexUseToolHost for VibexUseService {
                 VibexUseTool::BotRoutineCreate => self.bot_routine_create(&actor, &arguments),
                 VibexUseTool::BotUpdateAvatar => self.bot_update_avatar(&actor, &arguments),
             };
+            if result.is_ok()
+                && !matches!(tool, VibexUseTool::BotNoop)
+                && let Some(bots) = self.bots.get()
+            {
+                bots.record_productive_tool_call(&actor.session_id);
+            }
             self.record_operation_response(&actor, tool, &arguments, &result)?;
             if matches!(
                 tool,
@@ -5590,7 +5611,10 @@ impl VibexUseService {
         let scope = Self::parse_memory_scope(arguments)?;
         let topic = optional_string(arguments, "topic", 128);
         let until = optional_string(arguments, "until", 32);
-        let entry = bots.save_memory(
+        let (authority, current_user_turn) = bots
+            .active_turn_context(&actor.session_id)
+            .unwrap_or((vibex_core::BotInputAuthority::Owner, None));
+        let (entry, diverted_to_archive) = bots.save_memory_guarded(
             &bot.id,
             vibex_bot::MemorySaveRequest {
                 scope,
@@ -5600,9 +5624,17 @@ impl VibexUseService {
                 content: fact,
                 until,
             },
-            vibex_core::BotInputAuthority::Owner,
+            authority,
+            current_user_turn.as_deref(),
         )?;
-        serde_json::to_value(&entry).map_err(internal_encode_error)
+        let mut value = serde_json::to_value(&entry).map_err(internal_encode_error)?;
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "divertedToArchive".to_string(),
+                serde_json::Value::Bool(diverted_to_archive),
+            );
+        }
+        Ok(value)
     }
 
     fn bot_memory_forget(
@@ -5767,9 +5799,10 @@ impl VibexUseService {
         actor: &VibexUseActor,
         arguments: &serde_json::Value,
     ) -> VibexResult<serde_json::Value> {
-        let (_bots, bot) = self.require_bot_context(actor)?;
+        let (bots, bot) = self.require_bot_context(actor)?;
         let reason = optional_string(arguments, "reason", 512)
             .unwrap_or_else(|| "nothing new to report".to_string());
+        bots.mark_noop_turn(&actor.session_id, &reason)?;
         tracing::debug!(
             target: "vibex_bot",
             bot_id = %bot.id.as_str(),
@@ -5788,7 +5821,7 @@ impl VibexUseService {
         actor: &VibexUseActor,
         arguments: &serde_json::Value,
     ) -> VibexResult<serde_json::Value> {
-        let (_bots, bot) = self.require_bot_context(actor)?;
+        let (bots, bot) = self.require_bot_context(actor)?;
         let offer_id = required_string(arguments, "offerId", 128)?;
         let kind = required_string(arguments, "kind", 64)?;
         let title = required_string(arguments, "title", 256)?;
@@ -5808,7 +5841,37 @@ impl VibexUseService {
             payload,
             accepted,
         };
-        serde_json::to_value(&card).map_err(internal_encode_error)
+        let is_look_around_session = bots
+            .get_bot_session_link(&actor.session_id)?
+            .is_some_and(|link| link.kind == vibex_core::BotSessionKind::LookAroundRun);
+        if card.kind == "up_next_suggestion" || is_look_around_session {
+            let now_ms = unix_timestamp_ms();
+            let project_id = card
+                .payload
+                .get("projectId")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|s| vibex_core::ProjectId::parse(s.to_string()).ok());
+            let orphan_workspace_id = card
+                .payload
+                .get("orphanWorkspaceId")
+                .or_else(|| card.payload.get("workspaceId"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(|s| vibex_core::WorkspaceId::parse(s.to_string()).ok());
+            let suggestion = vibex_core::BotUpNextSuggestion {
+                id: card.offer_id.clone(),
+                bot_id: bot.id.clone(),
+                title: card.title.clone(),
+                detail: card.description.clone(),
+                project_id,
+                orphan_workspace_id,
+                status: vibex_core::BotSuggestionStatus::Listed,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            };
+            let _ = bots.record_look_around_suggestions(&bot.id, vec![suggestion]);
+        }
+        let persisted = bots.record_offer(&bot.id, card)?;
+        serde_json::to_value(&persisted).map_err(internal_encode_error)
     }
 
     fn resolve_bot_by_ref(

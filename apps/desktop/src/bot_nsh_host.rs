@@ -21,7 +21,7 @@ use vibex_bot_ui::{
     BotBrandIcon, BotDocEditorSnapshot, BotDocTarget, BotFavoriteRuntimeModel,
     BotFilePreviewSnapshot, BotIdleCandidate, BotMainRoot, BotProjectChoice, BotRoomStreamingReply,
     BotRoutinePreset, BotSidebarGroup, BotSidebarRoot, BotSpaceBridge, BotSpaceCommand,
-    BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
+    BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget, BotWorkspaceChoice,
     BotWorkspaceFileItem, ThemeRgba,
 };
 use vibex_core::{
@@ -449,6 +449,30 @@ impl VibexWorkbench {
             })
             .collect();
 
+        let workspaces: Vec<BotWorkspaceChoice> = self
+            .workspaces
+            .iter()
+            .filter(|(_, ws)| {
+                !self.is_bot_home_workspace_record(ws)
+                    && !self.bot_shell.bot_owned_workspace_ids.contains(&ws.id)
+            })
+            .map(|(project, ws)| {
+                let label = Path::new(&ws.root_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|name| *name != project.name)
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                BotWorkspaceChoice {
+                    workspace_id: ws.id.clone(),
+                    project_id: project.id.clone(),
+                    project_name: project.name.clone(),
+                    label,
+                    root_path: ws.root_path.clone(),
+                }
+            })
+            .collect();
+
         let idle_bots = collect_idle_bot_candidates(
             &self.bot_shell.bots,
             &self.bot_shell.statuses,
@@ -591,6 +615,7 @@ impl VibexWorkbench {
             room_messages: self.bot_shell.selected_room_messages.clone(),
             room_streaming_replies,
             projects,
+            workspaces,
             idle_bots,
             idle_review_open: self.bot_shell.nsh_idle_review_open,
             doc_editor,
@@ -822,6 +847,9 @@ impl VibexWorkbench {
             BotSpaceCommand::StartFreshChat(bot_id) => {
                 self.start_fresh_bot_chat_from_ui(bot_id, cx);
             }
+            BotSpaceCommand::CreateBotThread { bot_id, title } => {
+                self.create_bot_thread_from_ui(bot_id, title, cx);
+            }
             BotSpaceCommand::SendRoomMessage { room_id, text } => {
                 self.send_room_bot_nsh_message(room_id, text, cx);
             }
@@ -892,6 +920,9 @@ impl VibexWorkbench {
             BotSpaceCommand::ExportBundle(bot_id) => {
                 self.export_bot_bundle_from_ui(bot_id, cx);
             }
+            BotSpaceCommand::ImportBundleFromDisk => {
+                self.import_bot_bundle_from_ui(cx);
+            }
             BotSpaceCommand::ResolveSoulDrift { bot_id, resolution } => {
                 self.resolve_bot_soul_drift_from_ui(bot_id, resolution, cx);
             }
@@ -912,6 +943,23 @@ impl VibexWorkbench {
                 response,
             } => {
                 self.resolve_bot_permission_from_ui(bot_id, session_id, request_id, response, cx);
+            }
+            BotSpaceCommand::UpdateItemStatus {
+                bot_id,
+                item_id,
+                status,
+            } => {
+                self.update_bot_item_status_from_ui(bot_id, item_id, status, cx);
+            }
+            BotSpaceCommand::SnoozeItem {
+                bot_id,
+                item_id,
+                until_ms,
+            } => {
+                self.snooze_bot_item_from_ui(bot_id, item_id, until_ms, cx);
+            }
+            BotSpaceCommand::CancelWait { bot_id, wait_id } => {
+                self.cancel_bot_wait_from_ui(bot_id, wait_id, cx);
             }
             BotSpaceCommand::CreateRoutine {
                 bot_id,
@@ -962,6 +1010,17 @@ impl VibexWorkbench {
                 self.bot_shell.nsh_subview = None;
                 cx.notify();
             }
+            BotSpaceCommand::UndoMemory { bot_id, journal_id } => {
+                self.undo_bot_memory_from_ui(bot_id, journal_id, cx);
+            }
+            BotSpaceCommand::ForgetMemory {
+                bot_id,
+                scope,
+                topic,
+                query,
+            } => {
+                self.forget_bot_memory_from_ui(bot_id, scope, topic, query, cx);
+            }
             BotSpaceCommand::RunDream { bot_id, dry_run } => {
                 self.run_bot_dream_from_ui(bot_id, !dry_run, cx);
             }
@@ -971,6 +1030,13 @@ impl VibexWorkbench {
                 grant,
             } => {
                 self.set_bot_project_access_from_nsh(bot_id, project_id, grant, cx);
+            }
+            BotSpaceCommand::HandOverWorkspace {
+                bot_id,
+                workspace_id,
+                goal,
+            } => {
+                self.hand_over_workspace_to_bot_from_ui(bot_id, workspace_id, goal, cx);
             }
             BotSpaceCommand::BrowseWorkspaceDir { bot_id, path } => {
                 self.browse_nsh_workspace_dir(bot_id, path, cx);

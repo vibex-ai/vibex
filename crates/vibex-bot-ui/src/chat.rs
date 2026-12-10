@@ -5258,6 +5258,7 @@ mod tests {
             authority_host_label: "local".into(),
             is_headless_server: false,
             quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
         };
 
         let long_user_msg = "What can you do? Please list every single capability in detail so I can try one right now.";
@@ -5888,6 +5889,7 @@ mod tests {
                 authority_host_label: "local".into(),
                 is_headless_server: false,
                 quota_resume_at_ms: None,
+                pending_offers: Vec::new(),
             });
             for idx in 0..12 {
                 snap.direct_timeline.push(make_item(
@@ -6031,6 +6033,7 @@ mod tests {
             authority_host_label: "local".into(),
             is_headless_server: false,
             quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
         };
 
         // Idle default
@@ -6223,6 +6226,7 @@ mod tests {
                 authority_host_label: "local".into(),
                 is_headless_server: false,
                 quota_resume_at_ms: None,
+                pending_offers: Vec::new(),
             });
             snap.direct_offers.push(BotOfferCard {
                 offer_id: "authorize_project:p1".into(),
@@ -6430,6 +6434,7 @@ mod tests {
                 authority_host_label: "local".into(),
                 is_headless_server: false,
                 quota_resume_at_ms: None,
+                pending_offers: Vec::new(),
             });
             if with_message {
                 snap.direct_timeline.push(make_item(
@@ -6561,6 +6566,7 @@ mod tests {
             authority_host_label: "local".into(),
             is_headless_server: false,
             quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
         };
 
         let mut snap = BotSpaceSnapshot {

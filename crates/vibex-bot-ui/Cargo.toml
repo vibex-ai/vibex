@@ -15,5 +15,6 @@ nsh-base.workspace = true
 nsh-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+vibex-bot = { path = "../bot" }
 vibex-core = { path = "../core" }
 vibex-ui = { path = "../vibex-ui", default-features = false }

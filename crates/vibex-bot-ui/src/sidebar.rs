@@ -2382,6 +2382,18 @@ pub fn render_sidebar(
                                 }
                             },
                         ))
+                        .child({
+                            let b_import = bridge.clone();
+                            icon_btn(
+                                icons::download_import(),
+                                28.0,
+                                14.0,
+                                theme.fg_secondary,
+                                theme.surface_hover,
+                                Some(theme.surface_subtle),
+                                move || b_import.send(BotSpaceCommand::ImportBundleFromDisk),
+                            )
+                        })
                         .child(icon_btn(
                             icons::users(),
                             28.0,

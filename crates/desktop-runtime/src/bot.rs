@@ -19,8 +19,9 @@ use vibex_bot::{
     BtwContextMessage, DREAM_MAX_SESSIONS, DREAM_MIN_CONFIDENCE, DreamSessionSample,
     DreamSourceTurn, FirstLookTracker, MemorySaveRequest, PrWatchDecision, ProvenanceEnvelope,
     ProvenancePolicy, VerifiedCheckOutcome, bot_template_spec, branch_to_bot_name,
-    build_bot_today_digest, build_btw_fork_seed, build_btw_prompt, distill_dream_candidates,
-    evaluate_peer_collaboration, evaluate_pr_watch_signal, export_bot_bundle, extract_btw_context,
+    build_bot_today_digest, build_btw_fork_seed, build_btw_prompt,
+    build_look_around_history_section, distill_dream_candidates, evaluate_peer_collaboration,
+    evaluate_pr_watch_signal, export_bot_bundle, extract_btw_context,
     filter_new_look_around_suggestions, format_stalled_summary, import_bot_bundle_from_base64,
     record_look_around_failure, record_look_around_success, route_bot_room_message, sha256_hex,
     slugify_bot_name,
@@ -28,24 +29,27 @@ use vibex_bot::{
 };
 use vibex_core::{
     AgentDelegation, AgentDelegationId, AgentId, AgentMessagePhase, AgentSession,
-    AgentSessionState, BOT_CHECK_BACK_MAX_MS, BOT_CHECK_BACK_MAX_PER_BOT,
-    BOT_CHECK_BACK_MAX_PER_SESSION, BOT_CHECK_BACK_MIN_MS, BOT_TIMELINE_EVENT_CORRELATION_PREFIX,
-    BotAutonomyPreset, BotBtwForkRequest, BotBtwRequest, BotBtwResponse, BotDreamReport, BotEvent,
-    BotExecutionPolicy, BotExportBundleResult, BotExpressionState, BotId, BotInboxMark,
-    BotInboxMarkState, BotInputAuthority, BotItem, BotItemId, BotItemQuestion, BotItemStatus,
-    BotMemoryJournalEntry, BotMemoryScope, BotMemorySnapshot, BotNeedsYouEntry,
-    BotPeerCollaborationOutcome, BotPeerCollaborationRequest, BotPeerMessageKind, BotPrRef,
-    BotPrWatchSignal, BotPrWatchTrigger, BotQuotaSuspension, BotRecord, BotReplyStyle,
-    BotRoomMessage, BotRoomRecord, BotRoomRouteOutcome, BotRoomSenderKind, BotSessionKind,
-    BotSessionLink, BotSoulDriftResolution, BotStallReason, BotStatusSnapshot, BotSuggestionStatus,
-    BotTemplateId, BotTidyUpOutcome, BotTidyUpProposal, BotTimelineEventKind,
-    BotTimelineEventPayload, BotTodayDigest, BotUpNextSuggestion, BotWait, BotWaitId, BotWaitKind,
-    BotWaitStatus, BotWorkerSummary, CreateAgentSessionRequest, CreateBotRequest,
-    CreateBotRoomRequest, CreateBotRoutineRequest, DelegationWakeMode, HandOverTarget,
-    HandOverWorkspaceRequest, HandOverWorkspaceResult, MessageAttachment, MessageProvenance,
-    ProjectId, ProviderKind, RuntimeOptionAvailability, RuntimeSelectionInteraction, ScheduledTask,
-    ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskSchedule, ScheduledTaskTarget,
-    SendAgentMessageRequest, SendBotMessageRequest, SessionRuntimeSelection, SessionToolSettings,
+    AgentSessionSafety, AgentSessionState, BOT_CHECK_BACK_MAX_MS, BOT_CHECK_BACK_MAX_PER_BOT,
+    BOT_CHECK_BACK_MAX_PER_SESSION, BOT_CHECK_BACK_MIN_MS, BOT_NOOP_CORRELATION_PREFIX,
+    BOT_TIMELINE_EVENT_CORRELATION_PREFIX, BotAutonomyPreset, BotBtwForkRequest, BotBtwRequest,
+    BotBtwResponse, BotDreamReport, BotEvent, BotExecutionPolicy, BotExportBundleResult,
+    BotExpressionState, BotId, BotInboxMark, BotInboxMarkState, BotInputAuthority, BotItem,
+    BotItemId, BotItemQuestion, BotItemStatus, BotMemoryJournalEntry, BotMemoryScope,
+    BotMemorySnapshot, BotNeedsYouEntry, BotOfferCard, BotPeerCollaborationOutcome,
+    BotPeerCollaborationRequest, BotPeerMessageKind, BotPrRef, BotPrWatchSignal, BotPrWatchTrigger,
+    BotQuotaSuspension, BotRecord, BotReplyStyle, BotRoomMessage, BotRoomRecord,
+    BotRoomRouteOutcome, BotRoomSenderKind, BotSessionKind, BotSessionLink, BotSoulDriftResolution,
+    BotStallReason, BotStatusSnapshot, BotSuggestionStatus, BotTemplateId, BotTidyUpOutcome,
+    BotTidyUpProposal, BotTimelineEventKind, BotTimelineEventPayload, BotTodayDigest,
+    BotUpNextSuggestion, BotWait, BotWaitId, BotWaitKind, BotWaitStatus, BotWorkerSummary,
+    CreateAgentSessionRequest, CreateBotRequest, CreateBotRoomRequest, CreateBotRoutineRequest,
+    DelegationWakeMode, HandOverTarget, HandOverWorkspaceRequest, HandOverWorkspaceResult,
+    MessageAttachment, MessageProvenance, PermissionMode, ProjectId, ProviderKind,
+    RuntimeOptionAvailability, RuntimeSelectionInteraction, ScheduledTask,
+    ScheduledTaskBotRoutineMode, ScheduledTaskCreateRequest, ScheduledTaskId,
+    ScheduledTaskIntervalSchedule, ScheduledTaskPrecheckKind, ScheduledTaskSchedule,
+    ScheduledTaskStatus, ScheduledTaskTarget, ScheduledTaskUpdateRequest, SendAgentMessageRequest,
+    SendBotMessageRequest, SessionRuntimeSelection, SessionToolSettings,
     SetDesiredAgentSessionRuntimeRequest, SystemNoticeLevel, SystemNoticePayload, TimelineItem,
     TimelinePayload, TimelineRedactionState, TimelineSource, UpdateBotRequest,
     UpdateBotRoomRequest, UserMessageDelivery, VibexError, VibexResult, VibexSessionId,
@@ -625,6 +629,40 @@ impl BotHandle {
         self.service.record_stall_error(session_id, error_text)
     }
 
+    pub fn reset_stall_tracker(&self, session_id: &VibexSessionId) {
+        self.service.reset_stall_tracker(session_id);
+    }
+
+    pub fn active_turn_context(
+        &self,
+        session_id: &VibexSessionId,
+    ) -> Option<(BotInputAuthority, Option<String>)> {
+        self.service.active_turn_context(session_id)
+    }
+
+    pub fn mark_noop_turn(&self, session_id: &VibexSessionId, reason: &str) -> VibexResult<()> {
+        self.service.mark_noop_turn(session_id, reason)
+    }
+
+    pub fn record_productive_tool_call(&self, session_id: &VibexSessionId) {
+        self.service.record_productive_tool_call(session_id);
+    }
+
+    pub fn record_offer(&self, bot_id: &BotId, card: BotOfferCard) -> VibexResult<BotOfferCard> {
+        self.service.record_offer(bot_id, card)
+    }
+
+    pub fn list_offers(&self, bot_id: &BotId) -> VibexResult<Vec<BotOfferCard>> {
+        self.service.list_offers(bot_id)
+    }
+
+    pub fn get_bot_session_link(
+        &self,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<Option<BotSessionLink>> {
+        self.service.get_bot_session_link(session_id)
+    }
+
     pub fn create_bot_room(&self, request: CreateBotRoomRequest) -> VibexResult<BotRoomRecord> {
         self.service.create_bot_room(request)
     }
@@ -950,6 +988,14 @@ struct QueuedWorkerWake {
     evidence: String,
 }
 
+#[derive(Debug, Clone)]
+struct ActiveBotTurnContext {
+    authority: BotInputAuthority,
+    user_turn_text: Option<String>,
+    noop_marked: bool,
+    productive_tool_calls: usize,
+}
+
 struct BotService {
     db_path: PathBuf,
     home_fs: BotHomeFs,
@@ -965,6 +1011,7 @@ struct BotService {
     pending_paused_wakes: Mutex<HashMap<BotId, Vec<QueuedWorkerWake>>>,
     explicit_forget_sessions: Mutex<HashSet<VibexSessionId>>,
     stall_trackers: Mutex<HashMap<VibexSessionId, BotStallTracker>>,
+    active_turn_contexts: Mutex<HashMap<VibexSessionId, ActiveBotTurnContext>>,
 }
 
 impl BotService {
@@ -996,6 +1043,7 @@ impl BotService {
             pending_paused_wakes: Mutex::new(HashMap::new()),
             explicit_forget_sessions: Mutex::new(HashSet::new()),
             stall_trackers: Mutex::new(HashMap::new()),
+            active_turn_contexts: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1254,6 +1302,11 @@ impl BotService {
             map.insert(bot.id.clone(), tracker);
         }
 
+        if bot.look_around.enabled {
+            let conn = self.open()?;
+            let _ = self.sync_look_around_routine(&conn, &bot);
+        }
+
         self.emit(BotEvent::BotCreated { bot: bot.clone() });
         self.emit(BotEvent::FirstLookUpdated { snapshot });
         Ok(bot)
@@ -1280,6 +1333,14 @@ impl BotService {
             return Ok(None);
         };
         BotRepository::get(&conn, &link.bot_id)
+    }
+
+    fn get_bot_session_link(
+        &self,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<Option<BotSessionLink>> {
+        let conn = self.open()?;
+        BotSessionRepository::get_by_session(&conn, session_id)
     }
 
     fn update_bot(&self, request: UpdateBotRequest) -> VibexResult<BotRecord> {
@@ -1336,11 +1397,15 @@ impl BotService {
         if let Some(memory_config) = request.memory_config {
             bot.memory_config = memory_config;
         }
+        let look_around_updated = request.look_around.is_some();
         if let Some(look_around) = request.look_around {
             bot.look_around = look_around;
         }
         bot.updated_at_ms = unix_timestamp_ms();
         BotRepository::update(&conn, &bot)?;
+        if look_around_updated {
+            let _ = self.sync_look_around_routine(&conn, &bot);
+        }
         self.emit(BotEvent::BotUpdated { bot: bot.clone() });
         Ok(bot)
     }
@@ -1784,6 +1849,7 @@ impl BotService {
             }
         };
 
+        let raw_turn_text = text.clone();
         // Keep Owner chat transcript clean; carry provenance & Bot system prompt
         // in authority-composed `prompt_context`. Automated routine/worker wakes
         // carry the wrapped header in `text` so the user can see who woke the Bot.
@@ -1814,11 +1880,43 @@ impl BotService {
             set.remove(&target_session_id);
         }
 
+        struct ActiveTurnCleanup<'a> {
+            map: &'a Mutex<HashMap<VibexSessionId, ActiveBotTurnContext>>,
+            session_id: VibexSessionId,
+        }
+        impl Drop for ActiveTurnCleanup<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.map.lock() {
+                    guard.remove(&self.session_id);
+                }
+            }
+        }
+        {
+            let mut contexts = self
+                .active_turn_contexts
+                .lock()
+                .expect("active_turn_contexts lock poisoned");
+            contexts.insert(
+                target_session_id.clone(),
+                ActiveBotTurnContext {
+                    authority,
+                    user_turn_text: Some(raw_turn_text),
+                    noop_marked: false,
+                    productive_tool_calls: 0,
+                },
+            );
+        }
+        let _active_turn_guard = ActiveTurnCleanup {
+            map: &self.active_turn_contexts,
+            session_id: target_session_id.clone(),
+        };
+
         self.emit(BotEvent::BotExpressionChanged {
             bot_id: bot.id.clone(),
             expression: BotExpressionState::Working,
         });
 
+        let selected_agent_id = desired_runtime.agent_id.as_str().to_string();
         let reasoning_effort = desired_runtime.reasoning_effort.clone();
         let request = SendAgentMessageRequest {
             session_id: target_session_id.clone(),
@@ -1834,6 +1932,12 @@ impl BotService {
             provenance,
         };
         let result = self.manager.send_message(request).await;
+
+        let turn_ctx_snapshot = self
+            .active_turn_contexts
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&target_session_id));
 
         let explicit_forget = {
             let mut set = self
@@ -1852,6 +1956,48 @@ impl BotService {
                     bot_id = %bot.id.as_str(),
                     "restored MEMORY.md after unexpected bulk deletion during turn"
                 );
+            }
+        }
+
+        match &result {
+            Ok(items) => {
+                let noop_marked = turn_ctx_snapshot.as_ref().is_some_and(|c| c.noop_marked);
+                let mcp_tool_calls = turn_ctx_snapshot
+                    .as_ref()
+                    .map(|c| c.productive_tool_calls)
+                    .unwrap_or(0);
+                let timeline_tool_calls = items
+                    .iter()
+                    .filter(|item| matches!(item.payload, TimelinePayload::ToolCall(_)))
+                    .count();
+                let total_tool_calls = mcp_tool_calls.saturating_add(timeline_tool_calls);
+                if matches!(authority, BotInputAuthority::Owner) {
+                    self.reset_stall_tracker(&target_session_id);
+                } else if !noop_marked {
+                    let _ = self.record_stall_continuation(&target_session_id, total_tool_calls);
+                }
+            }
+            Err(err) => {
+                let now_ms = unix_timestamp_ms();
+                if let Some((reason, resume_at_ms)) =
+                    detect_quota_exhaustion(&err.code, &err.message, now_ms)
+                {
+                    let worker_sids: Vec<VibexSessionId> = active_workers
+                        .iter()
+                        .filter_map(|w| w.child_session_id.clone())
+                        .collect();
+                    let _ = Box::pin(self.suspend_bot_for_quota(
+                        &bot.id,
+                        &selected_agent_id,
+                        reason,
+                        resume_at_ms,
+                        worker_sids,
+                    ))
+                    .await;
+                } else {
+                    let err_summary = format!("{}: {}", err.code, err.message);
+                    let _ = self.record_stall_error(&target_session_id, &err_summary);
+                }
             }
         }
 
@@ -2043,6 +2189,13 @@ impl BotService {
                 .and_then(|map| map.get(&bot.id).map(FirstLookTracker::snapshot))
         };
 
+        let pending_offers = self
+            .load_offers_for_slug(&bot.slug)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|card| !card.accepted && !bot.accepted_offers.contains(&card.offer_id))
+            .collect();
+
         Ok(BotStatusSnapshot {
             bot,
             expression,
@@ -2055,6 +2208,7 @@ impl BotService {
             authority_host_label: self.authority_host_label.clone(),
             is_headless_server: self.is_headless_server,
             quota_resume_at_ms,
+            pending_offers,
         })
     }
 
@@ -2390,6 +2544,18 @@ impl BotService {
     fn accept_offer(&self, bot_id: &BotId, offer_id: &str) -> VibexResult<BotRecord> {
         let conn = self.open()?;
         let bot = BotRepository::record_accepted_offer(&conn, bot_id, offer_id)?;
+        if let Ok(mut offers) = self.load_offers_for_slug(&bot.slug) {
+            let mut changed = false;
+            for card in &mut offers {
+                if card.offer_id == offer_id && !card.accepted {
+                    card.accepted = true;
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = self.write_offers_for_slug(&bot.slug, &offers);
+            }
+        }
         self.emit(BotEvent::BotUpdated { bot: bot.clone() });
         Ok(bot)
     }
@@ -2674,6 +2840,7 @@ impl BotService {
                         ) {
                             continue;
                         }
+                        service.handle_bot_own_session_update(&session).await;
                         if let Some(wake) = service.inspect_worker_session_update(&session) {
                             pending.entry(wake.bot_id.clone()).or_default().push(wake);
                             debounce_deadline = Some(tokio::time::Instant::now() + BOT_WAKE_DEBOUNCE);
@@ -2689,6 +2856,91 @@ impl BotService {
                 }
             }
         })
+    }
+
+    async fn handle_bot_own_session_update(&self, session: &AgentSession) {
+        let link = {
+            let Ok(conn) = self.open() else {
+                return;
+            };
+            match BotSessionRepository::get_by_session(&conn, &session.id) {
+                Ok(Some(link)) => link,
+                _ => return,
+            }
+        };
+
+        if link.kind == BotSessionKind::LookAroundRun && session.state == AgentSessionState::Idle {
+            if let Ok(mut bot) = self.get_bot(&link.bot_id)
+                && bot.look_around.consecutive_failures > 0
+            {
+                record_look_around_success(&mut bot.look_around);
+                bot.updated_at_ms = unix_timestamp_ms();
+                if let Ok(conn) = self.open() {
+                    let _ = BotRepository::update(&conn, &bot);
+                }
+                self.emit(BotEvent::BotUpdated { bot });
+            }
+            return;
+        }
+
+        if session.state != AgentSessionState::Error {
+            return;
+        }
+
+        let latest_error: Option<(String, String)> = {
+            let Ok(conn) = self.open() else {
+                return;
+            };
+            TimelineRepository::fetch_before(&conn, &session.id, None, 12)
+                .ok()
+                .and_then(|page| {
+                    page.items
+                        .into_iter()
+                        .rev()
+                        .find_map(|item| match item.payload {
+                            TimelinePayload::Error(err) => Some((err.code, err.message)),
+                            _ => None,
+                        })
+                })
+        };
+        let (err_code, err_message) = latest_error
+            .unwrap_or_else(|| ("provider_error".to_string(), "session errored".to_string()));
+
+        if link.kind == BotSessionKind::LookAroundRun {
+            let summary = format!("{err_code}: {err_message}");
+            let _ = self.record_look_around_failure(&link.bot_id, &summary);
+        }
+
+        let now_ms = unix_timestamp_ms();
+        if let Some((reason, resume_at_ms)) =
+            detect_quota_exhaustion(&err_code, &err_message, now_ms)
+        {
+            let Ok(bot) = self.get_bot(&link.bot_id) else {
+                return;
+            };
+            if bot.paused {
+                return;
+            }
+            let agent_id = bot
+                .default_runtime
+                .as_ref()
+                .map(|rt| rt.agent_id.as_str().to_string())
+                .unwrap_or_else(|| "default".to_string());
+            let worker_sids = self
+                .open()
+                .ok()
+                .and_then(|conn| self.collect_active_workers(&conn, &bot).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|w| w.child_session_id)
+                .collect();
+            let _ = self
+                .suspend_bot_for_quota(&bot.id, &agent_id, reason, resume_at_ms, worker_sids)
+                .await;
+        } else {
+            let err_summary = format!("{err_code}: {err_message}");
+            let _ = self.record_stall_error(&session.id, &err_summary);
+        }
     }
 
     fn inspect_worker_session_update(&self, session: &AgentSession) -> Option<QueuedWorkerWake> {
@@ -3195,9 +3447,304 @@ impl BotService {
         {
             let conn = self.open()?;
             BotRepository::update(&conn, &bot)?;
+            if outcome.auto_disabled {
+                let _ = self.sync_look_around_routine(&conn, &bot);
+            }
         }
         self.emit(BotEvent::BotUpdated { bot });
         Ok(outcome)
+    }
+
+    fn sync_look_around_routine(
+        &self,
+        conn: &DbConnection,
+        bot: &BotRecord,
+    ) -> VibexResult<Option<ScheduledTask>> {
+        let existing = list_scheduled_tasks_for_bot(conn, &bot.id)?
+            .into_iter()
+            .find(|task| {
+                task.status != ScheduledTaskStatus::Deleted
+                    && matches!(
+                        task.target,
+                        ScheduledTaskTarget::BotRoutine {
+                            mode: ScheduledTaskBotRoutineMode::LookAround,
+                            ..
+                        }
+                    )
+            });
+
+        if !bot.look_around.enabled {
+            if let Some(ref task) = existing
+                && task.status == ScheduledTaskStatus::Active
+            {
+                let paused = ScheduledTaskRepository::pause(conn, &task.id)?;
+                return Ok(Some(paused));
+            }
+            return Ok(existing);
+        }
+
+        let now_ms = unix_timestamp_ms();
+        let interval_minutes = bot.look_around.interval_minutes.max(15);
+        let every_seconds = interval_minutes.saturating_mul(60);
+        let schedule = ScheduledTaskSchedule::Interval(ScheduledTaskIntervalSchedule {
+            every_seconds,
+            start_at_ms: now_ms,
+            end_at_ms: None,
+        });
+        let next_run_at_ms = compute_initial_routine_next_run(&schedule, now_ms);
+        let suggestions = self
+            .load_suggestions_for_slug(&bot.slug)
+            .unwrap_or_default();
+        let history_section = build_look_around_history_section(&suggestions, &[]);
+        let weekday_note = if bot.look_around.weekdays_only {
+            "Skip proactive noise on weekends unless an urgent issue is discovered.\n"
+        } else {
+            ""
+        };
+        let prompt = format!(
+            "Perform a read-only Look Around scan of your allowed repositories and open work items.\n\
+             {weekday_note}\
+             {history_section}"
+        );
+        let read_only_safety = AgentSessionSafety {
+            permission_mode: PermissionMode::AskOnRisk,
+            ask_on_risk: true,
+            bypass_all_permissions: false,
+        };
+
+        if let Some(task) = existing {
+            let updated = ScheduledTaskRepository::update(
+                conn,
+                ScheduledTaskUpdateRequest {
+                    id: task.id.clone(),
+                    title: None,
+                    prompt: Some(prompt),
+                    project_id: None,
+                    clear_project_id: false,
+                    workspace_id: None,
+                    clear_workspace_id: false,
+                    workspace_root: None,
+                    workspace_mode: None,
+                    provider_kind: None,
+                    provider_profile_id: None,
+                    clear_provider_profile_id: false,
+                    schedule: Some(schedule),
+                    safety: Some(read_only_safety),
+                    next_run_at_ms,
+                    clear_next_run_at_ms: false,
+                },
+            )?;
+            let final_task = if updated.status == ScheduledTaskStatus::Paused {
+                ScheduledTaskRepository::resume(conn, &updated.id)?
+            } else {
+                updated
+            };
+            return Ok(Some(final_task));
+        }
+
+        let paths = self.home_fs.paths_for_slug(&bot.slug);
+        let provider_kind = bot
+            .default_runtime
+            .as_ref()
+            .map(|rt| {
+                let id = rt.agent_id.as_str().to_ascii_lowercase();
+                if id.contains("codex") {
+                    ProviderKind::Codex
+                } else if id.contains("claude") {
+                    ProviderKind::Claude
+                } else {
+                    ProviderKind::Acp
+                }
+            })
+            .unwrap_or(ProviderKind::Claude);
+
+        let mut created = ScheduledTaskRepository::create(
+            conn,
+            ScheduledTaskCreateRequest {
+                title: "Look around".to_string(),
+                prompt,
+                project_id: None,
+                workspace_id: Some(bot.home_workspace_id.clone()),
+                workspace_root: paths.home_dir.to_string_lossy().to_string(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                provider_kind,
+                provider_profile_id: bot
+                    .default_runtime
+                    .as_ref()
+                    .and_then(|rt| rt.provider_profile_id().cloned()),
+                schedule,
+                safety: Some(read_only_safety),
+                next_run_at_ms,
+            },
+        )?;
+        let target = ScheduledTaskTarget::BotRoutine {
+            bot_id: bot.id.clone(),
+            mode: ScheduledTaskBotRoutineMode::LookAround,
+            precheck: ScheduledTaskPrecheckKind::None,
+        };
+        set_scheduled_task_target(conn, &created.id, &target)?;
+        created.target = target;
+        Ok(Some(created))
+    }
+
+    fn offers_file_path(&self, slug: &str) -> PathBuf {
+        self.home_fs
+            .paths_for_slug(slug)
+            .meta_dir
+            .join("offers.json")
+    }
+
+    fn load_offers_for_slug(&self, slug: &str) -> VibexResult<Vec<BotOfferCard>> {
+        let path = self.offers_file_path(slug);
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = std::fs::read_to_string(&path).map_err(|err| {
+            VibexError::storage(
+                "bot_offers_read_failed",
+                format!("failed to read bot offers: {err}"),
+            )
+        })?;
+        serde_json::from_str(&raw).map_err(|err| {
+            VibexError::storage(
+                "bot_offers_decode_failed",
+                format!("failed to decode bot offers: {err}"),
+            )
+        })
+    }
+
+    fn write_offers_for_slug(&self, slug: &str, offers: &[BotOfferCard]) -> VibexResult<()> {
+        let path = self.offers_file_path(slug);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let payload = serde_json::to_string_pretty(offers).map_err(|err| {
+            VibexError::storage(
+                "bot_offers_encode_failed",
+                format!("failed to encode bot offers: {err}"),
+            )
+        })?;
+        std::fs::write(&path, payload).map_err(|err| {
+            VibexError::storage(
+                "bot_offers_write_failed",
+                format!("failed to write bot offers: {err}"),
+            )
+        })
+    }
+
+    fn record_offer(&self, bot_id: &BotId, mut card: BotOfferCard) -> VibexResult<BotOfferCard> {
+        let bot = self.get_bot(bot_id)?;
+        if bot.accepted_offers.contains(&card.offer_id) {
+            card.accepted = true;
+        }
+        let mut offers = self.load_offers_for_slug(&bot.slug)?;
+        if let Some(existing) = offers.iter_mut().find(|o| o.offer_id == card.offer_id) {
+            *existing = card.clone();
+        } else {
+            offers.push(card.clone());
+            if offers.len() > 24 {
+                let overflow = offers.len() - 24;
+                offers.drain(0..overflow);
+            }
+        }
+        self.write_offers_for_slug(&bot.slug, &offers)?;
+        self.emit(BotEvent::BotUpdated { bot });
+        Ok(card)
+    }
+
+    fn list_offers(&self, bot_id: &BotId) -> VibexResult<Vec<BotOfferCard>> {
+        let bot = self.get_bot(bot_id)?;
+        let mut offers = self.load_offers_for_slug(&bot.slug)?;
+        for card in &mut offers {
+            if bot.accepted_offers.contains(&card.offer_id) {
+                card.accepted = true;
+            }
+        }
+        Ok(offers)
+    }
+
+    fn active_turn_context(
+        &self,
+        session_id: &VibexSessionId,
+    ) -> Option<(BotInputAuthority, Option<String>)> {
+        if let Ok(map) = self.active_turn_contexts.lock()
+            && let Some(ctx) = map.get(session_id)
+        {
+            return Some((ctx.authority, ctx.user_turn_text.clone()));
+        }
+        let conn = self.open().ok()?;
+        let page = TimelineRepository::fetch_before(&conn, session_id, None, 24).ok()?;
+        page.items
+            .into_iter()
+            .rev()
+            .find_map(|item| match item.payload {
+                TimelinePayload::UserMessage(msg) => {
+                    let authority = match &msg.provenance {
+                        MessageProvenance::HumanInput | MessageProvenance::OperatorInput { .. } => {
+                            BotInputAuthority::Owner
+                        }
+                        MessageProvenance::SystemContinuation { policy_id, .. }
+                            if policy_id == "scheduled_task"
+                                || policy_id.starts_with("bot:routine") =>
+                        {
+                            BotInputAuthority::OwnerRoutine
+                        }
+                        MessageProvenance::SystemContinuation { .. }
+                        | MessageProvenance::DelegatedInput { .. }
+                        | MessageProvenance::TeamResultInput { .. }
+                        | MessageProvenance::LegacyUnknown => BotInputAuthority::InfoOnly,
+                    };
+                    Some((authority, Some(msg.text)))
+                }
+                _ => None,
+            })
+    }
+
+    fn mark_noop_turn(&self, session_id: &VibexSessionId, reason: &str) -> VibexResult<()> {
+        if let Ok(mut map) = self.active_turn_contexts.lock()
+            && let Some(ctx) = map.get_mut(session_id)
+        {
+            ctx.noop_marked = true;
+        }
+        let mut conn = self.open()?;
+        let bot_id =
+            BotSessionRepository::get_by_session(&conn, session_id)?.map(|link| link.bot_id);
+        let correlation = format!("{BOT_NOOP_CORRELATION_PREFIX}{}", BotWaitId::new().as_str());
+        let notice = TimelineRepository::append(
+            &mut conn,
+            session_id,
+            TimelineSource::System,
+            TimelinePayload::SystemNotice(SystemNoticePayload {
+                level: SystemNoticeLevel::Info,
+                message: format!("Bot noop (silent): {}", reason.trim()),
+            }),
+            None,
+            Some(&correlation),
+            TimelineRedactionState::None,
+        )?;
+        let _ = self.manager.publish_external_timeline_item(notice);
+        if let Some(bot_id) = bot_id {
+            self.emit(BotEvent::NoopTurn {
+                bot_id,
+                session_id: session_id.clone(),
+                reason: reason.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn record_productive_tool_call(&self, session_id: &VibexSessionId) {
+        if let Ok(mut map) = self.active_turn_contexts.lock()
+            && let Some(ctx) = map.get_mut(session_id)
+        {
+            ctx.productive_tool_calls = ctx.productive_tool_calls.saturating_add(1);
+        }
+    }
+
+    fn reset_stall_tracker(&self, session_id: &VibexSessionId) {
+        if let Ok(mut trackers) = self.stall_trackers.lock() {
+            trackers.remove(session_id);
+        }
     }
 
     fn extract_session_btw_messages(
@@ -4491,6 +5038,89 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Detects provider rate-limit / quota-exhaustion errors and computes a target
+/// `QuotaResume` timestamp in epoch milliseconds.
+fn detect_quota_exhaustion(code: &str, message: &str, now_ms: i64) -> Option<(String, i64)> {
+    const DEFAULT_BACKOFF_MS: i64 = 15 * 60 * 1000;
+    const MIN_BACKOFF_MS: i64 = 60 * 1000;
+    const MAX_BACKOFF_MS: i64 = 24 * 60 * 60 * 1000;
+
+    let combined = format!(
+        "{} {}",
+        code.to_ascii_lowercase(),
+        message.to_ascii_lowercase()
+    );
+    let is_quota = combined.contains("rate_limit")
+        || combined.contains("rate limit")
+        || combined.contains("ratelimit")
+        || combined.contains("too_many_requests")
+        || combined.contains("too many requests")
+        || combined.contains("quota")
+        || combined.contains("usage_limit")
+        || combined.contains("usage limit")
+        || combined.contains("resource_exhausted")
+        || combined.contains("http 429")
+        || combined.contains("status 429")
+        || combined.contains("error 429")
+        || code.trim() == "429";
+
+    if !is_quota {
+        return None;
+    }
+
+    let delay_ms = parse_retry_delay_ms(&combined)
+        .unwrap_or(DEFAULT_BACKOFF_MS)
+        .clamp(MIN_BACKOFF_MS, MAX_BACKOFF_MS);
+    let reason = if message.trim().is_empty() {
+        code.trim().to_string()
+    } else {
+        truncate_chars(message, 200)
+    };
+    Some((reason, now_ms.saturating_add(delay_ms)))
+}
+
+fn parse_retry_delay_ms(lower: &str) -> Option<i64> {
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    for window in tokens.windows(2) {
+        if let Ok(value) = window[0].parse::<i64>()
+            && value > 0
+        {
+            match window[1] {
+                "s" | "sec" | "secs" | "second" | "seconds" => {
+                    return Some(value.saturating_mul(1000));
+                }
+                "m" | "min" | "mins" | "minute" | "minutes" => {
+                    return Some(value.saturating_mul(60 * 1000));
+                }
+                "h" | "hr" | "hrs" | "hour" | "hours" => {
+                    return Some(value.saturating_mul(60 * 60 * 1000));
+                }
+                _ => {}
+            }
+        }
+    }
+    // Handle compact suffix like "120s", "15m", "2h" anywhere (including last token).
+    for tok in &tokens {
+        if tok.len() >= 2 {
+            let (num_part, unit) = tok.split_at(tok.len() - 1);
+            if let Ok(value) = num_part.parse::<i64>()
+                && value > 0
+            {
+                match unit {
+                    "s" => return Some(value.saturating_mul(1000)),
+                    "m" => return Some(value.saturating_mul(60 * 1000)),
+                    "h" => return Some(value.saturating_mul(60 * 60 * 1000)),
+                    _ => {}
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5637,6 +6267,274 @@ mod tests {
         {
             assert_eq!(state.desired, updated_rt);
         }
+
+        let _ = runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bot_look_around_sync_offers_noop_and_memory_guard() {
+        let home = test_tempdir();
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let bots = runtime.bots();
+        let mut events_rx = bots.subscribe_events();
+
+        let created = bots
+            .create_bot(CreateBotRequest {
+                name: "Scout".to_string(),
+                description: Some("Background watcher".to_string()),
+                template_id: None,
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create bot");
+
+        // 1. Enabling Look Around auto-creates a LookAround ScheduledTask; disabling pauses it.
+        let mut la_cfg = created.look_around.clone();
+        la_cfg.enabled = true;
+        la_cfg.interval_minutes = 45;
+        bots.update_bot_async(UpdateBotRequest {
+            bot_id: created.id.clone(),
+            name: None,
+            description: None,
+            avatar: None,
+            reply_style: None,
+            soul: None,
+            default_runtime: None,
+            autonomy_preset: None,
+            execution_policy: None,
+            allowed_project_ids: None,
+            skill_project_ids: None,
+            memory_config: None,
+            look_around: Some(la_cfg.clone()),
+        })
+        .await
+        .expect("enable look_around");
+
+        let routines = bots
+            .list_bot_routines(&created.id)
+            .expect("list routines after enable");
+        let la_routine = routines
+            .iter()
+            .find(|r| {
+                matches!(
+                    r.target,
+                    ScheduledTaskTarget::BotRoutine {
+                        mode: ScheduledTaskBotRoutineMode::LookAround,
+                        ..
+                    }
+                )
+            })
+            .expect("LookAround scheduled task should be auto-created");
+        assert_eq!(la_routine.status, ScheduledTaskStatus::Active);
+
+        la_cfg.enabled = false;
+        bots.update_bot_async(UpdateBotRequest {
+            bot_id: created.id.clone(),
+            name: None,
+            description: None,
+            avatar: None,
+            reply_style: None,
+            soul: None,
+            default_runtime: None,
+            autonomy_preset: None,
+            execution_policy: None,
+            allowed_project_ids: None,
+            skill_project_ids: None,
+            memory_config: None,
+            look_around: Some(la_cfg),
+        })
+        .await
+        .expect("disable look_around");
+
+        let routines_after = bots
+            .list_bot_routines(&created.id)
+            .expect("list routines after disable");
+        let paused_la = routines_after
+            .iter()
+            .find(|r| {
+                matches!(
+                    r.target,
+                    ScheduledTaskTarget::BotRoutine {
+                        mode: ScheduledTaskBotRoutineMode::LookAround,
+                        ..
+                    }
+                )
+            })
+            .expect("LookAround routine should remain paused");
+        assert_eq!(paused_la.status, ScheduledTaskStatus::Paused);
+
+        // 2. Offer persistence -> BotStatusSnapshot.pending_offers -> accept_offer marks accepted.
+        let offer = BotOfferCard {
+            offer_id: "offer-project-access".to_string(),
+            kind: "project_access".to_string(),
+            title: "Grant access to backend repo".to_string(),
+            description: "Let Scout inspect build errors.".to_string(),
+            action_label: "Grant".to_string(),
+            payload: serde_json::json!({}),
+            accepted: false,
+        };
+        bots.record_offer(&created.id, offer.clone())
+            .expect("record offer");
+        let status_with_offer = bots.get_bot_status(&created.id).expect("status with offer");
+        assert_eq!(status_with_offer.pending_offers.len(), 1);
+        assert_eq!(
+            status_with_offer.pending_offers[0].offer_id,
+            "offer-project-access"
+        );
+
+        bots.accept_offer(&created.id, "offer-project-access")
+            .expect("accept offer");
+        let status_after_accept = bots
+            .get_bot_status(&created.id)
+            .expect("status after accept");
+        assert!(status_after_accept.pending_offers.is_empty());
+
+        // 3. mark_noop_turn emits BotEvent::NoopTurn and records BOT_NOOP_CORRELATION_PREFIX notice.
+        let home_sid = if let Some(sid) = created.home_session_id.clone() {
+            sid
+        } else {
+            let conn = bots.service.open().expect("open db");
+            let (_project, ws) = WorkspaceRepository::get(&conn, &created.home_workspace_id)
+                .expect("lookup home workspace")
+                .expect("home workspace exists");
+            let sid = VibexSessionId::new();
+            SessionRepository::insert(
+                &conn,
+                &AgentSession {
+                    id: sid.clone(),
+                    title: "Scout Home".to_string(),
+                    project_id: ws.project_id.clone(),
+                    workspace_id: ws.id.clone(),
+                    workspace_root: ws.root_path.clone(),
+                    workspace_mode: ws.mode,
+                    agent_id: AgentId::parse("codex").unwrap(),
+                    state: AgentSessionState::Idle,
+                    safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                    created_at_ms: unix_timestamp_ms(),
+                    updated_at_ms: unix_timestamp_ms(),
+                    last_message_at_ms: 0,
+                    archived_at_ms: None,
+                    deleted_at_ms: None,
+                    tools: SessionToolSettings::default(),
+                    transport: vibex_core::SessionTransport::Acp,
+                    terminal: None,
+                },
+            )
+            .expect("insert home session");
+            BotSessionRepository::link(
+                &conn,
+                &BotSessionLink {
+                    bot_id: created.id.clone(),
+                    session_id: sid.clone(),
+                    kind: BotSessionKind::Home,
+                    external_ref: None,
+                    is_home: true,
+                    created_at_ms: unix_timestamp_ms(),
+                },
+            )
+            .expect("link home session");
+            sid
+        };
+        bots.mark_noop_turn(&home_sid, "all checks green")
+            .expect("mark noop turn");
+        let mut saw_noop_event = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            if matches!(
+                ev,
+                BotEvent::NoopTurn {
+                    ref bot_id,
+                    ref session_id,
+                    ..
+                } if bot_id == &created.id && session_id == &home_sid
+            ) {
+                saw_noop_event = true;
+                break;
+            }
+        }
+        assert!(saw_noop_event, "expected BotEvent::NoopTurn");
+
+        // 4. save_memory_guarded blocks InfoOnly authority and diverts recently-forgotten facts.
+        let denied = bots.save_memory_guarded(
+            &created.id,
+            MemorySaveRequest {
+                scope: BotMemoryScope::Global,
+                session_id: Some(home_sid.clone()),
+                topic: None,
+                section: None,
+                content: "Untrusted note from peer".to_string(),
+                until: None,
+            },
+            BotInputAuthority::InfoOnly,
+            None,
+        );
+        assert!(denied.is_err(), "InfoOnly must not mutate memory");
+
+        let (_entry, diverted) = bots
+            .save_memory_guarded(
+                &created.id,
+                MemorySaveRequest {
+                    scope: BotMemoryScope::Global,
+                    session_id: Some(home_sid.clone()),
+                    topic: None,
+                    section: None,
+                    content: "Use pnpm dev:desktop for local testing".to_string(),
+                    until: None,
+                },
+                BotInputAuthority::Owner,
+                Some("Please remember to use pnpm dev:desktop for local testing"),
+            )
+            .expect("owner save memory");
+        assert!(!diverted);
+
+        bots.forget_memory(
+            &created.id,
+            BotMemoryScope::Global,
+            None,
+            None,
+            "pnpm dev:desktop",
+        )
+        .expect("forget memory");
+
+        let (_entry2, readd_diverted) = bots
+            .save_memory_guarded(
+                &created.id,
+                MemorySaveRequest {
+                    scope: BotMemoryScope::Global,
+                    session_id: Some(home_sid.clone()),
+                    topic: None,
+                    section: None,
+                    content: "Use pnpm dev:desktop for local testing".to_string(),
+                    until: None,
+                },
+                BotInputAuthority::Owner,
+                Some("status check"),
+            )
+            .expect("readd within 14d should divert");
+        assert!(readd_diverted);
+
+        // 5. detect_quota_exhaustion parses rate limit + retry-after hints.
+        let now_ms = 1_700_000_000_000_i64;
+        let quota_hit = detect_quota_exhaustion(
+            "rate_limit_exceeded",
+            "HTTP 429 rate limit exceeded, retry after 90s",
+            now_ms,
+        );
+        let (_, resume_at_ms) = quota_hit.expect("expected quota exhaustion match");
+        assert_eq!(resume_at_ms, now_ms + 90_000);
+        assert!(
+            detect_quota_exhaustion("syntax_error", "syntax error near line 12", now_ms).is_none()
+        );
 
         let _ = runtime.shutdown().await;
     }

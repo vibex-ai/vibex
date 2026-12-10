@@ -1487,6 +1487,7 @@ mod tests {
             authority_host_label: "mac-mini".to_owned(),
             is_headless_server: true,
             quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
         };
         let proj_id = ProjectId::new();
         let workspaces = vec![WorkspaceSummary {

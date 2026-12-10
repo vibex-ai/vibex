@@ -27,7 +27,8 @@ pub use crate::bridge::{
     BotBrandIcon, BotCreatingSnapshot, BotDocEditorSnapshot, BotDocTarget, BotFavoriteRuntimeModel,
     BotFilePreviewSnapshot, BotIdleCandidate, BotProjectChoice, BotRoomStreamingReply,
     BotRoutinePreset, BotSidebarGroup, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale,
-    BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget, BotWorkspaceFileItem, ThemeRgba,
+    BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget, BotWorkspaceChoice,
+    BotWorkspaceFileItem, ThemeRgba,
 };
 
 use crate::{

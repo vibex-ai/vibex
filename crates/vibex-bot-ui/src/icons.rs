@@ -119,6 +119,16 @@ pub fn share_export() -> ImageSrc {
     )
 }
 
+pub fn download_import() -> ImageSrc {
+    make(
+        r#"<path d="M12 15V3"/><path d="m7 10 5 5 5-5"/><path d="M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/>"#,
+    )
+}
+
+pub fn undo_ccw() -> ImageSrc {
+    make(r#"<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>"#)
+}
+
 pub fn chevron_right() -> ImageSrc {
     make(r#"<path d="m9 18 6-6-6-6"/>"#)
 }

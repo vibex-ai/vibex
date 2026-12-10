@@ -6049,12 +6049,63 @@ impl AgentManager {
 
     pub async fn record_permission_request(
         &self,
-        request: PermissionRequest,
+        mut request: PermissionRequest,
     ) -> VibexResult<TimelineItem> {
         let mut conn = self.open_migrated()?;
         let session = SessionRepository::get(&conn, &request.session_id)?.ok_or_else(|| {
             VibexError::validation("session_not_found", "Agent session was not found")
         })?;
+        if let Some(violation_reason) =
+            Self::look_around_read_only_violation(&conn, &session.id, &request)
+        {
+            request.status = vibex_core::PermissionRequestStatus::Denied;
+            PermissionRepository::insert_request(&conn, &request)?;
+            let resolution = vibex_core::PermissionResolution {
+                request_id: request.id.clone(),
+                session_id: session.id.clone(),
+                response: vibex_core::PermissionResponseKind::Deny,
+                responder_device_id: None,
+                provider_resolution_id: request
+                    .response_options
+                    .iter()
+                    .find(|opt| opt.response == vibex_core::PermissionResponseKind::Deny)
+                    .map(|opt| opt.option_id.clone()),
+                note: Some(violation_reason.clone()),
+                resolved_at_ms: unix_timestamp_ms(),
+                responder: None,
+            };
+            let _ = PermissionRepository::resolve(&conn, &resolution);
+            let _ = self.append_timeline_item(
+                &mut conn,
+                &session.id,
+                TimelineSource::Provider,
+                TimelinePayload::PermissionRequest(request),
+                None,
+                None,
+                TimelineRedactionState::None,
+            )?;
+            let item = self.append_timeline_item(
+                &mut conn,
+                &session.id,
+                TimelineSource::System,
+                TimelinePayload::PermissionResolution(resolution.clone()),
+                None,
+                None,
+                TimelineRedactionState::None,
+            )?;
+            let dispatch = self.resolve_provider_auto_deny(&conn, &session);
+            drop(conn);
+            if let Some((provider, binding)) = dispatch {
+                let _ = provider
+                    .resolve_permission(ProviderPermissionResolution {
+                        session_id: session.id.clone(),
+                        binding,
+                        resolution,
+                    })
+                    .await;
+            }
+            return Ok(item);
+        }
         PermissionRepository::insert_request(&conn, &request)?;
         let item = self.append_timeline_item(
             &mut conn,
@@ -6071,6 +6122,70 @@ impl AgentManager {
         }
         self.publish_attention_notification(&item);
         Ok(item)
+    }
+
+    /// Evaluates whether a permission request violates host-enforced read-only
+    /// mode for a `LookAroundRun` Bot session. Returns `Some(reason)` when the
+    /// action must be automatically rejected.
+    pub(crate) fn look_around_read_only_violation(
+        conn: &DbConnection,
+        session_id: &VibexSessionId,
+        permission: &PermissionRequest,
+    ) -> Option<String> {
+        let link = vibex_db::BotSessionRepository::get_by_session(conn, session_id)
+            .ok()
+            .flatten()?;
+        if link.kind != vibex_core::BotSessionKind::LookAroundRun {
+            return None;
+        }
+        match permission.risk_category {
+            vibex_core::PermissionRiskCategory::FileWrite
+            | vibex_core::PermissionRiskCategory::FileDeleteOrMove
+            | vibex_core::PermissionRiskCategory::GitDestructive => Some(format!(
+                "Look Around read-only guard blocked {:?} action: {}",
+                permission.risk_category, permission.title
+            )),
+            vibex_core::PermissionRiskCategory::Command => {
+                let command_text = permission
+                    .details
+                    .iter()
+                    .find(|d| {
+                        let lbl = d.label.to_ascii_lowercase();
+                        lbl.contains("command")
+                            || lbl.contains("cmd")
+                            || lbl.contains("shell")
+                            || lbl.contains("script")
+                    })
+                    .or_else(|| permission.details.first())
+                    .map(|d| d.value.as_str())
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or(permission.title.as_str());
+                match vibex_bot::validate_read_only_command(command_text) {
+                    Ok(_) => None,
+                    Err(violation) => Some(format!(
+                        "Look Around read-only guard blocked command [{}]: {}",
+                        violation.code, violation.message
+                    )),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_provider_auto_deny(
+        &self,
+        conn: &DbConnection,
+        session: &AgentSession,
+    ) -> Option<(Arc<dyn AgentProvider>, ProviderBinding)> {
+        let (selection, binding, _identity, route_key) =
+            self.resolve_user_input_execution(conn, session).ok()?;
+        let provider = self.runtime(&route_key).ok()?;
+        let capabilities = provider
+            .capabilities_for_auth_source(Some(&selection.agent_id), &selection.auth_source);
+        if !capabilities.permission_requests {
+            return None;
+        }
+        Some((provider, binding))
     }
 
     pub async fn resolve_elicitation(
@@ -7623,17 +7738,52 @@ impl AgentManager {
     fn append_streamed_provider_event(
         &self,
         session_id: &VibexSessionId,
-        event: ProviderEvent,
+        mut event: ProviderEvent,
         coalesce_after_sequence: i64,
         execution_attribution: Option<&TurnExecutionAttribution>,
         needs_input: &mut bool,
     ) -> VibexResult<TimelineItem> {
+        let mut auto_deny_dispatch: Option<(
+            Arc<dyn AgentProvider>,
+            ProviderBinding,
+            vibex_core::PermissionResolution,
+        )> = None;
         let item = self.with_stream_writer(|conn| {
             let mut parked_for_input = false;
-            if let TimelinePayload::PermissionRequest(permission) = &event.payload {
-                PermissionRepository::insert_request(conn, permission)?;
-                *needs_input = true;
-                parked_for_input = true;
+            let mut auto_denied_resolution: Option<vibex_core::PermissionResolution> = None;
+            if let TimelinePayload::PermissionRequest(permission) = &mut event.payload {
+                if let Some(violation_reason) =
+                    Self::look_around_read_only_violation(conn, session_id, permission)
+                {
+                    permission.status = vibex_core::PermissionRequestStatus::Denied;
+                    PermissionRepository::insert_request(conn, permission)?;
+                    let resolution = vibex_core::PermissionResolution {
+                        request_id: permission.id.clone(),
+                        session_id: session_id.clone(),
+                        response: vibex_core::PermissionResponseKind::Deny,
+                        responder_device_id: None,
+                        provider_resolution_id: permission
+                            .response_options
+                            .iter()
+                            .find(|opt| opt.response == vibex_core::PermissionResponseKind::Deny)
+                            .map(|opt| opt.option_id.clone()),
+                        note: Some(violation_reason),
+                        resolved_at_ms: unix_timestamp_ms(),
+                        responder: None,
+                    };
+                    let _ = PermissionRepository::resolve(conn, &resolution);
+                    if let Ok(Some(session)) = SessionRepository::get(conn, session_id)
+                        && let Some((provider, binding)) =
+                            self.resolve_provider_auto_deny(conn, &session)
+                    {
+                        auto_deny_dispatch = Some((provider, binding, resolution.clone()));
+                    }
+                    auto_denied_resolution = Some(resolution);
+                } else {
+                    PermissionRepository::insert_request(conn, permission)?;
+                    *needs_input = true;
+                    parked_for_input = true;
+                }
             }
             if let TimelinePayload::ElicitationRequest(elicitation) = &event.payload {
                 ElicitationRepository::insert_request(conn, elicitation)?;
@@ -7647,6 +7797,17 @@ impl AgentManager {
                 coalesce_after_sequence,
                 execution_attribution,
             )?;
+            if let Some(resolution) = auto_denied_resolution {
+                let _ = self.append_timeline_item(
+                    conn,
+                    session_id,
+                    TimelineSource::System,
+                    TimelinePayload::PermissionResolution(resolution),
+                    None,
+                    None,
+                    TimelineRedactionState::None,
+                );
+            }
             if parked_for_input
                 && SessionRepository::get(conn, session_id)?
                     .is_some_and(|session| session.state == AgentSessionState::Running)
@@ -7658,7 +7819,22 @@ impl AgentManager {
             }
             Ok(item)
         })?;
-        self.publish_attention_notification(&item);
+        if let Some((provider, binding, resolution)) = auto_deny_dispatch {
+            let sid = session_id.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = provider
+                        .resolve_permission(ProviderPermissionResolution {
+                            session_id: sid,
+                            binding,
+                            resolution,
+                        })
+                        .await;
+                });
+            }
+        } else {
+            self.publish_attention_notification(&item);
+        }
         Ok(item)
     }
 
@@ -17817,6 +17993,194 @@ mod tests {
         assert_eq!(diag("effectiveModel"), Some("deepseek-v4.1-flash"));
         assert_eq!(diag("requiredReasoningEffort"), Some("<none>"));
         assert_eq!(diag("effectiveReasoningEffort"), Some("<none>"));
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn look_around_read_only_guard_blocks_mutations_and_allows_reads() {
+        let base_tmp = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("tmp"))
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base_tmp.join(format!("vibex-la-ro-{}", RequestId::new().as_str()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("vibex.db");
+        let _manager = AgentManager::new(&db_path).unwrap();
+        let conn = open_database(&db_path).unwrap();
+
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, &dir, WorkspaceMode::CurrentCheckout).unwrap();
+        let bot_id = vibex_core::BotId::new();
+        vibex_db::BotRepository::insert(
+            &conn,
+            &vibex_core::BotRecord {
+                id: bot_id.clone(),
+                slug: "scout".to_string(),
+                name: "Scout".to_string(),
+                description: String::new(),
+                template_id: None,
+                avatar: vibex_core::BotAvatar::default(),
+                reply_style: vibex_core::BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: false,
+                default_runtime: None,
+                autonomy_preset: vibex_core::BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: vibex_core::SessionToolSettings::default(),
+                execution_policy: vibex_core::BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: workspace.id.clone(),
+                home_session_id: None,
+                memory_config: vibex_core::BotMemoryConfig::default(),
+                look_around: vibex_core::BotLookAroundConfig::default(),
+                accepted_offers: Vec::new(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                archived_at_ms: None,
+            },
+        )
+        .unwrap();
+
+        let look_around_sid = VibexSessionId::new();
+        let home_sid = VibexSessionId::new();
+        for (sid, kind, is_home) in [
+            (
+                &look_around_sid,
+                vibex_core::BotSessionKind::LookAroundRun,
+                false,
+            ),
+            (&home_sid, vibex_core::BotSessionKind::Home, true),
+        ] {
+            SessionRepository::insert(
+                &conn,
+                &AgentSession {
+                    id: sid.clone(),
+                    title: "test".to_string(),
+                    project_id: project.id.clone(),
+                    workspace_id: workspace.id.clone(),
+                    workspace_root: workspace.root_path.clone(),
+                    workspace_mode: workspace.mode,
+                    agent_id: AgentId::parse("codex").unwrap(),
+                    state: AgentSessionState::Running,
+                    safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    last_message_at_ms: 0,
+                    archived_at_ms: None,
+                    deleted_at_ms: None,
+                    tools: vibex_core::SessionToolSettings::default(),
+                    transport: vibex_core::SessionTransport::Acp,
+                    terminal: None,
+                },
+            )
+            .unwrap();
+            vibex_db::BotSessionRepository::link(
+                &conn,
+                &vibex_core::BotSessionLink {
+                    bot_id: bot_id.clone(),
+                    session_id: sid.clone(),
+                    kind,
+                    external_ref: None,
+                    is_home,
+                    created_at_ms: 1,
+                },
+            )
+            .unwrap();
+        }
+
+        let make_perm =
+            |sid: &VibexSessionId, risk: vibex_core::PermissionRiskCategory, cmd: Option<&str>| {
+                PermissionRequest {
+                    id: RequestId::new(),
+                    session_id: sid.clone(),
+                    project_id: Some(project.id.clone()),
+                    workspace_id: Some(workspace.id.clone()),
+                    provider_request_id: None,
+                    risk_category: risk,
+                    title: cmd.unwrap_or("op").to_string(),
+                    details: cmd
+                        .map(|c| {
+                            vec![vibex_core::PermissionActionDetail {
+                                label: "command".to_string(),
+                                value: c.to_string(),
+                            }]
+                        })
+                        .unwrap_or_default(),
+                    allowed_responses: vec![PermissionResponseKind::Deny],
+                    response_options: Vec::new(),
+                    status: PermissionRequestStatus::Pending,
+                    requested_at_ms: 1,
+                    expires_at_ms: None,
+                }
+            };
+
+        // LookAroundRun blocks FileWrite, FileDeleteOrMove, GitDestructive, and mutating shell commands
+        assert!(
+            AgentManager::look_around_read_only_violation(
+                &conn,
+                &look_around_sid,
+                &make_perm(
+                    &look_around_sid,
+                    vibex_core::PermissionRiskCategory::FileWrite,
+                    None
+                ),
+            )
+            .is_some()
+        );
+        assert!(
+            AgentManager::look_around_read_only_violation(
+                &conn,
+                &look_around_sid,
+                &make_perm(
+                    &look_around_sid,
+                    vibex_core::PermissionRiskCategory::Command,
+                    Some("rm -rf build/")
+                ),
+            )
+            .is_some()
+        );
+        assert!(
+            AgentManager::look_around_read_only_violation(
+                &conn,
+                &look_around_sid,
+                &make_perm(
+                    &look_around_sid,
+                    vibex_core::PermissionRiskCategory::Command,
+                    Some("git push origin main")
+                ),
+            )
+            .is_some()
+        );
+        // Read-only inspection command is permitted
+        assert!(
+            AgentManager::look_around_read_only_violation(
+                &conn,
+                &look_around_sid,
+                &make_perm(
+                    &look_around_sid,
+                    vibex_core::PermissionRiskCategory::Command,
+                    Some("git status")
+                ),
+            )
+            .is_none()
+        );
+        // Non-LookAround Home session is unaffected
+        assert!(
+            AgentManager::look_around_read_only_violation(
+                &conn,
+                &home_sid,
+                &make_perm(
+                    &home_sid,
+                    vibex_core::PermissionRiskCategory::FileWrite,
+                    None
+                ),
+            )
+            .is_none()
+        );
 
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);

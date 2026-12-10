@@ -5,10 +5,12 @@ use std::{collections::HashMap, sync::Arc};
 
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
+use vibex_bot::{build_smart_snooze_presets, is_item_stale, partition_bot_items};
 use vibex_core::{
     BotAutonomyPreset, BotAvatar, BotAvatarColor, BotAvatarKind, BotExecutionPolicy,
-    BotExpressionState, BotId, BotMascotSpecies, BotReplyStyle, BotRoomRecord, BotSilhouetteSpec,
-    BotStatusSnapshot, ScheduledTaskStatus,
+    BotExpressionState, BotId, BotItemFilter, BotItemStatus, BotMascotSpecies, BotMemoryScope,
+    BotReplyStyle, BotRoomRecord, BotSilhouetteSpec, BotStatusSnapshot, BotWaitKind,
+    ScheduledTaskStatus, unix_timestamp_ms,
 };
 use vibex_ui::bot_avatar::{mascot_silhouette, parse_silhouette_json, to_silhouette_json};
 
@@ -66,6 +68,7 @@ pub struct BotInspectorSignals {
     pub room_synced_id: Signal<Option<String>>,
     pub room_title: Signal<String>,
     pub confirm_delete_room: Signal<Option<String>>,
+    pub forget_query: Signal<String>,
 }
 
 impl BotInspectorSignals {
@@ -103,6 +106,7 @@ impl BotInspectorSignals {
             room_synced_id: signal(None),
             room_title: signal(String::new()),
             confirm_delete_room: signal(None),
+            forget_query: signal(String::new()),
         }
     }
 
@@ -458,6 +462,23 @@ pub fn render_bot_inspector(
                     theme,
                     move || b_fresh.send(BotSpaceCommand::StartFreshChat(bid_fresh.clone())),
                 ))
+                .child({
+                    let b_thread = bridge.clone();
+                    let bid_thread = bot.id.clone();
+                    contact_action_tile(
+                        icons::message_circle(),
+                        locale.tr("Thread", "新话题", "新話題"),
+                        theme.fg_secondary,
+                        None,
+                        theme,
+                        move || {
+                            b_thread.send(BotSpaceCommand::CreateBotThread {
+                                bot_id: bid_thread.clone(),
+                                title: None,
+                            })
+                        },
+                    )
+                })
                 .child(contact_action_tile(
                     icons::sparkles(),
                     "SOUL",
@@ -495,7 +516,13 @@ pub fn render_bot_inspector(
             sig,
             avatar_clock,
         )),
-        1 => view().child(render_bot_library_tab(snap, status, theme, bridge.clone())),
+        1 => view().child(render_bot_library_tab(
+            snap,
+            status,
+            theme,
+            bridge.clone(),
+            sig,
+        )),
         _ => view().child(render_bot_computer_tab(snap, status, theme, bridge.clone())),
     };
 
@@ -1675,12 +1702,222 @@ fn render_bot_details_tab(
             ))
     };
 
-    view()
+    let now_ms = unix_timestamp_ms();
+    let partitioned = partition_bot_items(&status.open_items, BotItemFilter::All, now_ms);
+    let snooze_presets = build_smart_snooze_presets(now_ms, 0);
+    let has_items_or_waits = !status.open_items.is_empty() || !status.pending_waits.is_empty();
+    let mut details_col = view()
         .w_full()
         .p(px(14.0))
         .gap(px(10.0))
         .child(runtime_card)
-        .child(organization_card)
+        .child(organization_card);
+
+    if has_items_or_waits {
+        let mut items_waits_card = card_box(theme).child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(section_header(
+                    locale.tr("Items & Waits", "任务与等待", "任務與等待"),
+                    theme,
+                ))
+                .child(badge_pill(
+                    format!(
+                        "{} · {}",
+                        status.open_items.len(),
+                        status.pending_waits.len()
+                    ),
+                    theme.surface_subtle,
+                    theme.fg_muted,
+                )),
+        );
+
+        let ordered_items = partitioned
+            .active
+            .into_iter()
+            .chain(partitioned.stale.into_iter());
+        for item in ordered_items.take(8) {
+            let stale = is_item_stale(&item, now_ms);
+            let snoozed = item.snoozed_until_ms.is_some_and(|until| until > now_ms);
+            let status_label = match item.status {
+                BotItemStatus::NeedsYou => locale.tr("Needs you", "待确认", "待確認"),
+                BotItemStatus::Working => locale.tr("Working", "进行中", "進行中"),
+                BotItemStatus::Waiting => locale.tr("Waiting", "等待中", "等待中"),
+                BotItemStatus::Planned => locale.tr("Planned", "已计划", "已規劃"),
+                BotItemStatus::Done => locale.tr("Done", "已完成", "已完成"),
+                BotItemStatus::Canceled => locale.tr("Canceled", "已取消", "已取消"),
+            };
+            let mut badges = view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.0))
+                .child(badge_pill(
+                    status_label,
+                    theme.surface_active,
+                    theme.fg_secondary,
+                ));
+            if stale {
+                badges = badges.child(badge_pill(
+                    locale.tr("Stale >5d", "已滞留 >5天", "已滯留 >5天"),
+                    with_alpha(theme.warning, 0.16),
+                    theme.warning,
+                ));
+            }
+            if snoozed {
+                badges = badges.child(badge_pill(
+                    locale.tr("Snoozed", "已延后", "已延後"),
+                    theme.surface_subtle,
+                    theme.fg_muted,
+                ));
+            }
+
+            let b_done = bridge.clone();
+            let bid_done = bot.id.clone();
+            let iid_done = item.id.clone();
+            let b_cancel = bridge.clone();
+            let bid_cancel = bot.id.clone();
+            let iid_cancel = item.id.clone();
+
+            let mut actions_row = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.0))
+                .child(pill_button(
+                    locale.tr("Done", "完成", "完成"),
+                    Some(icons::check()),
+                    with_alpha(theme.success, 0.13),
+                    with_alpha(theme.success, 0.22),
+                    theme.success,
+                    None,
+                    move || {
+                        b_done.send(BotSpaceCommand::UpdateItemStatus {
+                            bot_id: bid_done.clone(),
+                            item_id: iid_done.clone(),
+                            status: BotItemStatus::Done,
+                        })
+                    },
+                ))
+                .child(pill_button(
+                    locale.tr("Cancel", "取消", "取消"),
+                    None,
+                    theme.surface_subtle,
+                    theme.surface_hover,
+                    theme.fg_muted,
+                    Some(theme.border_subtle),
+                    move || {
+                        b_cancel.send(BotSpaceCommand::UpdateItemStatus {
+                            bot_id: bid_cancel.clone(),
+                            item_id: iid_cancel.clone(),
+                            status: BotItemStatus::Canceled,
+                        })
+                    },
+                ));
+
+            for preset in snooze_presets.iter().take(2) {
+                let b_snz = bridge.clone();
+                let bid_snz = bot.id.clone();
+                let iid_snz = item.id.clone();
+                let until_ms = preset.until_ms;
+                actions_row = actions_row.child(pill_button(
+                    preset.label.clone(),
+                    Some(icons::clock()),
+                    theme.surface_subtle,
+                    theme.surface_hover,
+                    theme.fg_secondary,
+                    Some(theme.border_subtle),
+                    move || {
+                        b_snz.send(BotSpaceCommand::SnoozeItem {
+                            bot_id: bid_snz.clone(),
+                            item_id: iid_snz.clone(),
+                            until_ms,
+                        })
+                    },
+                ));
+            }
+
+            items_waits_card = items_waits_card.child(
+                view()
+                    .w_full()
+                    .p(px(8.0))
+                    .rounded(px(9.0))
+                    .bg(theme.surface_subtle)
+                    .gap(px(5.0))
+                    .child(
+                        text(item.title.clone())
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg)
+                            .truncate(),
+                    )
+                    .child(badges)
+                    .child(actions_row),
+            );
+        }
+
+        for wait in status.pending_waits.iter().take(6) {
+            let kind_label = match wait.kind {
+                BotWaitKind::CheckBack => locale.tr("Check back", "定时回查", "定時回查"),
+                BotWaitKind::WatchPr => locale.tr("PR watch", "PR 监听", "PR 監聽"),
+                BotWaitKind::QuotaResume => locale.tr("Quota resume", "配额恢复", "配額恢復"),
+            };
+            let b_cw = bridge.clone();
+            let bid_cw = bot.id.clone();
+            let wid_cw = wait.id.clone();
+            items_waits_card = items_waits_card.child(
+                view()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(9.0))
+                    .bg(theme.surface_subtle)
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(2.0))
+                            .child(badge_pill(
+                                kind_label,
+                                with_alpha(theme.primary, 0.13),
+                                theme.primary,
+                            ))
+                            .child(
+                                text(wait.prompt.clone())
+                                    .text_size(px(11.0))
+                                    .text_color(theme.fg_muted)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(icon_btn(
+                        icons::x_mark(),
+                        22.0,
+                        12.0,
+                        theme.fg_muted,
+                        with_alpha(theme.danger, 0.14),
+                        None,
+                        move || {
+                            b_cw.send(BotSpaceCommand::CancelWait {
+                                bot_id: bid_cw.clone(),
+                                wait_id: wid_cw.clone(),
+                            })
+                        },
+                    )),
+            );
+        }
+
+        details_col = details_col.child(items_waits_card);
+    }
+
+    details_col
         .child(routines_card)
         .child(look_around_card)
         .child(profile_card)
@@ -1692,6 +1929,7 @@ fn render_bot_library_tab(
     status: &BotStatusSnapshot,
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
+    sig: BotInspectorSignals,
 ) -> impl IntoElement {
     let locale = snap.locale;
     let bot = &status.bot;
@@ -1708,6 +1946,10 @@ fn render_bot_library_tab(
     let bid_soul = bot.id.clone();
     let b_new_topic = bridge.clone();
     let bid_new_topic = bot.id.clone();
+    let forget_val = sig.forget_query.get();
+    let b_forget = bridge.clone();
+    let bid_forget = bot.id.clone();
+    let forget_submit = forget_val.clone();
 
     let memory_card = card_box(theme)
         .child(
@@ -1765,6 +2007,61 @@ fn render_bot_library_tab(
             ))
             .text_size(px(11.0))
             .text_color(theme.fg_muted),
+        )
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .pt(px(4.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(theme.surface_subtle)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .justify_center()
+                        .child(
+                            input()
+                                .w_full()
+                                .value(forget_val.clone())
+                                .placeholder(locale.tr(
+                                    "Forget keyword…",
+                                    "输入要遗忘的关键词…",
+                                    "輸入要遺忘的關鍵詞…",
+                                ))
+                                .placeholder_color(theme.fg_muted)
+                                .caret_color(theme.primary)
+                                .text_size(px(11.5))
+                                .text_color(theme.fg)
+                                .on_change(move |v: &str| sig.forget_query.set(v.to_string())),
+                        ),
+                )
+                .child(pill_button(
+                    locale.tr("Forget", "遗忘", "遺忘"),
+                    Some(icons::trash()),
+                    with_alpha(theme.danger, 0.08),
+                    with_alpha(theme.danger, 0.16),
+                    theme.danger,
+                    None,
+                    move || {
+                        let q = forget_submit.trim().to_string();
+                        if !q.is_empty() {
+                            b_forget.send(BotSpaceCommand::ForgetMemory {
+                                bot_id: bid_forget.clone(),
+                                scope: BotMemoryScope::Global,
+                                topic: None,
+                                query: q,
+                            });
+                            sig.forget_query.set(String::new());
+                        }
+                    },
+                )),
         );
 
     let has_drift = mem.is_some_and(|m| m.soul_drift.is_some());
@@ -1985,14 +2282,100 @@ fn render_bot_library_tab(
         );
     }
 
-    view()
+    let mut library_col = view()
         .w_full()
         .p(px(14.0))
         .gap(px(12.0))
         .child(memory_card)
         .child(soul_card)
         .child(topics_card)
-        .child(dream_card)
+        .child(dream_card);
+
+    if let Some(mem) = &snap.direct_memory {
+        let undoable: Vec<_> = mem
+            .recent_journal
+            .iter()
+            .rev()
+            .filter(|entry| !entry.undone)
+            .take(6)
+            .cloned()
+            .collect();
+        if !undoable.is_empty() {
+            let mut journal_card = card_box(theme).child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(section_header(
+                        locale.tr("Recent Memory Changes", "最近记忆变更", "最近記憶變更"),
+                        theme,
+                    ))
+                    .child(badge_pill(
+                        &undoable.len().to_string(),
+                        theme.surface_subtle,
+                        theme.fg_secondary,
+                    )),
+            );
+            for entry in undoable {
+                let b_undo = bridge.clone();
+                let bid_undo = bot.id.clone();
+                let jid_undo = entry.id.clone();
+                let title_text = if entry.summary.trim().is_empty() {
+                    entry.target_file.clone()
+                } else {
+                    entry.summary.clone()
+                };
+                journal_card = journal_card.child(
+                    view()
+                        .w_full()
+                        .px(px(9.0))
+                        .py(px(7.0))
+                        .rounded(px(10.0))
+                        .bg(theme.surface_subtle)
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap(px(2.0))
+                                .child(
+                                    text(entry.action.clone())
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.fg_muted),
+                                )
+                                .child(
+                                    text(title_text)
+                                        .text_size(px(11.5))
+                                        .text_color(theme.fg_secondary)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(pill_button(
+                            locale.tr("Undo", "撤销", "復原"),
+                            Some(icons::undo_ccw()),
+                            theme.surface_card,
+                            theme.surface_hover,
+                            theme.fg_secondary,
+                            Some(theme.border),
+                            move || {
+                                b_undo.send(BotSpaceCommand::UndoMemory {
+                                    bot_id: bid_undo.clone(),
+                                    journal_id: jid_undo.clone(),
+                                })
+                            },
+                        )),
+                );
+            }
+            library_col = library_col.child(journal_card);
+        }
+    }
+
+    library_col
 }
 
 fn render_bot_computer_tab(
@@ -2362,10 +2745,95 @@ fn render_bot_computer_tab(
         container = container.child(workers_card);
     }
 
-    container
-        .child(host_card)
-        .child(proj_card)
-        .child(files_card)
+    container = container.child(host_card).child(proj_card);
+
+    if !snap.workspaces.is_empty() {
+        let mut handover_card = card_box(theme)
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(section_header(
+                        locale.tr("Hand Over Workspace", "移交工作区", "移交工作區"),
+                        theme,
+                    ))
+                    .child(badge_pill(
+                        &snap.workspaces.len().to_string(),
+                        theme.surface_subtle,
+                        theme.fg_secondary,
+                    )),
+            )
+            .child(
+                text(locale.tr(
+                    "Transfer an active project worktree to this bot so it can continue the task.",
+                    "将一个项目工作区移交给该 Bot 继续推进任务。",
+                    "將一個專案工作區移交給該 Bot 繼續推進任務。",
+                ))
+                .text_size(px(11.0))
+                .text_color(theme.fg_muted),
+            );
+        for ws in snap.workspaces.iter().take(8) {
+            let b_ho = bridge.clone();
+            let bid_ho = bot.id.clone();
+            let wid_ho = ws.workspace_id.clone();
+            let label = if ws.label.trim().is_empty() {
+                ws.project_name.clone()
+            } else {
+                format!("{} · {}", ws.project_name, ws.label)
+            };
+            handover_card = handover_card.child(
+                view()
+                    .w_full()
+                    .px(px(9.0))
+                    .py(px(7.0))
+                    .rounded(px(10.0))
+                    .bg(theme.surface_subtle)
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(2.0))
+                            .child(
+                                text(label)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(ws.root_path.clone())
+                                    .text_size(px(10.5))
+                                    .text_color(theme.fg_muted)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(pill_button(
+                        locale.tr("Hand to bot", "交给 Bot", "交給 Bot"),
+                        None,
+                        theme.primary,
+                        theme.primary_hover,
+                        theme.primary_fg,
+                        None,
+                        move || {
+                            b_ho.send(BotSpaceCommand::HandOverWorkspace {
+                                bot_id: bid_ho.clone(),
+                                workspace_id: wid_ho.clone(),
+                                goal: None,
+                            })
+                        },
+                    )),
+            );
+        }
+        container = container.child(handover_card);
+    }
+
+    container.child(files_card)
 }
 
 /// Renders the 328px right Inspector for a Multi-Bot Group Room.

@@ -309,6 +309,18 @@ impl<'a> ScheduledTaskRunner<'a> {
                             }
                             _ => vibex_core::BotSessionKind::RoutineRun,
                         };
+                        let session_safety = if matches!(
+                            mode,
+                            vibex_core::ScheduledTaskBotRoutineMode::LookAround
+                        ) {
+                            vibex_core::AgentSessionSafety {
+                                permission_mode: vibex_core::PermissionMode::AskOnRisk,
+                                ask_on_risk: true,
+                                bypass_all_permissions: false,
+                            }
+                        } else {
+                            bot.safety.clone()
+                        };
                         match self
                             .manager
                             .create_session(CreateAgentSessionRequest {
@@ -321,7 +333,7 @@ impl<'a> ScheduledTaskRunner<'a> {
                                 workspace_root: bot_workspace_root,
                                 workspace_mode: vibex_core::WorkspaceMode::CurrentCheckout,
                                 title: Some(format!("Routine: {}", task.title)),
-                                safety: Some(bot.safety.clone()),
+                                safety: Some(session_safety),
                                 tools: bot.tools.clone(),
                             })
                             .await
@@ -360,7 +372,7 @@ impl<'a> ScheduledTaskRunner<'a> {
                     mode,
                     vibex_core::ScheduledTaskBotRoutineMode::LookAround
                 ) {
-                    "\nIf nothing requires owner attention, call `vibex_bot_noop` and keep the reply silent."
+                    "\nHost-enforced read-only mode is active: mutating shell commands and file writes are automatically blocked. To record a genuinely new Up Next follow-up, call `vibex_bot_offer` with `kind: \"up_next_suggestion\"`. If nothing requires owner attention, call `vibex_bot_noop` and keep the reply silent."
                 } else {
                     ""
                 };

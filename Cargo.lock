@@ -10958,6 +10958,7 @@ dependencies = [
  "nsh-core",
  "serde",
  "serde_json",
+ "vibex-bot",
  "vibex-core",
  "vibex-ui",
 ]

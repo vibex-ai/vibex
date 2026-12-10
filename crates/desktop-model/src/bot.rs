@@ -524,6 +524,7 @@ mod tests {
             authority_host_label: "Local Desktop".to_string(),
             is_headless_server: false,
             quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
         }
     }
 

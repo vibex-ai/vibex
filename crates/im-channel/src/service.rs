@@ -97,6 +97,9 @@ struct Inner {
     prompt_targets: Mutex<reactions::PromptTargets>,
     /// Coalesces recovery from a live subscription that fell behind.
     lag_recovery: LagRecovery,
+    /// Sessions whose current Bot turn called `vibex_bot_noop` so final replies
+    /// are suppressed from bound IM chats.
+    noop_sessions: Mutex<std::collections::HashSet<VibexSessionId>>,
 }
 
 struct ChannelRuntime {
@@ -147,6 +150,7 @@ impl ImChannelService {
                 live_turns: Mutex::new(HashMap::new()),
                 prompt_targets: Mutex::new(reactions::PromptTargets::default()),
                 lag_recovery: LagRecovery::default(),
+                noop_sessions: Mutex::new(std::collections::HashSet::new()),
             }),
         })
     }

@@ -272,14 +272,17 @@ impl ImChannelService {
         // A user item names the prompt that produced it. This is the join a
         // later Agent reaction needs, and it is not a filtered event: a channel
         // that hides its own prompt echo still has to know where it went.
-        if let TimelinePayload::UserMessage(_) = &event.item.payload
-            && let Some(correlation) = event.item.correlation_id.as_ref()
-        {
-            self.bind_prompt_item(
-                &event.session_id,
-                event.item.id.as_str(),
-                correlation.as_str(),
-            );
+        if let TimelinePayload::UserMessage(_) = &event.item.payload {
+            if let Ok(mut set) = self.inner.noop_sessions.lock() {
+                set.remove(&event.session_id);
+            }
+            if let Some(correlation) = event.item.correlation_id.as_ref() {
+                self.bind_prompt_item(
+                    &event.session_id,
+                    event.item.id.as_str(),
+                    correlation.as_str(),
+                );
+            }
         }
         // A reaction names the user item it decorates, and the target it finds
         // already knows which chat message to react to. Handling it once, and
@@ -288,13 +291,25 @@ impl ImChannelService {
         if let TimelinePayload::SystemNotice(notice) = &event.item.payload
             && let Some(correlation) = event.item.provider_correlation_id.as_deref()
         {
-            self.mirror_reaction(&event.session_id, notice, correlation)
-                .await;
+            if correlation.starts_with(vibex_core::BOT_NOOP_CORRELATION_PREFIX) {
+                if let Ok(mut set) = self.inner.noop_sessions.lock() {
+                    set.insert(event.session_id.clone());
+                }
+            } else {
+                self.mirror_reaction(&event.session_id, notice, correlation)
+                    .await;
+            }
         }
         let bindings = ImBindingRepository::list_active_for_session(&conn, &event.session_id)?;
         if bindings.is_empty() {
             return Ok(());
         }
+        let is_noop_turn = self
+            .inner
+            .noop_sessions
+            .lock()
+            .ok()
+            .is_some_and(|set| set.contains(&event.session_id));
         let event_id = timeline_event_id(&event.item.payload);
         for binding in bindings {
             let Some(record) = ImChannelRepository::get(&conn, &binding.channel_id)? else {
@@ -310,6 +325,9 @@ impl ImChannelService {
             }
             match &event.item.payload {
                 TimelinePayload::AgentMessageDelta(delta) => {
+                    if is_noop_turn {
+                        continue;
+                    }
                     // Deltas are not a filtered event: a channel that shows no
                     // tool progress still shows its answer growing. The
                     // provider's message id is what separates two text blocks.
@@ -320,12 +338,32 @@ impl ImChannelService {
                     );
                 }
                 TimelinePayload::Reasoning(_) => {
-                    self.note_live_thinking(&binding);
+                    if !is_noop_turn {
+                        self.note_live_thinking(&binding);
+                    }
                 }
                 TimelinePayload::ToolCall(tool) => {
-                    self.note_live_tool(&binding, &tool.tool_name, &tool.summary);
+                    if !is_noop_turn {
+                        self.note_live_tool(&binding, &tool.tool_name, &tool.summary);
+                    }
                 }
                 TimelinePayload::AgentMessage(message) if message.is_final => {
+                    if is_noop_turn {
+                        let _ = self
+                            .finish_live_turn(
+                                &binding,
+                                super::live::LiveOutcome::Stopped,
+                                event.sequence,
+                            )
+                            .await;
+                        ImBindingRepository::set_delivered_sequence(
+                            &conn,
+                            &binding.binding_id,
+                            event.sequence,
+                            unix_timestamp_ms(),
+                        )?;
+                        continue;
+                    }
                     if !message.text.trim().is_empty() {
                         let live = self
                             .finish_live_turn(
