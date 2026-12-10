@@ -11,12 +11,13 @@ use std::{
 
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use vibex_core::{
-    AgentSessionRuntimeSelectionState, BotAutonomyPreset, BotAvatar, BotAvatarColor,
+    AgentId, AgentSessionRuntimeSelectionState, BotAutonomyPreset, BotAvatar, BotAvatarColor,
     BotDreamReport, BotId, BotItemId, BotMascotSpecies, BotMemorySnapshot, BotOfferCard,
     BotReplyStyle, BotRoomMessage, BotRoomRecord, BotSilhouetteSpec, BotSoulDriftResolution,
-    BotStatusSnapshot, ProjectId, ScheduledTask, ScheduledTaskDailySchedule, ScheduledTaskId,
-    ScheduledTaskIntervalSchedule, ScheduledTaskOneShotSchedule, ScheduledTaskSchedule,
-    SessionRuntimeOptionCatalog, SessionRuntimeSelection, TimelineItem, VibexSessionId,
+    BotStatusSnapshot, ProjectId, RuntimeAuthSource, ScheduledTask, ScheduledTaskDailySchedule,
+    ScheduledTaskId, ScheduledTaskIntervalSchedule, ScheduledTaskOneShotSchedule,
+    ScheduledTaskSchedule, SessionRuntimeOptionCatalog, SessionRuntimeSelection, TimelineItem,
+    VibexSessionId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -292,6 +293,21 @@ pub struct BotSidebarGroup {
     pub collapsed: bool,
 }
 
+/// Embedded brand SVG logo supplied by the desktop host for an Agent, Provider, or Model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotBrandIcon {
+    pub svg_markup: Arc<str>,
+    pub uses_current_color: bool,
+}
+
+/// Starred runtime model triple synced with the desktop workbench composer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotFavoriteRuntimeModel {
+    pub agent_id: AgentId,
+    pub auth_source: RuntimeAuthSource,
+    pub model_key: String,
+}
+
 /// Active Bot creation progress snapshot shown while the backend initializes
 /// a newly adopted Bot's workspace and home session.
 #[derive(Debug, Clone, PartialEq)]
@@ -350,6 +366,10 @@ pub struct BotSpaceSnapshot {
     pub default_new_bot_runtime: Option<SessionRuntimeSelection>,
     pub active_bot_runtime: Option<SessionRuntimeSelection>,
     pub active_bot_runtime_state: Option<AgentSessionRuntimeSelectionState>,
+    pub runtime_agent_icons: HashMap<AgentId, BotBrandIcon>,
+    pub runtime_model_icons: HashMap<String, BotBrandIcon>,
+    pub runtime_source_icons: HashMap<String, BotBrandIcon>,
+    pub favorite_runtime_models: Vec<BotFavoriteRuntimeModel>,
 }
 
 /// Commands emitted from NSH Bot roots to the GPUI host (`VibexWorkbench`).
@@ -384,6 +404,12 @@ pub enum BotSpaceCommand {
     },
     OpenWorkerSession(VibexSessionId),
     RefreshRuntimeCatalog,
+    ToggleRuntimeModelFavorite {
+        agent_id: AgentId,
+        auth_source: RuntimeAuthSource,
+        model_key: String,
+    },
+    OpenAgentAuthManagement(AgentId),
 
     SendDirectMessage {
         bot_id: BotId,

@@ -18,18 +18,19 @@ use gpui::{
 use gpui_component::ActiveTheme as _;
 use vibex_bot::redact_secrets;
 use vibex_bot_ui::{
-    BotDocEditorSnapshot, BotDocTarget, BotFilePreviewSnapshot, BotIdleCandidate, BotMainRoot,
-    BotProjectChoice, BotRoomStreamingReply, BotRoutinePreset, BotSidebarGroup, BotSidebarRoot,
-    BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette,
-    BotSpaceViewTarget, BotWorkspaceFileItem, ThemeRgba,
+    BotBrandIcon, BotDocEditorSnapshot, BotDocTarget, BotFavoriteRuntimeModel,
+    BotFilePreviewSnapshot, BotIdleCandidate, BotMainRoot, BotProjectChoice, BotRoomStreamingReply,
+    BotRoutinePreset, BotSidebarGroup, BotSidebarRoot, BotSpaceBridge, BotSpaceCommand,
+    BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
+    BotWorkspaceFileItem, ThemeRgba,
 };
 use vibex_core::{
-    AgentSessionRuntimeSelectionState, BotAvatar, BotAvatarKind, BotExecutionPolicy,
+    AgentId, AgentSessionRuntimeSelectionState, BotAvatar, BotAvatarKind, BotExecutionPolicy,
     BotExpressionState, BotId, BotMemoryScope, BotRecord, BotStatusSnapshot, CreateBotRequest,
-    CreateBotRoomRequest, CreateBotRoutineRequest, ProjectId, RuntimeOptionAvailability,
-    SaveBotMemoryRequest, ScheduledTaskBotRoutineMode, ScheduledTaskPrecheckKind,
-    SendBotMessageRequest, SessionRuntimeSelection, TimelinePayload, UpdateBotRequest,
-    UpdateBotRoomRequest,
+    CreateBotRoomRequest, CreateBotRoutineRequest, ProjectId, RuntimeAuthSourceKind,
+    RuntimeOptionAvailability, SaveBotMemoryRequest, ScheduledTaskBotRoutineMode,
+    ScheduledTaskPrecheckKind, SendBotMessageRequest, SessionRuntimeSelection, TimelinePayload,
+    UpdateBotRequest, UpdateBotRoomRequest,
 };
 
 use super::bot_wiring::BotSpaceTarget;
@@ -456,6 +457,26 @@ impl VibexWorkbench {
             active_bot.and_then(|bot| self.resolve_active_bot_runtime(&bot.id));
         let active_bot_runtime_state =
             active_bot.and_then(|bot| self.active_bot_runtime_state_for(bot));
+        let (runtime_agent_icons, runtime_model_icons, runtime_source_icons) = self
+            .collect_bot_runtime_brand_icons(
+                runtime_catalog.as_ref(),
+                active_bot_runtime.as_ref(),
+                default_new_bot_runtime.as_ref(),
+            );
+        let favorite_runtime_models = self
+            .ui_state
+            .composer
+            .favorite_runtime_models
+            .iter()
+            .filter_map(|fav| {
+                let auth_source = fav.auth_source.clone()?;
+                Some(BotFavoriteRuntimeModel {
+                    agent_id: fav.agent_id.clone(),
+                    auth_source,
+                    model_key: fav.model_key.clone(),
+                })
+            })
+            .collect();
 
         let mut statuses = self.bot_shell.statuses.clone();
         for status in &mut statuses {
@@ -523,7 +544,117 @@ impl VibexWorkbench {
             default_new_bot_runtime,
             active_bot_runtime,
             active_bot_runtime_state,
+            runtime_agent_icons,
+            runtime_model_icons,
+            runtime_source_icons,
+            favorite_runtime_models,
         }
+    }
+
+    fn collect_bot_runtime_brand_icons(
+        &self,
+        catalog: Option<&vibex_core::SessionRuntimeOptionCatalog>,
+        active_runtime: Option<&SessionRuntimeSelection>,
+        default_runtime: Option<&SessionRuntimeSelection>,
+    ) -> (
+        HashMap<AgentId, BotBrandIcon>,
+        HashMap<String, BotBrandIcon>,
+        HashMap<String, BotBrandIcon>,
+    ) {
+        let mut agent_icons = HashMap::new();
+        let mut model_icons = HashMap::new();
+        let mut source_icons = HashMap::new();
+
+        let to_brand_icon = |asset: crate::assets::AgentBrandAsset| -> Option<BotBrandIcon> {
+            let svg_markup = crate::assets::load_brand_svg_markup(asset.path)?;
+            Some(BotBrandIcon {
+                svg_markup,
+                uses_current_color: asset.uses_current_color,
+            })
+        };
+
+        let register_agent = |agent_icons: &mut HashMap<AgentId, BotBrandIcon>,
+                              agent_id: &AgentId| {
+            if agent_icons.contains_key(agent_id) {
+                return;
+            }
+            if let Some(asset) = crate::assets::agent_brand_asset(agent_id.as_str())
+                && let Some(icon) = to_brand_icon(asset)
+            {
+                agent_icons.insert(agent_id.clone(), icon);
+            }
+        };
+
+        let register_model = |model_icons: &mut HashMap<String, BotBrandIcon>, model_id: &str| {
+            if model_icons.contains_key(model_id) {
+                return;
+            }
+            if let Some(asset) = crate::assets::model_brand_asset(model_id)
+                && let Some(icon) = to_brand_icon(asset)
+            {
+                model_icons.insert(model_id.to_string(), icon);
+            }
+        };
+
+        for sel in [active_runtime, default_runtime].into_iter().flatten() {
+            register_agent(&mut agent_icons, &sel.agent_id);
+            if let Some(model_id) = sel.model_id() {
+                register_model(&mut model_icons, model_id);
+            }
+        }
+
+        if let Some(catalog) = catalog {
+            for agent in &catalog.agents {
+                register_agent(&mut agent_icons, &agent.agent_id);
+            }
+            for opt in &catalog.options {
+                register_agent(&mut agent_icons, &opt.selection.agent_id);
+                if let Some(model_id) = opt.selection.model_id() {
+                    register_model(&mut model_icons, model_id);
+                }
+            }
+            for src in &catalog.auth_sources {
+                register_agent(&mut agent_icons, &src.agent_id);
+                let key = format!("{}:{}", src.agent_id.as_str(), src.source.id());
+                if source_icons.contains_key(&key) {
+                    continue;
+                }
+                match src.kind {
+                    RuntimeAuthSourceKind::AgentAccount => {
+                        if let Some(icon) = agent_icons.get(&src.agent_id) {
+                            source_icons.insert(key, icon.clone());
+                        }
+                    }
+                    RuntimeAuthSourceKind::ProviderProfile => {
+                        let profile = self
+                            .runtime_provider_profiles
+                            .iter()
+                            .find(|p| p.id.as_str() == src.source.id());
+                        let default_model = profile.and_then(|p| {
+                            p.default_model
+                                .as_deref()
+                                .or_else(|| p.configured_models.first().map(|m| m.id.as_str()))
+                        });
+                        let candidates = [
+                            Some(src.label.as_str()),
+                            profile.map(|p| p.display_name.as_str()),
+                            default_model,
+                        ];
+                        if let Some(icon) = candidates
+                            .into_iter()
+                            .flatten()
+                            .find_map(crate::assets::model_brand_asset)
+                            .and_then(to_brand_icon)
+                        {
+                            source_icons.insert(key, icon);
+                        }
+                    }
+                    RuntimeAuthSourceKind::ModelRoute => {}
+                }
+            }
+        }
+
+        (agent_icons, model_icons, source_icons)
     }
 
     fn handle_bot_nsh_command(&mut self, cmd: BotSpaceCommand, cx: &mut Context<Self>) {
@@ -605,6 +736,16 @@ impl VibexWorkbench {
             }
             BotSpaceCommand::RefreshRuntimeCatalog => {
                 self.load_agent_runtime_catalog(cx);
+            }
+            BotSpaceCommand::ToggleRuntimeModelFavorite {
+                agent_id,
+                auth_source,
+                model_key,
+            } => {
+                self.toggle_runtime_model_favorite(&agent_id, &auth_source, &model_key, cx);
+            }
+            BotSpaceCommand::OpenAgentAuthManagement(agent_id) => {
+                self.open_agent_auth_management(agent_id, cx);
             }
             BotSpaceCommand::SendDirectMessage {
                 bot_id,

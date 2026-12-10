@@ -1,7 +1,8 @@
 use std::{
     borrow::Cow,
+    collections::HashMap,
     future::Future,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use gpui::{
@@ -2387,7 +2388,26 @@ fn model_brand_prefix(model: &str) -> Option<BrandAsset> {
         .map(|(_, asset)| *asset)
 }
 
-fn model_brand_asset(model: &str) -> Option<BrandAsset> {
+pub(crate) fn load_brand_svg_markup(path: &str) -> Option<Arc<str>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<str>>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(path)
+    {
+        return cached.clone();
+    }
+    let loaded = VibexAssets.load(path).ok().flatten().and_then(|bytes| {
+        std::str::from_utf8(bytes.as_ref())
+            .ok()
+            .map(Arc::<str>::from)
+    });
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(path.to_string(), loaded.clone());
+    }
+    loaded
+}
+
+pub(crate) fn model_brand_asset(model: &str) -> Option<BrandAsset> {
     let normalized = model.trim().to_ascii_lowercase();
     let normalized = normalized.strip_prefix('~').unwrap_or(&normalized);
     if normalized.is_empty() {

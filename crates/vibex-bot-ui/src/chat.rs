@@ -26,11 +26,32 @@ use crate::{
     controls::{badge_pill, format_time_hm, gradient_button, icon_btn, pill_button},
     icons,
     runtime_picker::{
-        BotRuntimePickerSignals, render_composer_runtime_popover, resolve_effective_selection,
-        runtime_status_badge, summarize_runtime,
+        BotRuntimePickerSignals, render_brand_icon, render_composer_runtime_popover,
+        resolve_effective_selection, runtime_status_badge, summarize_runtime,
     },
     theme::{SpaceTheme, avatar_color_label, bot_palette, contrast_fg, species_label, with_alpha},
 };
+
+/// User override for Bot chat composer density (mirrors desktop session Slim/Full modes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum BotComposerDensityPref {
+    #[default]
+    Auto,
+    ForceSlim,
+    ForceFull,
+}
+
+/// Evaluates whether the Bot chat composer should render in single-row Slim pill
+/// mode (`true`) or expanded multi-line Full card mode (`false`).
+fn bot_composer_is_slim(text: &str, has_quote: bool, pref: BotComposerDensityPref) -> bool {
+    match pref {
+        BotComposerDensityPref::ForceFull => false,
+        BotComposerDensityPref::ForceSlim => true,
+        BotComposerDensityPref::Auto => {
+            !has_quote && !text.contains('\n') && text.chars().count() <= 48
+        }
+    }
+}
 
 fn make_quote_excerpt(raw: &str) -> String {
     let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1096,6 +1117,7 @@ pub fn render_direct_chat_stage(
     let scroll_ref = element_ref();
     let auto_scroll = bind_chat_autoscroll(scroll_ref);
     let pending_outgoing = signal(PendingOutgoingState::default());
+    let density_pref = signal(BotComposerDensityPref::Auto);
 
     // Reconcile optimistic user messages, awaiting-reply indicator, and celebrate
     // newly completed assistant replies with a brief joyful avatar hop.
@@ -1193,6 +1215,9 @@ pub fn render_direct_chat_stage(
             reply_quote.set(None);
             quick_menu_open.set(false);
             runtime_menu_open.set(false);
+            if density_pref.get_untracked() == BotComposerDensityPref::ForceSlim {
+                density_pref.set(BotComposerDensityPref::Auto);
+            }
         })
     };
 
@@ -2439,6 +2464,8 @@ pub fn render_direct_chat_stage(
             if rt_open {
                 let b_set_rt = bridge.clone();
                 let bid_set_rt = bot.id.clone();
+                let b_fav_rt = bridge.clone();
+                let b_cfg_rt = bridge.clone();
                 let b_ref_rt = bridge.clone();
                 let scope_key = format!("chat:{}", bot.id.as_str());
 
@@ -2448,23 +2475,23 @@ pub fn render_direct_chat_stage(
                         .max_w(px(760.0))
                         .mb(px(8.0))
                         .flex_row()
-                        .justify_start()
+                        .justify_end()
                         .child(
                             view()
-                                .w_full()
-                                .max_w(px(580.0))
-                                .rounded(px(16.0))
+                                .rounded(px(12.0))
                                 .bg(theme.surface_elevated)
                                 .border_1()
-                                .border_color(theme.border_subtle)
+                                .border_color(theme.border)
                                 .shadow_lg()
                                 .overflow_hidden()
                                 .child(render_composer_runtime_popover(
                                     snap.runtime_catalog.as_ref(),
                                     effective_runtime.as_ref(),
+                                    &snap.runtime_agent_icons,
+                                    &snap.runtime_model_icons,
+                                    &snap.runtime_source_icons,
+                                    &snap.favorite_runtime_models,
                                     &scope_key,
-                                    pal.accent,
-                                    pal.soft_tint,
                                     locale,
                                     theme,
                                     runtime_picker,
@@ -2473,6 +2500,20 @@ pub fn render_direct_chat_stage(
                                             bot_id: bid_set_rt.clone(),
                                             selection,
                                         });
+                                    },
+                                    move |agent_id, auth_source, model_key| {
+                                        b_fav_rt.send(
+                                            BotSpaceCommand::ToggleRuntimeModelFavorite {
+                                                agent_id,
+                                                auth_source,
+                                                model_key,
+                                            },
+                                        );
+                                    },
+                                    move |agent_id| {
+                                        b_cfg_rt.send(BotSpaceCommand::OpenAgentAuthManagement(
+                                            agent_id,
+                                        ));
                                     },
                                     move || {
                                         b_ref_rt.send(BotSpaceCommand::RefreshRuntimeCatalog);
@@ -2570,17 +2611,27 @@ pub fn render_direct_chat_stage(
     };
 
     let is_sending_memo = computed(move || snapshot.with(|s| s.is_sending));
+    let is_slim_memo = computed(move || {
+        let pref = density_pref.get();
+        let has_quote = reply_quote.with(|q| q.is_some());
+        composer_text.with(|t| bot_composer_is_slim(t, has_quote, pref))
+    });
     let dispatch_sub = dispatch_direct_send.clone();
-    let dispatch_btn = dispatch_direct_send;
+    let dispatch_btn_top = dispatch_direct_send.clone();
+    let dispatch_btn_bottom = dispatch_direct_send;
 
-    let runtime_toolbar_left = {
+    let build_runtime_chip = {
         let bot_id = bot_id.clone();
-        dynamic(move || {
-            let style = composer_style_memo.get();
+        move |style: &DirectComposerStyleMemo, compact_max_w: f32| {
             let theme = style.theme;
-            let menu_open = quick_menu_open.get();
             let rt_open = runtime_menu_open.get();
-            let (runtime_summary, runtime_status) = snapshot.with(|snap| {
+            let rest_bg = with_alpha(theme.surface_elevated, 0.0);
+            let hover_bg = with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.05 });
+            let active_bg = with_alpha(theme.fg, if theme.dark { 0.11 } else { 0.06 });
+            let mono_color = with_alpha(theme.fg, 0.88);
+            let semantic_blue = hsla(217.0, 0.88, if theme.dark { 0.64 } else { 0.50 }, 1.0);
+
+            let (runtime_summary, runtime_icon, runtime_status) = snapshot.with(|snap| {
                 let bot_default = snap
                     .statuses
                     .iter()
@@ -2595,6 +2646,17 @@ pub fn render_direct_chat_stage(
                     effective.as_ref(),
                     snap.locale,
                 );
+                let icon = summary
+                    .model_id
+                    .as_deref()
+                    .and_then(|id| snap.runtime_model_icons.get(id))
+                    .or_else(|| {
+                        summary
+                            .agent_id
+                            .as_ref()
+                            .and_then(|aid| snap.runtime_agent_icons.get(aid))
+                    })
+                    .cloned();
                 let status = runtime_status_badge(
                     snap.active_bot_runtime_state.as_ref(),
                     snap.locale,
@@ -2602,223 +2664,363 @@ pub fn render_direct_chat_stage(
                     style.accent,
                     style.soft_tint,
                 );
-                (summary, status)
+                (summary, icon, status)
             });
 
-            let mut rt_chip =
-                button()
-                    .on_press(move || {
-                        let next = !runtime_menu_open.get();
-                        if next {
-                            quick_menu_open.set(false);
-                        }
-                        runtime_menu_open.set(next);
-                    })
-                    .flex_shrink(1.0)
-                    .min_w(px(0.0))
-                    .max_w(relative(1.0))
-                    .h(px(28.0))
-                    .px(px(8.0))
-                    .rounded(px(9.0))
-                    .bg(if rt_open {
-                        style.soft_tint
-                    } else {
-                        with_alpha(theme.surface_hover, 0.0)
-                    })
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .cursor_pointer()
-                    .transition_all()
-                    .duration(130.0)
-                    .hover(move |s| {
-                        s.bg(if rt_open {
-                            style.soft_tint
-                        } else {
-                            theme.surface_hover
-                        })
-                    })
-                    .active(|s| s.scale(0.98))
-                    .child(svg(icons::cpu()).size(px(13.0)).flex_shrink_0().text_color(
-                        if rt_open {
-                            style.accent
-                        } else {
-                            theme.fg_muted
-                        },
-                    ))
-                    .child(
-                        text(runtime_summary.provider_model_label)
-                            .flex_shrink(1.0)
-                            .min_w(px(0.0))
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if rt_open {
-                                style.accent
-                            } else {
-                                theme.fg_secondary
-                            })
-                            .truncate(),
-                    );
+            let mut rt_chip = button()
+                .on_press(move || {
+                    let next = !runtime_menu_open.get();
+                    if next {
+                        quick_menu_open.set(false);
+                    }
+                    runtime_menu_open.set(next);
+                })
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .max_w(px(compact_max_w))
+                .h(px(30.0))
+                .px(px(8.0))
+                .rounded(px(8.0))
+                .bg(if rt_open { active_bg } else { rest_bg })
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(if rt_open { active_bg } else { hover_bg }))
+                .child(render_brand_icon(
+                    runtime_icon.as_ref(),
+                    icons::sparkles(),
+                    15.5,
+                    semantic_blue,
+                    mono_color,
+                ))
+                .child(
+                    text(runtime_summary.provider_model_label)
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg)
+                        .truncate(),
+                );
 
             if let Some(effort) = runtime_summary.effort_label {
                 rt_chip = rt_chip.child(
-                    text(format!("· {effort}"))
+                    text(effort)
                         .flex_shrink_0()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if rt_open {
-                            style.accent
-                        } else {
-                            theme.fg_muted
-                        }),
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(theme.fg_muted),
                 );
             }
 
             rt_chip = rt_chip.child(
                 svg(icons::chevron_down())
-                    .size(px(11.0))
+                    .size(px(12.5))
                     .flex_shrink_0()
-                    .text_color(if rt_open {
-                        style.accent
-                    } else {
-                        theme.fg_muted
-                    }),
+                    .text_color(theme.fg_muted),
             );
 
-            let mut row = view()
-                .flex_1()
-                .min_w(px(0.0))
+            (rt_chip, runtime_status)
+        }
+    };
+
+    let build_runtime_chip_top = build_runtime_chip.clone();
+    let top_trailing_slot = dynamic(move || {
+        let is_slim = is_slim_memo.get();
+        let style = composer_style_memo.get();
+        let theme = style.theme;
+        let hover_bg = with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.05 });
+
+        if !is_slim {
+            return view()
+                .flex_shrink_0()
                 .flex_row()
                 .items_center()
-                .gap(px(4.0))
                 .child(icon_btn(
-                    if menu_open {
-                        icons::x_mark()
-                    } else {
-                        icons::plus()
-                    },
+                    icons::minimize(),
                     28.0,
-                    15.0,
-                    if menu_open {
-                        style.accent
-                    } else {
-                        theme.fg_secondary
-                    },
-                    theme.surface_hover,
-                    if menu_open {
-                        Some(style.soft_tint)
-                    } else {
-                        None
-                    },
+                    14.0,
+                    theme.fg_muted,
+                    hover_bg,
+                    None,
                     move || {
-                        let next = !quick_menu_open.get();
-                        if next {
-                            runtime_menu_open.set(false);
-                        }
-                        quick_menu_open.set(next);
+                        density_pref.set(BotComposerDensityPref::ForceSlim);
                     },
                 ))
-                .child(rt_chip);
+                .into_element();
+        }
 
-            if let Some((status_txt, status_bg, status_fg)) = runtime_status {
-                row = row.child(
-                    view()
-                        .flex_shrink_0()
-                        .child(badge_pill(status_txt, status_bg, status_fg)),
-                );
-            }
+        let menu_open = quick_menu_open.get();
+        let (rt_chip, runtime_status) = build_runtime_chip_top(&style, 280.0);
+        let dispatch = dispatch_btn_top.clone();
 
-            row.into_element()
-        })
-    };
+        let mut row = view()
+            .flex_shrink_0()
+            .h(px(32.0))
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .child(icon_btn(
+                if menu_open {
+                    icons::x_mark()
+                } else {
+                    icons::plus()
+                },
+                30.0,
+                15.0,
+                if menu_open {
+                    style.accent
+                } else {
+                    theme.fg_secondary
+                },
+                hover_bg,
+                if menu_open {
+                    Some(style.soft_tint)
+                } else {
+                    None
+                },
+                move || {
+                    let next = !quick_menu_open.get();
+                    if next {
+                        runtime_menu_open.set(false);
+                    }
+                    quick_menu_open.set(next);
+                },
+            ))
+            .child(icon_btn(
+                icons::maximize(),
+                30.0,
+                14.0,
+                theme.fg_muted,
+                hover_bg,
+                None,
+                move || {
+                    density_pref.set(BotComposerDensityPref::ForceFull);
+                },
+            ));
+
+        if let Some((status_txt, status_bg, status_fg)) = runtime_status {
+            row = row.child(
+                view()
+                    .flex_shrink_0()
+                    .child(badge_pill(status_txt, status_bg, status_fg)),
+            );
+        }
+
+        row.child(rt_chip)
+            .child(
+                button()
+                    .disabled(move || {
+                        composer_text.with(|t| t.trim().is_empty()) || is_sending_memo.get()
+                    })
+                    .on_press(move || {
+                        let raw = composer_text.get_untracked();
+                        dispatch(&raw, true);
+                    })
+                    .size(px(32.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg_linear_to_br()
+                    .gradient_from(style.grad_from)
+                    .gradient_to(style.grad_to)
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .transition_all()
+                    .duration(140.0)
+                    .ease_out()
+                    .hover(|s| s.scale(1.06))
+                    .active(|s| s.scale(0.92))
+                    .disabled_style(|s| s.opacity(0.32))
+                    .child(
+                        svg(icons::arrow_up())
+                            .size(px(15.5))
+                            .text_color(style.bubble_fg),
+                    ),
+            )
+            .into_element()
+    });
+
+    let bottom_toolbar_slot = dynamic(move || {
+        if is_slim_memo.get() {
+            return view().into_element();
+        }
+        let style = composer_style_memo.get();
+        let theme = style.theme;
+        let menu_open = quick_menu_open.get();
+        let hover_bg = with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.05 });
+        let (rt_chip, runtime_status) = build_runtime_chip(&style, 360.0);
+        let dispatch = dispatch_btn_bottom.clone();
+
+        let mut right_cluster = view()
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
+            .flex_row()
+            .items_center()
+            .gap(px(6.0));
+        if let Some((status_txt, status_bg, status_fg)) = runtime_status {
+            right_cluster = right_cluster.child(
+                view()
+                    .flex_shrink_0()
+                    .child(badge_pill(status_txt, status_bg, status_fg)),
+            );
+        }
+        right_cluster = right_cluster.child(rt_chip).child(
+            button()
+                .disabled(move || {
+                    composer_text.with(|t| t.trim().is_empty()) || is_sending_memo.get()
+                })
+                .on_press(move || {
+                    let raw = composer_text.get_untracked();
+                    dispatch(&raw, true);
+                })
+                .size(px(32.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg_linear_to_br()
+                .gradient_from(style.grad_from)
+                .gradient_to(style.grad_to)
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .transition_all()
+                .duration(140.0)
+                .ease_out()
+                .hover(|s| s.scale(1.06))
+                .active(|s| s.scale(0.92))
+                .disabled_style(|s| s.opacity(0.32))
+                .child(
+                    svg(icons::arrow_up())
+                        .size(px(15.5))
+                        .text_color(style.bubble_fg),
+                ),
+        );
+
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(icon_btn(
+                if menu_open {
+                    icons::x_mark()
+                } else {
+                    icons::plus()
+                },
+                30.0,
+                15.0,
+                if menu_open {
+                    style.accent
+                } else {
+                    theme.fg_secondary
+                },
+                hover_bg,
+                if menu_open {
+                    Some(style.soft_tint)
+                } else {
+                    None
+                },
+                move || {
+                    let next = !quick_menu_open.get();
+                    if next {
+                        runtime_menu_open.set(false);
+                    }
+                    quick_menu_open.set(next);
+                },
+            ))
+            .child(right_cluster)
+            .into_element()
+    });
 
     let composer_pill = view()
         .w_full()
         .min_w(px(0.0))
         .max_w(px(760.0))
-        .px(px(12.0))
-        .pt(px(10.0))
-        .pb(px(8.0))
-        .rounded(px(22.0))
+        .px(move || {
+            if is_slim_memo.get() {
+                px(10.0)
+            } else {
+                px(14.0)
+            }
+        })
+        .pt(move || {
+            if is_slim_memo.get() {
+                px(7.0)
+            } else {
+                px(11.0)
+            }
+        })
+        .pb(move || if is_slim_memo.get() { px(7.0) } else { px(9.0) })
+        .rounded(move || {
+            if is_slim_memo.get() {
+                px(24.0)
+            } else {
+                px(20.0)
+            }
+        })
         .bg(move || theme_memo.get().surface_elevated)
         .border_1()
         .border_color(move || theme_memo.get().border_subtle)
         .shadow_md()
         .flex_col()
-        .gap(px(6.0))
-        .child(
-            input()
-                .w_full()
-                .min_w(px(0.0))
-                .min_h(px(34.0))
-                .max_h(px(140.0))
-                .py(px(3.0))
-                .px(px(4.0))
-                .multiline(true)
-                .submit_behavior(SubmitBehavior::Submit)
-                .value(move || composer_text.get())
-                .placeholder(move || {
-                    let st = composer_style_memo.get();
-                    st.locale.tr_fmt(
-                        "Message {name}…",
-                        "给 {name} 发消息…",
-                        "傳訊息給 {name}…",
-                        &[("name", st.bot_name)],
-                    )
-                })
-                .placeholder_color(move || theme_memo.get().fg_muted)
-                .caret_color(move || composer_style_memo.get().accent)
-                .text_size(px(13.5))
-                .text_color(move || theme_memo.get().fg)
-                .on_change(move |v: &str| composer_text.set(v.to_string()))
-                .on_submit(move |v: &str| {
-                    if !is_sending_memo.get_untracked() {
-                        dispatch_sub(v, true);
-                    }
-                }),
-        )
+        .gap(move || if is_slim_memo.get() { px(0.0) } else { px(8.0) })
         .child(
             view()
                 .w_full()
                 .min_w(px(0.0))
                 .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(runtime_toolbar_left)
-                .child(dynamic(move || {
-                    let style = composer_style_memo.get();
-                    let dispatch = dispatch_btn.clone();
-                    button()
-                        .disabled(move || {
-                            composer_text.with(|t| t.trim().is_empty()) || is_sending_memo.get()
+                .items_start()
+                .gap(px(6.0))
+                // Permanently mounted at tree position [0, 0] across Slim <-> Full transitions.
+                .child(
+                    input()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(move || {
+                            if is_slim_memo.get() {
+                                px(32.0)
+                            } else {
+                                px(72.0)
+                            }
                         })
-                        .on_press(move || {
-                            let raw = composer_text.get_untracked();
-                            dispatch(&raw, true);
+                        .max_h(move || {
+                            if is_slim_memo.get() {
+                                px(34.0)
+                            } else {
+                                px(220.0)
+                            }
                         })
-                        .size(px(32.0))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .bg_linear_to_br()
-                        .gradient_from(style.grad_from)
-                        .gradient_to(style.grad_to)
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .transition_all()
-                        .duration(140.0)
-                        .ease_out()
-                        .hover(|s| s.scale(1.06))
-                        .active(|s| s.scale(0.92))
-                        .disabled_style(|s| s.opacity(0.32))
-                        .child(
-                            svg(icons::arrow_up())
-                                .size(px(15.5))
-                                .text_color(style.bubble_fg),
-                        )
-                })),
-        );
+                        .py(move || if is_slim_memo.get() { px(6.0) } else { px(3.0) })
+                        .px(px(6.0))
+                        .multiline(true)
+                        .submit_behavior(SubmitBehavior::Submit)
+                        .value(move || composer_text.get())
+                        .placeholder(move || {
+                            let st = composer_style_memo.get();
+                            st.locale.tr_fmt(
+                                "Message {name}…",
+                                "给 {name} 发消息…",
+                                "傳訊息給 {name}…",
+                                &[("name", st.bot_name)],
+                            )
+                        })
+                        .placeholder_color(move || theme_memo.get().fg_muted)
+                        .caret_color(move || composer_style_memo.get().accent)
+                        .text_size(px(13.5))
+                        .text_color(move || theme_memo.get().fg)
+                        .on_change(move |v: &str| composer_text.set(v.to_string()))
+                        .on_submit(move |v: &str| {
+                            if !is_sending_memo.get_untracked() {
+                                dispatch_sub(v, true);
+                            }
+                        }),
+                )
+                .child(top_trailing_slot),
+        )
+        .child(bottom_toolbar_slot);
 
     let composer = view()
         .w_full()
@@ -2890,6 +3092,7 @@ pub fn render_room_chat_stage(
     let scroll_ref = element_ref();
     let auto_scroll = bind_chat_autoscroll(scroll_ref);
     let pending_outgoing = signal(PendingOutgoingState::default());
+    let density_pref = signal(BotComposerDensityPref::Auto);
 
     // Reconcile optimistic user messages and awaiting-reply indicator as snapshots arrive.
     {
@@ -2974,6 +3177,9 @@ pub fn render_room_chat_stage(
             });
             composer_text.set(String::new());
             reply_quote.set(None);
+            if density_pref.get_untracked() == BotComposerDensityPref::ForceSlim {
+                density_pref.set(BotComposerDensityPref::Auto);
+            }
         })
     };
 
@@ -3000,7 +3206,7 @@ pub fn render_room_chat_stage(
                     .filter_map(|id| status_by_id.get(id))
                     .take(3)
                     .map(|s| {
-                        let expr = if streaming_bot_ids.iter().any(|bid| *bid == &s.bot.id) {
+                        let expr = if streaming_bot_ids.contains(&&s.bot.id) {
                             BotExpressionState::Working
                         } else {
                             s.expression
@@ -3519,87 +3725,223 @@ pub fn render_room_chat_stage(
 
     let locale_memo = computed(move || snapshot.with(|s| s.locale));
     let is_sending_memo = computed(move || snapshot.with(|s| s.is_sending));
+    let is_slim_memo = computed(move || {
+        let pref = density_pref.get();
+        let has_quote = reply_quote.with(|q| q.is_some());
+        composer_text.with(|text| bot_composer_is_slim(text, has_quote, pref))
+    });
     let dispatch_sub = dispatch_room_send.clone();
-    let dispatch_btn = dispatch_room_send;
+    let dispatch_btn_top = dispatch_room_send.clone();
+    let dispatch_btn_bottom = dispatch_room_send;
+
+    let top_trailing_slot = dynamic(move || {
+        let is_slim = is_slim_memo.get();
+        let theme = theme_memo.get();
+        let hover_bg = with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.05 });
+
+        if !is_slim {
+            return view()
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .child(icon_btn(
+                    icons::minimize(),
+                    28.0,
+                    14.0,
+                    theme.fg_muted,
+                    hover_bg,
+                    None,
+                    move || {
+                        density_pref.set(BotComposerDensityPref::ForceSlim);
+                    },
+                ))
+                .into_element();
+        }
+
+        let dispatch = dispatch_btn_top.clone();
+        view()
+            .flex_shrink_0()
+            .h(px(32.0))
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .child(icon_btn(
+                icons::maximize(),
+                30.0,
+                14.0,
+                theme.fg_muted,
+                hover_bg,
+                None,
+                move || {
+                    density_pref.set(BotComposerDensityPref::ForceFull);
+                },
+            ))
+            .child(
+                button()
+                    .disabled(move || {
+                        composer_text.with(|t| t.trim().is_empty()) || is_sending_memo.get()
+                    })
+                    .on_press(move || {
+                        let raw = composer_text.get_untracked();
+                        dispatch(&raw);
+                    })
+                    .size(px(32.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg_linear_to_br()
+                    .gradient_from(theme.primary)
+                    .gradient_to(theme.primary_hover)
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .transition_all()
+                    .duration(140.0)
+                    .ease_out()
+                    .hover(|s| s.scale(1.06))
+                    .active(|s| s.scale(0.92))
+                    .disabled_style(|s| s.opacity(0.32))
+                    .child(
+                        svg(icons::arrow_up())
+                            .size(px(15.5))
+                            .text_color(theme.primary_fg),
+                    ),
+            )
+            .into_element()
+    });
+
+    let bottom_toolbar_slot = dynamic(move || {
+        if is_slim_memo.get() {
+            return view().into_element();
+        }
+        let theme = theme_memo.get();
+        let dispatch = dispatch_btn_bottom.clone();
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(
+                button()
+                    .disabled(move || {
+                        composer_text.with(|t| t.trim().is_empty()) || is_sending_memo.get()
+                    })
+                    .on_press(move || {
+                        let raw = composer_text.get_untracked();
+                        dispatch(&raw);
+                    })
+                    .size(px(32.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg_linear_to_br()
+                    .gradient_from(theme.primary)
+                    .gradient_to(theme.primary_hover)
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .transition_all()
+                    .duration(140.0)
+                    .ease_out()
+                    .hover(|s| s.scale(1.06))
+                    .active(|s| s.scale(0.92))
+                    .disabled_style(|s| s.opacity(0.32))
+                    .child(
+                        svg(icons::arrow_up())
+                            .size(px(15.5))
+                            .text_color(theme.primary_fg),
+                    ),
+            )
+            .into_element()
+    });
 
     let composer_pill = view()
         .w_full()
         .min_w(px(0.0))
         .max_w(px(760.0))
-        .px(px(12.0))
-        .py(px(7.0))
-        .rounded(px(26.0))
+        .px(move || {
+            if is_slim_memo.get() {
+                px(10.0)
+            } else {
+                px(14.0)
+            }
+        })
+        .pt(move || {
+            if is_slim_memo.get() {
+                px(7.0)
+            } else {
+                px(11.0)
+            }
+        })
+        .pb(move || if is_slim_memo.get() { px(7.0) } else { px(9.0) })
+        .rounded(move || {
+            if is_slim_memo.get() {
+                px(24.0)
+            } else {
+                px(20.0)
+            }
+        })
         .bg(move || theme_memo.get().surface_elevated)
         .border_1()
         .border_color(move || theme_memo.get().border_subtle)
         .shadow_md()
-        .flex_row()
-        .items_end()
-        .gap(px(8.0))
+        .flex_col()
+        .gap(move || if is_slim_memo.get() { px(0.0) } else { px(8.0) })
         .child(
-            input()
-                .flex_1()
+            view()
+                .w_full()
                 .min_w(px(0.0))
-                .min_h(px(34.0))
-                .max_h(px(140.0))
-                .py(px(6.0))
-                .px(px(4.0))
-                .multiline(true)
-                .submit_behavior(SubmitBehavior::Submit)
-                .value(move || composer_text.get())
-                .placeholder(move || {
-                    locale_memo
-                        .get()
-                        .tr(
-                            "Message group (use @Bot or @everyone)…",
-                            "在群聊中发消息（支持 @Bot 或 @everyone）…",
-                            "在群聊中傳訊息（支援 @Bot 或 @everyone）…",
-                        )
-                        .to_string()
-                })
-                .placeholder_color(move || theme_memo.get().fg_muted)
-                .caret_color(move || theme_memo.get().primary)
-                .text_size(px(13.5))
-                .text_color(move || theme_memo.get().fg)
-                .on_change(move |v: &str| composer_text.set(v.to_string()))
-                .on_submit(move |v: &str| {
-                    if !is_sending_memo.get_untracked() {
-                        dispatch_sub(v);
-                    }
-                }),
-        )
-        .child(dynamic(move || {
-            let theme = theme_memo.get();
-            let dispatch = dispatch_btn.clone();
-            button()
-                .disabled(move || {
-                    composer_text.with(|t| t.trim().is_empty()) || is_sending_memo.get()
-                })
-                .on_press(move || {
-                    let raw = composer_text.get_untracked();
-                    dispatch(&raw);
-                })
-                .size(px(34.0))
-                .flex_shrink_0()
-                .rounded_full()
-                .bg_linear_to_br()
-                .gradient_from(theme.primary)
-                .gradient_to(theme.primary_hover)
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .transition_all()
-                .duration(140.0)
-                .ease_out()
-                .hover(|s| s.scale(1.06))
-                .active(|s| s.scale(0.92))
-                .disabled_style(|s| s.opacity(0.32))
+                .flex_row()
+                .items_start()
+                .gap(px(6.0))
+                // Permanently mounted at tree position [0, 0] across Slim <-> Full transitions.
                 .child(
-                    svg(icons::arrow_up())
-                        .size(px(16.0))
-                        .text_color(theme.primary_fg),
+                    input()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(move || {
+                            if is_slim_memo.get() {
+                                px(32.0)
+                            } else {
+                                px(72.0)
+                            }
+                        })
+                        .max_h(move || {
+                            if is_slim_memo.get() {
+                                px(34.0)
+                            } else {
+                                px(220.0)
+                            }
+                        })
+                        .py(move || if is_slim_memo.get() { px(6.0) } else { px(3.0) })
+                        .px(px(6.0))
+                        .multiline(true)
+                        .submit_behavior(SubmitBehavior::Submit)
+                        .value(move || composer_text.get())
+                        .placeholder(move || {
+                            locale_memo
+                                .get()
+                                .tr(
+                                    "Message group (use @Bot or @everyone)…",
+                                    "在群聊中发消息（支持 @Bot 或 @everyone）…",
+                                    "在群聊中傳訊息（支援 @Bot 或 @everyone）…",
+                                )
+                                .to_string()
+                        })
+                        .placeholder_color(move || theme_memo.get().fg_muted)
+                        .caret_color(move || theme_memo.get().primary)
+                        .text_size(px(13.5))
+                        .text_color(move || theme_memo.get().fg)
+                        .on_change(move |v: &str| composer_text.set(v.to_string()))
+                        .on_submit(move |v: &str| {
+                            if !is_sending_memo.get_untracked() {
+                                dispatch_sub(v);
+                            }
+                        }),
                 )
-        }));
+                .child(top_trailing_slot),
+        )
+        .child(bottom_toolbar_slot);
 
     let composer = view()
         .w_full()
@@ -4510,8 +4852,8 @@ mod tests {
     };
 
     use super::{
-        DirectEntryKind, DirectRenderEntry, collect_direct_chat_entries, compose_with_quote,
-        make_quote_excerpt,
+        BotComposerDensityPref, DirectEntryKind, DirectRenderEntry, bot_composer_is_slim,
+        collect_direct_chat_entries, compose_with_quote, make_quote_excerpt,
     };
 
     fn make_item(seq: i64, ts_ms: i64, payload: TimelinePayload) -> TimelineItem {
@@ -5606,5 +5948,54 @@ mod tests {
             derive_direct_avatar_behavior(&status, &[], true, true, true, true, true, true),
             (AvatarMotionState::Paused, AvatarMood::Neutral, None)
         );
+    }
+
+    #[test]
+    fn bot_composer_is_slim_switches_between_slim_and_full_modes() {
+        // Auto mode stays Slim for empty or short single-line input without reply quote.
+        assert!(bot_composer_is_slim(
+            "",
+            false,
+            BotComposerDensityPref::Auto
+        ));
+        assert!(bot_composer_is_slim(
+            "hello world",
+            false,
+            BotComposerDensityPref::Auto
+        ));
+        assert!(bot_composer_is_slim(
+            &"a".repeat(48),
+            false,
+            BotComposerDensityPref::Auto
+        ));
+
+        // Auto mode expands to Full on multiline, > 48 chars, or active reply quote.
+        assert!(!bot_composer_is_slim(
+            "line 1\nline 2",
+            false,
+            BotComposerDensityPref::Auto
+        ));
+        assert!(!bot_composer_is_slim(
+            &"a".repeat(49),
+            false,
+            BotComposerDensityPref::Auto
+        ));
+        assert!(!bot_composer_is_slim(
+            "short",
+            true,
+            BotComposerDensityPref::Auto
+        ));
+
+        // Explicit user overrides always win.
+        assert!(!bot_composer_is_slim(
+            "",
+            false,
+            BotComposerDensityPref::ForceFull
+        ));
+        assert!(bot_composer_is_slim(
+            "line 1\nline 2\nline 3",
+            true,
+            BotComposerDensityPref::ForceSlim
+        ));
     }
 }

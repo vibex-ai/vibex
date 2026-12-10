@@ -24,10 +24,10 @@ use nsh_core::prelude::*;
 use vibex_core::BotId;
 
 pub use crate::bridge::{
-    BotCreatingSnapshot, BotDocEditorSnapshot, BotDocTarget, BotFilePreviewSnapshot,
-    BotIdleCandidate, BotProjectChoice, BotRoomStreamingReply, BotRoutinePreset, BotSidebarGroup,
-    BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette,
-    BotSpaceViewTarget, BotWorkspaceFileItem, ThemeRgba,
+    BotBrandIcon, BotCreatingSnapshot, BotDocEditorSnapshot, BotDocTarget, BotFavoriteRuntimeModel,
+    BotFilePreviewSnapshot, BotIdleCandidate, BotProjectChoice, BotRoomStreamingReply,
+    BotRoutinePreset, BotSidebarGroup, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale,
+    BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget, BotWorkspaceFileItem, ThemeRgba,
 };
 
 use crate::{
