@@ -4578,6 +4578,94 @@ fn the_drawer_filter_and_sort_sheet_narrows_sorts_and_resets_from_empty_state() 
     );
 }
 
+static LOCATE_REVEAL_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[component]
+fn LocateSessionShell() -> impl IntoElement {
+    let mut host = host_with(None, None);
+    host.sidebar.on_reveal_active = Rc::new(|| {
+        LOCATE_REVEAL_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    session::session(host)
+}
+
+#[component]
+fn NoActiveSessionLocateShell() -> impl IntoElement {
+    let host = host_with(None, None);
+    host.active.set(None);
+    session::session(host)
+}
+
+#[test]
+fn the_drawer_locate_button_sits_left_of_filter_and_reveals_the_active_session() {
+    LOCATE_REVEAL_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
+    let config = EngineConfig::new(Root::of::<LocateSessionShell>());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("role:button[Sessions]").unwrap();
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("id:sidebar-locate-session").unwrap();
+    app.wait_for("id:sidebar-session-filter").unwrap();
+
+    // Locate icon button sits immediately to the left of the filter icon button,
+    // aligned on the same Projects header row.
+    let locate_bounds = app
+        .screen()
+        .layout("id:sidebar-locate-session")
+        .unwrap()
+        .expect("locate button")
+        .bounds;
+    let filter_bounds = app
+        .screen()
+        .layout("id:sidebar-session-filter")
+        .unwrap()
+        .expect("filter button")
+        .bounds;
+    assert!(
+        locate_bounds.origin.x.0 + locate_bounds.size.width.0 <= filter_bounds.origin.x.0,
+        "locate button must sit to the left of filter button: locate={locate_bounds:?}, filter={filter_bounds:?}"
+    );
+    assert!(
+        (locate_bounds.origin.y.0 - filter_bounds.origin.y.0).abs() < 1.0,
+        "locate button must align vertically with filter button: locate={locate_bounds:?}, filter={filter_bounds:?}"
+    );
+    assert!(app.screen().enabled("id:sidebar-locate-session").unwrap());
+
+    // Typing a search that hides the active session and pressing locate clears
+    // the search and calls on_reveal_active.
+    app.type_text("text:Search sessions", "Fix the tests")
+        .unwrap();
+    app.wait_for_gone(
+        "id:sessions-page >> text:Good morning",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.press("id:sidebar-locate-session").unwrap();
+    app.wait_for("id:sessions-page >> text:Good morning")
+        .unwrap();
+    assert_eq!(
+        LOCATE_REVEAL_COUNT.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    // Locate current session is no longer duplicated in the Sidebar options menu.
+    app.press("role:button[Sidebar options]").unwrap();
+    app.wait_for("Select or reorder").unwrap();
+    assert!(!app.screen().shows("Locate current session"));
+
+    // Without an active session, the locate icon button is disabled.
+    let no_active = EngineConfig::new(Root::of::<NoActiveSessionLocateShell>());
+    let mut app_no_active = Headless::start(no_active).unwrap();
+    app_no_active.wait_for("role:button[Sessions]").unwrap();
+    app_no_active.press("role:button[Sessions]").unwrap();
+    app_no_active.wait_for("id:sidebar-locate-session").unwrap();
+    assert!(
+        !app_no_active
+            .screen()
+            .enabled("id:sidebar-locate-session")
+            .unwrap()
+    );
+}
+
 /// A turn that is still running, so its fold prints a live count.
 #[component]
 fn RunningTurnShell() -> impl IntoElement {

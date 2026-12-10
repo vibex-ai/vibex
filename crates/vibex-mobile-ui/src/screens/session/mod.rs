@@ -9493,7 +9493,6 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
         let new_folder = host.on_open_folder.clone();
         move |anchor, side| {
             dismiss_keyboard();
-            let reveal = tree.on_reveal_active.clone();
             let new_folder = new_folder.clone();
             menu.set(Some(
                 Menu::at(anchor)
@@ -9525,15 +9524,6 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         {
                             let collapse = tree.on_collapse_all.clone();
                             move || collapse()
-                        },
-                    ))
-                    .entry(MenuEntry::new(
-                        icon!("crosshair"),
-                        copy::text("Locate current session", "定位当前会话", "定位目前工作階段"),
-                        move || {
-                            query.set(String::new());
-                            locate.set(active.get_untracked());
-                            reveal();
                         },
                     ))
                     .entry(MenuEntry::new(
@@ -9806,6 +9796,38 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         .flex_row()
                         .items_center()
                         .gap(px(theme::SPACING_XS))
+                        .child({
+                            let reveal = host.sidebar.on_reveal_active.clone();
+                            button()
+                                .test_id("sidebar-locate-session")
+                                .accessibility_label(copy::text(
+                                    "Locate current session",
+                                    "定位当前会话",
+                                    "定位目前工作階段",
+                                ))
+                                .h(px(32.0))
+                                .min_w(px(32.0))
+                                .px(px(theme::SPACING_SM))
+                                .flex_shrink_0()
+                                .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                .items_center()
+                                .justify_center()
+                                .active(|style| style.bg(theme::row_pressed_bg()))
+                                .disabled(move || active.with(Option::is_none))
+                                .disabled_style(|style| style.opacity(0.4))
+                                .on_press(move || {
+                                    dismiss_keyboard();
+                                    query.set(String::new());
+                                    locate.set(active.get_untracked());
+                                    reveal();
+                                })
+                                .child(
+                                    svg(icon!("crosshair"))
+                                        .w(px(14.0))
+                                        .h(px(14.0))
+                                        .text_color(theme::text_secondary),
+                                )
+                        })
                         .child(
                             button()
                                 .test_id("sidebar-session-filter")
