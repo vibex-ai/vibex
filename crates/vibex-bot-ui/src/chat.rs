@@ -14,13 +14,16 @@ use nsh_base::{
     text_view::{MarkdownOptions, text_view},
 };
 use nsh_core::prelude::*;
+use vibex_bot::{BotRoomDraftAudience, BotRoomMember, preview_room_draft_audience};
 use vibex_core::{
     AgentMessagePhase, BOT_FIRST_LOOK_GREETING_POLICY_ID, BotAvatar, BotAvatarKind,
-    BotExpressionState, BotId, BotInboxMarkState, BotRoomMessage, BotRoomSenderKind,
-    BotSoulDriftResolution, BotStatusSnapshot, BotTimelineEventKind, BotTimelineEventPayload,
-    BotWorkerSummary, CommandStatus, ElicitationResolution, FileOperationKind, MessageProvenance,
-    PlanStepPayload, PlanStepStatus, ProjectId, TimelineItem, TimelinePayload, ToolCallStatus,
-    UiSurfaceId, UserMessagePayload, VIBEX_USE_REACTION_CORRELATION_PREFIX,
+    BotExpressionState, BotId, BotInboxMarkState, BotRoomMessage, BotRoomReplyMode,
+    BotRoomSenderKind, BotSoulDriftResolution, BotStatusSnapshot, BotTimelineEventKind,
+    BotTimelineEventPayload, BotWorkerSummary, CommandStatus, ElicitationResolution,
+    FileOperationKind, MessageProvenance, PlanStepPayload, PlanStepStatus, ProjectId, TimelineItem,
+    TimelinePayload, ToolCallStatus, UiSurfaceId, UserMessagePayload,
+    VIBEX_USE_REACTION_CORRELATION_PREFIX, is_bot_quiet_reply, is_potential_bot_quiet_prefix,
+    split_bot_message_bubbles, split_bot_message_bubbles_streaming,
 };
 
 use vibex_ui::{
@@ -304,6 +307,12 @@ enum DirectRenderEntry {
         kind: DirectEntryKind,
         ts_ms: i64,
     },
+    BotBubble {
+        #[allow(dead_code)]
+        orig_idx: usize,
+        text: String,
+        ts_ms: i64,
+    },
     UiSurface {
         surface_id: UiSurfaceId,
         ts_ms: i64,
@@ -318,14 +327,15 @@ impl DirectRenderEntry {
     fn kind(&self) -> DirectEntryKind {
         match self {
             Self::TimelineItem { kind, .. } => *kind,
+            Self::BotBubble { .. } | Self::StreamingBot { .. } => DirectEntryKind::Bot,
             Self::UiSurface { .. } => DirectEntryKind::Form,
-            Self::StreamingBot { .. } => DirectEntryKind::Bot,
         }
     }
 
     fn ts_ms(&self) -> i64 {
         match self {
             Self::TimelineItem { ts_ms, .. }
+            | Self::BotBubble { ts_ms, .. }
             | Self::UiSurface { ts_ms, .. }
             | Self::StreamingBot { ts_ms, .. } => *ts_ms,
         }
@@ -333,11 +343,12 @@ impl DirectRenderEntry {
 }
 
 /// Projects raw direct-session timeline items into visible render entries,
-/// coalescing incremental [`TimelinePayload::AgentMessageDelta`] chunks into a
-/// live streaming Bot bubble whenever no finalized [`TimelinePayload::AgentMessage`]
-/// has superseded that turn yet. Internal greeting bootstrap prompts are hidden,
-/// while interactive elicitation forms and deduplicated `UiSurface` cards are
-/// surfaced inline.
+/// coalescing incremental [`TimelinePayload::AgentMessageDelta`] chunks into
+/// live streaming Bot bubble(s) whenever no finalized [`TimelinePayload::AgentMessage`]
+/// has superseded that turn yet. Internal greeting bootstrap prompts and
+/// `[[QUIET]]` replies are hidden, `[[NEXT]]` bursts split into consecutive
+/// bubbles, while interactive elicitation forms and deduplicated `UiSurface`
+/// cards are surfaced inline.
 fn collect_direct_chat_entries(timeline: &[TimelineItem]) -> (Vec<DirectRenderEntry>, bool) {
     let mut entries = Vec::new();
     let mut ui_surface_positions: HashMap<UiSurfaceId, usize> = HashMap::new();
@@ -349,13 +360,13 @@ fn collect_direct_chat_entries(timeline: &[TimelineItem]) -> (Vec<DirectRenderEn
                          pending_text: &mut String,
                          pending_ts: &mut Option<i64>,
                          pending_saw_final_answer: &mut bool| {
-        if !pending_text.trim().is_empty() {
+        let raw = std::mem::take(pending_text);
+        let ts_ms = pending_ts.unwrap_or(0);
+        for bubble in split_bot_message_bubbles_streaming(&raw) {
             entries.push(DirectRenderEntry::StreamingBot {
-                text: std::mem::take(pending_text),
-                ts_ms: pending_ts.unwrap_or(0),
+                text: bubble,
+                ts_ms,
             });
-        } else {
-            pending_text.clear();
         }
         *pending_ts = None;
         *pending_saw_final_answer = false;
@@ -398,17 +409,31 @@ fn collect_direct_chat_entries(timeline: &[TimelineItem]) -> (Vec<DirectRenderEn
                 }
             }
             TimelinePayload::AgentMessage(msg) => {
-                if msg.text.trim().is_empty() {
-                    continue;
-                }
                 pending_text.clear();
                 pending_ts = None;
                 pending_saw_final_answer = false;
-                entries.push(DirectRenderEntry::TimelineItem {
-                    orig_idx: idx,
-                    kind: DirectEntryKind::Bot,
-                    ts_ms: item.timestamp_ms,
-                });
+                if msg.text.trim().is_empty() || is_bot_quiet_reply(&msg.text) {
+                    continue;
+                }
+                let bubbles = split_bot_message_bubbles(&msg.text);
+                if bubbles.is_empty() {
+                    continue;
+                }
+                if bubbles.len() == 1 {
+                    entries.push(DirectRenderEntry::TimelineItem {
+                        orig_idx: idx,
+                        kind: DirectEntryKind::Bot,
+                        ts_ms: item.timestamp_ms,
+                    });
+                } else {
+                    for bubble in bubbles {
+                        entries.push(DirectRenderEntry::BotBubble {
+                            orig_idx: idx,
+                            text: bubble,
+                            ts_ms: item.timestamp_ms,
+                        });
+                    }
+                }
             }
             TimelinePayload::ElicitationRequest(_) => {
                 flush_pending(
@@ -2946,6 +2971,84 @@ pub fn render_direct_chat_stage(
                                 .child(bubble),
                         );
                     }
+                    DirectRenderEntry::BotBubble {
+                        text: bubble_text, ..
+                    } => {
+                        let copy_txt = bubble_text.clone();
+                        let quote_excerpt = make_quote_excerpt(bubble_text);
+                        let sender_name = bot.name.clone();
+                        let b_copy = bridge.clone();
+                        let md_view = text_view()
+                            .markdown(Some(SharedString::from(bubble_text.clone())))
+                            .options(MarkdownOptions::default())
+                            .selectable(true)
+                            .min_w(px(0.0))
+                            .max_w(relative(1.0))
+                            .text_size(px(13.5))
+                            .text_color(theme.fg);
+
+                        let mut bubble = view()
+                            .flex_shrink(1.0)
+                            .min_w(px(0.0))
+                            .max_w(bot_max_w)
+                            .overflow_hidden()
+                            .px(px(15.0))
+                            .py(px(10.0))
+                            .rounded(px(19.0))
+                            .bg(theme.bot_bubble_bg)
+                            .child(md_view);
+                        if same_as_prev {
+                            bubble = bubble.rounded_tl(px(7.0));
+                        }
+                        if same_as_next {
+                            bubble = bubble.rounded_bl(px(7.0));
+                        } else {
+                            bubble = bubble.rounded_bl(px(5.0));
+                        }
+
+                        let actions = view()
+                            .flex_shrink_0()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.0))
+                            .opacity(0.38)
+                            .transition_all()
+                            .duration(130.0)
+                            .hover(|s| s.opacity(1.0))
+                            .child(icon_btn(
+                                icons::reply(),
+                                24.0,
+                                12.0,
+                                theme.fg_muted,
+                                theme.surface_hover,
+                                None,
+                                move || {
+                                    reply_quote
+                                        .set(Some((sender_name.clone(), quote_excerpt.clone())))
+                                },
+                            ))
+                            .child(icon_btn(
+                                icons::copy(),
+                                24.0,
+                                12.0,
+                                theme.fg_muted,
+                                theme.surface_hover,
+                                None,
+                                move || b_copy.send(BotSpaceCommand::CopyText(copy_txt.clone())),
+                            ));
+
+                        stream = stream.child(
+                            view()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .pt(top_gap)
+                                .flex_row()
+                                .items_end()
+                                .gap(px(8.0))
+                                .child(bubble)
+                                .child(actions),
+                        );
+                    }
                     DirectRenderEntry::TimelineItem { orig_idx, .. } => {
                         let item = &snap.direct_timeline[*orig_idx];
                         match &item.payload {
@@ -5273,38 +5376,12 @@ pub fn render_room_chat_stage(
                     .map(|s| bot_palette(s.bot.avatar.tile_color, theme.dark).accent)
                     .unwrap_or(theme.primary);
                 let is_thinking_placeholder = streaming.text.trim().is_empty();
-                let bubble = if is_thinking_placeholder {
-                    view()
-                        .flex_shrink_0()
-                        .px(px(15.0))
-                        .py(px(12.0))
-                        .rounded(px(19.0))
-                        .rounded_bl(px(5.0))
-                        .bg(theme.bot_bubble_bg)
-                        .items_center()
-                        .justify_center()
-                        .child(render_typing_dots_canvas(theme.fg_secondary, avatar_clock))
-                } else {
-                    let md_view = text_view()
-                        .markdown(Some(SharedString::from(streaming.text.clone())))
-                        .options(MarkdownOptions::default())
-                        .selectable(true)
-                        .min_w(px(0.0))
-                        .max_w(relative(1.0))
-                        .text_size(px(13.5))
-                        .text_color(theme.fg);
-                    view()
-                        .flex_shrink(1.0)
-                        .min_w(px(0.0))
-                        .max_w(bot_max_w)
-                        .overflow_hidden()
-                        .px(px(15.0))
-                        .py(px(10.0))
-                        .rounded(px(19.0))
-                        .rounded_bl(px(5.0))
-                        .bg(theme.bot_bubble_bg)
-                        .child(md_view)
-                };
+                if !is_thinking_placeholder
+                    && (is_bot_quiet_reply(&streaming.text)
+                        || is_potential_bot_quiet_prefix(&streaming.text))
+                {
+                    continue;
+                }
 
                 let avatar_slot = view()
                     .w(px(ROOM_BOT_AVATAR_SIZE))
@@ -5338,12 +5415,24 @@ pub fn render_room_chat_stage(
                             .animate_pulse(),
                     );
 
-                let col = view()
+                let mut col = view()
                     .flex_1()
                     .min_w(px(0.0))
                     .gap(px(3.0))
-                    .child(sender_header)
-                    .child(
+                    .child(sender_header);
+
+                if is_thinking_placeholder {
+                    let bubble = view()
+                        .flex_shrink_0()
+                        .px(px(15.0))
+                        .py(px(12.0))
+                        .rounded(px(19.0))
+                        .rounded_bl(px(5.0))
+                        .bg(theme.bot_bubble_bg)
+                        .items_center()
+                        .justify_center()
+                        .child(render_typing_dots_canvas(theme.fg_secondary, avatar_clock));
+                    col = col.child(
                         view()
                             .w_full()
                             .min_w(px(0.0))
@@ -5351,6 +5440,49 @@ pub fn render_room_chat_stage(
                             .items_end()
                             .child(bubble),
                     );
+                } else {
+                    let live_bubbles = split_bot_message_bubbles_streaming(&streaming.text);
+                    if live_bubbles.is_empty() {
+                        continue;
+                    }
+                    let total_bubbles = live_bubbles.len();
+                    for (b_idx, bubble_text) in live_bubbles.into_iter().enumerate() {
+                        let md_view = text_view()
+                            .markdown(Some(SharedString::from(bubble_text)))
+                            .options(MarkdownOptions::default())
+                            .selectable(true)
+                            .min_w(px(0.0))
+                            .max_w(relative(1.0))
+                            .text_size(px(13.5))
+                            .text_color(theme.fg);
+                        let mut bubble = view()
+                            .flex_shrink(1.0)
+                            .min_w(px(0.0))
+                            .max_w(bot_max_w)
+                            .overflow_hidden()
+                            .px(px(15.0))
+                            .py(px(10.0))
+                            .rounded(px(19.0))
+                            .bg(theme.bot_bubble_bg)
+                            .child(md_view);
+                        if b_idx > 0 {
+                            bubble = bubble.rounded_tl(px(7.0));
+                        }
+                        if b_idx + 1 < total_bubbles {
+                            bubble = bubble.rounded_bl(px(7.0));
+                        } else {
+                            bubble = bubble.rounded_bl(px(5.0));
+                        }
+                        col = col.child(
+                            view()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_end()
+                                .child(bubble),
+                        );
+                    }
+                }
                 stream = stream.child(
                     view()
                         .w_full()
@@ -5513,6 +5645,106 @@ pub fn render_room_chat_stage(
                             .text_color(theme.fg_secondary),
                     ),
             );
+
+            let room_members: Vec<BotRoomMember> = room
+                .member_bot_ids
+                .iter()
+                .filter_map(|mid| {
+                    status_by_id.get(mid).map(|st| BotRoomMember {
+                        bot_id: st.bot.id.clone(),
+                        slug: st.bot.slug.clone(),
+                        name: st.bot.name.clone(),
+                    })
+                })
+                .collect();
+            let draft = composer_text.get();
+            let audience = preview_room_draft_audience(room, &room_members, &draft);
+            let bot_names_csv = |ids: &[BotId]| -> String {
+                let names: Vec<String> = ids
+                    .iter()
+                    .filter_map(|id| status_by_id.get(id).map(|st| format!("@{}", st.bot.name)))
+                    .collect();
+                if names.len() <= 3 {
+                    names.join(", ")
+                } else {
+                    format!("{}, +{}", names[..2].join(", "), names.len() - 2)
+                }
+            };
+            let audience_caption: Option<(String, bool)> = match audience {
+                BotRoomDraftAudience::AllMembers {
+                    bot_ids,
+                    explicit_everyone,
+                } => {
+                    let count = bot_ids.len();
+                    let label = if !explicit_everyone && room.reply_mode == BotRoomReplyMode::All {
+                        format!(
+                            "{} ({})",
+                            locale.tr(
+                                "Replying: All members · quiet enabled",
+                                "将回复：全员 · 自动静默",
+                                "將回覆：全員 · 自動靜默",
+                            ),
+                            count
+                        )
+                    } else {
+                        format!(
+                            "{} ({})",
+                            locale.tr("Replying: All members", "将回复：全员", "將回覆：全員"),
+                            count
+                        )
+                    };
+                    Some((label, false))
+                }
+                BotRoomDraftAudience::Mentioned { bot_ids }
+                | BotRoomDraftAudience::Others { bot_ids } => {
+                    let names = bot_names_csv(&bot_ids);
+                    if names.is_empty() {
+                        None
+                    } else {
+                        Some((
+                            format!(
+                                "{}{}",
+                                locale.tr("Replying: ", "将回复：", "將回覆："),
+                                names
+                            ),
+                            false,
+                        ))
+                    }
+                }
+                BotRoomDraftAudience::DefaultTarget { bot_id, .. } => {
+                    status_by_id.get(&bot_id).map(|st| {
+                        (
+                            format!(
+                                "{}@{}",
+                                locale.tr("Replying: ", "将回复：", "將回覆："),
+                                st.bot.name
+                            ),
+                            false,
+                        )
+                    })
+                }
+                BotRoomDraftAudience::SilentMentionsOnly => Some((
+                    locale
+                        .tr(
+                            "Mentions only · @mention a Bot to wake",
+                            "仅 @提及模式 · @成员 才会唤醒回复",
+                            "僅 @提及模式 · @成員 才會喚醒回覆",
+                        )
+                        .to_string(),
+                    true,
+                )),
+                BotRoomDraftAudience::None => None,
+            };
+
+            if let Some((caption, is_silent)) = audience_caption {
+                mention_strip = mention_strip.child(view().pl(px(6.0)).child(
+                    text(caption).text_size(px(11.0)).text_color(if is_silent {
+                        theme.warning
+                    } else {
+                        theme.fg_muted
+                    }),
+                ));
+            }
 
             let mut stack = view().w_full().items_center().child(mention_strip);
             if let Some(q) = reply_quote.get() {
@@ -6819,6 +7051,83 @@ mod tests {
                 kind: DirectEntryKind::Bot,
                 ts_ms: 1_300,
             }
+        );
+    }
+
+    #[test]
+    fn direct_chat_entries_split_bursts_and_suppress_quiet() {
+        let streaming_burst = vec![make_item(
+            1,
+            1_000,
+            TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                text_delta: "收到！[[NEXT]]我这就去看[[NE".into(),
+                chunk_index: 0,
+                phase: Some(AgentMessagePhase::FinalAnswer),
+            }),
+        )];
+        let (entries, active) = collect_direct_chat_entries(&streaming_burst);
+        assert!(active);
+        assert_eq!(
+            entries,
+            vec![
+                DirectRenderEntry::StreamingBot {
+                    text: "收到！".into(),
+                    ts_ms: 1_000,
+                },
+                DirectRenderEntry::StreamingBot {
+                    text: "我这就去看".into(),
+                    ts_ms: 1_000,
+                },
+            ]
+        );
+
+        let quiet_prefix = vec![make_item(
+            1,
+            1_000,
+            TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                text_delta: "[[QU".into(),
+                chunk_index: 0,
+                phase: Some(AgentMessagePhase::FinalAnswer),
+            }),
+        )];
+        let (quiet_entries, quiet_active) = collect_direct_chat_entries(&quiet_prefix);
+        assert!(!quiet_active);
+        assert!(quiet_entries.is_empty());
+
+        let finalized_burst = vec![
+            make_item(
+                1,
+                1_100,
+                TimelinePayload::AgentMessage(AgentMessagePayload {
+                    text: "[[QUIET]]".into(),
+                    is_final: true,
+                }),
+            ),
+            make_item(
+                2,
+                1_200,
+                TimelinePayload::AgentMessage(AgentMessagePayload {
+                    text: "第一句[[NEXT]]第二句".into(),
+                    is_final: true,
+                }),
+            ),
+        ];
+        let (final_entries, final_active) = collect_direct_chat_entries(&finalized_burst);
+        assert!(!final_active);
+        assert_eq!(
+            final_entries,
+            vec![
+                DirectRenderEntry::BotBubble {
+                    orig_idx: 1,
+                    text: "第一句".into(),
+                    ts_ms: 1_200,
+                },
+                DirectRenderEntry::BotBubble {
+                    orig_idx: 1,
+                    text: "第二句".into(),
+                    ts_ms: 1_200,
+                },
+            ]
         );
     }
 

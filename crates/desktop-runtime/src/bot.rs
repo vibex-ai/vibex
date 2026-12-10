@@ -17,14 +17,14 @@ use vibex_bot::{
     BOT_TODAY_DEFAULT_WINDOW_HOURS, BotHomeFs, BotMemoryService, BotPeerCallerRole,
     BotPeerPolicyDecision, BotPromptBuilder, BotPromptContext, BotRoomMember, BotStallTracker,
     BtwContextMessage, DREAM_MAX_SESSIONS, DREAM_MIN_CONFIDENCE, DreamSessionSample,
-    DreamSourceTurn, FirstLookTracker, MemorySaveRequest, PrWatchDecision, ProvenanceEnvelope,
-    ProvenancePolicy, VerifiedCheckOutcome, bot_template_spec, branch_to_bot_name,
-    build_bot_today_digest, build_btw_fork_seed, build_btw_prompt,
+    DreamSourceTurn, FirstLookTracker, MAX_ROOM_HANDOFF_DEPTH, MemorySaveRequest, PrWatchDecision,
+    ProvenanceEnvelope, ProvenancePolicy, VerifiedCheckOutcome, bot_template_spec,
+    branch_to_bot_name, build_bot_today_digest, build_btw_fork_seed, build_btw_prompt,
     build_look_around_history_section, distill_dream_candidates, evaluate_peer_collaboration,
     evaluate_pr_watch_signal, export_bot_bundle, extract_btw_context,
-    filter_new_look_around_suggestions, format_stalled_summary, import_bot_bundle_from_base64,
-    record_look_around_failure, record_look_around_success, route_bot_room_message, sha256_hex,
-    slugify_bot_name,
+    extract_room_reply_handoff_mentions, filter_new_look_around_suggestions,
+    format_stalled_summary, import_bot_bundle_from_base64, record_look_around_failure,
+    record_look_around_success, route_bot_room_message, sha256_hex, slugify_bot_name,
     templates::{default_execution_policy, safety_for_autonomy_preset},
 };
 use vibex_core::{
@@ -38,7 +38,7 @@ use vibex_core::{
     BotItemId, BotItemQuestion, BotItemStatus, BotMemoryJournalEntry, BotMemoryScope,
     BotMemorySnapshot, BotNeedsYouEntry, BotOfferCard, BotPeerCollaborationOutcome,
     BotPeerCollaborationRequest, BotPeerMessageKind, BotPrRef, BotPrWatchSignal, BotPrWatchTrigger,
-    BotQuotaSuspension, BotRecord, BotReplyStyle, BotRoomMessage, BotRoomRecord,
+    BotQuotaSuspension, BotRecord, BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode,
     BotRoomRouteOutcome, BotRoomSenderKind, BotSessionKind, BotSessionLink, BotSoulDriftResolution,
     BotStallReason, BotStatusSnapshot, BotSuggestionStatus, BotTemplateId, BotTidyUpOutcome,
     BotTidyUpProposal, BotTimelineEventKind, BotTimelineEventPayload, BotTodayDigest,
@@ -54,7 +54,8 @@ use vibex_core::{
     SetDesiredAgentSessionRuntimeRequest, SystemNoticeLevel, SystemNoticePayload, TimelineItem,
     TimelinePayload, TimelineRedactionState, TimelineSource, UpdateBotRequest,
     UpdateBotRoomRequest, UserMessageDelivery, VibexError, VibexResult, VibexSessionId,
-    WorkspaceMode, unix_timestamp_ms,
+    WorkspaceMode, is_bot_quiet_reply, is_potential_bot_quiet_prefix, split_bot_message_bubbles,
+    split_bot_message_bubbles_streaming, unix_timestamp_ms,
 };
 use vibex_db::{
     AgentDelegationRepository, BotInboxMarkRepository, BotItemRepository, BotRepository,
@@ -4440,6 +4441,7 @@ impl BotService {
             title: title.to_string(),
             member_bot_ids: unique_members,
             lead_bot_id,
+            reply_mode: request.reply_mode.unwrap_or_default(),
             last_addressed_bot_id: None,
             created_at_ms: now,
             updated_at_ms: now,
@@ -4462,6 +4464,7 @@ impl BotService {
             request.title.as_deref(),
             request.member_bot_ids.as_deref(),
             request.lead_bot_id.as_ref(),
+            request.reply_mode,
         )?;
         Ok(room)
     }
@@ -4485,34 +4488,47 @@ impl BotService {
         BotRoomMessageRepository::list_by_room(&conn, room_id, limit)
     }
 
-    async fn route_bot_room_message(
+    fn load_room_and_members(
         &self,
+        room_id: &str,
+    ) -> VibexResult<(BotRoomRecord, Vec<BotRoomMember>)> {
+        let conn = self.open()?;
+        let room = BotRoomRepository::get(&conn, room_id)?.ok_or_else(|| {
+            VibexError::validation(
+                "bot_room_not_found",
+                format!("BotRoom not found: {room_id}"),
+            )
+        })?;
+        let mut members = Vec::new();
+        for bot_id in &room.member_bot_ids {
+            if let Some(bot) = BotRepository::get(&conn, bot_id)? {
+                members.push(BotRoomMember {
+                    bot_id: bot.id,
+                    slug: bot.slug,
+                    name: bot.name,
+                });
+            }
+        }
+        Ok((room, members))
+    }
+
+    fn format_recent_room_transcript(&self, room_id: &str) -> String {
+        let recent_history = self
+            .open()
+            .ok()
+            .and_then(|conn| BotRoomMessageRepository::list_by_room(&conn, room_id, Some(10)).ok())
+            .unwrap_or_default();
+        format_room_transcript_lines(&recent_history)
+    }
+
+    async fn route_bot_room_message(
+        self: &Arc<Self>,
         room_id: &str,
         sender_label: &str,
         text: String,
         peer_requested_bot_ids: Vec<BotId>,
     ) -> VibexResult<BotRoomRouteOutcome> {
-        let (room, members) = {
-            let conn = self.open()?;
-            let room = BotRoomRepository::get(&conn, room_id)?.ok_or_else(|| {
-                VibexError::validation(
-                    "bot_room_not_found",
-                    format!("BotRoom not found: {room_id}"),
-                )
-            })?;
-            let mut members = Vec::new();
-            for bot_id in &room.member_bot_ids {
-                if let Some(bot) = BotRepository::get(&conn, bot_id)? {
-                    members.push(BotRoomMember {
-                        bot_id: bot.id,
-                        slug: bot.slug,
-                        name: bot.name,
-                    });
-                }
-            }
-            (room, members)
-        };
-
+        let (room, members) = self.load_room_and_members(room_id)?;
         let outcome = route_bot_room_message(&room, &members, &text, &peer_requested_bot_ids);
 
         let recent_history = {
@@ -4542,183 +4558,235 @@ impl BotService {
             recent
         };
 
+        if outcome.target_bot_ids.is_empty() {
+            return Ok(outcome);
+        }
+
+        let recent_transcript = format_room_transcript_lines(&recent_history);
+        let visited_bot_ids = Arc::new(Mutex::new(
+            outcome
+                .target_bot_ids
+                .iter()
+                .cloned()
+                .collect::<HashSet<_>>(),
+        ));
+        let allow_quiet =
+            room.reply_mode == BotRoomReplyMode::All || outcome.target_bot_ids.len() > 1;
+        let defer_typing_indicator =
+            room.reply_mode == BotRoomReplyMode::All && outcome.target_bot_ids.len() > 1;
+
+        let dispatch_futures = outcome.target_bot_ids.iter().map(|target_bot_id| {
+            let service = Arc::clone(self);
+            let room_clone = room.clone();
+            let members_clone = members.clone();
+            let target_bot_id_owned = target_bot_id.clone();
+            let sender_label_owned = sender_label.to_string();
+            let text_ref = text.clone();
+            let recent_transcript_ref = recent_transcript.clone();
+            let visited_clone = Arc::clone(&visited_bot_ids);
+            async move {
+                service
+                    .dispatch_room_turn_for_bot(
+                        room_clone,
+                        members_clone,
+                        target_bot_id_owned,
+                        sender_label_owned,
+                        text_ref,
+                        recent_transcript_ref,
+                        false,
+                        0,
+                        visited_clone,
+                        allow_quiet,
+                        defer_typing_indicator,
+                    )
+                    .await;
+            }
+        });
+        futures_util::future::join_all(dispatch_futures).await;
+
+        Ok(outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_room_turn_for_bot(
+        self: &Arc<Self>,
+        room: BotRoomRecord,
+        members: Vec<BotRoomMember>,
+        target_bot_id: BotId,
+        sender_label: String,
+        text: String,
+        recent_transcript: String,
+        is_handoff: bool,
+        handoff_depth: usize,
+        visited_bot_ids: Arc<Mutex<HashSet<BotId>>>,
+        allow_quiet: bool,
+        defer_typing_indicator: bool,
+    ) {
+        let Ok(target_bot) = self.get_bot(&target_bot_id) else {
+            return;
+        };
+        if target_bot.paused || target_bot.archived_at_ms.is_some() {
+            return;
+        }
+        let room_external_ref = format!("bot_room:{}", room.id);
+        let existing_room_session = self
+            .open()
+            .ok()
+            .and_then(|conn| {
+                BotSessionRepository::find_by_kind_and_external_ref(
+                    &conn,
+                    &target_bot_id,
+                    BotSessionKind::Thread,
+                    &room_external_ref,
+                )
+                .ok()
+                .flatten()
+            })
+            .map(|link| link.session_id);
+        let target_session_id = match existing_room_session {
+            Some(id) if self.manager.get_session(&id).await.is_ok() => id,
+            _ => match self
+                .create_bot_thread(
+                    &target_bot_id,
+                    BotSessionKind::Thread,
+                    Some(format!("{} · {}", target_bot.name, room.title)),
+                    Some(room_external_ref),
+                )
+                .await
+            {
+                Ok(session) => session.id,
+                Err(_) => return,
+            },
+        };
+        let seq_before = self
+            .open()
+            .ok()
+            .and_then(|conn| {
+                TimelineRepository::fetch_before(&conn, &target_session_id, None, 1)
+                    .ok()
+                    .and_then(|page| page.items.last().map(|item| item.sequence))
+            })
+            .unwrap_or(0);
+
+        let mut emitted_streaming = false;
+        if !defer_typing_indicator {
+            self.emit(BotEvent::RoomReplyStreaming {
+                room_id: room.id.clone(),
+                bot_id: target_bot.id.clone(),
+                sender_label: target_bot.name.clone(),
+                text: String::new(),
+            });
+            emitted_streaming = true;
+        }
+
+        // Subscribe before dispatching so early streaming chunks are never missed.
+        let mut timeline_rx = self.manager.subscribe();
+        let mut session_rx = self.manager.subscribe_session_updates();
+
         let member_names = members
             .iter()
             .map(|m| format!("@{}", m.name))
             .collect::<Vec<_>>()
             .join(", ");
-
-        let recent_transcript = if recent_history.is_empty() {
-            String::new()
+        let mut room_rules = String::from(
+            "Writing @MemberName in your reply automatically hands off the next turn to that teammate in this room — only @mention members you want to respond.",
+        );
+        if allow_quiet {
+            room_rules.push_str(
+                " If another teammate is better suited or you have nothing meaningful to add, reply with ONLY `[[QUIET]]` to stay silent.",
+            );
+        }
+        let sender_display = if sender_label.trim().is_empty() {
+            "User"
         } else {
-            let lines = recent_history
-                .iter()
-                .rev()
-                .take(8)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .map(|m| {
-                    let snippet = m.text.trim();
-                    let truncated = if snippet.chars().count() > 220 {
-                        let head: String = snippet.chars().take(220).collect();
-                        format!("{head}…")
-                    } else {
-                        snippet.to_string()
-                    };
-                    format!("- {}: {}", m.sender_label, truncated.replace('\n', " "))
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            format!("\n[Recent room messages]\n{lines}")
+            sender_label.as_str()
         };
+        let turn_heading = if is_handoff {
+            format!(
+                "[Handoff from @{sender_display} · hop {handoff_depth}/{MAX_ROOM_HANDOFF_DEPTH}]"
+            )
+        } else {
+            format!("[New message from {sender_display}]")
+        };
+        let room_text = format!(
+            "[Group Chat: {} · You are: @{} · Members: {}]\n[Room rules] {}{}\n{}\n{}",
+            room.title,
+            target_bot.name,
+            member_names,
+            room_rules,
+            recent_transcript,
+            turn_heading,
+            text
+        );
 
-        // Dispatch best-effort concurrently to all routed non-deduped target Bots
-        // using an isolated per-(bot, room) thread session so group chat messages
-        // never leak into a Bot's 1:1 home DM session, and stream replies back live.
-        let room_external_ref = format!("bot_room:{}", room.id);
-        let dispatch_futures = outcome.target_bot_ids.iter().map(|target_bot_id| {
-            let room_id_ref = room.id.clone();
-            let room_title_ref = room.title.clone();
-            let member_names_ref = member_names.clone();
-            let recent_transcript_ref = recent_transcript.clone();
-            let text_ref = text.clone();
-            let room_external_ref_clone = room_external_ref.clone();
-            let target_bot_id_owned = target_bot_id.clone();
-            let sender_label_owned = sender_label.to_string();
-            async move {
-                let Ok(target_bot) = self.get_bot(&target_bot_id_owned) else {
-                    return;
-                };
-                if target_bot.paused || target_bot.archived_at_ms.is_some() {
-                    return;
-                }
-                let existing_room_session = self
-                    .open()
-                    .ok()
-                    .and_then(|conn| {
-                        BotSessionRepository::find_by_kind_and_external_ref(
-                            &conn,
-                            &target_bot_id_owned,
-                            BotSessionKind::Thread,
-                            &room_external_ref_clone,
-                        )
-                        .ok()
-                        .flatten()
-                    })
-                    .map(|link| link.session_id);
-                let target_session_id = match existing_room_session {
-                    Some(id) if self.manager.get_session(&id).await.is_ok() => id,
-                    _ => match self
-                        .create_bot_thread(
-                            &target_bot_id_owned,
-                            BotSessionKind::Thread,
-                            Some(format!("{} · {}", target_bot.name, room_title_ref)),
-                            Some(room_external_ref_clone),
-                        )
-                        .await
-                    {
-                        Ok(session) => session.id,
-                        Err(_) => return,
-                    },
-                };
-                let seq_before = self
-                    .open()
-                    .ok()
-                    .and_then(|conn| {
-                        TimelineRepository::fetch_before(&conn, &target_session_id, None, 1)
-                            .ok()
-                            .and_then(|page| page.items.last().map(|item| item.sequence))
-                    })
-                    .unwrap_or(0);
+        let authority = if is_handoff {
+            BotInputAuthority::InfoOnly
+        } else {
+            BotInputAuthority::Owner
+        };
+        let dispatch_result = self
+            .send_bot_message(
+                &target_bot_id,
+                Some(target_session_id.clone()),
+                room_text,
+                Vec::new(),
+                &sender_label,
+                if is_handoff {
+                    "bot_room_handoff"
+                } else {
+                    "bot_room"
+                },
+                authority,
+            )
+            .await;
 
-                // Signal immediately that this Bot is waking up and composing a reply.
-                self.emit(BotEvent::RoomReplyStreaming {
-                    room_id: room_id_ref.clone(),
-                    bot_id: target_bot.id.clone(),
-                    sender_label: target_bot.name.clone(),
-                    text: String::new(),
+        match dispatch_result {
+            Ok(items) => {
+                let immediate_reply = items.iter().rev().find_map(|item| match &item.payload {
+                    TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
+                        Some(msg.text.clone())
+                    }
+                    _ => None,
                 });
-
-                // Subscribe before dispatching so early streaming chunks are never missed.
-                let mut timeline_rx = self.manager.subscribe();
-                let mut session_rx = self.manager.subscribe_session_updates();
-
-                let room_text = format!(
-                    "[Group Chat: {} · You are: @{} · Members: {}]{}\n[New message from {}]\n{}",
-                    room_title_ref,
-                    target_bot.name,
-                    member_names_ref,
-                    recent_transcript_ref,
-                    if sender_label_owned.trim().is_empty() {
-                        "User"
-                    } else {
-                        sender_label_owned.as_str()
-                    },
-                    text_ref
-                );
-                let dispatch_result = self
-                    .send_bot_message(
-                        &target_bot_id_owned,
-                        Some(target_session_id.clone()),
-                        room_text,
-                        Vec::new(),
-                        &sender_label_owned,
-                        "bot_room",
-                        BotInputAuthority::Owner,
-                    )
-                    .await;
-
-                match dispatch_result {
-                    Ok(items) => {
-                        let immediate_reply = items.iter().rev().find_map(|item| match &item.payload {
-                            TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
-                                Some(msg.text.clone())
+                if let Some(reply_text) = immediate_reply {
+                    let posted = self
+                        .settle_room_reply(
+                            &room.id,
+                            &target_bot,
+                            &reply_text,
+                            false,
+                            emitted_streaming,
+                        )
+                        .await;
+                    if posted {
+                        self.spawn_room_handoffs(
+                            room.id.clone(),
+                            target_bot.clone(),
+                            reply_text,
+                            handoff_depth,
+                            visited_bot_ids,
+                        );
+                    }
+                } else {
+                    // Stream assistant deltas live into the room and persist once the turn settles.
+                    let service = Arc::clone(self);
+                    let room_id_owned = room.id.clone();
+                    let target_bot_clone = target_bot.clone();
+                    tokio::spawn(async move {
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+                        let mut streamed_text = String::new();
+                        let mut saw_final_answer_phase = false;
+                        let mut captured_final: Option<String> = None;
+                        let mut timeline_open = true;
+                        let mut session_open = true;
+                        let mut streaming_emitted = emitted_streaming;
+                        let mut streamed_multi_bubble = false;
+                        loop {
+                            if !timeline_open && !session_open {
+                                break;
                             }
-                            _ => None,
-                        });
-                        if let Some(reply_text) = immediate_reply {
-                            if let Ok(conn) = self.open() {
-                                let _ = BotRoomMessageRepository::insert(
-                                    &conn,
-                                    &BotRoomMessage {
-                                        id: format!("rmsg-{}", BotWaitId::new().as_str()),
-                                        room_id: room_id_ref.clone(),
-                                        sender_kind: BotRoomSenderKind::Bot,
-                                        sender_bot_id: Some(target_bot.id.clone()),
-                                        sender_label: target_bot.name.clone(),
-                                        text: reply_text,
-                                        routed_bot_ids: Vec::new(),
-                                        created_at_ms: unix_timestamp_ms(),
-                                    },
-                                );
-                            }
-                            self.emit(BotEvent::RoomReplyCompleted {
-                                room_id: room_id_ref.clone(),
-                                bot_id: target_bot.id.clone(),
-                            });
-                            self.emit(BotEvent::BotUpdated {
-                                bot: target_bot.clone(),
-                            });
-                        } else {
-                            // Stream assistant deltas live into the room and persist once the turn settles.
-                            let db_path = self.db_path.clone();
-                            let events = self.events.clone();
-                            let room_id_owned = room_id_ref.clone();
-                            let target_bot_clone = target_bot.clone();
-                            tokio::spawn(async move {
-                                let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
-                                let mut streamed_text = String::new();
-                                let mut saw_final_answer_phase = false;
-                                let mut captured_final: Option<String> = None;
-                                let mut timeline_open = true;
-                                let mut session_open = true;
-                                loop {
-                                    if !timeline_open && !session_open {
-                                        break;
-                                    }
-                                    let settled = tokio::select! {
-                                        res = tokio::time::timeout_at(deadline, timeline_rx.recv()), if timeline_open => {
+                            let settled = tokio::select! {
+                                res = tokio::time::timeout_at(deadline, timeline_rx.recv()), if timeline_open => {
                                     match res {
                                         Ok(Ok(live)) if live.session_id == target_session_id && live.sequence > seq_before => {
                                             match &live.item.payload {
@@ -4729,8 +4797,15 @@ impl BotService {
                                                             streamed_text.clear();
                                                         }
                                                         streamed_text.push_str(&delta.text_delta);
-                                                        if !streamed_text.trim().is_empty() {
-                                                            let _ = events.send(BotEvent::RoomReplyStreaming {
+                                                        if !streamed_text.trim().is_empty()
+                                                            && !is_bot_quiet_reply(&streamed_text)
+                                                            && !is_potential_bot_quiet_prefix(&streamed_text)
+                                                        {
+                                                            if split_bot_message_bubbles_streaming(&streamed_text).len() > 1 {
+                                                                streamed_multi_bubble = true;
+                                                            }
+                                                            streaming_emitted = true;
+                                                            let _ = service.events.send(BotEvent::RoomReplyStreaming {
                                                                 room_id: room_id_owned.clone(),
                                                                 bot_id: target_bot_clone.id.clone(),
                                                                 sender_label: target_bot_clone.name.clone(),
@@ -4777,7 +4852,7 @@ impl BotService {
                             };
                             if settled {
                                 let reply = captured_final.or_else(|| {
-                                    open_database(&db_path)
+                                    open_database(&service.db_path)
                                         .ok()
                                         .and_then(|conn| {
                                             TimelineRepository::fetch_before(
@@ -4811,48 +4886,201 @@ impl BotService {
                                             }
                                         })
                                 });
-                                if let Some(reply_text) = reply
-                                    && let Ok(conn) = open_database(&db_path)
-                                {
-                                    let _ = BotRoomMessageRepository::insert(
-                                        &conn,
-                                        &BotRoomMessage {
-                                            id: format!("rmsg-{}", BotWaitId::new().as_str()),
-                                            room_id: room_id_owned.clone(),
-                                            sender_kind: BotRoomSenderKind::Bot,
-                                            sender_bot_id: Some(target_bot_clone.id.clone()),
-                                            sender_label: target_bot_clone.name.clone(),
-                                            text: reply_text,
-                                            routed_bot_ids: Vec::new(),
-                                            created_at_ms: unix_timestamp_ms(),
-                                        },
-                                    );
+                                if let Some(reply_text) = reply {
+                                    let posted = service
+                                        .settle_room_reply(
+                                            &room_id_owned,
+                                            &target_bot_clone,
+                                            &reply_text,
+                                            streamed_multi_bubble,
+                                            streaming_emitted,
+                                        )
+                                        .await;
+                                    if posted {
+                                        service.spawn_room_handoffs(
+                                            room_id_owned.clone(),
+                                            target_bot_clone.clone(),
+                                            reply_text,
+                                            handoff_depth,
+                                            visited_bot_ids,
+                                        );
+                                    }
+                                } else if streaming_emitted {
+                                    let _ = service.events.send(BotEvent::RoomReplyCompleted {
+                                        room_id: room_id_owned.clone(),
+                                        bot_id: target_bot_clone.id.clone(),
+                                    });
+                                    let _ = service.events.send(BotEvent::BotUpdated {
+                                        bot: target_bot_clone.clone(),
+                                    });
                                 }
-                                let _ = events.send(BotEvent::RoomReplyCompleted {
-                                    room_id: room_id_owned.clone(),
-                                    bot_id: target_bot_clone.id.clone(),
-                                });
-                                let _ = events.send(BotEvent::BotUpdated {
-                                    bot: target_bot_clone.clone(),
-                                });
                                 break;
                             }
                         }
                     });
-                        }
-                    }
-                    Err(_) => {
-                        self.emit(BotEvent::RoomReplyCompleted {
-                            room_id: room_id_ref.clone(),
-                            bot_id: target_bot.id.clone(),
-                        });
-                    }
                 }
             }
-        });
-        futures_util::future::join_all(dispatch_futures).await;
+            Err(_) => {
+                if emitted_streaming {
+                    self.emit(BotEvent::RoomReplyCompleted {
+                        room_id: room.id.clone(),
+                        bot_id: target_bot.id.clone(),
+                    });
+                }
+            }
+        }
+    }
 
-        Ok(outcome)
+    async fn settle_room_reply(
+        &self,
+        room_id: &str,
+        target_bot: &BotRecord,
+        reply_text: &str,
+        streamed_multi_bubble: bool,
+        streaming_emitted: bool,
+    ) -> bool {
+        if is_bot_quiet_reply(reply_text) {
+            if streaming_emitted {
+                self.emit(BotEvent::RoomReplyCompleted {
+                    room_id: room_id.to_string(),
+                    bot_id: target_bot.id.clone(),
+                });
+            }
+            return false;
+        }
+
+        let bubbles = split_bot_message_bubbles(reply_text);
+        if bubbles.is_empty() {
+            if streaming_emitted {
+                self.emit(BotEvent::RoomReplyCompleted {
+                    room_id: room_id.to_string(),
+                    bot_id: target_bot.id.clone(),
+                });
+            }
+            return false;
+        }
+
+        let total = bubbles.len();
+        let base_ms = unix_timestamp_ms();
+        let mut inserted_any = false;
+
+        for (idx, bubble_text) in bubbles.into_iter().enumerate() {
+            if idx > 0 && !streamed_multi_bubble && !cfg!(test) {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            let Ok(conn) = open_database(&self.db_path) else {
+                break;
+            };
+            // Stop cleanly if the room was deleted while streaming or staggering.
+            if BotRoomRepository::get(&conn, room_id)
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                break;
+            }
+            let created_at_ms = base_ms.max(unix_timestamp_ms()).saturating_add(idx as i64);
+            let inserted = BotRoomMessageRepository::insert(
+                &conn,
+                &BotRoomMessage {
+                    id: format!("rmsg-{}", BotWaitId::new().as_str()),
+                    room_id: room_id.to_string(),
+                    sender_kind: BotRoomSenderKind::Bot,
+                    sender_bot_id: Some(target_bot.id.clone()),
+                    sender_label: target_bot.name.clone(),
+                    text: bubble_text,
+                    routed_bot_ids: Vec::new(),
+                    created_at_ms,
+                },
+            )
+            .is_ok();
+            if inserted {
+                inserted_any = true;
+                if idx + 1 < total && !streamed_multi_bubble {
+                    self.emit(BotEvent::BotUpdated {
+                        bot: target_bot.clone(),
+                    });
+                }
+            }
+        }
+
+        self.emit(BotEvent::RoomReplyCompleted {
+            room_id: room_id.to_string(),
+            bot_id: target_bot.id.clone(),
+        });
+        self.emit(BotEvent::BotUpdated {
+            bot: target_bot.clone(),
+        });
+        inserted_any
+    }
+
+    fn spawn_room_handoffs(
+        self: &Arc<Self>,
+        room_id: String,
+        speaker_bot: BotRecord,
+        reply_text: String,
+        current_depth: usize,
+        visited_bot_ids: Arc<Mutex<HashSet<BotId>>>,
+    ) {
+        if current_depth >= MAX_ROOM_HANDOFF_DEPTH {
+            return;
+        }
+        let Ok((room, members)) = self.load_room_and_members(&room_id) else {
+            return;
+        };
+        let candidates =
+            extract_room_reply_handoff_mentions(&reply_text, &members, &speaker_bot.id);
+        if candidates.is_empty() {
+            return;
+        }
+
+        let mut next_targets = Vec::new();
+        if let Ok(mut visited) = visited_bot_ids.lock() {
+            for bot_id in candidates {
+                if !room.member_bot_ids.contains(&bot_id) {
+                    continue;
+                }
+                if let Ok(bot) = self.get_bot(&bot_id)
+                    && !bot.paused
+                    && bot.archived_at_ms.is_none()
+                    && visited.insert(bot_id.clone())
+                {
+                    next_targets.push(bot_id);
+                }
+            }
+        }
+        if next_targets.is_empty() {
+            return;
+        }
+
+        let transcript = self.format_recent_room_transcript(&room_id);
+        let next_depth = current_depth + 1;
+        for handoff_bot_id in next_targets {
+            let service = Arc::clone(self);
+            let room_clone = room.clone();
+            let members_clone = members.clone();
+            let sender_name = speaker_bot.name.clone();
+            let handoff_text = reply_text.clone();
+            let transcript_clone = transcript.clone();
+            let visited_clone = Arc::clone(&visited_bot_ids);
+            tokio::spawn(async move {
+                service
+                    .dispatch_room_turn_for_bot(
+                        room_clone,
+                        members_clone,
+                        handoff_bot_id,
+                        sender_name,
+                        handoff_text,
+                        transcript_clone,
+                        true,
+                        next_depth,
+                        visited_clone,
+                        true,
+                        false,
+                    )
+                    .await;
+            });
+        }
     }
 
     fn list_bot_routines(&self, bot_id: &BotId) -> VibexResult<Vec<ScheduledTask>> {
@@ -5159,6 +5387,32 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         out.push_str("...");
         out
     }
+}
+
+fn format_room_transcript_lines(recent_history: &[BotRoomMessage]) -> String {
+    if recent_history.is_empty() {
+        return String::new();
+    }
+    let lines = recent_history
+        .iter()
+        .rev()
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|m| {
+            let snippet = m.text.trim();
+            let truncated = if snippet.chars().count() > 220 {
+                let head: String = snippet.chars().take(220).collect();
+                format!("{head}…")
+            } else {
+                snippet.to_string()
+            };
+            format!("- {}: {}", m.sender_label, truncated.replace('\n', " "))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("\n[Recent room messages]\n{lines}")
 }
 
 /// Detects provider rate-limit / quota-exhaustion errors and computes a target
@@ -6005,6 +6259,7 @@ mod tests {
                 member_bot_ids: vec![lead.id.clone(), reviewer.id.clone()],
                 lead_bot_id: Some(lead.id.clone()),
                 group_id: None,
+                reply_mode: None,
             })
             .expect("create bot room");
         assert_eq!(bots.list_bot_rooms().expect("list rooms").len(), 1);

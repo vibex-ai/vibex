@@ -518,6 +518,22 @@ pub fn reply_style_label(style: BotReplyStyle, locale: BotSpaceLocale) -> &'stat
         BotReplyStyle::Concise => locale.tr("Concise", "简明", "簡明"),
         BotReplyStyle::WarmDetailed => locale.tr("Warm & Detailed", "温和详尽", "溫和詳盡"),
         BotReplyStyle::BulletPoints => locale.tr("Bullet Points", "要点清单", "要點清單"),
+        BotReplyStyle::ChattyBurst => locale.tr("Chatty Bursts", "短句连发", "短句連發"),
+    }
+}
+
+pub fn room_reply_mode_label(
+    mode: vibex_core::BotRoomReplyMode,
+    locale: BotSpaceLocale,
+) -> &'static str {
+    match mode {
+        vibex_core::BotRoomReplyMode::DefaultBot => {
+            locale.tr("Smart Default", "智能默认", "智慧預設")
+        }
+        vibex_core::BotRoomReplyMode::All => locale.tr("All Members", "全员参与", "全員參與"),
+        vibex_core::BotRoomReplyMode::MentionsOnly => {
+            locale.tr("Mentions Only", "仅 @提及", "僅 @提及")
+        }
     }
 }
 

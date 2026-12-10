@@ -14,13 +14,13 @@ use vibex_core::{
     AgentId, AgentSessionRuntimeSelectionState, BotAutonomyPreset, BotAvatar, BotAvatarColor,
     BotBtwResponse, BotDreamReport, BotExpressionState, BotId, BotInboxMarkState, BotItemId,
     BotItemStatus, BotMemoryScope, BotMemorySnapshot, BotOfferCard, BotPeerMessageKind,
-    BotReplyStyle, BotRoomMessage, BotRoomRecord, BotSilhouetteSpec, BotSoulDriftResolution,
-    BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest, BotUpNextSuggestion, BotWaitId,
-    DismissUiSurfaceRequest, PermissionResponseKind, ProjectId, ResolveElicitationRequest,
-    RuntimeAuthSource, ScheduledTask, ScheduledTaskDailySchedule, ScheduledTaskId,
-    ScheduledTaskIntervalSchedule, ScheduledTaskOneShotSchedule, ScheduledTaskSchedule,
-    SessionRuntimeOptionCatalog, SessionRuntimeSelection, SubmitUiSurfaceRequest, TimelineItem,
-    VibexSessionId, WorkspaceId,
+    BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode, BotSilhouetteSpec,
+    BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest,
+    BotUpNextSuggestion, BotWaitId, DismissUiSurfaceRequest, PermissionResponseKind, ProjectId,
+    ResolveElicitationRequest, RuntimeAuthSource, ScheduledTask, ScheduledTaskDailySchedule,
+    ScheduledTaskId, ScheduledTaskIntervalSchedule, ScheduledTaskOneShotSchedule,
+    ScheduledTaskSchedule, SessionRuntimeOptionCatalog, SessionRuntimeSelection,
+    SubmitUiSurfaceRequest, TimelineItem, VibexSessionId, WorkspaceId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -777,6 +777,7 @@ pub enum BotSpaceCommand {
         lead_bot_id: Option<BotId>,
         sticky_bot_id: Option<Option<BotId>>,
         member_bot_ids: Option<Vec<BotId>>,
+        reply_mode: Option<BotRoomReplyMode>,
     },
     DeleteRoom(String),
 

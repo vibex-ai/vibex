@@ -73,7 +73,10 @@ pub use readd_guard::{
     ReaddGuardDecision, evaluate_readd_guard,
 };
 pub use redaction::{RedactionResult, redact_secrets};
-pub use room::{BotRoomMember, extract_room_mentions, route_bot_room_message};
+pub use room::{
+    BotRoomDraftAudience, BotRoomMember, MAX_ROOM_HANDOFF_DEPTH, extract_room_mentions,
+    extract_room_reply_handoff_mentions, preview_room_draft_audience, route_bot_room_message,
+};
 pub use templates::{BotTemplateSpec, bot_template_spec, bot_templates};
 pub use tidy_up::{
     TIDY_UP_MAX_NEW_LINES, TIDY_UP_MAX_RECATEGORIZED_LINES, TIDY_UP_MAX_TARGET_LINES,

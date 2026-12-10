@@ -494,6 +494,196 @@ pub enum BotExpressionState {
     Celebration,
 }
 
+/// Marker emitted alone by a Bot to stay silent in a room or thread.
+pub const BOT_QUIET_MARKER: &str = "[[QUIET]]";
+
+/// Marker separating consecutive short chat bubbles inside a single Bot turn.
+pub const BOT_BUBBLE_SPLIT_MARKER: &str = "[[NEXT]]";
+
+/// Returns `true` when `text` is a quiet-suppression reply (`[[QUIET]]`).
+pub fn is_bot_quiet_reply(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case(BOT_QUIET_MARKER)
+}
+
+/// Returns `true` when `text` (trimmed) is a non-empty prefix of `[[QUIET]]`,
+/// used during live streaming so a quiet marker never flashes in the UI.
+pub fn is_potential_bot_quiet_prefix(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > BOT_QUIET_MARKER.len() {
+        return false;
+    }
+    BOT_QUIET_MARKER.as_bytes()[..trimmed.len()].eq_ignore_ascii_case(trimmed.as_bytes())
+}
+
+fn split_bot_bubbles_raw(text: &str) -> (Vec<&str>, bool) {
+    let bytes = text.as_bytes();
+    let marker = BOT_BUBBLE_SPLIT_MARKER.as_bytes();
+    let mut segments = Vec::new();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    let mut at_line_start = true;
+    let mut fence: Option<(u8, usize)> = None;
+    let mut inline_ticks: Option<usize> = None;
+
+    while i < bytes.len() {
+        if at_line_start && inline_ticks.is_none() {
+            let mut j = i;
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'`' || bytes[j] == b'~') {
+                let ch = bytes[j];
+                let mut k = j;
+                while k < bytes.len() && bytes[k] == ch {
+                    k += 1;
+                }
+                let run = k - j;
+                if run >= 3 {
+                    match fence {
+                        None => {
+                            fence = Some((ch, run));
+                            while k < bytes.len() && bytes[k] != b'\n' {
+                                k += 1;
+                            }
+                            if k < bytes.len() {
+                                k += 1;
+                            }
+                            i = k;
+                            at_line_start = true;
+                            continue;
+                        }
+                        Some((fch, flen)) if fch == ch && run >= flen => {
+                            let mut rest = k;
+                            while rest < bytes.len()
+                                && (bytes[rest] == b' '
+                                    || bytes[rest] == b'\t'
+                                    || bytes[rest] == b'\r')
+                            {
+                                rest += 1;
+                            }
+                            if rest == bytes.len() || bytes[rest] == b'\n' {
+                                fence = None;
+                                i = if rest < bytes.len() { rest + 1 } else { rest };
+                                at_line_start = true;
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if fence.is_some() {
+            if bytes[i] == b'\n' {
+                at_line_start = true;
+            } else {
+                at_line_start = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if bytes[i] == b'`' {
+            let mut k = i;
+            while k < bytes.len() && bytes[k] == b'`' {
+                k += 1;
+            }
+            let run = k - i;
+            match inline_ticks {
+                None => inline_ticks = Some(run),
+                Some(open) if open == run => inline_ticks = None,
+                _ => {}
+            }
+            at_line_start = false;
+            i = k;
+            continue;
+        }
+
+        if inline_ticks.is_none()
+            && i + marker.len() <= bytes.len()
+            && bytes[i..i + marker.len()].eq_ignore_ascii_case(marker)
+        {
+            segments.push(&text[seg_start..i]);
+            i += marker.len();
+            seg_start = i;
+            at_line_start = false;
+            continue;
+        }
+
+        at_line_start = bytes[i] == b'\n';
+        i += 1;
+    }
+
+    segments.push(&text[seg_start..]);
+    let inside_code = fence.is_some() || inline_ticks.is_some();
+    (segments, inside_code)
+}
+
+fn strip_trailing_partial_marker(segment: &str) -> &str {
+    let trimmed_end = segment.trim_end_matches([' ', '\t', '\r', '\n']);
+    let bytes = trimmed_end.as_bytes();
+    let markers = [
+        BOT_BUBBLE_SPLIT_MARKER.as_bytes(),
+        BOT_QUIET_MARKER.as_bytes(),
+    ];
+    let max_prefix = markers
+        .iter()
+        .map(|m| m.len().saturating_sub(1))
+        .max()
+        .unwrap_or(0)
+        .min(bytes.len());
+
+    for len in (1..=max_prefix).rev() {
+        let start = bytes.len() - len;
+        if !trimmed_end.is_char_boundary(start) {
+            continue;
+        }
+        let tail = &bytes[start..];
+        if markers
+            .iter()
+            .any(|m| len < m.len() && m[..len].eq_ignore_ascii_case(tail))
+        {
+            return &trimmed_end[..start];
+        }
+    }
+    trimmed_end
+}
+
+/// Splits a completed Bot reply on `[[NEXT]]` markers outside Markdown code
+/// fences and inline code spans. Returns an empty `Vec` for quiet replies.
+pub fn split_bot_message_bubbles(text: &str) -> Vec<String> {
+    if is_bot_quiet_reply(text) {
+        return Vec::new();
+    }
+    let (segments, _) = split_bot_bubbles_raw(text);
+    segments
+        .into_iter()
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty() && !is_bot_quiet_reply(seg))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Streaming variant of [`split_bot_message_bubbles`]: suppresses partial
+/// `[[QUIET]]` prefixes and trims trailing incomplete `[[NEXT]]` / `[[QUIET]]`
+/// marker fragments outside code spans so raw markers never flicker in UI.
+pub fn split_bot_message_bubbles_streaming(text: &str) -> Vec<String> {
+    if is_bot_quiet_reply(text) || is_potential_bot_quiet_prefix(text) {
+        return Vec::new();
+    }
+    let (mut segments, inside_code) = split_bot_bubbles_raw(text);
+    if !inside_code && let Some(last) = segments.last_mut() {
+        *last = strip_trailing_partial_marker(last);
+    }
+    segments
+        .into_iter()
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty() && !is_bot_quiet_reply(seg))
+        .map(str::to_string)
+        .collect()
+}
+
 /// Reply tone preset injected into the Bot's stable system prompt.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -502,6 +692,7 @@ pub enum BotReplyStyle {
     Concise,
     WarmDetailed,
     BulletPoints,
+    ChattyBurst,
 }
 
 /// Autonomy preset mapped onto `AgentSessionSafety` and delegation budgets.
@@ -1460,6 +1651,22 @@ pub enum BotStallReason {
     RepeatedIdenticalError,
 }
 
+/// Controls which room members wake on unaddressed user messages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotRoomReplyMode {
+    /// Smart default: honors explicit `@mentions` / `@everyone`, natural-language
+    /// all-member prompts, and falls back to the last addressed or lead Bot.
+    #[default]
+    DefaultBot,
+    /// Unaddressed messages wake all active members (capped by broadcast budget);
+    /// Bots without something relevant to add stay silent with `[[QUIET]]`.
+    All,
+    /// Only explicit `@Bot` or `@everyone` mentions wake members; unaddressed
+    /// messages stay quiet without waking any Bot.
+    MentionsOnly,
+}
+
 /// Multi-Bot collaboration room layered over an optional `SessionGroup` (`P3-T02`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1470,6 +1677,8 @@ pub struct BotRoomRecord {
     pub title: String,
     pub member_bot_ids: Vec<BotId>,
     pub lead_bot_id: BotId,
+    #[serde(default)]
+    pub reply_mode: BotRoomReplyMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_addressed_bot_id: Option<BotId>,
     pub created_at_ms: i64,
@@ -1486,6 +1695,8 @@ pub struct CreateBotRoomRequest {
     pub lead_bot_id: Option<BotId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<SessionGroupId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_mode: Option<BotRoomReplyMode>,
 }
 
 /// Result of routing a message inside a `BotRoom` (`P3-T02`).
@@ -1501,7 +1712,7 @@ pub struct BotRoomRouteOutcome {
     pub reason: String,
 }
 
-/// Request to update a multi-Bot room's title, members, or lead Bot.
+/// Request to update a multi-Bot room's title, members, lead Bot, or reply mode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateBotRoomRequest {
@@ -1512,6 +1723,8 @@ pub struct UpdateBotRoomRequest {
     pub member_bot_ids: Option<Vec<BotId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_bot_id: Option<BotId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_mode: Option<BotRoomReplyMode>,
 }
 
 /// Author role for a message stored in a multi-Bot room conversation.
@@ -2068,6 +2281,7 @@ mod tests {
             title: "Release Desk".to_string(),
             member_bot_ids: vec![b1.clone(), b2.clone()],
             lead_bot_id: b1.clone(),
+            reply_mode: BotRoomReplyMode::MentionsOnly,
             last_addressed_bot_id: Some(b2.clone()),
             created_at_ms: 100,
             updated_at_ms: 200,
@@ -2090,6 +2304,54 @@ mod tests {
                 apply_immediately: true,
             }
             .is_mutation()
+        );
+    }
+
+    #[test]
+    fn quiet_marker_and_bubble_split_respect_code_spans_and_streaming() {
+        assert!(is_bot_quiet_reply("[[QUIET]]"));
+        assert!(is_bot_quiet_reply("  [[quiet]] \n "));
+        assert!(!is_bot_quiet_reply("Hello [[QUIET]]"));
+
+        assert!(is_potential_bot_quiet_prefix("["));
+        assert!(is_potential_bot_quiet_prefix("  [[QU"));
+        assert!(is_potential_bot_quiet_prefix("[[QUIET]]"));
+        assert!(!is_potential_bot_quiet_prefix(""));
+        assert!(!is_potential_bot_quiet_prefix("你好"));
+        assert!(!is_potential_bot_quiet_prefix("[[NEXT]]"));
+
+        // Basic multi-bubble splitting & quiet drop
+        assert_eq!(
+            split_bot_message_bubbles("收到！[[NEXT]]我这就去看一下[[NEXT]]稍等我两分钟"),
+            vec!["收到！", "我这就去看一下", "稍等我两分钟"]
+        );
+        assert!(split_bot_message_bubbles("[[QUIET]]").is_empty());
+
+        // Markers inside fenced code blocks and inline code are preserved verbatim
+        let with_code =
+            "先看这段：\n```txt\nfoo [[NEXT]] bar\n```\n[[NEXT]]还有行内 `a [[NEXT]] b`";
+        assert_eq!(
+            split_bot_message_bubbles(with_code),
+            vec![
+                "先看这段：\n```txt\nfoo [[NEXT]] bar\n```",
+                "还有行内 `a [[NEXT]] b`"
+            ]
+        );
+
+        // Streaming hides partial [[QUIET]] and trailing partial [[NEXT]]
+        assert!(split_bot_message_bubbles_streaming("[[QU").is_empty());
+        assert_eq!(
+            split_bot_message_bubbles_streaming("先聊第一句 [[NE"),
+            vec!["先聊第一句"]
+        );
+        assert_eq!(
+            split_bot_message_bubbles_streaming("第一句[[NEXT]]第二句[[N"),
+            vec!["第一句", "第二句"]
+        );
+        // Inside an unclosed code fence, trailing "[" is NOT stripped
+        assert_eq!(
+            split_bot_message_bubbles_streaming("```rust\nlet x = ["),
+            vec!["```rust\nlet x = ["]
         );
     }
 

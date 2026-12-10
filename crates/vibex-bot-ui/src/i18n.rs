@@ -2929,6 +2929,126 @@ const ROWS: &[TranslationRow] = &[
         "Branco",
         "Белый"
     ),
+    row!(
+        "Chatty Bursts",
+        "短文連投",
+        "짧은 연속 말풍선",
+        "Kurze Chat-Folgen",
+        "Messages en rafale",
+        "Mensajes seguidos",
+        "Mensagens seguidas",
+        "Короткие подряд"
+    ),
+    row!(
+        "Smart Default",
+        "スマート標準",
+        "스마트 기본",
+        "Smart-Standard",
+        "Défaut intelligent",
+        "Predeterminado inteligente",
+        "Padrão inteligente",
+        "Умный по умолчанию"
+    ),
+    row!(
+        "All Members",
+        "全員参加",
+        "모든 멤버",
+        "Alle Mitglieder",
+        "Tous les membres",
+        "Todos los miembros",
+        "Todos os membros",
+        "Все участники"
+    ),
+    row!(
+        "Mentions Only",
+        "@メンションのみ",
+        "@멘션만",
+        "Nur @Erwähnungen",
+        "Mentions uniquement",
+        "Solo @menciones",
+        "Somente @menções",
+        "Только @упоминания"
+    ),
+    row!(
+        "Reply Mode",
+        "返信モード",
+        "응답 모드",
+        "Antwortmodus",
+        "Mode de réponse",
+        "Modo de respuesta",
+        "Modo de resposta",
+        "Режим ответов"
+    ),
+    row!(
+        "Replies default to the active Bot unless @mentioned. Bots can @Name teammates to hand off.",
+        "@メンションがない場合は現在の担当 Bot が返信します。Bot 同士は @名前 で自動リレーできます。",
+        "@멘션이 없으면 현재 활성 Bot이 응답합니다. Bot은 @이름으로 다음 차례를 자동 인계할 수 있습니다.",
+        "Ohne @Erwähnung antwortet der aktive Bot. Bots können per @Name automatisch übergeben.",
+        "Sans @mention, le Bot actif répond par défaut. Les Bots peuvent passer le relais via @Nom.",
+        "Sin @mención responde el Bot activo. Los Bots pueden pasar el turno mencionando @Nombre.",
+        "Sem @menção, o Bot ativo responde. Os Bots podem passar a vez mencionando @Nome.",
+        "Без @упоминания отвечает активный Bot. Боты могут передавать ход через @Имя."
+    ),
+    row!(
+        "Unaddressed messages notify all members; Bots with nothing to add stay quiet automatically.",
+        "宛先指定のないメッセージは全員に届き、発言不要な Bot は自動で静かに待機します。",
+        "지정 없는 메시지는 모든 멤버에게 전달되며, 할 말이 없는 Bot은 자동으로 조용히 유지됩니다.",
+        "Nachrichten ohne @Erwähnung gehen an alle; Bots ohne Beitrag bleiben automatisch still.",
+        "Les messages sans mention notifient tous les membres ; les Bots sans ajout restent silencieux.",
+        "Los mensajes sin mención llegan a todos; los Bots sin nada que aportar permanecen en silencio.",
+        "Mensagens sem menção avisam todos; Bots sem nada a acrescentar permanecem em silêncio.",
+        "Сообщения без @упоминания видят все; боты, которым нечего добавить, автоматически молчат."
+    ),
+    row!(
+        "Only explicit @Bot or @everyone mentions wake members; unaddressed messages stay quiet.",
+        "明示的な @Bot または @everyone のみ反応し、メンションのないメッセージには応答しません。",
+        "명시적인 @Bot 또는 @everyone 멘션에만 응답하며, 멘션 없는 메시지는 조용히 유지됩니다.",
+        "Nur explizite @Bot- oder @everyone-Erwähnungen wecken Mitglieder; anderes bleibt still.",
+        "Seules les mentions @Bot ou @everyone réveillent les membres ; les autres messages restent silencieux.",
+        "Solo las menciones @Bot o @everyone activan a los miembros; el resto permanece en silencio.",
+        "Apenas menções @Bot ou @everyone acordam os membros; o restante fica silencioso.",
+        "Отвечают только при явном @Bot или @everyone; сообщения без упоминаний остаются без ответа."
+    ),
+    row!(
+        "Replying: All members · quiet enabled",
+        "返信対象：全員 · 自動サイレント有効",
+        "응답 대상: 전체 멤버 · 자동 정숙 켜짐",
+        "Antwortet: Alle Mitglieder · Stummmodus aktiv",
+        "Réponse : Tous les membres · mode discret actif",
+        "Responde: Todos los miembros · silencio automático",
+        "Respondendo: Todos os membros · silêncio ativo",
+        "Ответят: Все участники · тихий режим"
+    ),
+    row!(
+        "Replying: All members",
+        "返信対象：全員",
+        "응답 대상: 전체 멤버",
+        "Antwortet: Alle Mitglieder",
+        "Réponse : Tous les membres",
+        "Responde: Todos los miembros",
+        "Respondendo: Todos os membros",
+        "Ответят: Все участники"
+    ),
+    row!(
+        "Replying: ",
+        "返信対象：",
+        "응답 대상: ",
+        "Antwortet: ",
+        "Réponse : ",
+        "Responde: ",
+        "Respondendo: ",
+        "Ответит: "
+    ),
+    row!(
+        "Mentions only · @mention a Bot to wake",
+        "@メンション限定 · @名前 で Bot を呼び出し",
+        "@멘션 전용 · @이름으로 Bot 호출",
+        "Nur @Erwähnungen · @Name zum Wecken",
+        "Mentions uniquement · @Nom pour réveiller",
+        "Solo @menciones · escribe @Nombre para activar",
+        "Somente @menções · use @Nome para chamar",
+        "Только @упоминания · напишите @Имя для ответа"
+    ),
 ];
 
 pub fn lookup(locale: BotSpaceLocale, en: &str) -> Option<&'static str> {

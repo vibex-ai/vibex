@@ -241,6 +241,7 @@ pub fn bot_reply_style_label_for_locale(style: BotReplyStyle, locale: Locale) ->
         BotReplyStyle::BulletPoints => {
             locale.text("Structured bullets", "结构化要点", "結構化要點")
         }
+        BotReplyStyle::ChattyBurst => locale.text("Chatty bursts", "短句连发", "短句連發"),
     }
 }
 
@@ -546,6 +547,7 @@ mod tests {
                 BotReplyStyle::Concise,
                 BotReplyStyle::WarmDetailed,
                 BotReplyStyle::BulletPoints,
+                BotReplyStyle::ChattyBurst,
             ] {
                 let label = bot_reply_style_label_for_locale(style, locale);
                 assert!(!label.is_empty());

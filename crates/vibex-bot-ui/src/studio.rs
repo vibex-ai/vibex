@@ -841,6 +841,7 @@ pub fn render_create_bot_studio(
                     BotReplyStyle::Concise,
                     BotReplyStyle::WarmDetailed,
                     BotReplyStyle::BulletPoints,
+                    BotReplyStyle::ChattyBurst,
                 ] {
                     let selected = cur_reply == rs;
                     pills = pills.child(quiet_chip(

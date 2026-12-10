@@ -1199,8 +1199,16 @@ impl VibexWorkbench {
                 lead_bot_id,
                 sticky_bot_id: _,
                 member_bot_ids,
+                reply_mode,
             } => {
-                self.update_bot_room_from_nsh(room_id, title, lead_bot_id, member_bot_ids, cx);
+                self.update_bot_room_from_nsh(
+                    room_id,
+                    title,
+                    lead_bot_id,
+                    member_bot_ids,
+                    reply_mode,
+                    cx,
+                );
             }
             BotSpaceCommand::DeleteRoom(room_id) => {
                 self.delete_bot_room_from_ui(room_id, cx);
@@ -2397,6 +2405,7 @@ impl VibexWorkbench {
             member_bot_ids,
             lead_bot_id: lead,
             group_id: None,
+            reply_mode: None,
         };
         self.bot_shell.action_error = None;
         cx.notify();
@@ -2431,6 +2440,7 @@ impl VibexWorkbench {
         title: Option<String>,
         lead_bot_id: Option<BotId>,
         member_bot_ids: Option<Vec<BotId>>,
+        reply_mode: Option<vibex_core::BotRoomReplyMode>,
         cx: &mut Context<Self>,
     ) {
         let Some(backend) = self.backend.clone() else {
@@ -2445,6 +2455,7 @@ impl VibexWorkbench {
             title: cleaned_title,
             member_bot_ids,
             lead_bot_id,
+            reply_mode,
         };
         let runner =
             gpui_tokio::Tokio::spawn(

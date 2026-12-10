@@ -11,11 +11,11 @@ use vibex_core::{
     AgentDelegationId, AgentSessionSafety, BotAutonomyPreset, BotExecutionPolicy, BotId,
     BotInboxMark, BotInboxMarkState, BotItem, BotItemId, BotItemQuestion, BotItemStatus,
     BotLookAroundConfig, BotMemoryConfig, BotPrRef, BotRecord, BotRoomMessage, BotRoomRecord,
-    BotRoomSenderKind, BotSessionKind, BotSessionLink, BotTemplateId, BotWait, BotWaitId,
-    BotWaitStatus, DelegationCollaborationKind, DelegationWakeMode, ImBindingId, ProjectId,
-    ScheduledTask, ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskTarget, SessionGroupId,
-    SessionRuntimeSelection, SessionToolSettings, VibexError, VibexResult, VibexSessionId,
-    WorkspaceId, unix_timestamp_ms,
+    BotRoomReplyMode, BotRoomSenderKind, BotSessionKind, BotSessionLink, BotTemplateId, BotWait,
+    BotWaitId, BotWaitStatus, DelegationCollaborationKind, DelegationWakeMode, ImBindingId,
+    ProjectId, ScheduledTask, ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskTarget,
+    SessionGroupId, SessionRuntimeSelection, SessionToolSettings, VibexError, VibexResult,
+    VibexSessionId, WorkspaceId, unix_timestamp_ms,
 };
 
 use crate::{
@@ -135,6 +135,7 @@ CREATE TABLE IF NOT EXISTS bot_rooms (
     title TEXT NOT NULL,
     member_bot_ids_json TEXT NOT NULL DEFAULT '[]',
     lead_bot_id TEXT NOT NULL,
+    reply_mode TEXT NOT NULL DEFAULT 'default_bot',
     last_addressed_bot_id TEXT,
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL
@@ -262,6 +263,7 @@ pub(crate) fn apply_bots(conn: &mut Connection, applied: &mut Vec<String>) -> Vi
     let has_collab_kind = table_has_column(conn, "agent_delegations", "collaboration_kind")?;
     let has_im_target_bot = table_has_column(conn, "im_bindings", "target_bot_id")?;
     let has_sched_target = table_has_column(conn, "scheduled_tasks", "target_json")?;
+    let has_room_reply_mode = table_has_column(conn, "bot_rooms", "reply_mode")?;
 
     if migration_applied(conn, VERSION)?
         && bot_tables_present(conn)?
@@ -269,6 +271,7 @@ pub(crate) fn apply_bots(conn: &mut Connection, applied: &mut Vec<String>) -> Vi
         && has_collab_kind
         && has_im_target_bot
         && has_sched_target
+        && has_room_reply_mode
     {
         return Ok(());
     }
@@ -326,6 +329,19 @@ pub(crate) fn apply_bots(conn: &mut Connection, applied: &mut Vec<String>) -> Vi
         .map_err(storage_err(
             "migration_apply_failed",
             "failed to add scheduled_tasks.target_json column",
+        ))?;
+    }
+    if !has_room_reply_mode
+        && table_exists(&tx, "bot_rooms")?
+        && !table_has_column(&tx, "bot_rooms", "reply_mode")?
+    {
+        tx.execute(
+            "ALTER TABLE bot_rooms ADD COLUMN reply_mode TEXT NOT NULL DEFAULT 'default_bot'",
+            [],
+        )
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to add bot_rooms.reply_mode column",
         ))?;
     }
 
@@ -1330,14 +1346,15 @@ impl BotRoomRepository {
         conn.execute(
             "INSERT INTO bot_rooms (
                 id, group_id, title, member_bot_ids_json, lead_bot_id,
-                last_addressed_bot_id, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                reply_mode, last_addressed_bot_id, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 room.id,
                 room.group_id.as_ref().map(SessionGroupId::as_str),
                 room.title,
                 json_to_db(&room.member_bot_ids)?,
                 room.lead_bot_id.as_str(),
+                enum_to_db(&room.reply_mode)?,
                 room.last_addressed_bot_id.as_ref().map(BotId::as_str),
                 room.created_at_ms,
                 room.updated_at_ms,
@@ -1353,7 +1370,7 @@ impl BotRoomRepository {
     pub fn get(conn: &Connection, room_id: &str) -> VibexResult<Option<BotRoomRecord>> {
         conn.query_row(
             "SELECT id, group_id, title, member_bot_ids_json, lead_bot_id,
-                    last_addressed_bot_id, created_at_ms, updated_at_ms
+                    reply_mode, last_addressed_bot_id, created_at_ms, updated_at_ms
              FROM bot_rooms WHERE id = ?1",
             params![room_id],
             Self::map_row,
@@ -1369,7 +1386,7 @@ impl BotRoomRepository {
         let mut stmt = conn
             .prepare(
                 "SELECT id, group_id, title, member_bot_ids_json, lead_bot_id,
-                        last_addressed_bot_id, created_at_ms, updated_at_ms
+                        reply_mode, last_addressed_bot_id, created_at_ms, updated_at_ms
                  FROM bot_rooms ORDER BY updated_at_ms DESC, id ASC",
             )
             .map_err(storage_err(
@@ -1396,6 +1413,7 @@ impl BotRoomRepository {
         title: Option<&str>,
         member_bot_ids: Option<&[BotId]>,
         lead_bot_id: Option<&BotId>,
+        reply_mode: Option<BotRoomReplyMode>,
     ) -> VibexResult<BotRoomRecord> {
         let mut current = Self::get(conn, room_id)?.ok_or_else(|| {
             VibexError::validation(
@@ -1431,17 +1449,21 @@ impl BotRoomRepository {
                 current.lead_bot_id = next_lead.clone();
             }
         }
+        if let Some(next_mode) = reply_mode {
+            current.reply_mode = next_mode;
+        }
         current.updated_at_ms = unix_timestamp_ms();
         conn.execute(
             "UPDATE bot_rooms
              SET title = ?2, member_bot_ids_json = ?3, lead_bot_id = ?4,
-                 last_addressed_bot_id = ?5, updated_at_ms = ?6
+                 reply_mode = ?5, last_addressed_bot_id = ?6, updated_at_ms = ?7
              WHERE id = ?1",
             params![
                 room_id,
                 current.title,
                 json_to_db(&current.member_bot_ids)?,
                 current.lead_bot_id.as_str(),
+                enum_to_db(&current.reply_mode)?,
                 current.last_addressed_bot_id.as_ref().map(BotId::as_str),
                 current.updated_at_ms,
             ],
@@ -1492,15 +1514,17 @@ impl BotRoomRepository {
     }
 
     fn map_row(row: &Row<'_>) -> rusqlite::Result<BotRoomRecord> {
+        let reply_mode: BotRoomReplyMode = enum_from_db_sql(row.get(5)?)?;
         Ok(BotRoomRecord {
             id: row.get(0)?,
             group_id: parse_optional_id_sql(row.get(1)?, SessionGroupId::parse)?,
             title: row.get(2)?,
             member_bot_ids: json_from_db_sql(row.get(3)?)?,
             lead_bot_id: parse_id_sql(row.get(4)?, BotId::parse)?,
-            last_addressed_bot_id: parse_optional_id_sql(row.get(5)?, BotId::parse)?,
-            created_at_ms: row.get(6)?,
-            updated_at_ms: row.get(7)?,
+            reply_mode,
+            last_addressed_bot_id: parse_optional_id_sql(row.get(6)?, BotId::parse)?,
+            created_at_ms: row.get(7)?,
+            updated_at_ms: row.get(8)?,
         })
     }
 }
@@ -1693,6 +1717,7 @@ mod tests {
             title: "Release Desk".to_string(),
             member_bot_ids: vec![bot.id.clone(), bot2.id.clone()],
             lead_bot_id: bot.id.clone(),
+            reply_mode: BotRoomReplyMode::DefaultBot,
             last_addressed_bot_id: None,
             created_at_ms: unix_timestamp_ms(),
             updated_at_ms: unix_timestamp_ms(),
@@ -1701,6 +1726,23 @@ mod tests {
         let updated =
             BotRoomRepository::update_last_addressed(&conn, &room.id, Some(&bot2.id)).unwrap();
         assert_eq!(updated.last_addressed_bot_id, Some(bot2.id.clone()));
+        let mode_updated = BotRoomRepository::update(
+            &conn,
+            &room.id,
+            None,
+            None,
+            None,
+            Some(BotRoomReplyMode::MentionsOnly),
+        )
+        .unwrap();
+        assert_eq!(mode_updated.reply_mode, BotRoomReplyMode::MentionsOnly);
+        assert_eq!(
+            BotRoomRepository::get(&conn, &room.id)
+                .unwrap()
+                .unwrap()
+                .reply_mode,
+            BotRoomReplyMode::MentionsOnly
+        );
         assert_eq!(BotRoomRepository::list(&conn).unwrap().len(), 1);
         BotRoomRepository::delete(&conn, &room.id).unwrap();
         assert!(BotRoomRepository::get(&conn, &room.id).unwrap().is_none());

@@ -4334,6 +4334,16 @@ pub static COPY_ROWS: &[CopyRow] = &[
         ru: "Чаты, управляющие сессией в данный момент",
     },
     CopyRow {
+        en: "Chatty bursts",
+        ja: "短文連投",
+        ko: "짧은 연속 말풍선",
+        de: "Kurze Chat-Folgen",
+        fr: "Messages courts en rafale",
+        es: "Mensajes cortos seguidos",
+        pt_br: "Mensagens curtas seguidas",
+        ru: "Короткие сообщения подряд",
+    },
+    CopyRow {
         en: "Check again",
         ja: "もう一度確認してください",
         ko: "다시 확인하세요",

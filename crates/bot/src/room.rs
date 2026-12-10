@@ -11,11 +11,14 @@
 
 use std::collections::HashSet;
 
-use vibex_core::{BotId, BotRoomRecord, BotRoomRouteOutcome};
+use vibex_core::{BotId, BotRoomRecord, BotRoomReplyMode, BotRoomRouteOutcome};
 
 /// Upper bound on concurrent room broadcast targets to guard against runaway
 /// fan-out in unusually large rooms while waking every member in normal rooms.
 pub const MAX_ROOM_BROADCAST_TARGETS: usize = 12;
+
+/// Maximum Bot-to-Bot `@mention` handoff depth within a single root user turn.
+pub const MAX_ROOM_HANDOFF_DEPTH: usize = 3;
 
 /// Member descriptor used to match `@mention` tokens in a `BotRoom`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,6 +286,290 @@ pub fn extract_room_mentions(text: &str, members: &[BotRoomMember]) -> (Vec<BotI
     (mentioned, has_everyone)
 }
 
+fn collect_unique_room_members(room: &BotRoomRecord) -> (Vec<BotId>, bool) {
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+    for bot_id in &room.member_bot_ids {
+        if seen.insert(bot_id.clone()) {
+            targets.push(bot_id.clone());
+            if targets.len() >= MAX_ROOM_BROADCAST_TARGETS {
+                break;
+            }
+        }
+    }
+    if targets.is_empty() {
+        targets.push(room.lead_bot_id.clone());
+    }
+    let truncated = room.member_bot_ids.len() > targets.len();
+    (targets, truncated)
+}
+
+/// Strips Markdown fenced code blocks, inline code spans, and `>` blockquote
+/// lines so Bot-to-Bot `@mention` handoff detection only matches live prose.
+fn strip_markdown_non_handoff_regions(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut at_line_start = true;
+    let mut fence: Option<(u8, usize)> = None;
+    let mut inline_ticks: Option<usize> = None;
+
+    while i < bytes.len() {
+        if at_line_start && inline_ticks.is_none() {
+            let mut j = i;
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+            // Check fenced code block open/close
+            if j < bytes.len() && (bytes[j] == b'`' || bytes[j] == b'~') {
+                let ch = bytes[j];
+                let mut k = j;
+                while k < bytes.len() && bytes[k] == ch {
+                    k += 1;
+                }
+                let run = k - j;
+                if run >= 3 {
+                    match fence {
+                        None => {
+                            fence = Some((ch, run));
+                            while k < bytes.len() && bytes[k] != b'\n' {
+                                k += 1;
+                            }
+                            if k < bytes.len() {
+                                k += 1;
+                            }
+                            out.push('\n');
+                            i = k;
+                            at_line_start = true;
+                            continue;
+                        }
+                        Some((fch, flen)) if fch == ch && run >= flen => {
+                            let mut rest = k;
+                            while rest < bytes.len()
+                                && (bytes[rest] == b' '
+                                    || bytes[rest] == b'\t'
+                                    || bytes[rest] == b'\r')
+                            {
+                                rest += 1;
+                            }
+                            if rest == bytes.len() || bytes[rest] == b'\n' {
+                                fence = None;
+                                out.push('\n');
+                                i = if rest < bytes.len() { rest + 1 } else { rest };
+                                at_line_start = true;
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // Skip blockquote lines (`> ...`) when outside fenced blocks
+            if fence.is_none() && j < bytes.len() && bytes[j] == b'>' {
+                let mut k = j;
+                while k < bytes.len() && bytes[k] != b'\n' {
+                    k += 1;
+                }
+                if k < bytes.len() {
+                    k += 1;
+                }
+                out.push('\n');
+                i = k;
+                at_line_start = true;
+                continue;
+            }
+        }
+
+        if fence.is_some() {
+            if bytes[i] == b'\n' {
+                out.push('\n');
+                at_line_start = true;
+            }
+            i += 1;
+            continue;
+        }
+
+        if bytes[i] == b'`' {
+            let mut k = i;
+            while k < bytes.len() && bytes[k] == b'`' {
+                k += 1;
+            }
+            let run = k - i;
+            match inline_ticks {
+                None => {
+                    inline_ticks = Some(run);
+                    out.push(' ');
+                }
+                Some(open) if open == run => {
+                    inline_ticks = None;
+                    out.push(' ');
+                }
+                _ => {}
+            }
+            at_line_start = false;
+            i = k;
+            continue;
+        }
+
+        if inline_ticks.is_some() {
+            if bytes[i] == b'\n' {
+                out.push('\n');
+                at_line_start = true;
+            }
+            i += 1;
+            continue;
+        }
+
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        at_line_start = ch == '\n';
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Extracts `@mention` handoff targets from a Bot's completed room reply.
+///
+/// Only scans prose outside Markdown code fences, inline code spans, and
+/// blockquotes. Ignores `@everyone` broadcasts and self-mentions to prevent
+/// runaway fan-out or self-loops.
+pub fn extract_room_reply_handoff_mentions(
+    reply_text: &str,
+    members: &[BotRoomMember],
+    speaker_bot_id: &BotId,
+) -> Vec<BotId> {
+    let cleaned = strip_markdown_non_handoff_regions(reply_text);
+    let (mentioned, _has_everyone) = extract_room_mentions(&cleaned, members);
+    mentioned
+        .into_iter()
+        .filter(|bot_id| bot_id != speaker_bot_id)
+        .collect()
+}
+
+/// Live preview of which room member(s) will respond to a composer draft.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotRoomDraftAudience {
+    AllMembers {
+        bot_ids: Vec<BotId>,
+        explicit_everyone: bool,
+    },
+    Mentioned {
+        bot_ids: Vec<BotId>,
+    },
+    Others {
+        bot_ids: Vec<BotId>,
+    },
+    DefaultTarget {
+        bot_id: BotId,
+        is_sticky: bool,
+    },
+    SilentMentionsOnly,
+    None,
+}
+
+/// Computes the exact audience preview for a room composer draft, mirroring
+/// [`route_bot_room_message`].
+pub fn preview_room_draft_audience(
+    room: &BotRoomRecord,
+    members: &[BotRoomMember],
+    draft: &str,
+) -> BotRoomDraftAudience {
+    let member_set: HashSet<&BotId> = room.member_bot_ids.iter().collect();
+    let (explicit_mentions, has_everyone_mention) = extract_room_mentions(draft, members);
+
+    if has_everyone_mention {
+        let (targets, _) = collect_unique_room_members(room);
+        return if targets.is_empty() {
+            BotRoomDraftAudience::None
+        } else {
+            BotRoomDraftAudience::AllMembers {
+                bot_ids: targets,
+                explicit_everyone: true,
+            }
+        };
+    }
+
+    let valid_mentions: Vec<BotId> = explicit_mentions
+        .into_iter()
+        .filter(|bot_id| member_set.contains(bot_id))
+        .collect();
+    if !valid_mentions.is_empty() {
+        return BotRoomDraftAudience::Mentioned {
+            bot_ids: valid_mentions,
+        };
+    }
+
+    match room.reply_mode {
+        BotRoomReplyMode::MentionsOnly => BotRoomDraftAudience::SilentMentionsOnly,
+        BotRoomReplyMode::All => {
+            let (targets, _) = collect_unique_room_members(room);
+            if targets.is_empty() {
+                BotRoomDraftAudience::None
+            } else {
+                BotRoomDraftAudience::AllMembers {
+                    bot_ids: targets,
+                    explicit_everyone: false,
+                }
+            }
+        }
+        BotRoomReplyMode::DefaultBot => {
+            if is_natural_broadcast_message(draft) {
+                let (targets, _) = collect_unique_room_members(room);
+                return if targets.is_empty() {
+                    BotRoomDraftAudience::None
+                } else {
+                    BotRoomDraftAudience::AllMembers {
+                        bot_ids: targets,
+                        explicit_everyone: false,
+                    }
+                };
+            }
+            if is_addressing_others_message(draft)
+                && let Some(last_bot_id) = room.last_addressed_bot_id.as_ref()
+            {
+                let mut others = Vec::new();
+                let mut seen_others = HashSet::new();
+                for bot_id in &room.member_bot_ids {
+                    if bot_id != last_bot_id && seen_others.insert(bot_id.clone()) {
+                        others.push(bot_id.clone());
+                        if others.len() >= MAX_ROOM_BROADCAST_TARGETS {
+                            break;
+                        }
+                    }
+                }
+                if !others.is_empty() {
+                    return BotRoomDraftAudience::Others { bot_ids: others };
+                }
+            }
+            if let Some(last) = room
+                .last_addressed_bot_id
+                .as_ref()
+                .filter(|bot_id| member_set.contains(bot_id))
+            {
+                return BotRoomDraftAudience::DefaultTarget {
+                    bot_id: last.clone(),
+                    is_sticky: true,
+                };
+            }
+            let fallback = if member_set.contains(&room.lead_bot_id) {
+                Some(room.lead_bot_id.clone())
+            } else {
+                room.member_bot_ids.first().cloned()
+            };
+            match fallback {
+                Some(bot_id) => BotRoomDraftAudience::DefaultTarget {
+                    bot_id,
+                    is_sticky: false,
+                },
+                None => BotRoomDraftAudience::None,
+            }
+        }
+    }
+}
+
 /// Resolves which Bot(s) in a `BotRoom` should wake for a single incoming message.
 pub fn route_bot_room_message(
     room: &BotRoomRecord,
@@ -292,27 +579,11 @@ pub fn route_bot_room_message(
 ) -> BotRoomRouteOutcome {
     let member_set: HashSet<&BotId> = room.member_bot_ids.iter().collect();
     let (explicit_mentions, has_everyone_mention) = extract_room_mentions(text, members);
-    let natural_broadcast = explicit_mentions.is_empty()
-        && peer_requested_bot_ids.is_empty()
-        && is_natural_broadcast_message(text);
 
-    // 1. Broadcast (`@everyone` / `@所有人` or natural-language all-member prompt):
-    // wake all unique room members (up to `MAX_ROOM_BROADCAST_TARGETS`).
-    if has_everyone_mention || natural_broadcast {
-        let mut targets = Vec::new();
-        let mut seen = HashSet::new();
-        for bot_id in &room.member_bot_ids {
-            if seen.insert(bot_id.clone()) {
-                targets.push(bot_id.clone());
-                if targets.len() >= MAX_ROOM_BROADCAST_TARGETS {
-                    break;
-                }
-            }
-        }
-        if targets.is_empty() {
-            targets.push(room.lead_bot_id.clone());
-            seen.insert(room.lead_bot_id.clone());
-        }
+    // 1. Explicit `@everyone` / `@所有人` always broadcasts to all active members.
+    if has_everyone_mention {
+        let (targets, truncated) = collect_unique_room_members(room);
+        let seen: HashSet<&BotId> = targets.iter().collect();
         let mut deduped = Vec::new();
         for bot_id in explicit_mentions
             .iter()
@@ -322,19 +593,13 @@ pub fn route_bot_room_message(
                 deduped.push(bot_id.clone());
             }
         }
-        let truncated = room.member_bot_ids.len() > targets.len();
-        let reason = if has_everyone_mention {
-            "Broadcast @everyone message to all active room members.".to_string()
-        } else {
-            "Detected all-member group prompt; routed to all active room members.".to_string()
-        };
         return BotRoomRouteOutcome {
             room_id: room.id.clone(),
             target_bot_ids: targets,
             deduped_bot_ids: deduped,
             used_sticky_routing: false,
             used_everyone_funnel: truncated,
-            reason,
+            reason: "Broadcast @everyone message to all active room members.".to_string(),
         };
     }
 
@@ -376,55 +641,93 @@ pub fn route_bot_room_message(
         };
     }
 
-    // 3. Addressing "the others" (e.g. "其他人呢？" / "anyone else?"): wake the
-    // remaining member(s) other than `last_addressed_bot_id`.
-    if is_addressing_others_message(text)
-        && let Some(last_bot_id) = room.last_addressed_bot_id.as_ref()
-    {
-        let mut others = Vec::new();
-        let mut seen_others = HashSet::new();
-        for bot_id in &room.member_bot_ids {
-            if bot_id != last_bot_id && seen_others.insert(bot_id.clone()) {
-                others.push(bot_id.clone());
-                if others.len() >= MAX_ROOM_BROADCAST_TARGETS {
-                    break;
-                }
-            }
-        }
-        if !others.is_empty() {
-            return BotRoomRouteOutcome {
+    // 3. Unaddressed message routing governed by `room.reply_mode`.
+    match room.reply_mode {
+        BotRoomReplyMode::MentionsOnly => BotRoomRouteOutcome {
+            room_id: room.id.clone(),
+            target_bot_ids: Vec::new(),
+            deduped_bot_ids: Vec::new(),
+            used_sticky_routing: false,
+            used_everyone_funnel: false,
+            reason: "Mentions-only mode: no explicit @mention provided; staying quiet.".to_string(),
+        },
+        BotRoomReplyMode::All => {
+            let (targets, truncated) = collect_unique_room_members(room);
+            BotRoomRouteOutcome {
                 room_id: room.id.clone(),
-                target_bot_ids: others,
+                target_bot_ids: targets,
                 deduped_bot_ids: Vec::new(),
                 used_sticky_routing: false,
-                used_everyone_funnel: false,
-                reason: "Routed follow-up to the other room member(s).".to_string(),
-            };
-        }
-    }
-
-    // 4. Unaddressed follow-up: sticky route to `last_addressed_bot_id` (or fallback to lead).
-    let sticky_bot = room
-        .last_addressed_bot_id
-        .as_ref()
-        .filter(|bot_id| member_set.contains(bot_id))
-        .cloned()
-        .or_else(|| {
-            if member_set.contains(&room.lead_bot_id) {
-                Some(room.lead_bot_id.clone())
-            } else {
-                room.member_bot_ids.first().cloned()
+                used_everyone_funnel: truncated,
+                reason: "Room reply mode is all-members; routed to all active members.".to_string(),
             }
-        });
+        }
+        BotRoomReplyMode::DefaultBot => {
+            // 3a. Natural-language all-member prompt wakes all active room members.
+            if is_natural_broadcast_message(text) {
+                let (targets, truncated) = collect_unique_room_members(room);
+                return BotRoomRouteOutcome {
+                    room_id: room.id.clone(),
+                    target_bot_ids: targets,
+                    deduped_bot_ids: Vec::new(),
+                    used_sticky_routing: false,
+                    used_everyone_funnel: truncated,
+                    reason: "Detected all-member group prompt; routed to all active room members."
+                        .to_string(),
+                };
+            }
 
-    let target_bot_ids = sticky_bot.into_iter().collect();
-    BotRoomRouteOutcome {
-        room_id: room.id.clone(),
-        target_bot_ids,
-        deduped_bot_ids: Vec::new(),
-        used_sticky_routing: true,
-        used_everyone_funnel: false,
-        reason: "No @mention provided; routed via lastAddressedBot sticky routing.".to_string(),
+            // 3b. Addressing "the others" wakes remaining member(s) besides `last_addressed_bot_id`.
+            if is_addressing_others_message(text)
+                && let Some(last_bot_id) = room.last_addressed_bot_id.as_ref()
+            {
+                let mut others = Vec::new();
+                let mut seen_others = HashSet::new();
+                for bot_id in &room.member_bot_ids {
+                    if bot_id != last_bot_id && seen_others.insert(bot_id.clone()) {
+                        others.push(bot_id.clone());
+                        if others.len() >= MAX_ROOM_BROADCAST_TARGETS {
+                            break;
+                        }
+                    }
+                }
+                if !others.is_empty() {
+                    return BotRoomRouteOutcome {
+                        room_id: room.id.clone(),
+                        target_bot_ids: others,
+                        deduped_bot_ids: Vec::new(),
+                        used_sticky_routing: false,
+                        used_everyone_funnel: false,
+                        reason: "Routed follow-up to the other room member(s).".to_string(),
+                    };
+                }
+            }
+
+            // 3c. Sticky route to `last_addressed_bot_id` (or fallback to lead).
+            let sticky_bot = room
+                .last_addressed_bot_id
+                .as_ref()
+                .filter(|bot_id| member_set.contains(bot_id))
+                .cloned()
+                .or_else(|| {
+                    if member_set.contains(&room.lead_bot_id) {
+                        Some(room.lead_bot_id.clone())
+                    } else {
+                        room.member_bot_ids.first().cloned()
+                    }
+                });
+
+            let target_bot_ids = sticky_bot.into_iter().collect();
+            BotRoomRouteOutcome {
+                room_id: room.id.clone(),
+                target_bot_ids,
+                deduped_bot_ids: Vec::new(),
+                used_sticky_routing: true,
+                used_everyone_funnel: false,
+                reason: "No @mention provided; routed via lastAddressedBot sticky routing."
+                    .to_string(),
+            }
+        }
     }
 }
 
@@ -442,6 +745,7 @@ mod tests {
             title: "Release Desk".to_string(),
             member_bot_ids: vec![lead.clone(), review.clone(), release.clone()],
             lead_bot_id: lead.clone(),
+            reply_mode: BotRoomReplyMode::DefaultBot,
             last_addressed_bot_id: Some(review.clone()),
             created_at_ms: 1,
             updated_at_ms: 1,
@@ -535,5 +839,83 @@ mod tests {
         let outcome =
             route_bot_room_message(&room, &members, "@eng-lead，@reviewer你们一起看看", &[]);
         assert_eq!(outcome.target_bot_ids, vec![lead, review]);
+    }
+
+    #[test]
+    fn mentions_only_mode_stays_quiet_without_explicit_mentions() {
+        let (mut room, members, lead, review, release) = sample_room();
+        room.reply_mode = BotRoomReplyMode::MentionsOnly;
+
+        let unaddressed = route_bot_room_message(&room, &members, "让所有人都说句话", &[]);
+        assert!(unaddressed.target_bot_ids.is_empty());
+        assert_eq!(
+            preview_room_draft_audience(&room, &members, "随便聊聊"),
+            BotRoomDraftAudience::SilentMentionsOnly
+        );
+
+        let explicit = route_bot_room_message(&room, &members, "@reviewer 帮我看下", &[]);
+        assert_eq!(explicit.target_bot_ids, vec![review.clone()]);
+
+        let everyone = route_bot_room_message(&room, &members, "@everyone 开会", &[]);
+        assert_eq!(everyone.target_bot_ids, vec![lead, review, release]);
+    }
+
+    #[test]
+    fn all_mode_wakes_all_members_on_unaddressed_but_honors_explicit_mention() {
+        let (mut room, members, lead, review, release) = sample_room();
+        room.reply_mode = BotRoomReplyMode::All;
+
+        let unaddressed = route_bot_room_message(&room, &members, "今天怎么安排？", &[]);
+        assert_eq!(
+            unaddressed.target_bot_ids,
+            vec![lead, review.clone(), release]
+        );
+        assert!(!unaddressed.used_sticky_routing);
+
+        let targeted = route_bot_room_message(&room, &members, "@reviewer 只看这个 diff", &[]);
+        assert_eq!(targeted.target_bot_ids, vec![review]);
+    }
+
+    #[test]
+    fn handoff_extraction_ignores_code_blocks_inline_code_quotes_self_and_everyone() {
+        let (_room, members, lead, review, release) = sample_room();
+        let reply = "\
+I checked the diff — looks good to me.
+> Quoted: @eng-lead said earlier
+```txt
+@eng-lead inside fenced code
+```
+Also ignore `@eng-lead` in inline code, @everyone, and self @reviewer.
+Over to @release-bot to cut the tag!";
+        let targets = extract_room_reply_handoff_mentions(reply, &members, &review);
+        assert_eq!(targets, vec![release]);
+        assert!(!targets.contains(&lead));
+        assert!(!targets.contains(&review));
+    }
+
+    #[test]
+    fn draft_preview_matches_routing_modes() {
+        let (mut room, members, lead, review, release) = sample_room();
+        assert_eq!(
+            preview_room_draft_audience(&room, &members, ""),
+            BotRoomDraftAudience::DefaultTarget {
+                bot_id: review.clone(),
+                is_sticky: true,
+            }
+        );
+        assert_eq!(
+            preview_room_draft_audience(&room, &members, "@release-bot ready?"),
+            BotRoomDraftAudience::Mentioned {
+                bot_ids: vec![release.clone()],
+            }
+        );
+        room.reply_mode = BotRoomReplyMode::All;
+        assert_eq!(
+            preview_room_draft_audience(&room, &members, "hello"),
+            BotRoomDraftAudience::AllMembers {
+                bot_ids: vec![lead, review, release],
+                explicit_everyone: false,
+            }
+        );
     }
 }
