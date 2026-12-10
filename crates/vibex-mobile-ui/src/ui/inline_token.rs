@@ -770,6 +770,9 @@ fn match_at_reference(
     }
     let mut best_known: Option<(usize, &KnownInlineEntity)> = None;
     for entity in known {
+        if !matches!(entity.kind, InlineTokenKind::Agent | InlineTokenKind::Bot) {
+            continue;
+        }
         let name = entity.name.trim();
         if name.is_empty() {
             continue;
@@ -1035,6 +1038,36 @@ mod tests {
             classify_attachment_item("application/json", "card", "vibex://ui/s1"),
             InlineTokenKind::UiSurface
         );
+    }
+
+    #[test]
+    fn session_title_does_not_swallow_at_file_message() {
+        let message = "@仲裁文书公告.zip 这个 zip 里有大量的劳动纠纷仲裁案例，帮我导入知识库";
+        let known = vec![
+            KnownInlineEntity {
+                kind: InlineTokenKind::Session,
+                name: message.to_string(),
+                target: "vibex://session/session_auto_1".to_string(),
+                agent_identity: None,
+            },
+            KnownInlineEntity {
+                kind: InlineTokenKind::Session,
+                name: message.trim_start_matches('@').to_string(),
+                target: "vibex://session/session_auto_2".to_string(),
+                agent_identity: None,
+            },
+        ];
+        let spans = scan_inline_tokens(message, &known, true, false);
+        assert_eq!(spans.len(), 1, "unexpected spans: {spans:?}");
+        assert_eq!(spans[0].token.kind, InlineTokenKind::File);
+        assert_eq!(spans[0].token.label, "仲裁文书公告.zip");
+        assert_eq!(spans[0].token.target, "仲裁文书公告.zip");
+
+        let uri_spans =
+            scan_inline_tokens("参考 vibex://session/session_auto_1", &known, true, false);
+        assert_eq!(uri_spans.len(), 1);
+        assert_eq!(uri_spans[0].token.kind, InlineTokenKind::Session);
+        assert_eq!(uri_spans[0].token.label, message);
     }
 }
 

@@ -124,7 +124,7 @@ pub struct InlineTokenSpan {
 }
 
 /// A workspace-known collaborator Agent, Bot, or Session used to resolve bare
-/// `@Name` mentions and `vibex://...` links in prose.
+/// `@Agent` / `@Bot` mentions and `vibex://...` links in prose.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct KnownInlineEntity {
     pub kind: InlineTokenKind,
@@ -1112,9 +1112,18 @@ fn match_at_mention(
         return best_mention;
     }
 
-    // 2. Known Agents, Bots, and Sessions (longest name first).
+    // 2. Known Agents and Bots (longest name first).
+    // Sessions are excluded from bare `@title` scanning: explicit `@session`
+    // mentions are carried in `mentions` (step 1) and `vibex://session/...`
+    // links resolve titles via `classify_vibex_uri`. Session titles are
+    // free-form prose — and a new session's auto-derived title is literally
+    // its first user message — so matching them here would swallow an entire
+    // `@file ...` message into a single Session token.
     let mut best_known: Option<(usize, InlineToken)> = None;
     for entity in known {
+        if !matches!(entity.kind, InlineTokenKind::Agent | InlineTokenKind::Bot) {
+            continue;
+        }
         let name = entity.name.trim().trim_start_matches('@').trim();
         if name.is_empty() {
             continue;
@@ -1574,5 +1583,36 @@ mod tests {
         assert_eq!(image.kind, InlineTokenKind::Image);
 
         assert!(classify_markdown_link("https://example.com", "Example", &known).is_none());
+    }
+
+    #[test]
+    fn auto_session_title_does_not_swallow_at_file_user_message() {
+        let message = "@仲裁文书公告.zip 这个 zip 里有大量的劳动纠纷仲裁案例，你帮我把这些 PDF 案例放入到 @flex-work-ai 项目的知识库（PG）中，用于 AI 回答可以查询作为案例进行引用";
+        let session_id = "session_a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4";
+        let known = vec![
+            // Simulates the current session's auto-derived title right after sending
+            // the first message (starts with `@file ...`).
+            KnownInlineEntity::session(message, session_id),
+            // Simulates another session whose title matches the unprefixed text.
+            KnownInlineEntity::session(
+                message.trim_start_matches('@'),
+                "session_b1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4",
+            ),
+        ];
+
+        let spans = scan_inline_tokens(message, &[], &known, InlineScanOptions::USER_MESSAGE);
+        assert_eq!(spans.len(), 1, "unexpected spans: {spans:?}");
+        assert_eq!(spans[0].start, 0);
+        assert_eq!(spans[0].end, "@仲裁文书公告.zip".len());
+        assert_eq!(spans[0].token.kind, InlineTokenKind::File);
+        assert_eq!(spans[0].token.label, "仲裁文书公告.zip");
+        assert_eq!(spans[0].token.target, "仲裁文书公告.zip");
+
+        // `vibex://session/...` URIs still resolve their display title via `known`.
+        let uri_text = format!("请查看 vibex://session/{session_id}");
+        let uri_spans = scan_inline_tokens(&uri_text, &[], &known, InlineScanOptions::USER_MESSAGE);
+        assert_eq!(uri_spans.len(), 1, "unexpected uri spans: {uri_spans:?}");
+        assert_eq!(uri_spans[0].token.kind, InlineTokenKind::Session);
+        assert_eq!(uri_spans[0].token.label, message);
     }
 }
