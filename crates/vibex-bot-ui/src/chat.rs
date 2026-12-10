@@ -19,7 +19,7 @@ use vibex_ui::bot_avatar::{AvatarMood, AvatarMotionState, GazeTarget};
 
 use crate::{
     avatar::{
-        AvatarLiveClock, bot_avatar_circle, bot_avatar_live, bot_avatar_live_passive,
+        AvatarLiveClock, bot_avatar_circle, bot_avatar_live_passive,
         bot_avatar_live_passive_motion, bot_group_avatar,
     },
     bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot},
@@ -1270,6 +1270,37 @@ pub fn render_direct_chat_stage(
         })
     };
 
+    let is_initial_empty_memo = {
+        let bot_id = bot_id.clone();
+        computed(move || {
+            let pending = pending_outgoing.get();
+            snapshot.with(|snap| {
+                let Some(status) = snap.statuses.iter().find(|s| s.bot.id == bot_id) else {
+                    return false;
+                };
+                let (visible_entries, has_active_streaming) =
+                    collect_direct_chat_entries(&snap.direct_timeline);
+                let (persisted_user_count, persisted_reply_count) =
+                    direct_timeline_counts(&snap.direct_timeline);
+                let is_working =
+                    matches!(status.expression, BotExpressionState::Working) || snap.is_sending;
+                let effective_pending = pending.effective_direct(
+                    persisted_user_count,
+                    persisted_reply_count,
+                    has_active_streaming,
+                    is_working,
+                    snap.action_error.as_deref(),
+                );
+                let show_typing =
+                    (is_working || effective_pending.awaiting_reply) && !has_active_streaming;
+                visible_entries.is_empty()
+                    && effective_pending.optimistic_messages.is_empty()
+                    && status.needs_you.is_empty()
+                    && !show_typing
+            })
+        })
+    };
+
     let floating_capsule = view()
         .absolute()
         .top(px(8.0))
@@ -1280,21 +1311,21 @@ pub fn render_direct_chat_stage(
         .justify_center()
         .pointer_events(PointerEvents::None)
         .opacity(move || {
-            if inspector_open.get() {
+            if inspector_open.get() || is_initial_empty_memo.get() {
                 0.0_f32
             } else {
                 1.0_f32
             }
         })
         .scale(move || {
-            if inspector_open.get() {
+            if inspector_open.get() || is_initial_empty_memo.get() {
                 0.88_f32
             } else {
                 1.0_f32
             }
         })
         .translate_y(move || {
-            if inspector_open.get() {
+            if inspector_open.get() || is_initial_empty_memo.get() {
                 px(-10.0)
             } else {
                 px(0.0)
@@ -1304,6 +1335,9 @@ pub fn render_direct_chat_stage(
         .duration(180.0)
         .ease_out()
         .child(dynamic(move || {
+            if is_initial_empty_memo.get() {
+                return view().into_element();
+            }
             let Some(hdr) = header_memo.get() else {
                 return view().into_element();
             };
@@ -1314,13 +1348,13 @@ pub fn render_direct_chat_stage(
             let has_soul_drift = hdr.has_soul_drift;
             button()
                 .on_press(move || {
-                    if !inspector_open.get() {
+                    if !inspector_open.get() && !is_initial_empty_memo.get() {
                         avatar_clock.trigger_happy();
                         inspector_open.set(true);
                     }
                 })
                 .pointer_events(move || {
-                    if inspector_open.get() {
+                    if inspector_open.get() || is_initial_empty_memo.get() {
                         PointerEvents::None
                     } else {
                         PointerEvents::Auto
@@ -1598,12 +1632,23 @@ pub fn render_direct_chat_stage(
             );
             let user_reactions = collect_user_message_reactions(&snap.direct_timeline);
 
+            let show_typing_early =
+                (is_working || effective_pending.awaiting_reply) && !has_active_streaming;
+            let is_initial_empty = visible_entries.is_empty()
+                && effective_pending.optimistic_messages.is_empty()
+                && status.needs_you.is_empty()
+                && !show_typing_early;
+
             let mut stream = view()
                 .w_full()
                 .min_w(px(0.0))
                 .max_w(px(760.0))
                 .px(px(24.0))
-                .pt(px(108.0))
+                .pt(if is_initial_empty {
+                    px(48.0)
+                } else {
+                    px(108.0)
+                })
                 .pb(px(18.0));
 
             if has_banners {
@@ -2261,12 +2306,23 @@ pub fn render_direct_chat_stage(
                         .items_center()
                         .gap(px(12.0))
                         .child(
-                            view()
+                            button()
+                                .on_press(move || {
+                                    let next = !inspector_open.get();
+                                    if next {
+                                        avatar_clock.trigger_happy();
+                                    }
+                                    inspector_open.set(next);
+                                })
                                 .p(px(4.0))
+                                .rounded_full()
+                                .cursor_pointer()
                                 .transition_all()
                                 .duration(150.0)
+                                .ease_out()
                                 .hover(|s| s.scale(1.06))
-                                .child(bot_avatar_live(
+                                .active(|s| s.scale(0.96))
+                                .child(bot_avatar_live_passive(
                                     bot.id.as_str(),
                                     &bot.avatar,
                                     status.expression,
@@ -6253,5 +6309,177 @@ mod tests {
             closed_frame.size.height.0,
             open_frame.size.height.0
         );
+    }
+
+    #[test]
+    fn direct_chat_empty_state_hides_top_floating_capsule() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            AttributedText, Core, MountItem, Points, Size, TextEngine, TextLayout,
+            element::{IntoElement, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig, BotRecord,
+            BotReplyStyle, BotStatusSnapshot, SessionToolSettings, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceSnapshot},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points((natural_w / max).ceil().max(1.0) * 20.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        fn build_stage(with_message: bool) -> impl IntoElement {
+            let bot = BotRecord {
+                id: BotId::new(),
+                slug: "bot-empty".into(),
+                name: "UniqueCapsuleBot".into(),
+                description: "Helper".into(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: None,
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            };
+            let bot_id = bot.id.clone();
+            let mut snap = BotSpaceSnapshot::default();
+            snap.statuses.push(BotStatusSnapshot {
+                bot,
+                expression: BotExpressionState::Idle,
+                active_workers: Vec::new(),
+                needs_you: Vec::new(),
+                pending_waits: Vec::new(),
+                open_items: Vec::new(),
+                unread_count: 0,
+                first_look: None,
+                authority_host_label: "local".into(),
+                is_headless_server: false,
+                quota_resume_at_ms: None,
+            });
+            if with_message {
+                snap.direct_timeline.push(make_item(
+                    1,
+                    1_000,
+                    TimelinePayload::UserMessage(UserMessagePayload {
+                        text: "hello".into(),
+                        ..Default::default()
+                    }),
+                ));
+            }
+            let snapshot = signal(snap.clone());
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let (bridge, _rx) = BotSpaceBridge::new(snap);
+            let composer_text = signal(String::new());
+            let reply_quote = signal(None);
+            let quick_menu_open = signal(false);
+            let runtime_menu_open = signal(false);
+            let runtime_picker = BotRuntimePickerSignals::new();
+            let inspector_open = signal(false);
+            let inspector_tab = signal(0usize);
+            let avatar_clock = use_avatar_clock();
+
+            view()
+                .size_full()
+                .flex_row()
+                .overflow_hidden()
+                .child(super::render_direct_chat_stage(
+                    bot_id,
+                    snapshot,
+                    theme_memo,
+                    bridge,
+                    composer_text,
+                    reply_quote,
+                    quick_menu_open,
+                    runtime_menu_open,
+                    runtime_picker,
+                    inspector_open,
+                    inspector_tab,
+                    avatar_clock,
+                ))
+        }
+
+        #[component]
+        fn EmptyStage() -> impl IntoElement {
+            build_stage(false)
+        }
+
+        #[component]
+        fn ActiveStage() -> impl IntoElement {
+            build_stage(true)
+        }
+
+        let count_bot_name_nodes = |root: Root| {
+            let mut core = Core::new(
+                SimpleTextEngine,
+                Size {
+                    width: Points(960.0),
+                    height: Points(680.0),
+                },
+            );
+            core.mount_root(&root);
+            let batch = core.commit().expect("commit stage");
+            batch
+                .items
+                .into_iter()
+                .filter(|item| {
+                    matches!(
+                        item,
+                        MountItem::Text { text, .. } if text.text == "UniqueCapsuleBot"
+                    )
+                })
+                .count()
+        };
+
+        // Empty state renders the Bot name only once (in the central hero), never duplicated
+        // in the top floating capsule; once messages exist, the top capsule renders it once.
+        assert_eq!(count_bot_name_nodes(Root::new::<EmptyStage>(|| ())), 1);
+        assert_eq!(count_bot_name_nodes(Root::new::<ActiveStage>(|| ())), 1);
     }
 }

@@ -657,6 +657,22 @@ impl VibexWorkbench {
         (agent_icons, model_icons, source_icons)
     }
 
+    /// Opens the Create Bot studio home page inside the Bots workbench.
+    pub(super) fn open_create_bot_home(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_sidebar_for_navigation();
+        self.bot_shell.bot_mode = true;
+        self.settings_open = false;
+        self.new_session_open = false;
+        self.bot_shell.action_error = None;
+        self.bot_shell.nsh_file_preview = None;
+        self.bot_shell.nsh_idle_review_open = false;
+        self.bot_shell.nsh_subview = Some(BotNshSubView::CreateBot);
+        if self.runtime_catalog.is_none() {
+            self.load_agent_runtime_catalog(cx);
+        }
+        cx.notify();
+    }
+
     fn handle_bot_nsh_command(&mut self, cmd: BotSpaceCommand, cx: &mut Context<Self>) {
         match cmd {
             BotSpaceCommand::SelectBot(bot_id) => {
@@ -677,12 +693,7 @@ impl VibexWorkbench {
                 cx.notify();
             }
             BotSpaceCommand::OpenCreateBot => {
-                self.bot_shell.action_error = None;
-                self.bot_shell.nsh_subview = Some(BotNshSubView::CreateBot);
-                if self.runtime_catalog.is_none() {
-                    self.load_agent_runtime_catalog(cx);
-                }
-                cx.notify();
+                self.open_create_bot_home(cx);
             }
             BotSpaceCommand::CloseSubView => {
                 self.bot_shell.nsh_subview = None;

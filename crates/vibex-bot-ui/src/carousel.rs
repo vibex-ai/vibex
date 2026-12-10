@@ -1133,15 +1133,7 @@ pub fn bot_adoption_stage(
                     );
             }
 
-            view().child(
-                text(locale.tr(
-                    "Drag to rotate 3D · Scroll to browse · Click any Bot to adopt",
-                    "按住拖动旋转 3D 视角 · 滚轮浏览 · 点击任意 Bot 开始领养",
-                    "按住拖曳旋轉 3D 視角 · 滾輪瀏覽 · 點擊任意 Bot 開始領養",
-                ))
-                .text_size(px(11.5))
-                .text_color(with_alpha(theme.fg_muted, 0.8)),
-            )
+            view()
         }));
 
     view()

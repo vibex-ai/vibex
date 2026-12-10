@@ -1091,40 +1091,7 @@ pub fn render_create_bot_studio(
 
         sheet.child(view().pt(px(8.0)).child(adopt_cta))
     } else {
-        // Phase 0: Browsing invitation + 4 classic shape quick-jumps + 3 role archetypes
-        let flagship_chips = {
-            let mut row = view()
-                .w_full()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_center()
-                .gap(px(8.0));
-            for (idx, preset) in presets.iter().take(4).enumerate() {
-                let p_clone = preset.clone();
-                let pp = bot_palette(preset.default_color, theme.dark);
-                row = row.child(quiet_chip(
-                    preset_label(preset, locale),
-                    Some(pp.accent),
-                    None,
-                    false,
-                    theme,
-                    move || {
-                        let now = avatar_clock.peek_time_secs();
-                        sig.selected_preset_idx.set(Some(idx));
-                        sig.custom_silhouette.set(Some(p_clone.spec.clone()));
-                        sig.color.set(p_clone.default_color);
-                        sig.pet_whisper.set(None);
-                        sig.preview_motion.set(AvatarMotionState::Idle);
-                        sig.carousel.center_preset(idx, preset_count, true);
-                        sig.carousel.trigger_celebrate(&p_clone.spec.id, now, 1.85);
-                        avatar_clock.trigger_cheering();
-                    },
-                ));
-            }
-            row
-        };
-
+        // Phase 0: Minimalist browsing headline + 3 role archetypes
         let archetypes = [
             (
                 locale.tr("Engineering Partner", "工程搭档", "工程搭檔"),
@@ -1216,28 +1183,15 @@ pub fn render_create_bot_studio(
                 "領養你的第一位 Bot 夥伴",
             )
         };
-        let subtitle = if can_close {
-            locale.tr(
-                "Click any Bot above to bring it to center and make it yours, or jump straight into a classic shape.",
-                "点击上方任意形象，它会跳到中央等待你起名；也可以直接选一款经典造型或角色模板开始。",
-                "點擊上方任意形象，它會跳到中央等待你取名；也可以直接選一款經典造型或角色範本開始。",
-            )
-        } else {
-            locale.tr(
-                "Persistent specialist AI teammates with long-term memory, routines, and group collaboration. Click any Bot above to begin.",
-                "拥有长期记忆、例行任务与多 Bot 群聊协作能力的专属 AI 队友。点击上方任意形象即可开始领养。",
-                "擁有長期記憶、例行任務與多 Bot 群聊協作能力的專屬 AI 隊友。點擊上方任意形象即可開始領養。",
-            )
-        };
 
         view()
             .w_full()
             .max_w(px(540.0))
             .px(px(24.0))
-            .pt(px(24.0))
+            .pt(px(16.0))
             .pb(px(36.0))
             .items_center()
-            .gap(px(14.0))
+            .gap(px(16.0))
             .child(
                 text(headline)
                     .text_size(px(26.0))
@@ -1246,17 +1200,9 @@ pub fn render_create_bot_studio(
                     .text_center(),
             )
             .child(
-                text(subtitle)
-                    .text_size(px(13.5))
-                    .line_height(px(21.0))
-                    .text_color(theme.fg_muted)
-                    .text_center(),
-            )
-            .child(view().pt(px(10.0)).w_full().child(flagship_chips))
-            .child(
                 view()
                     .w_full()
-                    .pt(px(6.0))
+                    .pt(px(2.0))
                     .items_center()
                     .gap(px(8.0))
                     .child(

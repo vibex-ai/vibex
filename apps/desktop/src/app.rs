@@ -63827,6 +63827,11 @@ impl VibexWorkbench {
             !self.bot_shell.bot_mode && self.ui_state.workbench.active_tab == "management";
         let usage_selected =
             !self.bot_shell.bot_mode && self.ui_state.workbench.active_tab == "usage";
+        let top_action_label = if self.bot_shell.bot_mode {
+            locale::text("New Bot", "新建 Bot", "新建 Bot")
+        } else {
+            strings.sidebar_new_session
+        };
         let top_nav = v_flex()
             .flex_none()
             .gap_1()
@@ -63841,11 +63846,15 @@ impl VibexWorkbench {
                     .justify_start()
                     .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
                     .icon(Icon::new(IconName::Plus).mr_2())
-                    .label(strings.sidebar_new_session)
+                    .label(top_action_label)
                     .child(div().flex_1())
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.open_new_session(None, window, cx)),
-                    ),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.bot_shell.bot_mode {
+                            this.open_create_bot_home(cx);
+                        } else {
+                            this.open_new_session(None, window, cx);
+                        }
+                    })),
             )
             .child(
                 Button::new("sidebar-config-center")
