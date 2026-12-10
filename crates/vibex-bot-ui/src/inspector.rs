@@ -9,8 +9,8 @@ use vibex_bot::{build_smart_snooze_presets, is_item_stale, partition_bot_items};
 use vibex_core::{
     BotAutonomyPreset, BotAvatar, BotAvatarColor, BotAvatarKind, BotExecutionPolicy,
     BotExpressionState, BotId, BotItemFilter, BotItemStatus, BotMascotSpecies, BotMemoryScope,
-    BotReplyStyle, BotRoomRecord, BotSilhouetteSpec, BotStatusSnapshot, BotWaitKind,
-    ScheduledTaskStatus, unix_timestamp_ms,
+    BotPeerMessageKind, BotReplyStyle, BotRoomRecord, BotSilhouetteSpec, BotStatusSnapshot,
+    BotSuggestionStatus, BotWaitKind, ScheduledTaskStatus, unix_timestamp_ms,
 };
 use vibex_ui::bot_avatar::{mascot_silhouette, parse_silhouette_json, to_silhouette_json};
 
@@ -69,6 +69,9 @@ pub struct BotInspectorSignals {
     pub room_title: Signal<String>,
     pub confirm_delete_room: Signal<Option<String>>,
     pub forget_query: Signal<String>,
+    pub peer_target_bot: Signal<Option<BotId>>,
+    pub peer_kind: Signal<BotPeerMessageKind>,
+    pub peer_message: Signal<String>,
 }
 
 impl BotInspectorSignals {
@@ -107,6 +110,9 @@ impl BotInspectorSignals {
             room_title: signal(String::new()),
             confirm_delete_room: signal(None),
             forget_query: signal(String::new()),
+            peer_target_bot: signal(None),
+            peer_kind: signal(BotPeerMessageKind::Consult),
+            peer_message: signal(String::new()),
         }
     }
 
@@ -1735,10 +1741,7 @@ fn render_bot_details_tab(
                 )),
         );
 
-        let ordered_items = partitioned
-            .active
-            .into_iter()
-            .chain(partitioned.stale.into_iter());
+        let ordered_items = partitioned.active.into_iter().chain(partitioned.stale);
         for item in ordered_items.take(8) {
             let stale = is_item_stale(&item, now_ms);
             let snoozed = item.snoozed_until_ms.is_some_and(|until| until > now_ms);
@@ -1917,6 +1920,360 @@ fn render_bot_details_tab(
         details_col = details_col.child(items_waits_card);
     }
 
+    // Look Around `Up Next` proactive suggestions
+    let listed_suggestions: Vec<_> = snap
+        .direct_suggestions
+        .iter()
+        .filter(|s| s.status == BotSuggestionStatus::Listed)
+        .take(5)
+        .cloned()
+        .collect();
+    if !listed_suggestions.is_empty() {
+        let mut sugg_card = card_box(theme).child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(section_header(
+                    locale.tr("Up Next", "下一步建议", "下一步建議"),
+                    theme,
+                ))
+                .child(badge_pill(
+                    &listed_suggestions.len().to_string(),
+                    with_alpha(theme.primary, 0.13),
+                    theme.primary,
+                )),
+        );
+        for sugg in listed_suggestions {
+            let b_start = bridge.clone();
+            let b_dismiss = bridge.clone();
+            let bid_start = bot.id.clone();
+            let bid_dismiss = bot.id.clone();
+            let sid_start = sugg.id.clone();
+            let sid_dismiss = sugg.id.clone();
+            sugg_card = sugg_card.child(
+                view()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(7.0))
+                    .rounded(px(9.0))
+                    .bg(theme.surface_subtle)
+                    .gap(px(5.0))
+                    .child(
+                        text(sugg.title)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg)
+                            .truncate(),
+                    )
+                    .child(
+                        text(sugg.detail)
+                            .text_size(px(11.0))
+                            .text_color(theme.fg_muted)
+                            .truncate(),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(5.0))
+                            .child(pill_button(
+                                locale.tr("Dismiss", "忽略", "忽略"),
+                                None,
+                                theme.surface_card,
+                                theme.surface_hover,
+                                theme.fg_muted,
+                                Some(theme.border_subtle),
+                                move || {
+                                    b_dismiss.send(BotSpaceCommand::UpdateSuggestion {
+                                        bot_id: bid_dismiss.clone(),
+                                        suggestion_id: sid_dismiss.clone(),
+                                        status: BotSuggestionStatus::Dismissed,
+                                    })
+                                },
+                            ))
+                            .child(pill_button(
+                                locale.tr("Start", "开始", "開始"),
+                                Some(icons::play()),
+                                theme.primary,
+                                theme.primary_hover,
+                                theme.primary_fg,
+                                None,
+                                move || {
+                                    b_start.send(BotSpaceCommand::UpdateSuggestion {
+                                        bot_id: bid_start.clone(),
+                                        suggestion_id: sid_start.clone(),
+                                        status: BotSuggestionStatus::Started,
+                                    })
+                                },
+                            )),
+                    ),
+            );
+        }
+        details_col = details_col.child(sugg_card);
+    }
+
+    // 24-hour Today Digest card
+    if let Some(digest) = snap.direct_today_digest.as_ref() {
+        let b_ref = bridge.clone();
+        let bid_ref = bot.id.clone();
+        let mut today_card = card_box(theme)
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(section_header(
+                        locale.tr("Today (24h)", "今日进展 (24h)", "今日進展 (24h)"),
+                        theme,
+                    ))
+                    .child(pill_button(
+                        locale.tr("Refresh", "刷新", "重新整理"),
+                        None,
+                        theme.surface_subtle,
+                        theme.surface_hover,
+                        theme.fg_secondary,
+                        Some(theme.border),
+                        move || b_ref.send(BotSpaceCommand::RefreshTodayDigest(bid_ref.clone())),
+                    )),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(badge_pill(
+                        &format!(
+                            "{} {}",
+                            digest.delivered.len(),
+                            locale.tr("delivered", "已交付", "已交付")
+                        ),
+                        with_alpha(theme.success, 0.14),
+                        theme.success,
+                    ))
+                    .child(badge_pill(
+                        &format!(
+                            "{} {}",
+                            digest.blockers.len(),
+                            locale.tr("blockers", "阻塞项", "阻塞項")
+                        ),
+                        if digest.blockers.is_empty() {
+                            theme.surface_subtle
+                        } else {
+                            with_alpha(theme.warning, 0.14)
+                        },
+                        if digest.blockers.is_empty() {
+                            theme.fg_muted
+                        } else {
+                            theme.warning
+                        },
+                    )),
+            );
+
+        for entry in digest
+            .blockers
+            .iter()
+            .chain(digest.delivered.iter())
+            .take(4)
+        {
+            let dot_color = if entry.is_blocker {
+                theme.warning
+            } else {
+                theme.success
+            };
+            today_card = today_card.child(
+                view()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(8.0))
+                    .bg(theme.surface_subtle)
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(view().size(px(6.0)).rounded_full().bg(dot_color))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(1.0))
+                            .child(
+                                text(entry.title.clone())
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(entry.summary.clone())
+                                    .text_size(px(10.5))
+                                    .text_color(theme.fg_muted)
+                                    .truncate(),
+                            ),
+                    ),
+            );
+        }
+        details_col = details_col.child(today_card);
+    }
+
+    // Peer Bot Collaboration card (Consult / Handoff) when >= 2 active bots exist
+    let peer_bots: Vec<_> = snap
+        .statuses
+        .iter()
+        .filter(|s| s.bot.id != bot.id && s.bot.archived_at_ms.is_none())
+        .map(|s| (s.bot.id.clone(), s.bot.name.clone()))
+        .collect();
+    if !peer_bots.is_empty() {
+        let selected_peer = sig
+            .peer_target_bot
+            .get()
+            .filter(|id| peer_bots.iter().any(|(pid, _)| pid == id))
+            .unwrap_or_else(|| peer_bots[0].0.clone());
+        let current_kind = sig.peer_kind.get();
+        let peer_msg_val = sig.peer_message.get();
+
+        let mut peer_picker = view().w_full().flex_row().flex_wrap().gap(px(5.0));
+        for (pid, pname) in &peer_bots {
+            let active = *pid == selected_peer;
+            let pid_click = pid.clone();
+            peer_picker = peer_picker.child(pill_button(
+                pname.as_str(),
+                None,
+                if active {
+                    with_alpha(theme.primary, 0.16)
+                } else {
+                    theme.surface_subtle
+                },
+                theme.surface_hover,
+                if active {
+                    theme.primary
+                } else {
+                    theme.fg_secondary
+                },
+                Some(if active { theme.primary } else { theme.border }),
+                move || sig.peer_target_bot.set(Some(pid_click.clone())),
+            ));
+        }
+
+        let b_collab = bridge.clone();
+        let from_id = bot.id.clone();
+        let to_id = selected_peer.clone();
+        let msg_submit = peer_msg_val.clone();
+        let collab_card = card_box(theme)
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(section_header(
+                        locale.tr("Ask Peer Bot", "协同其他 Bot", "協同其他 Bot"),
+                        theme,
+                    ))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(pill_button(
+                                locale.tr("Consult", "咨询", "諮詢"),
+                                None,
+                                if current_kind == BotPeerMessageKind::Consult {
+                                    with_alpha(theme.primary, 0.15)
+                                } else {
+                                    theme.surface_subtle
+                                },
+                                theme.surface_hover,
+                                if current_kind == BotPeerMessageKind::Consult {
+                                    theme.primary
+                                } else {
+                                    theme.fg_muted
+                                },
+                                None,
+                                move || sig.peer_kind.set(BotPeerMessageKind::Consult),
+                            ))
+                            .child(pill_button(
+                                locale.tr("Handoff", "转交", "轉交"),
+                                None,
+                                if current_kind == BotPeerMessageKind::Handoff {
+                                    with_alpha(theme.primary, 0.15)
+                                } else {
+                                    theme.surface_subtle
+                                },
+                                theme.surface_hover,
+                                if current_kind == BotPeerMessageKind::Handoff {
+                                    theme.primary
+                                } else {
+                                    theme.fg_muted
+                                },
+                                None,
+                                move || sig.peer_kind.set(BotPeerMessageKind::Handoff),
+                            )),
+                    ),
+            )
+            .child(peer_picker)
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(theme.surface_subtle)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .justify_center()
+                            .child(
+                                input()
+                                    .w_full()
+                                    .value(peer_msg_val.clone())
+                                    .placeholder(locale.tr(
+                                        "Message peer bot…",
+                                        "向该 Bot 发送协同消息…",
+                                        "向該 Bot 發送協同訊息…",
+                                    ))
+                                    .placeholder_color(theme.fg_muted)
+                                    .caret_color(theme.primary)
+                                    .text_size(px(11.5))
+                                    .text_color(theme.fg)
+                                    .on_change(move |v: &str| sig.peer_message.set(v.to_string())),
+                            ),
+                    )
+                    .child(pill_button(
+                        locale.tr("Send", "发送", "發送"),
+                        Some(icons::arrow_up()),
+                        theme.primary,
+                        theme.primary_hover,
+                        theme.primary_fg,
+                        None,
+                        move || {
+                            let body = msg_submit.trim().to_string();
+                            if !body.is_empty() {
+                                b_collab.send(BotSpaceCommand::CollaborateWithBot {
+                                    from_bot_id: from_id.clone(),
+                                    to_bot_id: to_id.clone(),
+                                    kind: current_kind,
+                                    message: body,
+                                });
+                                sig.peer_message.set(String::new());
+                            }
+                        },
+                    )),
+            );
+        details_col = details_col.child(collab_card);
+    }
+
     details_col
         .child(routines_card)
         .child(look_around_card)
@@ -1942,6 +2299,8 @@ fn render_bot_library_tab(
 
     let b_mem = bridge.clone();
     let bid_mem = bot.id.clone();
+    let b_tidy = bridge.clone();
+    let bid_tidy = bot.id.clone();
     let b_soul = bridge.clone();
     let bid_soul = bot.id.clone();
     let b_new_topic = bridge.clone();
@@ -1975,15 +2334,30 @@ fn render_bot_library_tab(
                                 .text_color(theme.fg),
                         ),
                 )
-                .child(pill_button(
-                    locale.tr("Edit", "编辑", "編輯"),
-                    Some(icons::edit_pencil()),
-                    theme.surface_subtle,
-                    theme.surface_hover,
-                    theme.fg,
-                    Some(theme.border),
-                    move || b_mem.send(BotSpaceCommand::OpenGlobalMemory(bid_mem.clone())),
-                )),
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(pill_button(
+                            locale.tr("Tidy Up", "整理", "整理"),
+                            Some(icons::sparkles()),
+                            theme.surface_subtle,
+                            theme.surface_hover,
+                            theme.fg_secondary,
+                            Some(theme.border_subtle),
+                            move || b_tidy.send(BotSpaceCommand::RunTidyUp(bid_tidy.clone())),
+                        ))
+                        .child(pill_button(
+                            locale.tr("Edit", "编辑", "編輯"),
+                            Some(icons::edit_pencil()),
+                            theme.surface_subtle,
+                            theme.surface_hover,
+                            theme.fg,
+                            Some(theme.border),
+                            move || b_mem.send(BotSpaceCommand::OpenGlobalMemory(bid_mem.clone())),
+                        )),
+                ),
         )
         .child(
             view()

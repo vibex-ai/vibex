@@ -439,6 +439,27 @@ impl VibexWorkbench {
             .filter(|r| active_bot_id.as_ref() == Some(&r.bot_id))
             .cloned();
 
+        let direct_suggestions =
+            if active_bot_id.is_some() && self.bot_shell.selected_bot_id == active_bot_id {
+                self.bot_shell.selected_suggestions.clone()
+            } else {
+                Vec::new()
+            };
+
+        let direct_today_digest = self
+            .bot_shell
+            .selected_today_digest
+            .as_ref()
+            .filter(|d| d.bot_id.as_ref() == active_bot_id.as_ref())
+            .cloned();
+
+        let direct_btw = self
+            .bot_shell
+            .selected_btw
+            .as_ref()
+            .filter(|b| active_bot_id.as_ref() == Some(&b.bot_id))
+            .cloned();
+
         let projects = self
             .projects_for_bot_ui()
             .into_iter()
@@ -609,6 +630,9 @@ impl VibexWorkbench {
             direct_memory,
             direct_routines,
             direct_dream_report,
+            direct_suggestions,
+            direct_today_digest,
+            direct_btw,
             workspace_dir: self.bot_shell.nsh_workspace_dir.clone(),
             workspace_files: self.bot_shell.nsh_workspace_files.clone(),
             file_preview: self.bot_shell.nsh_file_preview.clone(),
@@ -1085,6 +1109,55 @@ impl VibexWorkbench {
                     Some(text("Copied.", "已复制。", "已複製。").to_string());
                 cx.notify();
             }
+            BotSpaceCommand::MarkInboxState {
+                bot_id,
+                item_key,
+                state,
+            } => {
+                self.mark_bot_inbox_state_from_ui(bot_id, item_key, state, cx);
+            }
+            BotSpaceCommand::UpdateSuggestion {
+                bot_id,
+                suggestion_id,
+                status,
+            } => {
+                self.update_bot_suggestion_from_ui(bot_id, suggestion_id, status, cx);
+            }
+            BotSpaceCommand::RefreshTodayDigest(bot_id) => {
+                self.refresh_bot_today_digest_from_ui(bot_id, cx);
+            }
+            BotSpaceCommand::RunTidyUp(bot_id) => {
+                self.run_bot_tidy_up_from_ui(bot_id, cx);
+            }
+            BotSpaceCommand::AskBtw { bot_id, question } => {
+                self.ask_bot_btw_from_ui(bot_id, question, cx);
+            }
+            BotSpaceCommand::ForkBtwToThread {
+                bot_id,
+                source_session_id,
+                question,
+                answer,
+            } => {
+                self.fork_bot_btw_to_thread_from_ui(
+                    bot_id,
+                    source_session_id,
+                    question,
+                    answer,
+                    cx,
+                );
+            }
+            BotSpaceCommand::ClearBtw => {
+                self.bot_shell.selected_btw = None;
+                cx.notify();
+            }
+            BotSpaceCommand::CollaborateWithBot {
+                from_bot_id,
+                to_bot_id,
+                kind,
+                message,
+            } => {
+                self.collaborate_between_bots_from_ui(from_bot_id, to_bot_id, kind, message, cx);
+            }
             BotSpaceCommand::ClearNotice => {
                 self.bot_shell.action_error = None;
                 self.bot_shell.copy_notice = None;
@@ -1103,6 +1176,10 @@ impl VibexWorkbench {
     ) {
         let trimmed = text_msg.trim().to_string();
         if trimmed.is_empty() {
+            return;
+        }
+        if let Some(btw_question) = strip_btw_command(&trimmed) {
+            self.ask_bot_btw_from_ui(bot_id, btw_question.to_string(), cx);
             return;
         }
         self.bot_shell
@@ -2350,4 +2427,17 @@ fn build_bot_theme_palette<T>(cx: &Context<T>) -> BotSpaceThemePalette {
         user_bubble_fg: hsla_to_theme_rgba(t.foreground),
         scrim: hsla_to_theme_rgba(t.overlay),
     }
+}
+
+fn strip_btw_command(input: &str) -> Option<&str> {
+    let bytes = input.as_bytes();
+    if bytes.len() <= 4 || !bytes[..4].eq_ignore_ascii_case(b"/btw") {
+        return None;
+    }
+    let rest = &input[4..];
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let question = rest.trim();
+    (!question.is_empty()).then_some(question)
 }

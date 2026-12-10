@@ -12,13 +12,14 @@ use std::{
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use vibex_core::{
     AgentId, AgentSessionRuntimeSelectionState, BotAutonomyPreset, BotAvatar, BotAvatarColor,
-    BotDreamReport, BotExpressionState, BotId, BotItemId, BotItemStatus, BotMascotSpecies,
-    BotMemoryScope, BotMemorySnapshot, BotOfferCard, BotReplyStyle, BotRoomMessage, BotRoomRecord,
-    BotSilhouetteSpec, BotSoulDriftResolution, BotStatusSnapshot, BotWaitId,
-    PermissionResponseKind, ProjectId, RuntimeAuthSource, ScheduledTask, ScheduledTaskDailySchedule,
-    ScheduledTaskId, ScheduledTaskIntervalSchedule, ScheduledTaskOneShotSchedule,
-    ScheduledTaskSchedule, SessionRuntimeOptionCatalog, SessionRuntimeSelection, TimelineItem,
-    VibexSessionId, WorkspaceId,
+    BotBtwResponse, BotDreamReport, BotExpressionState, BotId, BotInboxMarkState, BotItemId,
+    BotItemStatus, BotMascotSpecies, BotMemoryScope, BotMemorySnapshot, BotOfferCard,
+    BotPeerMessageKind, BotReplyStyle, BotRoomMessage, BotRoomRecord, BotSilhouetteSpec,
+    BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest,
+    BotUpNextSuggestion, BotWaitId, PermissionResponseKind, ProjectId, RuntimeAuthSource,
+    ScheduledTask, ScheduledTaskDailySchedule, ScheduledTaskId, ScheduledTaskIntervalSchedule,
+    ScheduledTaskOneShotSchedule, ScheduledTaskSchedule, SessionRuntimeOptionCatalog,
+    SessionRuntimeSelection, TimelineItem, VibexSessionId, WorkspaceId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -366,6 +367,9 @@ pub struct BotSpaceSnapshot {
     pub direct_memory: Option<BotMemorySnapshot>,
     pub direct_routines: Vec<ScheduledTask>,
     pub direct_dream_report: Option<BotDreamReport>,
+    pub direct_suggestions: Vec<BotUpNextSuggestion>,
+    pub direct_today_digest: Option<BotTodayDigest>,
+    pub direct_btw: Option<BotBtwResponse>,
 
     pub workspace_dir: String,
     pub workspace_files: Vec<BotWorkspaceFileItem>,
@@ -526,6 +530,11 @@ pub enum BotSpaceCommand {
         request_id: String,
         response: PermissionResponseKind,
     },
+    MarkInboxState {
+        bot_id: BotId,
+        item_key: String,
+        state: BotInboxMarkState,
+    },
     UpdateItemStatus {
         bot_id: BotId,
         item_id: BotItemId,
@@ -539,6 +548,29 @@ pub enum BotSpaceCommand {
     CancelWait {
         bot_id: BotId,
         wait_id: BotWaitId,
+    },
+    UpdateSuggestion {
+        bot_id: BotId,
+        suggestion_id: String,
+        status: BotSuggestionStatus,
+    },
+    RefreshTodayDigest(BotId),
+    AskBtw {
+        bot_id: BotId,
+        question: String,
+    },
+    ForkBtwToThread {
+        bot_id: BotId,
+        source_session_id: VibexSessionId,
+        question: String,
+        answer: String,
+    },
+    ClearBtw,
+    CollaborateWithBot {
+        from_bot_id: BotId,
+        to_bot_id: BotId,
+        kind: BotPeerMessageKind,
+        message: String,
     },
 
     CreateRoutine {
@@ -586,6 +618,7 @@ pub enum BotSpaceCommand {
         topic: Option<String>,
         query: String,
     },
+    RunTidyUp(BotId),
     RunDream {
         bot_id: BotId,
         dry_run: bool,

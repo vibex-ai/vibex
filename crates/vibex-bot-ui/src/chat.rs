@@ -9,9 +9,9 @@ use nsh_base::{
 };
 use nsh_core::prelude::*;
 use vibex_core::{
-    AgentMessagePhase, BotAvatar, BotAvatarKind, BotExpressionState, BotId, BotRoomMessage,
-    BotRoomSenderKind, BotSoulDriftResolution, BotStatusSnapshot, BotTimelineEventKind,
-    BotTimelineEventPayload, ProjectId, TimelineItem, TimelinePayload,
+    AgentMessagePhase, BotAvatar, BotAvatarKind, BotExpressionState, BotId, BotInboxMarkState,
+    BotRoomMessage, BotRoomSenderKind, BotSoulDriftResolution, BotStatusSnapshot,
+    BotTimelineEventKind, BotTimelineEventPayload, ProjectId, TimelineItem, TimelinePayload,
     VIBEX_USE_REACTION_CORRELATION_PREFIX,
 };
 
@@ -2219,7 +2219,7 @@ pub fn render_direct_chat_stage(
                                 theme.surface_subtle,
                                 theme.surface_hover,
                                 theme.fg_secondary,
-                                Some(theme.border),
+                                None,
                                 move || {
                                     b_always.send(BotSpaceCommand::ResolvePermission {
                                         bot_id: bid_always.clone(),
@@ -2246,23 +2246,73 @@ pub fn render_direct_chat_stage(
                                 },
                             )),
                     );
-                } else if let Some(iid) = item_id {
-                    let b_dismiss = bridge.clone();
-                    let bid = bot.id.clone();
-                    card = card.child(view().w_full().flex_row().justify_end().child(pill_button(
-                        locale.tr("Mark resolved", "标记已处理", "標記已處理"),
-                        Some(icons::check()),
-                        theme.surface_subtle,
-                        theme.surface_hover,
-                        theme.fg,
-                        Some(theme.border),
-                        move || {
-                            b_dismiss.send(BotSpaceCommand::DismissNeedsYou {
-                                bot_id: bid.clone(),
-                                item_id: iid.clone(),
-                            })
-                        },
-                    )));
+                } else {
+                    let mut action_bar = view()
+                        .w_full()
+                        .pt(px(2.0))
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(6.0));
+                    if entry.unread {
+                        let b_read = bridge.clone();
+                        let bid_read = bot.id.clone();
+                        let key_read = entry.id.clone();
+                        action_bar = action_bar.child(pill_button(
+                            locale.tr("Mark read", "标记已读", "標記已讀"),
+                            None,
+                            theme.surface_subtle,
+                            theme.surface_hover,
+                            theme.fg_secondary,
+                            None,
+                            move || {
+                                b_read.send(BotSpaceCommand::MarkInboxState {
+                                    bot_id: bid_read.clone(),
+                                    item_key: key_read.clone(),
+                                    state: BotInboxMarkState::Read,
+                                })
+                            },
+                        ));
+                    }
+                    if let Some(iid) = item_id {
+                        let b_dismiss = bridge.clone();
+                        let bid = bot.id.clone();
+                        action_bar = action_bar.child(pill_button(
+                            locale.tr("Mark resolved", "标记已处理", "標記已處理"),
+                            Some(icons::check()),
+                            theme.surface_subtle,
+                            theme.surface_hover,
+                            theme.fg,
+                            None,
+                            move || {
+                                b_dismiss.send(BotSpaceCommand::DismissNeedsYou {
+                                    bot_id: bid.clone(),
+                                    item_id: iid.clone(),
+                                })
+                            },
+                        ));
+                    } else {
+                        let b_clear = bridge.clone();
+                        let bid_clear = bot.id.clone();
+                        let key_clear = entry.id.clone();
+                        action_bar = action_bar.child(pill_button(
+                            locale.tr("Clear", "清除", "清除"),
+                            Some(icons::check()),
+                            pal.soft_tint,
+                            theme.surface_hover,
+                            pal.accent,
+                            None,
+                            move || {
+                                b_clear.send(BotSpaceCommand::MarkInboxState {
+                                    bot_id: bid_clear.clone(),
+                                    item_key: key_clear.clone(),
+                                    state: BotInboxMarkState::Cleared,
+                                })
+                            },
+                        ));
+                    }
+                    card = card.child(action_bar);
                 }
 
                 stream = stream.child(
@@ -2343,6 +2393,116 @@ pub fn render_direct_chat_stage(
                                         })
                                     },
                                 )),
+                        ),
+                );
+            }
+
+            // Ephemeral zero-pollution `/btw` side question response card
+            if let Some(btw) = snap.direct_btw.as_ref().filter(|b| b.bot_id == bot.id) {
+                let b_fork = bridge.clone();
+                let b_close = bridge.clone();
+                let bid_fork = btw.bot_id.clone();
+                let sid_fork = btw.session_id.clone();
+                let q_fork = btw.question.clone();
+                let a_fork = btw.answer.clone();
+                stream = stream.child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .pt(px(12.0))
+                        .flex_row()
+                        .justify_start()
+                        .child(
+                            view()
+                                .flex_shrink(1.0)
+                                .w_full()
+                                .min_w(px(0.0))
+                                .max_w(px(560.0))
+                                .p(px(14.0))
+                                .rounded(px(16.0))
+                                .bg(theme.surface_card)
+                                .gap(px(8.0))
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            view()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(badge_pill(
+                                                    "/btw",
+                                                    with_alpha(theme.primary, 0.14),
+                                                    theme.primary,
+                                                ))
+                                                .child(
+                                                    text(btw.question.clone())
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.fg)
+                                                        .truncate(),
+                                                ),
+                                        )
+                                        .child(icon_btn(
+                                            icons::x_mark(),
+                                            22.0,
+                                            12.0,
+                                            theme.fg_muted,
+                                            theme.surface_hover,
+                                            None,
+                                            move || b_close.send(BotSpaceCommand::ClearBtw),
+                                        )),
+                                )
+                                .child(
+                                    text(btw.answer.clone())
+                                        .text_size(px(12.5))
+                                        .text_color(theme.fg_secondary),
+                                )
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            text(locale.tr(
+                                                "Side answer (not added to chat history)",
+                                                "旁路回答（未写入主会话历史）",
+                                                "旁路回答（未寫入主會話歷史）",
+                                            ))
+                                            .text_size(px(10.5))
+                                            .text_color(theme.fg_muted),
+                                        )
+                                        .child(pill_button(
+                                            locale.tr(
+                                                "Fork to thread",
+                                                "转为独立线程",
+                                                "轉為獨立執行緒",
+                                            ),
+                                            Some(icons::plus()),
+                                            theme.surface_subtle,
+                                            theme.surface_hover,
+                                            theme.primary,
+                                            Some(theme.border),
+                                            move || {
+                                                b_fork.send(BotSpaceCommand::ForkBtwToThread {
+                                                    bot_id: bid_fork.clone(),
+                                                    source_session_id: sid_fork.clone(),
+                                                    question: q_fork.clone(),
+                                                    answer: a_fork.clone(),
+                                                })
+                                            },
+                                        )),
+                                ),
                         ),
                 );
             }
