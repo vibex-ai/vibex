@@ -1516,13 +1516,20 @@ impl SidebarBackend for NativeBackend {
 
     fn mutate_sidebar_organization(
         &self,
-        mutation: RemoteSidebarOrganizationMutation,
+        mut mutation: RemoteSidebarOrganizationMutation,
         expected_revision: Option<u64>,
     ) -> BackendFuture<'_, RemoteSidebarOrganizationSnapshot> {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            let store = UiStateStore::new(runtime.ui_state_path());
+            let ui_state_path = runtime.ui_state_path();
+            if let Some(home_dir) = ui_state_path.parent() {
+                vibex_desktop_runtime::materialize_sidebar_mutation_data_image_attachments(
+                    home_dir,
+                    &mut mutation,
+                );
+            }
+            let store = UiStateStore::new(ui_state_path);
             let mut state = store.load_read_only().map_err(sidebar_state_error)?.state;
             let mut view = SidebarOrganizationView::from_desktop_ui_state(&state);
             if expected_revision.is_some_and(|revision| revision != view.revision) {

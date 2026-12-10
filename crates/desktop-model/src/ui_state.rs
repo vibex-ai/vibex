@@ -36,6 +36,13 @@ pub const COMPOSER_QUEUE_LIMIT: usize = 64;
 /// on an inline draft.
 pub const COMPOSER_QUEUE_ATTACHMENT_LIMIT: usize = 32;
 const COMPOSER_QUEUE_TEXT_MAX_CHARS: usize = 32_768;
+const COMPOSER_QUEUE_ATTACHMENT_URI_MAX_CHARS: usize = 4_096;
+/// Ceiling for an inline `data:` attachment URI persisted in the queue.
+///
+/// Matches the 10 MiB remote inline image budget (base64 expands by 4/3 plus
+/// header). Slicing a `data:` URI mid-payload always corrupts the image bytes,
+/// so over-budget `data:` URIs are dropped instead of truncated.
+const COMPOSER_QUEUE_DATA_URI_MAX_CHARS: usize = 14 * 1024 * 1024;
 /// Starred project directories offered as quick locations by the directory
 /// picker. Small on purpose: the rail is a shortcut, not a history.
 pub const PROJECT_DIRECTORY_FAVORITE_LIMIT: usize = 12;
@@ -2990,6 +2997,25 @@ fn normalize_set(ids: &mut BTreeSet<String>, limit: usize) {
     *ids = values.into_iter().collect();
 }
 
+fn bounded_composer_queue_attachment_uri(value: Option<String>) -> Option<String> {
+    let value = value?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+        return (trimmed.len() <= COMPOSER_QUEUE_DATA_URI_MAX_CHARS
+            || trimmed.chars().count() <= COMPOSER_QUEUE_DATA_URI_MAX_CHARS)
+            .then(|| trimmed.to_string());
+    }
+    Some(
+        trimmed
+            .chars()
+            .take(COMPOSER_QUEUE_ATTACHMENT_URI_MAX_CHARS)
+            .collect(),
+    )
+}
+
 /// Normalize the persisted pre-send queue.
 ///
 /// An entry without a session to send to, or with nothing left to send, is not
@@ -3020,7 +3046,7 @@ fn normalize_composer_queue(queue: &mut Vec<ComposerQueueEntry>) {
             for attachment in &mut entry.attachments {
                 attachment.label = attachment.label.chars().take(4_096).collect();
                 attachment.mime_type = bounded_optional(attachment.mime_type.take(), 256);
-                attachment.uri = bounded_optional(attachment.uri.take(), 4_096);
+                attachment.uri = bounded_composer_queue_attachment_uri(attachment.uri.take());
             }
             if entry.text.trim().is_empty() && entry.attachments.is_empty() {
                 return None;
@@ -3484,6 +3510,53 @@ mod tests {
         let legacy: ComposerUiState =
             serde_json::from_str(r#"{"terminalIds":[]}"#).expect("legacy composer state decodes");
         assert!(legacy.queue.is_empty());
+    }
+
+    #[test]
+    fn normalization_preserves_inline_data_image_uris_in_composer_queue() {
+        let selection = SessionRuntimeSelection::agent_default(
+            AgentId::parse("codex").expect("valid agent id"),
+            vibex_core::AgentAuthContextId::new(),
+        );
+        let large_data_uri = format!("data:image/png;base64,{}", "A".repeat(16_384));
+        let overlong_file_uri = format!("file:///tmp/{}", "x".repeat(5_000));
+        let mut state = DesktopUiStateV1::default();
+        state.composer.queue = vec![ComposerQueueEntry {
+            id: 1,
+            session_id: "sess-1".into(),
+            desired_runtime: selection,
+            text: "check screenshot".into(),
+            attachments: vec![
+                vibex_core::MessageAttachment {
+                    label: "pasted.png".into(),
+                    mime_type: Some("image/png".into()),
+                    uri: Some(large_data_uri.clone()),
+                    inline_text_offset: Some(0),
+                },
+                vibex_core::MessageAttachment {
+                    label: "long.txt".into(),
+                    mime_type: Some("text/plain".into()),
+                    uri: Some(overlong_file_uri),
+                    inline_text_offset: None,
+                },
+            ],
+            mentions: Vec::new(),
+            command: None,
+            scheduled_at_ms: None,
+            dispatch_key: None,
+        }];
+        state.normalize().expect("state normalizes");
+        let attachments = &state.composer.queue[0].attachments;
+        assert_eq!(
+            attachments[0].uri.as_deref(),
+            Some(large_data_uri.as_str()),
+            "inline data: image URIs must not be truncated at 4096 chars"
+        );
+        assert_eq!(
+            attachments[1].uri.as_deref().map(str::len),
+            Some(COMPOSER_QUEUE_ATTACHMENT_URI_MAX_CHARS),
+            "non-data URIs remain bounded"
+        );
     }
 
     #[test]

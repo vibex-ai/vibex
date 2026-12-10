@@ -156,7 +156,8 @@ pub use remote_connectivity::{
 };
 pub use sidebar_organization::{
     SessionGroupPresentationBridge, SessionGroupPresentationRequest, SidebarOrganizationBridge,
-    SidebarOrganizationRequest,
+    SidebarOrganizationRequest, materialize_data_image_attachments,
+    materialize_sidebar_mutation_data_image_attachments,
 };
 pub use storage::{StorageCleanupKind, StorageCleanupReport};
 pub use timeline_display_settings::TimelineDisplaySettingsBridge;

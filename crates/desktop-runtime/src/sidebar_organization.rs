@@ -8,15 +8,17 @@
 //! same state it renders, and applies changes exactly as a local drag would.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use sha2::{Digest as _, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use vibex_core::{
-    GroupPresentationCommand, GroupPresentationReply, ProjectRecord,
+    GroupPresentationCommand, GroupPresentationReply, MessageAttachment, ProjectRecord,
     RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationSnapshot, RequestId,
     SessionGroupId, VibexError, VibexResult, VibexSessionId, VibexUsePresentationCapability,
     VibexUseUnavailableReason, WorkspaceRecord,
@@ -101,14 +103,111 @@ fn load_headless_sidebar_view(
     Ok((loaded.state, view))
 }
 
+const MAX_QUEUED_INLINE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+
+fn extension_for_inline_image_mime(mime: &str) -> Option<&'static str> {
+    match mime {
+        "image/png" => Some("png"),
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        "image/bmp" => Some("bmp"),
+        "image/x-icon" | "image/vnd.microsoft.icon" => Some("ico"),
+        "image/tiff" => Some("tiff"),
+        "image/svg+xml" => Some("svg"),
+        "image/avif" => Some("avif"),
+        _ => None,
+    }
+}
+
+fn persist_inline_data_image(home_dir: &Path, uri: &str) -> Option<(PathBuf, String)> {
+    let trimmed = uri.trim();
+    if trimmed.len() < 11 || !trimmed[..11].eq_ignore_ascii_case("data:image/") {
+        return None;
+    }
+    let (header, encoded) = trimmed.split_once(',')?;
+    let (mime_part, encoding) = header.split_once(';')?;
+    if !encoding.eq_ignore_ascii_case("base64") {
+        return None;
+    }
+    let mime = mime_part.get(5..)?.trim().to_ascii_lowercase();
+    let extension = extension_for_inline_image_mime(&mime)?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_QUEUED_INLINE_IMAGE_BYTES {
+        return None;
+    }
+    let bucket = home_dir.join("clipboard-attachments");
+    std::fs::create_dir_all(&bucket).ok()?;
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    let destination = bucket.join(format!("clipboard-image-{hex}.{extension}"));
+    if !destination.exists() {
+        std::fs::write(&destination, &bytes).ok()?;
+    }
+    Some((destination, mime))
+}
+
+/// Persists inline `data:image/...;base64,...` attachments into the host's
+/// `<home_dir>/clipboard-attachments/` bucket and rewrites their URIs to
+/// `file://...`.
+///
+/// Keeping queued images on disk under the host home keeps
+/// `desktop-ui-state.json` and `RemoteSidebarOrganizationSnapshot` compact,
+/// prevents base64 blobs from bloating sidebar sync frames, and ensures every
+/// dispatch path (local host, remote Desktop, headless server, or another
+/// client) can read the exact image bytes from the authoritative host.
+pub fn materialize_data_image_attachments(home_dir: &Path, attachments: &mut [MessageAttachment]) {
+    for attachment in attachments.iter_mut() {
+        let Some(uri) = attachment.uri.as_deref() else {
+            continue;
+        };
+        let Some((path, mime)) = persist_inline_data_image(home_dir, uri) else {
+            continue;
+        };
+        attachment.uri = Some(format!("file://{}", path.to_string_lossy()));
+        if attachment
+            .mime_type
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
+        {
+            attachment.mime_type = Some(mime);
+        }
+    }
+}
+
+/// Materializes inline `data:image/...;base64,...` attachments carried by
+/// queued/scheduled/edited sidebar mutations into `<home_dir>/clipboard-attachments/`.
+pub fn materialize_sidebar_mutation_data_image_attachments(
+    home_dir: &Path,
+    mutation: &mut RemoteSidebarOrganizationMutation,
+) {
+    match mutation {
+        RemoteSidebarOrganizationMutation::EnqueueQueuedSend { attachments, .. }
+        | RemoteSidebarOrganizationMutation::EnqueueScheduledSend { attachments, .. }
+        | RemoteSidebarOrganizationMutation::SetQueuedSend { attachments, .. } => {
+            materialize_data_image_attachments(home_dir, attachments);
+        }
+        _ => {}
+    }
+}
+
 async fn apply_headless_sidebar_mutation(
     ui_state_path: &PathBuf,
     agent: &crate::AgentHandle,
     workspace: &crate::WorkspaceHandle,
     gateway: &RemoteGateway,
-    mutation: RemoteSidebarOrganizationMutation,
+    mut mutation: RemoteSidebarOrganizationMutation,
     expected_revision: Option<u64>,
 ) -> VibexResult<RemoteSidebarOrganizationSnapshot> {
+    if let Some(home_dir) = ui_state_path.parent() {
+        materialize_sidebar_mutation_data_image_attachments(home_dir, &mut mutation);
+    }
     let store = UiStateStore::new(ui_state_path);
     let workspaces = workspace.list().unwrap_or_default();
     let (mut state, mut view) = load_headless_sidebar_view(&store, &workspaces)?;
@@ -781,5 +880,95 @@ impl SessionGroupPresentationBridge {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(_)) | Err(_) => Err(presentation_unavailable()),
         }
+    }
+}
+
+#[cfg(test)]
+mod materialization_tests {
+    use super::*;
+
+    #[test]
+    fn materialize_sidebar_mutation_persists_large_data_images_to_clipboard_bucket() {
+        let home = tempfile::tempdir().expect("temp home dir");
+        // > 4 KiB payload so base64 data URI exceeds the legacy 4096-char bound.
+        let mut png_bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        png_bytes.extend((0..6_000).map(|idx| (idx % 251) as u8));
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        let data_uri = format!("data:image/png;base64,{encoded}");
+        assert!(data_uri.len() > 4_096);
+
+        let mut enqueue = RemoteSidebarOrganizationMutation::EnqueueQueuedSend {
+            session_id: "sess-1".into(),
+            text: "look at this".into(),
+            attachments: vec![
+                MessageAttachment {
+                    label: "粘贴的图片.png".into(),
+                    mime_type: None,
+                    uri: Some(data_uri.clone()),
+                    inline_text_offset: Some(0),
+                },
+                MessageAttachment {
+                    label: "notes.txt".into(),
+                    mime_type: Some("text/plain".into()),
+                    uri: Some("file:///workspace/notes.txt".into()),
+                    inline_text_offset: None,
+                },
+            ],
+            mentions: Vec::new(),
+            desired_runtime: None,
+        };
+
+        materialize_sidebar_mutation_data_image_attachments(home.path(), &mut enqueue);
+
+        let RemoteSidebarOrganizationMutation::EnqueueQueuedSend { attachments, .. } = &enqueue
+        else {
+            unreachable!();
+        };
+        let uri = attachments[0]
+            .uri
+            .as_deref()
+            .expect("image attachment should have materialized file URI");
+        let path_str = uri
+            .strip_prefix("file://")
+            .expect("materialized URI should be a file:// URI");
+        let path = PathBuf::from(path_str);
+        assert!(
+            path.starts_with(home.path().join("clipboard-attachments")),
+            "expected file inside clipboard-attachments, got {}",
+            path.display()
+        );
+        assert_eq!(attachments[0].mime_type.as_deref(), Some("image/png"));
+        assert_eq!(
+            std::fs::read(&path).expect("materialized file should be readable"),
+            png_bytes
+        );
+        assert_eq!(
+            attachments[1].uri.as_deref(),
+            Some("file:///workspace/notes.txt"),
+            "non-data attachment should remain untouched"
+        );
+
+        // Editing or scheduling with the same bytes reuses the exact content-addressed path.
+        let mut edit = RemoteSidebarOrganizationMutation::SetQueuedSend {
+            session_id: "sess-1".into(),
+            message_id: 1,
+            text: "updated".into(),
+            attachments: vec![MessageAttachment {
+                label: "粘贴的图片.png".into(),
+                mime_type: Some("image/png".into()),
+                uri: Some(data_uri),
+                inline_text_offset: Some(0),
+            }],
+            mentions: Vec::new(),
+        };
+        materialize_sidebar_mutation_data_image_attachments(home.path(), &mut edit);
+        let RemoteSidebarOrganizationMutation::SetQueuedSend {
+            attachments: edit_attachments,
+            ..
+        } = &edit
+        else {
+            unreachable!();
+        };
+        assert_eq!(edit_attachments[0].uri.as_deref(), Some(uri));
     }
 }

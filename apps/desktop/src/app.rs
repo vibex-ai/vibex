@@ -10178,10 +10178,25 @@ fn attachment_uri_is_inlinable_local_image(attachment: &MessageAttachment) -> bo
         })
 }
 
+fn clipboard_image_filename(uri: &str) -> Option<&str> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("data:")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+    {
+        return None;
+    }
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let filename = without_query.rsplit(['/', '\\']).next()?;
+    filename.starts_with("clipboard-image-").then_some(filename)
+}
+
 /// Whether a local/optimistic attachment and an authoritative remote attachment
 /// describe the same attachment after `inline_local_image_attachments` (`file://`
-/// or local path -> `data:image/...`) and/or `TimelineItem::into_remote_summary`
-/// (`data:...` -> `vibex-inline-attachment://{index}`).
+/// or local path -> `data:image/...`), host-side materialization into
+/// `<host_home>/clipboard-attachments/clipboard-image-<sha>.<ext>`, and/or
+/// `TimelineItem::into_remote_summary` (`data:...` -> `vibex-inline-attachment://{index}`).
 fn attachment_matches_remote_authoritative(
     index: usize,
     local: &MessageAttachment,
@@ -10221,7 +10236,21 @@ fn attachment_matches_remote_authoritative(
     let local_is_inlinable_image = attachment_uri_is_inlinable_local_image(local);
     let remote_is_inlinable_image = attachment_uri_is_inlinable_local_image(remote);
 
-    (local_is_inlinable_image && (remote_is_data || remote_is_inline_marker))
+    let materialized_clipboard_pair = if local_is_inlinable_image && remote_is_inlinable_image {
+        match (
+            local_uri.and_then(clipboard_image_filename),
+            remote_uri.and_then(clipboard_image_filename),
+        ) {
+            (Some(local_name), Some(remote_name)) => local_name == remote_name,
+            (None, Some(_)) | (Some(_), None) => true,
+            (None, None) => false,
+        }
+    } else {
+        false
+    };
+
+    materialized_clipboard_pair
+        || (local_is_inlinable_image && (remote_is_data || remote_is_inline_marker))
         || (local_is_data && remote_is_inline_marker)
         || (remote_is_inlinable_image && (local_is_data || local_is_inline_marker))
         || (remote_is_data && local_is_inline_marker)
@@ -10239,6 +10268,48 @@ fn attachments_match_remote_authoritative(
             .all(|(index, (local, remote))| {
                 attachment_matches_remote_authoritative(index, local, remote)
             })
+}
+
+/// Merges authoritative remote queued attachments with the client's existing
+/// attachments for the same queued entry.
+///
+/// When the remote host materialized an image into its own home directory
+/// (`file:///home/remote/.../clipboard-image-<sha>.png`) or echoed an inline
+/// `data:` URI, keep the originating client's matching local file path when it
+/// is still readable on this machine so previewing, editing, and optimistic
+/// dispatch continue to work locally without discarding remote edits when an
+/// attachment actually changes.
+fn merge_remote_queued_attachments(
+    local: &[MessageAttachment],
+    remote: &[MessageAttachment],
+) -> Vec<MessageAttachment> {
+    remote
+        .iter()
+        .enumerate()
+        .map(|(index, remote_att)| {
+            let Some(local_att) = local.get(index) else {
+                return remote_att.clone();
+            };
+            if !attachment_matches_remote_authoritative(index, local_att, remote_att) {
+                return remote_att.clone();
+            }
+            let local_readable = local_att
+                .uri
+                .as_deref()
+                .and_then(attachment_local_path)
+                .is_some_and(|path| Path::new(&path).is_file());
+            let remote_readable_locally = remote_att
+                .uri
+                .as_deref()
+                .and_then(attachment_local_path)
+                .is_some_and(|path| Path::new(&path).is_file());
+            if local_readable && !remote_readable_locally {
+                local_att.clone()
+            } else {
+                remote_att.clone()
+            }
+        })
+        .collect()
 }
 
 /// The unsent rows `timeline` has already recorded, one authoritative row per
@@ -18561,7 +18632,10 @@ impl VibexWorkbench {
                 existing.id = remote_entry.message_id;
                 existing.session_id = session_id;
                 existing.text = remote_entry.text.clone();
-                existing.attachments = remote_entry.attachments.clone();
+                existing.attachments = merge_remote_queued_attachments(
+                    &existing.attachments,
+                    &remote_entry.attachments,
+                );
                 existing.mentions = remote_entry.mentions.clone();
                 existing.scheduled_at_ms = remote_entry.scheduled_at_ms;
                 if let Some(runtime) = &remote_entry.desired_runtime {
@@ -19140,7 +19214,14 @@ impl VibexWorkbench {
                 expected_revision,
                 ..
             } => {
-                let mutation = mutation.as_ref().clone();
+                let mut mutation = mutation.as_ref().clone();
+                if let Some(home_dir) = self.config.as_ref().map(|config| config.home_dir.as_path())
+                {
+                    vibex_desktop_runtime::materialize_sidebar_mutation_data_image_attachments(
+                        home_dir,
+                        &mut mutation,
+                    );
+                }
                 let mut view = self.sidebar_organization_view_for(authority);
                 if expected_revision.is_some_and(|revision| revision != view.revision) {
                     request.respond(Err(sidebar_mutation_error(
@@ -45061,7 +45142,7 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(message) = self
+        let Some(mut message) = self
             .composer_queue
             .iter()
             .find(|message| message.id == message_id)
@@ -45069,6 +45150,21 @@ impl VibexWorkbench {
         else {
             return;
         };
+        let clipboard_bucket = self
+            .config
+            .as_ref()
+            .map(|config| config.home_dir.join("clipboard-attachments"));
+        for attachment in &mut message.attachments {
+            if attachment
+                .uri
+                .as_deref()
+                .is_some_and(|uri| uri.trim().to_ascii_lowercase().starts_with("data:image/"))
+                && let Some(path) =
+                    message_attachment_image_file(attachment, clipboard_bucket.as_deref())
+            {
+                attachment.uri = Some(format!("file://{}", path.to_string_lossy()));
+            }
+        }
         let composer_input = self.ensure_composer_input(window, cx);
         let composer_free = self.composer_attachments.is_empty()
             && self
@@ -165340,5 +165436,180 @@ mod route_picker_tests {
             load_remote.contains("this.rebuild_timeline_sizes();"),
             "load_agent_session_timeline_remote must rebuild timeline sizes after install_prepared_timeline"
         );
+    }
+
+    #[test]
+    fn merge_remote_queued_attachments_preserves_local_file_and_adopts_remote_edits() {
+        let client_home = tempfile::tempdir().expect("temp client home");
+        let bucket = client_home.path().join("clipboard-attachments");
+        std::fs::create_dir_all(&bucket).expect("create clipboard-attachments");
+        let local_file = bucket.join("clipboard-image-aaa111.png");
+        std::fs::write(&local_file, b"\x89PNG\r\n\x1a\nfake-png").expect("write local file");
+        let local_uri = format!("file://{}", local_file.to_string_lossy());
+
+        let local_att = MessageAttachment {
+            label: "粘贴的图片.png".into(),
+            mime_type: Some("image/png".into()),
+            uri: Some(local_uri.clone()),
+            inline_text_offset: Some(0),
+        };
+        let remote_same_digest = MessageAttachment {
+            label: "粘贴的图片.png".into(),
+            mime_type: Some("image/png".into()),
+            uri: Some(
+                "file:///nonexistent-remote-host/.vibex/clipboard-attachments/clipboard-image-aaa111.png"
+                    .into(),
+            ),
+            inline_text_offset: Some(0),
+        };
+        let remote_data = MessageAttachment {
+            label: "粘贴的图片.png".into(),
+            mime_type: Some("image/png".into()),
+            uri: Some("data:image/png;base64,iVBORw0KGgo=".into()),
+            inline_text_offset: Some(0),
+        };
+        let remote_replaced_digest = MessageAttachment {
+            label: "粘贴的图片.png".into(),
+            mime_type: Some("image/png".into()),
+            uri: Some(
+                "file:///nonexistent-remote-host/.vibex/clipboard-attachments/clipboard-image-bbb222.png"
+                    .into(),
+            ),
+            inline_text_offset: Some(0),
+        };
+
+        assert!(attachments_match_remote_authoritative(
+            std::slice::from_ref(&local_att),
+            std::slice::from_ref(&remote_same_digest),
+        ));
+        assert!(!attachments_match_remote_authoritative(
+            std::slice::from_ref(&local_att),
+            std::slice::from_ref(&remote_replaced_digest),
+        ));
+
+        let merged_materialized = merge_remote_queued_attachments(
+            std::slice::from_ref(&local_att),
+            std::slice::from_ref(&remote_same_digest),
+        );
+        assert_eq!(
+            merged_materialized[0].uri.as_deref(),
+            Some(local_uri.as_str()),
+            "originating client keeps readable local path when remote host materialized the same digest"
+        );
+
+        let merged_data = merge_remote_queued_attachments(
+            std::slice::from_ref(&local_att),
+            std::slice::from_ref(&remote_data),
+        );
+        assert_eq!(
+            merged_data[0].uri.as_deref(),
+            Some(local_uri.as_str()),
+            "originating client keeps readable local path when remote snapshot carries inline data URI"
+        );
+
+        let merged_replaced = merge_remote_queued_attachments(
+            std::slice::from_ref(&local_att),
+            std::slice::from_ref(&remote_replaced_digest),
+        );
+        assert_eq!(
+            merged_replaced[0].uri, remote_replaced_digest.uri,
+            "different remote clipboard image digest must replace stale local attachment"
+        );
+
+        let adopted_from_remote =
+            merge_remote_queued_attachments(&[], std::slice::from_ref(&remote_same_digest));
+        assert_eq!(
+            adopted_from_remote[0].uri, remote_same_digest.uri,
+            "client without local copy adopts remote host file:// path"
+        );
+    }
+
+    #[gpui::test]
+    fn begin_composer_queue_edit_preserves_inline_data_image_attachments(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct QueueDataImageProbe {
+            workbench: Entity<VibexWorkbench>,
+        }
+
+        impl Render for QueueDataImageProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let home = tempfile::tempdir().expect("temp home");
+        let (probe, cx) = cx.add_window_view(|window, cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            let workbench =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            QueueDataImageProbe { workbench }
+        });
+        let workbench = probe.read_with(cx, |probe, _| probe.workbench.clone());
+        let selection = SessionRuntimeSelection::provider(
+            AgentId::parse("agent-edit").unwrap(),
+            vibex_core::ProviderProfileId::parse("provider_edit").unwrap(),
+            "model-edit",
+        );
+        let session_id = VibexSessionId::parse("session_queue_edit_data_img").unwrap();
+        let mut png_bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        png_bytes.extend((0..5_000).map(|idx| (idx % 251) as u8));
+        let data_uri = format!(
+            "data:image/png;base64,{}",
+            BASE64_STANDARD.encode(&png_bytes)
+        );
+        assert!(data_uri.len() > 4_096);
+
+        workbench.update_in(cx, |workbench: &mut VibexWorkbench, window, cx| {
+            workbench.config = Some(vibex_desktop_runtime::DesktopRuntimeConfig::isolated_test(
+                home.path(),
+            ));
+            workbench.composer_queue = vec![ComposerQueueMessage {
+                id: 11,
+                session_id: session_id.clone(),
+                desired_runtime: selection.clone(),
+                text: "请看这张图".into(),
+                attachments: vec![MessageAttachment {
+                    label: "粘贴的图片.png".into(),
+                    mime_type: Some("image/png".into()),
+                    uri: Some(data_uri),
+                    inline_text_offset: Some(0),
+                }],
+                command_invocation: None,
+                scheduled_at_ms: None,
+                mentions: Vec::new(),
+                dispatch_key: mint_composer_queue_dispatch_key(),
+            }];
+            workbench.view_session_id = Some(session_id.clone());
+
+            workbench.begin_composer_queue_edit(11, window, cx);
+            assert_eq!(workbench.composer_attachments.len(), 1);
+            let materialized_path = workbench.composer_attachments[0]
+                .attachment
+                .path
+                .clone()
+                .expect(
+                    "data:image/ attachment must materialize to a local path during queue edit",
+                );
+            assert_eq!(
+                std::fs::read(&materialized_path).expect("materialized image readable"),
+                png_bytes
+            );
+
+            assert!(workbench.submit_edited_composer_queue_message(
+                ComposerQueueEditInComposer { message_id: 11 },
+                window,
+                cx,
+            ));
+            assert_eq!(workbench.composer_queue.len(), 1);
+            assert_eq!(workbench.composer_queue[0].attachments.len(), 1);
+            let saved_uri = workbench.composer_queue[0].attachments[0]
+                .uri
+                .as_deref()
+                .expect("edited queued message must preserve image attachment URI");
+            assert_eq!(saved_uri, format!("file://{materialized_path}"));
+        });
     }
 }
