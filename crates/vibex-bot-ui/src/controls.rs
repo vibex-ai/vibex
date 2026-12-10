@@ -297,8 +297,14 @@ pub fn badge_pill(label: impl Into<String>, bg: Hsla, fg: Hsla) -> impl IntoElem
         )
 }
 
-/// Formats epoch milliseconds as `HH:MM` (UTC-based lightweight clock label).
+/// Formats epoch milliseconds as local `HH:MM`.
 pub fn format_time_hm(ts_ms: i64) -> String {
+    if let Some(utc) = chrono::DateTime::from_timestamp_millis(ts_ms) {
+        return utc
+            .with_timezone(&chrono::Local)
+            .format("%H:%M")
+            .to_string();
+    }
     let secs = (ts_ms / 1000).rem_euclid(86_400);
     let hours = secs / 3600;
     let mins = (secs % 3600) / 60;
@@ -355,5 +361,21 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", bytes as f64 / 1024.0)
     } else {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_time_hm;
+
+    #[test]
+    fn format_time_hm_uses_local_timezone() {
+        let ts_ms = 1_775_802_600_000_i64;
+        let expected = chrono::DateTime::from_timestamp_millis(ts_ms)
+            .expect("valid timestamp")
+            .with_timezone(&chrono::Local)
+            .format("%H:%M")
+            .to_string();
+        assert_eq!(format_time_hm(ts_ms), expected);
     }
 }

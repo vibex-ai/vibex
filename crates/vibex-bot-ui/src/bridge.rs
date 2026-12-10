@@ -12,12 +12,12 @@ use std::{
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use vibex_core::{
     AgentId, AgentSessionRuntimeSelectionState, BotAutonomyPreset, BotAvatar, BotAvatarColor,
-    BotDreamReport, BotId, BotItemId, BotMascotSpecies, BotMemorySnapshot, BotOfferCard,
-    BotReplyStyle, BotRoomMessage, BotRoomRecord, BotSilhouetteSpec, BotSoulDriftResolution,
-    BotStatusSnapshot, ProjectId, RuntimeAuthSource, ScheduledTask, ScheduledTaskDailySchedule,
-    ScheduledTaskId, ScheduledTaskIntervalSchedule, ScheduledTaskOneShotSchedule,
-    ScheduledTaskSchedule, SessionRuntimeOptionCatalog, SessionRuntimeSelection, TimelineItem,
-    VibexSessionId,
+    BotDreamReport, BotExpressionState, BotId, BotItemId, BotMascotSpecies, BotMemorySnapshot,
+    BotOfferCard, BotReplyStyle, BotRoomMessage, BotRoomRecord, BotSilhouetteSpec,
+    BotSoulDriftResolution, BotStatusSnapshot, ProjectId, RuntimeAuthSource, ScheduledTask,
+    ScheduledTaskDailySchedule, ScheduledTaskId, ScheduledTaskIntervalSchedule,
+    ScheduledTaskOneShotSchedule, ScheduledTaskSchedule, SessionRuntimeOptionCatalog,
+    SessionRuntimeSelection, TimelineItem, VibexSessionId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -256,6 +256,8 @@ pub struct BotSpaceThemePalette {
     pub surface_active: ThemeRgba,
     pub pill_track: ThemeRgba,
     pub input_bg: ThemeRgba,
+    pub composer_border: ThemeRgba,
+    pub composer_focus_border: ThemeRgba,
     pub border: ThemeRgba,
     pub border_subtle: ThemeRgba,
     pub border_strong: ThemeRgba,
@@ -327,6 +329,9 @@ pub struct BotSpaceSnapshot {
     pub host_offline: bool,
     pub all_paused: bool,
     pub is_sending: bool,
+    pub sending_bot_ids: Vec<BotId>,
+    pub sending_room_ids: Vec<String>,
+    pub direct_session_running: Option<bool>,
     pub creating_bot: Option<BotCreatingSnapshot>,
     pub action_error: Option<String>,
     pub copy_notice: Option<String>,
@@ -339,6 +344,7 @@ pub struct BotSpaceSnapshot {
     pub bot_group_assignments: HashMap<BotId, String>,
     pub bot_tags: HashMap<BotId, String>,
     pub bot_previews: HashMap<BotId, String>,
+    pub bot_last_activity_ms: HashMap<BotId, i64>,
     pub room_previews: HashMap<String, String>,
     pub room_unread_counts: HashMap<String, usize>,
 
@@ -370,6 +376,34 @@ pub struct BotSpaceSnapshot {
     pub runtime_model_icons: HashMap<String, BotBrandIcon>,
     pub runtime_source_icons: HashMap<String, BotBrandIcon>,
     pub favorite_runtime_models: Vec<BotFavoriteRuntimeModel>,
+}
+
+impl BotSpaceSnapshot {
+    /// Returns true if an outbound direct send is currently in flight for `bot_id`.
+    pub fn is_sending_bot(&self, bot_id: &BotId) -> bool {
+        self.sending_bot_ids.iter().any(|id| id == bot_id)
+    }
+
+    /// Returns true if an outbound room send is currently in flight for `room_id`.
+    pub fn is_sending_room(&self, room_id: &str) -> bool {
+        self.sending_room_ids.iter().any(|id| id == room_id)
+    }
+
+    /// Returns true when the 1:1 direct chat with `bot_id` is actively generating
+    /// a reply. Deliberately ignores in-flight sends to other Bots/Rooms and
+    /// room-thread or background-worker activity when the host reports the home
+    /// direct session state (`direct_session_running`).
+    pub fn is_direct_bot_generating(&self, bot_id: &BotId, status: &BotStatusSnapshot) -> bool {
+        if self.is_sending_bot(bot_id) {
+            return true;
+        }
+        if matches!(&self.target, BotSpaceViewTarget::Bot(active) if active == bot_id)
+            && let Some(running) = self.direct_session_running
+        {
+            return running;
+        }
+        matches!(status.expression, BotExpressionState::Working) && status.active_workers.is_empty()
+    }
 }
 
 /// Commands emitted from NSH Bot roots to the GPUI host (`VibexWorkbench`).

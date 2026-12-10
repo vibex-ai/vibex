@@ -182,7 +182,7 @@ fn render_favorite_tile(
                 .h(px(17.0))
                 .px(px(4.0))
                 .rounded_full()
-                .bg(ring_col)
+                .bg(theme.success)
                 .border(px(1.5))
                 .border_color(tile_bg)
                 .items_center()
@@ -191,7 +191,7 @@ fn render_favorite_tile(
                     text(unread.to_string())
                         .text_size(px(9.5))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(contrast_fg(ring_col)),
+                        .text_color(contrast_fg(theme.success)),
                 ),
         );
     } else if is_working || needs_attention {
@@ -347,8 +347,13 @@ fn render_bot_row(
         av_box = av_box.child(dot);
     }
 
-    let ts_label = if s.bot.updated_at_ms > 0 {
-        format_time_hm(s.bot.updated_at_ms)
+    let activity_ts_ms = snap
+        .bot_last_activity_ms
+        .get(&s.bot.id)
+        .copied()
+        .unwrap_or(s.bot.updated_at_ms);
+    let ts_label = if activity_ts_ms > 0 {
+        format_time_hm(activity_ts_ms)
     } else {
         String::new()
     };
@@ -459,14 +464,14 @@ fn render_bot_row(
                 .h(px(17.0))
                 .px(px(5.0))
                 .rounded_full()
-                .bg(accent_col)
+                .bg(theme.success)
                 .items_center()
                 .justify_center()
                 .child(
                     text(unread.to_string())
                         .text_size(px(9.5))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(contrast_fg(accent_col)),
+                        .text_color(contrast_fg(theme.success)),
                 ),
         );
     }
@@ -596,14 +601,14 @@ fn render_room_row(
                 .h(px(17.0))
                 .px(px(5.0))
                 .rounded_full()
-                .bg(theme.primary)
+                .bg(theme.success)
                 .items_center()
                 .justify_center()
                 .child(
                     text(unread.to_string())
                         .text_size(px(9.5))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(contrast_fg(theme.primary)),
+                        .text_color(contrast_fg(theme.success)),
                 ),
         );
     }

@@ -3,7 +3,10 @@
 
 use std::{
     collections::HashMap,
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -23,10 +26,13 @@ use vibex_ui::bot_avatar::{
 
 use crate::theme::bot_palette;
 
-/// Shared lightweight 30fps animation clock owned by `BotMainRoot` so focal
+static NEXT_AVATAR_CLOCK_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Shared lightweight 30fps animation clock owned by an NSH root so focal
 /// volumetric avatars animate smoothly without resetting across snapshot pushes.
 #[derive(Clone, Copy)]
 pub struct AvatarLiveClock {
+    clock_id: u64,
     time_secs: Signal<f32>,
     happy_until: Signal<f32>,
     cheering_started_at: Signal<f32>,
@@ -127,6 +133,7 @@ pub fn use_avatar_clock() -> AvatarLiveClock {
     });
 
     AvatarLiveClock {
+        clock_id: NEXT_AVATAR_CLOCK_ID.fetch_add(1, Ordering::Relaxed),
         time_secs,
         happy_until,
         cheering_started_at,
@@ -364,6 +371,11 @@ fn evaluate_blended_transition(
         entry.prev = entry.curr;
         entry.curr = target;
         entry.changed_at = now_secs;
+    } else if now_secs < entry.changed_at {
+        // Guard against any clock reset or backward timestamp jump freezing a
+        // previous motion state (such as `Thinking` dots) indefinitely at t=0.
+        entry.prev = target;
+        entry.changed_at = now_secs - BLEND_DURATION;
     }
     let dt = (now_secs - entry.changed_at).max(0.0);
     if entry.prev != entry.curr && dt < BLEND_DURATION {
@@ -666,8 +678,14 @@ fn render_bot_avatar_live(
     let palette = AvatarRenderPalette::from_bot_color(avatar.tile_color, dark);
     let pal = bot_palette(avatar.tile_color, dark);
     let seed = hash_seed(seed_key);
-    let transition_key = format!("{seed_key}:{}", spec.id);
-    let orbit_key = format!("live:{seed_key}:{}", spec.id);
+    let transition_key = format!(
+        "c{}:{}:{}:{seed_key}:{}",
+        clock.clock_id,
+        interactive as u8,
+        size_px.to_bits(),
+        spec.id
+    );
+    let orbit_key = format!("live:c{}:{seed_key}:{}", clock.clock_id, spec.id);
     let is_working = show_working_halo
         && matches!(
             target_state,
@@ -1008,5 +1026,39 @@ mod tests {
             orbit.yaw,
             orbit.pitch
         );
+    }
+
+    #[test]
+    fn blended_transition_does_not_freeze_on_backward_clock_jump() {
+        let key = "test:backward_clock_jump:cat";
+        let _ = super::evaluate_blended_transition(key, super::AvatarMotionState::Thinking, 10.0);
+        // Transition to Idle at t=10.1 starts a blend from Thinking -> Idle.
+        let (prev, blend) =
+            super::evaluate_blended_transition(key, super::AvatarMotionState::Idle, 10.1);
+        assert_eq!(prev, Some(super::AvatarMotionState::Thinking));
+        assert!(blend < 0.05);
+
+        // If a clock jump moves `now_secs` behind `changed_at`, Idle must snap cleanly
+        // instead of freezing indefinitely on Thinking at blend=0.0.
+        let (prev_after_jump, blend_after_jump) =
+            super::evaluate_blended_transition(key, super::AvatarMotionState::Idle, 2.0);
+        assert_eq!(prev_after_jump, None);
+        assert!((blend_after_jump - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn distinct_surface_keys_do_not_clobber_each_other() {
+        let sidebar_key = "c1:0:1106247680:bot_a:cat";
+        let main_key = "c2:1:1110441984:bot_a:cat";
+
+        let _ =
+            super::evaluate_blended_transition(sidebar_key, super::AvatarMotionState::Idle, 5.0);
+        let _ =
+            super::evaluate_blended_transition(main_key, super::AvatarMotionState::Thinking, 12.0);
+
+        let (sidebar_prev, sidebar_blend) =
+            super::evaluate_blended_transition(sidebar_key, super::AvatarMotionState::Idle, 5.033);
+        assert_eq!(sidebar_prev, None);
+        assert!((sidebar_blend - 1.0).abs() < 1e-6);
     }
 }

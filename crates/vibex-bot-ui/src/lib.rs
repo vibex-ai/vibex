@@ -252,33 +252,56 @@ pub fn BotMainRoot() -> impl IntoElement {
                             inspector_signals.tab,
                             avatar_clock,
                         ))
-                        .child(when(
-                            move || inspector_open.get(),
-                            move || {
-                                let b_i = b_inspector.clone();
-                                let bid = bid_inspector.clone();
-                                dynamic(move || {
-                                    let snap = snapshot.get();
-                                    let theme = SpaceTheme::from_snapshot(&snap);
-                                    if let Some(status) =
-                                        snap.statuses.iter().find(|s| s.bot.id == bid)
-                                    {
-                                        render_bot_inspector(
-                                            &snap,
-                                            status,
-                                            theme,
-                                            b_i.clone(),
-                                            inspector_signals,
-                                            inspector_open,
-                                            avatar_clock,
-                                        )
-                                        .into_element()
+                        .child(
+                            view()
+                                .h_full()
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .w(move || {
+                                    if inspector_open.get() {
+                                        px(328.0)
                                     } else {
-                                        view().into_element()
+                                        px(0.0)
                                     }
                                 })
-                            },
-                        ))
+                                .opacity(move || {
+                                    if inspector_open.get() {
+                                        1.0_f32
+                                    } else {
+                                        0.0_f32
+                                    }
+                                })
+                                .transition_all()
+                                .duration(180.0)
+                                .ease_out()
+                                .child(when(
+                                    move || inspector_open.get(),
+                                    move || {
+                                        let b_i = b_inspector.clone();
+                                        let bid = bid_inspector.clone();
+                                        dynamic(move || {
+                                            let snap = snapshot.get();
+                                            let theme = SpaceTheme::from_snapshot(&snap);
+                                            if let Some(status) =
+                                                snap.statuses.iter().find(|s| s.bot.id == bid)
+                                            {
+                                                render_bot_inspector(
+                                                    &snap,
+                                                    status,
+                                                    theme,
+                                                    b_i.clone(),
+                                                    inspector_signals,
+                                                    inspector_open,
+                                                    avatar_clock,
+                                                )
+                                                .into_element()
+                                            } else {
+                                                view().into_element()
+                                            }
+                                        })
+                                    },
+                                )),
+                        )
                         .into_element()
                 }
                 MainStageKey::RoomChat(room_id) => {
@@ -298,30 +321,55 @@ pub fn BotMainRoot() -> impl IntoElement {
                             inspector_signals.tab,
                             avatar_clock,
                         ))
-                        .child(when(
-                            move || inspector_open.get(),
-                            move || {
-                                let b_i = b_inspector.clone();
-                                let rid = rid_inspector.clone();
-                                dynamic(move || {
-                                    let snap = snapshot.get();
-                                    let theme = SpaceTheme::from_snapshot(&snap);
-                                    if let Some(room) = snap.rooms.iter().find(|r| r.id == rid) {
-                                        render_room_inspector(
-                                            &snap,
-                                            room,
-                                            theme,
-                                            b_i.clone(),
-                                            inspector_signals,
-                                            inspector_open,
-                                        )
-                                        .into_element()
+                        .child(
+                            view()
+                                .h_full()
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .w(move || {
+                                    if inspector_open.get() {
+                                        px(328.0)
                                     } else {
-                                        view().into_element()
+                                        px(0.0)
                                     }
                                 })
-                            },
-                        ))
+                                .opacity(move || {
+                                    if inspector_open.get() {
+                                        1.0_f32
+                                    } else {
+                                        0.0_f32
+                                    }
+                                })
+                                .transition_all()
+                                .duration(180.0)
+                                .ease_out()
+                                .child(when(
+                                    move || inspector_open.get(),
+                                    move || {
+                                        let b_i = b_inspector.clone();
+                                        let rid = rid_inspector.clone();
+                                        dynamic(move || {
+                                            let snap = snapshot.get();
+                                            let theme = SpaceTheme::from_snapshot(&snap);
+                                            if let Some(room) =
+                                                snap.rooms.iter().find(|r| r.id == rid)
+                                            {
+                                                render_room_inspector(
+                                                    &snap,
+                                                    room,
+                                                    theme,
+                                                    b_i.clone(),
+                                                    inspector_signals,
+                                                    inspector_open,
+                                                )
+                                                .into_element()
+                                            } else {
+                                                view().into_element()
+                                            }
+                                        })
+                                    },
+                                )),
+                        )
                         .into_element()
                 }
                 MainStageKey::NewGroup => dynamic(move || {

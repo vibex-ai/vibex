@@ -30,11 +30,15 @@ use crate::{
         resolve_effective_selection, resolve_runtime_summary_icon, runtime_status_badge,
         summarize_runtime,
     },
-    theme::{SpaceTheme, avatar_color_label, bot_palette, contrast_fg, species_label, with_alpha},
+    theme::{
+        SpaceTheme, avatar_color_label, bot_palette, contrast_fg, mix_hsla, species_label,
+        with_alpha,
+    },
 };
 
 /// User override for Bot chat composer density (mirrors desktop session Slim/Full modes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(dead_code)]
 enum BotComposerDensityPref {
     #[default]
     Auto,
@@ -52,6 +56,48 @@ fn bot_composer_is_slim(text: &str, has_quote: bool, pref: BotComposerDensityPre
             !has_quote && !text.contains('\n') && text.chars().count() <= 48
         }
     }
+}
+
+/// Neutral circular send disc aligned with the desktop Project session composer:
+/// solid foreground fill + canvas arrow when ready; softened mix + muted arrow when disabled.
+fn render_composer_send_button(
+    theme: SpaceTheme,
+    send_ready: Memo<bool>,
+    on_send: impl Fn() + 'static,
+) -> impl IntoElement {
+    let disabled_fill = mix_hsla(theme.fg, theme.input_bg, 0.62);
+    let disabled_ink = with_alpha(theme.fg, 0.50);
+    let hover_fill = mix_hsla(theme.fg, theme.canvas_bg, 0.12);
+    let active_fill = mix_hsla(theme.fg, theme.canvas_bg, 0.20);
+
+    button()
+        .disabled(move || !send_ready.get())
+        .on_press(on_send)
+        .size(px(30.0))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(move || {
+            if send_ready.get() {
+                theme.fg
+            } else {
+                disabled_fill
+            }
+        })
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .transition_all()
+        .duration(140.0)
+        .ease_out()
+        .hover(move |s| s.bg(hover_fill).scale(1.04))
+        .active(move |s| s.bg(active_fill).scale(0.93))
+        .child(svg(icons::arrow_up()).size(px(15.0)).text_color(move || {
+            if send_ready.get() {
+                theme.canvas_bg
+            } else {
+                disabled_ink
+            }
+        }))
 }
 
 fn make_quote_excerpt(raw: &str) -> String {
@@ -973,6 +1019,7 @@ fn render_optimistic_user_row(
 
 /// Derives the Direct Bot header avatar's animated behavioral state, mood, and
 /// optional gaze override from the live conversation state.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn derive_direct_avatar_behavior(
     status: &BotStatusSnapshot,
@@ -983,6 +1030,31 @@ fn derive_direct_avatar_behavior(
     has_soul_drift: bool,
     has_action_error: bool,
     user_is_typing: bool,
+) -> (AvatarMotionState, AvatarMood, Option<GazeTarget>) {
+    derive_direct_avatar_behavior_with_session_state(
+        status,
+        timeline,
+        has_active_streaming,
+        is_sending,
+        awaiting_reply,
+        has_soul_drift,
+        has_action_error,
+        user_is_typing,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn derive_direct_avatar_behavior_with_session_state(
+    status: &BotStatusSnapshot,
+    timeline: &[TimelineItem],
+    has_active_streaming: bool,
+    is_sending: bool,
+    awaiting_reply: bool,
+    has_soul_drift: bool,
+    has_action_error: bool,
+    user_is_typing: bool,
+    direct_session_running: Option<bool>,
 ) -> (AvatarMotionState, AvatarMood, Option<GazeTarget>) {
     if status.bot.paused || matches!(status.expression, BotExpressionState::Paused) {
         return (AvatarMotionState::Paused, AvatarMood::Neutral, None);
@@ -1033,7 +1105,11 @@ fn derive_direct_avatar_behavior(
         return (AvatarMotionState::Blocked, AvatarMood::Neutral, None);
     }
 
-    let backend_working = matches!(status.expression, BotExpressionState::Working);
+    // When the desktop host reports the 1:1 home session's exact running state,
+    // trust it over `status.expression` so group-room replies never leak a
+    // Thinking (3-dot) state into an idle 1:1 direct chat.
+    let backend_working =
+        direct_session_running.unwrap_or(matches!(status.expression, BotExpressionState::Working));
     let active_turn_in_flight =
         !turn_has_final_answer && (is_sending || awaiting_reply || backend_working);
 
@@ -1090,11 +1166,6 @@ struct DirectHeaderMemo {
 struct DirectComposerStyleMemo {
     bot_name: String,
     locale: BotSpaceLocale,
-    accent: Hsla,
-    soft_tint: Hsla,
-    grad_from: Hsla,
-    grad_to: Hsla,
-    bubble_fg: Hsla,
     theme: SpaceTheme,
 }
 
@@ -1118,7 +1189,7 @@ pub fn render_direct_chat_stage(
     let scroll_ref = element_ref();
     let auto_scroll = bind_chat_autoscroll(scroll_ref);
     let pending_outgoing = signal(PendingOutgoingState::default());
-    let density_pref = signal(BotComposerDensityPref::Auto);
+    let composer_focused = signal(false);
     let composer_height = signal(72.0f32);
 
     // Reconcile optimistic user messages, awaiting-reply indicator, and celebrate
@@ -1134,8 +1205,7 @@ pub fn render_direct_chat_stage(
             let (_, has_active_streaming) = collect_direct_chat_entries(&snap.direct_timeline);
             let (persisted_user_count, persisted_reply_count) =
                 direct_timeline_counts(&snap.direct_timeline);
-            let backend_busy =
-                matches!(status.expression, BotExpressionState::Working) || snap.is_sending;
+            let backend_busy = snap.is_direct_bot_generating(&bot_id, status);
             let changed = pending_outgoing.with_untracked(|cur| {
                 let mut probe = cur.clone();
                 probe.reconcile_direct(
@@ -1217,9 +1287,6 @@ pub fn render_direct_chat_stage(
             reply_quote.set(None);
             quick_menu_open.set(false);
             runtime_menu_open.set(false);
-            if density_pref.get_untracked() == BotComposerDensityPref::ForceSlim {
-                density_pref.set(BotComposerDensityPref::Auto);
-            }
         })
     };
 
@@ -1239,16 +1306,18 @@ pub fn render_direct_chat_stage(
                     .as_ref()
                     .is_some_and(|m| m.soul_drift.is_some());
                 let (_, has_active_streaming) = collect_direct_chat_entries(&snap.direct_timeline);
-                let (motion_state, base_mood, gaze) = derive_direct_avatar_behavior(
-                    status,
-                    &snap.direct_timeline,
-                    has_active_streaming,
-                    snap.is_sending,
-                    awaiting_reply,
-                    has_soul_drift,
-                    snap.action_error.is_some(),
-                    user_is_typing,
-                );
+                let (motion_state, base_mood, gaze) =
+                    derive_direct_avatar_behavior_with_session_state(
+                        status,
+                        &snap.direct_timeline,
+                        has_active_streaming,
+                        snap.is_sending_bot(&bot_id),
+                        awaiting_reply,
+                        has_soul_drift,
+                        snap.action_error.is_some(),
+                        user_is_typing,
+                        snap.direct_session_running,
+                    );
                 let is_busy = matches!(
                     motion_state,
                     AvatarMotionState::Working | AvatarMotionState::Thinking
@@ -1282,8 +1351,7 @@ pub fn render_direct_chat_stage(
                     collect_direct_chat_entries(&snap.direct_timeline);
                 let (persisted_user_count, persisted_reply_count) =
                     direct_timeline_counts(&snap.direct_timeline);
-                let is_working =
-                    matches!(status.expression, BotExpressionState::Working) || snap.is_sending;
+                let is_working = snap.is_direct_bot_generating(&bot_id, status);
                 let effective_pending = pending.effective_direct(
                     persisted_user_count,
                     persisted_reply_count,
@@ -1442,8 +1510,7 @@ pub fn render_direct_chat_stage(
                 .as_ref()
                 .is_some_and(|m| m.soul_drift.is_some());
             let has_active_workers = !status.active_workers.is_empty();
-            let is_working =
-                matches!(status.expression, BotExpressionState::Working) || snap.is_sending;
+            let is_working = snap.is_direct_bot_generating(&bot_id, status);
 
             let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
                 snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
@@ -2437,38 +2504,37 @@ pub fn render_direct_chat_stage(
     };
 
     // 4. Persistent unified rounded composer card (`input()` stays mounted across streaming),
-    //    matching the desktop session composer with an integrated bottom control bar.
+    //    aligned with the desktop Project session composer (surface fill, focus ring highlight,
+    //    neutral send disc), without maximize/minimize toggles and with `+` on the left.
     let composer_style_memo = {
         let bot_id = bot_id.clone();
         computed(move || {
             let theme = theme_memo.get();
             snapshot.with(|snap| {
-                let (bot_name, tile_color) = snap
+                let bot_name = snap
                     .statuses
                     .iter()
                     .find(|s| s.bot.id == bot_id)
-                    .map(|s| (s.bot.name.clone(), s.bot.avatar.tile_color))
-                    .unwrap_or_else(|| ("Bot".to_string(), vibex_core::BotAvatarColor::Amber));
-                let pal = bot_palette(tile_color, theme.dark);
+                    .map(|s| s.bot.name.clone())
+                    .unwrap_or_else(|| "Bot".to_string());
                 DirectComposerStyleMemo {
                     bot_name,
                     locale: snap.locale,
-                    accent: pal.accent,
-                    soft_tint: pal.soft_tint,
-                    grad_from: pal.grad_from,
-                    grad_to: pal.grad_to,
-                    bubble_fg: pal.bubble_fg,
                     theme,
                 }
             })
         })
     };
 
-    let is_sending_memo = computed(move || snapshot.with(|s| s.is_sending));
+    let is_sending_memo = {
+        let bot_id = bot_id.clone();
+        computed(move || snapshot.with(|s| s.is_sending_bot(&bot_id)))
+    };
+    let send_ready_memo =
+        computed(move || !composer_text.with(|t| t.trim().is_empty()) && !is_sending_memo.get());
     let is_slim_memo = computed(move || {
-        let pref = density_pref.get();
         let has_quote = reply_quote.with(|q| q.is_some());
-        composer_text.with(|t| bot_composer_is_slim(t, has_quote, pref))
+        composer_text.with(|t| bot_composer_is_slim(t, has_quote, BotComposerDensityPref::Auto))
     });
     let dispatch_sub = dispatch_direct_send.clone();
     let dispatch_btn_top = dispatch_direct_send.clone();
@@ -2510,8 +2576,8 @@ pub fn render_direct_chat_stage(
                     snap.active_bot_runtime_state.as_ref(),
                     snap.locale,
                     theme,
-                    style.accent,
-                    style.soft_tint,
+                    theme.fg_secondary,
+                    theme.surface_subtle,
                 );
                 (summary, icon, status)
             });
@@ -2535,7 +2601,11 @@ pub fn render_direct_chat_stage(
                 .items_center()
                 .gap(px(6.0))
                 .cursor_pointer()
+                .transition_all()
+                .duration(130.0)
+                .ease_out()
                 .hover(move |s| s.bg(if rt_open { active_bg } else { hover_bg }))
+                .active(|s| s.scale(0.98))
                 .child(render_brand_icon(
                     runtime_icon.as_ref(),
                     icons::sparkles(),
@@ -2574,42 +2644,21 @@ pub fn render_direct_chat_stage(
         }
     };
 
-    let build_runtime_chip_top = build_runtime_chip.clone();
-    let top_trailing_slot = dynamic(move || {
-        let is_slim = is_slim_memo.get();
-        let style = composer_style_memo.get();
-        let theme = style.theme;
+    // Permanently mounted at tree position [0, 0] so `input()` stays fixed at [0, 1]
+    // across Slim <-> Full auto-grow transitions without dropping focus.
+    let top_leading_slot = dynamic(move || {
+        if !is_slim_memo.get() {
+            return view().into_element();
+        }
+        let theme = theme_memo.get();
+        let menu_open = quick_menu_open.get();
         let hover_bg = with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.05 });
 
-        if !is_slim {
-            return view()
-                .flex_shrink_0()
-                .flex_row()
-                .items_center()
-                .child(icon_btn(
-                    icons::minimize(),
-                    28.0,
-                    14.0,
-                    theme.fg_muted,
-                    hover_bg,
-                    None,
-                    move || {
-                        density_pref.set(BotComposerDensityPref::ForceSlim);
-                    },
-                ))
-                .into_element();
-        }
-
-        let menu_open = quick_menu_open.get();
-        let (rt_chip, runtime_status) = build_runtime_chip_top(&style, 280.0);
-        let dispatch = dispatch_btn_top.clone();
-
-        let mut row = view()
+        view()
             .flex_shrink_0()
             .h(px(32.0))
             .flex_row()
             .items_center()
-            .gap(px(4.0))
             .child(icon_btn(
                 if menu_open {
                     icons::x_mark()
@@ -2619,13 +2668,13 @@ pub fn render_direct_chat_stage(
                 30.0,
                 15.0,
                 if menu_open {
-                    style.accent
+                    theme.fg
                 } else {
                     theme.fg_secondary
                 },
                 hover_bg,
                 if menu_open {
-                    Some(style.soft_tint)
+                    Some(theme.surface_active)
                 } else {
                     None
                 },
@@ -2637,17 +2686,25 @@ pub fn render_direct_chat_stage(
                     quick_menu_open.set(next);
                 },
             ))
-            .child(icon_btn(
-                icons::maximize(),
-                30.0,
-                14.0,
-                theme.fg_muted,
-                hover_bg,
-                None,
-                move || {
-                    density_pref.set(BotComposerDensityPref::ForceFull);
-                },
-            ));
+            .into_element()
+    });
+
+    let build_runtime_chip_top = build_runtime_chip.clone();
+    let top_trailing_slot = dynamic(move || {
+        if !is_slim_memo.get() {
+            return view().into_element();
+        }
+        let style = composer_style_memo.get();
+        let theme = style.theme;
+        let (rt_chip, runtime_status) = build_runtime_chip_top(&style, 280.0);
+        let dispatch = dispatch_btn_top.clone();
+
+        let mut row = view()
+            .flex_shrink_0()
+            .h(px(32.0))
+            .flex_row()
+            .items_center()
+            .gap(px(4.0));
 
         if let Some((status_txt, status_bg, status_fg)) = runtime_status {
             row = row.child(
@@ -2658,36 +2715,14 @@ pub fn render_direct_chat_stage(
         }
 
         row.child(rt_chip)
-            .child(
-                button()
-                    .disabled(move || {
-                        composer_text.with(|t| t.trim().is_empty()) || is_sending_memo.get()
-                    })
-                    .on_press(move || {
-                        let raw = composer_text.get_untracked();
-                        dispatch(&raw, true);
-                    })
-                    .size(px(32.0))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg_linear_to_br()
-                    .gradient_from(style.grad_from)
-                    .gradient_to(style.grad_to)
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .transition_all()
-                    .duration(140.0)
-                    .ease_out()
-                    .hover(|s| s.scale(1.06))
-                    .active(|s| s.scale(0.92))
-                    .disabled_style(|s| s.opacity(0.32))
-                    .child(
-                        svg(icons::arrow_up())
-                            .size(px(15.5))
-                            .text_color(style.bubble_fg),
-                    ),
-            )
+            .child(render_composer_send_button(
+                theme,
+                send_ready_memo,
+                move || {
+                    let raw = composer_text.get_untracked();
+                    dispatch(&raw, true);
+                },
+            ))
             .into_element()
     });
 
@@ -2715,36 +2750,16 @@ pub fn render_direct_chat_stage(
                     .child(badge_pill(status_txt, status_bg, status_fg)),
             );
         }
-        right_cluster = right_cluster.child(rt_chip).child(
-            button()
-                .disabled(move || {
-                    composer_text.with(|t| t.trim().is_empty()) || is_sending_memo.get()
-                })
-                .on_press(move || {
+        right_cluster = right_cluster
+            .child(rt_chip)
+            .child(render_composer_send_button(
+                theme,
+                send_ready_memo,
+                move || {
                     let raw = composer_text.get_untracked();
                     dispatch(&raw, true);
-                })
-                .size(px(32.0))
-                .flex_shrink_0()
-                .rounded_full()
-                .bg_linear_to_br()
-                .gradient_from(style.grad_from)
-                .gradient_to(style.grad_to)
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .transition_all()
-                .duration(140.0)
-                .ease_out()
-                .hover(|s| s.scale(1.06))
-                .active(|s| s.scale(0.92))
-                .disabled_style(|s| s.opacity(0.32))
-                .child(
-                    svg(icons::arrow_up())
-                        .size(px(15.5))
-                        .text_color(style.bubble_fg),
-                ),
-        );
+                },
+            ));
 
         view()
             .w_full()
@@ -2762,13 +2777,13 @@ pub fn render_direct_chat_stage(
                 30.0,
                 15.0,
                 if menu_open {
-                    style.accent
+                    theme.fg
                 } else {
                     theme.fg_secondary
                 },
                 hover_bg,
                 if menu_open {
-                    Some(style.soft_tint)
+                    Some(theme.surface_active)
                 } else {
                     None
                 },
@@ -2810,9 +2825,19 @@ pub fn render_direct_chat_stage(
                 px(20.0)
             }
         })
-        .bg(move || theme_memo.get().surface_elevated)
+        .bg(move || theme_memo.get().input_bg)
         .border_1()
-        .border_color(move || theme_memo.get().border_subtle)
+        .border_color(move || {
+            let theme = theme_memo.get();
+            if composer_focused.get() {
+                theme.composer_focus_border
+            } else {
+                theme.composer_border
+            }
+        })
+        .transition_all()
+        .duration(140.0)
+        .ease_out()
         .shadow_md()
         .flex_col()
         .gap(move || if is_slim_memo.get() { px(0.0) } else { px(8.0) })
@@ -2822,8 +2847,10 @@ pub fn render_direct_chat_stage(
                 .min_w(px(0.0))
                 .flex_row()
                 .items_start()
-                .gap(px(6.0))
-                // Permanently mounted at tree position [0, 0] across Slim <-> Full transitions.
+                .gap(move || if is_slim_memo.get() { px(6.0) } else { px(0.0) })
+                // [0, 0]: Leading `+` button in Slim mode (empty zero-size node in Full mode).
+                .child(top_leading_slot)
+                // [0, 1]: Permanently mounted `input()` across Slim <-> Full transitions.
                 .child(
                     input()
                         .flex_1()
@@ -2857,9 +2884,11 @@ pub fn render_direct_chat_stage(
                             )
                         })
                         .placeholder_color(move || theme_memo.get().fg_muted)
-                        .caret_color(move || composer_style_memo.get().accent)
+                        .caret_color(move || theme_memo.get().fg)
                         .text_size(px(13.5))
                         .text_color(move || theme_memo.get().fg)
+                        .on_focus(move || composer_focused.set(true))
+                        .on_blur(move || composer_focused.set(false))
                         .on_change(move |v: &str| composer_text.set(v.to_string()))
                         .on_submit(move |v: &str| {
                             if !is_sending_memo.get_untracked() {
@@ -2919,7 +2948,6 @@ pub fn render_direct_chat_stage(
                         };
                         let locale = snap.locale;
                         let bot = &status.bot;
-                        let pal = bot_palette(bot.avatar.tile_color, theme.dark);
                         let rt_open = runtime_menu_open.get();
                         let menu_open = quick_menu_open.get();
 
@@ -3001,14 +3029,11 @@ pub fn render_direct_chat_stage(
                             let b_fresh = bridge.clone();
                             let bid_fresh = bot.id.clone();
 
-                            let row = view().w_full().max_w(px(760.0)).flex_row();
-                            let row = if is_slim_memo.get() {
-                                row.justify_end()
-                            } else {
-                                row.justify_start()
-                            };
-
-                            return row
+                            return view()
+                                .w_full()
+                                .max_w(px(760.0))
+                                .flex_row()
+                                .justify_start()
                                 .child(
                                     view()
                                         .w(px(300.0))
@@ -3032,7 +3057,7 @@ pub fn render_direct_chat_stage(
                                                 "用自然语言设定定时巡检或早报",
                                                 "用自然語言設定定時巡檢或早報",
                                             ),
-                                            pal.accent,
+                                            theme.fg_secondary,
                                             theme,
                                             move || {
                                                 composer_text.set(routine_seed.clone());
@@ -3051,7 +3076,7 @@ pub fn render_direct_chat_stage(
                                                 "让当前 Bot 帮你孵化一位专职队友",
                                                 "讓目前 Bot 幫你孵化一位專職隊友",
                                             ),
-                                            pal.accent,
+                                            theme.fg_secondary,
                                             theme,
                                             move || {
                                                 composer_text.set(delegate_seed.clone());
@@ -3066,7 +3091,7 @@ pub fn render_direct_chat_stage(
                                                 "查看长期记忆、人格文档与主题笔记",
                                                 "查看長期記憶、人格文件與主題筆記",
                                             ),
-                                            pal.accent,
+                                            theme.fg_secondary,
                                             theme,
                                             move || {
                                                 inspector_tab.set(1);
@@ -3086,7 +3111,7 @@ pub fn render_direct_chat_stage(
                                                 "浏览工作区文件与代码仓库授权",
                                                 "瀏覽工作區檔案與程式碼倉庫授權",
                                             ),
-                                            pal.accent,
+                                            theme.fg_secondary,
                                             theme,
                                             move || {
                                                 inspector_tab.set(2);
@@ -3197,7 +3222,7 @@ pub fn render_room_chat_stage(
     let scroll_ref = element_ref();
     let auto_scroll = bind_chat_autoscroll(scroll_ref);
     let pending_outgoing = signal(PendingOutgoingState::default());
-    let density_pref = signal(BotComposerDensityPref::Auto);
+    let composer_focused = signal(false);
 
     // Reconcile optimistic user messages and awaiting-reply indicator as snapshots arrive.
     {
@@ -3222,6 +3247,7 @@ pub fn render_room_chat_stage(
                 .room_streaming_replies
                 .iter()
                 .any(|r| r.room_id == room.id);
+            let is_sending_room = snap.is_sending_room(&room_id);
             let (persisted_user_count, persisted_reply_count, latest_user_routed_empty) =
                 room_message_counts(&snap.room_messages);
             let changed = pending_outgoing.with_untracked(|cur| {
@@ -3232,7 +3258,7 @@ pub fn render_room_chat_stage(
                     latest_user_routed_empty,
                     has_active_streaming,
                     working_count,
-                    snap.is_sending,
+                    is_sending_room,
                     snap.action_error.as_deref(),
                 )
             });
@@ -3244,7 +3270,7 @@ pub fn render_room_chat_stage(
                         latest_user_routed_empty,
                         has_active_streaming,
                         working_count,
-                        snap.is_sending,
+                        is_sending_room,
                         snap.action_error.as_deref(),
                     );
                 });
@@ -3282,9 +3308,6 @@ pub fn render_room_chat_stage(
             });
             composer_text.set(String::new());
             reply_quote.set(None);
-            if density_pref.get_untracked() == BotComposerDensityPref::ForceSlim {
-                density_pref.set(BotComposerDensityPref::Auto);
-            }
         })
     };
 
@@ -3332,7 +3355,9 @@ pub fn render_room_chat_stage(
                 Some(RoomHeaderMemo {
                     title: room.title.clone(),
                     members,
-                    any_active: working_count > 0 || has_streaming || snap.is_sending,
+                    any_active: working_count > 0
+                        || has_streaming
+                        || snap.is_sending_room(&room_id),
                     theme,
                 })
             })
@@ -3485,13 +3510,14 @@ pub fn render_room_chat_stage(
 
             let (persisted_user_count, persisted_reply_count, latest_user_routed_empty) =
                 room_message_counts(&snap.room_messages);
+            let is_sending_room = snap.is_sending_room(&room.id);
             let effective_pending = pending.effective_room(
                 persisted_user_count,
                 persisted_reply_count,
                 latest_user_routed_empty,
                 !room_streaming.is_empty(),
                 working_count,
-                snap.is_sending,
+                is_sending_room,
                 snap.action_error.as_deref(),
             );
 
@@ -3667,7 +3693,7 @@ pub fn render_room_chat_stage(
             // Immediate 3-dot generating indicator while waiting for the first
             // routed Bot streaming token or final reply.
             let show_typing =
-                (working_count > 0 || snap.is_sending || effective_pending.awaiting_reply)
+                (working_count > 0 || is_sending_room || effective_pending.awaiting_reply)
                     && room_streaming.is_empty();
             if show_typing {
                 stream = stream.child(render_typing_indicator(theme, avatar_clock));
@@ -3829,40 +3855,26 @@ pub fn render_room_chat_stage(
     };
 
     let locale_memo = computed(move || snapshot.with(|s| s.locale));
-    let is_sending_memo = computed(move || snapshot.with(|s| s.is_sending));
+    let is_sending_memo = {
+        let room_id = room_id.clone();
+        computed(move || snapshot.with(|s| s.is_sending_room(&room_id)))
+    };
+    let send_ready_memo =
+        computed(move || !composer_text.with(|t| t.trim().is_empty()) && !is_sending_memo.get());
     let is_slim_memo = computed(move || {
-        let pref = density_pref.get();
         let has_quote = reply_quote.with(|q| q.is_some());
-        composer_text.with(|text| bot_composer_is_slim(text, has_quote, pref))
+        composer_text
+            .with(|text| bot_composer_is_slim(text, has_quote, BotComposerDensityPref::Auto))
     });
     let dispatch_sub = dispatch_room_send.clone();
     let dispatch_btn_top = dispatch_room_send.clone();
     let dispatch_btn_bottom = dispatch_room_send;
 
     let top_trailing_slot = dynamic(move || {
-        let is_slim = is_slim_memo.get();
-        let theme = theme_memo.get();
-        let hover_bg = with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.05 });
-
-        if !is_slim {
-            return view()
-                .flex_shrink_0()
-                .flex_row()
-                .items_center()
-                .child(icon_btn(
-                    icons::minimize(),
-                    28.0,
-                    14.0,
-                    theme.fg_muted,
-                    hover_bg,
-                    None,
-                    move || {
-                        density_pref.set(BotComposerDensityPref::ForceSlim);
-                    },
-                ))
-                .into_element();
+        if !is_slim_memo.get() {
+            return view().into_element();
         }
-
+        let theme = theme_memo.get();
         let dispatch = dispatch_btn_top.clone();
         view()
             .flex_shrink_0()
@@ -3870,47 +3882,14 @@ pub fn render_room_chat_stage(
             .flex_row()
             .items_center()
             .gap(px(4.0))
-            .child(icon_btn(
-                icons::maximize(),
-                30.0,
-                14.0,
-                theme.fg_muted,
-                hover_bg,
-                None,
+            .child(render_composer_send_button(
+                theme,
+                send_ready_memo,
                 move || {
-                    density_pref.set(BotComposerDensityPref::ForceFull);
+                    let raw = composer_text.get_untracked();
+                    dispatch(&raw);
                 },
             ))
-            .child(
-                button()
-                    .disabled(move || {
-                        composer_text.with(|t| t.trim().is_empty()) || is_sending_memo.get()
-                    })
-                    .on_press(move || {
-                        let raw = composer_text.get_untracked();
-                        dispatch(&raw);
-                    })
-                    .size(px(32.0))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg_linear_to_br()
-                    .gradient_from(theme.primary)
-                    .gradient_to(theme.primary_hover)
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .transition_all()
-                    .duration(140.0)
-                    .ease_out()
-                    .hover(|s| s.scale(1.06))
-                    .active(|s| s.scale(0.92))
-                    .disabled_style(|s| s.opacity(0.32))
-                    .child(
-                        svg(icons::arrow_up())
-                            .size(px(15.5))
-                            .text_color(theme.primary_fg),
-                    ),
-            )
             .into_element()
     });
 
@@ -3927,36 +3906,14 @@ pub fn render_room_chat_stage(
             .items_center()
             .justify_end()
             .gap(px(8.0))
-            .child(
-                button()
-                    .disabled(move || {
-                        composer_text.with(|t| t.trim().is_empty()) || is_sending_memo.get()
-                    })
-                    .on_press(move || {
-                        let raw = composer_text.get_untracked();
-                        dispatch(&raw);
-                    })
-                    .size(px(32.0))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg_linear_to_br()
-                    .gradient_from(theme.primary)
-                    .gradient_to(theme.primary_hover)
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .transition_all()
-                    .duration(140.0)
-                    .ease_out()
-                    .hover(|s| s.scale(1.06))
-                    .active(|s| s.scale(0.92))
-                    .disabled_style(|s| s.opacity(0.32))
-                    .child(
-                        svg(icons::arrow_up())
-                            .size(px(15.5))
-                            .text_color(theme.primary_fg),
-                    ),
-            )
+            .child(render_composer_send_button(
+                theme,
+                send_ready_memo,
+                move || {
+                    let raw = composer_text.get_untracked();
+                    dispatch(&raw);
+                },
+            ))
             .into_element()
     });
 
@@ -3986,9 +3943,19 @@ pub fn render_room_chat_stage(
                 px(20.0)
             }
         })
-        .bg(move || theme_memo.get().surface_elevated)
+        .bg(move || theme_memo.get().input_bg)
         .border_1()
-        .border_color(move || theme_memo.get().border_subtle)
+        .border_color(move || {
+            let theme = theme_memo.get();
+            if composer_focused.get() {
+                theme.composer_focus_border
+            } else {
+                theme.composer_border
+            }
+        })
+        .transition_all()
+        .duration(140.0)
+        .ease_out()
         .shadow_md()
         .flex_col()
         .gap(move || if is_slim_memo.get() { px(0.0) } else { px(8.0) })
@@ -4034,9 +4001,11 @@ pub fn render_room_chat_stage(
                                 .to_string()
                         })
                         .placeholder_color(move || theme_memo.get().fg_muted)
-                        .caret_color(move || theme_memo.get().primary)
+                        .caret_color(move || theme_memo.get().fg)
                         .text_size(px(13.5))
                         .text_color(move || theme_memo.get().fg)
+                        .on_focus(move || composer_focused.set(true))
+                        .on_blur(move || composer_focused.set(false))
                         .on_change(move |v: &str| composer_text.set(v.to_string()))
                         .on_submit(move |v: &str| {
                             if !is_sending_memo.get_untracked() {
@@ -6481,5 +6450,108 @@ mod tests {
         // in the top floating capsule; once messages exist, the top capsule renders it once.
         assert_eq!(count_bot_name_nodes(Root::new::<EmptyStage>(|| ())), 1);
         assert_eq!(count_bot_name_nodes(Root::new::<ActiveStage>(|| ())), 1);
+    }
+
+    #[test]
+    fn sending_in_room_or_other_bot_never_triggers_generating_on_idle_bot() {
+        use crate::bridge::{BotSpaceSnapshot, BotSpaceViewTarget};
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig, BotRecord,
+            BotReplyStyle, BotStatusSnapshot, SessionToolSettings, WorkspaceId,
+        };
+
+        let idle_bot_id = BotId::new();
+        let other_bot_id = BotId::new();
+        let mut status = BotStatusSnapshot {
+            bot: BotRecord {
+                id: idle_bot_id.clone(),
+                slug: "idle-bot".into(),
+                name: "IdleBot".into(),
+                description: "Helper".into(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: None,
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::Idle,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+        };
+
+        let mut snap = BotSpaceSnapshot {
+            is_sending: true,
+            sending_bot_ids: vec![other_bot_id],
+            sending_room_ids: vec!["room_test".to_string()],
+            target: BotSpaceViewTarget::Bot(idle_bot_id.clone()),
+            direct_session_running: Some(false),
+            ..Default::default()
+        };
+
+        assert!(!snap.is_sending_bot(&idle_bot_id));
+        assert!(snap.is_sending_room("room_test"));
+        assert!(!snap.is_direct_bot_generating(&idle_bot_id, &status));
+
+        // Even when the bot's aggregate expression is `Working` (e.g. replying in a
+        // group room), an idle 1:1 home session (`direct_session_running == Some(false)`)
+        // must NOT show the 1:1 typing bubble or Thinking dots.
+        status.expression = BotExpressionState::Working;
+        assert!(!snap.is_direct_bot_generating(&idle_bot_id, &status));
+        let (motion, _, _) = super::derive_direct_avatar_behavior_with_session_state(
+            &status,
+            &[],
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Some(false),
+        );
+        assert_eq!(motion, vibex_ui::bot_avatar::AvatarMotionState::Idle);
+
+        // Once the 1:1 home session itself starts running or sending, it DOES show generating.
+        snap.direct_session_running = Some(true);
+        assert!(snap.is_direct_bot_generating(&idle_bot_id, &status));
+        let (motion_running, _, _) = super::derive_direct_avatar_behavior_with_session_state(
+            &status,
+            &[],
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Some(true),
+        );
+        assert_eq!(
+            motion_running,
+            vibex_ui::bot_avatar::AvatarMotionState::Thinking
+        );
     }
 }

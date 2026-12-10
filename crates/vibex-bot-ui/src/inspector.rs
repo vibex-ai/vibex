@@ -252,7 +252,6 @@ pub fn render_bot_inspector(
     let preview_color = sig.profile_color.get();
     let preview_species = sig.profile_species.get();
     let preview_custom = sig.profile_custom_silhouette.get();
-    let pal = bot_palette(preview_color, theme.dark);
     let active_tab = sig.tab.get().min(2);
     let has_soul_drift = snap
         .direct_memory
@@ -297,8 +296,8 @@ pub fn render_bot_inspector(
     } else if is_working {
         (
             locale.tr("Working", "处理中", "處理中"),
-            pal.soft_tint,
-            pal.accent,
+            theme.surface_subtle,
+            theme.fg_secondary,
         )
     } else {
         (
@@ -464,7 +463,7 @@ pub fn render_bot_inspector(
                 .child(contact_action_tile(
                     icons::sparkles(),
                     "SOUL",
-                    pal.accent,
+                    theme.fg_secondary,
                     has_soul_drift.then_some(theme.warning),
                     theme,
                     move || b_soul.send(BotSpaceCommand::OpenSoulDoc(bid_soul.clone())),
@@ -523,7 +522,6 @@ fn render_bot_details_tab(
 ) -> impl IntoElement {
     let locale = snap.locale;
     let bot = &status.bot;
-    let pal = bot_palette(bot.avatar.tile_color, theme.dark);
 
     // 0. Agent, Provider, Model & Runtime Options card
     let rt_edit_open = sig.runtime_edit_open.get();
@@ -542,8 +540,8 @@ fn render_bot_details_tab(
         snap.active_bot_runtime_state.as_ref(),
         locale,
         theme,
-        pal.accent,
-        pal.soft_tint,
+        theme.fg_secondary,
+        theme.surface_subtle,
     );
 
     let mut rt_header_left = view()
@@ -578,13 +576,13 @@ fn render_bot_details_tab(
                     Some(icons::cpu())
                 },
                 if rt_edit_open {
-                    pal.soft_tint
+                    theme.surface_active
                 } else {
                     theme.surface_subtle
                 },
                 theme.surface_hover,
                 if rt_edit_open {
-                    pal.accent
+                    theme.fg
                 } else {
                     theme.fg_secondary
                 },
@@ -739,7 +737,14 @@ fn render_bot_details_tab(
                 .rounded(px(9.0))
                 .bg(theme.input_bg)
                 .border_1()
-                .border_color(if tag_dirty { pal.accent } else { theme.border })
+                .border_color(if tag_dirty {
+                    theme.border_strong
+                } else {
+                    theme.border
+                })
+                .transition_colors()
+                .duration(130.0)
+                .ease_out()
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
@@ -757,7 +762,7 @@ fn render_bot_details_tab(
                         .text_size(px(12.0))
                         .text_color(theme.fg)
                         .placeholder_color(theme.fg_muted)
-                        .selection_color(with_alpha(pal.accent, 0.25))
+                        .selection_color(with_alpha(theme.fg, 0.16))
                         .on_change(move |v: &str| sig.tag_draft.set(v.to_string()))
                         .on_submit(move |v: &str| {
                             let trimmed = v.trim().to_string();
@@ -777,8 +782,8 @@ fn render_bot_details_tab(
             icons::check(),
             28.0,
             13.0,
-            pal.accent,
-            pal.soft_tint,
+            theme.fg,
+            theme.surface_hover,
             None,
             move || {
                 sig.tag_synced_value.set(save_val.clone());
@@ -816,8 +821,8 @@ fn render_bot_details_tab(
         group_pills = group_pills.child(choice_pill(
             locale.tr("Ungrouped", "未分组", "未分組"),
             current_group_id.is_none(),
-            pal.accent,
-            pal.soft_tint,
+            theme.fg,
+            theme.surface_active,
             theme,
             move || {
                 b_ungroup.send(BotSpaceCommand::AssignBotGroup {
@@ -835,8 +840,8 @@ fn render_bot_details_tab(
         group_pills = group_pills.child(choice_pill(
             &group.name,
             selected,
-            pal.accent,
-            pal.soft_tint,
+            theme.fg,
+            theme.surface_active,
             theme,
             move || {
                 b_assign.send(BotSpaceCommand::AssignBotGroup {
@@ -875,7 +880,7 @@ fn render_bot_details_tab(
                     if new_grp_open {
                         theme.fg_muted
                     } else {
-                        pal.accent
+                        theme.fg_secondary
                     },
                     None,
                     move || {
@@ -922,7 +927,7 @@ fn render_bot_details_tab(
                         .rounded(px(8.0))
                         .bg(theme.input_bg)
                         .border_1()
-                        .border_color(pal.accent)
+                        .border_color(theme.border_strong)
                         .flex_row()
                         .items_center()
                         .child(
@@ -956,11 +961,11 @@ fn render_bot_details_tab(
                     26.0,
                     12.5,
                     if can_create_grp {
-                        pal.accent
+                        theme.fg
                     } else {
                         theme.fg_muted
                     },
-                    pal.soft_tint,
+                    theme.surface_hover,
                     None,
                     move || {
                         let trimmed = draft_for_btn.trim().to_string();
@@ -1000,7 +1005,11 @@ fn render_bot_details_tab(
                     .child(when(
                         move || active_routine_count > 0,
                         move || {
-                            badge_pill(active_routine_count.to_string(), pal.soft_tint, pal.accent)
+                            badge_pill(
+                                active_routine_count.to_string(),
+                                theme.surface_subtle,
+                                theme.fg_secondary,
+                            )
                         },
                     )),
             )
@@ -1016,7 +1025,7 @@ fn render_bot_details_tab(
                 if form_open {
                     theme.fg_muted
                 } else {
-                    pal.accent
+                    theme.fg_secondary
                 },
                 None,
                 move || sig.routine_form_open.set(!sig.routine_form_open.get()),
@@ -1034,8 +1043,8 @@ fn render_bot_details_tab(
             presets_row = presets_row.child(choice_pill(
                 p.label(locale),
                 cur_preset == p,
-                pal.accent,
-                pal.soft_tint,
+                theme.fg,
+                theme.surface_active,
                 theme,
                 move || sig.routine_preset.set(p),
             ));
@@ -1060,7 +1069,7 @@ fn render_bot_details_tab(
                         "任务名称（如：每日早报）",
                         "任務名稱（如：每日早報）",
                     ),
-                    pal.accent,
+                    theme.fg,
                     theme,
                     false,
                     move |v| sig.routine_title.set(v),
@@ -1072,7 +1081,7 @@ fn render_bot_details_tab(
                         "每次运行时让 Bot 做什么？",
                         "每次執行時讓 Bot 做什麼？",
                     ),
-                    pal.accent,
+                    theme.fg,
                     theme,
                     true,
                     move |v| sig.routine_prompt.set(v),
@@ -1086,9 +1095,9 @@ fn render_bot_details_tab(
                         .child(gradient_button(
                             locale.tr("Create routine", "创建例行任务", "建立例行任務"),
                             None,
-                            pal.grad_from,
-                            pal.grad_to,
-                            pal.bubble_fg,
+                            theme.primary,
+                            theme.primary_hover,
+                            theme.primary_fg,
                             !can_add,
                             move || {
                                 b_create.send(BotSpaceCommand::CreateRoutine {
@@ -1159,7 +1168,7 @@ fn render_bot_details_tab(
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
-                            .child(toggle_switch(is_active, pal.accent, theme, move || {
+                            .child(toggle_switch(is_active, theme.primary, theme, move || {
                                 b_tog.send(BotSpaceCommand::SetRoutinePaused {
                                     bot_id: bid_t.clone(),
                                     task_id: tid_t.clone(),
@@ -1206,7 +1215,11 @@ fn render_bot_details_tab(
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
-                            .child(svg(icons::eye()).size(px(13.0)).text_color(pal.accent))
+                            .child(
+                                svg(icons::eye())
+                                    .size(px(13.0))
+                                    .text_color(theme.fg_secondary),
+                            )
                             .child(
                                 text(locale.tr("Look Around", "主动巡检", "主動巡檢"))
                                     .text_size(px(13.0))
@@ -1224,12 +1237,17 @@ fn render_bot_details_tab(
                         .text_color(theme.fg_muted),
                     ),
             )
-            .child(toggle_switch(look_enabled, pal.accent, theme, move || {
-                b_look.send(BotSpaceCommand::SetLookAround {
-                    bot_id: bid_look.clone(),
-                    enabled: !look_enabled,
-                })
-            })),
+            .child(toggle_switch(
+                look_enabled,
+                theme.primary,
+                theme,
+                move || {
+                    b_look.send(BotSpaceCommand::SetLookAround {
+                        bot_id: bid_look.clone(),
+                        enabled: !look_enabled,
+                    })
+                },
+            )),
     );
 
     // 3. Identity & Behavior card with Grok Bot-style progressive disclosure
@@ -1256,13 +1274,13 @@ fn render_bot_details_tab(
                     Some(icons::sliders())
                 },
                 if edit_open {
-                    pal.soft_tint
+                    theme.surface_active
                 } else {
                     theme.surface_subtle
                 },
                 theme.surface_hover,
                 if edit_open {
-                    pal.accent
+                    theme.fg
                 } else {
                     theme.fg_secondary
                 },
@@ -1410,7 +1428,7 @@ fn render_bot_details_tab(
                         None,
                         theme.surface_subtle,
                         theme.surface_hover,
-                        pal.accent,
+                        theme.fg_secondary,
                         None,
                         move || {
                             let next_open = !sig.profile_json_open.get();
@@ -1432,7 +1450,7 @@ fn render_bot_details_tab(
                     .child(styled_input(
                         cur_json_text,
                         "{ \"version\": 1, \"id\": \"custom-bot\", ... }",
-                        pal.accent,
+                        theme.fg,
                         theme,
                         true,
                         move |raw| {
@@ -1464,7 +1482,7 @@ fn render_bot_details_tab(
                         ))
                         .text_size(px(10.5))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(pal.accent),
+                        .text_color(theme.success),
                     );
                 }
                 wrap = wrap.child(panel);
@@ -1482,8 +1500,8 @@ fn render_bot_details_tab(
             reply_row = reply_row.child(choice_pill(
                 reply_style_label(rs, locale),
                 cur_reply == rs,
-                pal.accent,
-                pal.soft_tint,
+                theme.fg,
+                theme.surface_active,
                 theme,
                 move || sig.profile_reply.set(rs),
             ));
@@ -1498,8 +1516,8 @@ fn render_bot_details_tab(
             autonomy_row = autonomy_row.child(choice_pill(
                 autonomy_label(au, locale),
                 cur_autonomy == au,
-                pal.accent,
-                pal.soft_tint,
+                theme.fg,
+                theme.surface_active,
                 theme,
                 move || sig.profile_autonomy.set(au),
             ));
@@ -1516,7 +1534,7 @@ fn render_bot_details_tab(
                 .child(styled_input(
                     cur_name,
                     locale.tr("Bot name", "Bot 名称", "Bot 名稱"),
-                    pal.accent,
+                    theme.fg,
                     theme,
                     false,
                     move |v| sig.profile_name.set(v),
@@ -1524,7 +1542,7 @@ fn render_bot_details_tab(
                 .child(styled_input(
                     cur_desc,
                     locale.tr("Short role description", "简短职责描述", "簡短職責描述"),
-                    pal.accent,
+                    theme.fg,
                     theme,
                     false,
                     move |v| sig.profile_desc.set(v),
@@ -1568,17 +1586,20 @@ fn render_bot_details_tab(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.fg_secondary),
                         )
-                        .child(toggle_switch(cur_delegate, pal.accent, theme, move || {
-                            sig.profile_delegate.set(!cur_delegate)
-                        })),
+                        .child(toggle_switch(
+                            cur_delegate,
+                            theme.primary,
+                            theme,
+                            move || sig.profile_delegate.set(!cur_delegate),
+                        )),
                 )
                 .child(view().w_full().flex_row().justify_end().pt(px(4.0)).child(
                     gradient_button(
                         locale.tr("Save", "保存修改", "儲存變更"),
                         Some(icons::check()),
-                        pal.grad_from,
-                        pal.grad_to,
-                        pal.bubble_fg,
+                        theme.primary,
+                        theme.primary_hover,
+                        theme.primary_fg,
                         save_name.trim().is_empty(),
                         move || {
                             b_save.send(BotSpaceCommand::UpdateBotProfile {
@@ -1686,7 +1707,6 @@ fn render_bot_library_tab(
 ) -> impl IntoElement {
     let locale = snap.locale;
     let bot = &status.bot;
-    let pal = bot_palette(bot.avatar.tile_color, theme.dark);
 
     let mem = snap.direct_memory.as_ref();
     let lines = mem.map(|m| m.global_lines).unwrap_or(0);
@@ -1716,7 +1736,7 @@ fn render_bot_library_tab(
                         .child(
                             svg(icons::book_open())
                                 .size(px(14.0))
-                                .text_color(pal.accent),
+                                .text_color(theme.fg_secondary),
                         )
                         .child(
                             text("MEMORY.md")
@@ -1728,10 +1748,10 @@ fn render_bot_library_tab(
                 .child(pill_button(
                     locale.tr("Edit", "编辑", "編輯"),
                     Some(icons::edit_pencil()),
-                    pal.soft_tint,
+                    theme.surface_subtle,
                     theme.surface_hover,
-                    pal.accent,
-                    Some(pal.accent),
+                    theme.fg,
+                    Some(theme.border),
                     move || b_mem.send(BotSpaceCommand::OpenGlobalMemory(bid_mem.clone())),
                 )),
         )
@@ -1747,9 +1767,7 @@ fn render_bot_library_tab(
                         .h_full()
                         .w(percentage(fill_ratio))
                         .rounded_full()
-                        .bg_linear_to_r()
-                        .gradient_from(pal.grad_from)
-                        .gradient_to(pal.grad_to),
+                        .bg(theme.fg_secondary),
                 ),
         )
         .child(
@@ -1773,7 +1791,11 @@ fn render_bot_library_tab(
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .child(svg(icons::sparkles()).size(px(14.0)).text_color(pal.accent))
+                    .child(
+                        svg(icons::sparkles())
+                            .size(px(14.0))
+                            .text_color(theme.fg_secondary),
+                    )
                     .child(
                         text("SOUL.md")
                             .text_size(px(13.0))
@@ -1818,7 +1840,7 @@ fn render_bot_library_tab(
                 Some(icons::plus()),
                 theme.surface_subtle,
                 theme.surface_hover,
-                pal.accent,
+                theme.fg_secondary,
                 Some(theme.border_subtle),
                 move || b_new_topic.send(BotSpaceCommand::NewTopicNote(bid_new_topic.clone())),
             )),
@@ -1859,7 +1881,11 @@ fn render_bot_library_tab(
                         .items_center()
                         .justify_between()
                         .cursor_pointer()
+                        .transition_all()
+                        .duration(130.0)
+                        .ease_out()
                         .hover(move |s| s.bg(theme.surface_hover))
+                        .active(|s| s.scale(0.985))
                         .child(
                             view()
                                 .flex_1()
@@ -1936,10 +1962,10 @@ fn render_bot_library_tab(
                 .child(pill_button(
                     locale.tr("Distill & Apply", "提炼并写入", "提煉並寫入"),
                     None,
-                    pal.soft_tint,
-                    theme.surface_hover,
-                    pal.accent,
-                    Some(pal.accent),
+                    theme.primary,
+                    theme.primary_hover,
+                    theme.primary_fg,
+                    None,
                     move || {
                         b_apply.send(BotSpaceCommand::RunDream {
                             bot_id: bid_apply.clone(),
@@ -1989,7 +2015,6 @@ fn render_bot_computer_tab(
 ) -> impl IntoElement {
     let locale = snap.locale;
     let bot = &status.bot;
-    let pal = bot_palette(bot.avatar.tile_color, theme.dark);
 
     let home_dir = snap
         .direct_memory
@@ -2011,7 +2036,11 @@ fn render_bot_computer_tab(
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .child(svg(icons::laptop()).size(px(14.0)).text_color(pal.accent))
+                        .child(
+                            svg(icons::laptop())
+                                .size(px(14.0))
+                                .text_color(theme.fg_secondary),
+                        )
                         .child(
                             text(status.authority_host_label.clone())
                                 .text_size(px(13.0))
@@ -2109,7 +2138,7 @@ fn render_bot_computer_tab(
                                     .truncate(),
                             ),
                     )
-                    .child(toggle_switch(granted, pal.accent, theme, move || {
+                    .child(toggle_switch(granted, theme.primary, theme, move || {
                         b_p.send(BotSpaceCommand::ToggleProjectAccess {
                             bot_id: bid.clone(),
                             project_id: pid.clone(),
@@ -2186,65 +2215,72 @@ fn render_bot_computer_tab(
             let path = item.path.clone();
             let is_dir = item.is_dir;
 
-            files_card =
-                files_card.child(
-                    button()
-                        .on_press(move || {
-                            if is_dir {
-                                b_f.send(BotSpaceCommand::BrowseWorkspaceDir {
-                                    bot_id: bid.clone(),
-                                    path: path.clone(),
-                                });
-                            } else {
-                                b_f.send(BotSpaceCommand::PreviewWorkspaceFile {
-                                    bot_id: bid.clone(),
-                                    path: path.clone(),
-                                });
-                            }
+            files_card = files_card.child(
+                button()
+                    .on_press(move || {
+                        if is_dir {
+                            b_f.send(BotSpaceCommand::BrowseWorkspaceDir {
+                                bot_id: bid.clone(),
+                                path: path.clone(),
+                            });
+                        } else {
+                            b_f.send(BotSpaceCommand::PreviewWorkspaceFile {
+                                bot_id: bid.clone(),
+                                path: path.clone(),
+                            });
+                        }
+                    })
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(9.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .transition_all()
+                    .duration(130.0)
+                    .ease_out()
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .active(|s| s.scale(0.985))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                svg(if is_dir {
+                                    icons::folder()
+                                } else {
+                                    icons::file_text()
+                                })
+                                .size(px(13.5))
+                                .text_color(if is_dir {
+                                    theme.fg_secondary
+                                } else {
+                                    theme.fg_muted
+                                }),
+                            )
+                            .child(
+                                text(item.name.clone())
+                                    .text_size(px(12.0))
+                                    .text_color(theme.fg)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        text(if is_dir {
+                            String::new()
+                        } else {
+                            format_bytes(item.size_bytes)
                         })
-                        .w_full()
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(9.0))
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(theme.surface_hover))
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex_row()
-                                .items_center()
-                                .gap(px(7.0))
-                                .child(
-                                    svg(if is_dir {
-                                        icons::folder()
-                                    } else {
-                                        icons::file_text()
-                                    })
-                                    .size(px(13.5))
-                                    .text_color(if is_dir { pal.accent } else { theme.fg_muted }),
-                                )
-                                .child(
-                                    text(item.name.clone())
-                                        .text_size(px(12.0))
-                                        .text_color(theme.fg)
-                                        .truncate(),
-                                ),
-                        )
-                        .child(
-                            text(if is_dir {
-                                String::new()
-                            } else {
-                                format_bytes(item.size_bytes)
-                            })
-                            .text_size(px(10.5))
-                            .text_color(theme.fg_muted),
-                        ),
-                );
+                        .text_size(px(10.5))
+                        .text_color(theme.fg_muted),
+                    ),
+            );
         }
     }
 
@@ -2263,8 +2299,8 @@ fn render_bot_computer_tab(
                 ))
                 .child(badge_pill(
                     &status.active_workers.len().to_string(),
-                    pal.soft_tint,
-                    pal.accent,
+                    theme.surface_subtle,
+                    theme.fg_secondary,
                 )),
         );
         for worker in &status.active_workers {
@@ -2280,10 +2316,14 @@ fn render_bot_computer_tab(
                     view()
                         .size(px(6.5))
                         .rounded_full()
-                        .bg(pal.accent)
+                        .bg(theme.success)
                         .animate_pulse(),
                 )
-                .child(svg(icons::terminal()).size(px(13.0)).text_color(pal.accent))
+                .child(
+                    svg(icons::terminal())
+                        .size(px(13.0))
+                        .text_color(theme.fg_secondary),
+                )
                 .child(
                     text(worker.title.clone())
                         .text_size(px(12.0))
@@ -2299,18 +2339,22 @@ fn render_bot_computer_tab(
                         .px(px(9.0))
                         .py(px(7.0))
                         .rounded(px(10.0))
-                        .bg(pal.soft_tint)
+                        .bg(theme.surface_subtle)
                         .flex_row()
                         .items_center()
                         .justify_between()
                         .gap(px(6.0))
                         .cursor_pointer()
-                        .hover(move |s| s.opacity(0.86))
+                        .transition_all()
+                        .duration(130.0)
+                        .ease_out()
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .active(|s| s.scale(0.985))
                         .child(row)
                         .child(
                             svg(icons::chevron_right())
                                 .size(px(13.0))
-                                .text_color(pal.accent),
+                                .text_color(theme.fg_muted),
                         ),
                 );
             } else {
@@ -2588,7 +2632,11 @@ pub fn render_room_inspector(
                                 .items_center()
                                 .justify_between()
                                 .cursor_pointer()
+                                .transition_all()
+                                .duration(130.0)
+                                .ease_out()
                                 .hover(move |s| s.bg(theme.surface_hover))
+                                .active(|s| s.scale(0.985))
                                 .child(
                                     view()
                                         .flex_row()
@@ -2662,7 +2710,11 @@ pub fn render_room_inspector(
                                         .items_center()
                                         .gap(px(8.0))
                                         .cursor_pointer()
+                                        .transition_all()
+                                        .duration(130.0)
+                                        .ease_out()
                                         .hover(move |s| s.bg(theme.surface_hover))
+                                        .active(|s| s.scale(0.985))
                                         .child(bot_avatar_circle(
                                             &st.bot.avatar,
                                             st.expression,

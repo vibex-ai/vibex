@@ -25,6 +25,23 @@ pub fn contrast_fg(bg: Hsla) -> Hsla {
     }
 }
 
+/// Linearly interpolate between two `Hsla` colors in sRGB space, matching the
+/// desktop workbench's `motion::mix` helper.
+#[inline]
+pub fn mix_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    let ra: Rgba = a.into();
+    let rb: Rgba = b.into();
+    Rgba {
+        r: ra.r * inv + rb.r * t,
+        g: ra.g * inv + rb.g * t,
+        b: ra.b * inv + rb.b * t,
+        a: ra.a * inv + rb.a * t,
+    }
+    .into()
+}
+
 #[inline]
 fn to_hsla(c: ThemeRgba) -> Hsla {
     rgba(c.0).into()
@@ -45,6 +62,8 @@ pub struct SpaceTheme {
     pub surface_active: Hsla,
     pub pill_track: Hsla,
     pub input_bg: Hsla,
+    pub composer_border: Hsla,
+    pub composer_focus_border: Hsla,
     pub border: Hsla,
     pub border_subtle: Hsla,
     pub border_strong: Hsla,
@@ -88,6 +107,8 @@ impl SpaceTheme {
             surface_active: to_hsla(p.surface_active),
             pill_track: to_hsla(p.pill_track),
             input_bg: to_hsla(p.input_bg),
+            composer_border: to_hsla(p.composer_border),
+            composer_focus_border: to_hsla(p.composer_focus_border),
             border: to_hsla(p.border),
             border_subtle: to_hsla(p.border_subtle),
             border_strong: to_hsla(p.border_strong),
@@ -123,7 +144,9 @@ impl SpaceTheme {
                 surface_hover: rgba(0xFFFFFF14).into(),
                 surface_active: rgba(0xFFFFFF1E).into(),
                 pill_track: rgba(0xFFFFFF10).into(),
-                input_bg: rgb(0x16181E).into(),
+                input_bg: rgb(0x1E2026).into(),
+                composer_border: rgba(0xF5F6F824).into(),
+                composer_focus_border: rgba(0xA1A1AA99).into(),
                 border: rgba(0xFFFFFF16).into(),
                 border_subtle: rgba(0xFFFFFF0D).into(),
                 border_strong: rgba(0xFFFFFF24).into(),
@@ -157,6 +180,8 @@ impl SpaceTheme {
                 surface_active: rgba(0x0F172A19).into(),
                 pill_track: rgba(0x0F172A0D).into(),
                 input_bg: rgb(0xFFFFFF).into(),
+                composer_border: rgba(0x0F172A17).into(),
+                composer_focus_border: rgba(0x3F3F4699).into(),
                 border: rgba(0x0F172A17).into(),
                 border_subtle: rgba(0x0F172A0D).into(),
                 border_strong: rgba(0x0F172A26).into(),

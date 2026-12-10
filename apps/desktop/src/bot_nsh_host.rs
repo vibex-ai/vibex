@@ -87,21 +87,26 @@ impl VibexWorkbench {
                 .find(|b| b.id == bot_id)
                 .and_then(|b| b.home_session_id.as_ref());
             if home_sid.is_some() && self.view_session_id.as_ref() == home_sid {
-                for item in self.timeline.items.iter().rev() {
-                    match &item.payload {
-                        TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
-                            self.bot_shell
-                                .bot_previews
-                                .insert(bot_id.clone(), msg.text.trim().to_string());
-                            break;
-                        }
-                        TimelinePayload::UserMessage(msg) if !msg.text.trim().is_empty() => {
-                            self.bot_shell
-                                .bot_previews
-                                .insert(bot_id.clone(), msg.text.trim().to_string());
-                            break;
-                        }
-                        _ => {}
+                let latest =
+                    self.timeline
+                        .items
+                        .iter()
+                        .rev()
+                        .find_map(|item| match &item.payload {
+                            TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
+                                Some((msg.text.trim().to_string(), item.timestamp_ms))
+                            }
+                            TimelinePayload::UserMessage(msg) if !msg.text.trim().is_empty() => {
+                                Some((msg.text.trim().to_string(), item.timestamp_ms))
+                            }
+                            _ => None,
+                        });
+                if let Some((preview, ts)) = latest {
+                    self.bot_shell.bot_previews.insert(bot_id.clone(), preview);
+                    if ts > 0 {
+                        self.bot_shell
+                            .bot_last_activity_ms
+                            .insert(bot_id.clone(), ts);
                     }
                 }
             }
@@ -503,6 +508,51 @@ impl VibexWorkbench {
                 .then_with(|| a.bot_id.as_str().cmp(b.bot_id.as_str()))
         });
 
+        let direct_session_running = active_bot.and_then(|bot| {
+            let home_sid = bot.home_session_id.as_ref()?;
+            self.registered_session(home_sid.as_str()).map(|session| {
+                matches!(
+                    session.state,
+                    vibex_core::AgentSessionState::Running
+                        | vibex_core::AgentSessionState::Initializing
+                )
+            })
+        });
+
+        let mut sending_bot_ids: Vec<BotId> =
+            self.bot_shell.sending_bot_ids.iter().cloned().collect();
+        sending_bot_ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+
+        let mut sending_room_ids: Vec<String> =
+            self.bot_shell.sending_room_ids.iter().cloned().collect();
+        sending_room_ids.sort();
+
+        let mut bot_last_activity_ms: HashMap<BotId, i64> =
+            HashMap::with_capacity(self.bot_shell.statuses.len());
+        for status in &self.bot_shell.statuses {
+            let cached_ts = self
+                .bot_shell
+                .bot_last_activity_ms
+                .get(&status.bot.id)
+                .copied()
+                .unwrap_or(0);
+            let session_ref = status
+                .bot
+                .home_session_id
+                .as_ref()
+                .and_then(|sid| self.registered_session(sid.as_str()));
+            let session_msg_ts = session_ref.map(|s| s.last_message_at_ms).unwrap_or(0);
+            let best_msg_ts = cached_ts.max(session_msg_ts);
+            let resolved_ts = if best_msg_ts > 0 {
+                best_msg_ts
+            } else {
+                session_ref
+                    .map(|s| s.updated_at_ms.max(status.bot.updated_at_ms))
+                    .unwrap_or(status.bot.updated_at_ms)
+            };
+            bot_last_activity_ms.insert(status.bot.id.clone(), resolved_ts);
+        }
+
         BotSpaceSnapshot {
             revision: 0,
             locale,
@@ -511,7 +561,10 @@ impl VibexWorkbench {
             host_label,
             host_offline,
             all_paused,
-            is_sending: self.bot_shell.is_sending,
+            is_sending: self.bot_shell.any_sending(),
+            sending_bot_ids,
+            sending_room_ids,
+            direct_session_running,
             creating_bot: self.bot_shell.creating_bot.clone(),
             action_error: self.bot_shell.action_error.clone(),
             copy_notice: self.bot_shell.copy_notice.clone(),
@@ -523,6 +576,7 @@ impl VibexWorkbench {
             bot_group_assignments,
             bot_tags,
             bot_previews: self.bot_shell.bot_previews.clone(),
+            bot_last_activity_ms,
             room_previews: self.bot_shell.room_previews.clone(),
             room_unread_counts: self.bot_shell.unread_room_counts.clone(),
             target,
@@ -980,6 +1034,9 @@ impl VibexWorkbench {
         self.bot_shell
             .bot_previews
             .insert(bot_id.clone(), trimmed.clone());
+        self.bot_shell
+            .bot_last_activity_ms
+            .insert(bot_id.clone(), unix_timestamp_ms());
 
         let effective_runtime =
             desired_runtime.or_else(|| self.resolve_active_bot_runtime(&bot_id));
@@ -1007,7 +1064,7 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        self.bot_shell.is_sending = true;
+        self.bot_shell.sending_bot_ids.insert(bot_id.clone());
         self.bot_shell.action_error = None;
         cx.notify();
 
@@ -1024,20 +1081,22 @@ impl VibexWorkbench {
                 cx,
                 async move { backend.bot().send_bot_message(request).await },
             );
-        self.bot_shell.send_task = Some(cx.spawn(async move |this, cx| {
+        let task_bot_id = bot_id.clone();
+        let task = cx.spawn(async move |this, cx| {
             let result = runner.await;
             let _ = this.update(cx, |this, cx| {
-                this.bot_shell.is_sending = false;
+                this.bot_shell.sending_bot_ids.remove(&task_bot_id);
+                this.bot_shell.bot_send_tasks.remove(&task_bot_id);
                 match result {
                     Ok(Ok(items)) => {
                         if let Some(sid) = items.first().map(|item| item.session_id.clone()) {
-                            this.register_bot_home_session(&bot_id, &sid);
+                            this.register_bot_home_session(&task_bot_id, &sid);
                             if this.view_session_id.as_ref() != Some(&sid) {
                                 this.select_session(sid, cx);
                             }
                         }
                         this.refresh_bots_snapshot(cx);
-                        this.refresh_bot_detail(bot_id, cx);
+                        this.refresh_bot_detail(task_bot_id, cx);
                     }
                     Ok(Err(err)) => {
                         this.bot_shell.action_error = Some(err.message);
@@ -1048,7 +1107,8 @@ impl VibexWorkbench {
                 }
                 cx.notify();
             });
-        }));
+        });
+        self.bot_shell.bot_send_tasks.insert(bot_id, task);
     }
 
     fn send_room_bot_nsh_message(
@@ -1064,7 +1124,7 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        self.bot_shell.is_sending = true;
+        self.bot_shell.sending_room_ids.insert(room_id.clone());
         self.bot_shell.action_error = None;
         self.bot_shell
             .room_previews
@@ -1072,16 +1132,19 @@ impl VibexWorkbench {
         cx.notify();
 
         let rid = room_id.clone();
+        let task_rid = room_id.clone();
+        let map_rid = room_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
                 .bot()
                 .route_bot_room_message(room_id, "Owner (Desktop)".to_string(), trimmed, Vec::new())
                 .await
         });
-        self.bot_shell.send_task = Some(cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let result = runner.await;
             let _ = this.update(cx, |this, cx| {
-                this.bot_shell.is_sending = false;
+                this.bot_shell.sending_room_ids.remove(&task_rid);
+                this.bot_shell.room_send_tasks.remove(&task_rid);
                 match result {
                     Ok(Ok(_)) => {
                         this.refresh_bots_snapshot(cx);
@@ -1096,7 +1159,8 @@ impl VibexWorkbench {
                 }
                 cx.notify();
             });
-        }));
+        });
+        self.bot_shell.room_send_tasks.insert(map_rid, task);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2159,6 +2223,22 @@ fn build_bot_theme_palette<T>(cx: &Context<T>) -> BotSpaceThemePalette {
     } else {
         hsla_to_theme_rgba(t.sidebar)
     };
+    let composer_surface = crate::theme::semantic_color("composer-surface", is_dark);
+    let composer_input_bg = if is_dark {
+        crate::motion::mix(
+            composer_surface,
+            crate::theme::semantic_color("foreground", is_dark),
+            0.055,
+        )
+    } else {
+        composer_surface
+    };
+    let composer_border = if is_dark {
+        t.foreground.opacity(0.14)
+    } else {
+        t.border
+    };
+    let composer_focus_border = crate::motion::mix(composer_border, t.ring, 0.6);
     BotSpaceThemePalette {
         dark: is_dark,
         sidebar_bg,
@@ -2174,7 +2254,9 @@ fn build_bot_theme_palette<T>(cx: &Context<T>) -> BotSpaceThemePalette {
         surface_hover: hsla_to_theme_rgba(crate::theme::hover_wash(is_dark)),
         surface_active: hsla_to_theme_rgba(crate::theme::active_wash(is_dark)),
         pill_track: hsla_to_theme_rgba(crate::theme::tab_strip_plate(t)),
-        input_bg: hsla_to_theme_rgba(crate::theme::semantic_color("composer-surface", is_dark)),
+        input_bg: hsla_to_theme_rgba(composer_input_bg),
+        composer_border: hsla_to_theme_rgba(composer_border),
+        composer_focus_border: hsla_to_theme_rgba(composer_focus_border),
         border: hsla_to_theme_rgba(t.border),
         border_subtle: hsla_to_theme_rgba(t.border.opacity(0.60)),
         border_strong: hsla_to_theme_rgba(t.foreground.opacity(if is_dark { 0.24 } else { 0.22 })),

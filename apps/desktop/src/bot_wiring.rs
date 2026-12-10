@@ -86,6 +86,7 @@ pub(super) struct BotShellState {
     pub selected_routines: Vec<ScheduledTask>,
     pub selected_room_messages: Vec<BotRoomMessage>,
     pub bot_previews: HashMap<BotId, String>,
+    pub bot_last_activity_ms: HashMap<BotId, i64>,
     pub room_previews: HashMap<String, String>,
     /// Unread reply counts per Bot direct chat (incremented when a Bot replies
     /// while the user is on the Projects tab or viewing another Bot/Room).
@@ -104,7 +105,11 @@ pub(super) struct BotShellState {
     pub export_notice: Option<String>,
     pub copy_notice: Option<String>,
     pub action_error: Option<String>,
-    pub is_sending: bool,
+    /// Per-Bot in-flight direct send tracking so sending in one Bot or Group
+    /// Room never leaks typing/busy state into other Bots.
+    pub sending_bot_ids: HashSet<BotId>,
+    /// Per-Room in-flight send tracking.
+    pub sending_room_ids: HashSet<String>,
     pub creating_bot: Option<vibex_bot_ui::BotCreatingSnapshot>,
     pub creating_bot_created_id: Option<BotId>,
     pub dismissed_idle_bot_ids: HashSet<BotId>,
@@ -115,12 +120,17 @@ pub(super) struct BotShellState {
     pub detail_task: Option<Task<()>>,
     pub room_detail_task: Option<Task<()>>,
     pub routine_task: Option<Task<()>>,
-    pub send_task: Option<Task<()>>,
+    pub bot_send_tasks: HashMap<BotId, Task<()>>,
+    pub room_send_tasks: HashMap<String, Task<()>>,
     pub mutation_task: Option<Task<()>>,
     pub action_task: Option<Task<()>>,
 }
 
 impl BotShellState {
+    pub fn any_sending(&self) -> bool {
+        !self.sending_bot_ids.is_empty() || !self.sending_room_ids.is_empty()
+    }
+
     pub fn total_unread_count(&self) -> usize {
         let direct_unread: usize = self.unread_bot_counts.values().copied().sum();
         let room_unread: usize = self.unread_room_counts.values().copied().sum();
@@ -386,6 +396,11 @@ impl VibexWorkbench {
                     .or_insert(0) += 1;
                 changed = true;
             }
+            if event.item.timestamp_ms > 0 {
+                self.bot_shell
+                    .bot_last_activity_ms
+                    .insert(bot_id.clone(), event.item.timestamp_ms);
+            }
             self.bot_shell
                 .bot_previews
                 .insert(bot_id, msg.text.trim().to_string());
@@ -615,7 +630,14 @@ impl VibexWorkbench {
             sender_label: Some("Owner (Desktop)".to_string()),
             desired_runtime,
         };
-        self.bot_shell.is_sending = true;
+        self.bot_shell.sending_bot_ids.insert(bot_id.clone());
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or_default();
+        self.bot_shell
+            .bot_last_activity_ms
+            .insert(bot_id.clone(), now_ms);
         self.bot_shell.action_error = None;
         cx.notify();
         let runner =
@@ -623,14 +645,16 @@ impl VibexWorkbench {
                 cx,
                 async move { backend.bot().send_bot_message(request).await },
             );
-        self.bot_shell.send_task = Some(cx.spawn(async move |this, cx| {
+        let task_bot_id = bot_id.clone();
+        let task = cx.spawn(async move |this, cx| {
             let result = runner.await;
             let _ = this.update(cx, |this, cx| {
-                this.bot_shell.is_sending = false;
+                this.bot_shell.sending_bot_ids.remove(&task_bot_id);
+                this.bot_shell.bot_send_tasks.remove(&task_bot_id);
                 match result {
                     Ok(Ok(_)) => {
                         this.refresh_bots_snapshot(cx);
-                        this.refresh_bot_detail(bot_id, cx);
+                        this.refresh_bot_detail(task_bot_id, cx);
                     }
                     Ok(Err(err)) => {
                         this.agent_error = Some(err.message.clone());
@@ -645,7 +669,8 @@ impl VibexWorkbench {
                     }
                 }
             });
-        }));
+        });
+        self.bot_shell.bot_send_tasks.insert(bot_id, task);
         true
     }
 
@@ -1040,6 +1065,12 @@ impl VibexWorkbench {
             } else {
                 total_unread.to_string()
             };
+            let badge_bg = cx.theme().success;
+            let badge_fg = if badge_bg.l > 0.64 {
+                gpui::rgb(0x111318).into()
+            } else {
+                gpui::white()
+            };
             div()
                 .flex()
                 .items_center()
@@ -1048,8 +1079,8 @@ impl VibexWorkbench {
                 .h(px(16.0))
                 .px(px(4.5))
                 .rounded_full()
-                .bg(cx.theme().primary)
-                .text_color(cx.theme().primary_foreground)
+                .bg(badge_bg)
+                .text_color(badge_fg)
                 .text_size(px(10.0))
                 .line_height(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
