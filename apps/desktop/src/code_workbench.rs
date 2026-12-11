@@ -503,6 +503,11 @@ pub(crate) enum CodeWorkbenchEvent {
     },
     /// Ask the right rail to reveal the Files tab and focus the workspace search bar.
     FocusWorkspaceSearchRequested,
+    /// Open the new-session composer targeted at `workspace_id` with a prefilled prompt for the user to send.
+    OpenNewSessionWithPrompt {
+        workspace_id: Option<WorkspaceId>,
+        prompt: String,
+    },
 }
 
 const MAX_INLINE_UI_BROWSER_SURFACES: usize = 3;
@@ -11846,6 +11851,35 @@ impl CodeWorkbench {
 
     pub(crate) fn request_focus_workspace_search(&self, cx: &mut Context<Self>) {
         cx.emit(CodeWorkbenchEvent::FocusWorkspaceSearchRequested);
+    }
+
+    pub(crate) fn request_resolve_git_conflicts_with_agent(
+        &self,
+        operation: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace_id = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.id.clone());
+        let conflict_paths: Vec<String> = self
+            .git
+            .status
+            .as_ref()
+            .map(|status| {
+                status
+                    .changes
+                    .iter()
+                    .filter(|change| change.kind == GitChangeKind::Unmerged)
+                    .map(|change| change.path.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let prompt = build_git_conflict_resolution_prompt(operation, &conflict_paths);
+        cx.emit(CodeWorkbenchEvent::OpenNewSessionWithPrompt {
+            workspace_id,
+            prompt,
+        });
     }
 
     pub(crate) fn stage_or_unstage_file(
@@ -25329,6 +25363,7 @@ impl CodeRightRail {
         let is_rebase = operation == "rebase";
         let op_owned = operation.to_string();
         let continue_op = op_owned.clone();
+        let agent_op = op_owned.clone();
         let abort_op = op_owned;
         let abort_loading = if is_rebase {
             pending_kind == Some(GitMutationKind::RebaseAbort)
@@ -25484,7 +25519,30 @@ impl CodeRightRail {
                                     workbench.continue_active_git_operation(&operation, window, cx)
                                 })
                             })),
-                    ),
+                    )
+                    .when(unresolved > 0, |this| {
+                        let agent_op = agent_op.clone();
+                        this.child(
+                            Button::new("git-resolve-conflicts-with-agent")
+                                .small()
+                                .secondary()
+                                .icon(IconName::Bot)
+                                .label(locale::text(
+                                    "Resolve with Agent",
+                                    "Agent 解决冲突",
+                                    "Agent 解決衝突",
+                                ))
+                                .disabled(pending)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let operation = agent_op.clone();
+                                    this.update_workbench(cx, |workbench, cx| {
+                                        workbench.request_resolve_git_conflicts_with_agent(
+                                            &operation, cx,
+                                        )
+                                    })
+                                })),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -31378,6 +31436,123 @@ fn localized_active_git_conflict_notice(
     }
 }
 
+fn build_git_conflict_resolution_prompt(operation: &str, conflict_paths: &[String]) -> String {
+    build_git_conflict_resolution_prompt_for_locale(
+        operation,
+        conflict_paths,
+        locale::current_locale(),
+    )
+}
+
+fn build_git_conflict_resolution_prompt_for_locale(
+    operation: &str,
+    conflict_paths: &[String],
+    resolved_locale: locale::ResolvedLocale,
+) -> String {
+    const CONFLICT_LIMIT: usize = 100;
+    let is_rebase = operation == "rebase";
+    let mut lines = Vec::new();
+
+    match resolved_locale {
+        locale::ResolvedLocale::ZhCn => {
+            let op_label = if is_rebase {
+                "变基 (Rebase)"
+            } else {
+                "合并 (Merge)"
+            };
+            if conflict_paths.is_empty() {
+                lines.push(format!(
+                    "当前仓库正在进行{op_label}并存在未解决的冲突，请帮我解决这些冲突。"
+                ));
+            } else {
+                lines.push(format!(
+                    "当前仓库正在进行{op_label}，以下文件存在冲突，请帮我解决冲突："
+                ));
+                lines.extend(
+                    conflict_paths
+                        .iter()
+                        .take(CONFLICT_LIMIT)
+                        .map(|path| format!("- {path}")),
+                );
+                if conflict_paths.len() > CONFLICT_LIMIT {
+                    lines.push(format!(
+                        "- ……其余 {} 个冲突文件请通过 `git status` 查看",
+                        conflict_paths.len() - CONFLICT_LIMIT
+                    ));
+                }
+            }
+            lines.push(String::new());
+            lines.push(format!(
+                "请先查看 `git status` 和各冲突文件的差异与冲突标记，理解双方改动的意图后妥善合并并清理冲突标记，避免丢失有效修改。解决完成后请使用 `git add` 标记已解决，并说明每个文件的处理方式（不要中止{}）。",
+                if is_rebase { "变基" } else { "合并" }
+            ));
+        }
+        locale::ResolvedLocale::ZhTw => {
+            let op_label = if is_rebase {
+                "變基 (Rebase)"
+            } else {
+                "合併 (Merge)"
+            };
+            if conflict_paths.is_empty() {
+                lines.push(format!(
+                    "目前儲存庫正在進行{op_label}並存在未解決的衝突，請幫我解決這些衝突。"
+                ));
+            } else {
+                lines.push(format!(
+                    "目前儲存庫正在進行{op_label}，以下檔案存在衝突，請幫我解決衝突："
+                ));
+                lines.extend(
+                    conflict_paths
+                        .iter()
+                        .take(CONFLICT_LIMIT)
+                        .map(|path| format!("- {path}")),
+                );
+                if conflict_paths.len() > CONFLICT_LIMIT {
+                    lines.push(format!(
+                        "- ……其餘 {} 個衝突檔案請透過 `git status` 查看",
+                        conflict_paths.len() - CONFLICT_LIMIT
+                    ));
+                }
+            }
+            lines.push(String::new());
+            lines.push(format!(
+                "請先查看 `git status` 與各衝突檔案的差異和衝突標記，理解雙方改動的意圖後妥善合併並清理衝突標記，避免遺失有效修改。解決完成後請使用 `git add` 標記已解決，並說明每個檔案的處理方式（不要中止{}）。",
+                if is_rebase { "變基" } else { "合併" }
+            ));
+        }
+        _ => {
+            let op_label = if is_rebase { "rebase" } else { "merge" };
+            if conflict_paths.is_empty() {
+                lines.push(format!(
+                    "A Git {op_label} is currently in progress with unresolved conflicts. Please help resolve them."
+                ));
+            } else {
+                lines.push(format!(
+                    "A Git {op_label} is currently in progress with conflicts in the following files. Please help resolve them:"
+                ));
+                lines.extend(
+                    conflict_paths
+                        .iter()
+                        .take(CONFLICT_LIMIT)
+                        .map(|path| format!("- {path}")),
+                );
+                if conflict_paths.len() > CONFLICT_LIMIT {
+                    lines.push(format!(
+                        "- ... {} more conflicted file(s); check `git status` for the full list",
+                        conflict_paths.len() - CONFLICT_LIMIT
+                    ));
+                }
+            }
+            lines.push(String::new());
+            lines.push(format!(
+                "Inspect `git status` and the conflict markers in each file, merge both sides' intended changes cleanly without dropping valid edits, and remove all conflict markers. After resolving, stage the resolved files with `git add` and summarize how each file was resolved (do not abort the {op_label})."
+            ));
+        }
+    }
+
+    lines.join("\n")
+}
+
 fn localized_source_delta(count: u32) -> String {
     match locale::current_locale() {
         locale::ResolvedLocale::En => {
@@ -32393,7 +32568,55 @@ mod tests {
         assert!(source.contains("git-active-operation-banner"));
         assert!(source.contains("git-continue-active-operation"));
         assert!(source.contains("git-abort-active-operation"));
+        assert!(source.contains("git-resolve-conflicts-with-agent"));
         assert!(source.contains("stage-git-conflict-file:"));
+    }
+
+    #[test]
+    fn git_conflict_resolution_prompt_formats_locales_and_truncates_lists() {
+        let paths = vec![
+            "apps/desktop/src/app.rs".to_string(),
+            "crates/core/src/bot.rs".to_string(),
+        ];
+
+        let zh_rebase = build_git_conflict_resolution_prompt_for_locale(
+            "rebase",
+            &paths,
+            locale::ResolvedLocale::ZhCn,
+        );
+        assert!(zh_rebase.contains("变基 (Rebase)"));
+        assert!(zh_rebase.contains("- apps/desktop/src/app.rs"));
+        assert!(zh_rebase.contains("- crates/core/src/bot.rs"));
+        assert!(zh_rebase.contains("git add"));
+        assert!(zh_rebase.contains("不要中止变基"));
+
+        let zh_tw_merge = build_git_conflict_resolution_prompt_for_locale(
+            "merge",
+            &paths,
+            locale::ResolvedLocale::ZhTw,
+        );
+        assert!(zh_tw_merge.contains("合併 (Merge)"));
+        assert!(zh_tw_merge.contains("- apps/desktop/src/app.rs"));
+        assert!(zh_tw_merge.contains("不要中止合併"));
+
+        let en_merge = build_git_conflict_resolution_prompt_for_locale(
+            "merge",
+            &[],
+            locale::ResolvedLocale::En,
+        );
+        assert!(en_merge.contains("A Git merge is currently in progress"));
+        assert!(en_merge.contains("do not abort the merge"));
+
+        let many: Vec<String> = (0..105).map(|idx| format!("src/file_{idx}.rs")).collect();
+        let en_truncated = build_git_conflict_resolution_prompt_for_locale(
+            "rebase",
+            &many,
+            locale::ResolvedLocale::En,
+        );
+        assert!(en_truncated.contains("- src/file_0.rs"));
+        assert!(en_truncated.contains("- src/file_99.rs"));
+        assert!(!en_truncated.contains("- src/file_100.rs"));
+        assert!(en_truncated.contains("5 more conflicted file(s)"));
     }
 
     #[test]

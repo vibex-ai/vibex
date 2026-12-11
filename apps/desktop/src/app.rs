@@ -16046,6 +16046,17 @@ impl VibexWorkbench {
                 CodeWorkbenchEvent::FocusWorkspaceSearchRequested => {
                     this.open_right_rail_mode(RightRailMode::Files, cx);
                 }
+                CodeWorkbenchEvent::OpenNewSessionWithPrompt {
+                    workspace_id,
+                    prompt,
+                } => {
+                    this.open_new_session_with_prompt(
+                        workspace_id.clone(),
+                        prompt.clone(),
+                        window,
+                        cx,
+                    );
+                }
             },
         ));
         agent_subscriptions.push(cx.subscribe(
@@ -52427,6 +52438,35 @@ impl VibexWorkbench {
             .update(cx, |input, cx| input.set_value(text, window, cx));
         self.new_session_attachments = attachments;
         self.new_session_command_entry = command_entry;
+    }
+
+    fn open_new_session_with_prompt(
+        &mut self,
+        workspace_id: Option<vibex_core::WorkspaceId>,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = workspace_id
+            .filter(|workspace_id| {
+                self.workspaces
+                    .iter()
+                    .any(|(_, workspace)| workspace.id == *workspace_id)
+            })
+            .map(NewSessionOpenTarget::Workspace);
+        self.open_new_session(target, window, cx);
+        self.new_session_attachments.clear();
+        self.new_session_command_entry = None;
+        self.new_session_schedule = None;
+        self.new_session_input.update(cx, |input, cx| {
+            input.set_value(prompt, window, cx);
+            let end = input.value().len();
+            input.set_selected_range(end..end, cx);
+            input.focus(window, cx);
+        });
+        self.sync_composer_command_entry(ComposerTarget::NewSession, cx);
+        self.refresh_active_suggestions(ComposerTarget::NewSession, cx);
+        cx.notify();
     }
 
     fn open_pending_new_session(
@@ -167588,5 +167628,23 @@ mod route_picker_tests {
             .map(|(body, _)| body)
             .expect("load_agent_configured_catalog should remain inspectable");
         assert!(configured_catalog.contains("remote_rpc_concurrency_limit"));
+    }
+
+    #[test]
+    fn git_conflict_agent_button_opens_prefilled_new_session_without_auto_sending() {
+        let source = include_str!("app.rs");
+        assert!(source.contains("CodeWorkbenchEvent::OpenNewSessionWithPrompt {"));
+        assert!(source.contains("this.open_new_session_with_prompt("));
+
+        let helper = source
+            .split_once("    fn open_new_session_with_prompt(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn open_pending_new_session("))
+            .map(|(body, _)| body)
+            .expect("open_new_session_with_prompt should remain inspectable");
+        assert!(helper.contains("NewSessionOpenTarget::Workspace"));
+        assert!(helper.contains("self.open_new_session(target, window, cx);"));
+        assert!(helper.contains("input.set_value(prompt, window, cx);"));
+        assert!(helper.contains("input.focus(window, cx);"));
+        assert!(!helper.contains("submit_new_session"));
     }
 }
