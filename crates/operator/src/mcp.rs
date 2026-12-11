@@ -266,11 +266,7 @@ pub async fn handle_mcp_message(
                     false,
                 );
             };
-            let args = req
-                .params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!({}));
+            let args = vibex_core::normalize_mcp_tool_arguments(req.params.get("arguments"));
 
             let outcome = service
                 .call_as_principal(surface, principal.clone(), name, args)

@@ -184,10 +184,7 @@ impl ComputerMcpHandler {
 
     async fn call_tool(&self, session: &ComputerMcpSession, params: &Value) -> Value {
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-        let arguments = params
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+        let arguments = vibex_core::normalize_mcp_tool_arguments(params.get("arguments"));
         if name.is_empty() {
             return json!({
                 "content": [{ "type": "text", "text": "`name` is required" }],

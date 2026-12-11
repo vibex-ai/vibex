@@ -327,10 +327,7 @@ async fn handle_mcp_message(config: &SidecarConfig, message: Value) -> McpRespon
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let arguments = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let arguments = vibex_core::normalize_mcp_tool_arguments(params.get("arguments"));
             match call_broker(config, name, arguments).await {
                 Ok((value, delivery)) => McpResponse {
                     message: tool_response(id, false, value),

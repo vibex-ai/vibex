@@ -175,10 +175,7 @@ impl PhoneMcpHandler {
 
     async fn call_tool(&self, session: &PhoneMcpSession, params: &Value) -> Value {
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-        let args = params
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+        let args = vibex_core::normalize_mcp_tool_arguments(params.get("arguments"));
         let outcome = match name {
             "phone_list_devices" => self.tool_list_devices().await,
             "phone_status" => self.tool_status(&args).await,

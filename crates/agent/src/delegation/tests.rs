@@ -948,3 +948,54 @@ fn broker_call_timeout_honors_blocking_render_ui_and_wait_timeouts() {
         super::broker_call_timeout_for_request("vibex_wait", &json!({ "timeoutMs": 90_000 }));
     assert_eq!(wait_custom, Duration::from_millis(100_000));
 }
+
+#[tokio::test]
+async fn stdio_unpacks_stringified_json_object_arguments_and_rejects_invalid_strings() {
+    let fixture = BrokerFixture::new().await;
+    let mut stdio = StdioFixture::new(fixture.config.clone());
+
+    stdio
+        .send(tool_call(
+            json!(1),
+            VibexUseTool::Discover,
+            json!(r#"{"maxItems":5,"includeUnavailable":true}"#),
+        ))
+        .await;
+    let unpacked = stdio.reply().await;
+    assert_eq!(unpacked["id"], 1);
+    assert_eq!(unpacked["result"]["isError"], false);
+
+    stdio
+        .send(tool_call(json!(2), VibexUseTool::Discover, Value::Null))
+        .await;
+    let null_args = stdio.reply().await;
+    assert_eq!(null_args["id"], 2);
+    assert_eq!(null_args["result"]["isError"], false);
+
+    stdio
+        .send(tool_call(
+            json!(3),
+            VibexUseTool::Discover,
+            json!("not-a-json-object"),
+        ))
+        .await;
+    let invalid_string = stdio.reply().await;
+    assert_eq!(invalid_string["id"], 3);
+    assert_eq!(invalid_string["result"]["isError"], true);
+    assert_eq!(
+        invalid_string["result"]["structuredContent"]["code"],
+        "agent_delegation_params_invalid"
+    );
+
+    let calls = fixture.host.calls.lock().unwrap();
+    assert_eq!(
+        *calls,
+        vec![
+            (
+                VibexUseTool::Discover,
+                json!({ "maxItems": 5, "includeUnavailable": true })
+            ),
+            (VibexUseTool::Discover, json!({})),
+        ]
+    );
+}
