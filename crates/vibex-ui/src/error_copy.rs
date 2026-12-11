@@ -81,6 +81,12 @@ const RUNTIME_ERRORS: &[ErrorCopy] = &[
         zh_tw: "ACP Agent 傳回了 JSON-RPC 錯誤",
     },
     ErrorCopy {
+        code: "agent_malformed_tool_call",
+        en: "The Agent stopped the turn because the model wrote invalid JSON for a tool call",
+        zh_cn: "模型为一次工具调用生成了不合法的 JSON，Agent 已中止该回合",
+        zh_tw: "模型為一次工具呼叫產生了不合法的 JSON，Agent 已中止該回合",
+    },
+    ErrorCopy {
         code: "acp_request_timeout",
         en: "ACP agent did not answer the JSON-RPC request in time",
         zh_cn: "ACP Agent 未及时响应 JSON-RPC 请求",
@@ -614,6 +620,30 @@ mod tests {
                 "The model gateway's upstream request failed\n\n{\"error\":{\"code\":\"model_gateway_upstream_failed\"}}",
             ),
             "模型網關的上游請求失敗\n\n{\"error\":{\"code\":\"model_gateway_upstream_failed\"}}"
+        );
+    }
+
+    #[test]
+    fn a_malformed_tool_call_keeps_the_parse_error_as_evidence() {
+        // The persisted body is the runtime's sentence plus the Agent's
+        // explanation, exactly as the provider error writer builds it. The
+        // sentence is product copy and follows the reader; the parse error
+        // behind it names the token and the tool, so it survives as evidence.
+        let detail = "Internal error: turn failed: Tool call \"vibex_render_ui\": Unexpected token 'v', ...\", \"spec\": version\": \"... is not valid JSON";
+        let body = format!(
+            "The Agent stopped the turn because the model wrote invalid JSON for a tool call\n\n{detail}"
+        );
+        assert_eq!(
+            timeline_error_message(Locale::ZhCn, "agent_malformed_tool_call", &body),
+            format!("模型为一次工具调用生成了不合法的 JSON，Agent 已中止该回合\n\n{detail}")
+        );
+        assert_eq!(
+            timeline_error_message(Locale::ZhTw, "agent_malformed_tool_call", &body),
+            format!("模型為一次工具呼叫產生了不合法的 JSON，Agent 已中止該回合\n\n{detail}")
+        );
+        assert_eq!(
+            timeline_error_message(Locale::En, "agent_malformed_tool_call", &body),
+            body
         );
     }
 

@@ -2584,7 +2584,13 @@ fn legacy_runtime_identity(
             {
                 (
                     "claude-agent-acp",
-                    Some("0.112.0".to_string()),
+                    // The pin lives in `vibex_core::provider_projection`, which
+                    // owns the Claude projection descriptor this identity is
+                    // matched against. Repeating the literal here let the two
+                    // drift: a bump would leave the compatibility identity one
+                    // release behind and silently fall back to the untyped
+                    // surface.
+                    Some(vibex_core::provider_projection::CLAUDE_ADAPTER_VERSION.to_string()),
                     None,
                     BTreeMap::new(),
                     AgentVersionSource::Managed,

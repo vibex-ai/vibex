@@ -19,8 +19,8 @@ use vibex_core::{
 use vibex_db::{
     AgentAuthModelCatalogRepository, AgentConfigRepository, AgentRuntimeOptionSnapshotRecord,
     AgentRuntimeOptionSnapshotRepository, ProviderModelRuntimeOptionSnapshotRecord,
-    ProviderModelRuntimeOptionSnapshotRepository, ProviderProfileRepository, apply_migrations,
-    open_database,
+    ProviderModelRuntimeOptionSnapshotRepository, ProviderProfileRepository,
+    RuntimeOptionSnapshotAdapterIdentity, apply_migrations, open_database,
 };
 use vibex_desktop_model::{AgentOrderEntry, AgentOrdering, UiStateStore, ordered_agent_ids};
 use vibex_remote::RemoteRuntimeOptionCatalogSource;
@@ -543,12 +543,13 @@ impl RuntimeOptionCatalogService {
             .agents
             .into_iter()
             .filter(|agent| {
+                let identity = snapshot_adapter_identity(agent);
                 agent.added
                     && agent.enabled
                     && agent.installed
-                    && snapshots
-                        .get(&agent.id)
-                        .is_none_or(|snapshot| !agent_snapshot_is_reusable(&agent.id, snapshot))
+                    && snapshots.get(&agent.id).is_none_or(|snapshot| {
+                        !agent_snapshot_is_reusable(&agent.id, snapshot, identity.as_ref())
+                    })
             })
             .map(|agent| agent.id)
             .collect::<Vec<_>>();
@@ -587,12 +588,25 @@ impl RuntimeOptionCatalogService {
             })
             .filter(|profile| {
                 let model_ids = configured_model_ids(profile);
+                // The identity the snapshots have to match is the Adapter the
+                // Profile's Agent currently runs. A managed install records its
+                // release; an Agent the user installed themselves records none,
+                // and then nothing is invalidated by this check.
+                let identity = agents
+                    .agents
+                    .iter()
+                    .find(|agent| agent.id == profile.agent_id)
+                    .and_then(snapshot_adapter_identity);
                 !model_ids.is_empty()
                     && (model_ids.iter().any(|model_id| {
                         snapshots
                             .get(&(profile.id.clone(), model_id.clone()))
                             .is_none_or(|snapshot| {
-                                !model_snapshot_is_reusable(&profile.agent_id, snapshot)
+                                !model_snapshot_is_reusable(
+                                    &profile.agent_id,
+                                    snapshot,
+                                    identity.as_ref(),
+                                )
                             })
                     }) || snapshots.keys().any(|(profile_id, model_id)| {
                         profile_id == &profile.id && !model_ids.contains(model_id)
@@ -637,6 +651,14 @@ impl RuntimeOptionCatalogService {
             return Ok(ProviderModelRuntimeOptionProbeResult::default());
         }
 
+        // The Adapter this Profile launches through. Every snapshot below is
+        // keyed by it, so an Adapter update invalidates the vocabulary instead
+        // of leaving the composer holding values the new release refuses.
+        let identity = agents
+            .agents
+            .iter()
+            .find(|agent| agent.id == profile.agent_id)
+            .and_then(snapshot_adapter_identity);
         let mut snapshots = self.model_snapshot_map()?;
         let mut result = ProviderModelRuntimeOptionProbeResult::default();
         for model_id in model_ids {
@@ -646,7 +668,9 @@ impl RuntimeOptionCatalogService {
             };
             if snapshots
                 .get(&(profile.id.clone(), model_id.clone()))
-                .is_some_and(|snapshot| model_snapshot_is_reusable(&profile.agent_id, snapshot))
+                .is_some_and(|snapshot| {
+                    model_snapshot_is_reusable(&profile.agent_id, snapshot, identity.as_ref())
+                })
             {
                 result.cached_models.push(key);
                 continue;
@@ -667,6 +691,7 @@ impl RuntimeOptionCatalogService {
                     if self.record_model_snapshot_failure_if_current(
                         &profile,
                         &model_id,
+                        identity.as_ref(),
                         attempted_at_ms,
                         &error.code,
                     )? {
@@ -680,6 +705,7 @@ impl RuntimeOptionCatalogService {
                 provider_profile_id: profile.id.clone(),
                 model_id: model_id.clone(),
                 agent_id: profile.agent_id.clone(),
+                adapter_identity: identity.clone(),
                 session_config: Some(session_config),
                 last_success_at_ms: Some(attempted_at_ms),
                 last_attempt_at_ms: attempted_at_ms,
@@ -781,8 +807,9 @@ impl RuntimeOptionCatalogService {
         if !agent.added || !agent.enabled {
             return Ok(RuntimeOptionProbeResult::default());
         }
+        let identity = snapshot_adapter_identity(agent);
         if let Some(snapshot) = self.snapshot_map()?.get(agent_id)
-            && agent_snapshot_is_reusable(agent_id, snapshot)
+            && agent_snapshot_is_reusable(agent_id, snapshot, identity.as_ref())
         {
             return Ok(RuntimeOptionProbeResult {
                 cached_agent_ids: vec![agent_id.clone()],
@@ -795,7 +822,7 @@ impl RuntimeOptionCatalogService {
             .await;
         // Re-check after waiting for another setup probe to finish.
         if let Some(snapshot) = self.snapshot_map()?.get(agent_id)
-            && agent_snapshot_is_reusable(agent_id, snapshot)
+            && agent_snapshot_is_reusable(agent_id, snapshot, identity.as_ref())
         {
             return Ok(RuntimeOptionProbeResult {
                 cached_agent_ids: vec![agent_id.clone()],
@@ -812,6 +839,7 @@ impl RuntimeOptionCatalogService {
             Err(error) => {
                 if self.record_agent_snapshot_failure_if_current(
                     agent_id,
+                    identity.as_ref(),
                     agent.updated_at_ms.unwrap_or_default(),
                     attempted_at_ms,
                     &error.code,
@@ -829,6 +857,7 @@ impl RuntimeOptionCatalogService {
         session_config.models.clear();
         let record = AgentRuntimeOptionSnapshotRecord {
             agent_id: agent_id.clone(),
+            adapter_identity: identity,
             session_config: Some(session_config),
             last_success_at_ms: Some(attempted_at_ms),
             last_attempt_at_ms: attempted_at_ms,
@@ -1011,6 +1040,7 @@ impl RuntimeOptionCatalogService {
         &self,
         expected: &ProviderProfile,
         model_id: &str,
+        adapter_identity: Option<&RuntimeOptionSnapshotAdapterIdentity>,
         attempted_at_ms: i64,
         error_code: &str,
     ) -> Result<bool, VibexError> {
@@ -1031,6 +1061,7 @@ impl RuntimeOptionCatalogService {
             &expected.id,
             model_id,
             &expected.agent_id,
+            adapter_identity,
             attempted_at_ms,
             error_code,
         )?;
@@ -1082,6 +1113,7 @@ impl RuntimeOptionCatalogService {
     fn record_agent_snapshot_failure_if_current(
         &self,
         agent_id: &AgentId,
+        adapter_identity: Option<&RuntimeOptionSnapshotAdapterIdentity>,
         expected_updated_at_ms: i64,
         attempted_at_ms: i64,
         error_code: &str,
@@ -1107,6 +1139,7 @@ impl RuntimeOptionCatalogService {
         AgentRuntimeOptionSnapshotRepository::record_failure(
             &transaction,
             agent_id,
+            adapter_identity,
             attempted_at_ms,
             error_code,
         )?;
@@ -1204,11 +1237,53 @@ fn configured_model_ids(profile: &ProviderProfile) -> Vec<String> {
     models
 }
 
+/// The Adapter identity a snapshot for this Agent has to name to be reusable.
+///
+/// Only a managed installation carries one: Vibex recorded the exact release it
+/// put on disk, so a snapshot written under a different release is known to
+/// describe a different option vocabulary. An Agent the user installed
+/// themselves has no recorded version, and this layer cannot observe one
+/// without launching it, so no identity is claimed and nothing is invalidated.
+fn snapshot_adapter_identity(
+    agent: &vibex_core::AgentSnapshotEntry,
+) -> Option<RuntimeOptionSnapshotAdapterIdentity> {
+    let version = agent
+        .managed_install
+        .installed_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    Some(RuntimeOptionSnapshotAdapterIdentity::new(
+        vibex_core::default_acp_adapter_id(&agent.id).as_str(),
+        version,
+    ))
+}
+
+/// Whether a snapshot's recorded Adapter still describes the one installed.
+///
+/// A row with no identity is reusable only while the installed Adapter is
+/// unknown as well: two unknowns cannot be compared, and re-probing on every
+/// start would pay for a subprocess this layer has no evidence to justify. Once
+/// a managed install records a release, an unidentified row is stale by
+/// definition — nothing ties its vocabulary to that release, and the whole point
+/// of the column is that an Adapter update invalidates the vocabulary.
+fn snapshot_identity_is_current(
+    recorded: Option<&RuntimeOptionSnapshotAdapterIdentity>,
+    current: Option<&RuntimeOptionSnapshotAdapterIdentity>,
+) -> bool {
+    match recorded {
+        Some(recorded) => recorded.still_describes(current),
+        None => current.is_none(),
+    }
+}
+
 fn agent_snapshot_is_reusable(
     agent_id: &AgentId,
     snapshot: &AgentRuntimeOptionSnapshotRecord,
+    current_identity: Option<&RuntimeOptionSnapshotAdapterIdentity>,
 ) -> bool {
     snapshot.last_success_at_ms.is_some()
+        && snapshot_identity_is_current(snapshot.adapter_identity.as_ref(), current_identity)
         && (agent_id.as_str() != "opencode"
             || snapshot
                 .session_config
@@ -1219,8 +1294,10 @@ fn agent_snapshot_is_reusable(
 fn model_snapshot_is_reusable(
     agent_id: &AgentId,
     snapshot: &ProviderModelRuntimeOptionSnapshotRecord,
+    current_identity: Option<&RuntimeOptionSnapshotAdapterIdentity>,
 ) -> bool {
     snapshot.last_success_at_ms.is_some()
+        && snapshot_identity_is_current(snapshot.adapter_identity.as_ref(), current_identity)
         && (agent_id.as_str() != "opencode"
             || snapshot
                 .session_config
@@ -2272,6 +2349,7 @@ mod tests {
         };
         let agent_snapshot = |config| AgentRuntimeOptionSnapshotRecord {
             agent_id: opencode.clone(),
+            adapter_identity: None,
             session_config: Some(config),
             last_success_at_ms: Some(1),
             last_attempt_at_ms: 1,
@@ -2281,6 +2359,7 @@ mod tests {
             provider_profile_id: ProviderProfileId::parse("provider_opencode").unwrap(),
             model_id: "provider/model".to_string(),
             agent_id: opencode.clone(),
+            adapter_identity: None,
             session_config: Some(config),
             last_success_at_ms: Some(1),
             last_attempt_at_ms: 1,
@@ -2289,23 +2368,112 @@ mod tests {
 
         assert!(!agent_snapshot_is_reusable(
             &opencode,
-            &agent_snapshot(empty_config.clone())
+            &agent_snapshot(empty_config.clone()),
+            None
         ));
         assert!(agent_snapshot_is_reusable(
             &opencode,
-            &agent_snapshot(mode_config.clone())
+            &agent_snapshot(mode_config.clone()),
+            None
         ));
         assert!(agent_snapshot_is_reusable(
             &other,
-            &agent_snapshot(empty_config.clone())
+            &agent_snapshot(empty_config.clone()),
+            None
         ));
         assert!(!model_snapshot_is_reusable(
             &opencode,
-            &model_snapshot(empty_config)
+            &model_snapshot(empty_config),
+            None
         ));
         assert!(model_snapshot_is_reusable(
             &opencode,
-            &model_snapshot(mode_config)
+            &model_snapshot(mode_config),
+            None
+        ));
+    }
+
+    /// A snapshot written by a different Adapter release is re-probed.
+    ///
+    /// The option vocabulary is a property of the Adapter, not of the Profile:
+    /// the Claude Adapter answers `fast`/`ultracode` as an `on`/`off` select
+    /// without the client Boolean capability and as `true`/`false` with it, and
+    /// refuses the other spelling. A snapshot that outlives the Adapter hands
+    /// the composer a value the installed release rejects, and the failure
+    /// surfaces as a failed runtime switch before any wire request. Recording
+    /// the identity is what makes that detectable.
+    #[test]
+    fn snapshots_from_another_adapter_release_are_reprobed() {
+        let claude = AgentId::parse("claude").unwrap();
+        let installed = RuntimeOptionSnapshotAdapterIdentity::new("claude-agent-acp", "0.117.0");
+        let previous = RuntimeOptionSnapshotAdapterIdentity::new("claude-agent-acp", "0.99.1");
+        let config = AgentSessionConfigProbe {
+            modes: vec![mode("auto", None)],
+            ..Default::default()
+        };
+
+        let agent_snapshot = |identity: Option<RuntimeOptionSnapshotAdapterIdentity>| {
+            AgentRuntimeOptionSnapshotRecord {
+                agent_id: claude.clone(),
+                adapter_identity: identity,
+                session_config: Some(config.clone()),
+                last_success_at_ms: Some(1),
+                last_attempt_at_ms: 1,
+                last_error_code: None,
+            }
+        };
+        let model_snapshot = |identity: Option<RuntimeOptionSnapshotAdapterIdentity>| {
+            ProviderModelRuntimeOptionSnapshotRecord {
+                provider_profile_id: ProviderProfileId::parse("provider_claude").unwrap(),
+                model_id: "claude-fable-5-2".to_string(),
+                agent_id: claude.clone(),
+                adapter_identity: identity,
+                session_config: Some(config.clone()),
+                last_success_at_ms: Some(1),
+                last_attempt_at_ms: 1,
+                last_error_code: None,
+            }
+        };
+
+        assert!(agent_snapshot_is_reusable(
+            &claude,
+            &agent_snapshot(Some(installed.clone())),
+            Some(&installed)
+        ));
+        assert!(!agent_snapshot_is_reusable(
+            &claude,
+            &agent_snapshot(Some(previous.clone())),
+            Some(&installed)
+        ));
+        // A row written before the column existed carries no identity, and
+        // nothing ties its vocabulary to the release now installed.
+        assert!(!agent_snapshot_is_reusable(
+            &claude,
+            &agent_snapshot(None),
+            Some(&installed)
+        ));
+        // An Agent whose Adapter Vibex never interrogated has no current
+        // identity, so a recorded one is not evidence of a change.
+        assert!(agent_snapshot_is_reusable(
+            &claude,
+            &agent_snapshot(Some(previous.clone())),
+            None
+        ));
+
+        assert!(model_snapshot_is_reusable(
+            &claude,
+            &model_snapshot(Some(installed.clone())),
+            Some(&installed)
+        ));
+        assert!(!model_snapshot_is_reusable(
+            &claude,
+            &model_snapshot(Some(previous)),
+            Some(&installed)
+        ));
+        assert!(!model_snapshot_is_reusable(
+            &claude,
+            &model_snapshot(None),
+            Some(&installed)
         ));
     }
 }

@@ -23,13 +23,22 @@ use crate::protocol::{
 pub const CLAUDE_AGENT_ID: &str = "claude";
 pub const CLAUDE_ADAPTER_ID: &str = "claude-agent-acp";
 pub const CLAUDE_ADAPTER_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp";
-pub const CLAUDE_ADAPTER_VERSION: &str = "0.112.0";
-pub const CLAUDE_ADAPTER_INTEGRITY: &str = "sha512-T9FrKGd9eDKHNmZE/EfEf01v49UHKeKyGcu91O8sdVc7a9eMEDOGWT/0moWirGHJdBqJ9qPVfqu07IBegJuniA==";
-/// The alias contract did not move with the pin: 0.112.0 resolves the same
+pub const CLAUDE_ADAPTER_VERSION: &str = "0.117.0";
+pub const CLAUDE_ADAPTER_INTEGRITY: &str = "sha512-t6ksyGp49JeYF+OMWAbljaNMeCjEd8WQFCT5iddwdauGBCgJ9PAmP2eFtfsleGks4/q8eD2C7EkAEhlwxLfaDg==";
+/// The alias contract did not move with the pin: 0.117.0 resolves the same
 /// `model` values to the same `ANTHROPIC_DEFAULT_*_MODEL`-derived picker rows
 /// that 0.71.0 did, and it still spells the config-option ids
 /// `model`/`mode`/`effort` (`fast` and `ultracode` are additive Boolean
 /// toggles), so the floor stays where the behaviour was first verified.
+///
+/// The Boolean spelling is the part that moved inside the pin range and stayed
+/// moved: a client that advertises `clientCapabilities.session.configOptions.
+/// boolean` — Vibex always does — gets `fast` and `ultracode` as
+/// `type: "boolean"` with a `true`/`false` value, never as an `on`/`off`
+/// select. A cached option snapshot from a release that answered the other
+/// shape is therefore not merely stale prose: it makes the composer persist a
+/// value the Adapter refuses, so snapshots carry the Adapter identity that
+/// produced them and are re-probed when it changes.
 pub const CLAUDE_CONFIG_ALIAS_VERSION_REQUIREMENT: &str = ">=0.71.0";
 
 pub const CODEX_AGENT_ID: &str = "codex";
@@ -962,7 +971,7 @@ fn claude_descriptor() -> VibexResult<AcpAgentCompatibility> {
         }],
         required_launch_env: Vec::new(),
         mcp_forwarding: CompatibilitySupport::supported(
-            "real bridge contract schema v2: claude-agent-acp@0.112.0",
+            "real bridge contract schema v2: claude-agent-acp@0.117.0",
         ),
         safe_multi_session: CompatibilitySupport::unsupported(
             "no exact-version multi-session contract evidence",
@@ -1241,7 +1250,7 @@ fn zcode_descriptor() -> VibexResult<AcpAgentCompatibility> {
 /// when a live probe is unavailable. Conditional values the adapter may
 /// refuse (root-gated `bypassPermissions`, model-gated `xhigh`) are only
 /// listed in the `known_*` acceptance sets, never in the fallbacks. `auto` is
-/// advertised by 0.112.0 unless the CLI settings disable it
+/// advertised by 0.117.0 unless the CLI settings disable it
 /// (`autoModeDisabled`), and the bridge still clamps it to `acceptEdits` when
 /// the selected model lacks support.
 /// `dontAsk` was removed from the 0.71.0 mode catalog and is no longer
@@ -1624,7 +1633,7 @@ mod tests {
             claude.event_enricher_for_identity(&pinned),
             Some(AgentEventEnricherKind::Claude)
         );
-        let newer = identity_for("0.113.0");
+        let newer = identity_for("0.118.0");
         assert!(claude.quirks_for_identity(&newer).is_empty());
         assert_eq!(claude.event_enricher_for_identity(&newer), None);
     }

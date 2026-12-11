@@ -305,6 +305,7 @@ const ANTIGRAVITY_ORPHANED_TASK_WAIT_ERROR_CODE: &str = "antigravity_waiting_on_
 const CODEX_RECONNECT_PROGRESS_PREFIX: &str = "Reconnecting... ";
 const ACP_RETRY_EXHAUSTED_ERROR_CODE: &str = "acp_retry_exhausted";
 const ACP_SESSION_FAILURE_ERROR_CODE: &str = "acp_session_failure";
+const AGENT_MALFORMED_TOOL_CALL_CODE: &str = "agent_malformed_tool_call";
 // OpenCode retries transient model failures with a 2/4/8/16/30-second backoff.
 // Eight consecutive failures preserve a roughly two-minute recovery window.
 const OPENCODE_STREAM_ERROR_LIMIT: u8 = 8;
@@ -2120,6 +2121,72 @@ fn provider_credential_shape_error(method: &str, rpc_message: &str) -> VibexErro
     // what distinguishes a blank key from one that cannot go in a header.
     .with_diagnostic("credentialShape", credential_shape_reason(rpc_message))
     .with_diagnostic("rpcMessage", bounded_text(rpc_message))
+}
+
+/// Whether the Agent gave up assembling a tool call's arguments.
+///
+/// A model streams a tool call's arguments as text, and the Agent parses that
+/// text once the call completes. A model that emits syntactically invalid JSON —
+/// in practice a dropped `{` or quote inside a large nested payload — makes the
+/// parse fail, and the Agent reports it as a JSON-RPC error on `session/prompt`
+/// that carries the whole arguments dump. Classified separately, because the
+/// generic reading ("ACP agent returned a JSON-RPC error") names neither the
+/// fault nor the fix, and the dump is model output rather than provider prose.
+fn malformed_tool_call_failure(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        // pi-ai / DeepSeek Harness: the parse error is reported as
+        // `Tool call "<name>": <parse error>` and followed by the arguments
+        // that failed to parse.
+        "is not valid json",
+        "received arguments:",
+        "malformed_response",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// The tool call the Agent could not assemble, when the message names it.
+fn malformed_tool_call_name(message: &str) -> Option<&str> {
+    let rest = message.split_once("Tool call \"").map(|(_, rest)| rest)?;
+    let (name, _) = rest.split_once('"')?;
+    let name = name.trim();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The parse error the Agent reported, without the arguments dump behind it.
+///
+/// The Agent appends `Received arguments:` and the entire tool-call payload,
+/// which is model output, not an explanation: it is hundreds of characters of
+/// half-written JSON in a red bubble, and it says nothing a reader can act on.
+/// The parse error itself — which names the offending token and the tool — is
+/// the part worth keeping as evidence.
+fn malformed_tool_call_reason(message: &str) -> String {
+    let head = message
+        .split_once("\n\nReceived arguments:")
+        .map(|(head, _)| head)
+        .unwrap_or(message);
+    let head = head
+        .trim()
+        .strip_prefix("Internal error: turn failed: ")
+        .unwrap_or(head.trim());
+    bounded_text(head)
+}
+
+fn malformed_tool_call_error(method: &str, rpc_message: &str) -> VibexError {
+    let mut error = VibexError::provider(
+        AGENT_MALFORMED_TOOL_CALL_CODE,
+        "The Agent stopped the turn because the model wrote invalid JSON for a tool call",
+    )
+    .with_recovery_hint(
+        "Retry the turn: the model produced malformed arguments for one tool call and the Agent could not parse them, so the rest of the turn never ran. Asking for the same work again usually succeeds; for a very large structured payload, ask for it in smaller pieces.",
+    )
+    .with_diagnostic("method", method)
+    .with_diagnostic("rpcMessage", malformed_tool_call_reason(rpc_message));
+    if let Some(name) = malformed_tool_call_name(rpc_message) {
+        error = error.with_diagnostic("toolName", name);
+    }
+    error
 }
 
 /// The actionable part of a credential shape rejection, as a stable token.
@@ -7151,6 +7218,13 @@ impl AcpProcess {
                     || credential_shape_failure(&stderr_summary)
                 {
                     return Err(provider_credential_shape_error(method, &rpc_message));
+                }
+                // A tool call the Agent could not parse is model output, not a
+                // transport fault: its wording carries no sign-in vocabulary,
+                // but the generic reading hides both the fault and the fix
+                // behind "returned a JSON-RPC error".
+                if malformed_tool_call_failure(&rpc_message) {
+                    return Err(malformed_tool_call_error(method, &rpc_message));
                 }
                 if failure_requires_authentication
                     || acp_authentication_required_text(&rpc_message)
@@ -16451,7 +16525,7 @@ impl AcpRuntimeClient {
         allow_unadvertised_selection: bool,
         mutation_mode: AttachmentMutationMode,
     ) -> VibexResult<SessionRuntimeConfigMutationResult> {
-        let fields = normalize_runtime_config_patch(&request.patch)?;
+        let mut fields = normalize_runtime_config_patch(&request.patch)?;
         let payload = attachment.payload();
         let current_state = payload.runtime_config_state();
         let empty_result = |state: SessionRuntimeConfigState,
@@ -16521,6 +16595,13 @@ impl AcpRuntimeClient {
             ));
         };
 
+        // Canonicalize before the preferences below are committed, not after:
+        // the preference and the value the Agent confirms have to agree, or the
+        // state never converges and the switch fails on that instead.
+        for field in &mut fields {
+            canonicalize_boolean_runtime_config_field(&planner, field);
+        }
+
         if fields.is_empty() {
             return Ok(SessionRuntimeConfigMutationResult {
                 state: current_state,
@@ -16564,6 +16645,12 @@ impl AcpRuntimeClient {
         // validated against the option set discovered before the Model switch.
         for (index, field) in fields.iter().enumerate() {
             planner = self.refreshed_session_config_planner(&payload, planner);
+            // A Model switch can publish a Boolean option the pre-pass could not
+            // see, so the legacy spelling is read again against the refreshed
+            // option set rather than only once up front.
+            let mut canonical = field.clone();
+            canonicalize_boolean_runtime_config_field(&planner, &mut canonical);
+            let field = &canonical;
 
             // An Agent with no reasoning dimension cannot be asked for a level.
             // The composer keeps one reasoning effort per Agent, but a route
@@ -18469,6 +18556,50 @@ fn runtime_config_option_params(
         config_id,
         runtime_config_wire_value(field, option_kind),
     )
+}
+
+/// Rewrites a Boolean option's legacy `on`/`off` spelling to `true`/`false`.
+///
+/// A Boolean config option has two vocabularies and the Adapter picks one per
+/// release: without the client Boolean capability it publishes the option as a
+/// two-row `select` whose values are `on` and `off`, and with it as
+/// `type: "boolean"` carrying `true`/`false`. Claude Code's `fast` and
+/// `ultracode` moved from the first to the second, and it refuses the spelling
+/// it is not currently advertising ("Config option ultracode takes a boolean
+/// value, but received: \"off\"").
+///
+/// The composer persists whatever vocabulary the catalog showed it, so a
+/// selection saved under the old release — or a session carried across an
+/// Adapter update — still names `off`. Treating that as an unavailable value
+/// failed the whole configuration step before any wire request, which surfaced
+/// as `runtime_switch_configuration_unavailable` on a session whose controls
+/// were all reachable. `on`/`off` mean exactly what `true`/`false` mean, so the
+/// value is translated instead of rejected.
+///
+/// Only a Boolean option is rewritten. A `select` that happens to list `on` and
+/// `off` keeps its own spelling: that is the vocabulary its Agent asked for.
+fn canonicalize_boolean_runtime_config_field(
+    planner: &SessionConfigPlanner,
+    field: &mut RuntimeConfigField,
+) {
+    if field.kind != SessionConfigFieldKind::Generic {
+        return;
+    }
+    let Some(value) = field.value.as_deref() else {
+        return;
+    };
+    let canonical = match value {
+        "on" => "true",
+        "off" => "false",
+        _ => return,
+    };
+    let Ok(Some(option)) = planner.option_for_key(&field.key) else {
+        return;
+    };
+    if option.kind != ProviderSessionConfigOptionKind::Boolean {
+        return;
+    }
+    field.value = Some(canonical.to_string());
 }
 
 fn runtime_config_value_is_advertised(
@@ -26739,6 +26870,95 @@ mod tests {
                 .diagnostics
                 .iter()
                 .any(|diagnostic| { diagnostic.value.contains("DEEPSEEK_API_KEY") })
+        );
+    }
+
+    /// A tool call the Agent could not parse is model output, not a JSON-RPC
+    /// fault, and the arguments dump is not an explanation.
+    ///
+    /// A model streams a tool call's arguments as text and the Agent parses
+    /// them once the call completes. DeepSeek Harness reports a parse failure
+    /// on `session/prompt` as `Tool call "<name>": <parse error>` followed by
+    /// `Received arguments:` and the whole payload. The generic reading of
+    /// that — "ACP agent returned a JSON-RPC error" — named neither the fault
+    /// nor the fix, and the dump put hundreds of characters of half-written
+    /// JSON in the reader's error row.
+    #[tokio::test]
+    async fn malformed_tool_call_arguments_are_reported_as_model_output() {
+        let process = test_process(
+            AcpProcessInstanceId::new(),
+            None,
+            None,
+            None,
+            Arc::new(DisabledAcpTerminalHost),
+            false,
+            false,
+        );
+        let (response, receiver) = oneshot::channel();
+        response
+            .send(Err(AcpRpcFailure {
+                code: "-32603".to_string(),
+                message: "Internal error: turn failed: Tool call \
+                          \"mcp__Agent-delegation__vibex_render_ui\": Unexpected token 'v', \
+                          ...\", \"spec\": version\": \"... is not valid JSON\n\nReceived \
+                          arguments:\n{\"title\": \"记录你的工作偏好\", \"spec\": version\": 1}"
+                    .to_string(),
+                data_kind: protocol::AcpRpcFailureDataKind::Other,
+            }))
+            .unwrap();
+
+        let result = process
+            .finish_started_request(
+                AcpOperation::SessionPrompt.method(),
+                Duration::from_secs(1),
+                StartedAcpRequest {
+                    id: 1,
+                    prompt_session_id: None,
+                    stderr_sequence: 0,
+                    response: receiver,
+                    registration_release: None,
+                },
+            )
+            .await;
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("a malformed tool call must not return an ACP response"),
+        };
+
+        assert_eq!(error.code, AGENT_MALFORMED_TOOL_CALL_CODE);
+        assert!(
+            !error.message.contains("JSON-RPC error"),
+            "the message has to name the fault instead of the transport"
+        );
+        assert!(
+            error
+                .recovery_hint
+                .as_deref()
+                .unwrap_or_default()
+                .to_lowercase()
+                .contains("retry"),
+            "a malformed generation is worth retrying, so the hint says so"
+        );
+        // The parse error names the token and the tool, so it is the evidence
+        // worth keeping; the arguments dump behind it is not.
+        let rpc_message = error
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.key == "rpcMessage")
+            .map(|diagnostic| diagnostic.value.as_str())
+            .expect("the parse error stays inspectable");
+        assert!(rpc_message.contains("is not valid JSON"));
+        assert!(
+            !rpc_message.contains("Received arguments:"),
+            "the arguments dump is model output, not an explanation"
+        );
+        assert_eq!(
+            error
+                .diagnostics
+                .iter()
+                .find(|diagnostic| diagnostic.key == "toolName")
+                .map(|diagnostic| diagnostic.value.as_str()),
+            Some("mcp__Agent-delegation__vibex_render_ui")
         );
     }
 
@@ -38384,6 +38604,73 @@ for line in sys.stdin:
         assert!(planner.reasoning_effort_value_is_advertised("on"));
     }
 
+    /// A Boolean option's legacy `on`/`off` spelling is translated, not
+    /// rejected.
+    ///
+    /// Claude Code publishes `fast`/`ultracode` as a two-row `select` without
+    /// the client Boolean capability and as `type: "boolean"` with it, and it
+    /// refuses the spelling it is not currently advertising. The composer keeps
+    /// whatever vocabulary the catalog showed it, so a session carried across
+    /// an Adapter update — or a selection saved under the previous release —
+    /// still names `off`. Rejecting that failed the entire configuration step
+    /// before any wire request, which the user saw as
+    /// `runtime_switch_configuration_unavailable` on a session whose controls
+    /// all looked reachable.
+    #[test]
+    fn a_boolean_options_legacy_spelling_is_translated() {
+        let payload = json!({
+            "configOptions": [
+                {
+                    "id": "ultracode",
+                    "label": "Ultracode",
+                    "category": "model_config",
+                    "type": "boolean",
+                    "currentValue": false
+                },
+                {
+                    "id": "provider",
+                    "label": "Provider",
+                    "type": "select",
+                    "currentValue": "off",
+                    "options": [
+                        {"value": "on", "label": "On"},
+                        {"value": "off", "label": "Off"}
+                    ]
+                }
+            ]
+        });
+        let planner = crate::session_config::SessionConfigPlanner::new(
+            "adapter=claude-agent-acp@0.117.0",
+            1,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            extract_config_options(&payload),
+        );
+        let field = |key: &str, value: &str| RuntimeConfigField {
+            key: CanonicalSessionConfigKey::parse(key).unwrap(),
+            kind: SessionConfigFieldKind::Generic,
+            value: Some(value.to_string()),
+        };
+
+        for (requested, expected) in [("off", "false"), ("on", "true")] {
+            let mut field = field("ultracode", requested);
+            canonicalize_boolean_runtime_config_field(&planner, &mut field);
+            assert_eq!(field.value.as_deref(), Some(expected));
+        }
+        // A value outside the legacy pair is left for the advertisement check
+        // to refuse, and a non-Boolean option keeps its own vocabulary.
+        let mut unknown = field("ultracode", "maybe");
+        canonicalize_boolean_runtime_config_field(&planner, &mut unknown);
+        assert_eq!(unknown.value.as_deref(), Some("maybe"));
+        let mut select = field("provider", "off");
+        canonicalize_boolean_runtime_config_field(&planner, &mut select);
+        assert_eq!(select.value.as_deref(), Some("off"));
+        // An option the Agent does not advertise at all is not guessed at.
+        let mut absent = field("fast", "off");
+        canonicalize_boolean_runtime_config_field(&planner, &mut absent);
+        assert_eq!(absent.value.as_deref(), Some("off"));
+    }
+
     #[test]
     fn a_validation_refusal_names_its_fields() {
         let failure = json!({
@@ -41905,6 +42192,7 @@ for line in sys.stdin:
                 provider_profile_id: profile_id.clone(),
                 model_id: model_id.clone(),
                 agent_id: agent_id.clone(),
+                adapter_identity: None,
                 session_config: Some(AgentSessionConfigProbe {
                     models: vec![model_id.clone()],
                     modes: vec![ProviderSessionConfigValue {

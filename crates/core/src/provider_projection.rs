@@ -45,7 +45,12 @@ pub const ZCODE_PROJECTION_DESCRIPTOR_ID: &str = "projection_zcode_private_confi
 
 const CLAUDE_AGENT_ID: &str = "claude";
 const CLAUDE_ADAPTER_ID: &str = "claude-agent-acp";
-const CLAUDE_ADAPTER_VERSION: &str = "0.112.0";
+/// The Adapter release this projection was verified against.
+///
+/// Public so the rollout manifest reads the same pin instead of repeating the
+/// literal: a version that lives in two places drifts silently, and the
+/// manifest is what a caller reads to decide whether a projection applies.
+pub const CLAUDE_ADAPTER_VERSION: &str = "0.117.0";
 pub const CLAUDE_COMPATIBLE_ADAPTER_VERSION_REQUIREMENT: &str = ">=0.71.0";
 const CODEX_AGENT_ID: &str = "codex";
 const CODEX_ADAPTER_ID: &str = "codex-acp";

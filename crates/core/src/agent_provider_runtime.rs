@@ -776,7 +776,7 @@ fn catalog_manifest_entry(
 pub fn agent_provider_rollout_manifest() -> VibexResult<Vec<AgentProviderRolloutManifestEntry>> {
     let mut entries = Vec::with_capacity(acp_agent_catalog_entries().len() + 4);
     for (id, version) in [
-        ("claude", "0.112.0"),
+        ("claude", crate::provider_projection::CLAUDE_ADAPTER_VERSION),
         ("codex", "0.171.0"),
         ("opencode", OPENCODE_LAST_VERIFIED_VERSION),
         ("zcode", crate::provider_projection::ZCODE_ADAPTER_VERSION),

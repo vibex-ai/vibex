@@ -5769,7 +5769,7 @@ fn claude_acp_preset() -> AcpProviderCatalogPreset {
     let mut preset = acp_catalog_preset(
         "claude-agent-acp",
         "Claude Code (ACP)",
-        "Claude Code through the fixed @agentclientprotocol/claude-agent-acp@0.112.0 Adapter managed by the Compatibility Registry.",
+        "Claude Code through the fixed @agentclientprotocol/claude-agent-acp@0.117.0 Adapter managed by the Compatibility Registry.",
         "claude-agent-acp",
         &[],
         &["local", "acp", "claude"],
@@ -5778,7 +5778,7 @@ fn claude_acp_preset() -> AcpProviderCatalogPreset {
     // leave them enabled; gated modes (bypassPermissions, and `auto` when
     // `disableAutoMode` is set) are discovered live by the runtime option
     // catalog probe instead of being promised here. `auto` keeps the same id
-    // through 0.112.0, and the bridge still clamps it per-model.
+    // through 0.117.0, and the bridge still clamps it per-model.
     preset.default_config.modes = ["default", "acceptEdits", "plan", "auto"]
         .into_iter()
         .map(ToString::to_string)
@@ -10296,6 +10296,7 @@ mod tests {
                     provider_profile_id: profile.id.clone(),
                     model_id: "gpt-test".to_string(),
                     agent_id: agent_id.clone(),
+                    adapter_identity: None,
                     session_config: Some(vibex_core::AgentSessionConfigProbe::default()),
                     last_success_at_ms: Some(1),
                     last_attempt_at_ms: 1,
@@ -12435,6 +12436,7 @@ mod tests {
             &conn,
             &vibex_db::AgentRuntimeOptionSnapshotRecord {
                 agent_id: agent_id.clone(),
+                adapter_identity: None,
                 session_config: Some(vibex_core::AgentSessionConfigProbe::default()),
                 last_success_at_ms: Some(100),
                 last_attempt_at_ms: 100,

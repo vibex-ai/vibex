@@ -109,7 +109,7 @@ pub use runtime::{
     SwitchOperationJournalRepository, SwitchOperationRecord,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 96;
+pub const CURRENT_SCHEMA_VERSION: i64 = 97;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
@@ -2024,11 +2024,74 @@ pub struct ProviderRuntimeOptionSnapshotRecord {
     pub last_error_code: Option<String>,
 }
 
+/// The Adapter that produced a cached runtime option snapshot.
+///
+/// The snapshot records the option vocabulary the Adapter advertised when it
+/// was written, and that vocabulary is not stable across Adapter releases: the
+/// Claude Adapter spells `fast`/`ultracode` as an `on`/`off` select until it is
+/// told the client supports Boolean config options and as a real boolean after,
+/// and it refuses the other spelling outright. A cached snapshot that outlives
+/// the Adapter which produced it therefore hands the composer values the new
+/// Adapter rejects, and the failure surfaces far away — as a failed runtime
+/// switch before any wire request. Recording the identity makes the staleness
+/// detectable instead of silent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeOptionSnapshotAdapterIdentity {
+    pub adapter_id: String,
+    /// Empty for a launch whose version could not be read (an unmanaged binary
+    /// the caller never interrogated). An empty version matches nothing, which
+    /// re-probes once and then records what was actually installed.
+    pub adapter_version: String,
+}
+
+impl RuntimeOptionSnapshotAdapterIdentity {
+    pub fn new(adapter_id: impl Into<String>, adapter_version: impl Into<String>) -> Self {
+        Self {
+            adapter_id: adapter_id.into(),
+            adapter_version: adapter_version.into(),
+        }
+    }
+
+    /// Whether a snapshot recorded as `self` may still be reused for a launch
+    /// whose Adapter is `current`.
+    ///
+    /// The two halves are answered differently on purpose:
+    ///
+    /// * `current` is known (a managed installation, whose version Vibex
+    ///   recorded). Then the snapshot must name exactly that Adapter. A row
+    ///   with no identity — one written before the column existed — is stale by
+    ///   definition, because nothing ties its vocabulary to the release now
+    ///   installed. This is the case the column was added for: a snapshot
+    ///   written by an older Adapter describes `on`/`off` toggles that the
+    ///   installed Adapter rejects.
+    /// * `current` is unknown (an Agent the user installed themselves, which
+    ///   Vibex never interrogated). There is no evidence that anything moved,
+    ///   so the snapshot is kept: re-probing every launch would pay the cost of
+    ///   a subprocess on every startup for a change this layer cannot observe
+    ///   either way.
+    pub fn still_describes(&self, current: Option<&RuntimeOptionSnapshotAdapterIdentity>) -> bool {
+        let Some(current) = current.filter(|current| current.is_complete()) else {
+            return true;
+        };
+        self.is_complete()
+            && self.adapter_id.trim() == current.adapter_id.trim()
+            && self.adapter_version.trim() == current.adapter_version.trim()
+    }
+
+    pub fn is_complete(&self) -> bool {
+        !self.adapter_id.trim().is_empty() && !self.adapter_version.trim().is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderModelRuntimeOptionSnapshotRecord {
     pub provider_profile_id: ProviderProfileId,
     pub model_id: String,
     pub agent_id: AgentId,
+    /// The Adapter that produced `session_config`; see
+    /// [`RuntimeOptionSnapshotAdapterIdentity`].
+    pub adapter_identity: Option<RuntimeOptionSnapshotAdapterIdentity>,
     pub session_config: Option<AgentSessionConfigProbe>,
     pub last_success_at_ms: Option<i64>,
     pub last_attempt_at_ms: i64,
@@ -2038,6 +2101,9 @@ pub struct ProviderModelRuntimeOptionSnapshotRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentRuntimeOptionSnapshotRecord {
     pub agent_id: AgentId,
+    /// The Adapter that produced `session_config`; see
+    /// [`RuntimeOptionSnapshotAdapterIdentity`].
+    pub adapter_identity: Option<RuntimeOptionSnapshotAdapterIdentity>,
     pub session_config: Option<AgentSessionConfigProbe>,
     pub last_success_at_ms: Option<i64>,
     pub last_attempt_at_ms: i64,
@@ -5820,19 +5886,32 @@ impl ProviderModelRuntimeOptionSnapshotRepository {
                 "successful model runtime option snapshot requires a success timestamp",
             )
         })?;
+        let adapter_id = record
+            .adapter_identity
+            .as_ref()
+            .map(|identity| identity.adapter_id.trim())
+            .filter(|value| !value.is_empty());
+        let adapter_version = record
+            .adapter_identity
+            .as_ref()
+            .map(|identity| identity.adapter_version.trim())
+            .filter(|value| !value.is_empty());
         conn.execute(
             "
             INSERT INTO provider_model_runtime_option_snapshots (
                 provider_profile_id, model_id, agent_id, session_config_json,
-                last_success_at_ms, last_attempt_at_ms, last_error_code
+                last_success_at_ms, last_attempt_at_ms, last_error_code,
+                adapter_id, adapter_version
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8)
             ON CONFLICT(provider_profile_id, model_id) DO UPDATE SET
                 agent_id = excluded.agent_id,
                 session_config_json = excluded.session_config_json,
                 last_success_at_ms = excluded.last_success_at_ms,
                 last_attempt_at_ms = excluded.last_attempt_at_ms,
-                last_error_code = NULL
+                last_error_code = NULL,
+                adapter_id = excluded.adapter_id,
+                adapter_version = excluded.adapter_version
             ",
             params![
                 record.provider_profile_id.as_str(),
@@ -5841,6 +5920,8 @@ impl ProviderModelRuntimeOptionSnapshotRepository {
                 json_to_db(session_config)?,
                 last_success_at_ms,
                 record.last_attempt_at_ms,
+                adapter_id,
+                adapter_version,
             ],
         )
         .map_err(storage_err(
@@ -5850,11 +5931,17 @@ impl ProviderModelRuntimeOptionSnapshotRepository {
         Ok(())
     }
 
+    /// Records a failed probe.
+    ///
+    /// The Adapter identity is written even on failure: a row whose failure
+    /// belongs to a previous Adapter must not keep blocking a model the current
+    /// one can serve, and `is_complete` is what the reuse check reads.
     pub fn record_failure(
         conn: &Connection,
         provider_profile_id: &ProviderProfileId,
         model_id: &str,
         agent_id: &AgentId,
+        adapter_identity: Option<&RuntimeOptionSnapshotAdapterIdentity>,
         attempted_at_ms: i64,
         error_code: &str,
     ) -> VibexResult<()> {
@@ -5862,13 +5949,16 @@ impl ProviderModelRuntimeOptionSnapshotRepository {
             "
             INSERT INTO provider_model_runtime_option_snapshots (
                 provider_profile_id, model_id, agent_id, session_config_json,
-                last_success_at_ms, last_attempt_at_ms, last_error_code
+                last_success_at_ms, last_attempt_at_ms, last_error_code,
+                adapter_id, adapter_version
             )
-            VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5)
+            VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5, ?6, ?7)
             ON CONFLICT(provider_profile_id, model_id) DO UPDATE SET
                 agent_id = excluded.agent_id,
                 last_attempt_at_ms = excluded.last_attempt_at_ms,
-                last_error_code = excluded.last_error_code
+                last_error_code = excluded.last_error_code,
+                adapter_id = excluded.adapter_id,
+                adapter_version = excluded.adapter_version
             ",
             params![
                 provider_profile_id.as_str(),
@@ -5876,6 +5966,12 @@ impl ProviderModelRuntimeOptionSnapshotRepository {
                 agent_id.as_str(),
                 attempted_at_ms,
                 error_code,
+                adapter_identity
+                    .map(|identity| identity.adapter_id.trim())
+                    .filter(|value| !value.is_empty()),
+                adapter_identity
+                    .map(|identity| identity.adapter_version.trim())
+                    .filter(|value| !value.is_empty()),
             ],
         )
         .map_err(storage_err(
@@ -5923,7 +6019,8 @@ impl ProviderModelRuntimeOptionSnapshotRepository {
             .prepare(
                 "
                 SELECT provider_profile_id, model_id, agent_id, session_config_json,
-                    last_success_at_ms, last_attempt_at_ms, last_error_code
+                    last_success_at_ms, last_attempt_at_ms, last_error_code,
+                    adapter_id, adapter_version
                 FROM provider_model_runtime_option_snapshots
                 ORDER BY provider_profile_id ASC, model_id ASC
                 ",
@@ -5966,24 +6063,38 @@ impl AgentRuntimeOptionSnapshotRepository {
                 "successful Agent runtime option snapshot requires a success timestamp",
             )
         })?;
+        let adapter_id = record
+            .adapter_identity
+            .as_ref()
+            .map(|identity| identity.adapter_id.trim())
+            .filter(|value| !value.is_empty());
+        let adapter_version = record
+            .adapter_identity
+            .as_ref()
+            .map(|identity| identity.adapter_version.trim())
+            .filter(|value| !value.is_empty());
         conn.execute(
             "
             INSERT INTO agent_runtime_option_snapshots (
                 agent_id, session_config_json, last_success_at_ms,
-                last_attempt_at_ms, last_error_code
+                last_attempt_at_ms, last_error_code, adapter_id, adapter_version
             )
-            VALUES (?1, ?2, ?3, ?4, NULL)
+            VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6)
             ON CONFLICT(agent_id) DO UPDATE SET
                 session_config_json = excluded.session_config_json,
                 last_success_at_ms = excluded.last_success_at_ms,
                 last_attempt_at_ms = excluded.last_attempt_at_ms,
-                last_error_code = NULL
+                last_error_code = NULL,
+                adapter_id = excluded.adapter_id,
+                adapter_version = excluded.adapter_version
             ",
             params![
                 record.agent_id.as_str(),
                 json_to_db(session_config)?,
                 last_success_at_ms,
                 record.last_attempt_at_ms,
+                adapter_id,
+                adapter_version,
             ],
         )
         .map_err(storage_err(
@@ -5996,6 +6107,7 @@ impl AgentRuntimeOptionSnapshotRepository {
     pub fn record_failure(
         conn: &Connection,
         agent_id: &AgentId,
+        adapter_identity: Option<&RuntimeOptionSnapshotAdapterIdentity>,
         attempted_at_ms: i64,
         error_code: &str,
     ) -> VibexResult<()> {
@@ -6003,14 +6115,26 @@ impl AgentRuntimeOptionSnapshotRepository {
             "
             INSERT INTO agent_runtime_option_snapshots (
                 agent_id, session_config_json, last_success_at_ms,
-                last_attempt_at_ms, last_error_code
+                last_attempt_at_ms, last_error_code, adapter_id, adapter_version
             )
-            VALUES (?1, NULL, NULL, ?2, ?3)
+            VALUES (?1, NULL, NULL, ?2, ?3, ?4, ?5)
             ON CONFLICT(agent_id) DO UPDATE SET
                 last_attempt_at_ms = excluded.last_attempt_at_ms,
-                last_error_code = excluded.last_error_code
+                last_error_code = excluded.last_error_code,
+                adapter_id = excluded.adapter_id,
+                adapter_version = excluded.adapter_version
             ",
-            params![agent_id.as_str(), attempted_at_ms, error_code],
+            params![
+                agent_id.as_str(),
+                attempted_at_ms,
+                error_code,
+                adapter_identity
+                    .map(|identity| identity.adapter_id.trim())
+                    .filter(|value| !value.is_empty()),
+                adapter_identity
+                    .map(|identity| identity.adapter_version.trim())
+                    .filter(|value| !value.is_empty()),
+            ],
         )
         .map_err(storage_err(
             "agent_runtime_option_snapshot_failure_record_failed",
@@ -6036,7 +6160,7 @@ impl AgentRuntimeOptionSnapshotRepository {
             .prepare(
                 "
                 SELECT agent_id, session_config_json, last_success_at_ms,
-                    last_attempt_at_ms, last_error_code
+                    last_attempt_at_ms, last_error_code, adapter_id, adapter_version
                 FROM agent_runtime_option_snapshots
                 ORDER BY agent_id ASC
                 ",
@@ -13155,6 +13279,10 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     apply_ui_surfaces_pin(conn, &mut applied)?;
     apply_bots(conn, &mut applied)?;
     apply_timeline_session_timestamp_index(conn, &mut applied)?;
+    // Recorded after the timeline index so a migrated database reports an
+    // ascending version list. It touches only the two runtime-option snapshot
+    // tables, which no later step in this list reads.
+    apply_runtime_option_snapshot_adapter_identity(conn, &mut applied)?;
     Ok(applied)
 }
 
@@ -13196,6 +13324,75 @@ fn apply_timeline_session_timestamp_index(
     tx.commit().map_err(storage_err(
         "migration_commit_failed",
         "failed to commit timeline session timestamp index migration",
+    ))?;
+    applied.push(format!("{VERSION}:{NAME}"));
+    Ok(())
+}
+
+/// Records which Adapter produced each cached runtime option snapshot.
+///
+/// A snapshot is the option vocabulary an Adapter advertised, and that
+/// vocabulary changes inside a single Adapter line: the Claude Adapter answers
+/// `fast`/`ultracode` as an `on`/`off` select without the client Boolean
+/// capability and as `true`/`false` with it, and it rejects whichever spelling
+/// it is not currently advertising. A snapshot cached before an Adapter update
+/// then makes the composer persist a value the new Adapter refuses, and the
+/// only visible symptom is a failed runtime switch before any wire request.
+///
+/// Existing rows are left with a NULL identity rather than a guessed one. NULL
+/// never matches a live Adapter, so every snapshot written before this column
+/// existed is re-probed once, which is the only way to learn what vocabulary it
+/// really carried.
+fn apply_runtime_option_snapshot_adapter_identity(
+    conn: &mut Connection,
+    applied: &mut Vec<String>,
+) -> VibexResult<()> {
+    const VERSION: i64 = 97;
+    const NAME: &str = "runtime_option_snapshot_adapter_identity";
+    if migration_applied(conn, VERSION)? {
+        return Ok(());
+    }
+
+    let tx = conn.transaction().map_err(storage_err(
+        "migration_transaction_failed",
+        "failed to start runtime option snapshot adapter identity migration transaction",
+    ))?;
+    // `ALTER TABLE ... ADD COLUMN` has no `IF NOT EXISTS` in the SQLite this
+    // ships against, so each column is added only when it is absent.
+    for table in [
+        "provider_model_runtime_option_snapshots",
+        "agent_runtime_option_snapshots",
+    ] {
+        for column in ["adapter_id", "adapter_version"] {
+            let exists: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                    params![table, column],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            if exists == 0 {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN {column} TEXT NULL;"
+                ))
+                .map_err(storage_err(
+                    "migration_apply_failed",
+                    "failed to add Adapter identity to a runtime option snapshot table",
+                ))?;
+            }
+        }
+    }
+    tx.execute(
+        "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+        params![VERSION, NAME, unix_timestamp_ms()],
+    )
+    .map_err(storage_err(
+        "migration_record_failed",
+        "failed to record runtime option snapshot adapter identity migration",
+    ))?;
+    tx.commit().map_err(storage_err(
+        "migration_commit_failed",
+        "failed to commit runtime option snapshot adapter identity migration",
     ))?;
     applied.push(format!("{VERSION}:{NAME}"));
     Ok(())
@@ -18346,10 +18543,32 @@ fn map_provider_model_runtime_option_snapshot(
         provider_profile_id: parse_id_sql(row.get(0)?, ProviderProfileId::parse)?,
         model_id: row.get(1)?,
         agent_id: parse_id_sql(row.get(2)?, AgentId::parse)?,
+        adapter_identity: snapshot_adapter_identity(row.get(7)?, row.get(8)?),
         session_config,
         last_success_at_ms: row.get(4)?,
         last_attempt_at_ms: row.get(5)?,
         last_error_code: row.get(6)?,
+    })
+}
+
+/// Rebuilds the Adapter identity a snapshot row records.
+///
+/// Both halves are nullable because the columns arrived after the table did and
+/// because a launch whose version could not be read records none. A row with
+/// either half missing has no usable identity: it matches nothing, so the
+/// snapshot is re-probed once.
+fn snapshot_adapter_identity(
+    adapter_id: Option<String>,
+    adapter_version: Option<String>,
+) -> Option<RuntimeOptionSnapshotAdapterIdentity> {
+    let adapter_id = adapter_id?;
+    let adapter_version = adapter_version?;
+    if adapter_id.trim().is_empty() || adapter_version.trim().is_empty() {
+        return None;
+    }
+    Some(RuntimeOptionSnapshotAdapterIdentity {
+        adapter_id,
+        adapter_version,
     })
 }
 
@@ -18362,6 +18581,7 @@ fn map_agent_runtime_option_snapshot(
         .transpose()?;
     Ok(AgentRuntimeOptionSnapshotRecord {
         agent_id: parse_id_sql(row.get(0)?, AgentId::parse)?,
+        adapter_identity: snapshot_adapter_identity(row.get(5)?, row.get(6)?),
         session_config,
         last_success_at_ms: row.get(2)?,
         last_attempt_at_ms: row.get(3)?,
@@ -20141,6 +20361,7 @@ mod tests {
                 "94:ui_surfaces_pin",
                 "95:bots",
                 "96:timeline_session_timestamp_index",
+                "97:runtime_option_snapshot_adapter_identity",
             ]
         );
         let agent_models: (Option<String>, Option<String>) = conn
@@ -20321,6 +20542,7 @@ mod tests {
                 "94:ui_surfaces_pin",
                 "95:bots",
                 "96:timeline_session_timestamp_index",
+                "97:runtime_option_snapshot_adapter_identity",
             ]
         );
         let activation_completed_at_ms: Option<i64> = conn
@@ -20486,6 +20708,7 @@ mod tests {
                 "94:ui_surfaces_pin",
                 "95:bots",
                 "96:timeline_session_timestamp_index",
+                "97:runtime_option_snapshot_adapter_identity",
             ]
         );
         let stored: (String, Option<String>, Option<i64>) = conn
@@ -20685,6 +20908,7 @@ mod tests {
                 "94:ui_surfaces_pin",
                 "95:bots",
                 "96:timeline_session_timestamp_index",
+                "97:runtime_option_snapshot_adapter_identity",
             ]
         );
         assert_eq!(
@@ -22199,6 +22423,7 @@ mod tests {
                 "94:ui_surfaces_pin",
                 "95:bots",
                 "96:timeline_session_timestamp_index",
+                "97:runtime_option_snapshot_adapter_identity",
             ]
         );
         let managed = ManagedWorktreeRepository::get_by_id(&conn, &worktree_id)
@@ -23558,6 +23783,10 @@ mod tests {
                 provider_profile_id: profile.id.clone(),
                 model_id: "gpt-5.6-sol".to_string(),
                 agent_id: agent_id.clone(),
+                adapter_identity: Some(RuntimeOptionSnapshotAdapterIdentity::new(
+                    "codex-acp",
+                    "2.12.0",
+                )),
                 session_config: Some(session_config.clone()),
                 last_success_at_ms: Some(100),
                 last_attempt_at_ms: 100,
@@ -23570,6 +23799,10 @@ mod tests {
             &profile.id,
             "gpt-5.6-sol",
             &agent_id,
+            Some(&RuntimeOptionSnapshotAdapterIdentity::new(
+                "codex-acp",
+                "2.12.0",
+            )),
             200,
             "model_probe_failed",
         )
@@ -23579,6 +23812,7 @@ mod tests {
             &profile.id,
             "glm-5.2",
             &agent_id,
+            None,
             300,
             "model_unavailable",
         )
@@ -23596,6 +23830,16 @@ mod tests {
             success.last_error_code.as_deref(),
             Some("model_probe_failed")
         );
+        // The identity is rewritten with the row: a failure recorded by the
+        // Adapter now installed is not evidence that the cached vocabulary came
+        // from a different one.
+        assert_eq!(
+            success.adapter_identity,
+            Some(RuntimeOptionSnapshotAdapterIdentity::new(
+                "codex-acp",
+                "2.12.0"
+            ))
+        );
         let failure = snapshots
             .iter()
             .find(|snapshot| snapshot.model_id == "glm-5.2")
@@ -23606,6 +23850,9 @@ mod tests {
             failure.last_error_code.as_deref(),
             Some("model_unavailable")
         );
+        // A failure recorded without an identity stays without one rather than
+        // inventing an Adapter that never ran.
+        assert_eq!(failure.adapter_identity, None);
 
         ProviderModelRuntimeOptionSnapshotRepository::delete_model(&conn, &profile.id, "glm-5.2")
             .unwrap();
@@ -23648,6 +23895,10 @@ mod tests {
             &conn,
             &AgentRuntimeOptionSnapshotRecord {
                 agent_id: agent_id.clone(),
+                adapter_identity: Some(RuntimeOptionSnapshotAdapterIdentity::new(
+                    "opencode-acp",
+                    "2.4.2",
+                )),
                 session_config: Some(session_config.clone()),
                 last_success_at_ms: Some(100),
                 last_attempt_at_ms: 100,
@@ -23658,6 +23909,10 @@ mod tests {
         AgentRuntimeOptionSnapshotRepository::record_failure(
             &conn,
             &agent_id,
+            Some(&RuntimeOptionSnapshotAdapterIdentity::new(
+                "opencode-acp",
+                "2.4.2",
+            )),
             200,
             "agent_option_probe_failed",
         )
@@ -23667,6 +23922,13 @@ mod tests {
         assert_eq!(snapshots.len(), 1);
         assert_eq!(snapshots[0].agent_id, agent_id);
         assert_eq!(snapshots[0].session_config, Some(session_config));
+        assert_eq!(
+            snapshots[0].adapter_identity,
+            Some(RuntimeOptionSnapshotAdapterIdentity::new(
+                "opencode-acp",
+                "2.4.2"
+            ))
+        );
         assert_eq!(snapshots[0].last_success_at_ms, Some(100));
         assert_eq!(snapshots[0].last_attempt_at_ms, 200);
         assert_eq!(
