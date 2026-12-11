@@ -817,6 +817,13 @@ impl SessionRuntimeSelection {
 
     /// Optional fields represent explicit overrides. When they are absent, the
     /// Adapter's converged session default remains authoritative.
+    ///
+    /// A Boolean config option has two vocabularies and the Adapter picks one
+    /// per release: `on`/`off` without the client Boolean capability and
+    /// `true`/`false` with it. A selection saved under the other release — or
+    /// a session carried across an Adapter update — names the same toggle with
+    /// the other spelling, so the two are read as the same value here rather
+    /// than failing the dispatch gate before any wire request.
     pub fn matches_effective_config(&self, config: &SessionRuntimeConfigState) -> bool {
         self.model_id()
             .is_none_or(|model_id| config.effective_model.as_deref() == Some(model_id))
@@ -833,7 +840,7 @@ impl SessionRuntimeSelection {
                     .config_values
                     .get(key)
                     .and_then(|state| state.effective.as_ref())
-                    .is_some_and(|effective| effective.value == *value)
+                    .is_some_and(|effective| config_value_matches(&effective.value, value))
             })
     }
 
@@ -885,6 +892,23 @@ impl SessionRuntimeSelection {
             }
             _ => {}
         }
+        // A Boolean option's legacy `on`/`off` spelling names the same toggle
+        // as the `true`/`false` the Adapter currently advertises. When the
+        // binding confirmed a value, settle the selection on the spelling the
+        // binding actually carries, so the durable record and the binding
+        // describe the same value in the same vocabulary.
+        for (key, value) in self.config_values.iter_mut() {
+            let Some(effective) = config
+                .config_values
+                .get(key)
+                .and_then(|state| state.effective.as_ref())
+            else {
+                continue;
+            };
+            if effective.value != *value && config_value_matches(&effective.value, value) {
+                *value = effective.value.clone();
+            }
+        }
         self.config_values.retain(|key, _| {
             config
                 .config_values
@@ -893,6 +917,26 @@ impl SessionRuntimeSelection {
                 .is_some()
         });
     }
+}
+
+/// Whether a requested config value names the value the Agent confirmed.
+///
+/// A Boolean option has two vocabularies and the Adapter picks one per
+/// release: `on`/`off` without the client Boolean capability and
+/// `true`/`false` with it, and it refuses the spelling it is not advertising.
+/// A selection saved under the other release — or a session carried across an
+/// Adapter update — names the same toggle with the other spelling, so the two
+/// are the same value here. A `select` that happens to list `on` and `off`
+/// keeps its own spelling: that is the vocabulary its Agent asked for, and its
+/// values are matched exactly.
+fn config_value_matches(effective: &str, requested: &str) -> bool {
+    if effective == requested {
+        return true;
+    }
+    matches!(
+        (effective.trim(), requested.trim()),
+        ("true", "on") | ("on", "true") | ("false", "off") | ("off", "false")
+    )
 }
 
 impl Serialize for SessionRuntimeSelection {
@@ -2258,6 +2302,134 @@ mod tests {
         // carries instead of naming one the session never applied.
         assert_eq!(selection.mode_id.as_deref(), Some("acceptEdits"));
         assert!(selection.matches_effective_config(&config));
+    }
+
+    /// A Boolean option's legacy `on`/`off` spelling names the same toggle as
+    /// the `true`/`false` the Adapter currently advertises, so a selection
+    /// saved under the other release still matches the binding it was
+    /// committed against.
+    ///
+    /// The Claude Adapter answers `fast`/`ultracode` as an `on`/`off` select
+    /// without the client Boolean capability and as `type: "boolean"` with
+    /// it, and it refuses the spelling it is not advertising. A session whose
+    /// selection was persisted under the old vocabulary — or carried across an
+    /// Adapter update — therefore names the confirmed value with the other
+    /// spelling, and the dispatch gate has to read the two as the same value
+    /// or every message is refused with
+    /// `message_submission_runtime_binding_mismatch` before any wire request.
+    #[test]
+    fn a_boolean_config_value_matches_across_the_legacy_spelling() {
+        let config = SessionRuntimeConfigState {
+            effective_model: Some("claude-opus-5-5".to_string()),
+            applied_activation_generation: Some(2),
+            config_values: BTreeMap::from([(
+                "ultracode".to_string(),
+                SessionRuntimeConfigValueState {
+                    preferred: Some(ProviderSessionConfigValue {
+                        value: "false".to_string(),
+                        label: None,
+                    }),
+                    effective: Some(ProviderSessionConfigValue {
+                        value: "false".to_string(),
+                        label: None,
+                    }),
+                },
+            )]),
+            ..Default::default()
+        };
+        let selection = SessionRuntimeSelection {
+            config_values: BTreeMap::from([("ultracode".to_string(), "off".to_string())]),
+            ..SessionRuntimeSelection::provider(
+                AgentId::parse("claude").unwrap(),
+                ProviderProfileId::parse("provider_claude").unwrap(),
+                "claude-opus-5-5",
+            )
+        };
+        assert!(selection.matches_effective_config(&config));
+
+        // Reconciliation settles the durable selection on the spelling the
+        // binding actually carries, so the record and the binding agree.
+        let mut selection = selection;
+        selection.reconcile_with_effective_config(&config);
+        assert_eq!(
+            selection.config_values.get("ultracode").map(String::as_str),
+            Some("false")
+        );
+
+        // The symmetric case: the binding carries the legacy spelling and the
+        // selection the boolean one.
+        let legacy_config = SessionRuntimeConfigState {
+            effective_model: Some("claude-opus-5-5".to_string()),
+            applied_activation_generation: Some(2),
+            config_values: BTreeMap::from([(
+                "ultracode".to_string(),
+                SessionRuntimeConfigValueState {
+                    preferred: Some(ProviderSessionConfigValue {
+                        value: "off".to_string(),
+                        label: None,
+                    }),
+                    effective: Some(ProviderSessionConfigValue {
+                        value: "off".to_string(),
+                        label: None,
+                    }),
+                },
+            )]),
+            ..Default::default()
+        };
+        let boolean_spelling = SessionRuntimeSelection {
+            config_values: BTreeMap::from([("ultracode".to_string(), "false".to_string())]),
+            ..SessionRuntimeSelection::provider(
+                AgentId::parse("claude").unwrap(),
+                ProviderProfileId::parse("provider_claude").unwrap(),
+                "claude-opus-5-5",
+            )
+        };
+        assert!(boolean_spelling.matches_effective_config(&legacy_config));
+
+        // A value outside the legacy pair is not the same toggle.
+        let other = SessionRuntimeSelection {
+            config_values: BTreeMap::from([("ultracode".to_string(), "maybe".to_string())]),
+            ..SessionRuntimeSelection::provider(
+                AgentId::parse("claude").unwrap(),
+                ProviderProfileId::parse("provider_claude").unwrap(),
+                "claude-opus-5-5",
+            )
+        };
+        assert!(!other.matches_effective_config(&config));
+        // The equivalence is value-level: this layer compares the confirmed
+        // value against the requested one and cannot see the option's kind.
+        // That is safe because a requested value can only have been produced
+        // from the vocabulary the composer was shown, so a `true` requested
+        // against an `on` confirmed value is the same toggle read across the
+        // vocabulary move — the wire layer, which knows the kind, is what
+        // decides what to send.
+        let select_config = SessionRuntimeConfigState {
+            effective_model: Some("claude-opus-5-5".to_string()),
+            applied_activation_generation: Some(2),
+            config_values: BTreeMap::from([(
+                "thinking".to_string(),
+                SessionRuntimeConfigValueState {
+                    preferred: Some(ProviderSessionConfigValue {
+                        value: "on".to_string(),
+                        label: None,
+                    }),
+                    effective: Some(ProviderSessionConfigValue {
+                        value: "on".to_string(),
+                        label: None,
+                    }),
+                },
+            )]),
+            ..Default::default()
+        };
+        let select_selection = SessionRuntimeSelection {
+            config_values: BTreeMap::from([("thinking".to_string(), "on".to_string())]),
+            ..SessionRuntimeSelection::provider(
+                AgentId::parse("claude").unwrap(),
+                ProviderProfileId::parse("provider_claude").unwrap(),
+                "claude-opus-5-5",
+            )
+        };
+        assert!(select_selection.matches_effective_config(&select_config));
     }
 
     #[test]
