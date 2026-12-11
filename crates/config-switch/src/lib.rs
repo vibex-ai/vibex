@@ -2492,40 +2492,38 @@ impl ProviderConfigService {
                     value: website.to_string(),
                 });
         }
+        let models = shared
+            .configured_models
+            .iter()
+            .map(|model| {
+                let model_wire_api = shared_model_wire_api(model)
+                    .filter(|declared| {
+                        supported_protocols.is_empty()
+                            || supported_protocols
+                                .iter()
+                                .any(|supported| supported == declared.wire_protocol_id())
+                    })
+                    .or(wire_api);
+                ProviderConfiguredModel {
+                    id: model.id.clone(),
+                    display_name: model.display_name.clone(),
+                    enabled: model.enabled,
+                    wire_api: model_wire_api,
+                    capabilities: model.capabilities.clone(),
+                }
+            })
+            .collect::<Vec<_>>();
         // The ACP runtime config this Agent launches with, exactly as the Agent
         // page's own create path inherits it. Without it the row has no ACP
         // configuration at all, and launching fails at `acp_config_missing` — the
         // Provider shows up, is selectable, and cannot start a session.
-        let configured_acp_models = configured_acp_model_ids(
-            &shared
-                .configured_models
-                .iter()
-                .map(|model| ProviderConfiguredModel {
-                    id: model.id.clone(),
-                    display_name: model.display_name.clone(),
-                    enabled: model.enabled,
-                    wire_api,
-                    capabilities: model.capabilities.clone(),
-                })
-                .collect::<Vec<_>>(),
-            shared.default_model_id.as_deref(),
-        );
+        let configured_acp_models =
+            configured_acp_model_ids(&models, shared.default_model_id.as_deref());
         let provider_options =
             inherit_agent_acp_runtime_options(conn, agent_id, Some(provider_options))?;
         let provider_options = with_acp_configured_models(provider_options, configured_acp_models)?;
         let now = unix_timestamp_ms().max(1);
         let id = ProviderProfileId::new();
-        let models = shared
-            .configured_models
-            .iter()
-            .map(|model| ProviderConfiguredModel {
-                id: model.id.clone(),
-                display_name: model.display_name.clone(),
-                enabled: model.enabled,
-                wire_api,
-                capabilities: model.capabilities.clone(),
-            })
-            .collect::<Vec<_>>();
         let secrets = shared
             .credentials
             .iter()
@@ -14821,6 +14819,94 @@ mod shared_provider_probe_tests {
         assert!(
             receiver.try_iter().any(|accepted| accepted),
             "the Anthropic request is the one the endpoint accepted"
+        );
+    }
+
+    #[test]
+    fn binding_multi_protocol_shared_provider_to_opencode_honors_per_model_wire_api() {
+        let dir = tempdir().unwrap();
+        let service = ProviderConfigService::new(dir.path().join("vibex.db"));
+        let created = service
+            .create_model_provider_profile(vibex_core::ModelProviderProfileCreateRequest {
+                display_name: "Magpie".to_string(),
+                vendor_hint: None,
+                endpoints: vec![
+                    vibex_core::ModelProviderEndpoint {
+                        id: "openai".to_string(),
+                        kind: vibex_core::ModelProviderEndpointKind::Api,
+                        url: "http://127.0.0.1:3425/v1".to_string(),
+                        wire_protocol_id: Some(
+                            vibex_core::WIRE_PROTOCOL_OPENAI_RESPONSES.to_string(),
+                        ),
+                    },
+                    vibex_core::ModelProviderEndpoint {
+                        id: "google".to_string(),
+                        kind: vibex_core::ModelProviderEndpointKind::Api,
+                        url: "http://127.0.0.1:3425/v1beta".to_string(),
+                        wire_protocol_id: Some(
+                            vibex_core::WIRE_PROTOCOL_GOOGLE_GENERATIVE_AI.to_string(),
+                        ),
+                    },
+                ],
+                proxy_policy: vibex_core::ModelProviderProxyPolicy::InheritSystem,
+                credentials: Vec::new(),
+                configured_models: vec![
+                    vibex_core::ModelProviderCatalogEntry {
+                        id: "gpt-5".to_string(),
+                        display_name: None,
+                        enabled: true,
+                        metadata: vec![vibex_core::ProviderBindingMetadata {
+                            key: "wireApi".to_string(),
+                            value: vibex_core::WIRE_PROTOCOL_OPENAI_RESPONSES.to_string(),
+                        }],
+                        capabilities: Default::default(),
+                    },
+                    vibex_core::ModelProviderCatalogEntry {
+                        id: "remote-magpie/agentrouter-gemini/gemini-4-neon".to_string(),
+                        display_name: None,
+                        enabled: true,
+                        metadata: vec![vibex_core::ProviderBindingMetadata {
+                            key: "wireApi".to_string(),
+                            value: vibex_core::WIRE_PROTOCOL_GOOGLE_GENERATIVE_AI.to_string(),
+                        }],
+                        capabilities: Default::default(),
+                    },
+                ],
+                default_model_id: Some(
+                    "remote-magpie/agentrouter-gemini/gemini-4-neon".to_string(),
+                ),
+                headers: Vec::new(),
+                status: vibex_core::ModelProviderProfileStatus::Enabled,
+                metadata: Default::default(),
+            })
+            .unwrap();
+
+        let bound = service
+            .bind_provider_to_agent(vibex_core::AgentModelProviderBindRequest {
+                provider_profile_id: ProviderProfileId::new(),
+                model_provider_profile_id: Some(created.id),
+                agent_id: vibex_core::AgentId::parse("opencode").unwrap(),
+                make_default: false,
+            })
+            .unwrap();
+
+        let gpt = bound
+            .configured_models
+            .iter()
+            .find(|model| model.id == "gpt-5")
+            .unwrap();
+        let gemini = bound
+            .configured_models
+            .iter()
+            .find(|model| model.id == "remote-magpie/agentrouter-gemini/gemini-4-neon")
+            .unwrap();
+        assert_eq!(
+            gpt.wire_api,
+            Some(vibex_core::ProviderModelWireApi::OpenaiResponses)
+        );
+        assert_eq!(
+            gemini.wire_api,
+            Some(vibex_core::ProviderModelWireApi::GoogleGenerativeAi)
         );
     }
 }

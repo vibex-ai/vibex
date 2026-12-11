@@ -3308,7 +3308,9 @@ fn opencode_overlay(
             opencode_apply_model_capabilities(
                 &mut model_config,
                 catalog_entry.map(|entry| &entry.capabilities),
-            );
+                npm,
+                &model.agent_model_id,
+            )?;
             models.insert(
                 opencode_model_key(&provider_id, &model.agent_model_id),
                 serde_json::Value::Object(model_config),
@@ -3540,18 +3542,48 @@ fn opencode_provider_identity<'a>(
 /// the documented empty-model-object contract intact. Vibex never infers a
 /// capability from a Model id.
 ///
-/// OpenCode derives its own run-mode variants from `reasoning` plus the Model
-/// id, so Vibex declares the capability and leaves the effort levels to
-/// OpenCode.
+/// When `reasoning_efforts` is explicitly declared, Vibex projects it into
+/// OpenCode's `variants` map using the target AI SDK adapter's option shape so
+/// custom/proxied Model ids expose the declared effort levels (such as `xhigh`
+/// on `@ai-sdk/google`). When `reasoning` is explicitly `false`, an empty
+/// `variants: {}` is also emitted because OpenCode 2.x ignores a bare
+/// `reasoning: false` on legacy inline model entries and would otherwise derive
+/// default effort variants. When `reasoning_efforts` is unset and `reasoning`
+/// is not `false`, `variants` stays absent so OpenCode keeps its own defaults.
 fn opencode_apply_model_capabilities(
     model_config: &mut serde_json::Map<String, serde_json::Value>,
     capabilities: Option<&ProviderModelCapabilities>,
-) {
+    npm: &str,
+    model_id: &str,
+) -> VibexResult<()> {
     let Some(capabilities) = capabilities.filter(|capabilities| !capabilities.is_empty()) else {
-        return;
+        return Ok(());
     };
     if let Some(reasoning) = capabilities.reasoning {
         model_config.insert("reasoning".to_string(), serde_json::Value::Bool(reasoning));
+    }
+    if capabilities.reasoning == Some(false) {
+        model_config.insert(
+            "variants".to_string(),
+            serde_json::Value::Object(serde_json::Map::new()),
+        );
+    } else if let Some(declared) = capabilities.reasoning_efforts.as_ref() {
+        declared.validate().map_err(|reason| {
+            VibexError::validation(
+                "opencode_model_reasoning_efforts_invalid",
+                "the Model's declared thinking depth cannot be projected to OpenCode",
+            )
+            .with_diagnostic("model", model_id)
+            .with_diagnostic("reason", reason)
+        })?;
+        let mut variants = serde_json::Map::new();
+        for (level, wire) in declared.declared_levels() {
+            variants.insert(
+                level.as_str().to_string(),
+                opencode_reasoning_variant(npm, level, wire),
+            );
+        }
+        model_config.insert("variants".to_string(), serde_json::Value::Object(variants));
     }
     if let Some(temperature) = capabilities.temperature {
         model_config.insert(
@@ -3592,6 +3624,84 @@ fn opencode_apply_model_capabilities(
             "limit".to_string(),
             serde_json::json!({ "context": context, "output": output }),
         );
+    }
+    Ok(())
+}
+
+/// Build one OpenCode `models.<id>.variants.<level>` object for the target AI
+/// SDK adapter.
+///
+/// A `None` wire spelling (valid only for `off`) maps to `{}` so OpenCode
+/// exposes the level without attaching reasoning parameters to the request.
+fn opencode_reasoning_variant(
+    npm: &str,
+    level: vibex_core::ProviderReasoningEffortLevel,
+    wire: Option<&str>,
+) -> serde_json::Value {
+    let Some(wire) = wire else {
+        return serde_json::json!({});
+    };
+    let is_disabled = level == vibex_core::ProviderReasoningEffortLevel::Off
+        || wire.eq_ignore_ascii_case("none")
+        || wire.eq_ignore_ascii_case("disabled");
+    match npm {
+        "@ai-sdk/openai" => serde_json::json!({
+            "reasoningEffort": wire,
+            "reasoningSummary": "auto",
+            "include": ["reasoning.encrypted_content"],
+        }),
+        "@ai-sdk/openai-compatible" => serde_json::json!({
+            "reasoningEffort": wire,
+        }),
+        "@ai-sdk/anthropic" => {
+            if is_disabled {
+                serde_json::json!({
+                    "thinking": { "type": "disabled" },
+                })
+            } else {
+                serde_json::json!({
+                    "thinking": {
+                        "type": "adaptive",
+                        "display": "summarized",
+                    },
+                    "effort": wire,
+                })
+            }
+        }
+        "@ai-sdk/google" | "@ai-sdk/google-vertex" => {
+            if is_disabled {
+                serde_json::json!({
+                    "thinkingConfig": {
+                        "includeThoughts": false,
+                        "thinkingBudget": 0,
+                    },
+                })
+            } else {
+                serde_json::json!({
+                    "thinkingConfig": {
+                        "includeThoughts": true,
+                        "thinkingLevel": wire,
+                    },
+                })
+            }
+        }
+        "@ai-sdk/amazon-bedrock" => {
+            if is_disabled {
+                serde_json::json!({
+                    "reasoningConfig": { "type": "disabled" },
+                })
+            } else {
+                serde_json::json!({
+                    "reasoningConfig": {
+                        "type": "enabled",
+                        "maxReasoningEffort": wire,
+                    },
+                })
+            }
+        }
+        _ => serde_json::json!({
+            "reasoningEffort": wire,
+        }),
     }
 }
 
@@ -9548,8 +9658,9 @@ mod tests {
         let overlay: serde_json::Value = serde_json::from_str(&content).unwrap();
         let model = &overlay["provider"]["fake"]["models"]["model-a"];
 
-        // Reasoning is what unlocks OpenCode's run-mode variants; Vibex declares
-        // the capability and lets OpenCode derive the effort levels.
+        // Reasoning is what unlocks OpenCode's run-mode variants; when
+        // `reasoning_efforts` is undeclared, Vibex omits `variants` so OpenCode
+        // keeps its own defaults.
         assert_eq!(model["reasoning"], serde_json::json!(true));
         assert_eq!(model["temperature"], serde_json::json!(false));
         assert_eq!(model["attachment"], serde_json::json!(true));
@@ -9563,7 +9674,7 @@ mod tests {
         );
         assert!(
             model.get("variants").is_none(),
-            "variants are derived by OpenCode, never projected by Vibex"
+            "variants stay absent when reasoning_efforts is undeclared"
         );
     }
 
@@ -9627,9 +9738,268 @@ mod tests {
         let model = &overlay["provider"]["fake"]["models"]["model-a"];
 
         // A declared "false" is a real statement and must survive the round trip.
+        // OpenCode 2.x ignores a bare `reasoning: false` on inline models, so an
+        // empty `variants: {}` is emitted alongside it to suppress default efforts.
         assert_eq!(model["reasoning"], serde_json::json!(false));
+        assert_eq!(model["variants"], serde_json::json!({}));
         assert_eq!(model["attachment"], serde_json::json!(false));
         assert_eq!(model["modalities"]["input"], serde_json::json!(["text"]));
+    }
+
+    #[test]
+    fn opencode_overlay_projects_declared_reasoning_efforts_across_all_wire_protocols() {
+        let cases: &[(&str, &str, serde_json::Value, serde_json::Value)] = &[
+            (
+                WIRE_PROTOCOL_OPENAI_RESPONSES,
+                "@ai-sdk/openai",
+                serde_json::json!({
+                    "reasoningEffort": "low",
+                    "reasoningSummary": "auto",
+                    "include": ["reasoning.encrypted_content"],
+                }),
+                serde_json::json!({
+                    "reasoningEffort": "xhigh",
+                    "reasoningSummary": "auto",
+                    "include": ["reasoning.encrypted_content"],
+                }),
+            ),
+            (
+                vibex_core::WIRE_PROTOCOL_OPENAI_CHAT_COMPLETIONS,
+                "@ai-sdk/openai-compatible",
+                serde_json::json!({ "reasoningEffort": "low" }),
+                serde_json::json!({ "reasoningEffort": "xhigh" }),
+            ),
+            (
+                vibex_core::WIRE_PROTOCOL_ANTHROPIC_MESSAGES,
+                "@ai-sdk/anthropic",
+                serde_json::json!({
+                    "thinking": { "type": "adaptive", "display": "summarized" },
+                    "effort": "low",
+                }),
+                serde_json::json!({
+                    "thinking": { "type": "adaptive", "display": "summarized" },
+                    "effort": "xhigh",
+                }),
+            ),
+            (
+                vibex_core::WIRE_PROTOCOL_GOOGLE_GENERATIVE_AI,
+                "@ai-sdk/google",
+                serde_json::json!({
+                    "thinkingConfig": {
+                        "includeThoughts": true,
+                        "thinkingLevel": "low",
+                    },
+                }),
+                serde_json::json!({
+                    "thinkingConfig": {
+                        "includeThoughts": true,
+                        "thinkingLevel": "xhigh",
+                    },
+                }),
+            ),
+            (
+                vibex_core::WIRE_PROTOCOL_GOOGLE_VERTEX,
+                "@ai-sdk/google-vertex",
+                serde_json::json!({
+                    "thinkingConfig": {
+                        "includeThoughts": true,
+                        "thinkingLevel": "low",
+                    },
+                }),
+                serde_json::json!({
+                    "thinkingConfig": {
+                        "includeThoughts": true,
+                        "thinkingLevel": "xhigh",
+                    },
+                }),
+            ),
+            (
+                vibex_core::WIRE_PROTOCOL_AWS_BEDROCK_CONVERSE,
+                "@ai-sdk/amazon-bedrock",
+                serde_json::json!({
+                    "reasoningConfig": {
+                        "type": "enabled",
+                        "maxReasoningEffort": "low",
+                    },
+                }),
+                serde_json::json!({
+                    "reasoningConfig": {
+                        "type": "enabled",
+                        "maxReasoningEffort": "xhigh",
+                    },
+                }),
+            ),
+        ];
+
+        for (wire_protocol, sdk_adapter, expected_low, expected_xhigh) in cases {
+            let (mut provider, _, mut binding, _) =
+                fixture(ConfigOverlayStrategy::OpenCodeInlineProvider);
+            provider.endpoints[0].wire_protocol_id = Some((*wire_protocol).to_string());
+            binding.configured_models[0].wire_protocol_id = (*wire_protocol).to_string();
+            binding.configured_models[0].sdk_adapter_id = Some((*sdk_adapter).to_string());
+            provider.configured_models[0].capabilities = ProviderModelCapabilities {
+                sources: Default::default(),
+                reasoning: Some(true),
+                reasoning_efforts: Some(vibex_core::ProviderModelReasoningEfforts(
+                    std::collections::BTreeMap::from([
+                        (vibex_core::ProviderReasoningEffortLevel::Off, None),
+                        (
+                            vibex_core::ProviderReasoningEffortLevel::Low,
+                            Some("low".to_string()),
+                        ),
+                        (
+                            vibex_core::ProviderReasoningEffortLevel::Xhigh,
+                            Some("xhigh".to_string()),
+                        ),
+                    ]),
+                )),
+                ..Default::default()
+            };
+            let endpoint = provider.endpoints.first().unwrap();
+
+            let content = opencode_overlay(&provider, &binding, Some(endpoint)).unwrap();
+            let overlay: serde_json::Value = serde_json::from_str(&content).unwrap();
+            let providers = overlay["provider"].as_object().unwrap();
+            assert_eq!(providers.len(), 1, "protocol={wire_protocol}");
+            let projected_provider = providers.values().next().unwrap();
+            assert_eq!(projected_provider["npm"], *sdk_adapter);
+            let model = &projected_provider["models"]["model-a"];
+
+            assert_eq!(model["reasoning"], serde_json::json!(true));
+            assert_eq!(
+                model["variants"],
+                serde_json::json!({
+                    "off": {},
+                    "low": expected_low,
+                    "xhigh": expected_xhigh,
+                }),
+                "protocol={wire_protocol}"
+            );
+        }
+    }
+
+    #[test]
+    fn opencode_overlay_projects_disabled_wire_variants_per_adapter() {
+        let cases: &[(&str, &str, serde_json::Value)] = &[
+            (
+                vibex_core::WIRE_PROTOCOL_GOOGLE_GENERATIVE_AI,
+                "@ai-sdk/google",
+                serde_json::json!({
+                    "thinkingConfig": {
+                        "includeThoughts": false,
+                        "thinkingBudget": 0,
+                    },
+                }),
+            ),
+            (
+                vibex_core::WIRE_PROTOCOL_ANTHROPIC_MESSAGES,
+                "@ai-sdk/anthropic",
+                serde_json::json!({
+                    "thinking": { "type": "disabled" },
+                }),
+            ),
+            (
+                vibex_core::WIRE_PROTOCOL_AWS_BEDROCK_CONVERSE,
+                "@ai-sdk/amazon-bedrock",
+                serde_json::json!({
+                    "reasoningConfig": { "type": "disabled" },
+                }),
+            ),
+            (
+                WIRE_PROTOCOL_OPENAI_RESPONSES,
+                "@ai-sdk/openai",
+                serde_json::json!({
+                    "reasoningEffort": "none",
+                    "reasoningSummary": "auto",
+                    "include": ["reasoning.encrypted_content"],
+                }),
+            ),
+        ];
+
+        for (wire_protocol, sdk_adapter, expected_off) in cases {
+            let (mut provider, _, mut binding, _) =
+                fixture(ConfigOverlayStrategy::OpenCodeInlineProvider);
+            provider.endpoints[0].wire_protocol_id = Some((*wire_protocol).to_string());
+            binding.configured_models[0].wire_protocol_id = (*wire_protocol).to_string();
+            binding.configured_models[0].sdk_adapter_id = Some((*sdk_adapter).to_string());
+            provider.configured_models[0].capabilities = ProviderModelCapabilities {
+                sources: Default::default(),
+                reasoning: Some(true),
+                reasoning_efforts: Some(vibex_core::ProviderModelReasoningEfforts(
+                    std::collections::BTreeMap::from([
+                        (
+                            vibex_core::ProviderReasoningEffortLevel::Off,
+                            Some("none".to_string()),
+                        ),
+                        (
+                            vibex_core::ProviderReasoningEffortLevel::High,
+                            Some("high".to_string()),
+                        ),
+                    ]),
+                )),
+                ..Default::default()
+            };
+            let endpoint = provider.endpoints.first().unwrap();
+
+            let content = opencode_overlay(&provider, &binding, Some(endpoint)).unwrap();
+            let overlay: serde_json::Value = serde_json::from_str(&content).unwrap();
+            let projected_provider = overlay["provider"]
+                .as_object()
+                .unwrap()
+                .values()
+                .next()
+                .unwrap();
+            let model = &projected_provider["models"]["model-a"];
+
+            assert_eq!(
+                model["variants"]["off"], *expected_off,
+                "protocol={wire_protocol}"
+            );
+        }
+    }
+
+    #[test]
+    fn opencode_overlay_ignores_reasoning_efforts_when_reasoning_is_disabled() {
+        let (mut provider, _, binding, _) = fixture(ConfigOverlayStrategy::OpenCodeInlineProvider);
+        provider.configured_models[0].capabilities = ProviderModelCapabilities {
+            sources: Default::default(),
+            reasoning: Some(false),
+            reasoning_efforts: Some(vibex_core::ProviderModelReasoningEfforts(
+                std::collections::BTreeMap::from([(
+                    vibex_core::ProviderReasoningEffortLevel::High,
+                    Some("high".to_string()),
+                )]),
+            )),
+            ..Default::default()
+        };
+        let endpoint = provider.endpoints.first().unwrap();
+
+        let content = opencode_overlay(&provider, &binding, Some(endpoint)).unwrap();
+        let overlay: serde_json::Value = serde_json::from_str(&content).unwrap();
+        let model = &overlay["provider"]["fake"]["models"]["model-a"];
+
+        assert_eq!(model["reasoning"], serde_json::json!(false));
+        assert_eq!(model["variants"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn opencode_overlay_rejects_invalid_reasoning_efforts() {
+        let (mut provider, _, binding, _) = fixture(ConfigOverlayStrategy::OpenCodeInlineProvider);
+        provider.configured_models[0].capabilities = ProviderModelCapabilities {
+            sources: Default::default(),
+            reasoning: Some(true),
+            reasoning_efforts: Some(vibex_core::ProviderModelReasoningEfforts(
+                std::collections::BTreeMap::from([(
+                    vibex_core::ProviderReasoningEffortLevel::Off,
+                    None,
+                )]),
+            )),
+            ..Default::default()
+        };
+        let endpoint = provider.endpoints.first().unwrap();
+
+        let error = opencode_overlay(&provider, &binding, Some(endpoint)).unwrap_err();
+        assert_eq!(error.code, "opencode_model_reasoning_efforts_invalid");
     }
 
     #[test]
