@@ -6860,16 +6860,33 @@ async fn dispatch_agent_request(
             })?;
             let session_id = request.payload.message.session_id.clone();
             let granted_by = format!("human:device:{}", auth.device_id);
-            let result = coordinator
-                .replace_user_message_with_mentions(
-                    vibex_agent::ReplaceUserMessageRequest {
-                        user_sequence: request.payload.user_sequence,
-                        expected_end_sequence: request.payload.expected_end_sequence,
-                        message: request.payload.message,
-                    },
-                    &granted_by,
-                )
-                .await;
+            // The team service builds the same mention context as a local
+            // edit (route note plus referenced-session digests).
+            let handled = match state.team_service.as_ref() {
+                Some(team) => {
+                    team.replace_user_message_with_mentions(
+                        request.payload.clone(),
+                        granted_by.clone(),
+                    )
+                    .await
+                }
+                None => None,
+            };
+            let result = match handled {
+                Some(result) => result,
+                None => {
+                    coordinator
+                        .replace_user_message_with_mentions(
+                            vibex_agent::ReplaceUserMessageRequest {
+                                user_sequence: request.payload.user_sequence,
+                                expected_end_sequence: request.payload.expected_end_sequence,
+                                message: request.payload.message,
+                            },
+                            &granted_by,
+                        )
+                        .await
+                }
+            };
             audit_agent_mutation(
                 &manager,
                 Some(auth.device_id),
