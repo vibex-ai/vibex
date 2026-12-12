@@ -53,6 +53,7 @@ Authoritative backend, protocol, storage, and host-integration contracts:
 - [Remote Domain APIs](runtime/remote-domain-apis.md) — remote Agent, Git, File, Terminal, and management RPC surfaces
 - [Remote Mobile Transport](runtime/remote-mobile-transport.md) — `AutoRemoteTransport`, route validation, reconnect/backoff
 - [SSH Remote Runtime](runtime/ssh-remote-runtime.md) — SSH/WSL provisioning, trust chain, dev artifact override, cooperative `VIBEX_HOME` handover
+- [Workspace Snapshot, Compute Worker & Project Port](runtime/workspace-snapshot-compute-port.md) — proposal: shared workspace snapshot transfer, ephemeral compute workers (#45), and full project porting (#46)
 
 ### Platform, Packaging & Quality
 - [App Update](runtime/app-update.md) — signed release manifests, channel identity, update verification
