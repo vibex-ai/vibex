@@ -347,7 +347,13 @@ pub fn marked_markdown_view_with_tokens(
                 ..MarkdownOptions::default()
             })
             .render_custom(move |node| {
-                crate::ui::inline_token::render_custom_inline_token(node, Some(on_activate.clone()))
+                known.with_untracked(|entities| {
+                    crate::ui::inline_token::render_custom_inline_token(
+                        node,
+                        entities,
+                        Some(on_activate.clone()),
+                    )
+                })
             })
             .on_selection_change(move |event: &TextViewSelectionEvent| {
                 selection.set_active(!event.text.is_empty());
@@ -431,7 +437,13 @@ pub fn marked_user_message_view(
                 selection.set_active(!event.text.is_empty());
             })
             .render_custom(move |node| {
-                crate::ui::inline_token::render_custom_inline_token(node, Some(activate.clone()))
+                known.with_untracked(|entities| {
+                    crate::ui::inline_token::render_custom_inline_token(
+                        node,
+                        entities,
+                        Some(activate.clone()),
+                    )
+                })
             })
             .into_element()
     })

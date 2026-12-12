@@ -91,6 +91,7 @@ pub struct KnownInlineEntity {
     pub name: String,
     pub target: String,
     pub agent_identity: Option<String>,
+    pub avatar_svg: Option<String>,
 }
 
 /// Callback invoked when the user taps an inline token.
@@ -131,6 +132,53 @@ pub fn token_icon_src(kind: InlineTokenKind, agent_identity: Option<&str>) -> Im
         InlineTokenKind::UiSurface => icon!("layers"),
         InlineTokenKind::Task => icon!("list-checks"),
     }
+}
+
+fn bot_id_from_target(target: &str) -> Option<&str> {
+    let trimmed = target.trim();
+    if let Some(rest) = trimmed.strip_prefix("vibex://bot/") {
+        let id = rest.split(['?', '#']).next().unwrap_or(rest).trim();
+        return (!id.is_empty()).then_some(id);
+    }
+    if let Some(rest) = trimmed.strip_prefix("reference:bot:") {
+        let id = rest.trim();
+        return (!id.is_empty()).then_some(id);
+    }
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// Resolves a Bot token's rendered avatar SVG markup from `known` entities.
+pub fn resolve_bot_avatar_svg<'a>(
+    token: &InlineToken,
+    known: &'a [KnownInlineEntity],
+) -> Option<&'a str> {
+    if token.kind != InlineTokenKind::Bot {
+        return None;
+    }
+    let token_bot_id = bot_id_from_target(&token.target);
+    if let Some(bot_id) = token_bot_id
+        && let Some(svg) = known
+            .iter()
+            .find(|entity| {
+                entity.kind == InlineTokenKind::Bot
+                    && bot_id_from_target(&entity.target) == Some(bot_id)
+            })
+            .and_then(|entity| entity.avatar_svg.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Some(svg);
+    }
+    let clean_label = token.label.trim().trim_start_matches('@').trim();
+    if clean_label.is_empty() {
+        return None;
+    }
+    known
+        .iter()
+        .find(|entity| entity.kind == InlineTokenKind::Bot && entity.name.trim() == clean_label)
+        .and_then(|entity| entity.avatar_svg.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 /// Classify a mobile composer/message attachment into its semantic kind.
@@ -208,6 +256,7 @@ pub fn token_from_custom_node(node: &CustomNode) -> Option<InlineToken> {
 /// Render a `CustomNode` inline token as a tappable colored icon + text run.
 pub fn render_custom_inline_token(
     node: &CustomNode,
+    known: &[KnownInlineEntity],
     on_activate: Option<InlineTokenAction>,
 ) -> AnyElement {
     let Some(token) = token_from_custom_node(node) else {
@@ -215,8 +264,22 @@ pub fn render_custom_inline_token(
     };
     let kind = token.kind;
     let label = token.label.clone();
+    let bot_avatar_svg = resolve_bot_avatar_svg(&token, known);
     let icon_src = token_icon_src(kind, token.agent_identity.as_deref());
     let activate_token = token.clone();
+
+    let leading_icon = if let Some(svg_markup) = bot_avatar_svg {
+        image(ImageSrc::svg_markup(svg_markup))
+            .size(px(16.0))
+            .flex_shrink_0()
+            .into_element()
+    } else {
+        svg(icon_src)
+            .size(px(14.0))
+            .flex_shrink_0()
+            .text_color(move || token_color(kind))
+            .into_element()
+    };
 
     let pill = button()
         .flex_row()
@@ -226,12 +289,7 @@ pub fn render_custom_inline_token(
         .rounded(px(4.0))
         .accessibility_label(label.clone())
         .active(move |style| style.bg(token_color(kind).opacity(0.16)))
-        .child(
-            svg(icon_src)
-                .size(px(14.0))
-                .flex_shrink_0()
-                .text_color(move || token_color(kind)),
-        )
+        .child(leading_icon)
         .child(
             text(label)
                 .text_size(px(theme::font_body()))
@@ -992,12 +1050,14 @@ mod tests {
                 name: "记忆管理员".to_string(),
                 target: "vibex://bot/bot-1".to_string(),
                 agent_identity: None,
+                avatar_svg: Some("<svg/>".to_string()),
             },
             KnownInlineEntity {
                 kind: InlineTokenKind::Agent,
                 name: "Claude".to_string(),
                 target: "vibex://agent/claude".to_string(),
                 agent_identity: Some("claude".to_string()),
+                avatar_svg: None,
             },
         ];
         let text = "叫 记忆管理员，看 [Image #1] 和 @src/app.rs 以及 @Claude";
@@ -1022,6 +1082,59 @@ mod tests {
                 .iter()
                 .any(|s| s.token.kind == InlineTokenKind::Agent && s.token.label == "Claude")
         );
+    }
+
+    #[test]
+    fn resolves_bot_avatar_svg_by_target_and_label() {
+        let known = vec![
+            KnownInlineEntity {
+                kind: InlineTokenKind::Bot,
+                name: "小猫".to_string(),
+                target: "vibex://bot/bot_cat".to_string(),
+                agent_identity: None,
+                avatar_svg: Some("<svg id=\"cat\"/>".to_string()),
+            },
+            KnownInlineEntity {
+                kind: InlineTokenKind::Agent,
+                name: "Claude".to_string(),
+                target: "vibex://agent/claude".to_string(),
+                agent_identity: Some("claude".to_string()),
+                avatar_svg: None,
+            },
+        ];
+
+        let by_uri = InlineToken {
+            kind: InlineTokenKind::Bot,
+            label: "小猫".to_string(),
+            raw: "@小猫".to_string(),
+            target: "vibex://bot/bot_cat".to_string(),
+            agent_identity: None,
+        };
+        assert_eq!(
+            resolve_bot_avatar_svg(&by_uri, &known),
+            Some("<svg id=\"cat\"/>")
+        );
+
+        let by_label = InlineToken {
+            kind: InlineTokenKind::Bot,
+            label: "@小猫".to_string(),
+            raw: "@小猫".to_string(),
+            target: String::new(),
+            agent_identity: None,
+        };
+        assert_eq!(
+            resolve_bot_avatar_svg(&by_label, &known),
+            Some("<svg id=\"cat\"/>")
+        );
+
+        let agent = InlineToken {
+            kind: InlineTokenKind::Agent,
+            label: "Claude".to_string(),
+            raw: "@Claude".to_string(),
+            target: "vibex://agent/claude".to_string(),
+            agent_identity: Some("claude".to_string()),
+        };
+        assert_eq!(resolve_bot_avatar_svg(&agent, &known), None);
     }
 
     #[test]
@@ -1063,12 +1176,14 @@ mod tests {
                 name: message.to_string(),
                 target: "vibex://session/session_auto_1".to_string(),
                 agent_identity: None,
+                avatar_svg: None,
             },
             KnownInlineEntity {
                 kind: InlineTokenKind::Session,
                 name: message.trim_start_matches('@').to_string(),
                 target: "vibex://session/session_auto_2".to_string(),
                 agent_identity: None,
+                avatar_svg: None,
             },
         ];
         let spans = scan_inline_tokens(message, &known, true, false);

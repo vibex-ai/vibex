@@ -418,6 +418,7 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
                                                 compose::typed_chip(
                                                     kind,
                                                     None,
+                                                    None,
                                                     move || {
                                                         SharedString::from(
                                                             attachment
@@ -457,6 +458,7 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
                                                 compose::typed_chip(
                                                     kind,
                                                     agent_identity,
+                                                    None,
                                                     move || {
                                                         SharedString::from(
                                                             entry.with(|(_, s)| {

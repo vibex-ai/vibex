@@ -48814,6 +48814,14 @@ impl VibexWorkbench {
         entities
     }
 
+    fn bot_inline_avatars(&self) -> Arc<BTreeMap<String, vibex_core::BotAvatar>> {
+        let mut avatars = BTreeMap::new();
+        for bot in &self.bot_shell.bots {
+            avatars.insert(bot.id.as_str().to_string(), bot.avatar.clone());
+        }
+        Arc::new(avatars)
+    }
+
     fn inline_token_markdown_plugin(
         &self,
         entity: WeakEntity<Self>,
@@ -48821,6 +48829,7 @@ impl VibexWorkbench {
         on_attachment_activate: Option<inline_tokens::InlineAttachmentActivate>,
     ) -> inline_tokens::InlineTokenMarkdownPlugin {
         let known = Arc::new(self.known_inline_entities());
+        let bot_avatars = self.bot_inline_avatars();
         let locale = self.resolved_locale();
         let on_activate: inline_tokens::InlineTokenActivate = Arc::new(move |token, window, cx| {
             let _ = entity.update(cx, |this, cx| {
@@ -48829,6 +48838,7 @@ impl VibexWorkbench {
         });
         inline_tokens::InlineTokenMarkdownPlugin::new(
             known,
+            bot_avatars,
             attachment_kinds,
             locale,
             on_activate,
@@ -77562,6 +77572,8 @@ impl VibexWorkbench {
                                                             .token({
                                                                 let agents = self
                                                                     .composer_agent_token_identities();
+                                                                let bots = self
+                                                                    .composer_bot_token_avatars();
                                                                 let active = self
                                                                     .delegation_chip_range_for(
                                                                         ComposerTarget::NewSession,
@@ -77571,6 +77583,7 @@ impl VibexWorkbench {
                                                                     render_composer_inline_token(
                                                                         context,
                                                                         &agents,
+                                                                        &bots,
                                                                         active.clone(),
                                                                         cx,
                                                                     )
@@ -81213,8 +81226,10 @@ impl VibexWorkbench {
                         .child(inline_tokens::inline_token_icon(
                             chip_kind,
                             None,
+                            None,
                             px(13.0),
                             chip_color,
+                            cx,
                         ))
                         .child(div().min_w_0().flex_1().truncate().child(label.clone()))
                         .when_some(preview_source, |this, image_source| {
@@ -82862,6 +82877,21 @@ impl VibexWorkbench {
         self.agent_snapshots
             .iter()
             .map(|agent| (agent.label.clone(), agent_brand_identity(agent)))
+            .collect()
+    }
+
+    /// Bot id, display name, and avatar for inline `@Bot` composer tokens.
+    fn composer_bot_token_avatars(&self) -> Vec<(String, String, vibex_core::BotAvatar)> {
+        self.bot_shell
+            .bots
+            .iter()
+            .map(|bot| {
+                (
+                    bot.id.as_str().to_string(),
+                    bot.name.clone(),
+                    bot.avatar.clone(),
+                )
+            })
             .collect()
     }
 
@@ -94874,6 +94904,7 @@ impl VibexWorkbench {
                                                 Textarea::new(&composer_input)
                                                     .token({
                                                         let agents = composer_agent_identities;
+                                                        let bots = self.composer_bot_token_avatars();
                                                         let active = self.delegation_chip_range_for(
                                                             ComposerTarget::Session,
                                                             cx,
@@ -94882,6 +94913,7 @@ impl VibexWorkbench {
                                                             render_composer_inline_token(
                                                                 context,
                                                                 &agents,
+                                                                &bots,
                                                                 active.clone(),
                                                                 cx,
                                                             )
@@ -102531,10 +102563,11 @@ fn composer_token_agent_identity(
 fn render_composer_inline_token(
     context: &InlineTokenContext,
     agents: &[(String, String)],
+    bots: &[(String, String, vibex_core::BotAvatar)],
     active: Option<std::ops::Range<usize>>,
     cx: &mut App,
 ) -> AnyElement {
-    inline_tokens::render_styled_composer_token(context, agents, active, cx)
+    inline_tokens::render_styled_composer_token(context, agents, bots, active, cx)
 }
 
 /// The workspace path a composer token points at, when it points at a file.
@@ -132570,7 +132603,9 @@ mod tests {
                     let agents = vec![("Claude Code".to_string(), identity)];
                     // The probe pins the chip's own rendering, not the caret
                     // rule, so it passes no active range.
-                    move |context, _, cx| render_composer_inline_token(context, &agents, None, cx)
+                    move |context, _, cx| {
+                        render_composer_inline_token(context, &agents, &[], None, cx)
+                    }
                 }),
                 None => textarea,
             };
@@ -149819,7 +149854,7 @@ mod tests {
                         .appearance(false)
                         .size_full()
                         .token(move |context, _, cx| {
-                            render_composer_inline_token(context, &agents, None, cx)
+                            render_composer_inline_token(context, &agents, &[], None, cx)
                         }),
                 )
             }

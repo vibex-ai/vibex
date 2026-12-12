@@ -299,11 +299,29 @@ pub fn chip(
 pub fn typed_chip(
     kind: super::inline_token::InlineTokenKind,
     agent_identity: Option<String>,
+    bot_avatar_svg: Option<String>,
     label: impl IntoReactive<SharedString>,
     on_press: Option<std::rc::Rc<dyn Fn()>>,
     on_remove: impl Fn() + 'static,
 ) -> View {
     let icon_src = super::inline_token::token_icon_src(kind, agent_identity.as_deref());
+    let leading_icon = if kind == super::inline_token::InlineTokenKind::Bot
+        && let Some(markup) = bot_avatar_svg
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        image(ImageSrc::svg_markup(markup))
+            .size(px(15.0))
+            .flex_shrink_0()
+            .into_element()
+    } else {
+        svg(icon_src)
+            .size(px(13.0))
+            .flex_shrink_0()
+            .text_color(move || super::inline_token::token_color(kind))
+            .into_element()
+    };
     let body = button()
         .on_press(move || {
             if let Some(press) = on_press.as_ref() {
@@ -319,12 +337,7 @@ pub fn typed_chip(
         .items_center()
         .gap(px(5.0))
         .active(|style| style.opacity(0.65))
-        .child(
-            svg(icon_src)
-                .size(px(13.0))
-                .flex_shrink_0()
-                .text_color(move || super::inline_token::token_color(kind)),
-        )
+        .child(leading_icon)
         .child(
             text(label)
                 .min_w(px(0.0))

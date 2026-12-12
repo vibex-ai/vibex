@@ -8,15 +8,18 @@
 //! - AI / Bot Markdown replies.
 
 use std::{
-    collections::BTreeMap,
-    hash::{Hash as _, Hasher as _},
-    sync::Arc,
+    collections::{BTreeMap, HashMap},
+    future::Future,
+    hash::{Hash, Hasher},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use gpui::{
-    AnyElement, App, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement as _,
-    MouseButton, ParentElement as _, Pixels, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, Asset, ElementId, FontWeight, Hsla, ImageCacheError, InteractiveElement as _,
+    IntoElement as _, MouseButton, ObjectFit, ParentElement as _, Pixels, RenderImage, Rgba, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, img,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_base::text::{
     InlineElement, InlineRenderContext, MarkdownNode, MarkdownParseContext, MarkdownPlugin,
@@ -25,15 +28,21 @@ use gpui_base::text::{
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, h_flex, input::InlineTokenContext, tooltip::Tooltip,
 };
-use vibex_ui::inline_token::{
-    InlineToken, InlineTokenKind, KnownInlineEntity, classify_composer_token,
-    classify_markdown_link, decode_inline_token_url,
+use vibex_core::{BotAvatar, BotAvatarKind, BotExpressionState};
+use vibex_ui::{
+    bot_avatar::{AvatarRenderPalette, AvatarRgba, render_bot_avatar_svg},
+    inline_token::{
+        InlineToken, InlineTokenKind, KnownInlineEntity, classify_composer_token,
+        classify_markdown_link, decode_inline_token_url,
+    },
 };
 
 use crate::assets::agent_brand_icon;
 use crate::locale::{ResolvedLocale, text_for};
 
 const PLUGIN_NAME: &str = "vibex-inline-token";
+const BOT_AVATAR_SVG_INTRINSIC_SIZE: u32 = 64;
+const BOT_AVATAR_SVG_CACHE_LIMIT: usize = 128;
 
 /// Invoked when the user clicks an inline token inside a rendered message.
 pub(super) type InlineTokenActivate = Arc<dyn Fn(InlineToken, &mut Window, &mut App) + Send + Sync>;
@@ -97,12 +106,194 @@ pub(super) fn inline_token_opaque_chip_bg(color: Hsla, tint_opacity: f32, cx: &A
     base.blend(color.opacity(tint_opacity)).alpha(1.0)
 }
 
+fn hash_bot_avatar(avatar: &BotAvatar, dark: bool, hasher: &mut impl Hasher) {
+    dark.hash(hasher);
+    avatar.revision.hash(hasher);
+    avatar.tile_color.hash(hasher);
+    avatar.outfit.hash(hasher);
+    match &avatar.kind {
+        BotAvatarKind::Silhouette { spec } => {
+            0u8.hash(hasher);
+            spec.id.hash(hasher);
+            spec.body_path.hash(hasher);
+            spec.eyes.x.to_bits().hash(hasher);
+            spec.eyes.y.to_bits().hash(hasher);
+            spec.eyes.spacing.to_bits().hash(hasher);
+            spec.eyes.scale.to_bits().hash(hasher);
+        }
+        BotAvatarKind::CustomImage { asset_path, crop } => {
+            1u8.hash(hasher);
+            asset_path.hash(hasher);
+            crop.zoom.to_bits().hash(hasher);
+            crop.focus_x.to_bits().hash(hasher);
+            crop.focus_y.to_bits().hash(hasher);
+        }
+        BotAvatarKind::Emoji { emoji } => {
+            2u8.hash(hasher);
+            emoji.hash(hasher);
+        }
+    }
+}
+
+fn bot_avatar_fingerprint(avatar: &BotAvatar, dark: bool) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hash_bot_avatar(avatar, dark, &mut hasher);
+    hasher.finish()
+}
+
+fn cached_bot_avatar_svg_bytes(avatar: &BotAvatar, dark: bool) -> (u64, Arc<[u8]>) {
+    static CACHE: OnceLock<Mutex<HashMap<u64, Arc<[u8]>>>> = OnceLock::new();
+    let fingerprint = bot_avatar_fingerprint(avatar, dark);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(bytes) = guard.get(&fingerprint)
+    {
+        return (fingerprint, bytes.clone());
+    }
+    let svg = render_bot_avatar_svg(
+        avatar,
+        BotExpressionState::Idle,
+        dark,
+        BOT_AVATAR_SVG_INTRINSIC_SIZE,
+    );
+    let bytes: Arc<[u8]> = Arc::from(svg.into_bytes());
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= BOT_AVATAR_SVG_CACHE_LIMIT {
+            guard.clear();
+        }
+        guard.insert(fingerprint, bytes.clone());
+    }
+    (fingerprint, bytes)
+}
+
+#[derive(Clone, Debug)]
+struct BotAvatarSvgSource {
+    fingerprint: u64,
+    logical_size_bits: u32,
+    bytes: Arc<[u8]>,
+}
+
+impl PartialEq for BotAvatarSvgSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.fingerprint == other.fingerprint
+            && self.logical_size_bits == other.logical_size_bits
+            && self.bytes.len() == other.bytes.len()
+    }
+}
+
+impl Eq for BotAvatarSvgSource {}
+
+impl Hash for BotAvatarSvgSource {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.fingerprint.hash(state);
+        self.logical_size_bits.hash(state);
+    }
+}
+
+enum BotAvatarSvgAsset {}
+
+impl Asset for BotAvatarSvgAsset {
+    type Source = BotAvatarSvgSource;
+    type Output = Result<Arc<RenderImage>, ImageCacheError>;
+
+    fn load(
+        source: Self::Source,
+        cx: &mut App,
+    ) -> impl Future<Output = Self::Output> + Send + 'static {
+        let svg_renderer = cx.svg_renderer();
+        async move {
+            let logical_size = f32::from_bits(source.logical_size_bits);
+            svg_renderer
+                .render_single_frame(
+                    &source.bytes,
+                    logical_size / BOT_AVATAR_SVG_INTRINSIC_SIZE as f32,
+                )
+                .map_err(Into::into)
+        }
+    }
+}
+
+fn avatar_rgba_to_hsla(rgba: AvatarRgba) -> Hsla {
+    Hsla::from(Rgba {
+        r: f32::from(rgba.r) / 255.0,
+        g: f32::from(rgba.g) / 255.0,
+        b: f32::from(rgba.b) / 255.0,
+        a: rgba.a,
+    })
+}
+
+/// Renders a Bot's visual identity (3D silhouette, emoji badge, or custom image)
+/// at inline token scale.
+fn render_bot_avatar_icon(avatar: &BotAvatar, size: Pixels, cx: &App) -> AnyElement {
+    let dark = cx.theme().is_dark();
+    match &avatar.kind {
+        BotAvatarKind::Emoji { emoji } if !emoji.trim().is_empty() => {
+            let palette = AvatarRenderPalette::from_bot_color(avatar.tile_color, dark);
+            let font_px = (f32::from(size) * 0.68).max(9.0);
+            div()
+                .size(size)
+                .flex_none()
+                .rounded_full()
+                .bg(avatar_rgba_to_hsla(palette.badge_bg))
+                .border_1()
+                .border_color(avatar_rgba_to_hsla(palette.badge_border))
+                .flex()
+                .items_center()
+                .justify_center()
+                .overflow_hidden()
+                .text_size(px(font_px))
+                .line_height(size)
+                .child(emoji.trim().to_string())
+                .into_any_element()
+        }
+        BotAvatarKind::CustomImage { asset_path, .. }
+            if !asset_path.trim().is_empty() && Path::new(asset_path.trim()).is_file() =>
+        {
+            img(PathBuf::from(asset_path.trim()))
+                .size(size)
+                .rounded_full()
+                .object_fit(ObjectFit::Cover)
+                .flex_none()
+                .into_any_element()
+        }
+        _ => {
+            let (fingerprint, bytes) = cached_bot_avatar_svg_bytes(avatar, dark);
+            let source = BotAvatarSvgSource {
+                fingerprint,
+                logical_size_bits: f32::from(size).to_bits(),
+                bytes,
+            };
+            img(move |window: &mut Window, cx: &mut App| {
+                window.get_asset::<BotAvatarSvgAsset>(&source, cx)
+            })
+            .size(size)
+            .flex_none()
+            .into_any_element()
+        }
+    }
+}
+
+fn bot_id_from_target(target: &str) -> Option<&str> {
+    let trimmed = target.trim();
+    if let Some(rest) = trimmed.strip_prefix("vibex://bot/") {
+        let id = rest.split(['?', '#']).next().unwrap_or(rest).trim();
+        return (!id.is_empty()).then_some(id);
+    }
+    if let Some(rest) = trimmed.strip_prefix("reference:bot:") {
+        let id = rest.trim();
+        return (!id.is_empty()).then_some(id);
+    }
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
 /// Renders the icon paired with an inline token at `size` and tinted with `color`.
 pub(super) fn inline_token_icon(
     kind: InlineTokenKind,
     agent_identity: Option<&str>,
+    bot_avatar: Option<&BotAvatar>,
     size: Pixels,
     color: Hsla,
+    cx: &App,
 ) -> AnyElement {
     match kind {
         InlineTokenKind::Agent => {
@@ -115,10 +306,16 @@ pub(super) fn inline_token_icon(
                     .into_any_element()
             }
         }
-        InlineTokenKind::Bot => Icon::new(IconName::Bot)
-            .size(size)
-            .text_color(color)
-            .into_any_element(),
+        InlineTokenKind::Bot => {
+            if let Some(avatar) = bot_avatar {
+                render_bot_avatar_icon(avatar, size, cx)
+            } else {
+                Icon::new(IconName::Bot)
+                    .size(size)
+                    .text_color(color)
+                    .into_any_element()
+            }
+        }
         InlineTokenKind::Session => Icon::default()
             .path("icons/vibex/message-square.svg")
             .size(size)
@@ -181,6 +378,25 @@ pub(super) fn inline_token_tooltip(
     format!("{verb}: {label}")
 }
 
+fn resolve_composer_bot_avatar<'a>(
+    token_id: &str,
+    token_label: &str,
+    bots: &'a [(String, String, BotAvatar)],
+) -> Option<&'a BotAvatar> {
+    if let Some(id) = bot_id_from_target(token_id)
+        && let Some((_, _, avatar)) = bots.iter().find(|(bot_id, _, _)| bot_id == id)
+    {
+        return Some(avatar);
+    }
+    let clean_label = token_label.trim().trim_start_matches('@').trim();
+    if clean_label.is_empty() {
+        return None;
+    }
+    bots.iter()
+        .find(|(_, name, _)| name.trim() == clean_label)
+        .map(|(_, _, avatar)| avatar)
+}
+
 /// Renders one atomic inline token inside the desktop composer input.
 ///
 /// Every placeholder kind (Agent, Bot, session, file, image, paste, command,
@@ -189,12 +405,16 @@ pub(super) fn inline_token_tooltip(
 pub(super) fn render_styled_composer_token(
     context: &InlineTokenContext,
     agents: &[(String, String)],
+    bots: &[(String, String, BotAvatar)],
     active: Option<std::ops::Range<usize>>,
     cx: &mut App,
 ) -> AnyElement {
     let token = context.token();
     let kind = classify_composer_token(token.id(), token.text(), token.label());
     let agent_identity = super::composer_token_agent_identity(token, agents);
+    let bot_avatar = (kind == InlineTokenKind::Bot)
+        .then(|| resolve_composer_bot_avatar(token.id(), token.label(), bots))
+        .flatten();
     let color = inline_token_color(kind, cx);
     let theme = cx.theme();
     let selected = if super::composer_token_is_collaborator(token) {
@@ -217,6 +437,11 @@ pub(super) fn render_styled_composer_token(
     };
     let text_color = if selected { theme.foreground } else { color };
     let icon_color = if selected { theme.foreground } else { color };
+    let icon_size = if bot_avatar.is_some() {
+        px(f32::from(context.line_height()).clamp(14.0, 16.0))
+    } else {
+        px(14.0)
+    };
 
     div()
         .id("input-token")
@@ -242,8 +467,10 @@ pub(super) fn render_styled_composer_token(
                 .child(inline_token_icon(
                     kind,
                     agent_identity.as_deref(),
-                    px(14.0),
+                    bot_avatar,
+                    icon_size,
                     icon_color,
+                    cx,
                 )),
         )
         .child(div().min_w_0().truncate().child(token.label().clone()))
@@ -265,6 +492,7 @@ enum ParsedInlineToken {
 /// inline elements.
 pub(super) struct InlineTokenMarkdownPlugin {
     attachment_kinds: Arc<BTreeMap<String, InlineTokenKind>>,
+    bot_avatars: Arc<BTreeMap<String, BotAvatar>>,
     known: Arc<Vec<KnownInlineEntity>>,
     locale: ResolvedLocale,
     on_activate: InlineTokenActivate,
@@ -275,6 +503,7 @@ pub(super) struct InlineTokenMarkdownPlugin {
 impl InlineTokenMarkdownPlugin {
     pub(super) fn new(
         known: Arc<Vec<KnownInlineEntity>>,
+        bot_avatars: Arc<BTreeMap<String, BotAvatar>>,
         attachment_kinds: Arc<BTreeMap<String, InlineTokenKind>>,
         locale: ResolvedLocale,
         on_activate: InlineTokenActivate,
@@ -292,8 +521,14 @@ impl InlineTokenMarkdownPlugin {
             entity.kind.as_str().hash(&mut hasher);
             entity.target.hash(&mut hasher);
         }
+        bot_avatars.len().hash(&mut hasher);
+        for (bot_id, avatar) in bot_avatars.iter() {
+            bot_id.hash(&mut hasher);
+            hash_bot_avatar(avatar, false, &mut hasher);
+        }
         Self {
             attachment_kinds,
+            bot_avatars,
             known,
             locale,
             on_activate,
@@ -304,6 +539,26 @@ impl InlineTokenMarkdownPlugin {
 
     pub(super) fn parser_revision(&self) -> u64 {
         self.parser_revision
+    }
+
+    fn resolve_bot_avatar(&self, token: &InlineToken) -> Option<&BotAvatar> {
+        if token.kind != InlineTokenKind::Bot {
+            return None;
+        }
+        if let Some(bot_id) = bot_id_from_target(&token.target)
+            && let Some(avatar) = self.bot_avatars.get(bot_id)
+        {
+            return Some(avatar);
+        }
+        let clean_label = token.label.trim().trim_start_matches('@').trim();
+        if clean_label.is_empty() {
+            return None;
+        }
+        self.known
+            .iter()
+            .find(|entity| entity.kind == InlineTokenKind::Bot && entity.name.trim() == clean_label)
+            .and_then(|entity| bot_id_from_target(&entity.target))
+            .and_then(|bot_id| self.bot_avatars.get(bot_id))
     }
 }
 
@@ -370,20 +625,25 @@ impl MarkdownPlugin for InlineTokenMarkdownPlugin {
         cx: &mut App,
     ) -> Option<InlineElement> {
         let parsed = node.data::<ParsedInlineToken>()?;
-        let (kind, label, agent_identity) = match parsed {
+        let (kind, label, agent_identity, bot_avatar) = match parsed {
             ParsedInlineToken::Token(token) => (
                 token.kind,
                 token.label.clone(),
                 token.agent_identity.as_deref(),
+                self.resolve_bot_avatar(token),
             ),
-            ParsedInlineToken::Attachment { kind, label, .. } => (*kind, label.clone(), None),
+            ParsedInlineToken::Attachment { kind, label, .. } => (*kind, label.clone(), None, None),
         };
 
         let color = inline_token_color(kind, cx);
         let font_size = f32::from(context.font_size()).max(11.0);
         let line_height = f32::from(context.line_height()).max(font_size * 1.25);
         let pill_height = (font_size * 1.38).min(line_height);
-        let icon_size = px((font_size * 0.92).clamp(12.0, 16.0));
+        let icon_size = if bot_avatar.is_some() {
+            px((font_size * 1.15).clamp(14.0, 18.0).min(pill_height))
+        } else {
+            px((font_size * 0.92).clamp(12.0, 16.0))
+        };
         let baseline = ((pill_height - font_size) * 0.5) + font_size * 0.80;
 
         let start = node.source_range().map(|range| range.start).unwrap_or(0);
@@ -445,7 +705,14 @@ impl MarkdownPlugin for InlineTokenMarkdownPlugin {
                     .flex_none()
                     .flex()
                     .items_center()
-                    .child(inline_token_icon(kind, agent_identity, icon_size, color)),
+                    .child(inline_token_icon(
+                        kind,
+                        agent_identity,
+                        bot_avatar,
+                        icon_size,
+                        color,
+                        cx,
+                    )),
             )
             .child(div().flex_none().child(label));
 
@@ -485,5 +752,73 @@ fn collect_mdast_text(node: &MarkdownAst, out: &mut String) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vibex_core::BotAvatarColor;
+    use vibex_ui::bot_avatar::gallery_presets;
+
+    #[test]
+    fn bot_id_from_target_parses_uri_reference_and_bare_ids() {
+        assert_eq!(bot_id_from_target("vibex://bot/bot_cat"), Some("bot_cat"));
+        assert_eq!(
+            bot_id_from_target("vibex://bot/bot_cat?tab=chat#top"),
+            Some("bot_cat")
+        );
+        assert_eq!(bot_id_from_target("reference:bot:bot_cat"), Some("bot_cat"));
+        assert_eq!(bot_id_from_target("bot_cat"), Some("bot_cat"));
+        assert_eq!(bot_id_from_target("vibex://bot/"), None);
+        assert_eq!(bot_id_from_target("   "), None);
+    }
+
+    #[test]
+    fn bot_avatar_svg_rasterizes_cleanly_at_inline_size() {
+        let renderer = gpui::SvgRenderer::new(Arc::new(crate::assets::VibexAssets));
+        for preset in gallery_presets().iter().take(4) {
+            let avatar = BotAvatar {
+                kind: BotAvatarKind::Silhouette {
+                    spec: preset.spec.clone(),
+                },
+                tile_color: preset.default_color,
+                outfit: None,
+                revision: 1,
+            };
+            for dark in [false, true] {
+                let (_, bytes) = cached_bot_avatar_svg_bytes(&avatar, dark);
+                let image = renderer
+                    .render_single_frame(&bytes, 16.0 / BOT_AVATAR_SVG_INTRINSIC_SIZE as f32)
+                    .expect("bot avatar svg should rasterize");
+                assert_eq!(u32::from(image.size(0).width), 32);
+                assert_eq!(u32::from(image.size(0).height), 32);
+            }
+        }
+    }
+
+    #[test]
+    fn bot_avatar_fingerprint_tracks_visual_changes() {
+        let base = BotAvatar::default();
+        let mut recolored = base.clone();
+        recolored.tile_color = BotAvatarColor::Coral;
+        let emoji = BotAvatar {
+            kind: BotAvatarKind::Emoji {
+                emoji: "🐱".to_string(),
+            },
+            ..base.clone()
+        };
+        assert_ne!(
+            bot_avatar_fingerprint(&base, true),
+            bot_avatar_fingerprint(&base, false)
+        );
+        assert_ne!(
+            bot_avatar_fingerprint(&base, true),
+            bot_avatar_fingerprint(&recolored, true)
+        );
+        assert_ne!(
+            bot_avatar_fingerprint(&base, true),
+            bot_avatar_fingerprint(&emoji, true)
+        );
     }
 }

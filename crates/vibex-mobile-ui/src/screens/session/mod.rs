@@ -3340,6 +3340,7 @@ fn known_inline_entities(
                         name: name.to_string(),
                         target: format!("vibex://agent/{id}"),
                         agent_identity: Some(id.to_string()),
+                        avatar_svg: None,
                     });
                 }
                 if !id.is_empty() && seen_agents.insert(id.to_ascii_lowercase()) {
@@ -3348,6 +3349,7 @@ fn known_inline_entities(
                         name: id.to_string(),
                         target: format!("vibex://agent/{id}"),
                         agent_identity: Some(id.to_string()),
+                        avatar_svg: None,
                     });
                 }
             }
@@ -3361,6 +3363,7 @@ fn known_inline_entities(
                         name: name.to_string(),
                         target: format!("vibex://bot/{}", bot.bot_id),
                         agent_identity: None,
+                        avatar_svg: bot.avatar_svg.clone(),
                     });
                 }
             }
@@ -3374,6 +3377,7 @@ fn known_inline_entities(
                         name: title.to_string(),
                         target: format!("vibex://session/{}", session.id),
                         agent_identity: None,
+                        avatar_svg: None,
                     });
                 }
             }
@@ -6858,6 +6862,7 @@ fn composer(
                                         compose::typed_chip(
                                             kind,
                                             None,
+                                            None,
                                             move || {
                                                 SharedString::from(
                                                     item.with(|item| item.label.clone()),
@@ -6882,9 +6887,22 @@ fn composer(
                                     },
                                     move |entry, _| {
                                         let on_activate = on_activate.clone();
-                                        let (kind, agent_identity) =
+                                        let (kind, agent_identity, bot_avatar_svg) =
                                             entry.with_untracked(|(_, s)| {
-                                                (s.token.kind, s.token.agent_identity.clone())
+                                                let avatar_svg = known_entities.with_untracked(
+                                                    |entities| {
+                                                        crate::ui::inline_token::resolve_bot_avatar_svg(
+                                                            &s.token,
+                                                            entities,
+                                                        )
+                                                        .map(str::to_string)
+                                                    },
+                                                );
+                                                (
+                                                    s.token.kind,
+                                                    s.token.agent_identity.clone(),
+                                                    avatar_svg,
+                                                )
                                             });
                                         let on_press: Rc<dyn Fn()> = Rc::new(move || {
                                             let token =
@@ -6894,6 +6912,7 @@ fn composer(
                                         compose::typed_chip(
                                             kind,
                                             agent_identity,
+                                            bot_avatar_svg,
                                             move || {
                                                 SharedString::from(
                                                     entry.with(|(_, s)| s.token.label.clone()),
