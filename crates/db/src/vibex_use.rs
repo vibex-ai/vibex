@@ -3352,7 +3352,7 @@ const DELEGATION_TASK_COLUMNS: &str = "
     revision, controller_revision, current_execution_id, blocked_on_json,
     context_refs_json, acceptance_criteria_json, requested_runtime_json,
     effective_runtime_json, result_refs_json, cancellation_requested_at_ms,
-    finished_at_ms, payload_fingerprint
+    finished_at_ms, payload_fingerprint, wake_mode, collaboration_kind
 ";
 
 /// Writes the explicit phase and the compatibility status together.

@@ -2615,7 +2615,7 @@ mod tests {
                 DROP TABLE operator_principals;
                 DROP TABLE operator_config;
                 UPDATE schema_migrations SET name = 'plugin_user_sources' WHERE version = 92;
-                INSERT INTO schema_migrations (version, name, applied_at_ms)
+                INSERT OR REPLACE INTO schema_migrations (version, name, applied_at_ms)
                     VALUES (93, 'plugin_user_source_kind', 1000),
                            (94, 'plugin_contribution_detail', 1001);
                 "#,
