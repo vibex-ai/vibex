@@ -113,3 +113,8 @@ pub struct ZoomEditorReset;
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = vibex, no_json)]
 pub struct SendSelectionToChat;
+
+/// Closes the focused pane of the ad-hoc split in front.
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = vibex, no_json)]
+pub struct CloseSessionPane;
