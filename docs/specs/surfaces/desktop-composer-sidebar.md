@@ -35,7 +35,7 @@ pane records during prepaint belong to the same view, and the transient borrow
 is deliberately unweighed so a per-row swap does not re-walk a whole timeline.
 
 The set of sessions that hold a live view is the set of *painted* panes
-(`SessionGroupUiState::painted_session_ids`), never the presentation's live
+(`PaneLayout::painted_session_ids`), never the presentation's live
 budget (`live_session_ids`, which is focus-ordered and cut to
 `SESSION_GROUP_LIVE_PANE_LIMIT` for an Agent-requested layout). A hand-split
 workspace is bounded by `SESSION_GROUP_PANE_LIMIT` instead: every pane it paints

@@ -2148,7 +2148,8 @@ fn team_presentation_recovers_missing_groups_preserves_manual_layout_and_respect
             .organization
             .group("group_team")
             .unwrap()
-            .layout
+            .pane_layout
+            .tree
             .clone();
         command.layout.preset = SessionGroupLayoutPreset::Grid;
         command.focus_session_ref = None;
@@ -2160,7 +2161,8 @@ fn team_presentation_recovers_missing_groups_preserves_manual_layout_and_respect
                 .organization
                 .group("group_team")
                 .unwrap()
-                .layout,
+                .pane_layout
+                .tree,
             layout
         );
         workbench.ui_state.sidebar.switch_authority("server:other");
@@ -2797,8 +2799,8 @@ fn team_hidden_tabs_materialize_only_the_four_live_conversations(cx: &mut TestAp
             .group_mut("team")
             .unwrap()
             .apply_layout_preset(SessionGroupLayoutPreset::Columns, None, Some(4));
-        workbench.ensure_session_group_views("team", cx);
-        workbench.ensure_session_group_views("team", cx);
+        workbench.ensure_session_group_views(&PaneHostKey::Group("team".into()), cx);
+        workbench.ensure_session_group_views(&PaneHostKey::Group("team".into()), cx);
     });
     let mut loaded = BTreeSet::new();
     for _ in 0..4 {
@@ -2818,10 +2820,14 @@ fn team_hidden_tabs_materialize_only_the_four_live_conversations(cx: &mut TestAp
             .group_mut("team")
             .unwrap();
         let pane = group
-            .layout
+            .pane_layout
+            .tree
             .pane_containing_session(session(63).id.as_str())
             .unwrap();
-        group.layout.focus_session(&pane, session(63).id.as_str());
+        group
+            .pane_layout
+            .tree
+            .focus_session(&pane, session(63).id.as_str());
         group.focus_pane(&pane);
         workbench.record_composer_geometry(Some(session(3).id.as_str()), |geometry| {
             geometry.input_bounds = Some(Bounds::new(
@@ -2831,7 +2837,7 @@ fn team_hidden_tabs_materialize_only_the_four_live_conversations(cx: &mut TestAp
         });
         workbench.selected_session_id = Some(session(63).id);
         workbench.borrow_session_view(&session(63).id);
-        workbench.ensure_session_group_views("team", cx);
+        workbench.ensure_session_group_views(&PaneHostKey::Group("team".into()), cx);
         let mut resident: BTreeSet<_> = workbench.session_views.keys().cloned().collect();
         resident.extend(workbench.view_session_id.as_ref().map(ToString::to_string));
         assert_eq!(resident.len(), 4);
@@ -4608,4 +4614,87 @@ fn route_group_recommendations_dismissal_persists_across_relaunch(cx: &mut TestA
         early_persisted.route_group_recommendations_dismissed,
         "an early dismissal before async hydration must be flushed once ui_writer attaches"
     );
+}
+
+/// A split that is not a group runs the same pane gestures on its own layout,
+/// and none of them reach the group the sessions are not in: no group is
+/// created or changed, and the sidebar organization stays exactly as it was.
+#[gpui::test]
+fn an_ad_hoc_pane_host_splits_and_merges_without_touching_any_group(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 3);
+    workbench.update(cx, |workbench, cx| {
+        let ids: Vec<String> = (0..3).map(|index| session(index).id.to_string()).collect();
+        let organization = workbench.ui_state.sidebar.organization.clone();
+        workbench.ad_hoc_pane_layout = Some(PaneLayout::single_pane(
+            vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID,
+            &ids,
+        ));
+        let host = PaneHostKey::AdHoc;
+        assert_eq!(workbench.pane_host_session_ids(&host), ids);
+
+        workbench.drop_session_group_tab(
+            &host,
+            vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID,
+            &ids[2],
+            SessionGroupPaneDropRegion::Right,
+            cx,
+        );
+        let layout = workbench.pane_layout(&host).unwrap();
+        assert_eq!(layout.tree.pane_count(), 2);
+        let new_pane = layout.tree.pane_containing_session(&ids[2]).unwrap();
+        assert_ne!(new_pane, vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID);
+        assert_eq!(
+            workbench.session_group_session_pane(&host, &ids[2]),
+            Some(new_pane.clone())
+        );
+
+        workbench.focus_session_group_tab(&host, &new_pane, &ids[2], cx);
+        assert_eq!(
+            workbench.pane_layout(&host).unwrap().focused_pane_id,
+            new_pane
+        );
+
+        workbench.merge_session_group_panes(&host, cx);
+        let layout = workbench.pane_layout(&host).unwrap();
+        assert_eq!(layout.tree.pane_count(), 1);
+        assert_eq!(layout.tree.ordered_session_ids(), ids);
+
+        assert_eq!(workbench.ui_state.sidebar.organization, organization);
+        assert!(
+            workbench
+                .pane_layout(&PaneHostKey::Group("team".into()))
+                .is_none()
+        );
+    });
+}
+
+/// A group host keeps driving the group's own layout through the same calls.
+#[gpui::test]
+fn a_group_pane_host_edits_the_groups_layout(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 3);
+    workbench.update(cx, |workbench, cx| {
+        group(workbench, 3);
+        let host = PaneHostKey::Group("team".into());
+        assert_eq!(workbench.active_pane_host(), Some(host.clone()));
+        let moved = session(1).id.to_string();
+        workbench.drop_session_group_tab(
+            &host,
+            vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID,
+            &moved,
+            SessionGroupPaneDropRegion::Bottom,
+            cx,
+        );
+        let group = workbench
+            .ui_state
+            .sidebar
+            .organization
+            .group("team")
+            .unwrap();
+        assert_eq!(group.pane_layout.tree.pane_count(), 2);
+        assert_eq!(
+            workbench.pane_layout(&host).map(|layout| &layout.tree),
+            Some(&group.pane_layout.tree)
+        );
+        assert!(workbench.ad_hoc_pane_layout.is_none());
+    });
 }

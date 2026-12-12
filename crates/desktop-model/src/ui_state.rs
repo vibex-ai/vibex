@@ -5954,4 +5954,41 @@ mod tests {
         assert!(!sb.bot_tags.contains_key("bot_2"));
         assert_eq!(sb.inspector_width, Some(560));
     }
+
+    /// A group's split workspace moved into `PaneLayout`, flattened into the
+    /// group. The saved document must not notice: the same bytes load and
+    /// save back unchanged, in the same key order.
+    #[test]
+    fn session_group_pane_layout_keeps_the_saved_document_byte_for_byte() {
+        let group: crate::SessionGroupUiState =
+            serde_json::from_str(crate::session_group::SESSION_GROUP_DOCUMENT_FIXTURE).unwrap();
+        let mut state = DesktopUiStateV1::default();
+        state
+            .sidebar
+            .organization
+            .groups
+            .insert("group-1".into(), group);
+        state.normalize().unwrap();
+        let compact = serde_json::to_string(&state).unwrap();
+        assert!(
+            compact.contains(&format!(
+                "\"groups\":{{\"group-1\":{}}}",
+                crate::session_group::SESSION_GROUP_DOCUMENT_FIXTURE
+            )),
+            "group document changed: {compact}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-ui-state.json");
+        let store = UiStateStore::new(&path);
+        store.save(&state).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        let loaded = store.load_read_only().unwrap().state;
+        assert_eq!(
+            loaded.sidebar.organization.groups,
+            state.sidebar.organization.groups
+        );
+        store.save(&loaded).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+    }
 }

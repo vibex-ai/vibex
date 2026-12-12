@@ -102,18 +102,22 @@ pub fn split_share(size: u16) -> f32 {
 /// The default pane id of a freshly created group workspace.
 pub const SESSION_GROUP_MAIN_PANE_ID: &str = "session-group-pane-main";
 
-/// One pane of a group workspace: the sessions stacked in this pane and the one
+/// One pane of a split workspace: the sessions stacked in this pane and the one
 /// on top.
+///
+/// The pane belongs to a [`PaneTree`], which a session group owns through its
+/// [`PaneLayout`] but which is not tied to a group: the same tree can host any
+/// set of sessions.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SessionGroupPane {
+pub struct Pane {
     pub id: String,
     pub session_ids: Vec<String>,
     #[serde(default)]
     pub active_session_id: Option<String>,
 }
 
-impl SessionGroupPane {
+impl Pane {
     pub fn new(id: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -129,6 +133,11 @@ impl SessionGroupPane {
         self.session_ids
             .retain(|session_id| members.contains(session_id) && seen.insert(session_id.clone()));
         self.session_ids.truncate(SESSION_GROUP_MEMBER_LIMIT);
+        self.repair_active_session();
+    }
+
+    /// Points the active selection at a session the pane still shows.
+    fn repair_active_session(&mut self) {
         let active_is_valid = self
             .active_session_id
             .as_ref()
@@ -143,42 +152,48 @@ impl SessionGroupPane {
     }
 }
 
-/// The pane tree of one group workspace.
+/// Former name of [`Pane`], from when only a session group could split.
+pub type SessionGroupPane = Pane;
+
+/// The pane tree of one split workspace.
 ///
 /// The shape mirrors [`crate::PreviewSplitNode`] because both are split trees,
-/// but the payload is a [`SessionGroupPane`] — a session group never shares the
+/// but the payload is a [`Pane`] — a session workspace never shares the
 /// preview panel's tab set.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum SessionGroupLayout {
+pub enum PaneTree {
     Pane {
-        pane: SessionGroupPane,
+        pane: Pane,
     },
     Split {
         id: String,
         direction: SplitDirection,
-        children: Vec<SessionGroupLayout>,
+        children: Vec<PaneTree>,
         #[serde(default)]
         sizes: Vec<u16>,
     },
 }
 
-impl Default for SessionGroupLayout {
+/// Former name of [`PaneTree`], from when only a session group could split.
+pub type SessionGroupLayout = PaneTree;
+
+impl Default for PaneTree {
     fn default() -> Self {
         Self::Pane {
-            pane: SessionGroupPane::new(SESSION_GROUP_MAIN_PANE_ID),
+            pane: Pane::new(SESSION_GROUP_MAIN_PANE_ID),
         }
     }
 }
 
-impl SessionGroupLayout {
+impl PaneTree {
     pub fn pane(pane_id: &str) -> Self {
         Self::Pane {
-            pane: SessionGroupPane::new(pane_id),
+            pane: Pane::new(pane_id),
         }
     }
 
-    fn for_each_pane(&self, visit: &mut impl FnMut(&SessionGroupPane)) {
+    fn for_each_pane(&self, visit: &mut impl FnMut(&Pane)) {
         match self {
             Self::Pane { pane } => visit(pane),
             Self::Split { children, .. } => {
@@ -189,7 +204,7 @@ impl SessionGroupLayout {
         }
     }
 
-    fn for_each_pane_mut(&mut self, visit: &mut impl FnMut(&mut SessionGroupPane)) {
+    fn for_each_pane_mut(&mut self, visit: &mut impl FnMut(&mut Pane)) {
         match self {
             Self::Pane { pane } => visit(pane),
             Self::Split { children, .. } => {
@@ -210,7 +225,7 @@ impl SessionGroupLayout {
         self.pane_ids().len()
     }
 
-    pub fn find_pane(&self, pane_id: &str) -> Option<&SessionGroupPane> {
+    pub fn find_pane(&self, pane_id: &str) -> Option<&Pane> {
         match self {
             Self::Pane { pane } => (pane.id == pane_id).then_some(pane),
             Self::Split { children, .. } => {
@@ -245,7 +260,7 @@ impl SessionGroupLayout {
     }
 
     /// The last pane in reading order, which is where overflow tabs land.
-    pub fn last_pane_mut(&mut self) -> Option<&mut SessionGroupPane> {
+    pub fn last_pane_mut(&mut self) -> Option<&mut Pane> {
         match self {
             Self::Pane { pane } => Some(pane),
             Self::Split { children, .. } => children.iter_mut().rev().find_map(Self::last_pane_mut),
@@ -259,7 +274,7 @@ impl SessionGroupLayout {
         ids
     }
 
-    fn find_pane_mut(&mut self, pane_id: &str) -> Option<&mut SessionGroupPane> {
+    fn find_pane_mut(&mut self, pane_id: &str) -> Option<&mut Pane> {
         match self {
             Self::Pane { pane } => (pane.id == pane_id).then_some(pane),
             Self::Split { children, .. } => children
@@ -309,7 +324,7 @@ impl SessionGroupLayout {
         self.prune_empty_panes_preserving(&already_empty);
         if !self.has_any_pane() {
             *self = Self::Pane {
-                pane: SessionGroupPane::new(preferred_first_pane_id),
+                pane: Pane::new(preferred_first_pane_id),
             };
             if let Some(pane) = self.find_pane_mut(preferred_first_pane_id) {
                 pane.session_ids = members.to_vec();
@@ -348,11 +363,25 @@ impl SessionGroupLayout {
     /// a pane the user deliberately opened is not mistaken for one whose
     /// sessions left the group.
     fn prune_empty_panes_preserving(&mut self, keep: &BTreeSet<String>) {
+        self.prune_empty_panes_with(keep, false);
+    }
+
+    /// Like [`Self::prune_empty_panes_preserving`], but honours `keep` at every
+    /// depth of the tree, not only among the root split's direct children.
+    fn prune_empty_panes_preserving_nested(&mut self, keep: &BTreeSet<String>) {
+        self.prune_empty_panes_with(keep, true);
+    }
+
+    fn prune_empty_panes_with(&mut self, keep: &BTreeSet<String>, keep_nested: bool) {
         match self {
             Self::Pane { .. } => {}
             Self::Split { children, .. } => {
                 for child in children.iter_mut() {
-                    child.prune_empty_panes();
+                    if keep_nested {
+                        child.prune_empty_panes_with(keep, true);
+                    } else {
+                        child.prune_empty_panes();
+                    }
                 }
                 children.retain(|child| match child {
                     Self::Pane { pane } => !pane.is_empty() || keep.contains(&pane.id),
@@ -478,7 +507,7 @@ impl SessionGroupLayout {
             }
         }
 
-        let mut moved = SessionGroupPane::new(new_pane_id.clone());
+        let mut moved = Pane::new(new_pane_id.clone());
         moved.session_ids.push(session_id.to_string());
         moved.active_session_id = Some(session_id.to_string());
         let moved_node = Self::Pane { pane: moved };
@@ -516,7 +545,7 @@ impl SessionGroupLayout {
             return None;
         }
         let opened = Self::Pane {
-            pane: SessionGroupPane::new(new_pane_id.clone()),
+            pane: Pane::new(new_pane_id.clone()),
         };
         if !self.splice_split(pane_id, &new_split_id.into(), direction, opened, position) {
             return None;
@@ -676,7 +705,7 @@ impl SessionGroupLayout {
 
     /// Splits the group back into one pane holding every member.
     pub fn collapse_to_single_pane(&mut self, pane_id: impl Into<String>, members: &[String]) {
-        let mut pane = SessionGroupPane::new(pane_id);
+        let mut pane = Pane::new(pane_id);
         pane.session_ids = members.to_vec();
         pane.session_ids.truncate(SESSION_GROUP_MEMBER_LIMIT);
         pane.active_session_id = pane.session_ids.first().cloned();
@@ -685,8 +714,8 @@ impl SessionGroupLayout {
 }
 
 /// One pane holding exactly these sessions, with the first one on top.
-fn pane_with(pane_id: &str, session_ids: &[String]) -> SessionGroupPane {
-    let mut pane = SessionGroupPane::new(pane_id);
+fn pane_with(pane_id: &str, session_ids: &[String]) -> Pane {
+    let mut pane = Pane::new(pane_id);
     pane.session_ids = session_ids.to_vec();
     pane.session_ids.truncate(SESSION_GROUP_MEMBER_LIMIT);
     pane.active_session_id = pane.session_ids.first().cloned();
@@ -706,13 +735,9 @@ fn even_sizes(count: usize) -> Vec<u16> {
     sizes
 }
 
-fn split(
-    id: &str,
-    direction: SplitDirection,
-    children: Vec<SessionGroupLayout>,
-) -> SessionGroupLayout {
+fn split(id: &str, direction: SplitDirection, children: Vec<PaneTree>) -> PaneTree {
     let sizes = even_sizes(children.len());
-    SessionGroupLayout::Split {
+    PaneTree::Split {
         id: id.to_string(),
         direction,
         children,
@@ -722,26 +747,23 @@ fn split(
 
 /// One pane per session, side by side. Sessions beyond the budget become tabs
 /// on the last visible pane.
-fn columns_layout(
-    ordered: &[String],
-    live: usize,
-) -> (SessionGroupLayout, Vec<String>, Vec<String>) {
+fn columns_layout(ordered: &[String], live: usize) -> (PaneTree, Vec<String>, Vec<String>) {
     let live = live.max(1).min(ordered.len());
     let visible: Vec<String> = ordered.iter().take(live).cloned().collect();
     let tabbed: Vec<String> = ordered.iter().skip(live).cloned().collect();
     if live == 1 {
         let mut pane = pane_with(SESSION_GROUP_MAIN_PANE_ID, &visible);
         pane.session_ids.extend(tabbed.iter().cloned());
-        return (SessionGroupLayout::Pane { pane }, visible, tabbed);
+        return (PaneTree::Pane { pane }, visible, tabbed);
     }
     let mut children = Vec::with_capacity(live);
     for (index, session_id) in visible.iter().enumerate() {
-        children.push(SessionGroupLayout::Pane {
+        children.push(PaneTree::Pane {
             pane: pane_with(&pane_id(index), std::slice::from_ref(session_id)),
         });
     }
     if let Some(last) = children.last_mut()
-        && let SessionGroupLayout::Pane { pane } = last
+        && let PaneTree::Pane { pane } = last
     {
         pane.session_ids.extend(tabbed.iter().cloned());
     }
@@ -757,7 +779,7 @@ fn columns_layout(
 }
 
 /// A roughly square grid. The fourth cell and beyond stack as tabs.
-fn grid_layout(ordered: &[String], live: usize) -> (SessionGroupLayout, Vec<String>, Vec<String>) {
+fn grid_layout(ordered: &[String], live: usize) -> (PaneTree, Vec<String>, Vec<String>) {
     let live = live.max(1).min(ordered.len());
     let visible: Vec<String> = ordered.iter().take(live).cloned().collect();
     let tabbed: Vec<String> = ordered.iter().skip(live).cloned().collect();
@@ -765,13 +787,13 @@ fn grid_layout(ordered: &[String], live: usize) -> (SessionGroupLayout, Vec<Stri
         return columns_layout(ordered, live);
     }
     let columns = live.div_ceil(2);
-    let rows: Vec<SessionGroupLayout> = (0..2)
+    let rows: Vec<PaneTree> = (0..2)
         .map(|row| {
-            let cells: Vec<SessionGroupLayout> = (0..columns)
+            let cells: Vec<PaneTree> = (0..columns)
                 .filter_map(|column| {
                     let index = row * columns + column;
                     let session_id = visible.get(index)?;
-                    Some(SessionGroupLayout::Pane {
+                    Some(PaneTree::Pane {
                         pane: pane_with(&pane_id(index), std::slice::from_ref(session_id)),
                     })
                 })
@@ -800,21 +822,21 @@ fn grid_layout(ordered: &[String], live: usize) -> (SessionGroupLayout, Vec<Stri
 fn lead_and_workers_layout(
     ordered: &[String],
     live: usize,
-) -> (SessionGroupLayout, Vec<String>, Vec<String>) {
+) -> (PaneTree, Vec<String>, Vec<String>) {
     let live = live.max(1).min(ordered.len());
     if live <= 2 {
         return columns_layout(ordered, live);
     }
     let visible: Vec<String> = ordered.iter().take(live).cloned().collect();
     let tabbed: Vec<String> = ordered.iter().skip(live).cloned().collect();
-    let lead = SessionGroupLayout::Pane {
+    let lead = PaneTree::Pane {
         pane: pane_with(&pane_id(0), std::slice::from_ref(&visible[0])),
     };
-    let workers: Vec<SessionGroupLayout> = visible
+    let workers: Vec<PaneTree> = visible
         .iter()
         .enumerate()
         .skip(1)
-        .map(|(index, session_id)| SessionGroupLayout::Pane {
+        .map(|(index, session_id)| PaneTree::Pane {
             pane: pane_with(&pane_id(index), std::slice::from_ref(session_id)),
         })
         .collect();
@@ -828,7 +850,7 @@ fn lead_and_workers_layout(
         )
     };
     if !tabbed.is_empty()
-        && let SessionGroupLayout::Pane { pane } = &mut worker_column
+        && let PaneTree::Pane { pane } = &mut worker_column
     {
         pane.session_ids.extend(tabbed.iter().cloned());
     } else if !tabbed.is_empty()
@@ -874,13 +896,11 @@ pub struct SessionGroupUiState {
     /// Members in group order; also the order sessions appear in the panes.
     #[serde(default)]
     pub member_session_ids: Vec<String>,
-    #[serde(default)]
-    pub layout: SessionGroupLayout,
-    #[serde(default)]
-    pub focused_pane_id: String,
-    /// Pane shown alone, covering the rest of the workspace.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub maximized_pane_id: Option<String>,
+    /// The group's split workspace. Flattened, so the persisted document keeps
+    /// the `layout` / `focusedPaneId` / `maximizedPaneId` keys it always had,
+    /// in the same place.
+    #[serde(flatten)]
+    pub pane_layout: PaneLayout,
     /// Group-level auto continue. `None` inherits the project preference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_continue: Option<bool>,
@@ -907,9 +927,7 @@ impl SessionGroupUiState {
             project_id: project_id.into(),
             workspace_id: workspace_id.into(),
             member_session_ids,
-            layout: SessionGroupLayout::default(),
-            focused_pane_id: SESSION_GROUP_MAIN_PANE_ID.to_string(),
-            maximized_pane_id: None,
+            pane_layout: PaneLayout::default(),
             auto_continue: None,
             pinned: false,
             automatic_layout: None,
@@ -948,8 +966,8 @@ impl SessionGroupUiState {
         if member_session_ids.is_empty() {
             return None;
         }
-        let mut layout = self.layout.clone();
-        layout.for_each_pane_mut(&mut |pane| {
+        let mut pane_layout = self.pane_layout.clone();
+        pane_layout.tree.for_each_pane_mut(&mut |pane| {
             pane.session_ids = pane
                 .session_ids
                 .iter()
@@ -965,9 +983,7 @@ impl SessionGroupUiState {
             project_id: target_project_id.into(),
             workspace_id: target_workspace_id.into(),
             member_session_ids,
-            layout,
-            focused_pane_id: self.focused_pane_id.clone(),
-            maximized_pane_id: self.maximized_pane_id.clone(),
+            pane_layout,
             auto_continue: self.auto_continue,
             pinned: self.pinned,
             automatic_layout: self.automatic_layout.clone(),
@@ -998,29 +1014,7 @@ impl SessionGroupUiState {
         normalized_members.truncate(SESSION_GROUP_MEMBER_LIMIT);
         self.member_session_ids = normalized_members;
 
-        let members = self.member_session_ids.clone();
-        let preferred_first = if self.focused_pane_id.is_empty() {
-            SESSION_GROUP_MAIN_PANE_ID.to_string()
-        } else {
-            self.focused_pane_id.clone()
-        };
-        self.layout.reconcile_members(&members, &preferred_first);
-        self.layout.normalize_sizes();
-
-        let pane_ids = self.layout.pane_ids();
-        if !pane_ids.iter().any(|id| id == &self.focused_pane_id) {
-            self.focused_pane_id = pane_ids
-                .first()
-                .cloned()
-                .unwrap_or_else(|| SESSION_GROUP_MAIN_PANE_ID.to_string());
-        }
-        if self
-            .maximized_pane_id
-            .as_ref()
-            .is_some_and(|pane_id| !pane_ids.iter().any(|id| id == pane_id))
-        {
-            self.maximized_pane_id = None;
-        }
+        self.pane_layout.reconcile_members(&self.member_session_ids);
     }
 
     /// Reports the arrangement the group currently has, without changing it.
@@ -1029,14 +1023,14 @@ impl SessionGroupUiState {
     /// screen, and the user's own arrangement is left exactly as it was.
     pub fn observed_layout(&self) -> AppliedGroupLayout {
         let visible = self.live_session_ids();
-        let preset = if self.maximized_pane_id.is_some() {
+        let preset = if self.pane_layout.maximized_pane_id.is_some() {
             SessionGroupLayoutPreset::Single
         } else if let Some(applied) = self.applied_automatic_layout.as_ref() {
             applied.preset
         } else {
-            match &self.layout {
-                SessionGroupLayout::Pane { .. } => SessionGroupLayoutPreset::Tabs,
-                SessionGroupLayout::Split { direction, .. } => match direction {
+            match &self.pane_layout.tree {
+                PaneTree::Pane { .. } => SessionGroupLayoutPreset::Tabs,
+                PaneTree::Split { direction, .. } => match direction {
                     SplitDirection::Horizontal => SessionGroupLayoutPreset::Columns,
                     SplitDirection::Vertical => SessionGroupLayoutPreset::Grid,
                 },
@@ -1116,7 +1110,7 @@ impl SessionGroupUiState {
             return false;
         }
         let focused = self.focused_session_id();
-        let before = self.layout.clone();
+        let before = self.pane_layout.tree.clone();
         self.apply_layout_preset(
             effective.preset,
             effective
@@ -1126,13 +1120,13 @@ impl SessionGroupUiState {
             effective.preferred_live_panes,
         );
         if let Some(focused) = focused
-            && let Some(pane_id) = self.layout.pane_containing_session(&focused)
+            && let Some(pane_id) = self.pane_layout.tree.pane_containing_session(&focused)
         {
-            self.layout.focus_session(&pane_id, &focused);
-            self.focused_pane_id = pane_id;
+            self.pane_layout.tree.focus_session(&pane_id, &focused);
+            self.pane_layout.focused_pane_id = pane_id;
         }
         self.applied_automatic_layout = Some(effective);
-        before != self.layout
+        before != self.pane_layout.tree
     }
 
     /// Manual pane edits take over from the automatic presentation request.
@@ -1168,14 +1162,10 @@ impl SessionGroupUiState {
         }
 
         let (layout, _, _) = match (preset, ordered.len()) {
-            (_, 0) => (SessionGroupLayout::default(), Vec::new(), Vec::new()),
+            (_, 0) => (PaneTree::default(), Vec::new(), Vec::new()),
             (SessionGroupLayoutPreset::Single | SessionGroupLayoutPreset::Tabs, _) => {
                 let pane = pane_with(SESSION_GROUP_MAIN_PANE_ID, &ordered);
-                (
-                    SessionGroupLayout::Pane { pane },
-                    ordered.clone(),
-                    Vec::new(),
-                )
+                (PaneTree::Pane { pane }, ordered.clone(), Vec::new())
             }
             (SessionGroupLayoutPreset::Columns, count) => {
                 columns_layout(&ordered, count.min(live_budget))
@@ -1188,10 +1178,10 @@ impl SessionGroupUiState {
             }
         };
 
-        self.layout = layout;
-        self.maximized_pane_id = None;
-        let pane_ids = self.layout.pane_ids();
-        self.focused_pane_id = pane_ids
+        self.pane_layout.tree = layout;
+        self.pane_layout.maximized_pane_id = None;
+        let pane_ids = self.pane_layout.tree.pane_ids();
+        self.pane_layout.focused_pane_id = pane_ids
             .first()
             .cloned()
             .unwrap_or_else(|| SESSION_GROUP_MAIN_PANE_ID.to_string());
@@ -1267,6 +1257,81 @@ impl SessionGroupUiState {
         move_strings_relative(&mut self.member_session_ids, moving_ids, target_id, after)
     }
 
+    /// Sessions every pane the workspace paints is showing. See
+    /// [`PaneLayout::painted_session_ids`].
+    pub fn painted_session_ids(&self) -> Vec<String> {
+        self.pane_layout.painted_session_ids()
+    }
+
+    /// Sessions an automatic presentation reports as live. See
+    /// [`PaneLayout::live_session_ids`].
+    pub fn live_session_ids(&self) -> Vec<String> {
+        self.pane_layout.live_session_ids()
+    }
+
+    /// The session the group workspace treats as focused.
+    pub fn focused_session_id(&self) -> Option<String> {
+        self.pane_layout.focused_session_id()
+    }
+
+    pub fn focus_pane(&mut self, pane_id: &str) -> bool {
+        self.pane_layout.focus_pane(pane_id)
+    }
+
+    pub fn toggle_maximized_pane(&mut self, pane_id: &str) -> bool {
+        self.pane_layout.toggle_maximized_pane(pane_id)
+    }
+
+    /// Collapses the workspace back to one pane holding every member.
+    pub fn merge_panes(&mut self) -> bool {
+        self.pane_layout.merge_panes(&self.member_session_ids)
+    }
+}
+
+/// A split workspace of sessions: the pane tree plus which pane holds the
+/// keyboard and which one, if any, is shown alone.
+///
+/// A session group owns one (flattened into its persisted document), but the
+/// layout itself knows nothing about groups: it has no member list, no name and
+/// no worktree. That is what lets the same split host sessions that were never
+/// grouped. The pane operations live on [`PaneTree`]; this type adds the focus
+/// and maximize state and the session sets the renderer derives from them.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaneLayout {
+    /// Persisted as `layout`: the key the group document always used.
+    #[serde(default, rename = "layout")]
+    pub tree: PaneTree,
+    #[serde(default)]
+    pub focused_pane_id: String,
+    /// Pane shown alone, covering the rest of the workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximized_pane_id: Option<String>,
+}
+
+impl Default for PaneLayout {
+    fn default() -> Self {
+        Self {
+            tree: PaneTree::default(),
+            focused_pane_id: SESSION_GROUP_MAIN_PANE_ID.to_string(),
+            maximized_pane_id: None,
+        }
+    }
+}
+
+impl PaneLayout {
+    /// One pane holding `session_ids`, the first on top and focused.
+    pub fn single_pane(pane_id: impl Into<String>, session_ids: &[String]) -> Self {
+        let pane_id = pane_id.into();
+        Self {
+            tree: PaneTree::Pane {
+                pane: pane_with(&pane_id, session_ids),
+            },
+            focused_pane_id: pane_id,
+            maximized_pane_id: None,
+        }
+    }
+
     /// Sessions every pane the workspace paints is showing: the active tab of
     /// each painted pane, in pane order.
     ///
@@ -1283,7 +1348,7 @@ impl SessionGroupUiState {
     /// open, not what the user already split by hand.
     pub fn painted_session_ids(&self) -> Vec<String> {
         let mut sessions = Vec::new();
-        for pane_id in self.layout.pane_ids() {
+        for pane_id in self.tree.pane_ids() {
             if self
                 .maximized_pane_id
                 .as_deref()
@@ -1292,7 +1357,7 @@ impl SessionGroupUiState {
                 continue;
             }
             let Some(active) = self
-                .layout
+                .tree
                 .find_pane(&pane_id)
                 .and_then(|pane| pane.active_session_id.clone())
             else {
@@ -1314,7 +1379,7 @@ impl SessionGroupUiState {
     /// deliberately not what decides a hand-split pane's content — that is
     /// [`Self::painted_session_ids`], which cannot change when focus moves.
     pub fn live_session_ids(&self) -> Vec<String> {
-        let pane_ids = self.layout.pane_ids();
+        let pane_ids = self.tree.pane_ids();
         let mut ordered = Vec::with_capacity(pane_ids.len());
         if pane_ids.iter().any(|id| id == &self.focused_pane_id) {
             ordered.push(self.focused_pane_id.clone());
@@ -1331,7 +1396,7 @@ impl SessionGroupUiState {
         }
         let mut sessions = Vec::new();
         for pane_id in ordered.into_iter().take(SESSION_GROUP_LIVE_PANE_LIMIT) {
-            let Some(pane) = self.layout.find_pane(&pane_id) else {
+            let Some(pane) = self.tree.find_pane(&pane_id) else {
                 continue;
             };
             let Some(active) = pane.active_session_id.clone() else {
@@ -1344,15 +1409,16 @@ impl SessionGroupUiState {
         sessions
     }
 
-    /// The session the group workspace treats as focused.
+    /// The session the workspace treats as focused: the active tab of the
+    /// focused pane.
     pub fn focused_session_id(&self) -> Option<String> {
-        self.layout
+        self.tree
             .find_pane(&self.focused_pane_id)
             .and_then(|pane| pane.active_session_id.clone())
     }
 
     pub fn focus_pane(&mut self, pane_id: &str) -> bool {
-        if self.focused_pane_id == pane_id || !self.layout.contains_pane(pane_id) {
+        if self.focused_pane_id == pane_id || !self.tree.contains_pane(pane_id) {
             return false;
         }
         self.focused_pane_id = pane_id.to_string();
@@ -1360,7 +1426,7 @@ impl SessionGroupUiState {
     }
 
     pub fn toggle_maximized_pane(&mut self, pane_id: &str) -> bool {
-        if !self.layout.contains_pane(pane_id) {
+        if !self.tree.contains_pane(pane_id) {
             return false;
         }
         if self.maximized_pane_id.as_deref() == Some(pane_id) {
@@ -1372,21 +1438,89 @@ impl SessionGroupUiState {
         true
     }
 
-    /// Collapses the workspace back to one pane holding every member.
-    pub fn merge_panes(&mut self) -> bool {
-        if self.layout.pane_count() <= 1 && self.maximized_pane_id.is_none() {
+    /// Collapses the workspace back to one pane holding `session_ids`.
+    ///
+    /// A group passes its member list; a layout without one passes the
+    /// sessions it currently shows ([`PaneTree::ordered_session_ids`]).
+    pub fn merge_panes(&mut self, session_ids: &[String]) -> bool {
+        if self.tree.pane_count() <= 1 && self.maximized_pane_id.is_none() {
             return false;
         }
-        let members = self.member_session_ids.clone();
         let pane_id = self
-            .layout
+            .tree
             .first_pane_id()
             .unwrap_or_else(|| SESSION_GROUP_MAIN_PANE_ID.to_string());
-        self.layout
-            .collapse_to_single_pane(pane_id.clone(), &members);
+        self.tree
+            .collapse_to_single_pane(pane_id.clone(), session_ids);
         self.focused_pane_id = pane_id;
         self.maximized_pane_id = None;
         true
+    }
+
+    /// Rebuilds the tree around a group's member list: every member in exactly
+    /// one pane, panes that lost every session dropped, and the focus and
+    /// maximize state repaired.
+    fn reconcile_members(&mut self, members: &[String]) {
+        let preferred_first = self.preferred_first_pane_id();
+        self.tree.reconcile_members(members, &preferred_first);
+        self.tree.normalize_sizes();
+        self.repair_focus();
+    }
+
+    /// Normalizes a layout that has no member list.
+    ///
+    /// Sessions outside `known` (deleted, archived, or never loaded) are
+    /// dropped, and a session listed in more than one pane keeps only its first
+    /// place. Unlike a group, nothing is *added*: the layout shows exactly the
+    /// sessions it was given. A pane that was already empty is one the reader
+    /// opened on purpose and survives at any depth; a pane that only became
+    /// empty here is pruned, and its split collapses. The tree always keeps at
+    /// least one pane.
+    pub fn normalize_free(&mut self, known: &BTreeSet<String>) {
+        let preferred_first = self.preferred_first_pane_id();
+        let already_empty = self.tree.empty_pane_ids();
+        let mut placed = BTreeSet::new();
+        self.tree.for_each_pane_mut(&mut |pane| {
+            pane.session_ids.retain(|session_id| {
+                known.contains(session_id) && placed.insert(session_id.clone())
+            });
+            pane.session_ids.truncate(SESSION_GROUP_MEMBER_LIMIT);
+            pane.repair_active_session();
+        });
+        self.tree
+            .prune_empty_panes_preserving_nested(&already_empty);
+        if !self.tree.has_any_pane() {
+            self.tree = PaneTree::pane(&preferred_first);
+        }
+        self.tree.normalize_sizes();
+        self.repair_focus();
+    }
+
+    fn preferred_first_pane_id(&self) -> String {
+        if self.focused_pane_id.is_empty() {
+            SESSION_GROUP_MAIN_PANE_ID.to_string()
+        } else {
+            self.focused_pane_id.clone()
+        }
+    }
+
+    /// Points focus at a pane the tree still has and drops a maximized pane
+    /// the tree lost.
+    fn repair_focus(&mut self) {
+        let pane_ids = self.tree.pane_ids();
+        if !pane_ids.iter().any(|id| id == &self.focused_pane_id) {
+            self.focused_pane_id = pane_ids
+                .first()
+                .cloned()
+                .unwrap_or_else(|| SESSION_GROUP_MAIN_PANE_ID.to_string());
+        }
+        if self
+            .maximized_pane_id
+            .as_ref()
+            .is_some_and(|pane_id| !pane_ids.iter().any(|id| id == pane_id))
+        {
+            self.maximized_pane_id = None;
+        }
     }
 }
 
@@ -1456,6 +1590,12 @@ pub fn ordered_groups<'a>(
     entries
 }
 
+/// A group as `desktop-ui-state.json` stored it before the split workspace
+/// became a [`PaneLayout`]: a split, a maximized pane and every optional key.
+/// Loading and saving it must reproduce these exact bytes.
+#[cfg(test)]
+pub(crate) const SESSION_GROUP_DOCUMENT_FIXTURE: &str = r#"{"name":"Squad","projectId":"project-a","workspaceId":"workspace-a","memberSessionIds":["a","b","c"],"layout":{"kind":"split","id":"split-1","direction":"horizontal","children":[{"kind":"pane","pane":{"id":"session-group-pane-main","sessionIds":["a","b"],"activeSessionId":"a"}},{"kind":"pane","pane":{"id":"pane-2","sessionIds":["c"],"activeSessionId":"c"}}],"sizes":[500,500]},"focusedPaneId":"pane-2","maximizedPaneId":"pane-2","autoContinue":true,"pinned":true,"automaticLayout":{"preset":"lead_and_workers","leadSessionRef":null,"preferredLivePanes":4}}"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1469,9 +1609,15 @@ mod tests {
         let group =
             SessionGroupUiState::new("会话组 1", "project", "workspace", members(&["a", "b"]));
         assert_eq!(group.member_count(), 2);
-        assert_eq!(group.layout.pane_count(), 1);
-        assert_eq!(group.focused_pane_id, SESSION_GROUP_MAIN_PANE_ID);
-        assert_eq!(group.layout.ordered_session_ids(), members(&["a", "b"]));
+        assert_eq!(group.pane_layout.tree.pane_count(), 1);
+        assert_eq!(
+            group.pane_layout.focused_pane_id,
+            SESSION_GROUP_MAIN_PANE_ID
+        );
+        assert_eq!(
+            group.pane_layout.tree.ordered_session_ids(),
+            members(&["a", "b"])
+        );
         assert_eq!(group.focused_session_id().as_deref(), Some("a"));
     }
 
@@ -1479,7 +1625,7 @@ mod tests {
     fn an_empty_group_still_describes_one_pane() {
         let group = SessionGroupUiState::new("会话组 1", "project", "workspace", Vec::new());
         assert!(group.is_empty());
-        assert_eq!(group.layout.pane_count(), 1);
+        assert_eq!(group.pane_layout.tree.pane_count(), 1);
         assert_eq!(group.focused_session_id(), None);
     }
 
@@ -1490,11 +1636,14 @@ mod tests {
         assert!(group.add_members(&members(&["b", "c"])));
         assert!(!group.add_members(&members(&["b"])));
         assert_eq!(group.member_count(), 3);
-        assert_eq!(group.layout.pane_count(), 1);
+        assert_eq!(group.pane_layout.tree.pane_count(), 1);
 
         assert!(group.remove_members(&members(&["a"])));
         assert_eq!(group.member_count(), 2);
-        assert_eq!(group.layout.ordered_session_ids(), members(&["b", "c"]));
+        assert_eq!(
+            group.pane_layout.tree.ordered_session_ids(),
+            members(&["b", "c"])
+        );
         assert_eq!(group.focused_session_id().as_deref(), Some("b"));
     }
 
@@ -1504,7 +1653,7 @@ mod tests {
             SessionGroupUiState::new("会话组 1", "project", "workspace", members(&["a", "b"]));
         assert!(group.remove_members(&members(&["a", "b"])));
         assert!(group.is_empty());
-        assert_eq!(group.layout.pane_count(), 1);
+        assert_eq!(group.pane_layout.tree.pane_count(), 1);
         assert_eq!(group.focused_session_id(), None);
         assert!(group.live_session_ids().is_empty());
     }
@@ -1514,7 +1663,8 @@ mod tests {
         let mut group =
             SessionGroupUiState::new("会话组 1", "project", "workspace", members(&["a", "b"]));
         let new_pane = group
-            .layout
+            .pane_layout
+            .tree
             .split_with_session(
                 SESSION_GROUP_MAIN_PANE_ID,
                 "b",
@@ -1525,17 +1675,25 @@ mod tests {
             )
             .expect("split should succeed");
         assert_eq!(new_pane, "pane-2");
-        assert_eq!(group.layout.pane_count(), 2);
+        assert_eq!(group.pane_layout.tree.pane_count(), 2);
         assert_eq!(
-            group.layout.pane_containing_session("a").as_deref(),
+            group
+                .pane_layout
+                .tree
+                .pane_containing_session("a")
+                .as_deref(),
             Some(SESSION_GROUP_MAIN_PANE_ID)
         );
         assert_eq!(
-            group.layout.pane_containing_session("b").as_deref(),
+            group
+                .pane_layout
+                .tree
+                .pane_containing_session("b")
+                .as_deref(),
             Some("pane-2")
         );
         // Both members are still present exactly once.
-        let mut ordered = group.layout.ordered_session_ids();
+        let mut ordered = group.pane_layout.tree.ordered_session_ids();
         ordered.sort();
         assert_eq!(ordered, members(&["a", "b"]));
     }
@@ -1545,7 +1703,8 @@ mod tests {
         let mut group =
             SessionGroupUiState::new("会话组 1", "project", "workspace", members(&["a"]));
         let opened = group
-            .layout
+            .pane_layout
+            .tree
             .split_with_session(
                 SESSION_GROUP_MAIN_PANE_ID,
                 "a",
@@ -1559,19 +1718,24 @@ mod tests {
         // the reader can fill it with another session.
         assert_eq!(opened, "pane-2");
         assert_eq!(
-            group.layout.pane_containing_session("a").as_deref(),
+            group
+                .pane_layout
+                .tree
+                .pane_containing_session("a")
+                .as_deref(),
             Some("pane-2")
         );
-        assert_eq!(group.layout.pane_count(), 2);
+        assert_eq!(group.pane_layout.tree.pane_count(), 2);
         assert!(
             group
-                .layout
+                .pane_layout
+                .tree
                 .find_pane(SESSION_GROUP_MAIN_PANE_ID)
                 .is_some_and(|pane| pane.is_empty())
         );
         // And the empty pane survives the next membership change.
         assert!(group.add_members(&members(&["b"])));
-        assert_eq!(group.layout.pane_count(), 2);
+        assert_eq!(group.pane_layout.tree.pane_count(), 2);
     }
 
     #[test]
@@ -1583,14 +1747,20 @@ mod tests {
             members(&["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]),
         );
         for index in 0..(SESSION_GROUP_PANE_LIMIT - 1) {
-            let pane_id = group.layout.first_pane_id().expect("a pane should remain");
+            let pane_id = group
+                .pane_layout
+                .tree
+                .first_pane_id()
+                .expect("a pane should remain");
             let moved = group
-                .layout
+                .pane_layout
+                .tree
                 .find_pane(&pane_id)
                 .and_then(|pane| pane.session_ids.last().cloned())
                 .expect("a session should remain");
             if group
-                .layout
+                .pane_layout
+                .tree
                 .split_with_session(
                     &pane_id,
                     &moved,
@@ -1604,10 +1774,14 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(group.layout.pane_count(), SESSION_GROUP_PANE_LIMIT);
+        assert_eq!(
+            group.pane_layout.tree.pane_count(),
+            SESSION_GROUP_PANE_LIMIT
+        );
         assert!(
             group
-                .layout
+                .pane_layout
+                .tree
                 .split_with_session(
                     SESSION_GROUP_MAIN_PANE_ID,
                     "a",
@@ -1631,7 +1805,8 @@ mod tests {
             members(&["a", "b", "c", "d"]),
         );
         group
-            .layout
+            .pane_layout
+            .tree
             .split_with_session(
                 SESSION_GROUP_MAIN_PANE_ID,
                 "b",
@@ -1644,7 +1819,8 @@ mod tests {
         // The pane that kept the other sessions splits again, so the workspace
         // reaches three panes without ever merging anything back.
         group
-            .layout
+            .pane_layout
+            .tree
             .split_with_session(
                 SESSION_GROUP_MAIN_PANE_ID,
                 "c",
@@ -1657,7 +1833,8 @@ mod tests {
         // A pane holding one tab has nothing to leave behind, so it opens an
         // empty pane instead; that is the path a one-tab pane grows by.
         group
-            .layout
+            .pane_layout
+            .tree
             .split_open_pane(
                 "pane-2",
                 SplitDirection::Vertical,
@@ -1666,11 +1843,15 @@ mod tests {
                 SessionGroupSplitPosition::After,
             )
             .expect("third split");
-        assert_eq!(group.layout.pane_count(), 4);
-        assert_eq!(group.layout.ordered_session_ids().len(), 4);
+        assert_eq!(group.pane_layout.tree.pane_count(), 4);
+        assert_eq!(group.pane_layout.tree.ordered_session_ids().len(), 4);
         for session_id in ["a", "b", "c", "d"] {
             assert!(
-                group.layout.pane_containing_session(session_id).is_some(),
+                group
+                    .pane_layout
+                    .tree
+                    .pane_containing_session(session_id)
+                    .is_some(),
                 "{session_id} should still live in exactly one pane"
             );
         }
@@ -1688,7 +1869,8 @@ mod tests {
             members(&["a", "b", "c"]),
         );
         group
-            .layout
+            .pane_layout
+            .tree
             .split_with_session(
                 SESSION_GROUP_MAIN_PANE_ID,
                 "c",
@@ -1700,7 +1882,8 @@ mod tests {
             .expect("first split");
         // "a" lives in the main pane; splitting pane-2 with it must still work.
         let opened = group
-            .layout
+            .pane_layout
+            .tree
             .split_with_session(
                 "pane-2",
                 "a",
@@ -1712,11 +1895,15 @@ mod tests {
             .expect("cross-pane split");
         assert_eq!(opened, "pane-3");
         assert_eq!(
-            group.layout.pane_containing_session("a").as_deref(),
+            group
+                .pane_layout
+                .tree
+                .pane_containing_session("a")
+                .as_deref(),
             Some("pane-3")
         );
-        assert_eq!(group.layout.pane_count(), 3);
-        assert_eq!(group.layout.ordered_session_ids().len(), 3);
+        assert_eq!(group.pane_layout.tree.pane_count(), 3);
+        assert_eq!(group.pane_layout.tree.ordered_session_ids().len(), 3);
     }
 
     /// A pane opened on purpose starts empty and has to survive normalization,
@@ -1726,7 +1913,8 @@ mod tests {
         let mut group =
             SessionGroupUiState::new("会话组 1", "project", "workspace", members(&["a"]));
         let opened = group
-            .layout
+            .pane_layout
+            .tree
             .split_open_pane(
                 SESSION_GROUP_MAIN_PANE_ID,
                 SplitDirection::Horizontal,
@@ -1736,31 +1924,37 @@ mod tests {
             )
             .expect("opening a pane should succeed");
         assert_eq!(opened, "pane-2");
-        assert_eq!(group.layout.pane_count(), 2);
+        assert_eq!(group.pane_layout.tree.pane_count(), 2);
         assert!(
             group
-                .layout
+                .pane_layout
+                .tree
                 .find_pane("pane-2")
                 .is_some_and(|pane| pane.is_empty())
         );
 
         // Any later membership change normalizes the group; the empty pane stays.
         assert!(group.add_members(&members(&["b"])));
-        assert_eq!(group.layout.pane_count(), 2);
+        assert_eq!(group.pane_layout.tree.pane_count(), 2);
         assert!(
             group
-                .layout
+                .pane_layout
+                .tree
                 .find_pane("pane-2")
                 .is_some_and(|pane| pane.is_empty())
         );
 
         // Filling it makes it an ordinary pane holding that session.
-        assert!(group.layout.move_session_to_pane("b", "pane-2"));
+        assert!(group.pane_layout.tree.move_session_to_pane("b", "pane-2"));
         assert_eq!(
-            group.layout.pane_containing_session("b").as_deref(),
+            group
+                .pane_layout
+                .tree
+                .pane_containing_session("b")
+                .as_deref(),
             Some("pane-2")
         );
-        assert_eq!(group.layout.pane_count(), 2);
+        assert_eq!(group.pane_layout.tree.pane_count(), 2);
     }
 
     #[test]
@@ -1772,7 +1966,8 @@ mod tests {
             members(&["a", "b", "c"]),
         );
         group
-            .layout
+            .pane_layout
+            .tree
             .split_with_session(
                 SESSION_GROUP_MAIN_PANE_ID,
                 "c",
@@ -1782,16 +1977,17 @@ mod tests {
                 SessionGroupSplitPosition::After,
             )
             .expect("split should succeed");
-        assert_eq!(group.layout.pane_count(), 2);
+        assert_eq!(group.pane_layout.tree.pane_count(), 2);
 
         assert!(
             group
-                .layout
+                .pane_layout
+                .tree
                 .move_session_to_pane("c", SESSION_GROUP_MAIN_PANE_ID)
         );
-        assert_eq!(group.layout.pane_count(), 1);
+        assert_eq!(group.pane_layout.tree.pane_count(), 1);
         assert_eq!(
-            group.layout.ordered_session_ids(),
+            group.pane_layout.tree.ordered_session_ids(),
             members(&["a", "b", "c"])
         );
     }
@@ -1801,7 +1997,8 @@ mod tests {
         let mut group =
             SessionGroupUiState::new("会话组 1", "project", "workspace", members(&["a", "b"]));
         group
-            .layout
+            .pane_layout
+            .tree
             .split_with_session(
                 SESSION_GROUP_MAIN_PANE_ID,
                 "b",
@@ -1812,8 +2009,11 @@ mod tests {
             )
             .expect("split should succeed");
         group.remove_members(&members(&["b"]));
-        assert_eq!(group.layout.pane_count(), 1);
-        assert_eq!(group.layout.ordered_session_ids(), members(&["a"]));
+        assert_eq!(group.pane_layout.tree.pane_count(), 1);
+        assert_eq!(
+            group.pane_layout.tree.ordered_session_ids(),
+            members(&["a"])
+        );
     }
 
     #[test]
@@ -1825,9 +2025,10 @@ mod tests {
             members(&["a", "b", "c", "d", "e", "f", "g", "h"]),
         );
         for (index, session) in ["b", "c", "d", "e", "f", "g", "h"].iter().enumerate() {
-            let pane_id = group.layout.first_pane_id().expect("a pane");
+            let pane_id = group.pane_layout.tree.first_pane_id().expect("a pane");
             if group
-                .layout
+                .pane_layout
+                .tree
                 .split_with_session(
                     &pane_id,
                     session,
@@ -1841,7 +2042,7 @@ mod tests {
                 break;
             }
         }
-        assert!(group.layout.pane_count() > SESSION_GROUP_LIVE_PANE_LIMIT);
+        assert!(group.pane_layout.tree.pane_count() > SESSION_GROUP_LIVE_PANE_LIMIT);
         let live = group.live_session_ids();
         assert_eq!(live.len(), SESSION_GROUP_LIVE_PANE_LIMIT);
         assert_eq!(live.first().map(String::as_str), Some("a"));
@@ -1864,9 +2065,10 @@ mod tests {
             members(&["a", "b", "c", "d", "e", "f", "g", "h"]),
         );
         for (index, session) in ["b", "c", "d", "e", "f", "g", "h"].iter().enumerate() {
-            let pane_id = group.layout.first_pane_id().expect("a pane");
+            let pane_id = group.pane_layout.tree.first_pane_id().expect("a pane");
             if group
-                .layout
+                .pane_layout
+                .tree
                 .split_with_session(
                     &pane_id,
                     session,
@@ -1880,7 +2082,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(group.layout.pane_count(), group.member_count());
+        assert_eq!(group.pane_layout.tree.pane_count(), group.member_count());
         let painted = |group: &SessionGroupUiState| {
             group
                 .painted_session_ids()
@@ -1906,7 +2108,8 @@ mod tests {
         let mut group =
             SessionGroupUiState::new("会话组 1", "project", "workspace", members(&["a", "b"]));
         group
-            .layout
+            .pane_layout
+            .tree
             .split_with_session(
                 SESSION_GROUP_MAIN_PANE_ID,
                 "b",
@@ -1917,11 +2120,14 @@ mod tests {
             )
             .expect("split should succeed");
         assert!(group.toggle_maximized_pane("pane-2"));
-        assert_eq!(group.maximized_pane_id.as_deref(), Some("pane-2"));
-        assert_eq!(group.focused_pane_id, "pane-2");
+        assert_eq!(
+            group.pane_layout.maximized_pane_id.as_deref(),
+            Some("pane-2")
+        );
+        assert_eq!(group.pane_layout.focused_pane_id, "pane-2");
         assert_eq!(group.live_session_ids(), members(&["b"]));
         assert!(group.toggle_maximized_pane("pane-2"));
-        assert_eq!(group.maximized_pane_id, None);
+        assert_eq!(group.pane_layout.maximized_pane_id, None);
     }
 
     #[test]
@@ -1933,7 +2139,8 @@ mod tests {
             members(&["a", "b", "c"]),
         );
         group
-            .layout
+            .pane_layout
+            .tree
             .split_with_session(
                 SESSION_GROUP_MAIN_PANE_ID,
                 "c",
@@ -1944,9 +2151,9 @@ mod tests {
             )
             .expect("split should succeed");
         assert!(group.merge_panes());
-        assert_eq!(group.layout.pane_count(), 1);
+        assert_eq!(group.pane_layout.tree.pane_count(), 1);
         assert_eq!(
-            group.layout.ordered_session_ids(),
+            group.pane_layout.tree.ordered_session_ids(),
             members(&["a", "b", "c"])
         );
         assert!(!group.merge_panes());
@@ -1966,19 +2173,27 @@ mod tests {
         let mut group =
             SessionGroupUiState::new("会话组 1", "project", "workspace", members(&["a", "b"]));
         // A hand-edited document that places an unknown session in the pane.
-        group.layout = SessionGroupLayout::Pane {
-            pane: SessionGroupPane {
+        group.pane_layout.tree = PaneTree::Pane {
+            pane: Pane {
                 id: "stale-pane".to_string(),
                 session_ids: members(&["ghost"]),
                 active_session_id: Some("ghost".to_string()),
             },
         };
-        group.focused_pane_id = "missing-pane".to_string();
-        group.maximized_pane_id = Some("missing-pane".to_string());
+        group.pane_layout.focused_pane_id = "missing-pane".to_string();
+        group.pane_layout.maximized_pane_id = Some("missing-pane".to_string());
         group.normalize();
-        assert_eq!(group.layout.ordered_session_ids(), members(&["a", "b"]));
-        assert!(group.layout.contains_pane(&group.focused_pane_id));
-        assert_eq!(group.maximized_pane_id, None);
+        assert_eq!(
+            group.pane_layout.tree.ordered_session_ids(),
+            members(&["a", "b"])
+        );
+        assert!(
+            group
+                .pane_layout
+                .tree
+                .contains_pane(&group.pane_layout.focused_pane_id)
+        );
+        assert_eq!(group.pane_layout.maximized_pane_id, None);
     }
 
     #[test]
@@ -2031,17 +2246,14 @@ mod tests {
 
     #[test]
     fn split_sizes_are_normalized_into_a_usable_share() {
-        let mut layout = SessionGroupLayout::Split {
+        let mut layout = PaneTree::Split {
             id: "split-1".to_string(),
             direction: SplitDirection::Horizontal,
-            children: vec![
-                SessionGroupLayout::pane("pane-1"),
-                SessionGroupLayout::pane("pane-2"),
-            ],
+            children: vec![PaneTree::pane("pane-1"), PaneTree::pane("pane-2")],
             sizes: vec![0, 0],
         };
         layout.normalize_sizes();
-        let SessionGroupLayout::Split { sizes, .. } = &layout else {
+        let PaneTree::Split { sizes, .. } = &layout else {
             panic!("layout should stay a split");
         };
         assert_eq!(sizes.len(), 2);
@@ -2054,18 +2266,18 @@ mod tests {
 
     #[test]
     fn a_lopsided_split_is_clamped_but_still_sums_to_the_scale() {
-        let mut layout = SessionGroupLayout::Split {
+        let mut layout = PaneTree::Split {
             id: "split-1".to_string(),
             direction: SplitDirection::Vertical,
             children: vec![
-                SessionGroupLayout::pane("pane-1"),
-                SessionGroupLayout::pane("pane-2"),
-                SessionGroupLayout::pane("pane-3"),
+                PaneTree::pane("pane-1"),
+                PaneTree::pane("pane-2"),
+                PaneTree::pane("pane-3"),
             ],
             sizes: vec![980, 10, 10],
         };
         layout.normalize_sizes();
-        let SessionGroupLayout::Split { sizes, .. } = &layout else {
+        let PaneTree::Split { sizes, .. } = &layout else {
             panic!("layout should stay a split");
         };
         assert_eq!(
@@ -2083,23 +2295,26 @@ mod tests {
             "workspace",
             members(&["a", "b", "c"]),
         );
-        assert!(
-            group
-                .layout
-                .reorder_pane_session(SESSION_GROUP_MAIN_PANE_ID, "c", "a", false)
-        );
+        assert!(group.pane_layout.tree.reorder_pane_session(
+            SESSION_GROUP_MAIN_PANE_ID,
+            "c",
+            "a",
+            false
+        ));
         assert_eq!(
             group
-                .layout
+                .pane_layout
+                .tree
                 .find_pane(SESSION_GROUP_MAIN_PANE_ID)
                 .map(|pane| pane.session_ids.clone()),
             Some(members(&["c", "a", "b"]))
         );
-        assert!(
-            !group
-                .layout
-                .reorder_pane_session(SESSION_GROUP_MAIN_PANE_ID, "c", "c", false)
-        );
+        assert!(!group.pane_layout.tree.reorder_pane_session(
+            SESSION_GROUP_MAIN_PANE_ID,
+            "c",
+            "c",
+            false
+        ));
     }
 
     fn preset_group(members: &[&str]) -> SessionGroupUiState {
@@ -2116,9 +2331,9 @@ mod tests {
         let mut group = preset_group(&["lead", "worker-a", "worker-b"]);
         let applied =
             group.apply_layout_preset(SessionGroupLayoutPreset::Single, Some("lead"), None);
-        assert_eq!(group.layout.pane_count(), 1);
+        assert_eq!(group.pane_layout.tree.pane_count(), 1);
         assert_eq!(
-            group.layout.ordered_session_ids(),
+            group.pane_layout.tree.ordered_session_ids(),
             vec!["lead", "worker-a", "worker-b"]
         );
         assert_eq!(applied.visible_session_refs.len(), 1);
@@ -2131,14 +2346,16 @@ mod tests {
         let mut group = preset_group(&["worker-a", "lead", "worker-b"]);
         let applied =
             group.apply_layout_preset(SessionGroupLayoutPreset::LeadAndWorkers, Some("lead"), None);
-        assert_eq!(group.layout.pane_count(), 3);
+        assert_eq!(group.pane_layout.tree.pane_count(), 3);
         let lead_pane = group
-            .layout
+            .pane_layout
+            .tree
             .pane_containing_session("lead")
             .expect("the lead keeps a pane of its own");
         assert_eq!(
             group
-                .layout
+                .pane_layout
+                .tree
                 .find_pane(&lead_pane)
                 .map(|pane| pane.session_ids.clone()),
             Some(vec!["lead".to_string()])
@@ -2156,29 +2373,34 @@ mod tests {
         assert_eq!(applied.tabbed_session_refs.len(), 4);
         // Every member is still reachable: overflow lands as tabs, not in a
         // pane list that silently dropped it.
-        let placed = group.layout.ordered_session_ids();
+        let placed = group.pane_layout.tree.ordered_session_ids();
         for member in members {
             assert!(placed.contains(&member.to_string()), "{member} was dropped");
         }
-        assert!(group.layout.pane_count() <= 2);
+        assert!(group.pane_layout.tree.pane_count() <= 2);
     }
 
     #[test]
     fn a_grid_preset_stays_within_the_pane_limit() {
         let mut group = preset_group(&["a", "b", "c", "d", "e", "f", "g", "h"]);
         let applied = group.apply_layout_preset(SessionGroupLayoutPreset::Grid, None, Some(4));
-        assert!(group.layout.pane_count() <= 4);
-        assert_eq!(applied.live_panes, group.layout.pane_count());
+        assert!(group.pane_layout.tree.pane_count() <= 4);
+        assert_eq!(applied.live_panes, group.pane_layout.tree.pane_count());
         assert!(!applied.visible_session_refs.is_empty());
     }
 
     #[test]
     fn applying_a_preset_clears_a_maximized_pane_and_focuses_a_live_one() {
         let mut group = preset_group(&["a", "b", "c"]);
-        group.maximized_pane_id = Some(SESSION_GROUP_MAIN_PANE_ID.to_string());
+        group.pane_layout.maximized_pane_id = Some(SESSION_GROUP_MAIN_PANE_ID.to_string());
         group.apply_layout_preset(SessionGroupLayoutPreset::Columns, Some("a"), None);
-        assert!(group.maximized_pane_id.is_none());
-        assert!(group.layout.contains_pane(&group.focused_pane_id));
+        assert!(group.pane_layout.maximized_pane_id.is_none());
+        assert!(
+            group
+                .pane_layout
+                .tree
+                .contains_pane(&group.pane_layout.focused_pane_id)
+        );
     }
 
     #[test]
@@ -2186,7 +2408,7 @@ mod tests {
         let mut group = preset_group(&[]);
         let applied =
             group.apply_layout_preset(SessionGroupLayoutPreset::LeadAndWorkers, None, None);
-        assert_eq!(group.layout.pane_count(), 1);
+        assert_eq!(group.pane_layout.tree.pane_count(), 1);
         assert!(applied.visible_session_refs.is_empty());
         assert_eq!(applied.live_panes, 0);
     }
@@ -2202,19 +2424,19 @@ mod tests {
     #[test]
     fn observed_layout_counts_only_live_panes_and_keeps_all_other_members_reachable() {
         let mut group = preset_group(&["a", "b", "c", "d", "e", "f", "g", "h"]);
-        group.layout = split(
+        group.pane_layout.tree = split(
             "eight-panes",
             SplitDirection::Horizontal,
             group
                 .member_session_ids
                 .iter()
                 .enumerate()
-                .map(|(index, id)| SessionGroupLayout::Pane {
+                .map(|(index, id)| PaneTree::Pane {
                     pane: pane_with(&pane_id(index), std::slice::from_ref(id)),
                 })
                 .collect(),
         );
-        group.focused_pane_id = pane_id(7);
+        group.pane_layout.focused_pane_id = pane_id(7);
         let observed = group.observed_layout();
         assert_eq!(observed.live_panes, 4);
         assert_eq!(
@@ -2226,7 +2448,7 @@ mod tests {
             ["h", "a", "b", "c"]
         );
         assert_eq!(observed.tabbed_session_refs.len(), 4);
-        group.maximized_pane_id = Some(pane_id(7));
+        group.pane_layout.maximized_pane_id = Some(pane_id(7));
         let observed = group.observed_layout();
         assert_eq!(observed.live_panes, 1);
         assert_eq!(observed.visible_session_refs[0].id, "h");
@@ -2240,14 +2462,19 @@ mod tests {
             group.set_automatic_layout(automatic_intent(), 80.0).preset,
             SessionGroupLayoutPreset::Columns
         );
-        assert_eq!(group.layout.pane_count(), 3);
+        assert_eq!(group.pane_layout.tree.pane_count(), 3);
         assert!(group.adapt_layout_to_width(44.0));
         assert_eq!(
             group.observed_layout().preset,
             SessionGroupLayoutPreset::Tabs
         );
         assert_eq!(group.live_session_ids(), ["lead"]);
-        assert!(group.layout.focus_session(SESSION_GROUP_MAIN_PANE_ID, "b"));
+        assert!(
+            group
+                .pane_layout
+                .tree
+                .focus_session(SESSION_GROUP_MAIN_PANE_ID, "b")
+        );
         assert!(!group.adapt_layout_to_width(45.0));
         assert_eq!(group.live_session_ids(), ["b"]);
         assert!(group.adapt_layout_to_width(80.0));
@@ -2266,7 +2493,10 @@ mod tests {
     fn automatic_layout_restores_the_selected_tab_and_manual_layout_stays_owned_by_the_user() {
         let mut group = preset_group(&["lead", "a", "b", "c"]);
         group.set_automatic_layout(automatic_intent(), 40.0);
-        group.layout.focus_session(SESSION_GROUP_MAIN_PANE_ID, "c");
+        group
+            .pane_layout
+            .tree
+            .focus_session(SESSION_GROUP_MAIN_PANE_ID, "c");
         let mut restored: SessionGroupUiState =
             serde_json::from_str(&serde_json::to_string(&group).unwrap()).unwrap();
         restored.normalize();
@@ -2274,9 +2504,9 @@ mod tests {
         assert!(!restored.adapt_layout_to_width(41.0));
         assert_eq!(restored.live_session_ids(), ["c"]);
         restored.disable_automatic_layout();
-        let manual = restored.layout.clone();
+        let manual = restored.pane_layout.tree.clone();
         assert!(!restored.adapt_layout_to_width(100.0));
-        assert_eq!(restored.layout, manual);
+        assert_eq!(restored.pane_layout.tree, manual);
     }
 
     #[test]
@@ -2328,6 +2558,238 @@ mod tests {
                 status.waiting
             ),
             (1, 1, 1, 1, 1, 1, 1)
+        );
+    }
+
+    // -- PaneLayout ---------------------------------------------------------
+
+    #[test]
+    fn a_group_document_round_trips_byte_for_byte() {
+        let group: SessionGroupUiState =
+            serde_json::from_str(SESSION_GROUP_DOCUMENT_FIXTURE).unwrap();
+        assert_eq!(group.pane_layout.focused_pane_id, "pane-2");
+        assert_eq!(
+            group.pane_layout.maximized_pane_id.as_deref(),
+            Some("pane-2")
+        );
+        assert_eq!(group.pane_layout.tree.pane_count(), 2);
+        assert_eq!(
+            serde_json::to_string(&group).unwrap(),
+            SESSION_GROUP_DOCUMENT_FIXTURE
+        );
+        // Normalizing an already-normal group changes nothing either.
+        let mut normalized = group.clone();
+        normalized.normalize();
+        assert_eq!(normalized, group);
+
+        // The keys `skip_serializing_if` omits stay omitted.
+        let plain = SessionGroupUiState::new("Plain", "project-a", "workspace-a", members(&["a"]));
+        assert_eq!(
+            serde_json::to_string(&plain).unwrap(),
+            r#"{"name":"Plain","projectId":"project-a","workspaceId":"workspace-a","memberSessionIds":["a"],"layout":{"kind":"pane","pane":{"id":"session-group-pane-main","sessionIds":["a"],"activeSessionId":"a"}},"focusedPaneId":"session-group-pane-main"}"#
+        );
+    }
+
+    #[test]
+    fn a_group_document_without_layout_keys_takes_the_old_defaults() {
+        let legacy: SessionGroupUiState = serde_json::from_str(
+            r#"{"name":"Legacy","projectId":"p","workspaceId":"w","memberSessionIds":["a","b"]}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.pane_layout.tree, PaneTree::default());
+        assert_eq!(legacy.pane_layout.focused_pane_id, "");
+        assert_eq!(legacy.pane_layout.maximized_pane_id, None);
+        assert_eq!(
+            serde_json::to_string(&legacy).unwrap(),
+            r#"{"name":"Legacy","projectId":"p","workspaceId":"w","memberSessionIds":["a","b"],"layout":{"kind":"pane","pane":{"id":"session-group-pane-main","sessionIds":[],"activeSessionId":null}},"focusedPaneId":""}"#
+        );
+    }
+
+    #[test]
+    fn a_pane_layout_serializes_with_the_group_keys() {
+        let layout = PaneLayout::single_pane("p", &members(&["a"]));
+        assert_eq!(
+            serde_json::to_string(&layout).unwrap(),
+            r#"{"layout":{"kind":"pane","pane":{"id":"p","sessionIds":["a"],"activeSessionId":"a"}},"focusedPaneId":"p"}"#
+        );
+        let back: PaneLayout =
+            serde_json::from_str(&serde_json::to_string(&layout).unwrap()).unwrap();
+        assert_eq!(back, layout);
+    }
+
+    fn known(ids: &[&str]) -> BTreeSet<String> {
+        ids.iter().map(|id| (*id).to_string()).collect()
+    }
+
+    /// Two panes side by side: `a`, `b` in the main pane, `c` in `pane-2`.
+    fn split_layout() -> PaneLayout {
+        let mut layout =
+            PaneLayout::single_pane(SESSION_GROUP_MAIN_PANE_ID, &members(&["a", "b", "c"]));
+        layout
+            .tree
+            .split_with_session(
+                SESSION_GROUP_MAIN_PANE_ID,
+                "c",
+                SplitDirection::Horizontal,
+                "pane-2",
+                "split-1",
+                SessionGroupSplitPosition::After,
+            )
+            .expect("split should succeed");
+        layout
+    }
+
+    #[test]
+    fn a_pane_layout_splits_and_moves_sessions_without_a_group() {
+        let mut layout = split_layout();
+        assert_eq!(layout.tree.pane_count(), 2);
+        assert_eq!(
+            layout.tree.pane_containing_session("c").as_deref(),
+            Some("pane-2")
+        );
+
+        assert!(layout.tree.move_session_to_pane("b", "pane-2"));
+        assert_eq!(
+            layout.tree.pane_containing_session("b").as_deref(),
+            Some("pane-2")
+        );
+        assert_eq!(
+            layout
+                .tree
+                .find_pane("pane-2")
+                .and_then(|pane| pane.active_session_id.as_deref()),
+            Some("b")
+        );
+        // Moving the main pane's last session prunes the pane and collapses
+        // the split; focus follows to a pane that still exists.
+        assert!(layout.tree.move_session_to_pane("a", "pane-2"));
+        assert_eq!(layout.tree.pane_ids(), ["pane-2"]);
+        layout.normalize_free(&known(&["a", "b", "c"]));
+        assert_eq!(layout.focused_pane_id, "pane-2");
+    }
+
+    #[test]
+    fn painted_sessions_follow_the_pane_layout_and_its_maximized_pane() {
+        let mut layout = split_layout();
+        assert_eq!(layout.painted_session_ids(), ["a", "c"]);
+        assert!(layout.focus_pane("pane-2"));
+        assert!(!layout.focus_pane("pane-2"));
+        assert!(!layout.focus_pane("missing"));
+        // Focus does not decide what is painted.
+        assert_eq!(layout.painted_session_ids(), ["a", "c"]);
+        assert_eq!(layout.focused_session_id().as_deref(), Some("c"));
+        assert_eq!(layout.live_session_ids(), ["c", "a"]);
+
+        assert!(layout.toggle_maximized_pane(SESSION_GROUP_MAIN_PANE_ID));
+        assert_eq!(layout.focused_pane_id, SESSION_GROUP_MAIN_PANE_ID);
+        assert_eq!(layout.painted_session_ids(), ["a"]);
+        assert!(layout.toggle_maximized_pane(SESSION_GROUP_MAIN_PANE_ID));
+        assert_eq!(layout.painted_session_ids(), ["a", "c"]);
+        assert!(!layout.toggle_maximized_pane("missing"));
+    }
+
+    #[test]
+    fn merging_a_pane_layout_collapses_to_the_given_sessions() {
+        let mut layout = split_layout();
+        layout.toggle_maximized_pane("pane-2");
+        let showing = layout.tree.ordered_session_ids();
+        assert!(layout.merge_panes(&showing));
+        assert_eq!(layout.tree.pane_ids(), [SESSION_GROUP_MAIN_PANE_ID]);
+        assert_eq!(layout.tree.ordered_session_ids(), members(&["a", "b", "c"]));
+        assert_eq!(layout.focused_pane_id, SESSION_GROUP_MAIN_PANE_ID);
+        assert_eq!(layout.maximized_pane_id, None);
+        assert!(!layout.merge_panes(&showing));
+    }
+
+    #[test]
+    fn normalize_free_drops_unknown_sessions_and_prunes_panes_they_emptied() {
+        let mut layout = split_layout();
+        layout.toggle_maximized_pane("pane-2");
+        // `c` was deleted: its pane is pruned, the split collapses, and the
+        // maximize and focus that pointed at it are repaired.
+        layout.normalize_free(&known(&["a", "b"]));
+        assert_eq!(layout.tree.pane_ids(), [SESSION_GROUP_MAIN_PANE_ID]);
+        assert_eq!(layout.tree.ordered_session_ids(), members(&["a", "b"]));
+        assert_eq!(layout.focused_pane_id, SESSION_GROUP_MAIN_PANE_ID);
+        assert_eq!(layout.maximized_pane_id, None);
+
+        // Nothing is added: a known session the layout never held stays out.
+        layout.normalize_free(&known(&["a", "b", "z"]));
+        assert_eq!(layout.tree.ordered_session_ids(), members(&["a", "b"]));
+
+        // An active tab that vanished hands over to the pane's first tab.
+        layout.normalize_free(&known(&["b"]));
+        assert_eq!(layout.focused_session_id().as_deref(), Some("b"));
+
+        // Losing every session still leaves one (empty) pane.
+        layout.normalize_free(&BTreeSet::new());
+        assert_eq!(layout.tree.pane_count(), 1);
+        assert!(layout.painted_session_ids().is_empty());
+    }
+
+    #[test]
+    fn normalize_free_keeps_a_session_in_one_pane_only() {
+        let mut layout = split_layout();
+        if let Some(pane) = layout.tree.find_pane_mut("pane-2") {
+            pane.session_ids.push("a".to_string());
+        }
+        layout.normalize_free(&known(&["a", "b", "c"]));
+        assert_eq!(layout.tree.ordered_session_ids(), members(&["a", "b", "c"]));
+        assert_eq!(
+            layout.tree.pane_containing_session("a").as_deref(),
+            Some(SESSION_GROUP_MAIN_PANE_ID)
+        );
+    }
+
+    #[test]
+    fn normalize_free_keeps_panes_the_reader_opened_at_any_depth() {
+        let mut layout = split_layout();
+        layout
+            .tree
+            .split_open_pane(
+                "pane-2",
+                SplitDirection::Vertical,
+                "pane-3",
+                "split-2",
+                SessionGroupSplitPosition::After,
+            )
+            .expect("an empty pane should open");
+        layout.focus_pane("pane-3");
+        layout.normalize_free(&known(&["a", "b", "c"]));
+        assert_eq!(
+            layout.tree.pane_ids(),
+            [SESSION_GROUP_MAIN_PANE_ID, "pane-2", "pane-3"]
+        );
+        assert_eq!(layout.focused_pane_id, "pane-3");
+        assert_eq!(layout.focused_session_id(), None);
+
+        // `pane-2` *became* empty, so it goes; the opened `pane-3` stays.
+        layout.normalize_free(&known(&["a", "b"]));
+        assert_eq!(
+            layout.tree.pane_ids(),
+            [SESSION_GROUP_MAIN_PANE_ID, "pane-3"]
+        );
+        assert_eq!(layout.focused_pane_id, "pane-3");
+    }
+
+    #[test]
+    fn group_pane_methods_delegate_to_the_pane_layout() {
+        let mut group =
+            SessionGroupUiState::new("g", "project", "workspace", members(&["a", "b", "c"]));
+        group.pane_layout = split_layout();
+        assert_eq!(
+            group.painted_session_ids(),
+            group.pane_layout.painted_session_ids()
+        );
+        assert!(group.focus_pane("pane-2"));
+        assert_eq!(group.pane_layout.focused_pane_id, "pane-2");
+        assert_eq!(group.focused_session_id().as_deref(), Some("c"));
+        assert!(group.toggle_maximized_pane("pane-2"));
+        assert_eq!(group.live_session_ids(), ["c"]);
+        assert!(group.merge_panes());
+        assert_eq!(
+            group.pane_layout.tree.ordered_session_ids(),
+            group.member_session_ids
         );
     }
 }

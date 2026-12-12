@@ -187,12 +187,12 @@ use vibex_desktop_model::{
     GitSelectionKey, LocaleMode, MAX_EDITOR_AUTOSAVE_DELAY_MS, MIN_EDITOR_AUTOSAVE_DELAY_MS,
     MessageSendKey, NavigationHistory, NetworkProxyMode, NetworkProxyUiState, NewSessionLocation,
     NewSessionProjectTicket, NewSessionSubmissionStage, NewSessionTransport,
-    NewSessionWorkspaceState, PhoneLivePreviewRoute, PhoneUiState, PredictedSessionInput,
-    PreviewWindowMode, RUNTIME_SELECTION_PREFERENCE_LIMIT, ReasoningDisplayMode,
-    ReasoningExpansionMode, RuntimeCascadeChoice, RuntimeCascadeProjection, RuntimeModelFavorite,
-    SESSION_GROUP_SPLIT_SCALE, SIDEBAR_AUTO_ARCHIVE_MAX_DAYS, SessionContentWidthMode,
-    SessionGroupLayout, SessionGroupPane, SessionGroupSplitPosition, SessionGroupUiState,
-    SessionUiState, SidebarHierarchyMode, SidebarMutationOutcome, SidebarMutationRejection,
+    NewSessionWorkspaceState, Pane, PaneLayout, PaneTree, PhoneLivePreviewRoute, PhoneUiState,
+    PredictedSessionInput, PreviewWindowMode, RUNTIME_SELECTION_PREFERENCE_LIMIT,
+    ReasoningDisplayMode, ReasoningExpansionMode, RuntimeCascadeChoice, RuntimeCascadeProjection,
+    RuntimeModelFavorite, SESSION_GROUP_SPLIT_SCALE, SIDEBAR_AUTO_ARCHIVE_MAX_DAYS,
+    SessionContentWidthMode, SessionGroupSplitPosition, SessionGroupUiState, SessionUiState,
+    SidebarHierarchyMode, SidebarMutationOutcome, SidebarMutationRejection,
     SidebarOrganizationItem, SidebarOrganizationScope, SidebarOrganizationState,
     SidebarOrganizationView, SidebarProjectAppearance, SidebarProjectLogo, SidebarProjectLogoColor,
     SidebarProjectProjection, SidebarQueuedSend, SidebarScheduledSend, SidebarSessionSort,
@@ -7023,9 +7023,7 @@ fn merge_remote_sidebar_organization_state(
         if let Some(existing) = local.groups.get(group_id)
             && existing.member_session_ids == group.member_session_ids
         {
-            group.layout = existing.layout.clone();
-            group.focused_pane_id = existing.focused_pane_id.clone();
-            group.maximized_pane_id = existing.maximized_pane_id.clone();
+            group.pane_layout = existing.pane_layout.clone();
             group.automatic_layout = existing.automatic_layout.clone();
         }
     }
@@ -12493,9 +12491,46 @@ struct SidebarSessionStatusColumn {
     hover_group: Option<SharedString>,
 }
 
+/// Which split workspace a pane, a pane view or a tab drag belongs to.
+///
+/// The pane layout used to be a session group's alone; it is now a
+/// [`PaneLayout`] that a group owns, or that exists on its own. Every per-pane
+/// cache and every pane gesture names its host, because pane ids only repeat
+/// across hosts — every layout's first pane is `SESSION_GROUP_MAIN_PANE_ID`.
+///
+/// Work that belongs to the *group* rather than to its layout — syncing the
+/// user's group to the runtime, invalidating the sidebar, membership — runs
+/// only for [`PaneHostKey::Group`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum PaneHostKey {
+    /// A session group's workspace, persisted (and synced) with the group.
+    Group(String),
+    /// An ad-hoc split of sessions that share no group. It is local to this
+    /// window and never synced to mobile or remote clients. Nothing opens one
+    /// yet, so [`VibexWorkbench::ad_hoc_pane_layout`] stays empty.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the ad-hoc split entry points arrive in a follow-up"
+        )
+    )]
+    AdHoc,
+}
+
+impl PaneHostKey {
+    /// The group this host is, when it is one.
+    fn group_id(&self) -> Option<&str> {
+        match self {
+            Self::Group(group_id) => Some(group_id.as_str()),
+            Self::AdHoc => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct SessionGroupTabDrag {
-    group_id: String,
+    host: PaneHostKey,
     session_id: String,
     label: SharedString,
     agent_id: String,
@@ -12535,14 +12570,14 @@ impl Render for SessionGroupTabDrag {
 /// reaches only this entity.
 struct SessionGroupPaneView {
     workbench: WeakEntity<VibexWorkbench>,
-    group_id: String,
+    host: PaneHostKey,
     pane_id: String,
 }
 
 impl SessionGroupPaneView {
     fn new(
         workbench: &Entity<VibexWorkbench>,
-        group_id: String,
+        host: PaneHostKey,
         pane_id: String,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -12552,7 +12587,7 @@ impl SessionGroupPaneView {
         cx.observe(workbench, |_, _, cx| cx.notify()).detach();
         Self {
             workbench: workbench.downgrade(),
-            group_id,
+            host,
             pane_id,
         }
     }
@@ -12563,20 +12598,17 @@ impl Render for SessionGroupPaneView {
         let Some(workbench) = self.workbench.upgrade() else {
             return Empty.into_any_element();
         };
-        let group_id = self.group_id.clone();
+        let host = self.host.clone();
         let pane_id = self.pane_id.clone();
         workbench.update(cx, |this, cx| {
             let Some(pane) = this
-                .ui_state
-                .sidebar
-                .organization
-                .group(&group_id)
-                .and_then(|group| group.layout.find_pane(&pane_id))
+                .pane_layout(&host)
+                .and_then(|layout| layout.tree.find_pane(&pane_id))
                 .cloned()
             else {
                 return Empty.into_any_element();
             };
-            let element = this.render_session_group_pane(&group_id, pane, window, cx);
+            let element = this.render_session_group_pane(&host, pane, window, cx);
             // The pane borrowed its own view for the render pass. Hand the
             // primary back here so the invariant every non-pane path relies on
             // holds once this pane has been built.
@@ -14366,17 +14398,21 @@ pub struct VibexWorkbench {
     session_group_view_loads: BTreeSet<String>,
     session_group_view_errors: BTreeMap<String, String>,
     session_group_available_width_rem: f32,
-    /// One cached view per rendered group pane, keyed by group id and pane id.
+    /// One cached view per rendered pane, keyed by pane host and pane id.
     ///
     /// A pane that owns its element tree re-renders without rebuilding its
     /// siblings, so the frame cost of a split stops growing with the number of
     /// panes. Entries are dropped with the panes the layout no longer has.
     ///
-    /// Pane ids are only unique inside one group — every group's first pane is
-    /// `SESSION_GROUP_MAIN_PANE_ID` — so the group is part of the key. Keyed by
+    /// Pane ids are only unique inside one host — every group's first pane is
+    /// `SESSION_GROUP_MAIN_PANE_ID` — so the host is part of the key. Keyed by
     /// pane id alone, opening a second group reused the first group's view,
     /// which kept rendering that group, or nothing once it was dissolved.
-    session_group_pane_views: BTreeMap<(String, String), Entity<SessionGroupPaneView>>,
+    session_group_pane_views: BTreeMap<(PaneHostKey, String), Entity<SessionGroupPaneView>>,
+    /// The split of ungrouped sessions, when one is open. Local to this window:
+    /// it is never written to the sidebar organization and never synced.
+    /// Nothing opens one yet.
+    ad_hoc_pane_layout: Option<PaneLayout>,
     /// The composer's render boundary per session, created on first use.
     ///
     /// A composer belongs to one pane, so it is keyed by the session that pane
@@ -16590,6 +16626,7 @@ impl VibexWorkbench {
             session_group_view_errors: BTreeMap::new(),
             session_group_available_width_rem: 72.0,
             session_group_pane_views: BTreeMap::new(),
+            ad_hoc_pane_layout: None,
             composer_views: BTreeMap::new(),
             sidebar_organization_drop_target: None,
             sidebar_organization_root_drop_target: None,
@@ -32348,16 +32385,14 @@ impl VibexWorkbench {
         if let Some(selected) = self.selected_session_id.as_ref() {
             refresh.insert(selected.as_str().to_string());
         }
-        // Group members may be absent from the ordinary ownership-root list.
+        // Split members may be absent from the ordinary ownership-root list.
         // Fetch their path metadata without opening their timelines.
-        if let Some((_, group)) = self.active_session_group() {
+        if let Some(host) = self.active_pane_host() {
             refresh.extend(
-                group
-                    .member_session_ids
-                    .iter()
-                    .filter(|id| !self.delegated_tree.contains_key(*id))
-                    .take(16)
-                    .cloned(),
+                self.pane_host_session_ids(&host)
+                    .into_iter()
+                    .filter(|id| !self.delegated_tree.contains_key(id))
+                    .take(16),
             );
         }
         for parent in refresh {
@@ -32403,8 +32438,8 @@ impl VibexWorkbench {
         if let Some(selected) = self.selected_session_id.as_ref() {
             retained.insert(selected.as_str().to_string());
         }
-        if let Some((_, group)) = self.active_session_group() {
-            retained.extend(group.member_session_ids.iter().cloned());
+        if let Some(host) = self.active_pane_host() {
+            retained.extend(self.pane_host_session_ids(&host));
         }
         retained.extend(
             self.composer_queue
@@ -37324,8 +37359,11 @@ impl VibexWorkbench {
         {
             pinned.insert(home_sid.as_str().to_string());
         }
-        if let Some((_, group)) = self.active_session_group() {
-            pinned.extend(group.painted_session_ids());
+        if let Some(layout) = self
+            .active_pane_host()
+            .and_then(|host| self.pane_layout(&host))
+        {
+            pinned.extend(layout.painted_session_ids());
         }
         pinned
     }
@@ -65377,9 +65415,19 @@ impl VibexWorkbench {
         // while the band is now describing several. Folding the group header into
         // this row is what frees the row the workspace used to spend repeating
         // itself under the chrome.
-        let active_session_group = show_session_context
-            .then(|| self.active_session_group())
+        let active_pane_host = show_session_context
+            .then(|| self.active_pane_host())
             .flatten();
+        let active_session_group = active_pane_host
+            .as_ref()
+            .and_then(PaneHostKey::group_id)
+            .and_then(|group_id| {
+                self.ui_state
+                    .sidebar
+                    .organization
+                    .group(group_id)
+                    .map(|group| (group_id.to_string(), group.clone()))
+            });
         let management_open = !bot_mode && self.ui_state.workbench.active_tab == "management";
         let usage_open = !bot_mode && self.ui_state.workbench.active_tab == "usage";
         let usage_loading = usage_open && self.usage_refresh_in_flight;
@@ -65798,7 +65846,7 @@ impl VibexWorkbench {
                                 )
                             })
                             .when(
-                                show_session_context && active_session_group.is_none(),
+                                show_session_context && active_pane_host.is_none(),
                                 |this| {
                                     let rename_session_id = active_session_id.clone();
                                     this.child(
@@ -65913,8 +65961,8 @@ impl VibexWorkbench {
                             // live count and the merge action, all in the band
                             // the single session used to spend on one title.
                             .when_some(active_session_group.clone(), |this, (group_id, group)| {
-                                let merge_id = group_id.clone();
-                                let can_merge = group.layout.pane_count() > 1;
+                                let merge_host = PaneHostKey::Group(group_id);
+                                let can_merge = group.pane_layout.tree.pane_count() > 1;
                                 this.child(
                                     h_flex()
                                         .id("title-session-group-heading")
@@ -65949,7 +65997,7 @@ impl VibexWorkbench {
                                                 .tooltip(strings.sidebar_group_merge_panes)
                                                 .disabled(!can_merge)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.merge_session_group_panes(&merge_id, cx)
+                                                    this.merge_session_group_panes(&merge_host, cx)
                                                 })),
                                         ),
                                 )
@@ -66860,11 +66908,13 @@ impl VibexWorkbench {
                             ))
                             .on_drop(cx.listener(|this, drag: &SessionGroupTabDrag, _, cx| {
                                 this.session_group_tab_removal_active = false;
-                                this.remove_session_from_group_from_menu(
-                                    &drag.group_id,
-                                    &drag.session_id,
-                                    cx,
-                                );
+                                if let Some(group_id) = drag.host.group_id() {
+                                    this.remove_session_from_group_from_menu(
+                                        group_id,
+                                        &drag.session_id,
+                                        cx,
+                                    );
+                                }
                                 cx.stop_propagation();
                             }))
                             .px_4()
@@ -67950,13 +68000,10 @@ impl VibexWorkbench {
     /// makes the stack's left edge depend on its own content width.
     /// each `Avatar` takes the Agent's brand SVG so a group reads as its Agents
     /// rather than as a set of initials.
-    /// The pane that currently shows `session_id`, if it is in a group.
-    fn session_group_session_pane(&self, session_id: &str) -> Option<String> {
-        let organization = &self.ui_state.sidebar.organization;
-        let group_id = organization.group_of_session(session_id)?;
-        organization
-            .group(group_id)?
-            .layout
+    /// The pane of `host` that currently shows `session_id`, if any.
+    fn session_group_session_pane(&self, host: &PaneHostKey, session_id: &str) -> Option<String> {
+        self.pane_layout(host)?
+            .tree
             .pane_containing_session(session_id)
     }
 
@@ -68099,51 +68146,133 @@ impl VibexWorkbench {
 
     // -- Session group workspace ------------------------------------------
 
-    /// The group that owns the center column right now.
+    /// The split workspace that owns the center column right now.
     ///
-    /// A group of one is deliberately not a workspace: it renders exactly like
-    /// the session it holds, so creating a group never changes the view until a
-    /// second session joins it.
-    fn active_session_group(&self) -> Option<(String, SessionGroupUiState)> {
+    /// Only a session group hosts one today. A group of one is deliberately
+    /// not a workspace: it renders exactly like the session it holds, so
+    /// creating a group never changes the view until a second session joins it.
+    ///
+    /// This runs several times per frame, so it answers with the host's key
+    /// and leaves the layout where it is; [`Self::pane_layout`] borrows it.
+    fn active_pane_host(&self) -> Option<PaneHostKey> {
         let session_id = self.selected_session_id.as_ref()?;
-        let group_id = self
-            .ui_state
+        let organization = &self.ui_state.sidebar.organization;
+        let group_id = organization.group_of_session(session_id.as_str())?;
+        let group = organization.group(group_id)?;
+        (group.member_count() > 1).then(|| PaneHostKey::Group(group_id.to_string()))
+    }
+
+    /// The session group that hosts the active split, when the host is one.
+    ///
+    /// Group-only chrome — the title bar's group heading, the Agent-requested
+    /// presentation — reads the group through this; everything about the
+    /// panes themselves goes through [`Self::pane_layout`].
+    fn active_host_group(&self) -> Option<(&str, &SessionGroupUiState)> {
+        let PaneHostKey::Group(group_id) = self.active_pane_host()? else {
+            return None;
+        };
+        self.ui_state
             .sidebar
             .organization
-            .group_of_session(session_id.as_str())?
-            .to_string();
-        let group = self.ui_state.sidebar.organization.group(&group_id)?.clone();
-        (group.member_count() > 1).then_some((group_id, group))
+            .groups
+            .get_key_value(group_id.as_str())
+            .map(|(group_id, group)| (group_id.as_str(), group))
+    }
+
+    fn pane_layout(&self, host: &PaneHostKey) -> Option<&PaneLayout> {
+        match host {
+            PaneHostKey::Group(group_id) => self
+                .ui_state
+                .sidebar
+                .organization
+                .group(group_id)
+                .map(|group| &group.pane_layout),
+            PaneHostKey::AdHoc => self.ad_hoc_pane_layout.as_ref(),
+        }
+    }
+
+    fn pane_layout_mut(&mut self, host: &PaneHostKey) -> Option<&mut PaneLayout> {
+        match host {
+            PaneHostKey::Group(group_id) => self
+                .ui_state
+                .sidebar
+                .organization
+                .group_mut(group_id)
+                .map(|group| &mut group.pane_layout),
+            PaneHostKey::AdHoc => self.ad_hoc_pane_layout.as_mut(),
+        }
+    }
+
+    /// Every session a host holds, shown or tabbed: a group's members, or the
+    /// sessions an ad-hoc layout places in its panes.
+    fn pane_host_session_ids(&self, host: &PaneHostKey) -> Vec<String> {
+        match host {
+            PaneHostKey::Group(group_id) => self
+                .ui_state
+                .sidebar
+                .organization
+                .group(group_id)
+                .map(|group| group.member_session_ids.clone())
+                .unwrap_or_default(),
+            PaneHostKey::AdHoc => self
+                .ad_hoc_pane_layout
+                .as_ref()
+                .map(|layout| layout.tree.ordered_session_ids())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Records a change the user made to a host's pane layout.
+    ///
+    /// Every change queues a window-state save. A group's layout is also part
+    /// of the user's group, so the change is synced to the runtime and the
+    /// sidebar's observers are told; an ad-hoc layout is local to this window
+    /// and is never synced or published.
+    fn commit_pane_layout_change(&mut self, host: &PaneHostKey) {
+        if let PaneHostKey::Group(group_id) = host {
+            self.sync_user_session_group(group_id);
+        }
+        self.queue_ui_state();
+        if host.group_id().is_some() {
+            self.publish_sidebar_invalidation();
+        }
     }
 
     fn render_session_group_workspace(
         &mut self,
-        group_id: &str,
-        group: &SessionGroupUiState,
+        host: &PaneHostKey,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.ensure_session_group_views(group_id, cx);
-        let layout = group.layout.clone();
-        let maximized = group.maximized_pane_id.clone();
+        self.ensure_session_group_views(host, cx);
+        let Some(pane_layout) = self.pane_layout(host) else {
+            return Empty.into_any_element();
+        };
+        let layout = pane_layout.tree.clone();
+        let maximized = pane_layout.maximized_pane_id.clone();
+        // Only a group carries an Agent-requested presentation to report.
+        let applied_preset = host
+            .group_id()
+            .and_then(|group_id| self.ui_state.sidebar.organization.group(group_id))
+            .filter(|group| group.automatic_layout.is_some())
+            .map(|group| group.observed_layout().preset);
+        let live_panes = layout.pane_ids();
         let node = match maximized.as_deref() {
             Some(pane_id) => layout
                 .find_pane(pane_id)
-                .map(|pane| SessionGroupLayout::Pane { pane: pane.clone() })
+                .map(|pane| PaneTree::Pane { pane: pane.clone() })
                 .unwrap_or(layout),
             None => layout,
         };
-        let group_id = group_id.to_string();
-        let pane_tree = self.render_session_group_node(&group_id, node, cx);
+        let pane_tree = self.render_session_group_node(host, node, cx);
         // Every pane releases its own borrow once it has been built, so the
         // workspace only has to drop the views of panes the layout no longer
         // has. A maximized workspace still keeps the panes it is not painting:
         // restoring them must not rebuild their conversations from scratch.
-        // Another group's views go too: its panes share these ids, and its
+        // Another host's views go too: its panes share these ids, and its
         // workspace rebuilds them when it is opened again.
-        let live_panes = group.layout.pane_ids();
         self.session_group_pane_views
-            .retain(|(view_group_id, pane_id), _| {
-                *view_group_id == group_id && live_panes.iter().any(|live| live == pane_id)
+            .retain(|(view_host, pane_id), _| {
+                view_host == host && live_panes.iter().any(|live| live == pane_id)
             });
         // The strip's scroll and reveal state belong to the panes too: a pane
         // the layout dropped must not keep its offset alive for the next pane
@@ -68152,29 +68281,25 @@ impl VibexWorkbench {
             .retain(|pane_id, _| live_panes.iter().any(|live| live == pane_id));
         self.session_group_revealed_tab_ids
             .retain(|pane_id, _| live_panes.iter().any(|live| live == pane_id));
-        let applied = group.observed_layout();
-        let feedback = group
-            .automatic_layout
-            .as_ref()
-            .map(|_| match applied.preset {
-                vibex_core::SessionGroupLayoutPreset::Single
-                | vibex_core::SessionGroupLayoutPreset::Tabs => locale::text(
-                    "Tabs · select a session to view it",
-                    "标签页 · 选择会话查看",
-                    "分頁 · 選取會話檢視",
-                ),
-                vibex_core::SessionGroupLayoutPreset::Grid => locale::text(
-                    "Grid · up to four live conversations",
-                    "网格 · 最多四个实时会话",
-                    "網格 · 最多四個即時會話",
-                ),
-                vibex_core::SessionGroupLayoutPreset::Columns => {
-                    locale::text("Columns", "分列", "分欄")
-                }
-                vibex_core::SessionGroupLayoutPreset::LeadAndWorkers => {
-                    locale::text("Lead and workers", "主 Agent 与协作者", "主 Agent 與協作者")
-                }
-            });
+        let feedback = applied_preset.map(|preset| match preset {
+            vibex_core::SessionGroupLayoutPreset::Single
+            | vibex_core::SessionGroupLayoutPreset::Tabs => locale::text(
+                "Tabs · select a session to view it",
+                "标签页 · 选择会话查看",
+                "分頁 · 選取會話檢視",
+            ),
+            vibex_core::SessionGroupLayoutPreset::Grid => locale::text(
+                "Grid · up to four live conversations",
+                "网格 · 最多四个实时会话",
+                "網格 · 最多四個即時會話",
+            ),
+            vibex_core::SessionGroupLayoutPreset::Columns => {
+                locale::text("Columns", "分列", "分欄")
+            }
+            vibex_core::SessionGroupLayoutPreset::LeadAndWorkers => {
+                locale::text("Lead and workers", "主 Agent 与协作者", "主 Agent 與協作者")
+            }
+        });
         v_flex()
             .id("session-group-workspace")
             .debug_selector(|| "session-group-workspace".to_string())
@@ -68279,31 +68404,30 @@ impl VibexWorkbench {
     /// the other panes' conversations and composers.
     fn session_group_pane_view(
         &mut self,
-        group_id: &str,
+        host: &PaneHostKey,
         pane_id: &str,
         cx: &mut Context<Self>,
     ) -> Entity<SessionGroupPaneView> {
-        let key = (group_id.to_string(), pane_id.to_string());
+        let key = (host.clone(), pane_id.to_string());
         if let Some(view) = self.session_group_pane_views.get(&key) {
             return view.clone();
         }
         let workbench = cx.entity();
-        let view = cx.new(|cx| {
-            SessionGroupPaneView::new(&workbench, group_id.to_string(), pane_id.to_string(), cx)
-        });
+        let view = cx
+            .new(|cx| SessionGroupPaneView::new(&workbench, host.clone(), pane_id.to_string(), cx));
         self.session_group_pane_views.insert(key, view.clone());
         view
     }
 
     fn render_session_group_node(
         &mut self,
-        group_id: &str,
-        node: SessionGroupLayout,
+        host: &PaneHostKey,
+        node: PaneTree,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match node {
-            SessionGroupLayout::Pane { pane } => {
-                let pane_view = self.session_group_pane_view(group_id, &pane.id, cx);
+            PaneTree::Pane { pane } => {
+                let pane_view = self.session_group_pane_view(host, &pane.id, cx);
                 // Keep `SessionGroupPaneView` as a regular retained view rather
                 // than `.cached()` so `gpui-fast`'s `splice_layout` can splice
                 // its dynamic-height (non-cached) `ComposerView` and `.cached()`
@@ -68316,7 +68440,7 @@ impl VibexWorkbench {
                     .child(pane_view)
                     .into_any_element()
             }
-            SessionGroupLayout::Split {
+            PaneTree::Split {
                 id,
                 direction,
                 children,
@@ -68325,7 +68449,7 @@ impl VibexWorkbench {
                 let weak = cx.weak_entity();
                 let resize_id = id.clone();
                 let split_id = id.clone();
-                let resize_group_id = group_id.to_string();
+                let resize_host = host.clone();
                 let mut split = match direction {
                     vibex_desktop_model::SplitDirection::Horizontal => h_resizable(id),
                     vibex_desktop_model::SplitDirection::Vertical => v_resizable(id),
@@ -68349,18 +68473,11 @@ impl VibexWorkbench {
                         })
                         .collect::<Vec<_>>();
                     let _ = weak.update(cx, |this, cx| {
-                        let Some(group) = this
-                            .ui_state
-                            .sidebar
-                            .organization
-                            .group_mut(&resize_group_id)
-                        else {
+                        let Some(layout) = this.pane_layout_mut(&resize_host) else {
                             return;
                         };
-                        if group.layout.resize_split(&resize_id, normalized) {
-                            this.sync_user_session_group(&resize_group_id);
-                            this.queue_ui_state();
-                            this.publish_sidebar_invalidation();
+                        if layout.tree.resize_split(&resize_id, normalized) {
+                            this.commit_pane_layout_change(&resize_host);
                             cx.notify();
                         }
                     });
@@ -68377,7 +68494,7 @@ impl VibexWorkbench {
                         resizable_panel()
                             .size(px(600.0 * ratio))
                             .size_range(px(160.0)..gpui::Pixels::MAX)
-                            .child(self.render_session_group_node(group_id, child, cx)),
+                            .child(self.render_session_group_node(host, child, cx)),
                     );
                 }
                 // Every divider in this split gets a guard band in front of it.
@@ -68412,12 +68529,12 @@ impl VibexWorkbench {
 
     fn render_session_group_pane(
         &mut self,
-        group_id: &str,
-        pane: SessionGroupPane,
+        host: &PaneHostKey,
+        pane: Pane,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.ui_state.sidebar.organization.group(group_id).is_none() {
+        if self.pane_layout(host).is_none() {
             return Empty.into_any_element();
         }
         // The focused pane is the one whose *active* session the sidebar
@@ -68611,14 +68728,14 @@ impl VibexWorkbench {
             };
             let selected = active_session_id.as_deref() == Some(session_id.as_str());
             let click_entity = cx.weak_entity();
-            let click_group_id = group_id.to_string();
+            let click_host = host.clone();
             let click_pane_id = pane_id.clone();
             let click_session_id = session_id.clone();
             // The reorder target is the tab the pointer is over, so the dragged
             // tab lands before or after it depending on which half it left.
             let reorder_pane_id = pane_id.clone();
             let reorder_target_id = session_id.clone();
-            let drop_group_id = group_id.to_string();
+            let drop_host = host.clone();
             let drop_pane_id = pane_id.clone();
             let drag_entity = cx.weak_entity();
             // A folder `Tab` draws the plate and the separator; the tab keeps
@@ -68649,7 +68766,7 @@ impl VibexWorkbench {
                         .on_click(move |_, _, cx| {
                             let _ = click_entity.update(cx, |this, cx| {
                                 this.focus_session_group_tab(
-                                    &click_group_id,
+                                    &click_host,
                                     &click_pane_id,
                                     &click_session_id,
                                     cx,
@@ -68693,7 +68810,7 @@ impl VibexWorkbench {
                                 .filter(|target| target.pane_id == drop_pane_id);
                             if let Some(target) = target {
                                 this.reorder_session_group_tab(
-                                    &drop_group_id,
+                                    &drop_host,
                                     &target.pane_id,
                                     &drag.session_id,
                                     &target.session_id,
@@ -68702,7 +68819,7 @@ impl VibexWorkbench {
                                 );
                             } else {
                                 this.drop_session_group_tab(
-                                    &drop_group_id,
+                                    &drop_host,
                                     &drop_pane_id,
                                     &drag.session_id,
                                     SessionGroupPaneDropRegion::TabGroup,
@@ -68712,7 +68829,7 @@ impl VibexWorkbench {
                         }))
                         .on_drag(
                             SessionGroupTabDrag {
-                                group_id: group_id.to_string(),
+                                host: host.clone(),
                                 session_id: session_id.clone(),
                                 label: title.clone().into(),
                                 agent_id: agent_id.clone(),
@@ -68731,21 +68848,21 @@ impl VibexWorkbench {
                         )
                         .context_menu({
                             let menu_entity = cx.weak_entity();
-                            let menu_group_id = group_id.to_string();
+                            let menu_host = host.clone();
                             let menu_pane_id = pane_id.clone();
                             let menu_session_id = session_id.clone();
                             move |menu, _window, cx| {
                                 let _ = cx;
                                 let split_entity = menu_entity.clone();
-                                let split_group_id = menu_group_id.clone();
+                                let split_host = menu_host.clone();
                                 let split_pane_id = menu_pane_id.clone();
                                 let split_session_id = menu_session_id.clone();
                                 let down_entity = menu_entity.clone();
-                                let down_group_id = menu_group_id.clone();
+                                let down_host = menu_host.clone();
                                 let down_pane_id = menu_pane_id.clone();
                                 let down_session_id = menu_session_id.clone();
                                 let leave_entity = menu_entity.clone();
-                                let leave_group_id = menu_group_id.clone();
+                                let leave_group_id = menu_host.group_id().map(str::to_string);
                                 let leave_session_id = menu_session_id.clone();
                                 menu.item(
                                     PopupMenuItem::new(locale::text(
@@ -68759,7 +68876,7 @@ impl VibexWorkbench {
                                         move |_, _, cx| {
                                             let _ = split_entity.update(cx, |this, cx| {
                                                 this.drop_session_group_tab(
-                                                    &split_group_id,
+                                                    &split_host,
                                                     &split_pane_id,
                                                     &split_session_id,
                                                     SessionGroupPaneDropRegion::Right,
@@ -68781,7 +68898,7 @@ impl VibexWorkbench {
                                         move |_, _, cx| {
                                             let _ = down_entity.update(cx, |this, cx| {
                                                 this.drop_session_group_tab(
-                                                    &down_group_id,
+                                                    &down_host,
                                                     &down_pane_id,
                                                     &down_session_id,
                                                     SessionGroupPaneDropRegion::Bottom,
@@ -68799,11 +68916,18 @@ impl VibexWorkbench {
                                         "移出會話組",
                                     ))
                                     .icon(sidebar_icon("icons/vibex/layers.svg"))
+                                    // Leaving is a group's gesture: a split that
+                                    // is not a group has no membership to leave.
+                                    .disabled(leave_group_id.is_none())
                                     .on_click(
                                         move |_, _, cx| {
+                                            let Some(leave_group_id) = leave_group_id.as_deref()
+                                            else {
+                                                return;
+                                            };
                                             let _ = leave_entity.update(cx, |this, cx| {
                                                 this.remove_session_from_group_from_menu(
-                                                    &leave_group_id,
+                                                    leave_group_id,
                                                     &leave_session_id,
                                                     cx,
                                                 )
@@ -68896,28 +69020,30 @@ impl VibexWorkbench {
                 // a tab in a pane that does not hold the keyboard can still
                 // start a drag; stopping it here made those tabs undraggable.
                 this.capture_any_mouse_down(cx.listener({
-                    let group_id = group_id.to_string();
+                    let host = host.clone();
                     let pane_id = pane_id.clone();
                     move |this, _: &gpui::MouseDownEvent, _, cx| {
-                        this.focus_session_group_pane(&group_id, &pane_id, cx);
+                        this.focus_session_group_pane(&host, &pane_id, cx);
                     }
                 }))
             })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener({
-                    let group_id = group_id.to_string();
+                    let host = host.clone();
                     let pane_id = pane_id.clone();
                     move |this, _, _, cx| {
-                        this.focus_session_group_pane(&group_id, &pane_id, cx);
+                        this.focus_session_group_pane(&host, &pane_id, cx);
                     }
                 }),
             )
             .on_drag_move(cx.listener({
+                let host = host.clone();
                 let pane_id = pane_id.clone();
                 move |this, event: &DragMoveEvent<SessionGroupTabDrag>, _, cx| {
                     let session_id = event.drag(cx).session_id.clone();
                     this.track_session_group_pane_drop(
+                        &host,
                         &pane_id,
                         Some(session_id.as_str()),
                         event.bounds,
@@ -68930,9 +69056,11 @@ impl VibexWorkbench {
             // one tab still grows the workspace: it joins the group and lands
             // where it was dropped.
             .on_drag_move(cx.listener({
+                let host = host.clone();
                 let pane_id = pane_id.clone();
                 move |this, event: &DragMoveEvent<SidebarSessionDrag>, _, cx| {
                     this.track_session_group_pane_drop(
+                        &host,
                         &pane_id,
                         None,
                         event.bounds,
@@ -68942,7 +69070,7 @@ impl VibexWorkbench {
                 }
             }))
             .on_drop(cx.listener({
-                let group_id = group_id.to_string();
+                let host = host.clone();
                 let pane_id = pane_id.clone();
                 move |this, drag: &SidebarSessionDrag, _, cx| {
                     let target = this.session_group_pane_drop_target.take();
@@ -68951,7 +69079,7 @@ impl VibexWorkbench {
                         .map(|target| target.region)
                         .unwrap_or(SessionGroupPaneDropRegion::TabGroup);
                     this.drop_sidebar_session_on_group_pane(
-                        &group_id,
+                        &host,
                         &pane_id,
                         drag.session_id.as_str(),
                         &drag.session_ids,
@@ -68962,7 +69090,7 @@ impl VibexWorkbench {
                 }
             }))
             .on_drop(cx.listener({
-                let group_id = group_id.to_string();
+                let host = host.clone();
                 let pane_id = pane_id.clone();
                 move |this, drag: &SessionGroupTabDrag, _, cx| {
                     let target = this.session_group_pane_drop_target.take();
@@ -68972,7 +69100,7 @@ impl VibexWorkbench {
                         .filter(|target| target.pane_id == pane_id)
                         .map(|target| target.region)
                         .unwrap_or(SessionGroupPaneDropRegion::TabGroup);
-                    this.drop_session_group_tab(&group_id, &pane_id, &drag.session_id, region, cx);
+                    this.drop_session_group_tab(&host, &pane_id, &drag.session_id, region, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -69143,11 +69271,11 @@ impl VibexWorkbench {
     /// presentation's live budget, so a pane keeps its view when the keyboard
     /// moves to a sibling and the renderer never has to fall back to the
     /// "select this pane" placeholder.
-    fn ensure_session_group_views(&mut self, group_id: &str, cx: &mut Context<Self>) {
-        let Some(group) = self.ui_state.sidebar.organization.group(group_id) else {
+    fn ensure_session_group_views(&mut self, host: &PaneHostKey, cx: &mut Context<Self>) {
+        let Some(layout) = self.pane_layout(host) else {
             return;
         };
-        let members = group.painted_session_ids();
+        let members = layout.painted_session_ids();
         let hidden: Vec<String> = self
             .ui_state
             .sidebar
@@ -69338,31 +69466,32 @@ impl VibexWorkbench {
         else {
             return;
         };
-        let Some(group) = self.ui_state.sidebar.organization.group(&group_id) else {
+        let host = PaneHostKey::Group(group_id);
+        let Some(layout) = self.pane_layout(&host) else {
             return;
         };
-        let Some(pane_id) = group.layout.pane_containing_session(session_id.as_str()) else {
+        let Some(pane_id) = layout.tree.pane_containing_session(session_id.as_str()) else {
             return;
         };
-        let already_focused = group.focused_pane_id == pane_id
-            && group
-                .layout
+        let already_focused = layout.focused_pane_id == pane_id
+            && layout
+                .tree
                 .find_pane(&pane_id)
                 .and_then(|pane| pane.active_session_id.as_deref())
                 == Some(session_id.as_str());
         if already_focused {
             return;
         }
-        let Some(group) = self.ui_state.sidebar.organization.group_mut(&group_id) else {
+        let Some(layout) = self.pane_layout_mut(&host) else {
             return;
         };
-        group.focused_pane_id = pane_id.clone();
-        group.layout.focus_session(&pane_id, session_id.as_str());
+        layout.focused_pane_id = pane_id.clone();
+        layout.tree.focus_session(&pane_id, session_id.as_str());
         // A maximized workspace only paints its maximized pane, so the
         // maximization follows the selection or the chosen session would stay
         // invisible.
-        if group.maximized_pane_id.is_some() {
-            group.maximized_pane_id = Some(pane_id);
+        if layout.maximized_pane_id.is_some() {
+            layout.maximized_pane_id = Some(pane_id);
         }
         self.queue_ui_state();
     }
@@ -69384,20 +69513,19 @@ impl VibexWorkbench {
         }
     }
 
-    fn focus_session_group_pane(&mut self, group_id: &str, pane_id: &str, cx: &mut Context<Self>) {
+    fn focus_session_group_pane(
+        &mut self,
+        host: &PaneHostKey,
+        pane_id: &str,
+        cx: &mut Context<Self>,
+    ) {
         let active = self
-            .ui_state
-            .sidebar
-            .organization
-            .group(group_id)
-            .and_then(|group| group.layout.find_pane(pane_id))
+            .pane_layout(host)
+            .and_then(|layout| layout.tree.find_pane(pane_id))
             .and_then(|pane| pane.active_session_id.clone());
         let changed = self
-            .ui_state
-            .sidebar
-            .organization
-            .group_mut(group_id)
-            .is_some_and(|group| group.focus_pane(pane_id));
+            .pane_layout_mut(host)
+            .is_some_and(|layout| layout.focus_pane(pane_id));
         if changed {
             self.queue_ui_state();
         }
@@ -69426,19 +69554,14 @@ impl VibexWorkbench {
 
     fn focus_session_group_tab(
         &mut self,
-        group_id: &str,
+        host: &PaneHostKey,
         pane_id: &str,
         session_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let changed = self
-            .ui_state
-            .sidebar
-            .organization
-            .group_mut(group_id)
-            .is_some_and(|group| {
-                group.focus_pane(pane_id) | group.layout.focus_session(pane_id, session_id)
-            });
+        let changed = self.pane_layout_mut(host).is_some_and(|layout| {
+            layout.focus_pane(pane_id) | layout.tree.focus_session(pane_id, session_id)
+        });
         if changed {
             self.queue_ui_state();
         }
@@ -69463,35 +69586,25 @@ impl VibexWorkbench {
     /// another pane's strip that also picks the landing slot.
     fn reorder_session_group_tab(
         &mut self,
-        group_id: &str,
+        host: &PaneHostKey,
         pane_id: &str,
         session_id: &str,
         anchor_session_id: &str,
         after: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let changed = self
-            .ui_state
-            .sidebar
-            .organization
-            .group_mut(group_id)
-            .is_some_and(|group| {
-                group.layout.move_session_to_pane(session_id, pane_id)
-                    | group.layout.reorder_pane_session(
-                        pane_id,
-                        session_id,
-                        anchor_session_id,
-                        after,
-                    )
-                    | group.layout.focus_session(pane_id, session_id)
-                    | group.focus_pane(pane_id)
-            });
+        let changed = self.pane_layout_mut(host).is_some_and(|layout| {
+            layout.tree.move_session_to_pane(session_id, pane_id)
+                | layout
+                    .tree
+                    .reorder_pane_session(pane_id, session_id, anchor_session_id, after)
+                | layout.tree.focus_session(pane_id, session_id)
+                | layout.focus_pane(pane_id)
+        });
         self.session_group_tab_drop_target = None;
         self.session_group_pane_drop_target = None;
         if changed {
-            self.sync_user_session_group(group_id);
-            self.queue_ui_state();
-            self.publish_sidebar_invalidation();
+            self.commit_pane_layout_change(host);
         }
         cx.notify();
         changed
@@ -69513,6 +69626,7 @@ impl VibexWorkbench {
     /// that ownership check both live in [`session_group_pane_drop_region`].
     fn track_session_group_pane_drop(
         &mut self,
+        host: &PaneHostKey,
         pane_id: &str,
         dragged_session_id: Option<&str>,
         bounds: gpui::Bounds<gpui::Pixels>,
@@ -69520,7 +69634,7 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         let same_pane = dragged_session_id.is_some_and(|session_id| {
-            self.session_group_session_pane(session_id).as_deref() == Some(pane_id)
+            self.session_group_session_pane(host, session_id).as_deref() == Some(pane_id)
         });
         let Some(region) = session_group_pane_drop_region(bounds, position, same_pane) else {
             // The pointer is not over this pane. Every pane hears every move, so
@@ -69562,13 +69676,18 @@ impl VibexWorkbench {
     /// follows the same path as a tab dragged inside the workspace.
     fn drop_sidebar_session_on_group_pane(
         &mut self,
-        group_id: &str,
+        host: &PaneHostKey,
         pane_id: &str,
         session_id: &str,
         dragged_session_ids: &[String],
         region: SessionGroupPaneDropRegion,
         cx: &mut Context<Self>,
     ) {
+        // Joining is a group's gesture. A split that is not a group takes
+        // sidebar drops once something can open one.
+        let Some(group_id) = host.group_id() else {
+            return;
+        };
         let already_member = self
             .ui_state
             .sidebar
@@ -69594,12 +69713,12 @@ impl VibexWorkbench {
                 .collapsed_group_ids
                 .remove(group_id);
         }
-        self.drop_session_group_tab(group_id, pane_id, session_id, region, cx);
+        self.drop_session_group_tab(host, pane_id, session_id, region, cx);
     }
 
     fn drop_session_group_tab(
         &mut self,
-        group_id: &str,
+        host: &PaneHostKey,
         pane_id: &str,
         session_id: &str,
         region: SessionGroupPaneDropRegion,
@@ -69613,69 +69732,67 @@ impl VibexWorkbench {
             vibex_desktop_model::SplitDirection::Vertical
         };
         let changed = match region {
-            SessionGroupPaneDropRegion::TabGroup | SessionGroupPaneDropRegion::Content => self
-                .ui_state
-                .sidebar
-                .organization
-                .group_mut(group_id)
-                .is_some_and(|group| {
-                    group.layout.move_session_to_pane(session_id, pane_id)
-                        | group.layout.focus_session(pane_id, session_id)
-                }),
+            SessionGroupPaneDropRegion::TabGroup | SessionGroupPaneDropRegion::Content => {
+                self.pane_layout_mut(host).is_some_and(|layout| {
+                    layout.tree.move_session_to_pane(session_id, pane_id)
+                        | layout.tree.focus_session(pane_id, session_id)
+                })
+            }
             SessionGroupPaneDropRegion::Right | SessionGroupPaneDropRegion::Bottom => {
-                self.ui_state
-                    .sidebar
-                    .organization
-                    .group_mut(group_id)
-                    .is_some_and(|group| {
-                        // A session that can move out of its pane becomes a real
-                        // split. A pane whose only tab is the dragged one has
-                        // nothing to leave behind, so the split opens an empty
-                        // pane that the next drag fills.
-                        group
-                            .layout
-                            .split_with_session(
+                self.pane_layout_mut(host).is_some_and(|layout| {
+                    // A session that can move out of its pane becomes a real
+                    // split. A pane whose only tab is the dragged one has
+                    // nothing to leave behind, so the split opens an empty
+                    // pane that the next drag fills.
+                    layout
+                        .tree
+                        .split_with_session(
+                            pane_id,
+                            session_id,
+                            direction,
+                            new_pane_id.clone(),
+                            new_split_id.clone(),
+                            SessionGroupSplitPosition::After,
+                        )
+                        .or_else(|| {
+                            layout.tree.split_open_pane(
                                 pane_id,
-                                session_id,
                                 direction,
                                 new_pane_id.clone(),
                                 new_split_id.clone(),
                                 SessionGroupSplitPosition::After,
                             )
-                            .or_else(|| {
-                                group.layout.split_open_pane(
-                                    pane_id,
-                                    direction,
-                                    new_pane_id.clone(),
-                                    new_split_id.clone(),
-                                    SessionGroupSplitPosition::After,
-                                )
-                            })
-                            .is_some()
-                    })
+                        })
+                        .is_some()
+                })
             }
         };
         self.session_group_pane_drop_target = None;
         if changed {
-            self.sync_user_session_group(group_id);
-            self.queue_ui_state();
-            self.publish_sidebar_invalidation();
+            self.commit_pane_layout_change(host);
         }
         cx.notify();
     }
 
-    /// Shows one pane alone, or restores the whole split.
-    fn merge_session_group_panes(&mut self, group_id: &str, cx: &mut Context<Self>) {
-        let changed = self
-            .ui_state
-            .sidebar
-            .organization
-            .group_mut(group_id)
-            .is_some_and(|group| group.merge_panes());
+    /// Collapses a host's split back to one pane.
+    ///
+    /// A group's merged pane holds every member, including members no pane
+    /// was showing; a split that is not a group keeps the sessions it shows.
+    fn merge_session_group_panes(&mut self, host: &PaneHostKey, cx: &mut Context<Self>) {
+        let changed = match host {
+            PaneHostKey::Group(group_id) => self
+                .ui_state
+                .sidebar
+                .organization
+                .group_mut(group_id)
+                .is_some_and(|group| group.merge_panes()),
+            PaneHostKey::AdHoc => self.ad_hoc_pane_layout.as_mut().is_some_and(|layout| {
+                let showing = layout.tree.ordered_session_ids();
+                layout.merge_panes(&showing)
+            }),
+        };
         if changed {
-            self.sync_user_session_group(group_id);
-            self.queue_ui_state();
-            self.publish_sidebar_invalidation();
+            self.commit_pane_layout_change(host);
         }
         cx.notify();
     }
@@ -95917,18 +96034,21 @@ impl VibexWorkbench {
         {
             return visible;
         }
-        if let Some((_, group)) = self.active_session_group() {
-            let painted = group.painted_session_ids();
-            for pane_id in group.layout.pane_ids() {
-                if group
+        if let Some(layout) = self
+            .active_pane_host()
+            .and_then(|host| self.pane_layout(&host))
+        {
+            let painted = layout.painted_session_ids();
+            for pane_id in layout.tree.pane_ids() {
+                if layout
                     .maximized_pane_id
                     .as_deref()
                     .is_some_and(|maximized| maximized != pane_id)
                 {
                     continue;
                 }
-                let Some(active) = group
-                    .layout
+                let Some(active) = layout
+                    .tree
                     .find_pane(&pane_id)
                     .and_then(|pane| pane.active_session_id.as_deref())
                 else {
@@ -97536,8 +97656,8 @@ impl VibexWorkbench {
         if !self.active_session_terminal_ids.is_empty() {
             self.sync_session_terminal_surface_activity(cx);
         }
-        let page = if let Some((group_id, group)) = self.active_session_group() {
-            self.render_session_group_workspace(&group_id, &group, cx)
+        let page = if let Some(host) = self.active_pane_host() {
+            self.render_session_group_workspace(&host, cx)
         } else if self
             .selected_session()
             .is_some_and(AgentSession::is_terminal)
@@ -97616,7 +97736,7 @@ impl VibexWorkbench {
         let group_width_rem = column_width / f32::from(window.rem_size()).max(1.0);
         if (self.session_group_available_width_rem - group_width_rem).abs() > 0.05
             || self
-                .active_session_group()
+                .active_host_group()
                 .is_some_and(|(_, group)| group.needs_layout_adaptation(group_width_rem))
         {
             self.session_group_available_width_rem = group_width_rem;
@@ -97624,7 +97744,10 @@ impl VibexWorkbench {
             cx.defer(move |cx| {
                 entity.update(cx, |this, cx| {
                     let width = this.session_group_available_width_rem;
-                    let Some((group_id, _)) = this.active_session_group() else {
+                    let Some(group_id) = this
+                        .active_host_group()
+                        .map(|(group_id, _)| group_id.to_string())
+                    else {
                         return;
                     };
                     let changed = this
@@ -161165,12 +161288,12 @@ mod tests {
         assert!(title_bar.contains("title_bar_session_context_visible"));
         assert!(
             title_bar.contains(
-                "let active_session_group = show_session_context\n            .then(|| self.active_session_group())\n            .flatten();"
+                "let active_pane_host = show_session_context\n            .then(|| self.active_pane_host())\n            .flatten();"
             ),
             "a session group heading must only appear while session context is visible"
         );
         assert!(
-            title_bar.contains("show_session_context && active_session_group.is_none()"),
+            title_bar.contains("show_session_context && active_pane_host.is_none()"),
             "a group replaces the single session's heading"
         );
         // A group's heading, live count and merge action live in the band, and
@@ -161916,7 +162039,7 @@ mod tests {
             .map(|(body, _)| body)
             .expect("pane drop tracking should remain inspectable");
         assert!(track.contains("dragged_session_id: Option<&str>"));
-        assert!(track.contains("self.session_group_session_pane(session_id).as_deref()"));
+        assert!(track.contains("self.session_group_session_pane(host, session_id).as_deref()"));
         // The region and the ownership check live in one helper, which the
         // tracker must delegate to; resolving a region for a pane the pointer is
         // not inside is the bug this file's region test pins down.
@@ -161925,7 +162048,7 @@ mod tests {
         // The tab drag hands its session to the tracker, so the tracker can tell
         // a same-pane drag from a cross-pane one.
         assert!(source.contains("let session_id = event.drag(cx).session_id.clone();"));
-        assert!(source.contains("this.track_session_group_pane_drop(\n                        &pane_id,\n                        Some(session_id.as_str()),"));
+        assert!(source.contains("this.track_session_group_pane_drop(\n                        &host,\n                        &pane_id,\n                        Some(session_id.as_str()),"));
 
         // A tab in a pane that does not hold the keyboard must still be able to
         // start a drag: the capture handler focuses the pane without consuming
@@ -161936,7 +162059,7 @@ mod tests {
             .map(|(body, _)| body)
             .expect("group pane renderer should remain inspectable");
         let focus_on_down = pane
-            .find("this.focus_session_group_pane(&group_id, &pane_id, cx);")
+            .find("this.focus_session_group_pane(&host, &pane_id, cx);")
             .expect("a non-focused pane should focus on mouse down");
         let after = &pane[focus_on_down..];
         let handler_end = after.find("}))").expect("the capture handler should close");
@@ -162176,8 +162299,8 @@ mod tests {
             .expect("group view materialization should remain inspectable");
         // Every painted pane materializes its view and history, and only the
         // painted panes do: a hidden tab still loads when it is selected.
-        assert!(ensure.contains("group.painted_session_ids()"));
-        assert!(!ensure.contains("group.live_session_ids()"));
+        assert!(ensure.contains("layout.painted_session_ids()"));
+        assert!(!ensure.contains("live_session_ids()"));
         assert!(ensure.contains("self.ensure_session_view(&session_id);"));
         assert!(ensure.contains("self.ensure_session_group_view_loaded(&session_id, cx);"));
 
@@ -162224,7 +162347,7 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("\n    fn render_session_group_node("))
             .map(|(body, _)| body)
             .expect("group workspace should remain inspectable");
-        assert!(workspace.contains("self.ensure_session_group_views(group_id, cx);"));
+        assert!(workspace.contains("self.ensure_session_group_views(host, cx);"));
 
         // The approval card captures its own session at paint time.
         let actions = source
@@ -162418,34 +162541,32 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("\n/// Where a session tab would land"))
             .map(|(body, _)| body)
             .expect("the pane view should remain inspectable");
-        assert!(pane_view.contains("this.render_session_group_pane(&group_id, pane, window, cx)"));
+        assert!(pane_view.contains("this.render_session_group_pane(&host, pane, window, cx)"));
         assert!(pane_view.contains("this.release_session_view_unweighed();"));
         let workspace = source
             .split_once("    fn render_session_group_workspace(")
             .and_then(|(_, tail)| tail.split_once("\n    fn render_session_group_node("))
             .map(|(body, _)| body)
             .expect("group workspace should remain inspectable");
-        assert!(workspace.contains(".retain(|(view_group_id, pane_id), _|"));
+        assert!(workspace.contains(".retain(|(view_host, pane_id), _|"));
         // The group's name and merge action live in the title bar now, so the
         // workspace must not draw a second header of its own.
         assert!(!workspace.contains("session-group-merge-panes"));
         assert!(!workspace.contains("min_h_8()"));
-        assert!(workspace.contains("*view_group_id == group_id"));
-        // Pane ids repeat across groups, so a pane's view is found by its group
+        assert!(workspace.contains("view_host == host"));
+        // Pane ids repeat across hosts, so a pane's view is found by its host
         // too: a pane id alone handed one group's view to the next group.
         let pane_view_lookup = source
             .split_once("    fn session_group_pane_view(")
             .and_then(|(_, tail)| tail.split_once("\n    fn render_session_group_node("))
             .map(|(body, _)| body)
             .expect("the pane view lookup should remain inspectable");
-        assert!(
-            pane_view_lookup.contains("let key = (group_id.to_string(), pane_id.to_string());")
-        );
+        assert!(pane_view_lookup.contains("let key = (host.clone(), pane_id.to_string());"));
         assert!(pane_view_lookup.contains("self.session_group_pane_views.get(&key)"));
         assert!(
             pane_view_lookup.contains("self.session_group_pane_views.insert(key, view.clone());")
         );
-        assert!(workspace.contains("self.render_session_group_node(&group_id, node, cx)"));
+        assert!(workspace.contains("self.render_session_group_node(host, node, cx)"));
         assert!(!workspace.contains("self.release_session_view();"));
         // The rendered conversation is the pane's own session, never whatever
         // view happens to be borrowed.
@@ -162627,11 +162748,11 @@ mod tests {
             .map(|(body, _)| body)
             .expect("group focus sync should remain inspectable");
         assert!(sync.contains("pane_containing_session(session_id.as_str())"));
-        assert!(sync.contains("group.focused_pane_id = pane_id.clone();"));
-        assert!(sync.contains("group.layout.focus_session(&pane_id, session_id.as_str());"));
+        assert!(sync.contains("layout.focused_pane_id = pane_id.clone();"));
+        assert!(sync.contains("layout.tree.focus_session(&pane_id, session_id.as_str());"));
         // A maximized workspace paints one pane, so the maximization has to
         // follow the selection.
-        assert!(sync.contains("group.maximized_pane_id = Some(pane_id);"));
+        assert!(sync.contains("layout.maximized_pane_id = Some(pane_id);"));
 
         // Selecting a session borrows that session's own view, so the
         // selection and the rendered conversation cannot disagree.
@@ -162819,7 +162940,13 @@ mod tests {
         // another pane's strip.
         assert!(reorder.contains("move_session_to_pane(session_id, pane_id)"));
         assert!(reorder.contains("reorder_pane_session("));
-        assert!(reorder.contains("self.queue_ui_state();"));
+        assert!(reorder.contains("self.commit_pane_layout_change(host);"));
+        let commit = source
+            .split_once("    fn commit_pane_layout_change(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn "))
+            .map(|(body, _)| body)
+            .expect("the layout commit should remain inspectable");
+        assert!(commit.contains("self.queue_ui_state();"));
     }
 
     /// The group pane's tab menu is the preview tab's menu minus the pane-only
