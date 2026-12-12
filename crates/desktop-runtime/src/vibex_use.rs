@@ -869,6 +869,22 @@ impl VibexUseService {
         serde_json::to_value(page).map_err(internal_encode_error)
     }
 
+    /// Searches one readable session. The same read grant that admits
+    /// `vibex_read_session` admits this, and hits carry only the text a read
+    /// would return.
+    fn search_session(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let conn = self.open()?;
+        let session_ref = parse_ref(arguments, "sessionRef", VibexUseResourceKind::Session)?;
+        let session_id = session_reference(&session_ref)?;
+        self.require_readable(&conn, actor, &session_id)?;
+        let page = read::session_search(&conn, &session_ref, arguments)?;
+        serde_json::to_value(page).map_err(internal_encode_error)
+    }
+
     /// Builds one bounded page of product-visible session content.
     ///
     /// Raw provider logs, credentials and private authentication paths never
@@ -5542,6 +5558,7 @@ impl VibexUseToolHost for VibexUseService {
                 VibexUseTool::ListSessions => self.list_sessions(&actor, &arguments),
                 VibexUseTool::GetSession => self.get_session(&actor, &arguments),
                 VibexUseTool::ReadSession => self.read_session(&actor, &arguments),
+                VibexUseTool::SearchSession => self.search_session(&actor, &arguments),
                 VibexUseTool::CreateSession => self.create_session(&actor, &arguments).await,
                 VibexUseTool::Delegate => self.delegate(&actor, &arguments).await,
                 VibexUseTool::SendMessage => self.send_message(&actor, &arguments),

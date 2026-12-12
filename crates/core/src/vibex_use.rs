@@ -611,8 +611,8 @@ pub fn vibex_use_route_note(mentions: &[VibexUseMention]) -> Option<String> {
         "The user addressed these collaborators and conversations in the request above."
             .to_string(),
         "Use the Vibex-use session tools (vibex_discover, vibex_delegate, vibex_send_message, \
-         vibex_wait, vibex_get_tasks, vibex_read_session) to act on them; the references below \
-         are the identity to pass, not an authorization."
+         vibex_wait, vibex_get_tasks, vibex_read_session, vibex_search_session) to act on them; \
+         the references below are the identity to pass, not an authorization."
             .to_string(),
     ];
     let mut seen = std::collections::BTreeSet::new();
@@ -911,6 +911,7 @@ pub enum VibexUseTool {
     ListSessions,
     GetSession,
     ReadSession,
+    SearchSession,
     CreateSession,
     Delegate,
     SendMessage,
@@ -949,11 +950,12 @@ pub enum VibexUseTool {
 }
 
 impl VibexUseTool {
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 40] = [
         Self::Discover,
         Self::ListSessions,
         Self::GetSession,
         Self::ReadSession,
+        Self::SearchSession,
         Self::CreateSession,
         Self::Delegate,
         Self::SendMessage,
@@ -997,6 +999,7 @@ impl VibexUseTool {
             Self::ListSessions => "vibex_list_sessions",
             Self::GetSession => "vibex_get_session",
             Self::ReadSession => "vibex_read_session",
+            Self::SearchSession => "vibex_search_session",
             Self::CreateSession => "vibex_create_session",
             Self::Delegate => "vibex_delegate",
             Self::SendMessage => "vibex_send_message",
@@ -1065,6 +1068,7 @@ impl VibexUseTool {
                 | Self::ListSessions
                 | Self::GetSession
                 | Self::ReadSession
+                | Self::SearchSession
                 | Self::GetOperation
                 | Self::GetTasks
                 | Self::Wait
@@ -1217,6 +1221,11 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
         VibexUseTool::ReadSession => {
             "Read bounded, ordered content of one session. Pick exactly one of latest, after or \
              before; the response returns a cursor bound to the session and view."
+        }
+        VibexUseTool::SearchSession => {
+            "Search the content of one readable session for words or a quoted phrase. Hits come \
+             back ranked with a short snippet and their sequence; expand a hit with \
+             vibex_read_session fromSequence/throughSequence around it."
         }
         VibexUseTool::CreateSession => {
             "Create a new logical Agent session from a discovery selection. The response carries \
@@ -1450,6 +1459,25 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 "maxChars": { "type": "integer", "minimum": 256, "maximum": 64000 }
             },
             "required": ["sessionRef"]
+        }),
+        VibexUseTool::SearchSession => json!({
+            "type": "object",
+            "properties": {
+                "sessionRef": string("vibex://session/..."),
+                "query": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "description": "Words to find, case-insensitive. Every word must appear in a \
+                                    hit; wrap words in double quotes to require them as a phrase."
+                },
+                "view": { "type": "string", "enum": ["summary", "conversation", "timeline"] },
+                "fromSequence": { "type": "integer", "minimum": 1 },
+                "throughSequence": { "type": "integer", "minimum": 1 },
+                "maxHits": { "type": "integer", "minimum": 1, "maximum": 50 },
+                "snippetChars": { "type": "integer", "minimum": 40, "maximum": 1000 }
+            },
+            "required": ["sessionRef", "query"]
         }),
         VibexUseTool::CreateSession => json!({
             "type": "object",
@@ -2772,6 +2800,48 @@ pub struct SessionReadPage {
     pub has_more: bool,
     pub truncated: bool,
     /// What was left out and how to continue reading it.
+    #[serde(default)]
+    pub notices: Vec<String>,
+}
+
+/// Most hits one search returns.
+pub const VIBEX_USE_MAX_SEARCH_HITS: usize = 50;
+/// Hits returned when the caller does not ask for a number.
+pub const VIBEX_USE_DEFAULT_SEARCH_HITS: usize = 10;
+/// Timeline items one search inspects before it reports a partial scan.
+pub const VIBEX_USE_MAX_SEARCH_SCAN_ITEMS: usize = 20_000;
+
+/// One ranked match inside a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSearchHit {
+    pub sequence: i64,
+    pub kind: String,
+    pub source: String,
+    pub timestamp_ms: i64,
+    /// Relative rank within this result; higher is a better match.
+    pub score: u32,
+    /// Text around the first match, cut on character boundaries.
+    pub snippet: String,
+    #[serde(default)]
+    pub artifact_refs: Vec<VibexUseRef>,
+}
+
+/// The ranked result of searching one session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSearchPage {
+    pub session_ref: VibexUseRef,
+    pub query: String,
+    pub view: SessionReadView,
+    pub hits: Vec<SessionSearchHit>,
+    /// How many items matched before the hit limit was applied.
+    pub total_matches: usize,
+    pub scanned_items: usize,
+    pub snapshot_end_sequence: i64,
+    /// True when the scan stopped at its item budget before the start of the
+    /// requested range; narrow it with fromSequence/throughSequence.
+    pub partial: bool,
     #[serde(default)]
     pub notices: Vec<String>,
 }

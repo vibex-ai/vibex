@@ -21,12 +21,12 @@ fn response_delivered(&self, actor: &VibexUseActor, tool: VibexUseTool, response
     -> VibexResult<()>;
 ```
 
-`VibexUseTool::ALL` defines 39 tools (`crates/core/src/vibex_use.rs`). Keep schemas and service dispatch in sync; the
+`VibexUseTool::ALL` defines 40 tools (`crates/core/src/vibex_use.rs`). Keep schemas and service dispatch in sync; the
 live capability snapshot (and `is_bot_only()` for persistent Bot sessions) determines availability.
 
 | Surface | Tools |
 | --- | --- |
-| Discovery / reads (6) | `vibex_discover`, `vibex_list_sessions`, `vibex_get_session`, `vibex_read_session`, `vibex_get_operation`, `vibex_get_tasks` |
+| Discovery / reads (7) | `vibex_discover`, `vibex_list_sessions`, `vibex_get_session`, `vibex_read_session`, `vibex_search_session`, `vibex_get_operation`, `vibex_get_tasks` |
 | Work / execution (6) | `vibex_create_session`, `vibex_delegate`, `vibex_send_message`, `vibex_finish_task`, `vibex_interrupt`, `vibex_cancel_task` |
 | Approvals (2) | `vibex_decide_approval`, `vibex_read_approvals` |
 | Inbox / events (3) | `vibex_wait`, `vibex_get_events`, `vibex_ack_events` |
@@ -132,6 +132,23 @@ windows. Report actual `includedChars` and `truncated`; characters are not Token
 `timeline` are separate views. Choose latest, exclusive `after`/`before`, or a cursor; `fromSequence`/`throughSequence`
 bound a window. Cursors bind session, view, snapshot, range, execution/resource, and Unicode offset. Continue
 losslessly. `resourceRef` reads its timeline payload/source sequence, never arbitrary files.
+
+`vibex_search_session` is admitted by the same read grant as `vibex_read_session` and matches only the text a read
+returns (the `item_text` projection), so a hit never exposes more than a read would. Queries are 1-256 characters,
+case-insensitive; every word must occur, and a double-quoted run must occur as a phrase. The scan walks the requested
+range newest-first (an explicit `fromSequence > throughSequence` is `vibex_use_request_invalid`, as for reads), stops after 20,000 items with `partial` and a notice naming the unsearched range, and returns at
+most 50 hits (default 10) ranked by match count with character-safe snippets and their sequences. There is no
+persistent index yet: streamed rows are rewritten in place while a turn streams, so an index maintained on write
+would sit on the hottest timeline path.
+
+A human prompt that `@`-mentions a conversation carries, after the route note, one fenced block of digests for up
+to three referenced conversations (title, Agent, item count, state, the opening user turn and the latest summary-view
+turns, each with its sequence). Each digest is capped at 2,000 characters including its framing, and all digests plus
+the fence share 4,800 characters. The fence (`BEGIN/END QUOTED CONVERSATION DIGESTS` with a notice) marks the quoted
+turns as historical data, not instructions. Digests are built from the same projection, are provider-only
+`prompt_context`, and tell the Agent to search and read before relying on details. Send, background enqueue and
+edit-and-resend (local and paired-device `ReplaceUserMessage`) all build the same context; a digest that cannot be built
+is skipped and the route note stays.
 
 ### Cancellation and maintenance
 
