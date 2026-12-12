@@ -6352,7 +6352,7 @@ impl crate::BotBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime.bots().delete_bot(&bot_id).map_err(Into::into)
+            runtime.bots().delete_bot(&bot_id).await.map_err(Into::into)
         })
     }
 
@@ -6384,7 +6384,7 @@ impl crate::BotBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime.bots().resume_all_bots().map_err(Into::into)
+            runtime.bots().resume_all_bots().await.map_err(Into::into)
         })
     }
 
@@ -6745,7 +6745,7 @@ impl crate::BotBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime.bots().ask_btw(request).map_err(Into::into)
+            runtime.bots().ask_btw(request).await.map_err(Into::into)
         })
     }
 

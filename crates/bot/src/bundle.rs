@@ -20,10 +20,16 @@ use vibex_core::{
     BotBundleManifest, BotExportBundleResult, BotRecord, VibexError, VibexResult, unix_timestamp_ms,
 };
 
-use crate::home_fs::{BotHomeFs, sha256_hex};
+use crate::home_fs::{
+    BotHomeFs, is_reserved_memory_topic, sanitize_filename_component, sha256_hex,
+};
 use crate::redaction::redact_secrets;
 
 pub const BOT_BUNDLE_FORMAT_VERSION: u32 = 1;
+pub const BOT_BUNDLE_MAX_ARCHIVE_BYTES: usize = 4 * 1024 * 1024;
+pub const BOT_BUNDLE_MAX_ENTRIES: usize = 64;
+pub const BOT_BUNDLE_MAX_ENTRY_BYTES: u64 = 512 * 1024;
+pub const BOT_BUNDLE_MAX_TOTAL_UNCOMPRESSED_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Decoded and verified contents extracted from a `.vibex-bot.tar.gz` bundle.
 #[derive(Debug, Clone, PartialEq)]
@@ -60,27 +66,34 @@ pub fn export_bot_bundle(
             total_redactions += res.redaction_count;
             memory_files.insert("memory/MEMORY.md".to_string(), res.sanitized);
         }
-        if paths.memory_dir.exists()
-            && let Ok(entries) = std::fs::read_dir(&paths.memory_dir)
-        {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if !file_name.ends_with(".md")
-                    || file_name == "MEMORY.md"
-                    || file_name == "archive.md"
-                {
-                    continue;
-                }
-                if let Ok(raw) = std::fs::read_to_string(&path) {
-                    let res = redact_secrets(&raw);
-                    total_redactions += res.redaction_count;
-                    memory_files.insert(format!("memory/topics/{file_name}"), res.sanitized);
+        for dir in [&paths.memory_topics_dir, &paths.memory_dir] {
+            if !dir.exists() {
+                continue;
+            }
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if !file_name.ends_with(".md")
+                        || file_name.eq_ignore_ascii_case("MEMORY.md")
+                        || file_name.eq_ignore_ascii_case("archive.md")
+                    {
+                        continue;
+                    }
+                    let topic_key = format!("memory/topics/{file_name}");
+                    if memory_files.contains_key(&topic_key) {
+                        continue;
+                    }
+                    if let Ok(raw) = std::fs::read_to_string(&path) {
+                        let res = redact_secrets(&raw);
+                        total_redactions += res.redaction_count;
+                        memory_files.insert(topic_key, res.sanitized);
+                    }
                 }
             }
         }
@@ -148,8 +161,18 @@ pub fn export_bot_bundle(
 /// Decodes and validates a `.vibex-bot.tar.gz` base64 archive, applying a
 /// second-pass secret scrub on imported text and rejecting path traversal.
 pub fn import_bot_bundle_from_base64(archive_base64: &str) -> VibexResult<ImportedBotBundle> {
+    let trimmed = archive_base64.trim();
+    if trimmed.len() > BOT_BUNDLE_MAX_ARCHIVE_BYTES.saturating_mul(2) {
+        return Err(VibexError::validation(
+            "bot_bundle_too_large",
+            format!(
+                "bot bundle exceeds maximum encoded archive size ({} bytes)",
+                BOT_BUNDLE_MAX_ARCHIVE_BYTES
+            ),
+        ));
+    }
     let raw_bytes = base64::engine::general_purpose::STANDARD
-        .decode(archive_base64.trim())
+        .decode(trimmed)
         .map_err(|err| {
             VibexError::validation(
                 "bot_bundle_invalid_base64",
@@ -161,6 +184,15 @@ pub fn import_bot_bundle_from_base64(archive_base64: &str) -> VibexResult<Import
 
 /// Decodes and validates raw `.vibex-bot.tar.gz` bytes.
 pub fn import_bot_bundle_bytes(archive_bytes: &[u8]) -> VibexResult<ImportedBotBundle> {
+    if archive_bytes.len() > BOT_BUNDLE_MAX_ARCHIVE_BYTES {
+        return Err(VibexError::validation(
+            "bot_bundle_too_large",
+            format!(
+                "bot bundle exceeds maximum compressed size of {} bytes",
+                BOT_BUNDLE_MAX_ARCHIVE_BYTES
+            ),
+        ));
+    }
     let decoder = GzDecoder::new(Cursor::new(archive_bytes));
     let mut archive = tar::Archive::new(decoder);
 
@@ -168,6 +200,8 @@ pub fn import_bot_bundle_bytes(archive_bytes: &[u8]) -> VibexResult<ImportedBotB
     let mut soul: Option<String> = None;
     let mut global_memory: Option<String> = None;
     let mut topic_memories: BTreeMap<String, String> = BTreeMap::new();
+    let mut entry_count = 0usize;
+    let mut total_uncompressed_bytes = 0u64;
 
     let entries = archive.entries().map_err(|err| {
         VibexError::validation(
@@ -177,12 +211,29 @@ pub fn import_bot_bundle_bytes(archive_bytes: &[u8]) -> VibexResult<ImportedBotB
     })?;
 
     for entry_res in entries {
-        let mut entry = entry_res.map_err(|err| {
+        entry_count += 1;
+        if entry_count > BOT_BUNDLE_MAX_ENTRIES {
+            return Err(VibexError::validation(
+                "bot_bundle_too_many_entries",
+                format!("bot bundle exceeds maximum entry count ({BOT_BUNDLE_MAX_ENTRIES})"),
+            ));
+        }
+        let entry = entry_res.map_err(|err| {
             VibexError::validation(
                 "bot_bundle_corrupt_entry",
                 format!("corrupt archive entry: {err}"),
             )
         })?;
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_dir() {
+            continue;
+        }
+        if !entry_type.is_file() {
+            return Err(VibexError::validation(
+                "bot_bundle_unsupported_entry_type",
+                "bot bundle may only contain regular files",
+            ));
+        }
         let path = entry.path().map_err(|err| {
             VibexError::validation(
                 "bot_bundle_invalid_path",
@@ -190,15 +241,51 @@ pub fn import_bot_bundle_bytes(archive_bytes: &[u8]) -> VibexResult<ImportedBotB
             )
         })?;
         let rel = path.to_string_lossy().replace('\\', "/");
-        if rel.starts_with('/') || rel.split('/').any(|seg| seg == "..") {
+        if rel.starts_with('/') || rel.contains('\0') || rel.split('/').any(|seg| seg == "..") {
             return Err(VibexError::validation(
                 "bot_bundle_path_traversal",
                 format!("unsafe archive path `{rel}` rejected"),
             ));
         }
 
-        let mut content = String::new();
-        entry.read_to_string(&mut content).map_err(|err| {
+        let declared_size = entry.size();
+        if declared_size > BOT_BUNDLE_MAX_ENTRY_BYTES {
+            return Err(VibexError::validation(
+                "bot_bundle_entry_too_large",
+                format!(
+                    "archive entry `{rel}` exceeds maximum size of {BOT_BUNDLE_MAX_ENTRY_BYTES} bytes"
+                ),
+            ));
+        }
+        let mut raw_buf = Vec::with_capacity(declared_size.min(64 * 1024) as usize);
+        entry
+            .take(BOT_BUNDLE_MAX_ENTRY_BYTES + 1)
+            .read_to_end(&mut raw_buf)
+            .map_err(|err| {
+                VibexError::validation(
+                    "bot_bundle_unreadable_entry",
+                    format!("failed to read `{rel}`: {err}"),
+                )
+            })?;
+        if raw_buf.len() as u64 > BOT_BUNDLE_MAX_ENTRY_BYTES {
+            return Err(VibexError::validation(
+                "bot_bundle_entry_too_large",
+                format!(
+                    "archive entry `{rel}` exceeds maximum size of {BOT_BUNDLE_MAX_ENTRY_BYTES} bytes"
+                ),
+            ));
+        }
+        total_uncompressed_bytes = total_uncompressed_bytes.saturating_add(raw_buf.len() as u64);
+        if total_uncompressed_bytes > BOT_BUNDLE_MAX_TOTAL_UNCOMPRESSED_BYTES {
+            return Err(VibexError::validation(
+                "bot_bundle_uncompressed_too_large",
+                format!(
+                    "bot bundle exceeds maximum uncompressed size of {BOT_BUNDLE_MAX_TOTAL_UNCOMPRESSED_BYTES} bytes"
+                ),
+            ));
+        }
+
+        let content = String::from_utf8(raw_buf).map_err(|err| {
             VibexError::validation(
                 "bot_bundle_unreadable_entry",
                 format!("failed to read `{rel}` as UTF-8: {err}"),
@@ -229,10 +316,18 @@ pub fn import_bot_bundle_bytes(archive_bytes: &[u8]) -> VibexResult<ImportedBotB
             }
             other if other.starts_with("memory/topics/") && other.ends_with(".md") => {
                 let topic_file = other.trim_start_matches("memory/topics/");
-                let slug = topic_file.trim_end_matches(".md").to_string();
-                if !slug.is_empty() && !slug.contains('/') {
-                    topic_memories.insert(slug, redact_secrets(&content).sanitized);
+                let raw_slug = topic_file.trim_end_matches(".md");
+                if raw_slug.is_empty() || raw_slug.contains('/') {
+                    continue;
                 }
+                if is_reserved_memory_topic(raw_slug) {
+                    return Err(VibexError::validation(
+                        "bot_bundle_reserved_topic_name",
+                        format!("topic archive entry `{other}` uses a reserved memory filename"),
+                    ));
+                }
+                let safe_slug = sanitize_filename_component(raw_slug);
+                topic_memories.insert(safe_slug, redact_secrets(&content).sanitized);
             }
             _ => {
                 // Ignore unknown extra files safely.
@@ -351,5 +446,46 @@ mod tests {
         assert!(!mem.contains("ghp_1234567890"));
 
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    fn build_custom_archive(
+        build: impl FnOnce(&mut tar::Builder<flate2::write::GzEncoder<Vec<u8>>>),
+    ) -> String {
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut tar = tar::Builder::new(encoder);
+        build(&mut tar);
+        let gz = tar.into_inner().unwrap();
+        let bytes = gz.finish().unwrap();
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    #[test]
+    fn bundle_import_rejects_symlinks_reserved_topics_and_oversized_entries() {
+        // 1. Symlink entry must be rejected
+        let symlink_b64 = build_custom_archive(|tar| {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_mode(0o777);
+            tar.append_link(&mut header, "memory/topics/link.md", "/etc/passwd")
+                .unwrap();
+        });
+        let err = import_bot_bundle_from_base64(&symlink_b64).expect_err("reject symlink");
+        assert_eq!(err.code, "bot_bundle_unsupported_entry_type");
+
+        // 2. Reserved topic filename (`memory/topics/MEMORY.md`) must be rejected
+        let reserved_b64 = build_custom_archive(|tar| {
+            append_bytes(tar, "memory/topics/MEMORY.md", b"# spoofed").unwrap();
+        });
+        let err = import_bot_bundle_from_base64(&reserved_b64).expect_err("reject reserved topic");
+        assert_eq!(err.code, "bot_bundle_reserved_topic_name");
+
+        // 3. Entry exceeding BOT_BUNDLE_MAX_ENTRY_BYTES must be rejected
+        let huge_b64 = build_custom_archive(|tar| {
+            let payload = vec![b'A'; (BOT_BUNDLE_MAX_ENTRY_BYTES as usize) + 128];
+            append_bytes(tar, "SOUL.md", &payload).unwrap();
+        });
+        let err = import_bot_bundle_from_base64(&huge_b64).expect_err("reject oversized entry");
+        assert_eq!(err.code, "bot_bundle_entry_too_large");
     }
 }

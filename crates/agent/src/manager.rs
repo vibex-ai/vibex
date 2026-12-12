@@ -6141,7 +6141,11 @@ impl AgentManager {
         match permission.risk_category {
             vibex_core::PermissionRiskCategory::FileWrite
             | vibex_core::PermissionRiskCategory::FileDeleteOrMove
-            | vibex_core::PermissionRiskCategory::GitDestructive => Some(format!(
+            | vibex_core::PermissionRiskCategory::GitDestructive
+            | vibex_core::PermissionRiskCategory::FileReadSensitive
+            | vibex_core::PermissionRiskCategory::Network
+            | vibex_core::PermissionRiskCategory::ProviderConfigExport
+            | vibex_core::PermissionRiskCategory::CustomTool => Some(format!(
                 "Look Around read-only guard blocked {:?} action: {}",
                 permission.risk_category, permission.title
             )),
@@ -6168,7 +6172,6 @@ impl AgentManager {
                     )),
                 }
             }
-            _ => None,
         }
     }
 

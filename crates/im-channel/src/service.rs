@@ -2648,7 +2648,20 @@ impl ImChannelService {
             "off" | "false" | "resume" => false,
             _ => !bot.paused,
         };
-        let updated = vibex_db::BotRepository::set_paused(&conn, &bot.id, next_paused)?;
+        drop(conn);
+        let updated = match self
+            .inner
+            .config
+            .agent
+            .set_bot_paused(&bot.id, next_paused)
+            .await?
+        {
+            Some(record) => record,
+            None => {
+                let conn = self.open()?;
+                vibex_db::BotRepository::set_paused(&conn, &bot.id, next_paused)?
+            }
+        };
         let msg = if updated.paused {
             format!(
                 "Paused Bot **{}**. Automated routines and worker wakes are silenced until resumed.",

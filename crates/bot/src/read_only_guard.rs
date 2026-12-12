@@ -91,6 +91,13 @@ fn validate_git_read_only(args: &[String]) -> Result<(), ReadOnlyViolation> {
     while idx < args.len() {
         let arg = args[idx].as_str();
         if arg == "-C" {
+            let Some(path_arg) = args.get(idx + 1) else {
+                return Err(ReadOnlyViolation {
+                    code: "git_missing_path",
+                    message: "git `-C` requires a repository path".to_string(),
+                });
+            };
+            validate_read_path_arg("git", path_arg, true)?;
             idx += 2;
             continue;
         }
@@ -135,6 +142,7 @@ fn validate_git_read_only(args: &[String]) -> Result<(), ReadOnlyViolation> {
                     || flag.starts_with("--output=")
                     || flag == "-o"
                     || flag == "--ext-diff"
+                    || flag == "--no-index"
                     || flag.starts_with("--textconv")
                 {
                     return Err(ReadOnlyViolation {
@@ -259,6 +267,9 @@ fn validate_simple_fs_read(bin: &str, args: &[String]) -> Result<(), ReadOnlyVio
                 message: format!("flag `{arg}` is forbidden on `{bin}`"),
             });
         }
+        if !arg.starts_with('-') {
+            validate_read_path_arg(bin, arg, false)?;
+        }
     }
     Ok(())
 }
@@ -276,7 +287,89 @@ fn validate_search_read(bin: &str, args: &[String]) -> Result<(), ReadOnlyViolat
                 message: format!("command execution flag `{arg}` is forbidden on `{bin}`"),
             });
         }
+        if !arg.starts_with('-') {
+            validate_read_path_arg(bin, arg, false)?;
+        }
     }
+    Ok(())
+}
+
+fn validate_read_path_arg(
+    bin: &str,
+    arg: &str,
+    allow_absolute_workspace: bool,
+) -> Result<(), ReadOnlyViolation> {
+    let normalized = arg.replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+
+    // Block shell variable / home tilde expansion and parent directory traversal.
+    if normalized.starts_with('~')
+        || normalized.contains("$HOME")
+        || normalized.contains("${")
+        || normalized == ".."
+        || normalized.starts_with("../")
+        || normalized.ends_with("/..")
+        || normalized.contains("/../")
+    {
+        return Err(ReadOnlyViolation {
+            code: "sensitive_path_forbidden",
+            message: format!("path `{arg}` is outside workspace boundary in read-only `{bin}`"),
+        });
+    }
+
+    // Block absolute paths on generic fs/search utilities (git -C may target an allowlisted repo path).
+    let is_abs = normalized.starts_with('/')
+        || (normalized.len() >= 2
+            && normalized.as_bytes()[0].is_ascii_alphabetic()
+            && normalized.as_bytes()[1] == b':');
+    if is_abs && !allow_absolute_workspace {
+        return Err(ReadOnlyViolation {
+            code: "absolute_path_forbidden",
+            message: format!("absolute path `{arg}` is forbidden on `{bin}` in read-only mode"),
+        });
+    }
+
+    // Even when absolute paths are allowed (e.g. `git -C`), never allow sensitive system/secret locations.
+    const SENSITIVE_SUBSTRINGS: &[&str] = &[
+        "/etc/",
+        "/proc/",
+        "/sys/",
+        "/root/",
+        "/.ssh",
+        ".ssh/",
+        "/.aws",
+        ".aws/",
+        "/.gnupg",
+        ".gnupg/",
+        "/.kube",
+        ".kube/",
+        "/.docker",
+        ".docker/",
+        "/.netrc",
+        ".netrc",
+        "/.npmrc",
+        ".npmrc",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+    ];
+    if matches!(
+        lower.trim_end_matches('/'),
+        "/etc" | "/proc" | "/sys" | "/root"
+    ) || SENSITIVE_SUBSTRINGS.iter().any(|s| lower.contains(s))
+        || lower == ".env"
+        || lower.ends_with("/.env")
+        || lower.contains("/.env.")
+        || lower.starts_with(".env.")
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+    {
+        return Err(ReadOnlyViolation {
+            code: "sensitive_path_forbidden",
+            message: format!("reading sensitive path `{arg}` is forbidden in read-only `{bin}`"),
+        });
+    }
+
     Ok(())
 }
 
@@ -397,6 +490,29 @@ mod tests {
             assert!(
                 validate_read_only_command(cmd).is_err(),
                 "expected forbidden escape to be rejected: `{cmd}`"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_sensitive_paths_parent_traversal_and_git_no_index() {
+        let forbidden = [
+            "cat ~/.ssh/id_rsa",
+            "cat /etc/passwd",
+            "head -n 20 ../../.env",
+            "tail .env.production",
+            "ls /root",
+            "rg secret /etc/shadow",
+            "fd . ~/.aws",
+            "git diff --no-index Cargo.toml /etc/passwd",
+            "git -C",
+            "git -C ~/.ssh status",
+            "git -C /etc status",
+        ];
+        for cmd in forbidden {
+            assert!(
+                validate_read_only_command(cmd).is_err(),
+                "expected sensitive/escape read to be rejected: `{cmd}`"
             );
         }
     }

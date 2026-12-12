@@ -2,16 +2,18 @@
 
 use std::sync::Arc;
 
+use crate::bot::BotHandle;
 use crate::catalog::RuntimeOptionCatalogService;
 use async_trait::async_trait;
 use tokio::sync::broadcast;
 use vibex_agent::{AgentManager, RuntimeSelectionService};
 use vibex_core::{
-    AgentNotificationIntent, AgentSession, AgentSessionRuntimeSelectionState,
-    CreateAgentSessionRequest, FetchTimelineRequest, ImRuntimeAgentChoice, ImRuntimeChoice,
-    ImRuntimeOptions, ImRuntimeProviderChoice, ResolveElicitationRequest, ResolvePermissionRequest,
-    RuntimeOptionAvailability, SendAgentMessageRequest, SetDesiredAgentSessionRuntimeRequest,
-    TimelineItem, TimelineLiveEvent, TimelinePage, VibexResult, VibexSessionId,
+    AgentNotificationIntent, AgentSession, AgentSessionRuntimeSelectionState, BotId,
+    BotInputAuthority, BotRecord, CreateAgentSessionRequest, FetchTimelineRequest,
+    ImRuntimeAgentChoice, ImRuntimeChoice, ImRuntimeOptions, ImRuntimeProviderChoice,
+    ResolveElicitationRequest, ResolvePermissionRequest, RuntimeOptionAvailability,
+    SendAgentMessageRequest, SetDesiredAgentSessionRuntimeRequest, TimelineItem, TimelineLiveEvent,
+    TimelinePage, VibexResult, VibexSessionId,
 };
 use vibex_im_channel::ImAgentPort;
 
@@ -19,6 +21,7 @@ pub struct AgentManagerImPort {
     manager: Arc<AgentManager>,
     runtime_selection: Arc<RuntimeSelectionService>,
     catalog: Arc<RuntimeOptionCatalogService>,
+    bots: BotHandle,
 }
 
 impl AgentManagerImPort {
@@ -26,11 +29,13 @@ impl AgentManagerImPort {
         manager: Arc<AgentManager>,
         runtime_selection: Arc<RuntimeSelectionService>,
         catalog: Arc<RuntimeOptionCatalogService>,
+        bots: BotHandle,
     ) -> Self {
         Self {
             manager,
             runtime_selection,
             catalog,
+            bots,
         }
     }
 }
@@ -79,11 +84,56 @@ impl ImAgentPort for AgentManagerImPort {
         &self,
         request: SendAgentMessageRequest,
     ) -> VibexResult<Vec<TimelineItem>> {
+        if let Ok(Some(bot)) = self.bots.get_bot_for_session(&request.session_id) {
+            return self
+                .bots
+                .send_bot_message_from_agent_request(
+                    &bot.id,
+                    request,
+                    "IM User",
+                    "im_channel",
+                    BotInputAuthority::Owner,
+                )
+                .await;
+        }
         self.manager.send_message(request).await
     }
 
     async fn submit_message(&self, request: SendAgentMessageRequest) -> VibexResult<()> {
+        if let Ok(Some(bot)) = self.bots.get_bot_for_session(&request.session_id) {
+            let bots = self.bots.clone();
+            let bot_id = bot.id.clone();
+            tokio::spawn(async move {
+                if let Err(err) = bots
+                    .send_bot_message_from_agent_request(
+                        &bot_id,
+                        request,
+                        "IM User",
+                        "im_channel",
+                        BotInputAuthority::Owner,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        target: "vibex_im_channel",
+                        bot_id = %bot_id,
+                        error = %err,
+                        "background IM Bot message dispatch failed"
+                    );
+                }
+            });
+            return Ok(());
+        }
         self.manager.submit_message_in_background(request)
+    }
+
+    async fn set_bot_paused(&self, bot_id: &BotId, paused: bool) -> VibexResult<Option<BotRecord>> {
+        let record = if paused {
+            self.bots.pause_bot(bot_id).await?
+        } else {
+            self.bots.resume_bot(bot_id).await?
+        };
+        Ok(Some(record))
     }
 
     async fn interrupt(&self, session_id: &VibexSessionId) -> VibexResult<()> {

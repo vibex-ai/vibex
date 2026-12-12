@@ -52,7 +52,10 @@ pub use dream::{
     DreamSourceTurn, distill_dream_candidates, filter_human_dream_sessions,
 };
 pub use first_look::{FirstLookTracker, VerifiedCheckOutcome};
-pub use home_fs::{BotHomeFs, BotHomePaths, branch_to_bot_name, sha256_hex, slugify_bot_name};
+pub use home_fs::{
+    BotHomeFs, BotHomePaths, branch_to_bot_name, is_reserved_memory_topic, sha256_hex,
+    slugify_bot_name,
+};
 pub use items::{
     BOT_ITEM_STALE_THRESHOLD_MS, BotItemDetail, BotItemFilterCounts, PartitionedBotItems,
     build_item_detail, is_item_stale, partition_bot_items,

@@ -99,6 +99,16 @@ pub trait ImAgentPort: Send + Sync + 'static {
             "this channel host cannot list a session's runtime options",
         ))
     }
+
+    /// Pauses or resumes a Bot through the authoritative Bot runtime so live
+    /// events, expressions, and queued wakes stay synchronized.
+    async fn set_bot_paused(
+        &self,
+        _bot_id: &vibex_core::BotId,
+        _paused: bool,
+    ) -> VibexResult<Option<vibex_core::BotRecord>> {
+        Ok(None)
+    }
 }
 
 /// The Agent port for administrative commands that never run a turn.

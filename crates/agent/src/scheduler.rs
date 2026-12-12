@@ -226,7 +226,7 @@ impl<'a> ScheduledTaskRunner<'a> {
             task.workspace_id.as_ref(),
         )?;
 
-        let (session, effective_prompt) = match &task.target {
+        let (session, effective_prompt, prompt_context, precheck_fingerprint) = match &task.target {
             vibex_core::ScheduledTaskTarget::BotRoutine {
                 bot_id,
                 mode,
@@ -246,6 +246,8 @@ impl<'a> ScheduledTaskRunner<'a> {
                         now_ms,
                         &err,
                     )?;
+                    // Auto-pause orphaned routines so they stop waking the scheduler forever.
+                    let _ = ScheduledTaskRepository::pause(&conn, &task.id);
                     return Ok(outcome_from_run(completed));
                 };
                 if bot.paused || bot.archived_at_ms.is_some() {
@@ -262,27 +264,89 @@ impl<'a> ScheduledTaskRunner<'a> {
                     )?;
                     return Ok(outcome_from_run(completed));
                 }
-                if matches!(
-                    precheck,
-                    vibex_core::ScheduledTaskPrecheckKind::OpenBotItemsStale
-                ) {
-                    let open_items =
-                        vibex_db::BotItemRepository::list_by_bot(&conn, &bot.id, false)?;
-                    if open_items.is_empty() {
-                        let err = VibexError::validation(
-                            "scheduler/precheck_noop",
-                            "deterministic precheck found no open bot items; skipped without waking model",
-                        );
-                        let completed = self.complete_run_with_error(
-                            &task,
-                            run,
-                            ScheduledTaskRunStatus::Skipped,
-                            now_ms,
-                            &err,
-                        )?;
-                        return Ok(outcome_from_run(completed));
+
+                let open_items = vibex_db::BotItemRepository::list_by_bot(&conn, &bot.id, false)?;
+                let mut allowed_project_labels = Vec::new();
+                let mut allowed_repo_paths = Vec::new();
+                for project_id in &bot.allowed_project_ids {
+                    if let Ok(Some(project)) =
+                        vibex_db::WorkspaceRepository::get_project(&conn, project_id)
+                    {
+                        allowed_project_labels.push((project.name, project.root_path.clone()));
+                        allowed_repo_paths.push(project.root_path);
                     }
                 }
+
+                let previous_fingerprint = ScheduledTaskRepository::list_runs(
+                    &conn,
+                    vibex_core::ScheduledTaskRunListRequest {
+                        task_id: Some(task.id.clone()),
+                        session_id: None,
+                        status: None,
+                        limit: Some(8),
+                    },
+                )
+                .ok()
+                .and_then(|runs| {
+                    runs.into_iter().filter(|r| r.id != run.id).find_map(|r| {
+                        r.redacted_diagnostics
+                            .into_iter()
+                            .find(|d| d.key == "precheckFingerprint")
+                            .map(|d| d.value)
+                    })
+                });
+
+                let precheck_spec = match precheck {
+                    vibex_core::ScheduledTaskPrecheckKind::None => None,
+                    vibex_core::ScheduledTaskPrecheckKind::OpenBotItemsStale => {
+                        Some(vibex_bot::BotPrecheckSpec::OverdueItemsPresent {
+                            overdue_threshold_ms: vibex_bot::BOT_ITEM_STALE_THRESHOLD_MS,
+                        })
+                    }
+                    vibex_core::ScheduledTaskPrecheckKind::GitHeadChanged => {
+                        let repo_paths = if allowed_repo_paths.is_empty() {
+                            vec![task.workspace_root.clone()]
+                        } else {
+                            allowed_repo_paths
+                        };
+                        Some(vibex_bot::BotPrecheckSpec::GitHeadChanged { repo_paths })
+                    }
+                };
+
+                let mut next_fingerprint: Option<String> = None;
+                if let Some(spec) = precheck_spec {
+                    match vibex_bot::evaluate_precheck(
+                        &spec,
+                        previous_fingerprint.as_deref(),
+                        &open_items,
+                        now_ms,
+                    ) {
+                        vibex_bot::PrecheckDecision::SkipZeroTokens {
+                            fingerprint,
+                            reason,
+                        } => {
+                            let err = VibexError::validation(
+                                "scheduler/precheck_noop",
+                                format!(
+                                    "deterministic precheck skipped without waking model: {reason}"
+                                ),
+                            )
+                            .with_diagnostic("precheckFingerprint", fingerprint);
+                            let completed = self.complete_run_with_error(
+                                &task,
+                                run,
+                                ScheduledTaskRunStatus::Skipped,
+                                now_ms,
+                                &err,
+                            )?;
+                            return Ok(outcome_from_run(completed));
+                        }
+                        vibex_bot::PrecheckDecision::RunRequired { fingerprint, .. } => {
+                            next_fingerprint = Some(fingerprint);
+                        }
+                    }
+                }
+
                 let bot_workspace_root =
                     vibex_db::WorkspaceRepository::get(&conn, &bot.home_workspace_id)?
                         .map(|(_project, ws)| ws.root_path)
@@ -330,7 +394,7 @@ impl<'a> ScheduledTaskRunner<'a> {
                                     .default_runtime
                                     .clone()
                                     .unwrap_or_else(|| runtime.clone()),
-                                workspace_root: bot_workspace_root,
+                                workspace_root: bot_workspace_root.clone(),
                                 workspace_mode: vibex_core::WorkspaceMode::CurrentCheckout,
                                 title: Some(format!("Routine: {}", task.title)),
                                 safety: Some(session_safety),
@@ -368,6 +432,27 @@ impl<'a> ScheduledTaskRunner<'a> {
                     }
                 };
 
+                // Assemble full Bot system prompt (SOUL.md, MEMORY.md, open items, host rules)
+                // so Routine and LookAround runs never lose Bot identity or durable memory.
+                let vibex_home = self
+                    .manager
+                    .database_path()
+                    .parent()
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_else(|| std::path::PathBuf::from(&bot_workspace_root));
+                let paths = vibex_bot::BotHomePaths::for_slug(&vibex_home, &bot.slug);
+                let assembled =
+                    vibex_bot::BotPromptBuilder::assemble(&vibex_bot::BotPromptContext {
+                        bot: &bot,
+                        paths: &paths,
+                        session_id: &session.id,
+                        open_items: &open_items,
+                        active_workers: &[],
+                        memory_deltas: &[],
+                        allowed_project_labels: &allowed_project_labels,
+                        today_iso: None,
+                    });
+
                 let quiet_hint = if matches!(
                     mode,
                     vibex_core::ScheduledTaskBotRoutineMode::LookAround
@@ -381,7 +466,7 @@ impl<'a> ScheduledTaskRunner<'a> {
                     "[From Routine: {safe_title} · routine · authority=owner_routine]\n{}{quiet_hint}",
                     task.prompt
                 );
-                (session, wrapped)
+                (session, wrapped, Some(assembled.full), next_fingerprint)
             }
             vibex_core::ScheduledTaskTarget::FreshWorkspaceSession => {
                 let session = match self
@@ -410,7 +495,7 @@ impl<'a> ScheduledTaskRunner<'a> {
                         return Ok(outcome_from_run(completed));
                     }
                 };
-                (session, task.prompt.clone())
+                (session, task.prompt.clone(), None, None)
             }
         };
 
@@ -452,7 +537,7 @@ impl<'a> ScheduledTaskRunner<'a> {
                 reasoning_effort: runtime.reasoning_effort.clone(),
                 correlation_id: None,
                 delivery: UserMessageDelivery::Prompt,
-                prompt_context: None,
+                prompt_context,
                 provenance: vibex_core::MessageProvenance::SystemContinuation {
                     policy_id: "scheduled_task".to_string(),
                     trigger_event_id: run.id.as_str().to_string(),
@@ -463,11 +548,14 @@ impl<'a> ScheduledTaskRunner<'a> {
             Ok(_) => {
                 let session = self.manager.get_session(&session.id).await?;
                 if session.state == AgentSessionState::NeedsInput {
-                    let err = VibexError::new(
+                    let mut err = VibexError::new(
                         ErrorCategory::Permission,
                         "scheduler/permission_required",
                         "scheduled task run requires user input or permission",
                     );
+                    if let Some(fp) = precheck_fingerprint {
+                        err = err.with_diagnostic("precheckFingerprint", fp);
+                    }
                     run = self.complete_run_with_error(
                         &task,
                         run,
@@ -476,7 +564,15 @@ impl<'a> ScheduledTaskRunner<'a> {
                         &err,
                     )?;
                 } else {
-                    run = self.complete_run_success(&task, run, now_ms)?;
+                    let extra_diags = precheck_fingerprint
+                        .map(|fp| {
+                            vec![RedactedDiagnostic {
+                                key: "precheckFingerprint".to_string(),
+                                value: fp,
+                            }]
+                        })
+                        .unwrap_or_default();
+                    run = self.complete_run_success(&task, run, now_ms, extra_diags)?;
                 }
             }
             Err(err) => {
@@ -498,6 +594,7 @@ impl<'a> ScheduledTaskRunner<'a> {
         task: &ScheduledTask,
         run: ScheduledTaskRun,
         now_ms: i64,
+        extra_diagnostics: Vec<RedactedDiagnostic>,
     ) -> VibexResult<ScheduledTaskRun> {
         match next_task_state_after_run(Some(task), run.due_at_ms, now_ms) {
             (next_run_at_ms, task_status, diagnostics) if diagnostics.is_empty() => {
@@ -518,7 +615,7 @@ impl<'a> ScheduledTaskRunner<'a> {
                         clear_error_code: true,
                         error_message: None,
                         clear_error_message: true,
-                        redacted_diagnostics: Some(Vec::new()),
+                        redacted_diagnostics: Some(extra_diagnostics),
                     },
                 )?;
                 ScheduledTaskRepository::mark_task_after_run(

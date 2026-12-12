@@ -3733,6 +3733,7 @@ impl DesktopRuntime {
                     manager.clone(),
                     runtime_selection.clone(),
                     runtime_catalog.clone(),
+                    bots.clone(),
                 )),
                 telegram_api_base: None,
                 lark_api_base: None,

@@ -1341,7 +1341,34 @@ impl VibexUseService {
                 )?;
                 return Err(error);
             }
-            self.resolve_workspace(&conn, workspace_ref.as_deref(), &capability)?
+            let workspace = self.resolve_workspace(&conn, workspace_ref.as_deref(), &capability)?;
+            if let Err(error) =
+                self.enforce_bot_code_mutation_authority(&conn, actor, "create a new session")
+            {
+                self.settle_operation(
+                    &conn,
+                    &operation,
+                    VibexUseOperationState::Failed,
+                    Some(&error),
+                )?;
+                return Err(error);
+            }
+            if let Err(error) = self.enforce_bot_project_scope(
+                &conn,
+                actor,
+                &workspace.id,
+                &workspace.project_id,
+                "create sessions",
+            ) {
+                self.settle_operation(
+                    &conn,
+                    &operation,
+                    VibexUseOperationState::Failed,
+                    Some(&error),
+                )?;
+                return Err(error);
+            }
+            workspace
         };
         // A new session is a child of the caller in the permission sense too.
         // Handing it the product default instead of the parent's own safety
@@ -1674,34 +1701,34 @@ impl VibexUseService {
             }
         };
 
-        if let Some(link) =
-            vibex_db::BotSessionRepository::get_by_session(&conn, &actor.session_id)?
-            && let Some(bot) = vibex_db::BotRepository::get(&conn, &link.bot_id)?
-            && !bot.allowed_project_ids.is_empty()
+        if let Err(error) = self.enforce_bot_code_mutation_authority(&conn, actor, "delegate work")
         {
-            let target_session_id = existing.as_ref().unwrap_or(&actor.session_id);
-            if let Ok(Some(target_session)) = SessionRepository::get(&conn, target_session_id)
-                && target_session.workspace_id != bot.home_workspace_id
-                && !bot.allowed_project_ids.contains(&target_session.project_id)
-            {
-                let error = VibexError::validation(
-                    "bot_project_not_allowed",
-                    format!(
-                        "Bot '{}' is not authorized to delegate work in project '{}'. Ask the owner to grant project access first.",
-                        bot.name,
-                        target_session.project_id.as_str()
-                    ),
-                )
-                .with_diagnostic("botId", bot.id.as_str())
-                .with_diagnostic("projectId", target_session.project_id.as_str());
-                self.settle_operation(
-                    &conn,
-                    &operation,
-                    VibexUseOperationState::Failed,
-                    Some(&error),
-                )?;
-                return Err(error);
-            }
+            self.settle_operation(
+                &conn,
+                &operation,
+                VibexUseOperationState::Failed,
+                Some(&error),
+            )?;
+            return Err(error);
+        }
+
+        let target_session_id = existing.as_ref().unwrap_or(&actor.session_id);
+        if let Ok(Some(target_session)) = SessionRepository::get(&conn, target_session_id)
+            && let Err(error) = self.enforce_bot_project_scope(
+                &conn,
+                actor,
+                &target_session.workspace_id,
+                &target_session.project_id,
+                "delegate work",
+            )
+        {
+            self.settle_operation(
+                &conn,
+                &operation,
+                VibexUseOperationState::Failed,
+                Some(&error),
+            )?;
+            return Err(error);
         }
 
         let started = if let Some(session_id) = existing {
@@ -3881,6 +3908,34 @@ impl VibexUseService {
                 "session not found",
             )
         })?;
+        if let Err(error) = self.enforce_bot_code_mutation_authority(
+            &conn,
+            actor,
+            "send messages to other sessions",
+        ) {
+            self.settle_operation(
+                &conn,
+                &operation,
+                VibexUseOperationState::Failed,
+                Some(&error),
+            )?;
+            return Err(error);
+        }
+        if let Err(error) = self.enforce_bot_project_scope(
+            &conn,
+            actor,
+            &session.workspace_id,
+            &session.project_id,
+            "send messages",
+        ) {
+            self.settle_operation(
+                &conn,
+                &operation,
+                VibexUseOperationState::Failed,
+                Some(&error),
+            )?;
+            return Err(error);
+        }
         if matches!(
             session.state,
             AgentSessionState::Closed | AgentSessionState::Archived
@@ -5587,6 +5642,67 @@ impl VibexUseService {
         Ok((bots, bot))
     }
 
+    fn resolve_bot_turn_authority(
+        &self,
+        bots: &crate::BotHandle,
+        session_id: &VibexSessionId,
+    ) -> (vibex_core::BotInputAuthority, Option<String>) {
+        // Fail-closed: if no active turn context or timeline provenance can be
+        // established, treat the turn as untrusted InfoOnly rather than Owner.
+        bots.active_turn_context(session_id)
+            .unwrap_or((vibex_core::BotInputAuthority::InfoOnly, None))
+    }
+
+    fn enforce_bot_project_scope(
+        &self,
+        conn: &DbConnection,
+        actor: &VibexUseActor,
+        target_workspace_id: &vibex_core::WorkspaceId,
+        target_project_id: &vibex_core::ProjectId,
+        action_label: &str,
+    ) -> VibexResult<()> {
+        if let Some(link) = vibex_db::BotSessionRepository::get_by_session(conn, &actor.session_id)?
+            && let Some(bot) = vibex_db::BotRepository::get(conn, &link.bot_id)?
+            && !bot.allowed_project_ids.is_empty()
+            && *target_workspace_id != bot.home_workspace_id
+            && !bot.allowed_project_ids.contains(target_project_id)
+        {
+            return Err(VibexError::validation(
+                "bot_project_not_allowed",
+                format!(
+                    "Bot '{}' is not authorized to {action_label} in project '{}'. Ask the owner to grant project access first.",
+                    bot.name,
+                    target_project_id.as_str()
+                ),
+            )
+            .with_diagnostic("botId", bot.id.as_str())
+            .with_diagnostic("projectId", target_project_id.as_str()));
+        }
+        Ok(())
+    }
+
+    fn enforce_bot_code_mutation_authority(
+        &self,
+        conn: &DbConnection,
+        actor: &VibexUseActor,
+        action_label: &str,
+    ) -> VibexResult<()> {
+        if let Some(bots) = self.bots.get()
+            && vibex_db::BotSessionRepository::get_by_session(conn, &actor.session_id)?.is_some()
+        {
+            let (authority, _) = self.resolve_bot_turn_authority(bots, &actor.session_id);
+            if !vibex_bot::ProvenancePolicy::can_dispatch_code_mutation(authority) {
+                return Err(VibexError::validation(
+                    "bot_authority_denied",
+                    format!(
+                        "cannot {action_label} during an info-only Bot turn; surface a proposal to the owner instead"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn parse_memory_scope(
         arguments: &serde_json::Value,
     ) -> VibexResult<vibex_core::BotMemoryScope> {
@@ -5611,9 +5727,8 @@ impl VibexUseService {
         let scope = Self::parse_memory_scope(arguments)?;
         let topic = optional_string(arguments, "topic", 128);
         let until = optional_string(arguments, "until", 32);
-        let (authority, current_user_turn) = bots
-            .active_turn_context(&actor.session_id)
-            .unwrap_or((vibex_core::BotInputAuthority::Owner, None));
+        let (authority, current_user_turn) =
+            self.resolve_bot_turn_authority(bots, &actor.session_id);
         let (entry, diverted_to_archive) = bots.save_memory_guarded(
             &bot.id,
             vibex_bot::MemorySaveRequest {
@@ -5646,6 +5761,17 @@ impl VibexUseService {
         let query = required_string(arguments, "query", 512)?;
         let scope = Self::parse_memory_scope(arguments)?;
         let topic = optional_string(arguments, "topic", 128);
+        let (authority, _) = self.resolve_bot_turn_authority(bots, &actor.session_id);
+        if matches!(
+            scope,
+            vibex_core::BotMemoryScope::Global | vibex_core::BotMemoryScope::Topic
+        ) && !vibex_bot::ProvenancePolicy::can_write_instruction_memory(authority)
+        {
+            return Err(VibexError::validation(
+                "bot_memory_authority_denied",
+                "info_only turns cannot delete durable Bot memory",
+            ));
+        }
         let entry = bots.forget_memory(
             &bot.id,
             scope,
@@ -5931,6 +6057,13 @@ impl VibexUseService {
         arguments: &serde_json::Value,
     ) -> VibexResult<serde_json::Value> {
         let (bots, caller_bot) = self.require_bot_context(actor)?;
+        let (authority, _) = self.resolve_bot_turn_authority(bots, &actor.session_id);
+        if !vibex_bot::ProvenancePolicy::can_dispatch_code_mutation(authority) {
+            return Err(VibexError::validation(
+                "bot_authority_denied",
+                "info_only turns cannot create new Bots; ask the owner first",
+            ));
+        }
         let name = required_string(arguments, "name", 80)?;
         let description = optional_string(arguments, "description", 512);
         let soul = optional_string(arguments, "soul", 16 * 1024);
@@ -6115,12 +6248,25 @@ impl VibexUseService {
         arguments: &serde_json::Value,
     ) -> VibexResult<serde_json::Value> {
         let (bots, caller_bot) = self.require_bot_context(actor)?;
+        let (authority, _) = self.resolve_bot_turn_authority(bots, &actor.session_id);
+        if !vibex_bot::ProvenancePolicy::can_dispatch_code_mutation(authority) {
+            return Err(VibexError::validation(
+                "bot_authority_denied",
+                "info_only turns cannot create scheduled Bot routines; ask the owner first",
+            ));
+        }
         let title = required_string(arguments, "title", 160)?;
         let prompt = required_string(arguments, "prompt", 8192)?;
         let target_bot = match optional_string(arguments, "targetBot", 128) {
             Some(target_ref) => Self::resolve_bot_by_ref(bots, &target_ref)?,
             None => caller_bot.clone(),
         };
+        if target_bot.id != caller_bot.id && authority != vibex_core::BotInputAuthority::Owner {
+            return Err(VibexError::validation(
+                "bot_authority_denied",
+                "only direct owner turns may schedule routines on another Bot",
+            ));
+        }
         let now_ms = unix_timestamp_ms();
         let schedule_kind =
             optional_string(arguments, "scheduleKind", 32).unwrap_or_else(|| "daily".to_string());
@@ -6436,12 +6582,25 @@ impl VibexUseService {
         arguments: &serde_json::Value,
     ) -> VibexResult<serde_json::Value> {
         let (bots, caller_bot) = self.require_bot_context(actor)?;
+        let (authority, _) = self.resolve_bot_turn_authority(bots, &actor.session_id);
+        if !vibex_bot::ProvenancePolicy::can_dispatch_code_mutation(authority) {
+            return Err(VibexError::validation(
+                "bot_authority_denied",
+                "info_only turns cannot update Bot avatars; ask the owner first",
+            ));
+        }
         let caller_bot_id = caller_bot.id.clone();
         let target_bot = match optional_string(arguments, "targetBot", 128) {
             Some(target_ref) => Self::resolve_bot_by_ref(bots, &target_ref)?,
             None => caller_bot,
         };
         let is_self_update = target_bot.id == caller_bot_id;
+        if !is_self_update && authority != vibex_core::BotInputAuthority::Owner {
+            return Err(VibexError::validation(
+                "bot_authority_denied",
+                "only direct owner turns may update another Bot's avatar",
+            ));
+        }
 
         let tile_color = optional_string(arguments, "tileColor", 32)
             .or_else(|| optional_string(arguments, "color", 32))

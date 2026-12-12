@@ -2,10 +2,10 @@
 //! automatic overflow archiving, append-only Undo journal, and anti-accidental
 //! deletion turn baselines.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use vibex_core::{
@@ -14,7 +14,7 @@ use vibex_core::{
     BotMemoryTopicSummary, BotRecord, VibexError, VibexResult, VibexSessionId, unix_timestamp_ms,
 };
 
-use crate::home_fs::{BotHomeFs, BotHomePaths, atomic_write};
+use crate::home_fs::{BotHomeFs, BotHomePaths, atomic_write, is_reserved_memory_topic};
 use crate::redaction::redact_secrets;
 
 /// Request to save a durable fact/preference/note into a Bot's Markdown memory.
@@ -67,6 +67,13 @@ impl BotMemoryService {
         map.entry(bot_id.clone())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
+    }
+
+    /// Removes the per-Bot mutex entry when a Bot is permanently deleted.
+    pub fn remove_bot_lock(&self, bot_id: &BotId) {
+        if let Ok(mut map) = self.locks.lock() {
+            map.remove(bot_id);
+        }
     }
 
     /// Saves a redacted entry into `MEMORY.md`, a thread note, or a topic file,
@@ -227,7 +234,7 @@ impl BotMemoryService {
             return Ok(entries[pos].clone());
         }
 
-        let target_path = paths.home_dir.join(&entries[pos].target_file);
+        let target_path = resolve_safe_memory_undo_path(&paths, &entries[pos].target_file)?;
         atomic_write(&target_path, entries[pos].previous_content.as_bytes())?;
         entries[pos].undone = true;
         let updated = entries[pos].clone();
@@ -475,9 +482,15 @@ fn resolve_memory_target(
                         "topic-scoped memory requires a non-empty topic name",
                     )
                 })?;
+            if is_reserved_memory_topic(topic) {
+                return Err(VibexError::validation(
+                    "bot_topic_memory_reserved_name",
+                    format!("topic name '{topic}' is reserved and cannot be used for topic memory"),
+                ));
+            }
             let path = paths.topic_memory_path(topic);
             let label = format!(
-                "memory/{}",
+                "memory/topics/{}",
                 path.file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("topic.md")
@@ -490,6 +503,65 @@ fn resolve_memory_target(
             ))
         }
     }
+}
+
+fn resolve_safe_memory_undo_path(paths: &BotHomePaths, rel_target: &str) -> VibexResult<PathBuf> {
+    let trimmed = rel_target.trim();
+    if trimmed.is_empty() || trimmed.contains('\\') || trimmed.contains('\0') {
+        return Err(VibexError::validation(
+            "bot_memory_undo_invalid_path",
+            "memory journal entry references an invalid target path",
+        ));
+    }
+    let rel = Path::new(trimmed);
+    let mut normal_segments: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => normal_segments.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(VibexError::validation(
+                    "bot_memory_undo_path_traversal",
+                    format!("unsafe memory undo path `{trimmed}` rejected"),
+                ));
+            }
+        }
+    }
+    if normal_segments.len() < 2 || normal_segments[0] != "memory" {
+        return Err(VibexError::validation(
+            "bot_memory_undo_outside_memory_dir",
+            format!("memory undo target `{trimmed}` must stay inside memory/"),
+        ));
+    }
+    let mut resolved = paths.home_dir.clone();
+    for seg in &normal_segments {
+        resolved.push(seg);
+    }
+    if paths.memory_dir.exists()
+        && let Ok(canon_mem) = fs::canonicalize(&paths.memory_dir)
+    {
+        // Verify any existing ancestor does not symlink outside `memory_dir`.
+        let mut cursor = resolved.parent();
+        while let Some(dir) = cursor {
+            if dir.exists() {
+                let canon_dir = fs::canonicalize(dir).map_err(|err| {
+                    VibexError::storage(
+                        "bot_memory_undo_canonicalize_failed",
+                        format!("failed to verify undo directory: {err}"),
+                    )
+                })?;
+                if !canon_dir.starts_with(&canon_mem) {
+                    return Err(VibexError::validation(
+                        "bot_memory_undo_symlink_escape",
+                        format!("memory undo target `{trimmed}` escapes Bot memory directory"),
+                    ));
+                }
+                break;
+            }
+            cursor = dir.parent();
+        }
+    }
+    Ok(resolved)
 }
 
 fn read_optional_file(path: &Path) -> VibexResult<String> {
@@ -693,43 +765,49 @@ fn write_journal_entries(path: &Path, entries: &[BotMemoryJournalEntry]) -> Vibe
 }
 
 fn list_topic_files(paths: &BotHomePaths) -> VibexResult<Vec<BotMemoryTopicSummary>> {
-    if !paths.memory_dir.exists() {
-        return Ok(Vec::new());
-    }
     let mut topics = Vec::new();
-    let entries = fs::read_dir(&paths.memory_dir).map_err(|err| {
-        VibexError::storage(
-            "bot_memory_topics_failed",
-            format!("failed to list memory topics: {err}"),
-        )
-    })?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
+    let mut seen_slugs = HashSet::new();
+    for dir in [&paths.memory_topics_dir, &paths.memory_dir] {
+        if !dir.exists() {
             continue;
         }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !name.ends_with(".md")
-            || name.eq_ignore_ascii_case("MEMORY.md")
-            || name.eq_ignore_ascii_case("archive.md")
-        {
-            continue;
+        let entries = fs::read_dir(dir).map_err(|err| {
+            VibexError::storage(
+                "bot_memory_topics_failed",
+                format!("failed to list memory topics: {err}"),
+            )
+        })?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".md")
+                || name.eq_ignore_ascii_case("MEMORY.md")
+                || name.eq_ignore_ascii_case("archive.md")
+            {
+                continue;
+            }
+            let slug = name.trim_end_matches(".md").to_string();
+            if is_reserved_memory_topic(&slug) || !seen_slugs.insert(slug.to_ascii_lowercase()) {
+                continue;
+            }
+            let content = fs::read_to_string(&path).unwrap_or_default();
+            let title = content
+                .lines()
+                .find(|l| l.trim_start().starts_with("# "))
+                .map(|l| l.trim_start_matches("# ").trim().to_string())
+                .unwrap_or_else(|| slug.clone());
+            topics.push(BotMemoryTopicSummary {
+                slug,
+                title,
+                lines: content.lines().count(),
+                bytes: content.len(),
+            });
         }
-        let slug = name.trim_end_matches(".md").to_string();
-        let content = fs::read_to_string(&path).unwrap_or_default();
-        let title = content
-            .lines()
-            .find(|l| l.trim_start().starts_with("# "))
-            .map(|l| l.trim_start_matches("# ").trim().to_string())
-            .unwrap_or_else(|| slug.clone());
-        topics.push(BotMemoryTopicSummary {
-            slug,
-            title,
-            lines: content.lines().count(),
-            bytes: content.len(),
-        });
     }
     topics.sort_by(|a, b| a.slug.cmp(&b.slug));
     Ok(topics)
@@ -832,6 +910,120 @@ mod tests {
             fs::read_to_string(&paths.memory_md_path)
                 .unwrap()
                 .contains("Fact #9")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_reserved_topic_names_and_isolates_topics_under_memory_topics() {
+        let root = std::env::temp_dir().join(format!("vibex-bot-topic-{}", uuid::Uuid::new_v4()));
+        let home_fs = BotHomeFs::new(root.clone());
+        let paths = home_fs
+            .ensure_bot_layout("partner", "Partner", "# Partner\n")
+            .unwrap();
+        let svc = BotMemoryService::new(home_fs.clone());
+        let bot_id = BotId::new();
+
+        for (reserved, expected_code) in [
+            ("MEMORY", "bot_topic_memory_reserved_name"),
+            ("memory", "bot_topic_memory_reserved_name"),
+            ("archive", "bot_topic_memory_reserved_name"),
+            ("ARCHIVE", "bot_topic_memory_reserved_name"),
+            ("..", "bot_topic_memory_reserved_name"),
+            ("", "bot_topic_memory_missing_topic"),
+        ] {
+            let err = svc
+                .save_memory(
+                    &bot_id,
+                    "partner",
+                    MemorySaveRequest {
+                        scope: BotMemoryScope::Topic,
+                        session_id: None,
+                        topic: Some(reserved.to_string()),
+                        section: None,
+                        content: "attempted overwrite".to_string(),
+                        until: None,
+                    },
+                )
+                .expect_err(&format!("expected reserved topic `{reserved}` to fail"));
+            assert_eq!(err.code, expected_code);
+        }
+
+        let entry = svc
+            .save_memory(
+                &bot_id,
+                "partner",
+                MemorySaveRequest {
+                    scope: BotMemoryScope::Topic,
+                    session_id: None,
+                    topic: Some("deploy-notes".to_string()),
+                    section: None,
+                    content: "Use canary rollout first".to_string(),
+                    until: None,
+                },
+            )
+            .expect("save topic memory");
+        assert_eq!(entry.target_file, "memory/topics/deploy-notes.md");
+        assert!(paths.topic_memory_path("deploy-notes").exists());
+        assert_eq!(
+            fs::read_to_string(&paths.memory_md_path).unwrap(),
+            "# Memory\n"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn undo_memory_entry_rejects_path_traversal_and_outside_memory_dir() {
+        let root = std::env::temp_dir().join(format!("vibex-bot-undo-{}", uuid::Uuid::new_v4()));
+        let home_fs = BotHomeFs::new(root.clone());
+        let paths = home_fs
+            .ensure_bot_layout("partner", "Partner", "# Original Soul\n")
+            .unwrap();
+        let svc = BotMemoryService::new(home_fs);
+        let bot_id = BotId::new();
+
+        for (id, bad_path, expected_code) in [
+            ("evil-1", "../SOUL.md", "bot_memory_undo_path_traversal"),
+            (
+                "evil-2",
+                "memory/../SOUL.md",
+                "bot_memory_undo_path_traversal",
+            ),
+            ("evil-3", "/etc/passwd", "bot_memory_undo_path_traversal"),
+            ("evil-4", "SOUL.md", "bot_memory_undo_outside_memory_dir"),
+        ] {
+            let forged = BotMemoryJournalEntry {
+                id: id.to_string(),
+                bot_id: bot_id.clone(),
+                timestamp_ms: 1,
+                action: "save".to_string(),
+                scope: BotMemoryScope::Global,
+                target_file: bad_path.to_string(),
+                summary: "forged".to_string(),
+                previous_content: "# PWNED\n".to_string(),
+                new_content: "# PWNED\n".to_string(),
+                archived_lines: Vec::new(),
+                undone: false,
+            };
+            let line = serde_json::to_string(&forged).unwrap();
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&paths.journal_path)
+                .unwrap();
+            use std::io::Write;
+            writeln!(file, "{line}").unwrap();
+
+            let err = svc
+                .undo_memory_entry(&bot_id, "partner", id)
+                .expect_err(&format!("expected undo for `{bad_path}` to be rejected"));
+            assert_eq!(err.code, expected_code);
+        }
+        assert_eq!(
+            fs::read_to_string(&paths.soul_path).unwrap(),
+            "# Original Soul\n"
         );
 
         let _ = fs::remove_dir_all(&root);

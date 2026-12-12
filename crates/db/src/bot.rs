@@ -1080,7 +1080,14 @@ impl BotWaitRepository {
     pub fn list_due(conn: &Connection, now_ms: i64, limit: usize) -> VibexResult<Vec<BotWait>> {
         let mut stmt = conn
             .prepare(
-                "SELECT * FROM bot_waits WHERE status = 'pending' AND due_at_ms <= ?1 ORDER BY due_at_ms ASC LIMIT ?2",
+                "SELECT w.*
+                 FROM bot_waits w
+                 LEFT JOIN bots b ON b.id = w.bot_id
+                 WHERE w.status = 'pending'
+                   AND w.due_at_ms <= ?1
+                   AND (b.id IS NULL OR b.archived_at_ms IS NOT NULL OR b.paused = 0 OR w.kind = 'quota_resume')
+                 ORDER BY w.due_at_ms ASC
+                 LIMIT ?2",
             )
             .map_err(storage_err("bot_wait_due_failed", "failed to prepare due waits"))?;
         let rows = stmt
@@ -1224,6 +1231,20 @@ impl BotInboxMarkRepository {
         }
         Ok(out)
     }
+
+    pub fn delete_for_bot_items(conn: &Connection, bot_id: &BotId) -> VibexResult<usize> {
+        let deleted = conn
+            .execute(
+                "DELETE FROM bot_inbox_marks
+                 WHERE target_id IN (SELECT 'item:' || id FROM bot_items WHERE bot_id = ?1)",
+                params![bot_id.as_str()],
+            )
+            .map_err(storage_err(
+                "bot_inbox_mark_delete_failed",
+                "failed to delete bot inbox marks",
+            ))?;
+        Ok(deleted)
+    }
 }
 
 /// Update the wake mode and collaboration kind of an existing delegation row.
@@ -1264,6 +1285,21 @@ pub fn set_im_binding_target_bot(
         "failed to update IM binding target bot",
     ))?;
     Ok(())
+}
+
+/// Detach a deleted Bot from all IM channel bindings pointing at it.
+pub fn clear_im_bindings_for_bot(conn: &Connection, bot_id: &BotId) -> VibexResult<usize> {
+    let now = unix_timestamp_ms();
+    let updated = conn
+        .execute(
+            "UPDATE im_bindings SET target_bot_id = NULL, updated_at_ms = ?2 WHERE target_bot_id = ?1",
+            params![bot_id.as_str(), now],
+        )
+        .map_err(storage_err(
+            "im_binding_clear_bot_failed",
+            "failed to clear deleted bot from IM bindings",
+        ))?;
+    Ok(updated)
 }
 
 /// Persist the target payload (`FreshWorkspaceSession` or `BotRoutine`) for a scheduled task.
@@ -1513,6 +1549,35 @@ impl BotRoomRepository {
         Ok(())
     }
 
+    /// Removes `bot_id` from all rooms it belongs to, deleting any room that
+    /// becomes empty and rotating `lead_bot_id` / `last_addressed_bot_id` otherwise.
+    pub fn detach_bot_from_all_rooms(conn: &Connection, bot_id: &BotId) -> VibexResult<usize> {
+        let rooms = Self::list(conn)?;
+        let mut affected = 0usize;
+        for room in rooms {
+            if !room.member_bot_ids.contains(bot_id) {
+                continue;
+            }
+            affected += 1;
+            let remaining: Vec<BotId> = room
+                .member_bot_ids
+                .into_iter()
+                .filter(|id| id != bot_id)
+                .collect();
+            if remaining.is_empty() {
+                Self::delete(conn, &room.id)?;
+            } else {
+                let next_lead = if &room.lead_bot_id == bot_id {
+                    Some(&remaining[0])
+                } else {
+                    None
+                };
+                Self::update(conn, &room.id, None, Some(&remaining), next_lead, None)?;
+            }
+        }
+        Ok(affected)
+    }
+
     fn map_row(row: &Row<'_>) -> rusqlite::Result<BotRoomRecord> {
         let reply_mode: BotRoomReplyMode = enum_from_db_sql(row.get(5)?)?;
         Ok(BotRoomRecord {
@@ -1619,7 +1684,7 @@ impl BotRoomMessageRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vibex_core::{BotAvatar, BotAvatarColor, BotOutfitId, BotReplyStyle};
+    use vibex_core::{BotAvatar, BotAvatarColor, BotOutfitId, BotReplyStyle, BotWaitKind};
 
     fn migrated_conn() -> Connection {
         let mut conn = Connection::open_in_memory().unwrap();
@@ -1746,5 +1811,162 @@ mod tests {
         assert_eq!(BotRoomRepository::list(&conn).unwrap().len(), 1);
         BotRoomRepository::delete(&conn, &room.id).unwrap();
         assert!(BotRoomRepository::get(&conn, &room.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn list_due_waits_skips_paused_non_quota_waits_and_never_starves_active_bots() {
+        let mut conn = migrated_conn();
+        let (_project, workspace) = crate::WorkspaceRepository::ensure(
+            &conn,
+            "~/tmp/vibex-db-wait-starvation-test",
+            vibex_core::WorkspaceMode::CurrentCheckout,
+        )
+        .unwrap();
+        let now = unix_timestamp_ms();
+        let session = vibex_core::AgentSession {
+            id: VibexSessionId::new(),
+            title: "Wait test session".to_string(),
+            project_id: workspace.project_id.clone(),
+            workspace_id: workspace.id.clone(),
+            workspace_root: workspace.root_path,
+            workspace_mode: workspace.mode,
+            agent_id: vibex_core::AgentId::parse("codex").unwrap(),
+            state: vibex_core::AgentSessionState::Idle,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_message_at_ms: now,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+        crate::TimelineRepository::insert_session_and_append_many(&mut conn, &session, &[])
+            .unwrap();
+
+        let mut paused_bot = sample_bot("paused-bot");
+        paused_bot.paused = true;
+        BotRepository::insert(&conn, &paused_bot).unwrap();
+
+        let active_bot = sample_bot("active-bot");
+        BotRepository::insert(&conn, &active_bot).unwrap();
+
+        // Insert 20 overdue CheckBack waits for the paused bot (exceeds LIMIT 16).
+        for idx in 0..20 {
+            BotWaitRepository::insert(
+                &conn,
+                &BotWait {
+                    id: BotWaitId::new(),
+                    bot_id: paused_bot.id.clone(),
+                    session_id: session.id.clone(),
+                    item_id: None,
+                    kind: BotWaitKind::CheckBack,
+                    trigger: serde_json::json!({}),
+                    prompt: format!("paused wait {idx}"),
+                    attempt: 0,
+                    max_attempts: 2,
+                    due_at_ms: now - 10_000 + idx,
+                    status: BotWaitStatus::Pending,
+                    created_at_ms: now - 20_000,
+                    updated_at_ms: now - 20_000,
+                },
+            )
+            .unwrap();
+        }
+        // Insert 1 QuotaResume wait for the paused bot and 1 CheckBack wait for the active bot.
+        let quota_wait = BotWait {
+            id: BotWaitId::new(),
+            bot_id: paused_bot.id.clone(),
+            session_id: session.id.clone(),
+            item_id: None,
+            kind: BotWaitKind::QuotaResume,
+            trigger: serde_json::json!({}),
+            prompt: "resume quota".to_string(),
+            attempt: 0,
+            max_attempts: 1,
+            due_at_ms: now - 1_000,
+            status: BotWaitStatus::Pending,
+            created_at_ms: now - 2_000,
+            updated_at_ms: now - 2_000,
+        };
+        let active_wait = BotWait {
+            id: BotWaitId::new(),
+            bot_id: active_bot.id.clone(),
+            session_id: session.id.clone(),
+            item_id: None,
+            kind: BotWaitKind::CheckBack,
+            trigger: serde_json::json!({}),
+            prompt: "active check back".to_string(),
+            attempt: 0,
+            max_attempts: 2,
+            due_at_ms: now - 500,
+            status: BotWaitStatus::Pending,
+            created_at_ms: now - 1_000,
+            updated_at_ms: now - 1_000,
+        };
+        BotWaitRepository::insert(&conn, &quota_wait).unwrap();
+        BotWaitRepository::insert(&conn, &active_wait).unwrap();
+
+        let due = BotWaitRepository::list_due(&conn, now, 16).unwrap();
+        assert_eq!(due.len(), 2);
+        assert!(due.iter().any(|w| w.id == quota_wait.id));
+        assert!(due.iter().any(|w| w.id == active_wait.id));
+    }
+
+    #[test]
+    fn detach_bot_from_all_rooms_updates_lead_and_deletes_empty_rooms() {
+        let conn = migrated_conn();
+        let bot1 = sample_bot("room-lead");
+        let bot2 = sample_bot("room-member");
+        BotRepository::insert(&conn, &bot1).unwrap();
+        BotRepository::insert(&conn, &bot2).unwrap();
+
+        let now = unix_timestamp_ms();
+        BotRoomRepository::insert(
+            &conn,
+            &BotRoomRecord {
+                id: "room-shared".to_string(),
+                group_id: None,
+                title: "Shared".to_string(),
+                member_bot_ids: vec![bot1.id.clone(), bot2.id.clone()],
+                lead_bot_id: bot1.id.clone(),
+                reply_mode: BotRoomReplyMode::DefaultBot,
+                last_addressed_bot_id: Some(bot1.id.clone()),
+                created_at_ms: now,
+                updated_at_ms: now,
+            },
+        )
+        .unwrap();
+        BotRoomRepository::insert(
+            &conn,
+            &BotRoomRecord {
+                id: "room-solo".to_string(),
+                group_id: None,
+                title: "Solo".to_string(),
+                member_bot_ids: vec![bot1.id.clone()],
+                lead_bot_id: bot1.id.clone(),
+                reply_mode: BotRoomReplyMode::DefaultBot,
+                last_addressed_bot_id: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+            },
+        )
+        .unwrap();
+
+        let affected = BotRoomRepository::detach_bot_from_all_rooms(&conn, &bot1.id).unwrap();
+        assert_eq!(affected, 2);
+
+        let shared = BotRoomRepository::get(&conn, "room-shared")
+            .unwrap()
+            .expect("shared room preserved");
+        assert_eq!(shared.member_bot_ids, vec![bot2.id.clone()]);
+        assert_eq!(shared.lead_bot_id, bot2.id);
+        assert_eq!(shared.last_addressed_bot_id, None);
+        assert!(
+            BotRoomRepository::get(&conn, "room-solo")
+                .unwrap()
+                .is_none()
+        );
     }
 }

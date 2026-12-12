@@ -124,6 +124,8 @@ pub(super) struct BotShellState {
     pub bot_home_workspace_ids: HashSet<WorkspaceId>,
     pub sync_task: Option<Task<()>>,
     pub events_task: Option<Task<()>>,
+    pub event_refresh_debounce_task: Option<Task<()>>,
+    pub pending_event_refresh_detail: bool,
     pub detail_task: Option<Task<()>>,
     pub room_detail_task: Option<Task<()>>,
     pub routine_task: Option<Task<()>>,
@@ -161,8 +163,20 @@ impl VibexWorkbench {
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let bots = backend.bot().list_bots(true).await?;
             let statuses = backend.bot().list_bot_statuses().await?;
-            let needs_you = backend.bot().list_needs_you(None).await?;
             let rooms = backend.bot().list_bot_rooms().await.unwrap_or_default();
+            // `list_bot_statuses` already computes every active Bot's `needs_you`
+            // list in a single shared DB pass; derive the combined list locally
+            // rather than triggering a duplicate full scan via `list_needs_you(None)`.
+            let mut seen_ids = HashSet::new();
+            let mut needs_you: Vec<BotNeedsYouEntry> = Vec::new();
+            for status in &statuses {
+                for entry in &status.needs_you {
+                    if seen_ids.insert(entry.id.clone()) {
+                        needs_you.push(entry.clone());
+                    }
+                }
+            }
+            needs_you.sort_by_key(|entry| std::cmp::Reverse(entry.created_at_ms));
             Ok::<_, vibex_backend::BackendError>((bots, statuses, needs_you, rooms))
         });
         self.bot_shell.sync_task = Some(cx.spawn(async move |this, cx| {
@@ -275,6 +289,30 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    fn schedule_bot_event_refresh(&mut self, refresh_detail: bool, cx: &mut Context<Self>) {
+        self.bot_shell.pending_event_refresh_detail |= refresh_detail;
+        self.bot_shell.event_refresh_debounce_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(80))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let include_detail =
+                    std::mem::take(&mut this.bot_shell.pending_event_refresh_detail);
+                this.bot_shell.event_refresh_debounce_task = None;
+                this.refresh_bots_snapshot(cx);
+                if include_detail {
+                    if let Some(bot_id) = this.bot_shell.selected_bot_id.clone() {
+                        this.refresh_bot_detail(bot_id, cx);
+                    }
+                    if let Some(BotSpaceTarget::Room(room_id)) = this.bot_shell.space_target.clone()
+                    {
+                        this.refresh_bot_room_messages(room_id, cx);
+                    }
+                }
+            });
+        }));
+    }
+
     fn start_bot_event_stream(&mut self, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.clone() else {
             self.bot_shell.events_task = None;
@@ -326,22 +364,26 @@ impl VibexWorkbench {
                         if viewing_room {
                             this.refresh_bot_room_messages(room_id, cx);
                         }
-                        this.refresh_bots_snapshot(cx);
+                        this.schedule_bot_event_refresh(false, cx);
                         cx.notify();
+                    }
+                    BotEvent::BotExpressionChanged { bot_id, expression } => {
+                        if let Some(status) = this
+                            .bot_shell
+                            .statuses
+                            .iter_mut()
+                            .find(|status| status.bot.id == bot_id)
+                        {
+                            status.expression = expression;
+                            cx.notify();
+                        }
+                        this.schedule_bot_event_refresh(false, cx);
                     }
                     BotEvent::NoopTurn { session_id, .. } => {
                         this.bot_shell.noop_sessions.insert(session_id);
                     }
                     _ => {
-                        this.refresh_bots_snapshot(cx);
-                        if let Some(bot_id) = this.bot_shell.selected_bot_id.clone() {
-                            this.refresh_bot_detail(bot_id, cx);
-                        }
-                        if let Some(BotSpaceTarget::Room(room_id)) =
-                            this.bot_shell.space_target.clone()
-                        {
-                            this.refresh_bot_room_messages(room_id, cx);
-                        }
+                        this.schedule_bot_event_refresh(true, cx);
                     }
                 });
                 if alive.is_err() {

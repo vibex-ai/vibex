@@ -33,6 +33,7 @@ pub struct BotHomePaths {
     pub memory_dir: PathBuf,
     pub memory_md_path: PathBuf,
     pub memory_archive_path: PathBuf,
+    pub memory_topics_dir: PathBuf,
     pub memory_threads_dir: PathBuf,
     pub memory_log_dir: PathBuf,
     pub skills_dir: PathBuf,
@@ -52,6 +53,7 @@ impl BotHomePaths {
             agents_md_path: home_dir.join("AGENTS.md"),
             memory_md_path: memory_dir.join("MEMORY.md"),
             memory_archive_path: memory_dir.join("archive.md"),
+            memory_topics_dir: memory_dir.join("topics"),
             memory_threads_dir: memory_dir.join("threads"),
             memory_log_dir: memory_dir.join("log"),
             skills_dir: home_dir.join("skills"),
@@ -70,8 +72,19 @@ impl BotHomePaths {
 
     pub fn topic_memory_path(&self, topic_slug: &str) -> PathBuf {
         let safe = sanitize_filename_component(topic_slug);
-        self.memory_dir.join(format!("{safe}.md"))
+        self.memory_topics_dir.join(format!("{safe}.md"))
     }
+}
+
+/// Returns `true` if `topic_name` collides with a host-reserved memory file
+/// (`MEMORY.md`, `archive.md`) or is empty after trimming `.md`.
+pub fn is_reserved_memory_topic(topic_name: &str) -> bool {
+    let trimmed = topic_name.trim().trim_end_matches(".md").trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return true;
+    }
+    let normalized = sanitize_filename_component(trimmed);
+    matches!(normalized.as_str(), "memory" | "archive")
 }
 
 /// Manages per-Bot isolated directories and host-owned mirror files.
@@ -113,6 +126,7 @@ impl BotHomeFs {
             &paths.avatar_dir,
             &paths.home_dir,
             &paths.memory_dir,
+            &paths.memory_topics_dir,
             &paths.memory_threads_dir,
             &paths.memory_log_dir,
             &paths.skills_dir,
