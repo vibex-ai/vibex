@@ -510,6 +510,7 @@ fn RuntimeShell() -> impl IntoElement {
         id: 1,
         text: "Hold this".to_owned(),
         attachment_count: 1,
+        scheduled_at_ms: None,
     }]);
     let runtime_open = signal(false);
     let close = runtime_open;
@@ -1506,6 +1507,8 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
         on_send_queued: Rc::new(|_| {}),
         on_remove_queued: Rc::new(|_| {}),
         on_move_queued: Rc::new(|_, _| {}),
+        on_edit_queued: Rc::new(|_, _| {}),
+        on_schedule_queued: Rc::new(|_, _| {}),
         schedule_open,
         scheduled,
         on_open_schedule: Rc::new(move || schedule_open.set(true)),
@@ -5185,4 +5188,83 @@ fn long_predicted_input_expands_and_accepts_via_checkmark_button() {
             .unwrap(),
         Some(LONG_PREDICTED_PROMPT)
     );
+}
+
+#[component]
+fn QueuedEditScheduleShell() -> impl IntoElement {
+    let mut host = host_with(None, None);
+    let queued = signal(vec![QueuedMessageView {
+        id: 1,
+        text: "Hold this".to_owned(),
+        attachment_count: 0,
+        scheduled_at_ms: None,
+    }]);
+    host.queued = queued;
+    host.on_edit_queued = Rc::new(move |id, text| {
+        queued.update(|items| {
+            if let Some(item) = items.iter_mut().find(|item| item.id == id) {
+                item.text = text;
+            }
+        });
+    });
+    host.on_schedule_queued = Rc::new(move |id, delay_seconds| {
+        queued.update(|items| {
+            if let Some(item) = items.iter_mut().find(|item| item.id == id) {
+                item.scheduled_at_ms = delay_seconds.map(|seconds| {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|elapsed| elapsed.as_millis() as i64)
+                        .unwrap_or_default();
+                    now + (seconds as i64) * 1_000
+                });
+            }
+        });
+    });
+    on_back_press(session::handle_back);
+    session::session(host)
+}
+
+#[test]
+fn queued_message_supports_editing_and_scheduling() {
+    let mut app =
+        Headless::start(EngineConfig::new(Root::of::<QueuedEditScheduleShell>())).unwrap();
+    app.wait_for("Hold this").unwrap();
+
+    // Edit queued message text via the edit button and save.
+    app.press("id:queued-edit-1").unwrap();
+    app.wait_for("Edit queued message").unwrap();
+    app.type_text("id:queued-edit-input", " updated").unwrap();
+    app.press("id:queued-edit-save").unwrap();
+    app.wait_for_gone("Edit queued message", std::time::Duration::from_secs(3))
+        .unwrap();
+    app.wait_for("Hold this updated").unwrap();
+
+    // Schedule queued message using a quick preset.
+    app.press("id:queued-schedule-1").unwrap();
+    app.wait_for("Schedule queued message").unwrap();
+    app.press("In 15 minutes").unwrap();
+    app.wait_for_gone("Schedule queued message", std::time::Duration::from_secs(3))
+        .unwrap();
+    app.wait_for("id:queued-schedule-badge-1").unwrap();
+
+    // Reschedule using custom minutes via tapping the countdown badge.
+    app.press("id:queued-schedule-badge-1").unwrap();
+    app.wait_for("Schedule queued message").unwrap();
+    app.type_text("id:queued-schedule-custom-input", "10")
+        .unwrap();
+    app.press("id:queued-schedule-custom-submit").unwrap();
+    app.wait_for_gone("Schedule queued message", std::time::Duration::from_secs(3))
+        .unwrap();
+    app.wait_for("id:queued-schedule-badge-1").unwrap();
+
+    // Cancel schedule while keeping the queued message in the queue.
+    app.press("id:queued-schedule-1").unwrap();
+    app.wait_for("id:queued-schedule-clear").unwrap();
+    app.press("id:queued-schedule-clear").unwrap();
+    app.wait_for_gone(
+        "id:queued-schedule-badge-1",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    assert!(app.screen().shows("Hold this updated"));
 }

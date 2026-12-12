@@ -1835,6 +1835,16 @@ impl SessionService {
                 let service = self.clone();
                 Rc::new(move |id: u64, delta: isize| service.move_queued(id, delta))
             },
+            on_edit_queued: {
+                let service = self.clone();
+                Rc::new(move |id: u64, text: String| service.edit_queued(id, text))
+            },
+            on_schedule_queued: {
+                let service = self.clone();
+                Rc::new(move |id: u64, delay_seconds: Option<u64>| {
+                    service.schedule_queued(id, delay_seconds)
+                })
+            },
             schedule_open: self.schedule_open,
             scheduled: self.scheduled,
             on_open_schedule: {
@@ -5363,6 +5373,43 @@ impl SessionService {
             session_id: active,
             message_id: id,
         });
+    }
+
+    fn edit_queued(&self, id: u64, text: String) {
+        let Some(active) = self.active.get_untracked() else {
+            return;
+        };
+        let existing = self
+            .sidebar_snapshot
+            .borrow()
+            .queued_sends
+            .iter()
+            .find(|message| message.session_id == active && message.message_id == id)
+            .cloned();
+        let (attachments, mentions) = existing
+            .map(|message| (message.attachments, message.mentions))
+            .unwrap_or_default();
+        let trimmed = text.trim().to_owned();
+        if trimmed.is_empty() && attachments.is_empty() {
+            return;
+        }
+        self.sidebar_mutation(RemoteSidebarOrganizationMutation::SetQueuedSend {
+            session_id: active,
+            message_id: id,
+            text: trimmed,
+            attachments,
+            mentions,
+        });
+    }
+
+    fn schedule_queued(&self, id: u64, delay_seconds: Option<u64>) {
+        let Some(active) = self.active.get_untracked() else {
+            return;
+        };
+        match delay_seconds {
+            Some(seconds) => self.reschedule_scheduled_send(&active, id, seconds),
+            None => self.cancel_scheduled_send(&active, id),
+        }
     }
 
     fn clear_queue(&self) {
@@ -15525,6 +15572,7 @@ fn queued_views(
             id: message.message_id,
             text: message.text.clone(),
             attachment_count: message.attachments.len(),
+            scheduled_at_ms: message.scheduled_at_ms,
         })
         .collect()
 }

@@ -381,6 +381,7 @@ pub struct QueuedMessageView {
     pub id: u64,
     pub text: String,
     pub attachment_count: usize,
+    pub scheduled_at_ms: Option<i64>,
 }
 
 /// One prompt already sent, for the composer's history sheet.
@@ -767,6 +768,8 @@ pub struct SessionHost {
     pub on_send_queued: Rc<dyn Fn(u64)>,
     pub on_remove_queued: Rc<dyn Fn(u64)>,
     pub on_move_queued: Rc<dyn Fn(u64, isize)>,
+    pub on_edit_queued: Rc<dyn Fn(u64, String)>,
+    pub on_schedule_queued: Rc<dyn Fn(u64, Option<u64>)>,
     /// The scheduled-send menu and the prompt waiting on it.
     pub schedule_open: Signal<bool>,
     pub scheduled: Signal<bool>,
@@ -6369,6 +6372,25 @@ fn composer(
     let on_send_queued = host.on_send_queued.clone();
     let on_remove_queued = host.on_remove_queued.clone();
     let on_move_queued = host.on_move_queued.clone();
+    let on_edit_queued = host.on_edit_queued.clone();
+    let on_schedule_queued = host.on_schedule_queued.clone();
+    let editing_queued = signal(None::<QueuedMessageView>);
+    let editing_queued_text = signal(String::new());
+    let scheduling_queued = signal(None::<QueuedMessageView>);
+    let scheduling_custom_minutes = signal(String::new());
+    effect(move || {
+        let current_ids = queued.with(|list| list.iter().map(|item| item.id).collect::<Vec<_>>());
+        if let Some(target) = editing_queued.get_untracked()
+            && !current_ids.contains(&target.id)
+        {
+            editing_queued.set(None);
+        }
+        if let Some(target) = scheduling_queued.get_untracked()
+            && !current_ids.contains(&target.id)
+        {
+            scheduling_queued.set(None);
+        }
+    });
     let schedule_open = host.schedule_open;
     let scheduled = host.scheduled;
     let on_open_schedule = host.on_open_schedule.clone();
@@ -6505,6 +6527,14 @@ fn composer(
             }
         }))
         .child(when(move || !queued.with(|queued| queued.is_empty()), {
+            let on_open_edit: Rc<dyn Fn(QueuedMessageView)> = Rc::new(move |message| {
+                editing_queued_text.set(message.text.clone());
+                editing_queued.set(Some(message));
+            });
+            let on_open_schedule: Rc<dyn Fn(QueuedMessageView)> = Rc::new(move |message| {
+                scheduling_custom_minutes.set(String::new());
+                scheduling_queued.set(Some(message));
+            });
             move || {
                 queue_card(
                     queued,
@@ -6514,6 +6544,8 @@ fn composer(
                     on_send_queued.clone(),
                     on_remove_queued.clone(),
                     on_move_queued.clone(),
+                    on_open_edit.clone(),
+                    on_open_schedule.clone(),
                     on_clear_queue.clone(),
                     on_toggle_queue_paused.clone(),
                 )
@@ -6780,6 +6812,16 @@ fn composer(
                 move || close()
             },
             move |seconds| on_schedule(seconds),
+        ))
+        .child(queued_edit_sheet(
+            editing_queued,
+            editing_queued_text,
+            on_edit_queued,
+        ))
+        .child(queued_schedule_sheet(
+            scheduling_queued,
+            scheduling_custom_minutes,
+            on_schedule_queued,
         ))
         // `pb_keyboard` covers the keyboard while it is up; with it down the
         // composer still has to clear the home indicator.
@@ -7078,6 +7120,42 @@ fn voice_listening_overlay(
         .into_element()
 }
 
+fn queued_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+/// Compact remaining countdown for a scheduled queued message, matching
+/// desktop's `format_schedule_countdown`.
+fn format_queued_countdown(remaining_ms: i64) -> String {
+    let seconds = remaining_ms.max(0).saturating_add(999) / 1_000;
+    if seconds < 24 * 60 * 60 {
+        return format!(
+            "{:02}:{:02}:{:02}",
+            seconds / 3_600,
+            seconds / 60 % 60,
+            seconds % 60
+        );
+    }
+    format!(
+        "{}d {:02}:{:02}",
+        seconds / (24 * 60 * 60),
+        seconds / 3_600 % 24,
+        seconds / 60 % 60
+    )
+}
+
+/// Parses a user-entered custom delay in minutes (1 minute to 365 days) into seconds.
+fn parse_custom_schedule_minutes(raw: &str) -> Option<u64> {
+    let minutes = raw.trim().parse::<u64>().ok()?;
+    if !(1..=365 * 24 * 60).contains(&minutes) {
+        return None;
+    }
+    minutes.checked_mul(60)
+}
+
 /// The prompts written ahead of the running turn.
 #[allow(clippy::too_many_arguments)]
 fn queue_card(
@@ -7088,9 +7166,21 @@ fn queue_card(
     on_send: Rc<dyn Fn(u64)>,
     on_remove: Rc<dyn Fn(u64)>,
     on_move: Rc<dyn Fn(u64, isize)>,
+    on_edit: Rc<dyn Fn(QueuedMessageView)>,
+    on_schedule: Rc<dyn Fn(QueuedMessageView)>,
     on_clear: Action,
     on_toggle_paused: Action,
 ) -> impl IntoElement {
+    let clock = signal(queued_now_ms());
+    spawn(async move {
+        loop {
+            nsh_core::element::timer(std::time::Duration::from_secs(1)).await;
+            if queued.with_untracked(|list| list.iter().any(|item| item.scheduled_at_ms.is_some()))
+            {
+                clock.set(queued_now_ms());
+            }
+        }
+    });
     surface::card()
         .child(
             view()
@@ -7147,14 +7237,19 @@ fn queue_card(
                 let id = message.with(|message| message.id);
                 let send = on_send.clone();
                 let remove = on_remove.clone();
+                let edit_text = on_edit.clone();
+                let edit_button = on_edit.clone();
+                let schedule_badge = on_schedule.clone();
+                let schedule_button = on_schedule.clone();
                 let dragging = signal(false);
                 view()
                     .w_full()
-                    .min_h(px(theme::TOUCH_TARGET))
                     .pl(px(surface::ROW_INSET))
                     .pr(px(theme::SPACING_XS))
-                    .flex_row()
-                    .items_center()
+                    .pt(px(theme::SPACING_SM))
+                    .pb(px(theme::SPACING_XS))
+                    .flex_col()
+                    .gap(px(2.0))
                     .border_t_1()
                     .border_color(theme::hairline)
                     .style_when(move || dragging.get(), |style| style.bg(theme::fill()))
@@ -7174,49 +7269,356 @@ fn queue_card(
                         }
                     })
                     .child(
-                        text(move || {
-                            message.with(|message| {
-                                if message.attachment_count > 0 {
-                                    format!("{} (+{})", message.text, message.attachment_count)
-                                } else {
-                                    message.text.clone()
-                                }
-                            })
-                        })
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_size(px(theme::font_caption()))
-                        .text_color(theme::foreground),
+                        button()
+                            .on_press(move || edit_text(message.get_untracked()))
+                            .w_full()
+                            .min_w(px(0.0))
+                            .pr(px(theme::SPACING_SM))
+                            .flex_row()
+                            .items_center()
+                            .active(|style| style.opacity(0.6))
+                            .child(
+                                text(move || {
+                                    message.with(|message| {
+                                        if message.attachment_count > 0 {
+                                            format!(
+                                                "{} (+{})",
+                                                message.text, message.attachment_count
+                                            )
+                                        } else {
+                                            message.text.clone()
+                                        }
+                                    })
+                                })
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(theme::font_caption()))
+                                .text_color(theme::foreground),
+                            ),
                     )
-                    .child({
-                        let on_move = on_move.clone();
-                        row_action(
-                            icon!("chevron-up"),
-                            copy::text("Move up", "上移", "上移"),
-                            move || on_move(id, -1),
-                        )
-                    })
-                    .child({
-                        let on_move = on_move.clone();
-                        row_action(
-                            icon!("chevron-down"),
-                            copy::text("Move down", "下移", "下移"),
-                            move || on_move(id, 1),
-                        )
-                    })
-                    .child(row_action(
-                        icon!("send"),
-                        copy::text("Send now", "立即发送", "立即傳送"),
-                        move || send(id),
-                    ))
-                    .child(row_action(
-                        icon!("x"),
-                        copy::text("Remove", "移除", "移除"),
-                        move || remove(id),
-                    ))
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .child(when(
+                                move || message.with(|message| message.scheduled_at_ms.is_some()),
+                                move || {
+                                    let schedule_badge = schedule_badge.clone();
+                                    button()
+                                        .test_id(&format!("queued-schedule-badge-{id}"))
+                                        .accessibility_label(copy::text(
+                                            "Change schedule",
+                                            "修改定时",
+                                            "修改定時",
+                                        ))
+                                        .on_press(move || {
+                                            schedule_badge(message.get_untracked());
+                                        })
+                                        .h(px(22.0))
+                                        .px(px(theme::SPACING_SM))
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .rounded_full()
+                                        .bg(theme::fill)
+                                        .active(|style| style.opacity(0.6))
+                                        .child(
+                                            svg(icon!("clock"))
+                                                .size(px(12.0))
+                                                .flex_shrink_0()
+                                                .text_color(theme::primary),
+                                        )
+                                        .child(
+                                            text(move || {
+                                                let now = clock.get();
+                                                message.with(|message| {
+                                                    message
+                                                        .scheduled_at_ms
+                                                        .map(|at_ms| {
+                                                            format_queued_countdown(at_ms - now)
+                                                        })
+                                                        .unwrap_or_default()
+                                                })
+                                            })
+                                            .text_size(px(theme::font_micro()))
+                                            .text_color(theme::primary),
+                                        )
+                                },
+                            ))
+                            .child(view().flex_1())
+                            .child(
+                                row_action(
+                                    icon!("pencil"),
+                                    copy::text("Edit", "编辑", "編輯"),
+                                    move || edit_button(message.get_untracked()),
+                                )
+                                .test_id(&format!("queued-edit-{id}")),
+                            )
+                            .child(
+                                button()
+                                    .test_id(&format!("queued-schedule-{id}"))
+                                    .accessibility_label(copy::text("Schedule", "定时", "定時"))
+                                    .on_press(move || schedule_button(message.get_untracked()))
+                                    .size(px(theme::CHIP_HEIGHT))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .hit_slop(px(6.0))
+                                    .active(|style| style.bg(theme::row_pressed_bg()))
+                                    .child(svg(icon!("clock")).size(px(15.0)).text_color(
+                                        move || {
+                                            if message.with(|item| item.scheduled_at_ms.is_some()) {
+                                                theme::primary()
+                                            } else {
+                                                theme::text_muted()
+                                            }
+                                        },
+                                    )),
+                            )
+                            .child({
+                                let on_move = on_move.clone();
+                                row_action(
+                                    icon!("chevron-up"),
+                                    copy::text("Move up", "上移", "上移"),
+                                    move || on_move(id, -1),
+                                )
+                            })
+                            .child({
+                                let on_move = on_move.clone();
+                                row_action(
+                                    icon!("chevron-down"),
+                                    copy::text("Move down", "下移", "下移"),
+                                    move || on_move(id, 1),
+                                )
+                            })
+                            .child(row_action(
+                                icon!("send"),
+                                copy::text("Send now", "立即发送", "立即傳送"),
+                                move || send(id),
+                            ))
+                            .child(row_action(
+                                icon!("x"),
+                                copy::text("Remove", "移除", "移除"),
+                                move || remove(id),
+                            )),
+                    )
             },
         ))
+}
+
+/// Edits one queued message's text in place, preserving attachments and any schedule.
+fn queued_edit_sheet(
+    target: Signal<Option<QueuedMessageView>>,
+    draft_text: Signal<String>,
+    on_save: Rc<dyn Fn(u64, String)>,
+) -> impl IntoElement {
+    use crate::ui::sheet::{bottom_sheet, sheet_body, sheet_header};
+    let close = move || {
+        dismiss_keyboard();
+        target.set(None);
+    };
+    bottom_sheet(
+        move || target.with(Option::is_some),
+        close,
+        view()
+            .w_full()
+            .child(sheet_header(
+                copy::text("Edit queued message", "编辑队列消息", "編輯佇列訊息"),
+                close,
+            ))
+            .child(
+                sheet_body()
+                    .child(
+                        field::text_field_well(
+                            draft_text,
+                            copy::text("Message", "消息内容", "訊息內容"),
+                        )
+                        .test_id("queued-edit-input")
+                        .multiline(true)
+                        .h(nsh_core::geometry::Length::Auto)
+                        .min_h(px(88.0))
+                        .max_h(px(180.0)),
+                    )
+                    .child(
+                        action::solid(copy::text("Save", "保存", "儲存"), move || {
+                            let Some(message) = target.get_untracked() else {
+                                return;
+                            };
+                            let text = draft_text.get_untracked();
+                            if text.trim().is_empty() && message.attachment_count == 0 {
+                                return;
+                            }
+                            dismiss_keyboard();
+                            target.set(None);
+                            on_save(message.id, text);
+                        })
+                        .test_id("queued-edit-save")
+                        .w_full()
+                        .disabled(move || {
+                            let has_attachments = target
+                                .with(|item| item.as_ref().is_some_and(|m| m.attachment_count > 0));
+                            !has_attachments && draft_text.with(|text| text.trim().is_empty())
+                        }),
+                    ),
+            ),
+    )
+}
+
+/// Sets, reschedules, or cancels a deadline on one queued message.
+fn queued_schedule_sheet(
+    target: Signal<Option<QueuedMessageView>>,
+    custom_minutes: Signal<String>,
+    on_schedule: Rc<dyn Fn(u64, Option<u64>)>,
+) -> impl IntoElement {
+    use crate::ui::sheet::{bottom_sheet, sheet_body, sheet_card, sheet_header};
+    let close = move || {
+        dismiss_keyboard();
+        target.set(None);
+    };
+    let choices = [
+        (
+            copy::text("In 5 minutes", "5 分钟后", "5 分鐘後"),
+            5 * 60u64,
+        ),
+        (
+            copy::text("In 15 minutes", "15 分钟后", "15 分鐘後"),
+            15 * 60u64,
+        ),
+        (
+            copy::text("In 30 minutes", "30 分钟后", "30 分鐘後"),
+            30 * 60u64,
+        ),
+        (copy::text("In 1 hour", "1 小时后", "1 小時後"), 60 * 60u64),
+        (
+            copy::text("In 2 hours", "2 小时后", "2 小時後"),
+            2 * 60 * 60u64,
+        ),
+    ];
+    let mut presets = sheet_card();
+    for (index, (label, seconds)) in choices.into_iter().enumerate() {
+        let on_schedule = on_schedule.clone();
+        if index > 0 {
+            presets = presets.child(surface::row_divider());
+        }
+        presets = presets.child(surface::row(icon!("clock"), label, move || {
+            let Some(message) = target.get_untracked() else {
+                return;
+            };
+            dismiss_keyboard();
+            target.set(None);
+            on_schedule(message.id, Some(seconds));
+        }));
+    }
+    let on_custom = on_schedule.clone();
+    let on_clear = on_schedule;
+    bottom_sheet(
+        move || target.with(Option::is_some),
+        close,
+        view()
+            .w_full()
+            .child(sheet_header(
+                copy::text(
+                    "Schedule queued message",
+                    "定时发送队列消息",
+                    "定時傳送佇列訊息",
+                ),
+                close,
+            ))
+            .child(
+                sheet_body()
+                    .child(presets)
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(theme::SPACING_SM))
+                            .child(
+                                field::text_field_well(
+                                    custom_minutes,
+                                    copy::text(
+                                        "Custom minutes (e.g. 10)",
+                                        "自定义分钟数（如 10）",
+                                        "自訂分鐘數（如 10）",
+                                    ),
+                                )
+                                .test_id("queued-schedule-custom-input")
+                                .flex_1()
+                                .min_w(px(0.0)),
+                            )
+                            .child(
+                                action::solid(copy::text("Set", "设置", "設定"), move || {
+                                    let Some(message) = target.get_untracked() else {
+                                        return;
+                                    };
+                                    let Some(seconds) = parse_custom_schedule_minutes(
+                                        &custom_minutes.get_untracked(),
+                                    ) else {
+                                        return;
+                                    };
+                                    dismiss_keyboard();
+                                    target.set(None);
+                                    on_custom(message.id, Some(seconds));
+                                })
+                                .test_id("queued-schedule-custom-submit")
+                                .disabled(move || {
+                                    custom_minutes
+                                        .with(|raw| parse_custom_schedule_minutes(raw).is_none())
+                                }),
+                            ),
+                    )
+                    .child(when(
+                        move || {
+                            target.with(|item| {
+                                item.as_ref().is_some_and(|m| m.scheduled_at_ms.is_some())
+                            })
+                        },
+                        move || {
+                            let on_clear = on_clear.clone();
+                            sheet_card().child(
+                                button()
+                                    .test_id("queued-schedule-clear")
+                                    .accessibility_label(copy::text(
+                                        "Cancel schedule",
+                                        "取消定时",
+                                        "取消定時",
+                                    ))
+                                    .on_press(move || {
+                                        let Some(message) = target.get_untracked() else {
+                                            return;
+                                        };
+                                        dismiss_keyboard();
+                                        target.set(None);
+                                        on_clear(message.id, None);
+                                    })
+                                    .w_full()
+                                    .min_h(px(theme::ROW_HEIGHT))
+                                    .px(px(surface::ROW_INSET))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(theme::SPACING_MD))
+                                    .active(|style| style.bg(theme::row_pressed_bg()))
+                                    .child(
+                                        svg(icon!("x"))
+                                            .size(px(theme::ICON_MD))
+                                            .flex_shrink_0()
+                                            .text_color(theme::accent_red),
+                                    )
+                                    .child(
+                                        text(copy::text("Cancel schedule", "取消定时", "取消定時"))
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .text_size(px(theme::font_body()))
+                                            .text_color(theme::accent_red),
+                                    ),
+                            )
+                        },
+                    )),
+            ),
+    )
 }
 
 /// The session's standing objective, above the plan it is worked through.
@@ -11103,5 +11505,22 @@ mod tests {
             available,
             font_size
         ));
+    }
+
+    #[test]
+    fn queued_countdown_and_custom_minutes_format_and_parse_correctly() {
+        use super::{format_queued_countdown, parse_custom_schedule_minutes};
+
+        assert_eq!(format_queued_countdown(0), "00:00:00");
+        assert_eq!(format_queued_countdown(90_000), "00:01:30");
+        assert_eq!(format_queued_countdown(3_661_000), "01:01:01");
+        assert_eq!(format_queued_countdown(90_060_000), "1d 01:01");
+
+        assert_eq!(parse_custom_schedule_minutes("10"), Some(600));
+        assert_eq!(parse_custom_schedule_minutes(" 45 "), Some(2_700));
+        assert_eq!(parse_custom_schedule_minutes("0"), None);
+        assert_eq!(parse_custom_schedule_minutes("-5"), None);
+        assert_eq!(parse_custom_schedule_minutes("abc"), None);
+        assert_eq!(parse_custom_schedule_minutes("525601"), None);
     }
 }
