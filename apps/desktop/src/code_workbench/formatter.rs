@@ -16,13 +16,12 @@ pub fn format_code_content(
         .unwrap_or_default();
 
     // Fast built-in formatter for JSON (zero external dependency).
-    if lang == "json" || relative_path.to_ascii_lowercase().ends_with(".json") {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(content)
-            && let Ok(mut formatted) = serde_json::to_string_pretty(&value)
-        {
-            formatted.push('\n');
-            return Ok(formatted);
-        }
+    if (lang == "json" || relative_path.to_ascii_lowercase().ends_with(".json"))
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(content)
+        && let Ok(mut formatted) = serde_json::to_string_pretty(&value)
+    {
+        formatted.push('\n');
+        return Ok(formatted);
     }
 
     let candidates: Vec<(&str, Vec<String>)> = match lang.as_str() {

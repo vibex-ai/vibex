@@ -1915,6 +1915,7 @@ pub struct CodeWorkbench {
     /// switching away from their owning session.
     inline_ui_browser_release_task: Option<Task<()>>,
     /// TabOpened events deferred while an inline UI browser tab is being created.
+    #[allow(clippy::type_complexity)]
     deferred_adopted_tabs: Vec<(
         BrowserSessionId,
         BrowserTabId,
@@ -5583,10 +5584,10 @@ impl CodeWorkbench {
 
     pub(crate) fn toggle_auto_reveal_active_file(&mut self, cx: &mut Context<Self>) {
         self.auto_reveal_active_file = !self.auto_reveal_active_file;
-        if self.auto_reveal_active_file {
-            if let Some(path) = self.active_preview_file_path() {
-                self.reveal_file_in_tree_silently(path, cx);
-            }
+        if self.auto_reveal_active_file
+            && let Some(path) = self.active_preview_file_path()
+        {
+            self.reveal_file_in_tree_silently(path, cx);
         }
         cx.notify();
     }
@@ -5619,7 +5620,7 @@ impl CodeWorkbench {
             .file_tree
             .primary_selected_path()
             .map(ToString::to_string)
-            .or_else(|| Some(path));
+            .or(Some(path));
         self.persist(cx);
         cx.notify();
     }
@@ -8256,6 +8257,7 @@ impl CodeWorkbench {
         }
     }
 
+    #[allow(dead_code)]
     fn apply_browser_event(
         &mut self,
         event: vibex_browser::BrowserServiceEvent,
@@ -8591,7 +8593,7 @@ impl CodeWorkbench {
                                 .and_then(serde_json::Value::as_str)
                                 .map(str::to_string)
                         {
-                            let _ = cx.update(|cx| cx.open_url(&url));
+                            cx.update(|cx| cx.open_url(&url));
                         }
                     },
                 )
@@ -8722,6 +8724,7 @@ impl CodeWorkbench {
     }
 
     /// Opens a preview tab for a runtime tab that already exists.
+    #[allow(dead_code)]
     fn adopt_browser_tab(
         &mut self,
         session_id: BrowserSessionId,
@@ -9213,11 +9216,11 @@ impl CodeWorkbench {
                 let Some(path) = path else {
                     return;
                 };
-                if let Some(binding) = this.editor_bindings.get_mut(&path) {
-                    if binding.agent_edited_notice {
-                        binding.agent_edited_notice = false;
-                        binding.agent_edit_lines.clear(cx);
-                    }
+                if let Some(binding) = this.editor_bindings.get_mut(&path)
+                    && binding.agent_edited_notice
+                {
+                    binding.agent_edited_notice = false;
+                    binding.agent_edit_lines.clear(cx);
                 }
                 let value = input.read(cx).value().to_string();
                 if this
@@ -10410,15 +10413,15 @@ impl CodeWorkbench {
         } else {
             self.markdown_view_modes.insert(path.clone(), mode);
         }
-        if prev == MarkdownViewMode::Source && mode != MarkdownViewMode::Source {
-            if let Some(source) = self
+        if prev == MarkdownViewMode::Source
+            && mode != MarkdownViewMode::Source
+            && let Some(source) = self
                 .editors
                 .buffers
                 .get(&path)
                 .map(|buffer| buffer.content.clone())
-            {
-                self.start_markdown_scan(path, source, cx);
-            }
+        {
+            self.start_markdown_scan(path, source, cx);
         }
         cx.notify();
     }
@@ -10478,37 +10481,40 @@ impl CodeWorkbench {
             cx.notify();
             return false;
         }
-        if self.format_on_save && announce && !force && !skip_format {
-            if let Some(buffer) = self.editors.buffers.get(&path) {
-                let content = buffer.content.clone();
-                let lang = buffer
-                    .language
-                    .clone()
-                    .or_else(|| Some(language_for_path(&path).to_string()));
-                let req_path = path.clone();
-                let req_content = content.clone();
-                let runner = cx.background_spawn(async move {
-                    formatter::format_code_content(&req_path, lang.as_deref(), &req_content)
+        if self.format_on_save
+            && announce
+            && !force
+            && !skip_format
+            && let Some(buffer) = self.editors.buffers.get(&path)
+        {
+            let content = buffer.content.clone();
+            let lang = buffer
+                .language
+                .clone()
+                .or_else(|| Some(language_for_path(&path).to_string()));
+            let req_path = path.clone();
+            let req_content = content.clone();
+            let runner = cx.background_spawn(async move {
+                formatter::format_code_content(&req_path, lang.as_deref(), &req_content)
+            });
+            let task_path = path.clone();
+            let task = cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+                let result = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    this.file_tasks.remove(&format!("format-save:{task_path}"));
+                    if let Ok(formatted) = result
+                        && formatted != content
+                        && let Some(buffer) = this.editors.buffers.get_mut(&task_path)
+                        && buffer.content == content
+                    {
+                        buffer.update_content(formatted);
+                        this.pending_editor_refresh.insert(task_path.clone());
+                    }
+                    this.save_editor_inner(task_path, true, false, true, cx);
                 });
-                let task_path = path.clone();
-                let task = cx.spawn(async move |entity: WeakEntity<Self>, cx| {
-                    let result = runner.await;
-                    let _ = entity.update(cx, |this, cx| {
-                        this.file_tasks.remove(&format!("format-save:{task_path}"));
-                        if let Ok(formatted) = result
-                            && formatted != content
-                            && let Some(buffer) = this.editors.buffers.get_mut(&task_path)
-                            && buffer.content == content
-                        {
-                            buffer.update_content(formatted);
-                            this.pending_editor_refresh.insert(task_path.clone());
-                        }
-                        this.save_editor_inner(task_path, true, false, true, cx);
-                    });
-                });
-                self.file_tasks.insert(format!("format-save:{path}"), task);
-                return true;
-            }
+            });
+            self.file_tasks.insert(format!("format-save:{path}"), task);
+            return true;
         }
         let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
         else {
@@ -12186,10 +12192,10 @@ impl CodeWorkbench {
             if needle.is_empty() {
                 return;
             }
-            if let Some(next) = editor_commands::find_next_occurrence(&text, &needle, sel.end) {
-                if next != sel {
-                    state.add_selection(next, cx);
-                }
+            if let Some(next) = editor_commands::find_next_occurrence(&text, &needle, sel.end)
+                && next != sel
+            {
+                state.add_selection(next, cx);
             }
         });
         cx.notify();
@@ -12293,11 +12299,11 @@ impl CodeWorkbench {
         encoding: FileEncoding,
         cx: &mut Context<Self>,
     ) {
-        if let Some(buffer) = self.editors.buffers.get_mut(&path) {
-            if buffer.set_encoding(encoding) {
-                self.persist_editor_recovery(cx);
-                cx.notify();
-            }
+        if let Some(buffer) = self.editors.buffers.get_mut(&path)
+            && buffer.set_encoding(encoding)
+        {
+            self.persist_editor_recovery(cx);
+            cx.notify();
         }
     }
 
@@ -12307,11 +12313,11 @@ impl CodeWorkbench {
         line_ending: FileLineEnding,
         cx: &mut Context<Self>,
     ) {
-        if let Some(buffer) = self.editors.buffers.get_mut(&path) {
-            if buffer.set_line_ending(line_ending) {
-                self.persist_editor_recovery(cx);
-                cx.notify();
-            }
+        if let Some(buffer) = self.editors.buffers.get_mut(&path)
+            && buffer.set_line_ending(line_ending)
+        {
+            self.persist_editor_recovery(cx);
+            cx.notify();
         }
     }
 
@@ -12541,13 +12547,14 @@ impl CodeWorkbench {
         let mut seen = BTreeSet::new();
         let mut all_entries = Vec::new();
         for tab in self.preview.tabs.values() {
-            if let PreviewTarget::File { path } = &tab.target {
-                if !is_local_external_path(path) && seen.insert(path.clone()) {
-                    all_entries.push(QuickOpenEntry {
-                        path: path.clone(),
-                        is_open: true,
-                    });
-                }
+            if let PreviewTarget::File { path } = &tab.target
+                && !is_local_external_path(path)
+                && seen.insert(path.clone())
+            {
+                all_entries.push(QuickOpenEntry {
+                    path: path.clone(),
+                    is_open: true,
+                });
             }
         }
         for entry in self.file_tree.all_entries() {
@@ -12835,22 +12842,22 @@ impl CodeWorkbench {
                                 }
                                 "up" => {
                                     let _ = entity.update(cx, |this, cx| {
-                                        if let Some(o) = this.quick_open.as_mut() {
-                                            if o.selected_index > 0 {
-                                                o.selected_index -= 1;
-                                                cx.notify();
-                                            }
+                                        if let Some(o) = this.quick_open.as_mut()
+                                            && o.selected_index > 0
+                                        {
+                                            o.selected_index -= 1;
+                                            cx.notify();
                                         }
                                     });
                                     cx.stop_propagation();
                                 }
                                 "down" => {
                                     let _ = entity.update(cx, |this, cx| {
-                                        if let Some(o) = this.quick_open.as_mut() {
-                                            if o.selected_index + 1 < o.filtered.len() {
-                                                o.selected_index += 1;
-                                                cx.notify();
-                                            }
+                                        if let Some(o) = this.quick_open.as_mut()
+                                            && o.selected_index + 1 < o.filtered.len()
+                                        {
+                                            o.selected_index += 1;
+                                            cx.notify();
                                         }
                                     });
                                     cx.stop_propagation();
@@ -13014,22 +13021,22 @@ impl CodeWorkbench {
                                 }
                                 "up" => {
                                     let _ = entity.update(cx, |this, cx| {
-                                        if let Some(o) = this.outline_overlay.as_mut() {
-                                            if o.selected_index > 0 {
-                                                o.selected_index -= 1;
-                                                cx.notify();
-                                            }
+                                        if let Some(o) = this.outline_overlay.as_mut()
+                                            && o.selected_index > 0
+                                        {
+                                            o.selected_index -= 1;
+                                            cx.notify();
                                         }
                                     });
                                     cx.stop_propagation();
                                 }
                                 "down" => {
                                     let _ = entity.update(cx, |this, cx| {
-                                        if let Some(o) = this.outline_overlay.as_mut() {
-                                            if o.selected_index + 1 < o.filtered.len() {
-                                                o.selected_index += 1;
-                                                cx.notify();
-                                            }
+                                        if let Some(o) = this.outline_overlay.as_mut()
+                                            && o.selected_index + 1 < o.filtered.len()
+                                        {
+                                            o.selected_index += 1;
+                                            cx.notify();
                                         }
                                     });
                                     cx.stop_propagation();
@@ -14155,7 +14162,7 @@ impl CodeWorkbench {
                     status_workspace,
                 } => {
                     let result = git.git_merge(MutationRequest::new(request)).await?;
-                    let conflict_notice = result.conflicted.then(|| ActiveGitConflictNotice {
+                    let conflict_notice = result.conflicted.then_some(ActiveGitConflictNotice {
                         operation: "merge",
                         conflict_count: result.conflicts.len(),
                         summary: result.summary,
@@ -14174,7 +14181,7 @@ impl CodeWorkbench {
                     status_workspace,
                 } => {
                     let result = git.git_rebase(MutationRequest::new(request)).await?;
-                    let conflict_notice = result.conflicted.then(|| ActiveGitConflictNotice {
+                    let conflict_notice = result.conflicted.then_some(ActiveGitConflictNotice {
                         operation: "rebase",
                         conflict_count: result.conflicts.len(),
                         summary: result.summary,
@@ -21548,16 +21555,15 @@ impl CodeRightRail {
             .filter(|p| !p.is_empty())
             .cloned()
             .collect::<Vec<_>>();
-        if paths.is_empty() {
-            if let Some(primary) = self
+        if paths.is_empty()
+            && let Some(primary) = self
                 .workbench
                 .read(cx)
                 .file_tree
                 .primary_selected_path()
                 .filter(|p| !p.is_empty())
-            {
-                paths.push(primary.to_string());
-            }
+        {
+            paths.push(primary.to_string());
         }
         paths
     }
@@ -29395,8 +29401,10 @@ fn read_local_preview_file(
                 (decode_utf8_prefix(rest, truncated), FileEncoding::Utf8Bom)
             } else if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
                 let units = rest
-                    .chunks_exact(2)
-                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&pair| u16::from_le_bytes(pair))
                     .collect::<Vec<_>>();
                 (
                     Some(String::from_utf16_lossy(&units)),
@@ -29404,8 +29412,10 @@ fn read_local_preview_file(
                 )
             } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
                 let units = rest
-                    .chunks_exact(2)
-                    .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&pair| u16::from_be_bytes(pair))
                     .collect::<Vec<_>>();
                 (
                     Some(String::from_utf16_lossy(&units)),
@@ -30121,6 +30131,7 @@ fn commit_file_row_height(diff_row_height: f32) -> f32 {
     diff_row_height.max(COMMIT_FILE_ROW_HEIGHT)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_commit_patch_row(
     row: GitCommitPatchRow,
     hash: String,

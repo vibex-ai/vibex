@@ -2115,6 +2115,7 @@ impl VibexWorkbench {
             .into_any_element()
     }
 
+    #[allow(clippy::only_used_in_recursion)]
     fn render_ui_node(
         &mut self,
         surface: &UiSurfacePayload,

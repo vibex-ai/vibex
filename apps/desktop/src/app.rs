@@ -91383,6 +91383,7 @@ impl VibexWorkbench {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_user_message_inline_content(
         &mut self,
         message_id: &str,
@@ -127064,6 +127065,12 @@ fn user_message_inline_document(
     (source, attachment_actions)
 }
 
+type UserMessageInlineDocumentWithMentions = (
+    String,
+    Arc<BTreeMap<String, UserMessageAttachmentAction>>,
+    Arc<BTreeMap<String, vibex_ui::inline_token::InlineTokenKind>>,
+);
+
 fn user_message_inline_document_with_mentions(
     text: &str,
     attachments: &[MessageAttachment],
@@ -127071,11 +127078,7 @@ fn user_message_inline_document_with_mentions(
     known: &[vibex_ui::inline_token::KnownInlineEntity],
     locale: locale::ResolvedLocale,
     workspace_root: Option<&str>,
-) -> (
-    String,
-    Arc<BTreeMap<String, UserMessageAttachmentAction>>,
-    Arc<BTreeMap<String, vibex_ui::inline_token::InlineTokenKind>>,
-) {
+) -> UserMessageInlineDocumentWithMentions {
     let mut source = String::with_capacity(text.len());
     let mut attachment_actions = BTreeMap::new();
     let mut attachment_kinds = BTreeMap::new();
@@ -166767,8 +166770,10 @@ mod route_picker_tests {
 
     #[test]
     fn remote_sidebar_merge_and_id_remapping_preserve_local_state() {
-        let mut local = SidebarOrganizationState::default();
-        local.show_bot_created_worktrees = true;
+        let local = SidebarOrganizationState {
+            show_bot_created_worktrees: true,
+            ..Default::default()
+        };
 
         let mut remote = SidebarOrganizationState::default();
         let folder_id = "folder-remote".to_string();
