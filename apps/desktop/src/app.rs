@@ -22153,9 +22153,22 @@ impl VibexWorkbench {
         self.begin_wsl_restore(runtime, profile, RuntimeConnectOrigin::Switch, cx);
     }
 
-    #[allow(dead_code)]
+    fn set_connections_ssh_operation(
+        &self,
+        operation: Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_view.update(cx, |settings, cx| {
+            settings.connections_ssh_operation = operation;
+            cx.notify();
+        });
+    }
+
     fn start_ssh_runtime_upgrade(&mut self, profile_id: String, cx: &mut Context<Self>) {
-        if self.ssh_upgrade_running || self.ssh_uninstall_running || self.ssh_provisioning.is_some()
+        if self.ssh_upgrade_running
+            || self.ssh_uninstall_running
+            || self.ssh_provisioning.is_some()
+            || self.ssh_provisioning_resolving.is_some()
         {
             return;
         }
@@ -22167,7 +22180,8 @@ impl VibexWorkbench {
             )
             .to_string();
             self.ssh_upgrade_error = Some(error.clone());
-            self.runtime_note_error = Some(error);
+            self.runtime_note_error = Some(error.clone());
+            self.queue_settings_operation_notice(SettingsOperationNotice::error(error), cx);
             cx.notify();
             return;
         };
@@ -22175,7 +22189,8 @@ impl VibexWorkbench {
             Ok(service) => service,
             Err(error) => {
                 self.ssh_upgrade_error = Some(error.clone());
-                self.runtime_note_error = Some(error);
+                self.runtime_note_error = Some(error.clone());
+                self.queue_settings_operation_notice(SettingsOperationNotice::error(error), cx);
                 cx.notify();
                 return;
             }
@@ -22194,7 +22209,8 @@ impl VibexWorkbench {
             )
             .to_string();
             self.ssh_upgrade_error = Some(error.clone());
-            self.runtime_note_error = Some(error);
+            self.runtime_note_error = Some(error.clone());
+            self.queue_settings_operation_notice(SettingsOperationNotice::error(error), cx);
             cx.notify();
             return;
         };
@@ -22208,6 +22224,14 @@ impl VibexWorkbench {
                 "正在升級 SSH 執行階段…",
             )
             .to_string(),
+        );
+        self.set_connections_ssh_operation(
+            Some((
+                profile.id.clone(),
+                locale::text("Updating runtime…", "正在更新运行时…", "正在更新執行階段…")
+                    .to_string(),
+            )),
+            cx,
         );
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let destination = profile.ssh_destination();
@@ -22277,23 +22301,38 @@ impl VibexWorkbench {
                 let result = runner.await;
                 let _ = entity.update(cx, |this, cx| {
                     this.ssh_upgrade_running = false;
+                    this.set_connections_ssh_operation(None, cx);
                     match result {
                         Ok(Ok((profile_id, version))) => {
                             this.ssh_upgrade_error = None;
                             this.update_profile_runtime_version(&profile_id, &version);
-                            this.runtime_note = Some(
+                            this.settings_view.update(cx, |settings, cx| {
+                                settings.reload_connections_profiles();
+                                cx.notify();
+                            });
+                            this.sync_connections_live_status(cx);
+                            let message = format!(
+                                "{} v{version}",
                                 locale::text(
                                     "SSH runtime upgraded",
                                     "SSH 运行时已升级",
                                     "SSH 執行階段已升級",
                                 )
-                                .to_string(),
+                            );
+                            this.runtime_note = Some(message.clone());
+                            this.queue_settings_operation_notice(
+                                SettingsOperationNotice::success(message),
+                                cx,
                             );
                             this.reconnect_after_ssh_upgrade(&profile_id, cx);
                         }
                         Ok(Err(error)) => {
                             this.ssh_upgrade_error = Some(error.clone());
-                            this.runtime_note_error = Some(error);
+                            this.runtime_note_error = Some(error.clone());
+                            this.queue_settings_operation_notice(
+                                SettingsOperationNotice::error(error),
+                                cx,
+                            );
                             this.reconnect_after_ssh_upgrade(&profile_id, cx);
                         }
                         Err(_) => {
@@ -22304,7 +22343,11 @@ impl VibexWorkbench {
                             )
                             .to_string();
                             this.ssh_upgrade_error = Some(error.clone());
-                            this.runtime_note_error = Some(error);
+                            this.runtime_note_error = Some(error.clone());
+                            this.queue_settings_operation_notice(
+                                SettingsOperationNotice::error(error),
+                                cx,
+                            );
                             this.reconnect_after_ssh_upgrade(&profile_id, cx);
                         }
                     }
@@ -22358,14 +22401,17 @@ impl VibexWorkbench {
         self.begin_ssh_restore(runtime, profile, RuntimeConnectOrigin::Switch, cx);
     }
 
-    #[allow(dead_code)]
     fn uninstall_ssh_runtime(
         &mut self,
         profile_id: String,
         remove_home: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.ssh_uninstall_running || self.ssh_upgrade_running {
+        if self.ssh_uninstall_running
+            || self.ssh_upgrade_running
+            || self.ssh_provisioning.is_some()
+            || self.ssh_provisioning_resolving.is_some()
+        {
             return;
         }
         self.reload_ssh_profiles();
@@ -22382,7 +22428,8 @@ impl VibexWorkbench {
             )
             .to_string();
             self.ssh_uninstall_error = Some(error.clone());
-            self.runtime_note_error = Some(error);
+            self.runtime_note_error = Some(error.clone());
+            self.queue_settings_operation_notice(SettingsOperationNotice::error(error), cx);
             cx.notify();
             return;
         };
@@ -22400,7 +22447,8 @@ impl VibexWorkbench {
             Err(error) => {
                 let message = format!("{}: {}", error.code, error.message);
                 self.ssh_uninstall_error = Some(message.clone());
-                self.runtime_note_error = Some(message);
+                self.runtime_note_error = Some(message.clone());
+                self.queue_settings_operation_notice(SettingsOperationNotice::error(message), cx);
                 cx.notify();
                 return;
             }
@@ -22419,7 +22467,8 @@ impl VibexWorkbench {
             Err(error) => {
                 let message = format!("{}: {}", error.code, error.message);
                 self.ssh_uninstall_error = Some(message.clone());
-                self.runtime_note_error = Some(message);
+                self.runtime_note_error = Some(message.clone());
+                self.queue_settings_operation_notice(SettingsOperationNotice::error(message), cx);
                 cx.notify();
                 return;
             }
@@ -22440,6 +22489,18 @@ impl VibexWorkbench {
             )
             .to_string(),
         );
+        self.set_connections_ssh_operation(
+            Some((
+                profile_id.clone(),
+                locale::text(
+                    "Uninstalling runtime…",
+                    "正在卸载运行时…",
+                    "正在解除安裝執行階段…",
+                )
+                .to_string(),
+            )),
+            cx,
+        );
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             tokio::task::spawn_blocking(move || {
                 crate::ssh_connection::uninstall::uninstall_runtime(&command, &launch, remove_home)
@@ -22453,16 +22514,24 @@ impl VibexWorkbench {
                 let result = runner.await;
                 let _ = entity.update(cx, |this, cx| {
                     this.ssh_uninstall_running = false;
+                    this.set_connections_ssh_operation(None, cx);
                     match result {
-                        Ok(Ok(_)) => {
-                            this.runtime_note = Some(
+                        Ok(Ok(outcome)) => {
+                            let message = if outcome.home_preserved {
                                 locale::text(
-                                    "SSH runtime uninstalled",
-                                    "SSH 运行时已卸载",
-                                    "SSH 執行階段已解除安裝",
+                                    "SSH runtime uninstalled (runtime data preserved)",
+                                    "SSH 运行时已卸载（运行时数据已保留）",
+                                    "SSH 執行階段已解除安裝（執行階段資料已保留）",
                                 )
-                                .to_string(),
-                            );
+                            } else {
+                                locale::text(
+                                    "SSH runtime and data uninstalled",
+                                    "SSH 运行时与数据已卸载",
+                                    "SSH 執行階段與資料已解除安裝",
+                                )
+                            }
+                            .to_string();
+                            this.runtime_note = Some(message.clone());
                             this.clear_ssh_profile_binding(&profile_id);
                             if this.ssh_tunnel_spec.as_ref().is_some_and(|spec| {
                                 ssh_tunnel_spec_matches_profile(spec, &profile_for_teardown)
@@ -22492,10 +22561,19 @@ impl VibexWorkbench {
                                 settings.reload_connections_profiles();
                                 cx.notify();
                             });
+                            this.sync_connections_live_status(cx);
+                            this.queue_settings_operation_notice(
+                                SettingsOperationNotice::success(message),
+                                cx,
+                            );
                         }
                         Ok(Err(error)) => {
                             this.ssh_uninstall_error = Some(error.clone());
-                            this.runtime_note_error = Some(error);
+                            this.runtime_note_error = Some(error.clone());
+                            this.queue_settings_operation_notice(
+                                SettingsOperationNotice::error(error),
+                                cx,
+                            );
                         }
                         Err(_) => {
                             let error = locale::text(
@@ -22505,7 +22583,11 @@ impl VibexWorkbench {
                             )
                             .to_string();
                             this.ssh_uninstall_error = Some(error.clone());
-                            this.runtime_note_error = Some(error);
+                            this.runtime_note_error = Some(error.clone());
+                            this.queue_settings_operation_notice(
+                                SettingsOperationNotice::error(error),
+                                cx,
+                            );
                         }
                     }
                     cx.notify();
@@ -23512,6 +23594,7 @@ impl VibexWorkbench {
                     .as_ref()
                     .is_some_and(|failure| failure.code == "ssh_runtime_home_locked");
                 let home_conflict = effects.home_conflict().cloned();
+                let home_conflict_upgrade_required = effects.home_conflict_upgrade_required();
                 self.ssh_provisioning_snapshot = Some(snapshot.clone());
                 let error = snapshot
                     .failure
@@ -23525,6 +23608,7 @@ impl VibexWorkbench {
                             profile_id: snapshot.profile_id.clone(),
                         },
                         home_conflict,
+                        home_conflict_upgrade_required,
                         cx,
                     )
                 {
@@ -24365,6 +24449,7 @@ impl VibexWorkbench {
             HomeLocked {
                 message: String,
                 inspection: Option<RemoteHomeInspection>,
+                upgrade_required: bool,
             },
             Other(String),
         }
@@ -24383,11 +24468,18 @@ impl VibexWorkbench {
                 Err((code, message)) if code == "ssh_runtime_home_locked" => {
                     match conflict_policy {
                         RemoteHomeConflictPolicy::Ask => {
-                            let inspection =
-                                supervisor::inspect_remote_home(&command, &launch).ok();
+                            let (inspection, upgrade_required) =
+                                match supervisor::inspect_remote_home(&command, &launch) {
+                                    Ok(inspection) => (Some(inspection), false),
+                                    Err(inspect_error) => (
+                                        None,
+                                        inspect_error.is_legacy_home_command_unsupported(),
+                                    ),
+                                };
                             return Err(SshRestoreError::HomeLocked {
                                 message: format!("{code}: {message}"),
                                 inspection,
+                                upgrade_required,
                             });
                         }
                         RemoteHomeConflictPolicy::Attach => {
@@ -24463,6 +24555,7 @@ impl VibexWorkbench {
                         Ok(Err(SshRestoreError::HomeLocked {
                             message,
                             inspection,
+                            upgrade_required,
                         })) => {
                             this.runtime_switch_pending = None;
                             let opened = this.open_ssh_home_conflict_dialog(
@@ -24472,6 +24565,7 @@ impl VibexWorkbench {
                                     origin,
                                 },
                                 inspection,
+                                upgrade_required,
                                 cx,
                             );
                             if !opened {
@@ -24523,12 +24617,17 @@ impl VibexWorkbench {
         &mut self,
         target: SshHomeConflictTarget,
         inspection: Option<RemoteHomeInspection>,
+        upgrade_required: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(window_handle) = self.window_handle else {
             return false;
         };
         let workbench = cx.weak_entity();
+        let profile_id_for_upgrade = match &target {
+            SshHomeConflictTarget::Provisioning { profile_id } => profile_id.clone(),
+            SshHomeConflictTarget::Restore { profile, .. } => profile.id.clone(),
+        };
         let owner_label = home_owner_kind_display_label(
             inspection
                 .as_ref()
@@ -24544,12 +24643,14 @@ impl VibexWorkbench {
             .as_ref()
             .map(|item| item.home.clone())
             .unwrap_or_default();
-        let can_attach = inspection
-            .as_ref()
-            .is_none_or(|item| item.can_attach || item.local_gateway.is_some());
-        let can_yield = inspection
-            .as_ref()
-            .is_none_or(|item| item.can_yield || item.controllable);
+        let can_attach = !upgrade_required
+            && inspection
+                .as_ref()
+                .is_some_and(|item| item.can_attach || item.local_gateway.is_some());
+        let can_yield = !upgrade_required
+            && inspection
+                .as_ref()
+                .is_some_and(|item| item.can_yield || item.controllable);
         let active_turns = inspection
             .as_ref()
             .map(|item| item.active_agent_turns)
@@ -24568,12 +24669,16 @@ impl VibexWorkbench {
             let target_attach = target.clone();
             let target_takeover = target;
             let wb_attach = workbench.clone();
-            let wb_takeover = workbench;
+            let wb_takeover = workbench.clone();
+            let wb_upgrade = workbench;
+            let upgrade_profile_id = profile_id_for_upgrade.clone();
             window.open_dialog(cx, move |dialog, _, cx| {
                 let target_attach = target_attach.clone();
                 let target_takeover = target_takeover.clone();
                 let wb_attach = wb_attach.clone();
                 let wb_takeover = wb_takeover.clone();
+                let wb_upgrade = wb_upgrade.clone();
+                let upgrade_profile_id = upgrade_profile_id.clone();
                 let mono_font = cx.theme().mono_font_family.clone();
                 let has_active_work = active_turns > 0 || active_terminals > 0 || connected_clients > 0;
 
@@ -24664,20 +24769,37 @@ impl VibexWorkbench {
                     );
                 }
 
+                let guidance_warning = upgrade_required || (!can_attach && !can_yield) || has_active_work;
+                let guidance = if upgrade_required {
+                    locale::text(
+                        "The installed remote vibex-server is too old to attach to or take over an active home. Update the SSH runtime first, then reconnect.",
+                        "远端已安装的 vibex-server 版本过旧，暂不支持直接附着或接管正在使用中的目录。请先更新 SSH 运行时，完成后再重新连接。",
+                        "遠端已安裝的 vibex-server 版本過舊，暫不支援直接附著或接管正在使用中的目錄。請先更新 SSH 執行階段，完成後再重新連線。",
+                    )
+                } else if !can_attach && !can_yield {
+                    locale::text(
+                        "Could not inspect the active remote host to attach or take over automatically. Update the SSH runtime or close the remote Vibex instance, then try again.",
+                        "无法探测远端占用该目录的 Vibex 实例，暂不能自动附着或接管。请先更新 SSH 运行时，或关闭远端正在运行的 Vibex 实例后重试。",
+                        "無法探測遠端佔用該目錄的 Vibex 執行個體，暫時無法自動附著或接管。請先更新 SSH 執行階段，或關閉遠端正在執行的 Vibex 執行個體後重試。",
+                    )
+                } else {
+                    locale::text(
+                        "Attach without interrupting to share the live host right away, or take over to switch this home to the background server (the remote desktop/TUI will release the lock and re-attach as a local client).",
+                        "选择「直接附着使用」可在不打断现有会话与终端的情况下立即共享连接；选择「接管为后台服务」将优雅让出锁并切换为独立后台服务（远端桌面端或 TUI 会自动转为本地客户端附着）。",
+                        "選擇「直接附著使用」可在不中斷現有工作階段與終端的情況下立即共用連線；選擇「接管為背景服務」將優雅讓出鎖並切換為獨立背景服務（遠端桌面端或 TUI 會自動轉為本機用戶端附著）。",
+                    )
+                };
+
                 body = body.child(
                     div()
                         .text_xs()
-                        .text_color(if has_active_work {
+                        .text_color(if guidance_warning {
                             cx.theme().warning
                         } else {
                             cx.theme().muted_foreground
                         })
                         .whitespace_normal()
-                        .child(locale::text(
-                            "Attach without interrupting to share the live host right away, or take over to switch this home to the background server (the remote desktop/TUI will release the lock and re-attach as a local client).",
-                            "选择「直接附着使用」可在不打断现有会话与终端的情况下立即共享连接；选择「接管为后台服务」将优雅让出锁并切换为独立后台服务（远端桌面端或 TUI 会自动转为本地客户端附着）。",
-                            "選擇「直接附著使用」可在不中斷現有工作階段與終端的情況下立即共用連線；選擇「接管為背景服務」將優雅讓出鎖並切換為獨立背景服務（遠端桌面端或 TUI 會自動轉為本機用戶端附著）。",
-                        )),
+                        .child(guidance),
                 );
 
                 let mut footer = h_flex().w_full().justify_end().gap_2().child(
@@ -24687,6 +24809,26 @@ impl VibexWorkbench {
                             window.close_dialog(cx);
                         }),
                 );
+                if upgrade_required {
+                    let wb_upgrade = wb_upgrade.clone();
+                    let upgrade_profile_id = upgrade_profile_id.clone();
+                    footer = footer.child(
+                        Button::new("ssh-home-conflict-upgrade")
+                            .primary()
+                            .label(locale::text(
+                                "Update runtime",
+                                "更新运行时",
+                                "更新執行階段",
+                            ))
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                let profile_id = upgrade_profile_id.clone();
+                                let _ = wb_upgrade.update(cx, |this, cx| {
+                                    this.start_ssh_runtime_upgrade(profile_id, cx);
+                                });
+                            }),
+                    );
+                }
                 if can_yield {
                     let target_takeover = target_takeover.clone();
                     let wb_takeover = wb_takeover.clone();
@@ -106310,6 +106452,11 @@ struct ConnectionDisplayRow {
     wsl_provisioning: bool,
     /// The registered runtime id bound to this connection, when paired.
     registered_runtime_id: Option<String>,
+    /// Active SSH upgrade/uninstall progress label for this row, if any.
+    ssh_operation: Option<String>,
+    /// True while any SSH upgrade/uninstall operation is in flight, guarding
+    /// maintenance actions across rows.
+    ssh_maintenance_busy: bool,
 }
 
 #[derive(Clone)]
@@ -109358,6 +109505,11 @@ struct FoundationSettings {
     /// the runtime registry or the live client; the workbench pushes what it
     /// knows whenever a runtime is installed, parked, refused or removed.
     connections_live_status: BTreeMap<String, ConnectionRowStatus>,
+    /// Active SSH runtime upgrade or uninstall status `(profile_id, label)`
+    /// mirrored from the workbench so the row shows live progress and guards
+    /// maintenance actions while running.
+    connections_ssh_operation: Option<(String, String)>,
+    connections_uninstall_remove_home: bool,
     /// The provisioning attempt whose dialog is open, as
     /// `(profile id, attempt id)`.
     ///
@@ -109992,6 +110144,8 @@ impl FoundationSettings {
                 connections_snapshot: None,
                 connections_error: None,
                 connections_live_status: BTreeMap::new(),
+                connections_ssh_operation: None,
+                connections_uninstall_remove_home: false,
                 connections_progress_target: None,
                 connections_progress_dismissed: None,
                 connections_progress_open: false,
@@ -114683,7 +114837,8 @@ impl FoundationSettings {
     }
 
     /// Asks before uninstalling the remote Vibex server binary on an SSH host
-    /// from the Settings page. Preserves remote runtime data by default.
+    /// from the Settings page. Preserves remote runtime data by default unless
+    /// the user opts into removing it.
     fn confirm_uninstall_ssh_connection(
         &mut self,
         profile_id: String,
@@ -114691,11 +114846,33 @@ impl FoundationSettings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.connections_uninstall_remove_home = false;
+        let uses_adopted_home = self
+            .connections_profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .is_some_and(|profile| {
+                let managed =
+                    format!("{}/home", profile.remote_install_root.trim_end_matches('/'));
+                !crate::ssh_connection::supervisor::homes_equal(
+                    &profile.runtime_home_path(),
+                    &managed,
+                )
+            });
+        let settings = cx.entity().downgrade();
         let workbench = self.workbench.clone();
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let settings = settings.clone();
+            let toggle_settings = settings.clone();
+            let ok_settings = settings.clone();
             let workbench = workbench.clone();
             let profile_id = profile_id.clone();
             let profile_name = profile_name.clone();
+            let remove_home = !uses_adopted_home
+                && settings
+                    .upgrade()
+                    .map(|entity| entity.read(cx).connections_uninstall_remove_home)
+                    .unwrap_or(false);
             let title = locale::text(
                 "Uninstall remote runtime?",
                 "卸载远端运行时？",
@@ -114703,23 +114880,58 @@ impl FoundationSettings {
             );
             let description = match locale::current_locale() {
                 locale::ResolvedLocale::ZhCn => format!(
-                    "将停止并移除“{profile_name}”上的 Vibex 服务端程序与配置。你的工作区文件和会话数据会保留。"
+                    "将停止并移除“{profile_name}”上的 Vibex 服务端程序与版本目录。你的工作区文件不会受影响。"
                 ),
                 locale::ResolvedLocale::ZhTw => format!(
-                    "將停止並移除「{profile_name}」上的 Vibex 伺服器程式與設定。你的工作區檔案與工作階段資料會保留。"
+                    "將停止並移除「{profile_name}」上的 Vibex 伺服器程式與版本目錄。你的工作區檔案不會受影響。"
                 ),
                 locale::ResolvedLocale::En => format!(
-                    "Stops and removes the Vibex server binary on \u{201c}{profile_name}\u{201d}. Your workspace files and session data are preserved."
+                    "Stops and removes the Vibex server binary and version directories on \u{201c}{profile_name}\u{201d}. Your workspace files are never touched."
                 ),
                 locale => vibex_ui::locale_copy::fill(
                     locale.shared(),
-                    "Stops and removes the Vibex server binary on \u{201c}{profile_name}\u{201d}. Your workspace files and session data are preserved.",
+                    "Stops and removes the Vibex server binary and version directories on \u{201c}{profile_name}\u{201d}. Your workspace files are never touched.",
                     &[("profile_name", profile_name.clone())],
                 ),
             };
             dialog
                 .title(title)
-                .child(div().whitespace_normal().child(description))
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(div().whitespace_normal().child(description))
+                        .when(!uses_adopted_home, |el| {
+                            el.child(
+                                Checkbox::new("connections-uninstall-data-toggle")
+                                    .small()
+                                    .checked(remove_home)
+                                    .label(locale::text(
+                                        "Also delete runtime data",
+                                        "同时删除运行时数据",
+                                        "同時刪除執行階段資料",
+                                    ))
+                                    .on_click(move |checked, _, cx| {
+                                        let _ = toggle_settings.update(cx, |this, cx| {
+                                            this.connections_uninstall_remove_home = *checked;
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                        })
+                        .when(uses_adopted_home, |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .whitespace_normal()
+                                    .child(locale::text(
+                                        "The host\u{2019}s existing Vibex data directory is preserved.",
+                                        "远端主机上已有的 Vibex 数据目录会保留。",
+                                        "遠端主機上既有的 Vibex 資料目錄會保留。",
+                                    )),
+                            )
+                        }),
+                )
                 .footer(
                     DialogFooter::new()
                         .child(DialogClose::new().child(
@@ -114738,11 +114950,15 @@ impl FoundationSettings {
                         )),
                 )
                 .on_ok(move |_, _, cx| {
+                    let remove_home = ok_settings
+                        .upgrade()
+                        .map(|entity| entity.read(cx).connections_uninstall_remove_home)
+                        .unwrap_or(false);
                     let profile_id = profile_id.clone();
                     let workbench = workbench.clone();
                     cx.defer(move |cx| {
                         let _ = workbench.update(cx, |workbench, cx| {
-                            workbench.uninstall_ssh_runtime(profile_id, false, cx)
+                            workbench.uninstall_ssh_runtime(profile_id, remove_home, cx)
                         });
                     });
                     true
@@ -116854,21 +117070,31 @@ impl FoundationSettings {
     }
 
     fn connections_rows(&self) -> Vec<ConnectionDisplayRow> {
+        let ssh_maintenance_busy = self.connections_ssh_operation.is_some();
         let mut rows = self
             .connections_profiles
             .iter()
-            .map(|profile| ConnectionDisplayRow {
-                id: profile.id.clone(),
-                name: profile.display_name.clone(),
-                alias: profile.ssh_alias.clone(),
-                user: profile.user.clone().unwrap_or_default(),
-                host: profile.host.clone(),
-                port: profile.port,
-                version: profile.runtime_version.clone(),
-                status: self.connection_row_status(profile),
-                transport: ConnectionTransport::Ssh,
-                wsl_provisioning: false,
-                registered_runtime_id: profile.registered_runtime_id.clone(),
+            .map(|profile| {
+                let ssh_operation = self
+                    .connections_ssh_operation
+                    .as_ref()
+                    .filter(|(id, _)| id == &profile.id)
+                    .map(|(_, label)| label.clone());
+                ConnectionDisplayRow {
+                    id: profile.id.clone(),
+                    name: profile.display_name.clone(),
+                    alias: profile.ssh_alias.clone(),
+                    user: profile.user.clone().unwrap_or_default(),
+                    host: profile.host.clone(),
+                    port: profile.port,
+                    version: profile.runtime_version.clone(),
+                    status: self.connection_row_status(profile),
+                    transport: ConnectionTransport::Ssh,
+                    wsl_provisioning: false,
+                    registered_runtime_id: profile.registered_runtime_id.clone(),
+                    ssh_operation,
+                    ssh_maintenance_busy,
+                }
             })
             .collect::<Vec<_>>();
         rows.extend(self.connections_wsl_profiles.iter().map(|profile| {
@@ -116891,6 +117117,8 @@ impl FoundationSettings {
                         snapshot.distro == profile.distro && !snapshot.status.is_terminal()
                     }),
                 registered_runtime_id: profile.registered_runtime_id.clone(),
+                ssh_operation: None,
+                ssh_maintenance_busy: false,
             }
         }));
         // A direct pairing produces a registry entry without an SSH or WSL
@@ -116930,6 +117158,8 @@ impl FoundationSettings {
                     transport: ConnectionTransport::Direct,
                     wsl_provisioning: false,
                     registered_runtime_id: Some(runtime.id.clone()),
+                    ssh_operation: None,
+                    ssh_maintenance_busy: false,
                 }),
         );
         rows
@@ -117124,7 +117354,15 @@ impl FoundationSettings {
         let is_dark = cx.theme().is_dark();
         let foreground = theme::semantic_color("foreground", is_dark);
         let muted = theme::semantic_color("muted-foreground", is_dark);
-        let status_color = Self::connection_status_color(row.status, cx.theme());
+        let status_color = if row.ssh_operation.is_some() {
+            cx.theme().warning
+        } else {
+            Self::connection_status_color(row.status, cx.theme())
+        };
+        let status_label: SharedString = match row.ssh_operation.as_ref() {
+            Some(label) => label.clone().into(),
+            None => Self::connection_status_label(row.status).into(),
+        };
         let identity = v_flex()
             .min_w_0()
             .flex_1()
@@ -117151,7 +117389,7 @@ impl FoundationSettings {
                 div()
                     .text_xs()
                     .text_color(foreground)
-                    .child(Self::connection_status_label(row.status)),
+                    .child(status_label),
             );
         let version = div()
             .text_xs()
@@ -117179,6 +117417,7 @@ impl FoundationSettings {
         )))
         .small()
         .secondary()
+        .disabled(row.ssh_operation.is_some())
         .label(primary_label)
         .tooltip(Self::connection_primary_hint(row))
         .on_click(move |_, window, cx| {
@@ -117196,6 +117435,8 @@ impl FoundationSettings {
         let direct_in_flight = direct_menu && row_connecting;
         let wsl_in_flight = row.wsl_provisioning;
         let ssh_has_runtime = row.registered_runtime_id.is_some();
+        let ssh_maintenance_busy = row.ssh_maintenance_busy;
+        let ssh_row_busy = row.ssh_operation.is_some();
         let menu = Button::new(SharedString::from(format!("connections-{}-menu", row.id)))
             .small()
             .ghost()
@@ -117338,6 +117579,7 @@ impl FoundationSettings {
                         // provisioning for one, and restores the tunnel and client
                         // for a profile that has paired before.
                         PopupMenuItem::new(locale::text("Reconnect", "重新连接", "重新連線"))
+                            .disabled(ssh_maintenance_busy)
                             .on_click(move |_, window, cx| {
                                 let profile_id = reconnect_id.clone();
                                 let _ = reconnect_settings.update(cx, |this, cx| {
@@ -117358,6 +117600,7 @@ impl FoundationSettings {
                                     "更新运行时",
                                     "更新執行階段",
                                 ))
+                                .disabled(ssh_maintenance_busy)
                                 .on_click(move |_, _, cx| {
                                     let profile_id = upgrade_id.clone();
                                     let _ = upgrade_settings.update(cx, |this, cx| {
@@ -117376,6 +117619,7 @@ impl FoundationSettings {
                                     "卸载运行时",
                                     "解除安裝執行階段",
                                 ))
+                                .disabled(ssh_maintenance_busy)
                                 .on_click(move |_, window, cx| {
                                     let profile_id = uninstall_id.clone();
                                     let profile_name = uninstall_name.clone();
@@ -117392,8 +117636,9 @@ impl FoundationSettings {
                     }
                 }
                 menu.separator().item(
-                    PopupMenuItem::new(locale::text("Remove", "移除", "移除")).on_click(
-                        move |_, window, cx| {
+                    PopupMenuItem::new(locale::text("Remove", "移除", "移除"))
+                        .disabled(ssh_row_busy)
+                        .on_click(move |_, window, cx| {
                             let _ = remove_settings.update(cx, |this, cx| {
                                 this.confirm_remove_ssh_connection(
                                     remove_id.clone(),
@@ -117402,8 +117647,7 @@ impl FoundationSettings {
                                     cx,
                                 )
                             });
-                        },
-                    ),
+                        }),
                 )
             })
             .anchor(Anchor::TopRight);
@@ -154937,6 +155181,8 @@ mod tests {
             transport,
             wsl_provisioning,
             registered_runtime_id: Some("rt-1".to_string()),
+            ssh_operation: None,
+            ssh_maintenance_busy: false,
         };
 
         for transport in [

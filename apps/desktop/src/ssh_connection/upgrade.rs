@@ -152,6 +152,22 @@ pub fn upgrade_runtime(
             )
         })?;
 
+    if before.is_home_locked() {
+        // Another Vibex host (such as the remote Desktop app or TUI) currently
+        // holds `.vibex-runtime.lock` without a managed `vibex-server` daemon.
+        // Only the `vibex-server` binary itself is upgraded here: do not try to
+        // `stop` an external owner, snapshot a live database, or launch a
+        // competing daemon.
+        let cleaned_versions = cleanup_old_versions(command, launch).unwrap_or_default();
+        return Ok(UpgradeOutcome {
+            from_version: before.version,
+            to_version: artifact.version.clone(),
+            install,
+            snapshot_dir: String::new(),
+            cleaned_versions,
+        });
+    }
+
     if let Err(error) = ensure_stopped(command, launch) {
         return Err(rollback(
             command,
@@ -748,5 +764,109 @@ esac
         assert!(RESTORE_SCRIPT.contains("tar -xzf"));
         assert!(SWITCH_SCRIPT.contains("previous"));
         assert!(CLEANUP_SCRIPT.contains("backups|home"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upgrade_replaces_binary_without_stopping_when_home_is_locked_by_another_host() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::Command;
+
+        use sha2::{Digest as _, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("server-root");
+        fs::create_dir(&root).unwrap();
+        let events = dir.path().join("events");
+        let ssh = dir.path().join("fake-ssh");
+        fs::write(
+            &ssh,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+  *"sh -c"*) cat >/dev/null; exit 0;;
+esac
+script=$(cat)
+case "$script" in
+  *"status --json"*)
+    printf '{{"schemaVersion":"vibex-server-status.v1","running":true,"pid":null,"port":0,"version":"0.1.14","home":"/home/dev/.vibex/desktop-stable","health":"locked"}}\n'
+    ;;
+  *" stop"*)
+    echo "stop" >> {events}
+    echo 'Error: VibexError {{ code: "server_pid_missing" }}' >&2
+    exit 1
+    ;;
+  *"snapshot=ok"*)
+    echo "snapshot" >> {events}
+    echo snapshot=ok
+    ;;
+  *"launch=started"*)
+    echo "start" >> {events}
+    echo "launch=started pid=1"
+    ;;
+  *"cleanup="*)
+    echo "cleanup" >> {events}
+    echo cleanup=1
+    ;;
+  *)
+    echo "install" >> {events}
+    echo install=ok
+    ;;
+esac
+"#,
+                events = events.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let payload = dir.path().join("payload");
+        fs::create_dir(&payload).unwrap();
+        fs::write(payload.join("vibex-server"), b"new-server").unwrap();
+        let artifact_path = dir.path().join("server.tar.gz");
+        assert!(
+            Command::new("tar")
+                .args(["-czf", artifact_path.to_str().unwrap(), "-C"])
+                .arg(&payload)
+                .arg("vibex-server")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let bytes = fs::read(&artifact_path).unwrap();
+        let artifact = LocalArtifact {
+            path: artifact_path,
+            version: "0.1.14".to_string(),
+            arch: crate::ssh_connection::RemoteArch::X86_64,
+            size: bytes.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(&bytes)),
+        };
+        let launch = LaunchConfig::new(
+            "/home/dev",
+            root.to_str().unwrap(),
+            &["/home/dev".to_string()],
+            8765,
+        )
+        .unwrap()
+        .with_runtime_home("/home/dev/.vibex/desktop-stable");
+        let command = SshCommand::new(&ssh);
+        let outcome = upgrade_runtime(
+            &command,
+            &launch,
+            &artifact,
+            SshRuntimeChannel::Stable,
+            true,
+            |_, _| {},
+        )
+        .expect("locked-home upgrade should replace the binary without calling stop");
+        assert_eq!(outcome.from_version, "0.1.14");
+        assert_eq!(outcome.to_version, "0.1.14");
+        assert!(outcome.snapshot_dir.is_empty());
+        assert_eq!(outcome.cleaned_versions, 1);
+        let log = fs::read_to_string(&events).unwrap_or_default();
+        assert!(!log.contains("stop"), "unexpected stop call: {log}");
+        assert!(!log.contains("snapshot"), "unexpected snapshot call: {log}");
+        assert!(!log.contains("start"), "unexpected start call: {log}");
     }
 }

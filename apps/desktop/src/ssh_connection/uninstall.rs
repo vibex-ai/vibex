@@ -53,7 +53,20 @@ pub fn uninstall_runtime(
     if let Some(label) = config.launch_agent_label.as_deref() {
         let _ = launchd::remove(command, config, label);
     }
-    if let Err(stop_error) = supervisor::ensure_stopped(command, config) {
+    let managed_home = format!("{}/home", config.remote_install_root.trim_end_matches('/'));
+    let removes_locked_home =
+        remove_home && supervisor::homes_equal(&config.runtime_home, &managed_home);
+    let locked_by_external_owner = supervisor::status(command, config)
+        .ok()
+        .is_some_and(|status| status.is_home_locked());
+    if locked_by_external_owner {
+        if removes_locked_home {
+            return Err(UninstallError::new(
+                "ssh_uninstall_runtime_running",
+                "the remote runtime data directory is currently in use by another Vibex process; stop it before deleting runtime data",
+            ));
+        }
+    } else if let Err(stop_error) = supervisor::ensure_stopped(command, config) {
         if stop_error.code == "ssh_runtime_stop_timeout" {
             return Err(UninstallError::new(
                 "ssh_uninstall_runtime_running",
@@ -62,6 +75,7 @@ pub fn uninstall_runtime(
         }
         if let Ok(status) = supervisor::status(command, config)
             && status.running
+            && (!status.is_home_locked() || removes_locked_home)
         {
             return Err(UninstallError::new(
                 "ssh_uninstall_runtime_running",
@@ -112,7 +126,8 @@ pub fn uninstall_runtime(
     Ok(UninstallOutcome {
         install_root: config.remote_install_root.clone(),
         runtime_home: config.runtime_home.clone(),
-        home_preserved: stdout.contains("home_preserved=yes"),
+        home_preserved: stdout.contains("home_preserved=yes")
+            || !supervisor::homes_equal(&config.runtime_home, &managed_home),
     })
 }
 
@@ -196,5 +211,56 @@ mod tests {
         assert!(!UNINSTALL_SCRIPT.contains("/home/dev/src"));
         let config = config();
         assert!(validate_root(&config.remote_install_root, &config.remote_home).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_skips_stop_when_external_host_locks_adopted_or_preserved_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let stop_called = dir.path().join("stop-called");
+        let ssh = crate::ssh_connection::test_support::unique_path(dir.path(), "fake-ssh");
+        crate::ssh_connection::test_support::write_executable(
+            &ssh,
+            &format!(
+                "#!/bin/sh\n\
+                 script=$(cat)\n\
+                 case \"$script\" in\n\
+                   *'status --json'*)\n\
+                     echo '{{\"schemaVersion\":\"vibex-server-status.v1\",\"running\":true,\"pid\":null,\"port\":0,\"version\":\"0.1.14\",\"home\":\"/home/dev/.vibex/desktop-stable\",\"health\":\"locked\"}}'\n\
+                     ;;\n\
+                   *' stop'*)\n\
+                     echo 1 > {stop_called}\n\
+                     exit 1\n\
+                     ;;\n\
+                   *'uninstall=ok'*)\n\
+                     echo 'home_preserved=yes'\n\
+                     echo 'uninstall=ok'\n\
+                     ;;\n\
+                   *) echo 'ok' ;;\n\
+                 esac\n",
+                stop_called = stop_called.display()
+            ),
+        );
+        let command = SshCommand::new(&ssh);
+        let adopted = config().with_runtime_home("/home/dev/.vibex/desktop-stable");
+        let outcome = uninstall_runtime(&command, &adopted, true).expect(
+            "uninstalling server binaries must succeed when another host locks an adopted home",
+        );
+        assert_eq!(outcome.runtime_home, "/home/dev/.vibex/desktop-stable");
+        assert!(outcome.home_preserved);
+        assert!(
+            !stop_called.exists(),
+            "must not run vibex-server stop on an external owner"
+        );
+
+        // Managed home locked by an external process: preserving home succeeds,
+        // while removing home refuses so a live database is not deleted.
+        let managed = config();
+        let preserved = uninstall_runtime(&command, &managed, false)
+            .expect("preserving a locked managed home should still uninstall server binaries");
+        assert!(preserved.home_preserved);
+        let rejected = uninstall_runtime(&command, &managed, true)
+            .expect_err("deleting a locked managed home must be refused");
+        assert_eq!(rejected.code, "ssh_uninstall_runtime_running");
     }
 }

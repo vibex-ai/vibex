@@ -70,6 +70,7 @@ pub struct SshProvisioningEffects {
     upload_progress: Option<UploadProgressTracker>,
     conflict_policy: RemoteHomeConflictPolicy,
     home_conflict: Option<RemoteHomeInspection>,
+    home_conflict_upgrade_required: bool,
     attached_to_existing_owner: bool,
 }
 
@@ -117,6 +118,7 @@ impl SshProvisioningEffects {
             upload_progress: None,
             conflict_policy: RemoteHomeConflictPolicy::Ask,
             home_conflict: None,
+            home_conflict_upgrade_required: false,
             attached_to_existing_owner: false,
         })
     }
@@ -133,6 +135,10 @@ impl SshProvisioningEffects {
 
     pub fn home_conflict(&self) -> Option<&RemoteHomeInspection> {
         self.home_conflict.as_ref()
+    }
+
+    pub fn home_conflict_upgrade_required(&self) -> bool {
+        self.home_conflict_upgrade_required
     }
 
     pub fn attached_to_existing_owner(&self) -> bool {
@@ -255,8 +261,17 @@ impl ProvisioningEffects for SshProvisioningEffects {
             Ok(status) => status,
             Err(error) if error.code == "ssh_runtime_home_locked" => match self.conflict_policy {
                 RemoteHomeConflictPolicy::Ask => {
-                    self.home_conflict =
-                        supervisor::inspect_remote_home(&self.command, &self.launch).ok();
+                    match supervisor::inspect_remote_home(&self.command, &self.launch) {
+                        Ok(inspection) => {
+                            self.home_conflict = Some(inspection);
+                            self.home_conflict_upgrade_required = false;
+                        }
+                        Err(inspect_error) => {
+                            self.home_conflict = None;
+                            self.home_conflict_upgrade_required =
+                                inspect_error.is_legacy_home_command_unsupported();
+                        }
+                    }
                     return Err(error);
                 }
                 RemoteHomeConflictPolicy::Attach => {

@@ -202,6 +202,26 @@ impl SupervisorError {
             retryable: true,
         }
     }
+
+    /// True when the installed remote `vibex-server` predates the `home`
+    /// subcommand (`inspect` / `yield` / `ensure-gateway`) and rejected it with
+    /// `server_command_unknown`.
+    pub fn is_legacy_home_command_unsupported(&self) -> bool {
+        self.code == "ssh_runtime_upgrade_required"
+            || (self.code == "ssh_launch_failed" && self.message.contains("server_command_unknown"))
+    }
+}
+
+fn map_home_command_error(error: LaunchError) -> SupervisorError {
+    let error: SupervisorError = error.into();
+    if error.is_legacy_home_command_unsupported() {
+        SupervisorError::new(
+            "ssh_runtime_upgrade_required",
+            "the remote vibex-server is too old to inspect, attach to, or take over an active Vibex home; update the SSH runtime first",
+        )
+    } else {
+        error
+    }
 }
 
 impl fmt::Display for SupervisorError {
@@ -502,7 +522,8 @@ pub fn inspect_remote_home(
         HOME_INSPECT_SCRIPT,
         &[config.binary.clone(), config.runtime_home.clone()],
         STATUS_TIMEOUT,
-    )?;
+    )
+    .map_err(map_home_command_error)?;
     let inspection: RemoteHomeInspection =
         serde_json::from_str(&output.stdout_lossy()).map_err(|_| {
             SupervisorError::new(
@@ -541,7 +562,8 @@ pub fn takeover_remote_home(
             timeout_ms.to_string(),
         ],
         ssh_timeout,
-    )?;
+    )
+    .map_err(map_home_command_error)?;
     let outcome: RemoteHomeYieldOutcome =
         serde_json::from_str(&output.stdout_lossy()).map_err(|_| {
             SupervisorError::new(
@@ -570,7 +592,8 @@ pub fn ensure_remote_local_gateway(
         HOME_ENSURE_GATEWAY_SCRIPT,
         &[config.binary.clone(), config.runtime_home.clone()],
         STATUS_TIMEOUT,
-    )?;
+    )
+    .map_err(map_home_command_error)?;
     let envelope: RemoteHomeGatewayEnvelope = serde_json::from_str(&output.stdout_lossy())
         .map_err(|_| {
             SupervisorError::new(
@@ -1093,5 +1116,47 @@ mod tests {
         let status = ensure_started(&command, &launch).unwrap();
         assert!(status.is_healthy_for(8765, "/Users/dev/.local/share/vibex/server/home"));
         assert_eq!(status.pid, Some(12492));
+    }
+
+    #[test]
+    fn detects_legacy_server_without_home_subcommand() {
+        let legacy = SupervisorError::new(
+            "ssh_launch_failed",
+            "the remote command failed: Error: VibexError { category: Validation, code: \"server_command_unknown\", message: \"unknown vibex-server command; use --help\" }",
+        );
+        assert!(legacy.is_legacy_home_command_unsupported());
+
+        let mapped = SupervisorError::new("ssh_runtime_upgrade_required", "update required");
+        assert!(mapped.is_legacy_home_command_unsupported());
+
+        let other = SupervisorError::new("ssh_launch_failed", "connection reset by peer");
+        assert!(!other.is_legacy_home_command_unsupported());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn home_commands_map_legacy_server_command_unknown_to_upgrade_required() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = fake_ssh(
+            dir.path(),
+            "cat >/dev/null\n\
+             echo 'Error: VibexError { category: Validation, code: \"server_command_unknown\", message: \"unknown vibex-server command; use --help\", recovery_hint: None, correlation_id: None, diagnostics: [] }' >&2\n\
+             exit 1",
+        );
+        let command = SshCommand::new(&ssh);
+        let config = config();
+
+        let inspect_err = inspect_remote_home(&command, &config).unwrap_err();
+        assert_eq!(inspect_err.code, "ssh_runtime_upgrade_required");
+        assert!(inspect_err.is_legacy_home_command_unsupported());
+
+        let gateway_err = ensure_remote_local_gateway(&command, &config).unwrap_err();
+        assert_eq!(gateway_err.code, "ssh_runtime_upgrade_required");
+        assert!(gateway_err.is_legacy_home_command_unsupported());
+
+        let yield_err =
+            takeover_remote_home(&command, &config, "vibex-ssh-remote", true, 5_000).unwrap_err();
+        assert_eq!(yield_err.code, "ssh_runtime_upgrade_required");
+        assert!(yield_err.is_legacy_home_command_unsupported());
     }
 }
