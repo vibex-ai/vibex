@@ -9730,6 +9730,42 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         )))
     }
 
+    fn hand_over_session(
+        &self,
+        request: vibex_core::HandOverSessionRequest,
+    ) -> BackendFuture<'_, vibex_core::HandOverSessionResult> {
+        self.bot_rpc(vibex_core::RemoteBotAction::HandOverSession(Box::new(
+            request,
+        )))
+    }
+
+    fn release_managed_session(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: vibex_core::VibexSessionId,
+    ) -> BackendFuture<'_, Option<vibex_core::BotManagedSessionRecord>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ReleaseManagedSession { bot_id, session_id })
+    }
+
+    fn resume_managed_session(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: vibex_core::VibexSessionId,
+    ) -> BackendFuture<'_, vibex_core::BotManagedSessionRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ResumeManagedSession { bot_id, session_id })
+    }
+
+    fn list_managed_sessions(
+        &self,
+        bot_id: Option<vibex_core::BotId>,
+        include_released: bool,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotManagedSessionSummary>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListManagedSessions {
+            bot_id,
+            include_released,
+        })
+    }
+
     fn update_item_status(
         &self,
         item_id: vibex_core::BotItemId,

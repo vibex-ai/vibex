@@ -6673,6 +6673,65 @@ impl crate::BotBackend for NativeBackend {
         })
     }
 
+    fn hand_over_session(
+        &self,
+        request: vibex_core::HandOverSessionRequest,
+    ) -> BackendFuture<'_, vibex_core::HandOverSessionResult> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .hand_over_session(request)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn release_managed_session(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: vibex_core::VibexSessionId,
+    ) -> BackendFuture<'_, Option<vibex_core::BotManagedSessionRecord>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .release_managed_session(&bot_id, &session_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn resume_managed_session(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: vibex_core::VibexSessionId,
+    ) -> BackendFuture<'_, vibex_core::BotManagedSessionRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .resume_managed_session(&bot_id, &session_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_managed_sessions(
+        &self,
+        bot_id: Option<vibex_core::BotId>,
+        include_released: bool,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotManagedSessionSummary>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime
+                .bots()
+                .list_managed_sessions(bot_id.as_ref(), include_released)
+                .map_err(Into::into)
+        })
+    }
+
     fn update_item_status(
         &self,
         item_id: vibex_core::BotItemId,

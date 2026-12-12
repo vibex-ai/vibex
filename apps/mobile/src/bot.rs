@@ -1472,6 +1472,7 @@ mod tests {
             is_headless_server: true,
             quota_resume_at_ms: None,
             pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
         };
         let proj_id = ProjectId::new();
         let workspaces = vec![WorkspaceSummary {

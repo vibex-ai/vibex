@@ -303,6 +303,20 @@ pub struct CreateAgentDelegationRequest {
     /// Durable operation that accepted this delegation.
     #[serde(default)]
     pub operation_id: Option<crate::VibexOperationId>,
+    /// Optional target workspace root override (e.g., when a Bot delegates code
+    /// work into an authorized project workspace or isolated Git worktree
+    /// instead of its own Home workspace).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<String>,
+    /// Optional target workspace mode paired with `workspace_root`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_mode: Option<crate::WorkspaceMode>,
+    /// When true, do not attach the newly created session under the caller in
+    /// `session_ownership_edges` (used for Bot-created project sessions whose
+    /// real navigation home is the target project and whose custody lives in
+    /// `bot_managed_sessions`).
+    #[serde(default)]
+    pub detach_from_parent_tree: bool,
 }
 
 impl CreateAgentDelegationRequest {
@@ -368,6 +382,20 @@ impl CreateAgentDelegationRequest {
                 .as_bytes(),
         );
         hasher.update([0]);
+        if self.workspace_root.is_some()
+            || self.workspace_mode.is_some()
+            || self.detach_from_parent_tree
+        {
+            hasher.update(
+                serde_json::to_vec(&(
+                    &self.workspace_root,
+                    self.workspace_mode,
+                    self.detach_from_parent_tree,
+                ))
+                .unwrap_or_default(),
+            );
+            hasher.update([0]);
+        }
         for criterion in &self.acceptance_criteria {
             hasher.update(criterion.as_bytes());
             hasher.update([1]);

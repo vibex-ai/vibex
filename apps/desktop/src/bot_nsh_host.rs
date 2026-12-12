@@ -961,6 +961,12 @@ impl VibexWorkbench {
                 }
                 self.select_session(session_id, cx);
             }
+            BotSpaceCommand::ReleaseManagedSession { bot_id, session_id } => {
+                self.release_managed_session_from_ui(bot_id, session_id, cx);
+            }
+            BotSpaceCommand::ResumeManagedSession { bot_id, session_id } => {
+                self.resume_managed_session_from_ui(bot_id, session_id, cx);
+            }
             BotSpaceCommand::RefreshRuntimeCatalog => {
                 self.load_agent_runtime_catalog(cx);
             }

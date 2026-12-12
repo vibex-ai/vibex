@@ -10,12 +10,13 @@ use serde::{Deserialize, Serialize};
 use vibex_core::{
     AgentDelegationId, AgentSessionSafety, BotAutonomyPreset, BotExecutionPolicy, BotId,
     BotInboxMark, BotInboxMarkState, BotItem, BotItemId, BotItemQuestion, BotItemStatus,
-    BotLookAroundConfig, BotMemoryConfig, BotPrRef, BotRecord, BotRoomMessage, BotRoomRecord,
-    BotRoomReplyMode, BotRoomSenderKind, BotSessionKind, BotSessionLink, BotTemplateId, BotWait,
-    BotWaitId, BotWaitStatus, DelegationCollaborationKind, DelegationWakeMode, ImBindingId,
-    ProjectId, ScheduledTask, ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskTarget,
-    SessionGroupId, SessionRuntimeSelection, SessionToolSettings, VibexError, VibexResult,
-    VibexSessionId, WorkspaceId, unix_timestamp_ms,
+    BotLookAroundConfig, BotManagedSessionOrigin, BotManagedSessionRecord, BotManagedSessionState,
+    BotMemoryConfig, BotPrRef, BotRecord, BotRoomMessage, BotRoomRecord, BotRoomReplyMode,
+    BotRoomSenderKind, BotSessionKind, BotSessionLink, BotTemplateId, BotWait, BotWaitId,
+    BotWaitStatus, DelegationCollaborationKind, DelegationWakeMode, ImBindingId, ProjectId,
+    ScheduledTask, ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskTarget, SessionGroupId,
+    SessionRuntimeSelection, SessionToolSettings, VibexError, VibexResult, VibexSessionId,
+    WorkspaceId, unix_timestamp_ms,
 };
 
 use crate::{
@@ -31,6 +32,7 @@ const BOT_TABLES: &[&str] = &[
     "bot_inbox_marks",
     "bot_rooms",
     "bot_room_messages",
+    "bot_managed_sessions",
 ];
 
 const BOT_SCHEMA_SQL: &str = r#"
@@ -157,6 +159,27 @@ CREATE TABLE IF NOT EXISTS bot_room_messages (
 
 CREATE INDEX IF NOT EXISTS idx_bot_room_messages_room_created
     ON bot_room_messages(room_id, created_at_ms ASC, id ASC);
+
+CREATE TABLE IF NOT EXISTS bot_managed_sessions (
+    bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    state TEXT NOT NULL,
+    keep_open INTEGER NOT NULL DEFAULT 0,
+    item_id TEXT REFERENCES bot_items(id) ON DELETE SET NULL,
+    note TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (bot_id, session_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_bot_managed_sessions_session
+    ON bot_managed_sessions(session_id, state, updated_at_ms DESC);
+
+CREATE INDEX IF NOT EXISTS idx_bot_managed_sessions_bot_state
+    ON bot_managed_sessions(bot_id, state, updated_at_ms DESC);
 "#;
 
 fn default_bot_safety() -> AgentSessionSafety {
@@ -1681,6 +1704,293 @@ impl BotRoomMessageRepository {
     }
 }
 
+pub struct BotManagedSessionRepository;
+
+impl BotManagedSessionRepository {
+    pub fn upsert(conn: &Connection, record: &BotManagedSessionRecord) -> VibexResult<()> {
+        let origin = enum_to_db(&record.origin)?;
+        let state = enum_to_db(&record.state)?;
+        conn.execute(
+            "INSERT INTO bot_managed_sessions (
+                bot_id, session_id, project_id, workspace_id, origin, state,
+                keep_open, item_id, note, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(bot_id, session_id) DO UPDATE SET
+                project_id = excluded.project_id,
+                workspace_id = excluded.workspace_id,
+                origin = excluded.origin,
+                state = excluded.state,
+                keep_open = excluded.keep_open,
+                item_id = COALESCE(excluded.item_id, bot_managed_sessions.item_id),
+                note = COALESCE(excluded.note, bot_managed_sessions.note),
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                record.bot_id.as_str(),
+                record.session_id.as_str(),
+                record.project_id.as_str(),
+                record.workspace_id.as_str(),
+                origin,
+                state,
+                i64::from(record.keep_open),
+                record.item_id.as_ref().map(BotItemId::as_str),
+                record.note.as_deref(),
+                record.created_at_ms,
+                record.updated_at_ms,
+            ],
+        )
+        .map_err(storage_err(
+            "bot_managed_session_upsert_failed",
+            "failed to persist bot managed session custody",
+        ))?;
+        Ok(())
+    }
+
+    pub fn get(
+        conn: &Connection,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<Option<BotManagedSessionRecord>> {
+        conn.query_row(
+            "SELECT bot_id, session_id, project_id, workspace_id, origin, state,
+                    keep_open, item_id, note, created_at_ms, updated_at_ms
+             FROM bot_managed_sessions
+             WHERE bot_id = ?1 AND session_id = ?2",
+            params![bot_id.as_str(), session_id.as_str()],
+            Self::map_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "bot_managed_session_get_failed",
+            "failed to read bot managed session custody",
+        ))
+    }
+
+    /// Returns the active (`controlled` or `paused_by_human`) custody record
+    /// for a project session, preferring `controlled` over `paused_by_human`.
+    pub fn active_for_session(
+        conn: &Connection,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<Option<BotManagedSessionRecord>> {
+        conn.query_row(
+            "SELECT bot_id, session_id, project_id, workspace_id, origin, state,
+                    keep_open, item_id, note, created_at_ms, updated_at_ms
+             FROM bot_managed_sessions
+             WHERE session_id = ?1 AND state IN ('controlled', 'paused_by_human')
+             ORDER BY CASE state WHEN 'controlled' THEN 0 ELSE 1 END, updated_at_ms DESC
+             LIMIT 1",
+            params![session_id.as_str()],
+            Self::map_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "bot_managed_session_active_lookup_failed",
+            "failed to query active bot custody for session",
+        ))
+    }
+
+    pub fn list_by_bot(
+        conn: &Connection,
+        bot_id: &BotId,
+        include_released: bool,
+    ) -> VibexResult<Vec<BotManagedSessionRecord>> {
+        let sql = if include_released {
+            "SELECT bot_id, session_id, project_id, workspace_id, origin, state,
+                    keep_open, item_id, note, created_at_ms, updated_at_ms
+             FROM bot_managed_sessions
+             WHERE bot_id = ?1
+             ORDER BY updated_at_ms DESC, session_id ASC"
+        } else {
+            "SELECT bot_id, session_id, project_id, workspace_id, origin, state,
+                    keep_open, item_id, note, created_at_ms, updated_at_ms
+             FROM bot_managed_sessions
+             WHERE bot_id = ?1 AND state != 'released'
+             ORDER BY updated_at_ms DESC, session_id ASC"
+        };
+        let mut stmt = conn.prepare(sql).map_err(storage_err(
+            "bot_managed_session_list_failed",
+            "failed to prepare bot managed session query",
+        ))?;
+        let rows = stmt
+            .query_map(params![bot_id.as_str()], Self::map_row)
+            .map_err(storage_err(
+                "bot_managed_session_list_failed",
+                "failed to query bot managed sessions",
+            ))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err(
+                "bot_managed_session_row_failed",
+                "failed to decode bot managed session row",
+            ))?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all(
+        conn: &Connection,
+        include_released: bool,
+    ) -> VibexResult<Vec<BotManagedSessionRecord>> {
+        let sql = if include_released {
+            "SELECT bot_id, session_id, project_id, workspace_id, origin, state,
+                    keep_open, item_id, note, created_at_ms, updated_at_ms
+             FROM bot_managed_sessions
+             ORDER BY updated_at_ms DESC, session_id ASC"
+        } else {
+            "SELECT bot_id, session_id, project_id, workspace_id, origin, state,
+                    keep_open, item_id, note, created_at_ms, updated_at_ms
+             FROM bot_managed_sessions
+             WHERE state != 'released'
+             ORDER BY updated_at_ms DESC, session_id ASC"
+        };
+        let mut stmt = conn.prepare(sql).map_err(storage_err(
+            "bot_managed_session_list_failed",
+            "failed to prepare all bot managed sessions query",
+        ))?;
+        let rows = stmt.query_map([], Self::map_row).map_err(storage_err(
+            "bot_managed_session_list_failed",
+            "failed to query all bot managed sessions",
+        ))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err(
+                "bot_managed_session_row_failed",
+                "failed to decode bot managed session row",
+            ))?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_state(
+        conn: &Connection,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+        state: BotManagedSessionState,
+    ) -> VibexResult<Option<BotManagedSessionRecord>> {
+        let state_str = enum_to_db(&state)?;
+        let now = unix_timestamp_ms();
+        let updated = conn
+            .execute(
+                "UPDATE bot_managed_sessions
+                 SET state = ?3, updated_at_ms = ?4
+                 WHERE bot_id = ?1 AND session_id = ?2",
+                params![bot_id.as_str(), session_id.as_str(), state_str, now],
+            )
+            .map_err(storage_err(
+                "bot_managed_session_state_update_failed",
+                "failed to update bot managed session state",
+            ))?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        Self::get(conn, bot_id, session_id)
+    }
+
+    pub fn set_keep_open(
+        conn: &Connection,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+        keep_open: bool,
+    ) -> VibexResult<Option<BotManagedSessionRecord>> {
+        let now = unix_timestamp_ms();
+        let updated = conn
+            .execute(
+                "UPDATE bot_managed_sessions
+                 SET keep_open = ?3, updated_at_ms = ?4
+                 WHERE bot_id = ?1 AND session_id = ?2",
+                params![
+                    bot_id.as_str(),
+                    session_id.as_str(),
+                    i64::from(keep_open),
+                    now
+                ],
+            )
+            .map_err(storage_err(
+                "bot_managed_session_keep_open_failed",
+                "failed to update bot managed session keep_open flag",
+            ))?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        Self::get(conn, bot_id, session_id)
+    }
+
+    /// Releases any other Bot's active custody over `session_id` before
+    /// granting control to `new_bot_id` so at most one Bot controls a session.
+    pub fn release_other_bots_for_session(
+        conn: &Connection,
+        session_id: &VibexSessionId,
+        keep_bot_id: &BotId,
+    ) -> VibexResult<usize> {
+        let now = unix_timestamp_ms();
+        conn.execute(
+            "UPDATE bot_managed_sessions
+             SET state = 'released', updated_at_ms = ?3
+             WHERE session_id = ?1 AND bot_id != ?2 AND state != 'released'",
+            params![session_id.as_str(), keep_bot_id.as_str(), now],
+        )
+        .map_err(storage_err(
+            "bot_managed_session_release_others_failed",
+            "failed to release prior bot custody for session",
+        ))
+    }
+
+    /// Called atomically inside message admission when a human sends input
+    /// directly into a project session: pauses active Bot control until the
+    /// user explicitly hands control back.
+    pub fn pause_for_human_input(
+        conn: &Connection,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<usize> {
+        let now = unix_timestamp_ms();
+        conn.execute(
+            "UPDATE bot_managed_sessions
+             SET state = 'paused_by_human', updated_at_ms = ?2
+             WHERE session_id = ?1 AND state = 'controlled'",
+            params![session_id.as_str(), now],
+        )
+        .map_err(storage_err(
+            "bot_managed_session_human_pause_failed",
+            "failed to pause bot custody on human input",
+        ))
+    }
+
+    pub fn delete(
+        conn: &Connection,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<bool> {
+        let deleted = conn
+            .execute(
+                "DELETE FROM bot_managed_sessions WHERE bot_id = ?1 AND session_id = ?2",
+                params![bot_id.as_str(), session_id.as_str()],
+            )
+            .map_err(storage_err(
+                "bot_managed_session_delete_failed",
+                "failed to delete bot managed session custody",
+            ))?;
+        Ok(deleted > 0)
+    }
+
+    fn map_row(row: &Row<'_>) -> rusqlite::Result<BotManagedSessionRecord> {
+        let origin: BotManagedSessionOrigin = enum_from_db_sql(row.get(4)?)?;
+        let state: BotManagedSessionState = enum_from_db_sql(row.get(5)?)?;
+        let keep_open: i64 = row.get(6)?;
+        Ok(BotManagedSessionRecord {
+            bot_id: parse_id_sql(row.get(0)?, BotId::parse)?,
+            session_id: parse_id_sql(row.get(1)?, VibexSessionId::parse)?,
+            project_id: parse_id_sql(row.get(2)?, ProjectId::parse)?,
+            workspace_id: parse_id_sql(row.get(3)?, WorkspaceId::parse)?,
+            origin,
+            state,
+            keep_open: keep_open != 0,
+            item_id: parse_optional_id_sql(row.get(7)?, BotItemId::parse)?,
+            note: row.get(8)?,
+            created_at_ms: row.get(9)?,
+            updated_at_ms: row.get(10)?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1968,5 +2278,222 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn managed_session_custody_and_scope_matrix() {
+        use crate::{SessionRepository, WorkspaceRepository, vibex_use_session_scope};
+        use vibex_core::{
+            AgentId, AgentSession, AgentSessionSafety, AgentSessionState, BotSessionKind,
+            BotSessionLink, SessionToolSettings, SessionTransport, VibexUseScope, WorkspaceMode,
+            WorkspaceRecord,
+        };
+
+        let conn = migrated_conn();
+        let now = unix_timestamp_ms();
+        let root = std::env::temp_dir().join(format!(
+            "vibex-db-bot-managed-test-{}",
+            VibexSessionId::new().as_str()
+        ));
+        let allowed_dir = root.join("proj-allowed");
+        let forbidden_dir = root.join("proj-forbidden");
+        let home_dir = root.join("bot-home");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&forbidden_dir).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        let (allowed_project, allowed_ws) =
+            WorkspaceRepository::ensure(&conn, &allowed_dir, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let (forbidden_project, forbidden_ws) =
+            WorkspaceRepository::ensure(&conn, &forbidden_dir, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let (home_project, home_ws) =
+            WorkspaceRepository::ensure(&conn, &home_dir, WorkspaceMode::CurrentCheckout).unwrap();
+
+        let make_session = |project_id: &ProjectId, ws: &WorkspaceRecord, title: &str| {
+            let session = AgentSession {
+                id: VibexSessionId::new(),
+                project_id: project_id.clone(),
+                workspace_id: ws.id.clone(),
+                workspace_root: ws.root_path.clone(),
+                workspace_mode: ws.mode,
+                agent_id: AgentId::parse("claude").unwrap(),
+                title: title.to_string(),
+                state: AgentSessionState::Idle,
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                created_at_ms: now,
+                updated_at_ms: now,
+                last_message_at_ms: now,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+                transport: SessionTransport::Acp,
+                terminal: None,
+            };
+            SessionRepository::insert(&conn, &session).unwrap();
+            session
+        };
+
+        let bot_home_session = make_session(&home_project.id, &home_ws, "Bot Home");
+        let existing_allowed = make_session(&allowed_project.id, &allowed_ws, "Human Work");
+        let created_allowed = make_session(&allowed_project.id, &allowed_ws, "Bot Worktree");
+        let forbidden_session = make_session(&forbidden_project.id, &forbidden_ws, "Private Work");
+
+        let mut bot_a = sample_bot("alpha");
+        bot_a.home_workspace_id = home_ws.id.clone();
+        bot_a.home_session_id = Some(bot_home_session.id.clone());
+        bot_a.allowed_project_ids = vec![allowed_project.id.clone()];
+        BotRepository::insert(&conn, &bot_a).unwrap();
+        BotSessionRepository::link(
+            &conn,
+            &BotSessionLink {
+                bot_id: bot_a.id.clone(),
+                session_id: bot_home_session.id.clone(),
+                kind: BotSessionKind::Home,
+                external_ref: None,
+                is_home: true,
+                created_at_ms: now,
+            },
+        )
+        .unwrap();
+
+        let mut bot_b = sample_bot("beta");
+        bot_b.home_workspace_id = home_ws.id.clone();
+        bot_b.allowed_project_ids = vec![allowed_project.id.clone()];
+        BotRepository::insert(&conn, &bot_b).unwrap();
+
+        // 1. Default scopes before any handover:
+        //    - existing session in allowed project => Referenced (read-only content)
+        //    - session in unauthorized project => ReadOnly (cannot read content)
+        assert_eq!(
+            vibex_use_session_scope(&conn, &bot_home_session.id, &existing_allowed.id).unwrap(),
+            VibexUseScope::Referenced
+        );
+        assert_eq!(
+            vibex_use_session_scope(&conn, &bot_home_session.id, &forbidden_session.id).unwrap(),
+            VibexUseScope::ReadOnly
+        );
+
+        // 2. Register Created + Controlled => Owned; HandedOver + Controlled => Controlled.
+        let created_rec = BotManagedSessionRecord {
+            bot_id: bot_a.id.clone(),
+            session_id: created_allowed.id.clone(),
+            project_id: allowed_project.id.clone(),
+            workspace_id: allowed_ws.id.clone(),
+            origin: BotManagedSessionOrigin::Created,
+            state: BotManagedSessionState::Controlled,
+            keep_open: false,
+            item_id: None,
+            note: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        BotManagedSessionRepository::upsert(&conn, &created_rec).unwrap();
+        assert_eq!(
+            vibex_use_session_scope(&conn, &bot_home_session.id, &created_allowed.id).unwrap(),
+            VibexUseScope::Owned
+        );
+
+        let handed_rec = BotManagedSessionRecord {
+            bot_id: bot_a.id.clone(),
+            session_id: existing_allowed.id.clone(),
+            project_id: allowed_project.id.clone(),
+            workspace_id: allowed_ws.id.clone(),
+            origin: BotManagedSessionOrigin::HandedOver,
+            state: BotManagedSessionState::Controlled,
+            keep_open: true,
+            item_id: None,
+            note: Some("Fix tests".to_string()),
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        BotManagedSessionRepository::upsert(&conn, &handed_rec).unwrap();
+        assert_eq!(
+            vibex_use_session_scope(&conn, &bot_home_session.id, &existing_allowed.id).unwrap(),
+            VibexUseScope::Controlled
+        );
+        assert_eq!(
+            BotManagedSessionRepository::active_for_session(&conn, &existing_allowed.id)
+                .unwrap()
+                .unwrap()
+                .bot_id,
+            bot_a.id
+        );
+
+        // 3. Human input pauses active custody => drops back to Referenced (read-only).
+        let paused =
+            BotManagedSessionRepository::pause_for_human_input(&conn, &existing_allowed.id)
+                .unwrap();
+        assert_eq!(paused, 1);
+        assert_eq!(
+            BotManagedSessionRepository::get(&conn, &bot_a.id, &existing_allowed.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            BotManagedSessionState::PausedByHuman
+        );
+        assert_eq!(
+            vibex_use_session_scope(&conn, &bot_home_session.id, &existing_allowed.id).unwrap(),
+            VibexUseScope::Referenced
+        );
+
+        // 4. Handing over to Bot B releases Bot A's custody row.
+        BotManagedSessionRepository::set_state(
+            &conn,
+            &bot_a.id,
+            &existing_allowed.id,
+            BotManagedSessionState::Controlled,
+        )
+        .unwrap();
+        let released_others = BotManagedSessionRepository::release_other_bots_for_session(
+            &conn,
+            &existing_allowed.id,
+            &bot_b.id,
+        )
+        .unwrap();
+        assert_eq!(released_others, 1);
+        assert_eq!(
+            BotManagedSessionRepository::get(&conn, &bot_a.id, &existing_allowed.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            BotManagedSessionState::Released
+        );
+        assert_eq!(
+            BotManagedSessionRepository::list_by_bot(&conn, &bot_a.id, false)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            BotManagedSessionRepository::list_by_bot(&conn, &bot_a.id, true)
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // 5. Revoking project authorization immediately hides even Created+Controlled sessions.
+        bot_a.allowed_project_ids.clear();
+        BotRepository::update(&conn, &bot_a).unwrap();
+        assert_eq!(
+            vibex_use_session_scope(&conn, &bot_home_session.id, &created_allowed.id).unwrap(),
+            VibexUseScope::ReadOnly
+        );
+
+        // 6. Deleting the Bot deletes custody rows via FK cascade, NOT the project session itself.
+        BotRepository::delete(&conn, &bot_a.id).unwrap();
+        assert!(
+            BotManagedSessionRepository::get(&conn, &bot_a.id, &created_allowed.id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            SessionRepository::get(&conn, &created_allowed.id)
+                .unwrap()
+                .is_some(),
+            "deleting a Bot must never cascade-delete project sessions"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

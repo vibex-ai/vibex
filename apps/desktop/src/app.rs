@@ -65986,11 +65986,13 @@ impl VibexWorkbench {
         let pin_entity = entity.clone();
         let clone_entity = entity.clone();
         let archive_entity = entity.clone();
+        let bot_entity = entity.clone();
         let delete_entity = entity;
         let rename_id = session_id.clone();
         let pin_id = session_id.clone();
         let clone_id = session_id.clone();
         let archive_id = session_id.clone();
+        let bot_session_id = session_id.clone();
         let delete_id = session_id;
         let delete_label = strings.sidebar_delete;
         let pin_label = if pinned {
@@ -66041,6 +66043,13 @@ impl VibexWorkbench {
                 }),
             );
         }
+        menu = Self::append_bot_session_handover_menu_items(
+            menu,
+            bot_session_id,
+            bot_entity,
+            window,
+            cx,
+        );
         menu = menu
             .separator()
             // A read-only group, not a command: these are the session's
@@ -73489,6 +73498,17 @@ impl VibexWorkbench {
                                         });
                                     }),
                             );
+                            if let Ok(bot_session_id) =
+                                VibexSessionId::parse(context_menu_session_id.as_str())
+                            {
+                                menu = Self::append_bot_session_handover_menu_items(
+                                    menu,
+                                    bot_session_id,
+                                    context_entity.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }
                         }
                         menu
                             .item(
@@ -73614,7 +73634,14 @@ impl VibexWorkbench {
                                             )
                                             .when_some(active_control_marks, |this, marks| {
                                                 this.child(marks)
-                                            }),
+                                            })
+                                            .when_some(
+                                                self.render_sidebar_bot_session_badge(
+                                                    &session.id,
+                                                    cx,
+                                                ),
+                                                |this, badge| this.child(badge),
+                                            ),
                                     )
                                     // The branch reports itself on the title
                                     // column's second row, the way a child row
@@ -78890,6 +78917,14 @@ impl VibexWorkbench {
             None
         };
         let pinned_ui_strip = self.render_pinned_ui_surfaces_strip(cx);
+        let bot_custody_banner = self.view_session_id.clone().and_then(|sid| {
+            self.render_bot_session_custody_banner(
+                &sid,
+                content_max_width,
+                content_insets.horizontal,
+                cx,
+            )
+        });
         v_flex()
             .id("agent-workbench")
             .size_full()
@@ -78908,6 +78943,7 @@ impl VibexWorkbench {
                     .overflow_hidden()
                     .when_some(pinned_ui_strip, |this, strip| this.child(strip))
                     .child(runtime_controls)
+                    .when_some(bot_custody_banner, |this, banner| this.child(banner))
                     .when(pending_permission, |this| {
                         // Tauri parity: "Permission waiting for review" alert above the timeline.
                         // The alert doubles as the jump affordance: the request
@@ -87698,7 +87734,7 @@ impl VibexWorkbench {
             return self.render_child_agent_user_message_row(row, cx);
         }
         self.sync_timeline_item_index();
-        let (attachments, delivery, mentions) = {
+        let (attachments, delivery, mentions, provenance) = {
             let timeline_item_index = self.timeline_item_index.borrow();
             row.item_ids
                 .iter()
@@ -87709,6 +87745,7 @@ impl VibexWorkbench {
                         message.attachments.clone(),
                         message.delivery,
                         message.mentions.clone(),
+                        Some(message.provenance.clone()),
                     )),
                     _ => None,
                 })
@@ -87807,6 +87844,31 @@ impl VibexWorkbench {
             mentions: mentions.clone(),
             timestamp,
         };
+        let user_bubble: AnyElement = if !editing
+            && let Some(vibex_core::MessageProvenance::DelegatedInput {
+                actor_bot_id: Some(actor_bot_id),
+                actor_bot_name,
+                ..
+            }) = provenance.as_ref()
+        {
+            self.render_bot_delegated_user_message(
+                &row.id,
+                actor_bot_id,
+                actor_bot_name.as_deref(),
+                inline_content,
+                edge_reactions,
+                cx,
+            )
+        } else {
+            render_user_message_bubble(
+                inline_content,
+                edge_reactions,
+                cx.theme().muted,
+                cx.theme().foreground,
+                editing,
+            )
+            .into_any_element()
+        };
         let content = v_flex()
             .id(row.id.clone())
             .min_w_0()
@@ -87814,13 +87876,7 @@ impl VibexWorkbench {
             .items_end()
             .gap_1()
             .when_some(attachment_strip, |this, strip| this.child(strip))
-            .child(render_user_message_bubble(
-                inline_content,
-                edge_reactions,
-                cx.theme().muted,
-                cx.theme().foreground,
-                editing,
-            ))
+            .child(user_bubble)
             .when(!editing, |this| {
                 this.child(
                     h_flex()
@@ -94151,6 +94207,12 @@ impl VibexWorkbench {
                     layout.total_rows,
                     tab_hint_pos,
                 )
+            } else if let Some(bot_hint) = self
+                .view_session_id
+                .as_ref()
+                .and_then(|sid| self.bot_managed_composer_placeholder(sid))
+            {
+                (SharedString::from(bot_hint), 1, None)
             } else {
                 (SharedString::from(self.strings().message_agent), 1, None)
             };

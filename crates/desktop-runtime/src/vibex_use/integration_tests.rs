@@ -187,6 +187,8 @@ impl Fixture {
                     actor_session_ref: VibexUseRef::session(&actor.session_id),
                     task_ref: task.map(|task| VibexUseRef::task(&task.id)),
                     operation_ref: operation.operation_ref,
+                    actor_bot_id: None,
+                    actor_bot_name: None,
                 },
             },
         )

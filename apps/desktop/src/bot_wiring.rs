@@ -11,29 +11,43 @@ use std::rc::Rc;
 
 use base64::Engine as _;
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Task, div, px,
+    AnyElement, App, Context, FontWeight, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Task, WeakEntity, Window,
+    div, prelude::FluentBuilder as _, px, relative,
 };
-use gpui_component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
+use gpui_component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _,
+    bubble::{Bubble, BubbleContent, BubbleReactions},
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    menu::{PopupMenu, PopupMenuItem},
+    message::MessageAlignment,
+    tooltip::Tooltip,
+    v_flex,
+};
 use vibex_bot_ui::BotSpaceLocale;
 use vibex_core::{
     AgentSession, BOT_MEMORY_MAX_BYTES, BOT_NOOP_CORRELATION_PREFIX, BotBtwForkRequest,
     BotBtwRequest, BotBtwResponse, BotDreamReport, BotEvent, BotId, BotInboxMarkState, BotItemId,
-    BotItemStatus, BotMemoryScope, BotMemorySnapshot, BotNeedsYouEntry, BotOfferCard,
-    BotPeerCollaborationRequest, BotPeerMessageKind, BotRecord, BotRoomMessage, BotRoomRecord,
-    BotRoomSenderKind, BotSessionLink, BotSoulDriftResolution, BotStatusSnapshot,
-    BotSuggestionStatus, BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion, BotWaitId,
-    ForgetBotMemoryRequest, HandOverTarget, HandOverWorkspaceRequest, MessageAttachment, ProjectId,
+    BotItemStatus, BotManagedSessionOrigin, BotManagedSessionState, BotManagedSessionSummary,
+    BotMemoryScope, BotMemorySnapshot, BotNeedsYouEntry, BotOfferCard, BotPeerCollaborationRequest,
+    BotPeerMessageKind, BotRecord, BotRoomMessage, BotRoomRecord, BotRoomSenderKind,
+    BotSessionLink, BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus,
+    BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion, BotWaitId, ForgetBotMemoryRequest,
+    HandOverSessionRequest, HandOverTarget, HandOverWorkspaceRequest, MessageAttachment, ProjectId,
     ProjectRecord, ScheduledTask, ScheduledTaskId, SendBotMessageRequest, SessionRuntimeSelection,
     TimelineLiveEvent, TimelinePayload, UpdateBotRequest, VibexSessionId, WorkspaceId,
-    WorkspaceRecord,
+    WorkspaceMode, WorkspaceRecord,
 };
 use vibex_desktop_model::should_hide_bot_worktree;
 use vibex_remote_client::RemoteConnectionState;
 
 use crate::locale::text;
 
-use super::{TimelineModel, VibexWorkbench, timeline_live_event_is_well_formed};
+use super::{
+    TimelineModel, USER_MESSAGE_EDGE_REACTION_HANG, VibexWorkbench, inline_tokens, sidebar_icon,
+    timeline_live_event_is_well_formed,
+};
 
 fn bot_locale() -> BotSpaceLocale {
     BotSpaceLocale::from_shared(crate::locale::shared_locale())
@@ -381,6 +395,10 @@ impl VibexWorkbench {
                     }
                     BotEvent::NoopTurn { session_id, .. } => {
                         this.bot_shell.noop_sessions.insert(session_id);
+                    }
+                    BotEvent::ManagedSessionUpdated { .. } => {
+                        this.notify_sidebar_surface(cx);
+                        this.schedule_bot_event_refresh(true, cx);
                     }
                     _ => {
                         this.schedule_bot_event_refresh(true, cx);
@@ -2470,6 +2488,714 @@ impl VibexWorkbench {
                 cx.notify();
             });
         }));
+    }
+
+    pub(super) fn bot_record_by_id(&self, bot_id: &BotId) -> Option<&BotRecord> {
+        self.bot_shell
+            .statuses
+            .iter()
+            .find(|status| status.bot.id == *bot_id)
+            .map(|status| &status.bot)
+            .or_else(|| self.bot_shell.bots.iter().find(|bot| bot.id == *bot_id))
+    }
+
+    pub(super) fn active_bot_managed_session(
+        &self,
+        session_id: &VibexSessionId,
+    ) -> Option<(&BotRecord, &BotManagedSessionSummary)> {
+        if !self.ui_state.developer.vibex_bot_beta {
+            return None;
+        }
+        let mut paused_match: Option<(&BotRecord, &BotManagedSessionSummary)> = None;
+        for status in &self.bot_shell.statuses {
+            for managed in &status.managed_sessions {
+                if managed.session_id != *session_id {
+                    continue;
+                }
+                match managed.custody_state {
+                    BotManagedSessionState::Controlled => {
+                        return Some((&status.bot, managed));
+                    }
+                    BotManagedSessionState::PausedByHuman => {
+                        if paused_match.is_none() {
+                            paused_match = Some((&status.bot, managed));
+                        }
+                    }
+                    BotManagedSessionState::Released => {}
+                }
+            }
+        }
+        paused_match
+    }
+
+    fn active_bots_for_handover(&self) -> Vec<(BotId, String)> {
+        if !self.ui_state.developer.vibex_bot_beta {
+            return Vec::new();
+        }
+        let mut bots: Vec<(BotId, String)> = self
+            .bot_shell
+            .bots
+            .iter()
+            .filter(|bot| bot.archived_at_ms.is_none())
+            .map(|bot| (bot.id.clone(), bot.name.clone()))
+            .collect();
+        bots.sort_by_key(|a| a.1.to_lowercase());
+        bots
+    }
+
+    pub(super) fn hand_over_session_to_bot_from_ui(
+        &mut self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let request = HandOverSessionRequest {
+            session_id,
+            bot_id,
+            note: None,
+        };
+        let runner =
+            gpui_tokio::Tokio::spawn(
+                cx,
+                async move { backend.bot().hand_over_session(request).await },
+            );
+        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(_)) => {
+                        this.bot_shell.action_error = None;
+                        this.refresh_bots_snapshot(cx);
+                        this.notify_sidebar_surface(cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn release_managed_session_from_ui(
+        &mut self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .release_managed_session(bot_id, session_id)
+                .await
+        });
+        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(_)) => {
+                        this.bot_shell.action_error = None;
+                        this.refresh_bots_snapshot(cx);
+                        this.notify_sidebar_surface(cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn resume_managed_session_from_ui(
+        &mut self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .resume_managed_session(bot_id, session_id)
+                .await
+        });
+        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(_)) => {
+                        this.bot_shell.action_error = None;
+                        this.refresh_bots_snapshot(cx);
+                        this.notify_sidebar_surface(cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn append_bot_session_handover_menu_items(
+        mut menu: PopupMenu,
+        session_id: VibexSessionId,
+        entity: WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let state = entity
+            .read_with(cx, |this, _| {
+                if !this.ui_state.developer.vibex_bot_beta
+                    || this.bot_shell.session_to_bot.contains_key(&session_id)
+                {
+                    return None;
+                }
+                let active_custody =
+                    this.active_bot_managed_session(&session_id)
+                        .map(|(bot, managed)| {
+                            (bot.id.clone(), bot.name.clone(), managed.custody_state)
+                        });
+                let bots = this.active_bots_for_handover();
+                Some((active_custody, bots))
+            })
+            .ok()
+            .flatten();
+
+        let Some((active_custody, active_bots)) = state else {
+            return menu;
+        };
+
+        if let Some((owner_bot_id, owner_bot_name, custody_state)) = active_custody {
+            let open_entity = entity.clone();
+            let open_bot_id = owner_bot_id.clone();
+            let open_label = bot_text_filled(
+                "Open @{bot}",
+                "去 @{bot} 对话",
+                "前往 @{bot} 對話",
+                &[("bot", owner_bot_name.clone())],
+            );
+            menu = menu.separator().item(
+                PopupMenuItem::new(open_label)
+                    .icon(sidebar_icon("icons/vibex/bot-circle-fill.svg"))
+                    .on_click(move |_, _, cx| {
+                        let _ = open_entity.update(cx, |this, cx| {
+                            this.select_bot_by_id(open_bot_id.clone(), cx);
+                        });
+                    }),
+            );
+
+            if custody_state == BotManagedSessionState::PausedByHuman {
+                let resume_entity = entity.clone();
+                let resume_bot_id = owner_bot_id.clone();
+                let resume_session_id = session_id.clone();
+                let resume_label = bot_text_filled(
+                    "Resume @{bot} custody",
+                    "恢复 @{bot} 托管",
+                    "恢復 @{bot} 託管",
+                    &[("bot", owner_bot_name.clone())],
+                );
+                menu = menu.item(
+                    PopupMenuItem::new(resume_label)
+                        .icon(sidebar_icon("icons/vibex/sparkles.svg"))
+                        .on_click(move |_, _, cx| {
+                            let _ = resume_entity.update(cx, |this, cx| {
+                                this.resume_managed_session_from_ui(
+                                    resume_bot_id.clone(),
+                                    resume_session_id.clone(),
+                                    cx,
+                                );
+                            });
+                        }),
+                );
+            }
+
+            let release_entity = entity.clone();
+            let release_bot_id = owner_bot_id.clone();
+            let release_session_id = session_id.clone();
+            menu = menu.item(
+                PopupMenuItem::new(bot_text("Release custody", "释放托管", "釋放託管"))
+                    .icon(Icon::new(IconName::Close))
+                    .on_click(move |_, _, cx| {
+                        let _ = release_entity.update(cx, |this, cx| {
+                            this.release_managed_session_from_ui(
+                                release_bot_id.clone(),
+                                release_session_id.clone(),
+                                cx,
+                            );
+                        });
+                    }),
+            );
+
+            let other_bots: Vec<(BotId, String)> = active_bots
+                .into_iter()
+                .filter(|(id, _)| *id != owner_bot_id)
+                .collect();
+            if !other_bots.is_empty() {
+                let transfer_entity = entity.clone();
+                let transfer_session_id = session_id.clone();
+                menu = menu.submenu_with_icon(
+                    Some(sidebar_icon("icons/vibex/corner-down-right.svg")),
+                    bot_text(
+                        "Transfer to another Bot",
+                        "转交给其他 Bot",
+                        "轉交給其他 Bot",
+                    ),
+                    window,
+                    cx,
+                    move |mut submenu, _, _| {
+                        for (target_bot_id, target_bot_name) in &other_bots {
+                            let target_bot_id = target_bot_id.clone();
+                            let target_session_id = transfer_session_id.clone();
+                            let click_entity = transfer_entity.clone();
+                            submenu = submenu.item(
+                                PopupMenuItem::new(format!("@{target_bot_name}"))
+                                    .icon(sidebar_icon("icons/vibex/bot-circle-fill.svg"))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = click_entity.update(cx, |this, cx| {
+                                            this.hand_over_session_to_bot_from_ui(
+                                                target_bot_id.clone(),
+                                                target_session_id.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            );
+                        }
+                        submenu
+                    },
+                );
+            }
+        } else if !active_bots.is_empty() {
+            let handover_entity = entity.clone();
+            let handover_session_id = session_id;
+            menu = menu.separator().submenu_with_icon(
+                Some(sidebar_icon("icons/vibex/bot-circle-fill.svg")),
+                bot_text("Hand over to Bot", "交给 Bot 托管", "交給 Bot 託管"),
+                window,
+                cx,
+                move |mut submenu, _, _| {
+                    for (target_bot_id, target_bot_name) in &active_bots {
+                        let target_bot_id = target_bot_id.clone();
+                        let target_session_id = handover_session_id.clone();
+                        let click_entity = handover_entity.clone();
+                        submenu = submenu.item(
+                            PopupMenuItem::new(format!("@{target_bot_name}"))
+                                .icon(sidebar_icon("icons/vibex/bot-circle-fill.svg"))
+                                .on_click(move |_, _, cx| {
+                                    let _ = click_entity.update(cx, |this, cx| {
+                                        this.hand_over_session_to_bot_from_ui(
+                                            target_bot_id.clone(),
+                                            target_session_id.clone(),
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        );
+                    }
+                    submenu
+                },
+            );
+        }
+
+        menu
+    }
+
+    pub(super) fn render_sidebar_bot_session_badge(
+        &self,
+        session_id: &VibexSessionId,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let (bot, managed) = self.active_bot_managed_session(session_id)?;
+        let (badge_bg, badge_border, bot_accent) =
+            inline_tokens::bot_avatar_accent_colors(&bot.avatar, cx);
+        let (dot_color, tooltip_text) = match managed.custody_state {
+            BotManagedSessionState::Controlled => {
+                let copy = match managed.origin {
+                    BotManagedSessionOrigin::Created => bot_text_filled(
+                        "Created & managed by @{bot}",
+                        "由 @{bot} 新建 · 托管中",
+                        "由 @{bot} 新建 · 託管中",
+                        &[("bot", bot.name.clone())],
+                    ),
+                    BotManagedSessionOrigin::HandedOver => bot_text_filled(
+                        "Managed by @{bot}",
+                        "由 @{bot} 托管中",
+                        "由 @{bot} 託管中",
+                        &[("bot", bot.name.clone())],
+                    ),
+                };
+                (bot_accent, copy)
+            }
+            BotManagedSessionState::PausedByHuman => (
+                cx.theme().warning,
+                bot_text_filled(
+                    "Taken over by you · @{bot} paused",
+                    "你已接管 · @{bot} 已暂停",
+                    "你已接管 · @{bot} 已暫停",
+                    &[("bot", bot.name.clone())],
+                ),
+            ),
+            BotManagedSessionState::Released => return None,
+        };
+
+        Some(
+            h_flex()
+                .id(format!("sidebar-session-bot-badge-{}", session_id.as_str()))
+                .flex_none()
+                .items_center()
+                .gap(px(3.0))
+                .px(px(4.0))
+                .py(px(1.5))
+                .rounded_full()
+                .bg(badge_bg)
+                .border_1()
+                .border_color(badge_border)
+                .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+                .child(inline_tokens::render_bot_avatar_icon(
+                    &bot.avatar,
+                    px(13.0),
+                    cx,
+                ))
+                .child(div().size(px(5.0)).rounded_full().bg(dot_color))
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn render_bot_session_custody_banner(
+        &self,
+        session_id: &VibexSessionId,
+        content_max_width: Option<f32>,
+        content_horizontal_inset: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (bot, managed) = self.active_bot_managed_session(session_id)?;
+        let bot_id = bot.id.clone();
+        let bot_name = bot.name.clone();
+        let session_id_owned = session_id.clone();
+        let (badge_bg, badge_border, bot_accent) =
+            inline_tokens::bot_avatar_accent_colors(&bot.avatar, cx);
+        let is_paused = managed.custody_state == BotManagedSessionState::PausedByHuman;
+
+        let (surface_bg, surface_border, dot_color, status_text) = if is_paused {
+            (
+                cx.theme().warning.opacity(0.08),
+                cx.theme().warning.opacity(0.28),
+                cx.theme().warning,
+                bot_text_filled(
+                    "You took over this session · @{bot} is paused",
+                    "你已接管此会话，@{bot} 已暂停写入",
+                    "你已接管此會話，@{bot} 已暫停寫入",
+                    &[("bot", bot_name.clone())],
+                ),
+            )
+        } else {
+            let copy = match managed.origin {
+                BotManagedSessionOrigin::Created => bot_text_filled(
+                    "Created and managed by @{bot}",
+                    "由 @{bot} 新建并托管中",
+                    "由 @{bot} 新建並託管中",
+                    &[("bot", bot_name.clone())],
+                ),
+                BotManagedSessionOrigin::HandedOver => bot_text_filled(
+                    "Managed by @{bot}",
+                    "由 @{bot} 托管中",
+                    "由 @{bot} 託管中",
+                    &[("bot", bot_name.clone())],
+                ),
+            };
+            (badge_bg, badge_border, bot_accent, copy)
+        };
+
+        let branch_chip = (managed.workspace_mode == WorkspaceMode::VibexWorktree)
+            .then(|| {
+                managed
+                    .branch_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|b| !b.is_empty())
+                    .map(str::to_string)
+            })
+            .flatten();
+
+        let open_bot_id = bot_id.clone();
+        let open_label = bot_text_filled(
+            "Open @{bot}",
+            "去 @{bot} 对话",
+            "前往 @{bot} 對話",
+            &[("bot", bot_name)],
+        );
+
+        let mut actions = h_flex().flex_none().items_center().gap_1p5().child(
+            Button::new(format!("bot-custody-open-{}", session_id_owned.as_str()))
+                .xsmall()
+                .ghost()
+                .label(open_label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_bot_by_id(open_bot_id.clone(), cx);
+                })),
+        );
+
+        if is_paused {
+            let resume_bot_id = bot_id.clone();
+            let resume_sid = session_id_owned.clone();
+            let release_bot_id = bot_id;
+            let release_sid = session_id_owned.clone();
+            actions = actions
+                .child(
+                    Button::new(format!("bot-custody-resume-{}", session_id_owned.as_str()))
+                        .xsmall()
+                        .outline()
+                        .label(bot_text("Resume custody", "恢复托管", "恢復託管"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.resume_managed_session_from_ui(
+                                resume_bot_id.clone(),
+                                resume_sid.clone(),
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    Button::new(format!("bot-custody-end-{}", session_id_owned.as_str()))
+                        .xsmall()
+                        .ghost()
+                        .label(bot_text("End custody", "结束托管", "結束託管"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.release_managed_session_from_ui(
+                                release_bot_id.clone(),
+                                release_sid.clone(),
+                                cx,
+                            );
+                        })),
+                );
+        } else {
+            let release_bot_id = bot_id;
+            let release_sid = session_id_owned.clone();
+            actions = actions.child(
+                Button::new(format!("bot-custody-release-{}", session_id_owned.as_str()))
+                    .xsmall()
+                    .outline()
+                    .label(bot_text("Take over & release", "接管并释放", "接管並釋放"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.release_managed_session_from_ui(
+                            release_bot_id.clone(),
+                            release_sid.clone(),
+                            cx,
+                        );
+                    })),
+            );
+        }
+
+        Some(
+            h_flex()
+                .w_full()
+                .flex_none()
+                .justify_center()
+                .px(px(content_horizontal_inset))
+                .pt_2()
+                .child(
+                    h_flex()
+                        .id(format!(
+                            "bot-session-custody-banner-{}",
+                            session_id_owned.as_str()
+                        ))
+                        .w_full()
+                        .when_some(content_max_width, |this, max_width| {
+                            this.max_w(px(max_width))
+                        })
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(surface_border)
+                        .bg(surface_bg)
+                        .px_3()
+                        .py(px(6.5))
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .flex_1()
+                                .items_center()
+                                .gap_2()
+                                .child(inline_tokens::render_bot_avatar_icon(
+                                    &bot.avatar,
+                                    px(18.0),
+                                    cx,
+                                ))
+                                .child(div().size(px(6.0)).flex_none().rounded_full().bg(dot_color))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(cx.theme().foreground)
+                                        .child(status_text),
+                                )
+                                .when_some(branch_chip, |this, branch| {
+                                    this.child(
+                                        h_flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .gap_1()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded_full()
+                                            .bg(cx.theme().muted)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .text_xs()
+                                            .child(
+                                                sidebar_icon("icons/vibex/git-branch.svg")
+                                                    .size(px(11.0))
+                                                    .text_color(cx.theme().muted_foreground),
+                                            )
+                                            .child(branch),
+                                    )
+                                }),
+                        )
+                        .child(actions),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn render_bot_delegated_user_message(
+        &self,
+        row_id: &str,
+        bot_id: &BotId,
+        bot_name: Option<&str>,
+        body: AnyElement,
+        edge_reactions: Option<BubbleReactions>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let bot_record = self.bot_record_by_id(bot_id);
+        let display_name = bot_record
+            .map(|bot| bot.name.clone())
+            .or_else(|| {
+                bot_name
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "Bot".to_string());
+
+        let (bubble_bg, bubble_border, accent_color) = if let Some(bot) = bot_record {
+            inline_tokens::bot_avatar_accent_colors(&bot.avatar, cx)
+        } else {
+            let accent = cx.theme().accent;
+            (accent.opacity(0.08), accent.opacity(0.28), accent)
+        };
+
+        let avatar_el = if let Some(bot) = bot_record {
+            inline_tokens::render_bot_avatar_icon(&bot.avatar, px(14.0), cx)
+        } else {
+            sidebar_icon("icons/vibex/bot-circle-fill.svg")
+                .size(px(14.0))
+                .text_color(accent_color)
+                .into_any_element()
+        };
+
+        let eyebrow_label = bot_text_filled(
+            "Sent by @{bot}",
+            "由 @{bot} 代发",
+            "由 @{bot} 代發",
+            &[("bot", display_name)],
+        );
+        let click_bot_id = bot_id.clone();
+
+        let eyebrow = h_flex()
+            .id(format!("bot-delegated-eyebrow-{row_id}"))
+            .items_center()
+            .gap(px(5.0))
+            .px(px(6.0))
+            .py(px(1.5))
+            .rounded_full()
+            .cursor_pointer()
+            .hover(|style| style.bg(cx.theme().muted))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_bot_by_id(click_bot_id.clone(), cx);
+            }))
+            .child(avatar_el)
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(eyebrow_label),
+            );
+
+        let bubble = Bubble::new()
+            .alignment(MessageAlignment::End)
+            .flex_shrink(1.0)
+            .max_w_full()
+            .when_some(edge_reactions, |this, reactions| {
+                this.mb(px(USER_MESSAGE_EDGE_REACTION_HANG))
+                    .reactions(reactions)
+            })
+            .content(
+                BubbleContent::new()
+                    .bg(bubble_bg)
+                    .border_1()
+                    .border_color(bubble_border)
+                    .text_color(cx.theme().foreground)
+                    .rounded(px(12.0))
+                    .pl(px(10.0))
+                    .pr(px(14.0))
+                    .py(px(10.0))
+                    .text_sm()
+                    .line_height(relative(1.5))
+                    .shadow_sm()
+                    .child(
+                        h_flex()
+                            .items_stretch()
+                            .gap(px(10.0))
+                            .child(div().w(px(2.5)).flex_none().rounded_full().bg(accent_color))
+                            .child(div().min_w_0().flex_1().child(body)),
+                    ),
+            );
+
+        v_flex()
+            .items_end()
+            .gap(px(4.0))
+            .max_w_full()
+            .child(eyebrow)
+            .child(bubble)
+            .into_any_element()
+    }
+
+    pub(super) fn bot_managed_composer_placeholder(
+        &self,
+        session_id: &VibexSessionId,
+    ) -> Option<String> {
+        let (bot, managed) = self.active_bot_managed_session(session_id)?;
+        if managed.custody_state != BotManagedSessionState::Controlled {
+            return None;
+        }
+        Some(bot_text_filled(
+            "Message directly to take over and pause @{bot}",
+            "直接输入消息即可接管并暂停 @{bot} 的写入",
+            "直接輸入訊息即可接管並暫停 @{bot} 的寫入",
+            &[("bot", bot.name.clone())],
+        ))
     }
 }
 

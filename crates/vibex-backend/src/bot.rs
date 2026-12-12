@@ -4,14 +4,15 @@
 use vibex_core::{
     AgentSession, BotBtwForkRequest, BotBtwRequest, BotBtwResponse, BotDreamReport, BotEvent,
     BotExportBundleResult, BotId, BotInboxMark, BotInboxMarkState, BotItem, BotItemId,
-    BotItemStatus, BotMemoryJournalEntry, BotMemorySnapshot, BotNeedsYouEntry,
-    BotPeerCollaborationOutcome, BotPeerCollaborationRequest, BotRecord, BotRoomMessage,
-    BotRoomRecord, BotRoomRouteOutcome, BotSessionLink, BotSoulDriftResolution, BotStatusSnapshot,
-    BotSuggestionStatus, BotTidyUpOutcome, BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion,
-    BotWait, BotWaitId, CreateBotRequest, CreateBotRoomRequest, CreateBotRoutineRequest,
-    ForgetBotMemoryRequest, HandOverWorkspaceRequest, HandOverWorkspaceResult, ProjectId,
+    BotItemStatus, BotManagedSessionRecord, BotManagedSessionSummary, BotMemoryJournalEntry,
+    BotMemorySnapshot, BotNeedsYouEntry, BotPeerCollaborationOutcome, BotPeerCollaborationRequest,
+    BotRecord, BotRoomMessage, BotRoomRecord, BotRoomRouteOutcome, BotSessionLink,
+    BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus, BotTidyUpOutcome,
+    BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion, BotWait, BotWaitId, CreateBotRequest,
+    CreateBotRoomRequest, CreateBotRoutineRequest, ForgetBotMemoryRequest, HandOverSessionRequest,
+    HandOverSessionResult, HandOverWorkspaceRequest, HandOverWorkspaceResult, ProjectId,
     SaveBotMemoryRequest, ScheduledTask, ScheduledTaskId, SendBotMessageRequest, TimelineItem,
-    UpdateBotRequest, UpdateBotRoomRequest,
+    UpdateBotRequest, UpdateBotRoomRequest, VibexSessionId,
 };
 
 use crate::{BackendBound, BackendFuture, BackendResult};
@@ -123,6 +124,29 @@ pub trait BotBackend: BackendBound {
         &self,
         request: HandOverWorkspaceRequest,
     ) -> BackendFuture<'_, HandOverWorkspaceResult>;
+
+    fn hand_over_session(
+        &self,
+        request: HandOverSessionRequest,
+    ) -> BackendFuture<'_, HandOverSessionResult>;
+
+    fn release_managed_session(
+        &self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, Option<BotManagedSessionRecord>>;
+
+    fn resume_managed_session(
+        &self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, BotManagedSessionRecord>;
+
+    fn list_managed_sessions(
+        &self,
+        bot_id: Option<BotId>,
+        include_released: bool,
+    ) -> BackendFuture<'_, Vec<BotManagedSessionSummary>>;
 
     fn get_today_digest(
         &self,

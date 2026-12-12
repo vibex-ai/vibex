@@ -525,6 +525,7 @@ mod tests {
             is_headless_server: false,
             quota_resume_at_ms: None,
             pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
         }
     }
 

@@ -8,12 +8,13 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::agent::{AgentSessionSafety, SessionToolSettings};
+use crate::agent::{AgentSessionSafety, AgentSessionState, SessionToolSettings};
 use crate::ids::{
     AgentDelegationId, BotId, BotItemId, BotWaitId, ProjectId, SessionGroupId, VibexSessionId,
     WorkspaceId,
 };
 use crate::runtime::SessionRuntimeSelection;
+use crate::workspace::WorkspaceMode;
 
 pub mod silhouette;
 
@@ -1130,6 +1131,86 @@ pub struct BotWorkerSummary {
     pub updated_at_ms: i64,
 }
 
+/// How a Bot came to manage a project Agent session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotManagedSessionOrigin {
+    /// Created by the Bot inside an authorized project workspace or worktree.
+    Created,
+    /// Existing project session explicitly handed over to the Bot by the user.
+    HandedOver,
+}
+
+/// Active custody state of a Bot over a project Agent session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotManagedSessionState {
+    /// Bot holds active control and may send messages or delegate into the session.
+    Controlled,
+    /// User typed directly in the session; Bot writes are paused until handed back.
+    PausedByHuman,
+    /// Custody ended (reclaimed by user or Bot deleted); session stays intact.
+    Released,
+}
+
+impl BotManagedSessionState {
+    pub const fn can_bot_write(self) -> bool {
+        matches!(self, Self::Controlled)
+    }
+
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Controlled | Self::PausedByHuman)
+    }
+}
+
+/// Durable Bot-level custody record linking a Bot to a project Agent session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotManagedSessionRecord {
+    pub bot_id: BotId,
+    pub session_id: VibexSessionId,
+    pub project_id: ProjectId,
+    pub workspace_id: WorkspaceId,
+    pub origin: BotManagedSessionOrigin,
+    pub state: BotManagedSessionState,
+    #[serde(default)]
+    pub keep_open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<BotItemId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Projection of a Bot-managed project session for dual-side `Bots` / `Projects` UIs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotManagedSessionSummary {
+    pub bot_id: BotId,
+    pub bot_name: String,
+    pub bot_avatar: BotAvatar,
+    pub session_id: VibexSessionId,
+    pub project_id: ProjectId,
+    pub project_name: String,
+    pub workspace_id: WorkspaceId,
+    pub workspace_mode: WorkspaceMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
+    pub title: String,
+    pub session_state: AgentSessionState,
+    pub origin: BotManagedSessionOrigin,
+    pub custody_state: BotManagedSessionState,
+    pub keep_open: bool,
+    pub needs_attention: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<BotItemId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_number: Option<u64>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
 /// Live operational snapshot for a single Bot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1137,6 +1218,8 @@ pub struct BotStatusSnapshot {
     pub bot: BotRecord,
     pub expression: BotExpressionState,
     pub active_workers: Vec<BotWorkerSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed_sessions: Vec<BotManagedSessionSummary>,
     pub needs_you: Vec<BotNeedsYouEntry>,
     pub pending_waits: Vec<BotWait>,
     pub open_items: Vec<BotItem>,
@@ -1240,6 +1323,25 @@ pub struct HandOverWorkspaceResult {
     pub linked_session_ids: Vec<VibexSessionId>,
 }
 
+/// Request to hand an existing project Agent session over to a Bot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandOverSessionRequest {
+    pub session_id: VibexSessionId,
+    pub bot_id: BotId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Result of handing an existing project Agent session over to a Bot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandOverSessionResult {
+    pub bot: BotRecord,
+    pub record: BotManagedSessionRecord,
+    pub home_session_id: VibexSessionId,
+}
+
 /// Inline interactive offer emitted by a Bot inside a conversation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1287,6 +1389,9 @@ pub enum BotEvent {
     },
     FirstLookUpdated {
         snapshot: FirstLookSnapshot,
+    },
+    ManagedSessionUpdated {
+        record: BotManagedSessionRecord,
     },
     RoomReplyStreaming {
         room_id: String,
@@ -1970,6 +2075,21 @@ pub enum RemoteBotAction {
         wait_id: BotWaitId,
     },
     HandOverWorkspace(Box<HandOverWorkspaceRequest>),
+    HandOverSession(Box<HandOverSessionRequest>),
+    ReleaseManagedSession {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    },
+    ResumeManagedSession {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    },
+    ListManagedSessions {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_id: Option<BotId>,
+        #[serde(default)]
+        include_released: bool,
+    },
     GetTodayDigest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bot_id: Option<BotId>,
@@ -2044,6 +2164,7 @@ impl RemoteBotAction {
             Self::ListBots { .. }
                 | Self::GetBot { .. }
                 | Self::ListBotSessions { .. }
+                | Self::ListManagedSessions { .. }
                 | Self::GetBotStatus { .. }
                 | Self::ListBotStatuses
                 | Self::ListNeedsYou { .. }

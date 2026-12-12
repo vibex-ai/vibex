@@ -7,10 +7,11 @@ use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_bot::{build_smart_snooze_presets, is_item_stale, partition_bot_items};
 use vibex_core::{
-    BotAutonomyPreset, BotAvatar, BotAvatarColor, BotAvatarKind, BotExecutionPolicy,
-    BotExpressionState, BotId, BotItemFilter, BotItemStatus, BotMemoryScope, BotPeerMessageKind,
+    AgentSessionState, BotAutonomyPreset, BotAvatar, BotAvatarColor, BotAvatarKind,
+    BotExecutionPolicy, BotExpressionState, BotId, BotItemFilter, BotItemStatus,
+    BotManagedSessionOrigin, BotManagedSessionState, BotMemoryScope, BotPeerMessageKind,
     BotReplyStyle, BotRoomRecord, BotRoomReplyMode, BotSilhouetteSpec, BotStatusSnapshot,
-    BotSuggestionStatus, BotWaitKind, ScheduledTaskStatus, default_bot_silhouette,
+    BotSuggestionStatus, BotWaitKind, ScheduledTaskStatus, WorkspaceMode, default_bot_silhouette,
     unix_timestamp_ms,
 };
 use vibex_ui::bot_avatar::{parse_silhouette_json, to_silhouette_json};
@@ -3012,6 +3013,237 @@ fn render_bot_computer_tab(
     }
 
     let mut container = view().w_full().p(px(14.0)).gap(px(12.0));
+
+    if !status.managed_sessions.is_empty() {
+        let pal = bot_palette(bot.avatar.tile_color, theme.dark);
+        let mut sorted: Vec<_> = status.managed_sessions.iter().collect();
+        sorted.sort_by_key(|m| {
+            let rank = match m.custody_state {
+                BotManagedSessionState::Controlled => 0_u8,
+                BotManagedSessionState::PausedByHuman => 1_u8,
+                BotManagedSessionState::Released => 2_u8,
+            };
+            (rank, std::cmp::Reverse(m.updated_at_ms))
+        });
+
+        let mut managed_card = card_box(theme).child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(section_header(
+                    locale.tr(
+                        "Managed Project Sessions",
+                        "托管的项目会话",
+                        "託管的專案會話",
+                    ),
+                    theme,
+                ))
+                .child(badge_pill(
+                    &sorted.len().to_string(),
+                    pal.soft_tint,
+                    pal.accent,
+                )),
+        );
+
+        for managed in sorted {
+            let sid_open = managed.session_id.clone();
+            let b_open = bridge.clone();
+            let is_running = managed.session_state == AgentSessionState::Running;
+            let (state_label, state_bg, state_fg, dot_color) = match managed.custody_state {
+                BotManagedSessionState::Controlled => (
+                    locale.tr("Managed", "托管中", "託管中"),
+                    pal.soft_tint,
+                    pal.accent,
+                    pal.accent,
+                ),
+                BotManagedSessionState::PausedByHuman => (
+                    locale.tr("Paused by you", "已接管暂停", "已接管暫停"),
+                    with_alpha(theme.warning, 0.14),
+                    theme.warning,
+                    theme.warning,
+                ),
+                BotManagedSessionState::Released => (
+                    locale.tr("Released", "已释放", "已釋放"),
+                    theme.surface_subtle,
+                    theme.fg_muted,
+                    theme.fg_muted,
+                ),
+            };
+            let origin_label = match managed.origin {
+                BotManagedSessionOrigin::Created => {
+                    locale.tr("Created by Bot", "Bot 新建", "Bot 新建")
+                }
+                BotManagedSessionOrigin::HandedOver => locale.tr("Handed over", "已移交", "已移交"),
+            };
+
+            let mut dot = view().size(px(6.5)).rounded_full().bg(dot_color);
+            if managed.custody_state == BotManagedSessionState::Controlled && is_running {
+                dot = dot.animate_pulse();
+            }
+
+            let mut meta_row = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    text(managed.project_name.clone())
+                        .text_size(px(11.0))
+                        .text_color(theme.fg_muted)
+                        .truncate(),
+                )
+                .child(badge_pill(
+                    origin_label,
+                    theme.surface_subtle,
+                    theme.fg_secondary,
+                ))
+                .child(badge_pill(state_label, state_bg, state_fg));
+
+            if managed.workspace_mode == WorkspaceMode::VibexWorktree {
+                let branch_label = managed
+                    .branch_name
+                    .clone()
+                    .unwrap_or_else(|| "worktree".to_string());
+                meta_row = meta_row.child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(3.5))
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(6.0))
+                        .bg(theme.surface_subtle)
+                        .child(
+                            svg(icons::git_branch())
+                                .size(px(10.0))
+                                .text_color(theme.fg_muted),
+                        )
+                        .child(
+                            text(branch_label)
+                                .text_size(px(10.5))
+                                .text_color(theme.fg_secondary)
+                                .truncate(),
+                        ),
+                );
+            }
+
+            let mut actions_row = view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(6.0));
+            match managed.custody_state {
+                BotManagedSessionState::Controlled => {
+                    let b_rel = bridge.clone();
+                    let bid_rel = bot.id.clone();
+                    let sid_rel = managed.session_id.clone();
+                    actions_row = actions_row.child(pill_button(
+                        locale.tr("Release", "释放托管", "釋放託管"),
+                        None,
+                        theme.surface_subtle,
+                        theme.surface_hover,
+                        theme.fg_secondary,
+                        None,
+                        move || {
+                            b_rel.send(BotSpaceCommand::ReleaseManagedSession {
+                                bot_id: bid_rel.clone(),
+                                session_id: sid_rel.clone(),
+                            })
+                        },
+                    ));
+                }
+                BotManagedSessionState::PausedByHuman => {
+                    let b_res = bridge.clone();
+                    let bid_res = bot.id.clone();
+                    let sid_res = managed.session_id.clone();
+                    let b_rel = bridge.clone();
+                    let bid_rel = bot.id.clone();
+                    let sid_rel = managed.session_id.clone();
+                    actions_row = actions_row
+                        .child(pill_button(
+                            locale.tr("Resume", "恢复托管", "恢復託管"),
+                            Some(icons::play()),
+                            pal.soft_tint,
+                            theme.surface_hover,
+                            pal.accent,
+                            None,
+                            move || {
+                                b_res.send(BotSpaceCommand::ResumeManagedSession {
+                                    bot_id: bid_res.clone(),
+                                    session_id: sid_res.clone(),
+                                })
+                            },
+                        ))
+                        .child(pill_button(
+                            locale.tr("End", "结束托管", "結束託管"),
+                            None,
+                            theme.surface_subtle,
+                            theme.surface_hover,
+                            theme.fg_muted,
+                            None,
+                            move || {
+                                b_rel.send(BotSpaceCommand::ReleaseManagedSession {
+                                    bot_id: bid_rel.clone(),
+                                    session_id: sid_rel.clone(),
+                                })
+                            },
+                        ));
+                }
+                BotManagedSessionState::Released => {}
+            }
+
+            managed_card = managed_card.child(
+                view()
+                    .w_full()
+                    .p(px(9.0))
+                    .rounded(px(10.0))
+                    .bg(theme.surface_subtle)
+                    .gap(px(6.0))
+                    .child(
+                        button()
+                            .on_press(move || {
+                                b_open.send(BotSpaceCommand::OpenWorkerSession(sid_open.clone()))
+                            })
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.84))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .child(dot)
+                                    .child(
+                                        text(managed.title.clone())
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.fg)
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(
+                                svg(icons::chevron_right())
+                                    .size(px(13.0))
+                                    .text_color(theme.fg_muted),
+                            ),
+                    )
+                    .child(meta_row)
+                    .child(actions_row),
+            );
+        }
+
+        container = container.child(managed_card);
+    }
 
     if !status.active_workers.is_empty() {
         let mut workers_card = card_box(theme).child(

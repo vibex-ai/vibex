@@ -17,11 +17,11 @@ use nsh_core::prelude::*;
 use vibex_bot::{BotRoomDraftAudience, BotRoomMember, preview_room_draft_audience};
 use vibex_core::{
     AgentMessagePhase, BOT_FIRST_LOOK_GREETING_POLICY_ID, BotAvatar, BotAvatarKind,
-    BotExpressionState, BotId, BotInboxMarkState, BotRoomMessage, BotRoomReplyMode,
-    BotRoomSenderKind, BotSoulDriftResolution, BotStatusSnapshot, BotTimelineEventKind,
-    BotTimelineEventPayload, BotWorkerSummary, CommandStatus, ElicitationResolution,
-    FileOperationKind, MessageProvenance, PlanStepPayload, PlanStepStatus, ProjectId, TimelineItem,
-    TimelinePayload, ToolCallStatus, UiSurfaceId, UserMessagePayload,
+    BotExpressionState, BotId, BotInboxMarkState, BotManagedSessionState, BotRoomMessage,
+    BotRoomReplyMode, BotRoomSenderKind, BotSoulDriftResolution, BotStatusSnapshot,
+    BotTimelineEventKind, BotTimelineEventPayload, BotWorkerSummary, CommandStatus,
+    ElicitationResolution, FileOperationKind, MessageProvenance, PlanStepPayload, PlanStepStatus,
+    ProjectId, TimelineItem, TimelinePayload, ToolCallStatus, UiSurfaceId, UserMessagePayload,
     VIBEX_USE_REACTION_CORRELATION_PREFIX, is_bot_quiet_reply, is_potential_bot_quiet_prefix,
     split_bot_message_bubbles, split_bot_message_bubbles_streaming,
 };
@@ -2550,6 +2550,9 @@ struct DirectHeaderMemo {
     is_busy: bool,
     has_active_workers: bool,
     has_soul_drift: bool,
+    managed_count: usize,
+    managed_controlled_count: usize,
+    locale: BotSpaceLocale,
     theme: SpaceTheme,
 }
 
@@ -2723,6 +2726,22 @@ pub fn render_direct_chat_stage(
                     motion_state,
                     AvatarMotionState::Working | AvatarMotionState::Thinking
                 );
+                let managed_controlled_count = status
+                    .managed_sessions
+                    .iter()
+                    .filter(|m| m.custody_state == BotManagedSessionState::Controlled)
+                    .count();
+                let managed_count = status
+                    .managed_sessions
+                    .iter()
+                    .filter(|m| {
+                        matches!(
+                            m.custody_state,
+                            BotManagedSessionState::Controlled
+                                | BotManagedSessionState::PausedByHuman
+                        )
+                    })
+                    .count();
                 Some(DirectHeaderMemo {
                     bot_id: status.bot.id.clone(),
                     name: status.bot.name.clone(),
@@ -2734,6 +2753,9 @@ pub fn render_direct_chat_stage(
                     is_busy,
                     has_active_workers: !status.active_workers.is_empty(),
                     has_soul_drift,
+                    managed_count,
+                    managed_controlled_count,
+                    locale: snap.locale,
                     theme,
                 })
             })
@@ -2884,6 +2906,103 @@ pub fn render_direct_chat_stage(
                             move || !is_busy && !has_active_workers && has_soul_drift,
                             move || view().size(px(5.5)).rounded_full().bg(theme.warning),
                         )),
+                )
+                .into_element()
+        }));
+
+    let managed_sessions_pill = view()
+        .absolute()
+        .top(px(14.0))
+        .right(px(16.0))
+        .z_index(3)
+        .pointer_events(PointerEvents::None)
+        .child(dynamic(move || {
+            let Some(hdr) = header_memo.get() else {
+                return view().into_element();
+            };
+            if hdr.managed_count == 0 {
+                return view().into_element();
+            }
+            let theme = hdr.theme;
+            let pal = bot_palette(hdr.avatar.tile_color, theme.dark);
+            let is_active_drawer = inspector_open.get() && inspector_tab.get() == 2;
+            let dot_color = if hdr.managed_controlled_count > 0 {
+                pal.accent
+            } else {
+                theme.warning
+            };
+            let label = if hdr.managed_count == 1 {
+                hdr.locale.tr_fmt(
+                    "{count} managed session",
+                    "{count} 个托管会话",
+                    "{count} 個託管會話",
+                    &[("count", hdr.managed_count.to_string())],
+                )
+            } else {
+                hdr.locale.tr_fmt(
+                    "{count} managed sessions",
+                    "{count} 个托管会话",
+                    "{count} 個託管會話",
+                    &[("count", hdr.managed_count.to_string())],
+                )
+            };
+            let pill_bg = if is_active_drawer {
+                pal.soft_tint
+            } else {
+                with_alpha(theme.surface_elevated, 0.94)
+            };
+            let pill_border = if is_active_drawer {
+                with_alpha(pal.accent, 0.32)
+            } else {
+                theme.border_subtle
+            };
+            let pill_fg = if is_active_drawer {
+                pal.accent
+            } else {
+                theme.fg_secondary
+            };
+            let mut dot = view().size(px(6.0)).rounded_full().bg(dot_color);
+            if hdr.managed_controlled_count > 0 {
+                dot = dot.animate_pulse();
+            }
+            button()
+                .pointer_events(PointerEvents::Auto)
+                .on_press(move || {
+                    if inspector_open.get() && inspector_tab.get() == 2 {
+                        inspector_open.set(false);
+                    } else {
+                        inspector_tab.set(2);
+                        inspector_open.set(true);
+                    }
+                })
+                .h(px(28.0))
+                .px(px(11.0))
+                .rounded_full()
+                .bg(pill_bg)
+                .border_1()
+                .border_color(pill_border)
+                .shadow_sm()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .transition_all()
+                .duration(130.0)
+                .hover(move |s| {
+                    s.bg(if is_active_drawer {
+                        pal.soft_tint
+                    } else {
+                        theme.surface_hover
+                    })
+                })
+                .active(|s| s.scale(0.97))
+                .child(dot)
+                .child(svg(icons::layers()).size(px(12.5)).text_color(pill_fg))
+                .child(
+                    text(label)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pill_fg),
                 )
                 .into_element()
         }));
@@ -5362,6 +5481,7 @@ pub fn render_direct_chat_stage(
         )
         .child(dynamic(move || render_top_fade_glass(theme_memo.get())))
         .child(floating_capsule)
+        .child(managed_sessions_pill)
         .child(composer)
         .child(composer_overlay)
 }
@@ -8122,6 +8242,7 @@ mod tests {
             is_headless_server: false,
             quota_resume_at_ms: None,
             pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
         };
 
         let long_user_msg = "What can you do? Please list every single capability in detail so I can try one right now.";
@@ -8753,6 +8874,7 @@ mod tests {
                 is_headless_server: false,
                 quota_resume_at_ms: None,
                 pending_offers: Vec::new(),
+                managed_sessions: Vec::new(),
             });
             for idx in 0..12 {
                 snap.direct_timeline.push(make_item(
@@ -8898,6 +9020,7 @@ mod tests {
             is_headless_server: false,
             quota_resume_at_ms: None,
             pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
         };
 
         // Idle default
@@ -9091,6 +9214,7 @@ mod tests {
                 is_headless_server: false,
                 quota_resume_at_ms: None,
                 pending_offers: Vec::new(),
+                managed_sessions: Vec::new(),
             });
             snap.direct_offers.push(BotOfferCard {
                 offer_id: "authorize_project:p1".into(),
@@ -9300,6 +9424,7 @@ mod tests {
                 is_headless_server: false,
                 quota_resume_at_ms: None,
                 pending_offers: Vec::new(),
+                managed_sessions: Vec::new(),
             });
             if with_message {
                 snap.direct_timeline.push(make_item(
@@ -9433,6 +9558,7 @@ mod tests {
             is_headless_server: false,
             quota_resume_at_ms: None,
             pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
         };
 
         let mut snap = BotSpaceSnapshot {

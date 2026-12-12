@@ -3653,6 +3653,7 @@ mod tests {
             authority_host_label: String::new(),
             is_headless_server: false,
             quota_resume_at_ms: None,
+            managed_sessions: Vec::new(),
         }
     }
 

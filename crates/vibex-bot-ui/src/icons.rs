@@ -258,3 +258,15 @@ pub fn list_checks() -> ImageSrc {
         r#"<path d="m3 7 2 2 4-4"/><path d="m3 17 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/>"#,
     )
 }
+
+pub fn git_branch() -> ImageSrc {
+    make(
+        r#"<line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>"#,
+    )
+}
+
+pub fn layers() -> ImageSrc {
+    make(
+        r#"<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>"#,
+    )
+}

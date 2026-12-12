@@ -188,6 +188,8 @@ pub fn vibex_use_session_scope(
             "failed to read session scope",
         ))?
         .flatten();
+    let actor_bot = crate::BotSessionRepository::get_by_session(conn, actor)?
+        .and_then(|link| crate::BotRepository::get(conn, &link.bot_id).ok().flatten());
     loop {
         if !seen.insert(current.clone()) || seen.len() > 32 {
             return Err(VibexError::storage(
@@ -212,10 +214,34 @@ pub fn vibex_use_session_scope(
                 return Ok(VibexUseScope::Controlled);
             }
         }
+        if let Some(bot) = actor_bot.as_ref()
+            && let Some(managed) = crate::BotManagedSessionRepository::get(conn, &bot.id, &current)?
+            && managed.state.can_bot_write()
+            && (managed.workspace_id == bot.home_workspace_id
+                || bot.allowed_project_ids.contains(&managed.project_id))
+        {
+            if &current == target {
+                return Ok(match managed.origin {
+                    vibex_core::BotManagedSessionOrigin::Created => VibexUseScope::Owned,
+                    vibex_core::BotManagedSessionOrigin::HandedOver => VibexUseScope::Controlled,
+                });
+            }
+            if target_root.as_deref() == Some(root.as_str()) {
+                return Ok(VibexUseScope::Controlled);
+            }
+        }
         let Some(parent) = SessionOwnershipRepository::parent_of(conn, &current)? else {
             break;
         };
         current = parent;
+    }
+    if let Some(bot) = actor_bot.as_ref()
+        && !bot.allowed_project_ids.is_empty()
+        && crate::BotSessionRepository::get_by_session(conn, target)?.is_none()
+        && let Some(target_session) = crate::SessionRepository::get(conn, target)?
+        && bot.allowed_project_ids.contains(&target_session.project_id)
+    {
+        return Ok(VibexUseScope::Referenced);
     }
     Ok(VibexUseScope::ReadOnly)
 }
@@ -231,6 +257,7 @@ pub fn authorize_vibex_use_submission(
         actor_session_ref,
         task_ref,
         operation_ref,
+        ..
     } = &request.provenance
     else {
         if !dispatch
@@ -240,6 +267,7 @@ pub fn authorize_vibex_use_submission(
             )
         {
             SessionControllerRepository::take_over_for_human_input(conn, &request.session_id)?;
+            crate::BotManagedSessionRepository::pause_for_human_input(conn, &request.session_id)?;
         }
         return Ok(());
     };
@@ -2182,6 +2210,8 @@ impl SessionControllerRepository {
                 "SELECT EXISTS(SELECT 1 FROM session_ownership_edges WHERE child_session_id = ?1)
                     OR EXISTS(SELECT 1 FROM vibex_use_session_grants
                         WHERE target_session_id = ?1 AND scope = 'controlled')
+                    OR EXISTS(SELECT 1 FROM bot_managed_sessions
+                        WHERE session_id = ?1 AND state = 'controlled')
                     OR EXISTS(SELECT 1 FROM vibex_use_executions WHERE session_id = ?1)",
                 params![session_id.as_str()],
                 |row| row.get(0),
@@ -2238,6 +2268,46 @@ impl SessionControllerRepository {
         }
         let controller = Self::ensure(conn, session_id)?;
         Self::append_control_event(conn, &controller, Some(parent_session_id))?;
+        Ok(true)
+    }
+
+    /// Clears `human_controlled` when the owner explicitly hands a project
+    /// session to a Bot or resumes Bot custody after a human takeover.
+    pub fn return_to_bot(
+        conn: &Connection,
+        session_id: &VibexSessionId,
+        bot_home_session_id: Option<&VibexSessionId>,
+    ) -> VibexResult<bool> {
+        let Some(current) = Self::get(conn, session_id)? else {
+            return Ok(false);
+        };
+        if !current.human_controlled {
+            return Ok(false);
+        }
+        let changed = conn
+            .execute(
+                "UPDATE vibex_use_session_controllers
+                 SET human_controlled = 0,
+                     owner_task_id = NULL,
+                     owner_parent_session_id = NULL,
+                     revision = revision + 1,
+                     updated_at_ms = ?3
+                 WHERE session_id = ?1 AND revision = ?2 AND human_controlled = 1",
+                params![
+                    session_id.as_str(),
+                    i64::try_from(current.revision).unwrap_or(i64::MAX),
+                    unix_timestamp_ms(),
+                ],
+            )
+            .map_err(storage_err(
+                "vibex_use_controller_write_failed",
+                "failed to return session control to bot",
+            ))?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        let controller = Self::ensure(conn, session_id)?;
+        Self::append_control_event(conn, &controller, bot_home_session_id)?;
         Ok(true)
     }
 

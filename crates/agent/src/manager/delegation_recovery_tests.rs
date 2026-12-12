@@ -38,10 +38,7 @@ impl AgentProvider for PermissionResolvingProvider {
         unreachable!("the test harness owns runtime materialization")
     }
 
-    async fn resume_session(
-        &self,
-        binding: ProviderBinding,
-    ) -> VibexResult<ProviderSessionHandle> {
+    async fn resume_session(&self, binding: ProviderBinding) -> VibexResult<ProviderSessionHandle> {
         Ok(ProviderSessionHandle {
             binding,
             capabilities: self.capabilities(),
@@ -58,10 +55,7 @@ impl AgentProvider for PermissionResolvingProvider {
         CompletingTurnProvider.send_turn(handle, request).await
     }
 
-    async fn resolve_permission(
-        &self,
-        _request: ProviderPermissionResolution,
-    ) -> VibexResult<()> {
+    async fn resolve_permission(&self, _request: ProviderPermissionResolution) -> VibexResult<()> {
         // Accepting is the point: the manager has already validated and stored
         // the resolution, and a real ACP process would now unblock.
         Ok(())
@@ -131,6 +125,9 @@ impl DelegationFixture {
             runtime_selection: None,
             prompt_context: None,
             operation_id: None,
+            workspace_root: None,
+            workspace_mode: None,
+            detach_from_parent_tree: false,
         }
     }
 
@@ -235,6 +232,8 @@ impl DelegationFixture {
                     actor_session_ref: VibexUseRef::session(&self.parent.id),
                     task_ref: Some(VibexUseRef::task(&task.id)),
                     operation_ref: operation.operation_ref,
+                    actor_bot_id: None,
+                    actor_bot_name: None,
                 },
             })
             .unwrap();
@@ -291,6 +290,8 @@ impl DelegationFixture {
                     actor_session_ref: VibexUseRef::session(actor),
                     task_ref: None,
                     operation_ref: operation.operation_ref,
+                    actor_bot_id: None,
+                    actor_bot_name: None,
                 },
             })
             .unwrap();
@@ -662,7 +663,10 @@ async fn a_settled_round_leaves_its_parent_card_finished_not_working() {
     })
     .await;
     let TimelinePayload::Collaboration(collaboration) = &card.payload else {
-        panic!("the parent card must be a collaboration item, got {:?}", card.kind);
+        panic!(
+            "the parent card must be a collaboration item, got {:?}",
+            card.kind
+        );
     };
     assert_eq!(
         collaboration.status,
@@ -709,7 +713,10 @@ async fn a_settled_round_leaves_its_parent_card_finished_not_working() {
         collaboration.summary
     );
     assert!(
-        manager.sync_agent_delegation_card(&task.id).unwrap().is_none(),
+        manager
+            .sync_agent_delegation_card(&task.id)
+            .unwrap()
+            .is_none(),
         "a card that already states the phase is not rewritten on every pass"
     );
 }
@@ -1050,7 +1057,10 @@ async fn cancelling_a_task_clears_the_child_approval_cards_it_left_open() {
         requested_at_ms: unix_timestamp_ms(),
         expires_at_ms: None,
     };
-    manager.record_permission_request(card.clone()).await.unwrap();
+    manager
+        .record_permission_request(card.clone())
+        .await
+        .unwrap();
 
     manager
         .cancel_agent_delegation(CancelAgentDelegationRequest {
@@ -1112,7 +1122,10 @@ async fn a_late_approval_of_a_cancelled_task_is_refused() {
         requested_at_ms: unix_timestamp_ms(),
         expires_at_ms: None,
     };
-    manager.record_permission_request(card.clone()).await.unwrap();
+    manager
+        .record_permission_request(card.clone())
+        .await
+        .unwrap();
 
     manager
         .cancel_agent_delegation(CancelAgentDelegationRequest {
@@ -1171,8 +1184,7 @@ async fn a_late_approval_of_a_cancelled_task_is_refused() {
 /// the transcript later should still be able to see that.
 #[tokio::test]
 async fn a_parent_agent_answers_its_childs_card_and_the_record_names_it() {
-    let fixture =
-        DelegationFixture::with_provider(Arc::new(PermissionResolvingProvider)).await;
+    let fixture = DelegationFixture::with_provider(Arc::new(PermissionResolvingProvider)).await;
     let manager = fixture.harness.manager();
     let first = manager
         .create_task_delegation(fixture.request("parent-answers"))
@@ -1198,7 +1210,10 @@ async fn a_parent_agent_answers_its_childs_card_and_the_record_names_it() {
         requested_at_ms: unix_timestamp_ms(),
         expires_at_ms: None,
     };
-    manager.record_permission_request(card.clone()).await.unwrap();
+    manager
+        .record_permission_request(card.clone())
+        .await
+        .unwrap();
 
     let resolution = PermissionResolution {
         request_id: card.id.clone(),
@@ -1242,7 +1257,10 @@ async fn a_parent_agent_answers_its_childs_card_and_the_record_names_it() {
         })
         .expect("the answer is recorded on the timeline");
     match recorded.responder {
-        Some(vibex_core::ApprovalResponder::ParentAgent { session_id, task_id }) => {
+        Some(vibex_core::ApprovalResponder::ParentAgent {
+            session_id,
+            task_id,
+        }) => {
             assert_eq!(session_id, fixture.parent.id);
             assert_eq!(task_id, task.id);
         }

@@ -222,9 +222,19 @@ fn avatar_rgba_to_hsla(rgba: AvatarRgba) -> Hsla {
     })
 }
 
+/// Returns `(badge_bg, badge_border, primary_accent)` for a Bot's visual palette.
+pub(super) fn bot_avatar_accent_colors(avatar: &BotAvatar, cx: &App) -> (Hsla, Hsla, Hsla) {
+    let palette = AvatarRenderPalette::from_bot_color(avatar.tile_color, cx.theme().is_dark());
+    (
+        avatar_rgba_to_hsla(palette.badge_bg),
+        avatar_rgba_to_hsla(palette.badge_border),
+        avatar_rgba_to_hsla(palette.body_front),
+    )
+}
+
 /// Renders a Bot's visual identity (3D silhouette, emoji badge, or custom image)
 /// at inline token scale.
-fn render_bot_avatar_icon(avatar: &BotAvatar, size: Pixels, cx: &App) -> AnyElement {
+pub(super) fn render_bot_avatar_icon(avatar: &BotAvatar, size: Pixels, cx: &App) -> AnyElement {
     let dark = cx.theme().is_dark();
     match &avatar.kind {
         BotAvatarKind::Emoji { emoji } if !emoji.trim().is_empty() => {

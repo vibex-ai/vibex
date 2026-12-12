@@ -596,6 +596,14 @@ pub enum BotSpaceCommand {
     },
     SetInspectorWidth(f32),
     OpenWorkerSession(VibexSessionId),
+    ReleaseManagedSession {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    },
+    ResumeManagedSession {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    },
     RefreshRuntimeCatalog,
     ToggleRuntimeModelFavorite {
         agent_id: AgentId,

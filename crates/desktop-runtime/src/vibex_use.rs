@@ -108,6 +108,7 @@ pub struct VibexUseService {
         std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>,
     >,
     bots: std::sync::OnceLock<crate::BotHandle>,
+    git: std::sync::OnceLock<crate::GitHandle>,
 }
 
 impl VibexUseService {
@@ -132,11 +133,16 @@ impl VibexUseService {
             activation_revision: AtomicU64::new(activation_revision.max(1)),
             operation_gates: Default::default(),
             bots: std::sync::OnceLock::new(),
+            git: std::sync::OnceLock::new(),
         })
     }
 
     pub fn attach_bots(&self, bots: crate::BotHandle) {
         let _ = self.bots.set(bots);
+    }
+
+    pub fn attach_git(&self, git: crate::GitHandle) {
+        let _ = self.git.set(git);
     }
 
     /// Restores retained definitions into a connected client's registry. The
@@ -636,7 +642,7 @@ impl VibexUseService {
         let (workspaces, groups) = {
             let conn = self.open()?;
             (
-                self.workspace_options(&conn, &capability)?,
+                self.workspace_options(&conn, actor, &capability)?,
                 self.group_summaries(&conn, actor)?,
             )
         };
@@ -662,17 +668,35 @@ impl VibexUseService {
     fn workspace_options(
         &self,
         conn: &DbConnection,
+        actor: &VibexUseActor,
         capability: &VibexUseCapabilitySnapshot,
     ) -> VibexResult<Vec<VibexUseWorkspaceOption>> {
         let caller_workspace = capability.current_workspace_ref.id.clone();
+        let caller_bot = self.actor_bot(conn, &actor.session_id)?;
+        let bot_home_workspaces: std::collections::HashSet<String> =
+            vibex_db::BotRepository::list(conn, true)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|b| b.home_workspace_id.as_str().to_string())
+                .collect();
         Ok(WorkspaceRepository::list(conn)?
             .into_iter()
-            .map(|(project, workspace)| VibexUseWorkspaceOption {
-                reference: VibexUseRef::workspace(workspace.id.as_str()),
-                project_id: project.id.as_str().to_string(),
-                label: workspace.root_path.clone(),
-                workspace_mode: workspace_mode_name(workspace.mode).to_string(),
-                shareable_with_caller: workspace.id.as_str() == caller_workspace,
+            .filter(|(_, workspace)| {
+                workspace.id.as_str() == caller_workspace
+                    || !bot_home_workspaces.contains(workspace.id.as_str())
+            })
+            .map(|(project, workspace)| {
+                let shareable = workspace.id.as_str() == caller_workspace
+                    || caller_bot
+                        .as_ref()
+                        .is_some_and(|bot| bot.allowed_project_ids.contains(&project.id));
+                VibexUseWorkspaceOption {
+                    reference: VibexUseRef::workspace(workspace.id.as_str()),
+                    project_id: project.id.as_str().to_string(),
+                    label: workspace.root_path.clone(),
+                    workspace_mode: workspace_mode_name(workspace.mode).to_string(),
+                    shareable_with_caller: shareable,
+                }
             })
             .collect())
     }
@@ -1310,6 +1334,7 @@ impl VibexUseService {
         // arguments; the workspace is the only other reference this tool
         // resolves itself.
         let workspace_ref = optional_string(arguments, "workspaceRef", 512);
+        let workspace_mode_arg = optional_string(arguments, "workspaceMode", 32);
         let title = optional_string(arguments, "title", VIBEX_USE_TITLE_CHARS);
         let first_message = optional_string(arguments, "firstMessage", 64 * 1024);
         let fingerprint = arguments_fingerprint(arguments);
@@ -1328,7 +1353,7 @@ impl VibexUseService {
             let conn = self.open()?;
             return self.operation_view(&conn, &operation);
         }
-        let workspace = {
+        let (workspace, caller_bot) = {
             let conn = self.open()?;
             let capability = self.capability_on(&conn, actor)?;
             if !capability.can_delegate {
@@ -1341,7 +1366,19 @@ impl VibexUseService {
                 )?;
                 return Err(error);
             }
-            let workspace = self.resolve_workspace(&conn, workspace_ref.as_deref(), &capability)?;
+            let base_workspace =
+                match self.resolve_workspace(&conn, actor, workspace_ref.as_deref(), &capability) {
+                    Ok(ws) => ws,
+                    Err(error) => {
+                        self.settle_operation(
+                            &conn,
+                            &operation,
+                            VibexUseOperationState::Failed,
+                            Some(&error),
+                        )?;
+                        return Err(error);
+                    }
+                };
             if let Err(error) =
                 self.enforce_bot_code_mutation_authority(&conn, actor, "create a new session")
             {
@@ -1356,8 +1393,8 @@ impl VibexUseService {
             if let Err(error) = self.enforce_bot_project_scope(
                 &conn,
                 actor,
-                &workspace.id,
-                &workspace.project_id,
+                &base_workspace.id,
+                &base_workspace.project_id,
                 "create sessions",
             ) {
                 self.settle_operation(
@@ -1368,7 +1405,25 @@ impl VibexUseService {
                 )?;
                 return Err(error);
             }
-            workspace
+            match self.prepare_target_workspace_for_new_session(
+                &conn,
+                actor,
+                &operation,
+                base_workspace,
+                workspace_mode_arg.as_deref(),
+                title.as_deref(),
+            ) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    self.settle_operation(
+                        &conn,
+                        &operation,
+                        VibexUseOperationState::Failed,
+                        Some(&error),
+                    )?;
+                    return Err(error);
+                }
+            }
         };
         // A new session is a child of the caller in the permission sense too.
         // Handing it the product default instead of the parent's own safety
@@ -1445,17 +1500,46 @@ impl VibexUseService {
                 return Err(error);
             }
         };
-        {
-            // A session an Agent created belongs under the Agent's session in
-            // the ownership tree. It is not a task, so no task row is written.
+        let created_managed_record = {
             let conn = self.open()?;
-            SessionOwnershipRepository::upsert(&conn, &session.id, &actor.session_id, None)?;
+            let record = if let Some(bot) = caller_bot
+                .as_ref()
+                .filter(|b| session.workspace_id != b.home_workspace_id)
+            {
+                let now_ms = unix_timestamp_ms();
+                let record = vibex_core::BotManagedSessionRecord {
+                    bot_id: bot.id.clone(),
+                    session_id: session.id.clone(),
+                    project_id: session.project_id.clone(),
+                    workspace_id: session.workspace_id.clone(),
+                    origin: vibex_core::BotManagedSessionOrigin::Created,
+                    state: vibex_core::BotManagedSessionState::Controlled,
+                    keep_open: false,
+                    item_id: None,
+                    note: None,
+                    created_at_ms: now_ms,
+                    updated_at_ms: now_ms,
+                };
+                vibex_db::BotManagedSessionRepository::upsert(&conn, &record)?;
+                Some(record)
+            } else {
+                // A session an Agent created belongs under the Agent's session in
+                // the ownership tree. It is not a task, so no task row is written.
+                SessionOwnershipRepository::upsert(&conn, &session.id, &actor.session_id, None)?;
+                None
+            };
             self.record_operation_resource(
                 &conn,
                 &operation,
                 "session",
                 VibexUseRef::session(&session.id),
             )?;
+            record
+        };
+        if let Some(record) = created_managed_record
+            && let Some(bots) = self.bots.get()
+        {
+            bots.notify_managed_session(record);
         }
         // Announced only now that the edge is committed: a client that hears
         // about the child before its parent is known reads the row as a root of
@@ -1466,9 +1550,12 @@ impl VibexUseService {
 
         let mut execution_ref = None;
         if let Some(text) = first_message {
-            let prompt_context = {
+            let (prompt_context, actor_bot_id, actor_bot_name) = {
                 let conn = self.open()?;
-                self.operation_prompt_context(&conn, &operation, &context_refs)?
+                let prompt_context =
+                    self.operation_prompt_context(&conn, &operation, &context_refs)?;
+                let (bot_id, bot_name) = self.actor_bot_attribution(&conn, &actor.session_id);
+                (prompt_context, bot_id, bot_name)
             };
             let message_key = format!("vibex-use:{}:first", operation.id.as_str());
             let submission_id =
@@ -1490,6 +1577,8 @@ impl VibexUseService {
                             actor_session_ref: VibexUseRef::session(&actor.session_id),
                             task_ref: None,
                             operation_ref: operation.operation_ref.clone(),
+                            actor_bot_id,
+                            actor_bot_name,
                         },
                     }) {
                     Ok(submission_id) => submission_id,
@@ -1516,6 +1605,7 @@ impl VibexUseService {
         Ok(serde_json::json!({
             "status": "accepted",
             "sessionRef": VibexUseRef::session(&session.id).as_uri(),
+            "workspaceRef": VibexUseRef::workspace(session.workspace_id.as_str()).as_uri(),
             "operationRef": operation.operation_ref.as_uri(),
             "executionRef": execution_ref.map(|reference| reference.as_uri()),
             "effectiveTarget": serde_json::to_value(delegation_runtime_summary(&selection))
@@ -1712,26 +1802,24 @@ impl VibexUseService {
             return Err(error);
         }
 
-        let target_session_id = existing.as_ref().unwrap_or(&actor.session_id);
-        if let Ok(Some(target_session)) = SessionRepository::get(&conn, target_session_id)
-            && let Err(error) = self.enforce_bot_project_scope(
-                &conn,
-                actor,
-                &target_session.workspace_id,
-                &target_session.project_id,
-                "delegate work",
-            )
-        {
-            self.settle_operation(
-                &conn,
-                &operation,
-                VibexUseOperationState::Failed,
-                Some(&error),
-            )?;
-            return Err(error);
-        }
-
         let started = if let Some(session_id) = existing {
+            if let Ok(Some(target_session)) = SessionRepository::get(&conn, &session_id)
+                && let Err(error) = self.enforce_bot_project_scope(
+                    &conn,
+                    actor,
+                    &target_session.workspace_id,
+                    &target_session.project_id,
+                    "delegate work",
+                )
+            {
+                self.settle_operation(
+                    &conn,
+                    &operation,
+                    VibexUseOperationState::Failed,
+                    Some(&error),
+                )?;
+                return Err(error);
+            }
             if vibex_db::BotSessionRepository::get_by_session(&conn, &actor.session_id)?.is_none()
                 && vibex_db::BotSessionRepository::get_by_session(&conn, &session_id)?.is_some()
             {
@@ -1788,13 +1876,67 @@ impl VibexUseService {
                 }
             }
         } else {
+            let workspace_ref = optional_string(&session_spec, "workspaceRef", 512);
+            let workspace_mode_arg = optional_string(&session_spec, "workspaceMode", 32);
+            let session_title = optional_string(&session_spec, "title", VIBEX_USE_TITLE_CHARS);
+            let base_workspace =
+                match self.resolve_workspace(&conn, actor, workspace_ref.as_deref(), &capability) {
+                    Ok(ws) => ws,
+                    Err(error) => {
+                        self.settle_operation(
+                            &conn,
+                            &operation,
+                            VibexUseOperationState::Failed,
+                            Some(&error),
+                        )?;
+                        return Err(error);
+                    }
+                };
+            if let Err(error) = self.enforce_bot_project_scope(
+                &conn,
+                actor,
+                &base_workspace.id,
+                &base_workspace.project_id,
+                "delegate work",
+            ) {
+                self.settle_operation(
+                    &conn,
+                    &operation,
+                    VibexUseOperationState::Failed,
+                    Some(&error),
+                )?;
+                return Err(error);
+            }
+            let (target_workspace, caller_bot) = match self
+                .prepare_target_workspace_for_new_session(
+                    &conn,
+                    actor,
+                    &operation,
+                    base_workspace,
+                    workspace_mode_arg.as_deref(),
+                    Some(session_title.as_deref().unwrap_or(&title)),
+                ) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    self.settle_operation(
+                        &conn,
+                        &operation,
+                        VibexUseOperationState::Failed,
+                        Some(&error),
+                    )?;
+                    return Err(error);
+                }
+            };
+            let detach_from_parent_tree = caller_bot
+                .as_ref()
+                .is_some_and(|bot| target_workspace.id != bot.home_workspace_id);
             let prompt_context = self.operation_prompt_context(&conn, &operation, &context_refs)?;
             let request = CreateAgentDelegationRequest {
                 parent_session_id: actor.session_id.clone(),
                 idempotency_key: format!("{}:{}", operation.id.as_str(), caller_key),
                 task: prompt,
                 attachments,
-                title: Some(title),
+                title: Some(session_title.unwrap_or(title)),
                 agent_id: Some(selection.agent_id.clone()),
                 provider_profile_id: selection.provider_profile_id().cloned(),
                 model: selection.model_id().map(ToString::to_string),
@@ -1809,9 +1951,25 @@ impl VibexUseService {
                 runtime_selection: Some(selection.clone()),
                 prompt_context,
                 operation_id: Some(operation.id.clone()),
+                workspace_root: Some(target_workspace.root_path.clone()),
+                workspace_mode: Some(target_workspace.mode),
+                detach_from_parent_tree,
             };
             match self.manager.create_task_delegation(request).await {
-                Ok(started) => started,
+                Ok(started) => {
+                    if detach_from_parent_tree
+                        && let Some(bot) = caller_bot.as_ref()
+                        && let Ok(Some(record)) = vibex_db::BotManagedSessionRepository::get(
+                            &conn,
+                            &bot.id,
+                            &started.child_session_id,
+                        )
+                        && let Some(bots) = self.bots.get()
+                    {
+                        bots.notify_managed_session(record);
+                    }
+                    started
+                }
                 Err(error) => {
                     self.settle_operation(
                         &conn,
@@ -1935,6 +2093,7 @@ impl VibexUseService {
                 .as_deref(),
             &task.acceptance_criteria,
         );
+        let (actor_bot_id, actor_bot_name) = self.actor_bot_attribution(conn, &actor.session_id);
         let message_key = format!("vibex-use:{}:first", operation.id.as_str());
         let submission_id =
             self.require_coordinator()?
@@ -1953,6 +2112,8 @@ impl VibexUseService {
                         actor_session_ref: VibexUseRef::session(&actor.session_id),
                         task_ref: Some(VibexUseRef::task(&task.id)),
                         operation_ref: operation.operation_ref.clone(),
+                        actor_bot_id,
+                        actor_bot_name,
                     },
                 })?;
         let execution = self.accepted_execution(conn, &submission_id)?;
@@ -3661,15 +3822,19 @@ impl VibexUseService {
     /// The runtime option reference of a session's *effective* configuration.
     ///
     /// Desired and effective are different facts while a switch is in flight;
-    /// only the effective one describes what a message would actually run
-    /// under.
+    /// when an effective selection already exists we always prefer it. For a
+    /// newly created deferred session that has not materialized its initial
+    /// runtime yet, fall back to its durable desired selection so callers can
+    /// submit through the durable message queue (which waits for readiness).
     fn effective_selection_ref(
         &self,
         conn: &DbConnection,
         session_id: &VibexSessionId,
     ) -> Option<String> {
         let state = AgentSessionRuntimeRepository::get_runtime_state(conn, session_id).ok()??;
-        let selection = state.effective_runtime_selection?;
+        let selection = state
+            .effective_runtime_selection
+            .or(state.desired_runtime_selection)?;
         Some(VibexUseRef::runtime_option(&selection_fingerprint(&selection)).as_uri())
     }
 
@@ -3734,17 +3899,45 @@ impl VibexUseService {
                     "the session has no durable runtime selection",
                 )
             })?;
-        state.effective_runtime_selection.ok_or_else(|| {
-            VibexError::conflict(
-                "agent_delegation_parent_runtime_missing",
-                "the session has no effective runtime selection",
-            )
-        })
+        state
+            .effective_runtime_selection
+            .or(state.desired_runtime_selection)
+            .ok_or_else(|| {
+                VibexError::conflict(
+                    "agent_delegation_parent_runtime_missing",
+                    "the session has no effective runtime selection",
+                )
+            })
+    }
+
+    fn actor_bot(
+        &self,
+        conn: &DbConnection,
+        actor_session_id: &VibexSessionId,
+    ) -> VibexResult<Option<vibex_core::BotRecord>> {
+        let Some(link) = vibex_db::BotSessionRepository::get_by_session(conn, actor_session_id)?
+        else {
+            return Ok(None);
+        };
+        vibex_db::BotRepository::get(conn, &link.bot_id)
+    }
+
+    fn actor_bot_attribution(
+        &self,
+        conn: &DbConnection,
+        actor_session_id: &VibexSessionId,
+    ) -> (Option<vibex_core::BotId>, Option<String>) {
+        self.actor_bot(conn, actor_session_id)
+            .ok()
+            .flatten()
+            .map(|bot| (Some(bot.id), Some(bot.name)))
+            .unwrap_or((None, None))
     }
 
     fn resolve_workspace(
         &self,
         conn: &DbConnection,
+        actor: &VibexUseActor,
         workspace_ref: Option<&str>,
         capability: &VibexUseCapabilitySnapshot,
     ) -> VibexResult<WorkspaceRecord> {
@@ -3763,16 +3956,19 @@ impl VibexUseService {
             }
             None => capability.current_workspace_ref.id.clone(),
         };
+        let caller_bot = self.actor_bot(conn, &actor.session_id)?;
         WorkspaceRepository::list(conn)?
             .into_iter()
             .map(|(_, workspace)| workspace)
             .find(|workspace| workspace.id.as_str() == workspace_id)
             .filter(|workspace| {
-                // Discovery only marks the caller's own checkout as shareable.
-                // Accepting any known workspace would let an Agent reach a
-                // different project's files just by naming its id, which is the
-                // jump the workspace reference exists to prevent.
+                // Discovery marks the caller's own checkout as shareable, and
+                // for persistent Bots also opens projects explicitly listed in
+                // `allowed_project_ids`. Anything else stays unreachable.
                 workspace.id.as_str() == capability.current_workspace_ref.id
+                    || caller_bot
+                        .as_ref()
+                        .is_some_and(|bot| bot.allowed_project_ids.contains(&workspace.project_id))
             })
             .ok_or_else(|| {
                 VibexError::new(
@@ -3781,6 +3977,121 @@ impl VibexUseService {
                     "workspace not found",
                 )
             })
+    }
+
+    /// Resolves the actual workspace for a newly created session.
+    ///
+    /// When a Bot creates a session inside an authorized Git repository project
+    /// (not its own Home directory), `"auto"` (the default) isolates the work
+    /// in a fresh Git worktree so the owner's active checkout is not disturbed.
+    /// Non-Git directories, existing worktrees, or explicit `"checkout"` mode
+    /// open directly on `base_workspace`.
+    fn prepare_target_workspace_for_new_session(
+        &self,
+        conn: &DbConnection,
+        actor: &VibexUseActor,
+        operation: &VibexUseOperation,
+        base_workspace: WorkspaceRecord,
+        workspace_mode_arg: Option<&str>,
+        title: Option<&str>,
+    ) -> VibexResult<(WorkspaceRecord, Option<vibex_core::BotRecord>)> {
+        let caller_bot = self.actor_bot(conn, &actor.session_id)?;
+        let Some(bot) = caller_bot.as_ref() else {
+            return Ok((base_workspace, None));
+        };
+        if base_workspace.id == bot.home_workspace_id {
+            return Ok((base_workspace, caller_bot));
+        }
+        enum RequestedMode {
+            Auto,
+            Worktree,
+            Checkout,
+        }
+        let requested_mode = match workspace_mode_arg.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("auto") => RequestedMode::Auto,
+            Some("worktree") => RequestedMode::Worktree,
+            Some("checkout") | Some("direct") => RequestedMode::Checkout,
+            Some(other) => {
+                return Err(VibexError::validation(
+                    use_codes::REQUEST_INVALID,
+                    format!(
+                        "workspaceMode must be one of auto, worktree, or checkout (got '{other}')"
+                    ),
+                ));
+            }
+        };
+        if matches!(requested_mode, RequestedMode::Checkout)
+            || base_workspace.mode == vibex_core::WorkspaceMode::VibexWorktree
+        {
+            return Ok((base_workspace, caller_bot));
+        }
+
+        // Reuse any worktree already provisioned by a previous attempt of this
+        // same idempotent operation.
+        if let Some(existing_ws_id) = operation.checkpoint.get("bot_worktree_workspace_id")
+            && let Ok(ws_id) = vibex_core::WorkspaceId::parse(existing_ws_id.clone())
+            && let Some((_, ws)) = WorkspaceRepository::get(conn, &ws_id)?
+        {
+            return Ok((ws, caller_bot));
+        }
+
+        let eligibility = vibex_git::project_git_eligibility(
+            base_workspace.project_id.clone(),
+            &base_workspace.root_path,
+        );
+        let can_create_worktree = eligibility.is_eligible();
+        if !can_create_worktree {
+            return match requested_mode {
+                RequestedMode::Worktree => Err(VibexError::validation(
+                    "bot_worktree_not_eligible",
+                    "workspaceMode 'worktree' requires an eligible Git repository with a named branch",
+                )),
+                RequestedMode::Auto | RequestedMode::Checkout => Ok((base_workspace, caller_bot)),
+            };
+        }
+
+        let bot_slug = vibex_core::managed_worktree_name_slug(&bot.slug);
+        let title_slug = vibex_core::managed_worktree_name_slug(title.unwrap_or("session"));
+        let title_trimmed: String = title_slug.chars().take(28).collect();
+        let short_op: String = operation
+            .id
+            .as_str()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .rev()
+            .take(6)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let branch_name = format!("bot/{bot_slug}/{title_trimmed}-{short_op}");
+        let worktree_name = format!("{bot_slug}-{title_trimmed}-{short_op}");
+        let request = vibex_core::GitWorktreeCreateRequest {
+            workspace_id: base_workspace.id.clone(),
+            branch_name,
+            base_ref: None,
+            name: Some(worktree_name),
+            worktree_path: None,
+            target_workspace_id: None,
+            target_branch: None,
+        };
+        let context = crate::worktree::WorktreeCreateContext::new(
+            vibex_core::RequestId::new(),
+            Some(format!("bot-session-wt:{}", operation.id.as_str())),
+        );
+        let created = if let Some(git) = self.git.get() {
+            git.worktree_create_with_context(&request, context)?
+        } else {
+            crate::worktree::WorktreeCoordinator::new(self.db_path.clone())
+                .create(&request, context)?
+        };
+        let _ = VibexUseOperationRepository::set_checkpoint_once(
+            conn,
+            &operation.id,
+            "bot_worktree_workspace_id",
+            created.workspace.id.as_str(),
+        );
+        Ok((created.workspace, caller_bot))
     }
 
     /// Builds the explicit context windows a child receives.
@@ -4135,10 +4446,13 @@ impl VibexUseService {
             }
         };
         let prompt_context = self.operation_prompt_context(&conn, &operation, &context_refs)?;
+        let (actor_bot_id, actor_bot_name) = self.actor_bot_attribution(&conn, &actor.session_id);
         let execution_provenance = MessageProvenance::DelegatedInput {
             actor_session_ref: VibexUseRef::session(&actor.session_id),
             task_ref: task.as_ref().map(|task| VibexUseRef::task(&task.id)),
             operation_ref: operation.operation_ref.clone(),
+            actor_bot_id,
+            actor_bot_name,
         };
         let message_key = format!("vibex-use:{}", operation.id.as_str());
         let submission_id =

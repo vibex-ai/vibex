@@ -3572,6 +3572,7 @@ impl DesktopRuntime {
             config.remote_gateway.service.service_name.clone(),
             config.mode == DesktopRuntimeMode::Headless,
         );
+        vibex_use.attach_git(git.clone());
         vibex_use.attach_bots(bots.clone());
         let files = FileHandle::new(db_path.clone());
         let mcp_app_bridge = Arc::new(McpAppBridgeService::new(manager.clone()));

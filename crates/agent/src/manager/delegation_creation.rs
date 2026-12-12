@@ -319,8 +319,11 @@ impl AgentManager {
                     session_id: None,
                     defer_runtime_materialization: false,
                     runtime: selection.clone(),
-                    workspace_root: parent.workspace_root.clone(),
-                    workspace_mode: parent.workspace_mode,
+                    workspace_root: request
+                        .workspace_root
+                        .clone()
+                        .unwrap_or_else(|| parent.workspace_root.clone()),
+                    workspace_mode: request.workspace_mode.unwrap_or(parent.workspace_mode),
                     title: Some(delegation.title.clone()),
                     safety: Some(parent.safety.clone()),
                     // A delegated child is the same work in another process,
@@ -376,15 +379,40 @@ impl AgentManager {
                     )?
                 };
                 if linked.is_some() {
-                    // The ownership edge is the single answer to "whose child
-                    // is this" for the tree, the depth check and the cascade
-                    // delete.
-                    SessionOwnershipRepository::upsert(
-                        &tx,
-                        &child.id,
-                        &delegation.parent_session_id,
-                        Some(&delegation.id),
-                    )?;
+                    if request.detach_from_parent_tree {
+                        if let Some(bot_link) = vibex_db::BotSessionRepository::get_by_session(
+                            &tx,
+                            &delegation.parent_session_id,
+                        )? {
+                            let now_ms = vibex_core::unix_timestamp_ms();
+                            vibex_db::BotManagedSessionRepository::upsert(
+                                &tx,
+                                &vibex_core::BotManagedSessionRecord {
+                                    bot_id: bot_link.bot_id,
+                                    session_id: child.id.clone(),
+                                    project_id: child.project_id.clone(),
+                                    workspace_id: child.workspace_id.clone(),
+                                    origin: vibex_core::BotManagedSessionOrigin::Created,
+                                    state: vibex_core::BotManagedSessionState::Controlled,
+                                    keep_open: false,
+                                    item_id: None,
+                                    note: None,
+                                    created_at_ms: now_ms,
+                                    updated_at_ms: now_ms,
+                                },
+                            )?;
+                        }
+                    } else {
+                        // The ownership edge is the single answer to "whose child
+                        // is this" for the tree, the depth check and the cascade
+                        // delete.
+                        SessionOwnershipRepository::upsert(
+                            &tx,
+                            &child.id,
+                            &delegation.parent_session_id,
+                            Some(&delegation.id),
+                        )?;
+                    }
                 }
                 tx.commit().map_err(|error| {
                     VibexError::storage(
@@ -428,10 +456,25 @@ impl AgentManager {
             self.announce_created_session(&child);
         }
 
+        let (actor_bot_id, actor_bot_name) = self
+            .open_migrated()
+            .ok()
+            .and_then(|conn| {
+                let link = vibex_db::BotSessionRepository::get_by_session(
+                    &conn,
+                    &delegation.parent_session_id,
+                )
+                .ok()??;
+                let bot = vibex_db::BotRepository::get(&conn, &link.bot_id).ok()??;
+                Some((Some(bot.id), Some(bot.name)))
+            })
+            .unwrap_or((None, None));
         let provenance = MessageProvenance::DelegatedInput {
             actor_session_ref: VibexUseRef::session(&delegation.parent_session_id),
             task_ref: Some(VibexUseRef::task(&delegation.id)),
             operation_ref: VibexUseRef::operation(&operation_id),
+            actor_bot_id,
+            actor_bot_name,
         };
         let prompt_context = delegation_prompt_context(
             request.prompt_context.as_deref(),

@@ -620,6 +620,8 @@ async fn taskless_interrupt_checks_the_first_queued_round_and_replays_acceptance
                     actor_session_ref: VibexUseRef::session(&session.id),
                     task_ref: None,
                     operation_ref: operation.operation_ref,
+                    actor_bot_id: None,
+                    actor_bot_name: None,
                 },
             },
         )
@@ -1157,6 +1159,8 @@ fn taskless_control_message(
             actor_session_ref: VibexUseRef::session(&actor_session.id),
             task_ref: None,
             operation_ref: operation.operation_ref,
+            actor_bot_id: None,
+            actor_bot_name: None,
         },
     )
 }

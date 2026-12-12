@@ -1458,6 +1458,11 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 "selectionRef": string("vibex://runtime-option/... from vibex_discover."),
                 "catalogRevision": { "type": "integer" },
                 "workspaceRef": string("vibex://workspace/... from vibex_discover."),
+                "workspaceMode": {
+                    "type": "string",
+                    "enum": ["auto", "worktree", "checkout"],
+                    "description": "For Bot-created project sessions: auto (default) isolates Git repositories in a fresh worktree; worktree requires a Git worktree; checkout opens directly on the target checkout."
+                },
                 "title": string(&format!("Bounded to {VIBEX_USE_TITLE_CHARS} characters.")),
                 "firstMessage": string("Optional first user-visible message."),
                 "context": { "type": "array", "items": { "type": "object" } }
@@ -1502,6 +1507,11 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                     "properties": {
                         "kind": { "type": "string", "enum": ["new", "existing"] },
                         "workspaceRef": string("vibex://workspace/... for a new session."),
+                        "workspaceMode": {
+                            "type": "string",
+                            "enum": ["auto", "worktree", "checkout"],
+                            "description": "For Bot-created project sessions: auto (default) isolates Git repositories in a fresh worktree; worktree requires a Git worktree; checkout opens directly on the target checkout."
+                        },
                         "sessionRef": string("vibex://session/... for an existing session."),
                         "title": { "type": "string" }
                     },
@@ -2363,6 +2373,13 @@ pub enum MessageProvenance {
         #[serde(default)]
         task_ref: Option<VibexUseRef>,
         operation_ref: VibexUseRef,
+        /// Durable Bot identity when a persistent Bot dispatched this prompt on
+        /// behalf of the user, preserved even if the Bot rotates its Home chat.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor_bot_id: Option<crate::BotId>,
+        /// Snapshot of the Bot's display name at dispatch time.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor_bot_name: Option<String>,
     },
     TeamResultInput {
         source_task_ref: VibexUseRef,

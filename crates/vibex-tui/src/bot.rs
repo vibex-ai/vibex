@@ -494,6 +494,7 @@ mod tests {
             is_headless_server: false,
             quota_resume_at_ms: None,
             pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
         };
         let proj = BotSidebarProjection::build(&[bot], &[status], None);
         let section = TuiBotSidebarSection::from_projection(&proj, true);
@@ -600,6 +601,7 @@ mod tests {
             is_headless_server: false,
             quota_resume_at_ms: None,
             pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
         };
         let proj = BotSidebarProjection::build(std::slice::from_ref(&lead), &[status], None);
         let room = vibex_core::BotRoomRecord {
