@@ -1622,10 +1622,14 @@ fn is_model_gateway_row(legacy: &ProviderProfile) -> bool {
 /// Agents do not all speak the same protocols. When a shared Model declares its
 /// own `wireApi` and this Agent speaks it, that declaration wins so protocol
 /// edits on the shared Provider reach bound multi-protocol Agents instead of
-/// staying pinned to an earlier value. Otherwise the Model keeps the protocol
-/// it already had on this row while the Provider still publishes it, falls back
-/// to an unsupported declaration so the interface filter below can omit it, and
-/// finally inherits the row's current pin (after [`sync_protocol_pins`]).
+/// staying pinned to an earlier value. When the declared `wireApi` is not
+/// spoken by this Agent (for example, multi-protocol presets like OpenCode Go
+/// stamp Chat Completions onto shared models that Claude calls over Anthropic
+/// Messages), an existing valid `previous_wire` on this row is preserved while
+/// the Provider still publishes it; a newly added Model with no `previous_wire`
+/// falls back to its unsupported declaration so the interface filter below can
+/// omit it. Models without a declaration or valid previous protocol inherit the
+/// row's current pin (after [`sync_protocol_pins`]).
 ///
 /// `interfaces` is empty for an Agent with no registered descriptor. That reads
 /// as "unknown, do not narrow": the record's whole list is offered.
@@ -1927,9 +1931,10 @@ fn primary_legacy_base_url(provider: &ModelProviderProfile) -> Option<String> {
 /// Rebuilds the legacy Model list, keeping each Model's declared protocol in
 /// step with the shared Provider.
 ///
-/// When a shared Model declares a `wireApi` this Agent speaks, that declaration
-/// takes precedence over a stale value on the previous row. Otherwise the Model
-/// keeps its previous protocol while the Provider still publishes it, or
+/// When a shared Model declares a `wireApi` this Agent accepts, that
+/// declaration wins over a stale value on the previous row. Otherwise the Model
+/// keeps its previous protocol while the Provider still publishes it and this
+/// Agent still accepts it, falls back to its declared `wireApi` (if any), or
 /// inherits the row's current pin (after [`sync_protocol_pins`]).
 fn legacy_configured_models_from_model_provider(
     provider: &ModelProviderProfile,
@@ -1941,6 +1946,25 @@ fn legacy_configured_models_from_model_provider(
     let published = published_provider_wire_apis(provider);
     let provider_publishes =
         |wire_api: ProviderModelWireApi| published.is_empty() || published.contains(&wire_api);
+    let supported_protocols: Option<Vec<String>> = AgentProviderProjectionRegistry::builtin()
+        .ok()
+        .and_then(|registry| {
+            let mut descriptors = registry.descriptors_for_agent(&current.agent_id).peekable();
+            descriptors.peek()?;
+            Some(
+                descriptors
+                    .flat_map(|descriptor| descriptor.model_interfaces.iter())
+                    .map(|interface| interface.wire_protocol_id.clone())
+                    .collect(),
+            )
+        });
+    let agent_accepts = |wire_api: ProviderModelWireApi| {
+        supported_protocols.as_ref().is_none_or(|protocols| {
+            protocols
+                .iter()
+                .any(|protocol| protocol == wire_api.wire_protocol_id())
+        })
+    };
     provider
         .configured_models
         .iter()
@@ -1952,10 +1976,10 @@ fn legacy_configured_models_from_model_provider(
                 .find(|known| known.id == model.id)
                 .and_then(|known| known.wire_api);
             let wire_api = declared
-                .filter(|wire_api| agent_speaks(current, *wire_api))
+                .filter(|wire_api| agent_accepts(*wire_api))
                 .or_else(|| {
                     previous_wire.filter(|wire_api| {
-                        provider_publishes(*wire_api) && agent_speaks(current, *wire_api)
+                        provider_publishes(*wire_api) && agent_accepts(*wire_api)
                     })
                 })
                 .or(declared)
@@ -4502,10 +4526,13 @@ mod tests {
             ProviderModelWireApi::OpenaiChatCompletions,
         ] {
             let mut profile = ProviderProfile::local_default(ProviderKind::Acp);
-            profile.provider_options.entries.push(ProviderBindingMetadata {
-                key: "wireApi".to_string(),
-                value: wire_api.wire_protocol_id().to_string(),
-            });
+            profile
+                .provider_options
+                .entries
+                .push(ProviderBindingMetadata {
+                    key: "wireApi".to_string(),
+                    value: wire_api.wire_protocol_id().to_string(),
+                });
             assert_eq!(
                 legacy_opencode_default_wire_protocol(&profile),
                 wire_api.wire_protocol_id()
@@ -4577,10 +4604,13 @@ mod tests {
             wire_api: Some(ProviderModelWireApi::OpenaiResponses),
             capabilities: Default::default(),
         }];
-        legacy.provider_options.entries.push(ProviderBindingMetadata {
-            key: "wireApi".to_string(),
-            value: WIRE_PROTOCOL_OPENAI_RESPONSES.to_string(),
-        });
+        legacy
+            .provider_options
+            .entries
+            .push(ProviderBindingMetadata {
+                key: "wireApi".to_string(),
+                value: WIRE_PROTOCOL_OPENAI_RESPONSES.to_string(),
+            });
         ProviderProfileRepository::insert(&conn, &legacy).unwrap();
 
         let mut records = map_legacy_projection_records(&conn, &legacy).unwrap();
@@ -4627,7 +4657,9 @@ mod tests {
             vibex_core::WIRE_PROTOCOL_GOOGLE_GENERATIVE_AI
         );
         assert_eq!(
-            synced_binding.configured_models[0].sdk_adapter_id.as_deref(),
+            synced_binding.configured_models[0]
+                .sdk_adapter_id
+                .as_deref(),
             Some("@ai-sdk/google")
         );
     }
@@ -4683,10 +4715,13 @@ mod tests {
             wire_api: Some(ProviderModelWireApi::OpenaiResponses),
             capabilities: Default::default(),
         }];
-        legacy.provider_options.entries.push(ProviderBindingMetadata {
-            key: "wireApi".to_string(),
-            value: WIRE_PROTOCOL_OPENAI_RESPONSES.to_string(),
-        });
+        legacy
+            .provider_options
+            .entries
+            .push(ProviderBindingMetadata {
+                key: "wireApi".to_string(),
+                value: WIRE_PROTOCOL_OPENAI_RESPONSES.to_string(),
+            });
         ProviderProfileRepository::insert(&conn, &legacy).unwrap();
 
         let mut records = map_legacy_projection_records(&conn, &legacy).unwrap();
@@ -4731,7 +4766,9 @@ mod tests {
             vibex_core::WIRE_PROTOCOL_GOOGLE_GENERATIVE_AI
         );
         assert_eq!(
-            synced_binding.configured_models[0].sdk_adapter_id.as_deref(),
+            synced_binding.configured_models[0]
+                .sdk_adapter_id
+                .as_deref(),
             Some("@ai-sdk/google")
         );
     }
@@ -4829,6 +4866,108 @@ mod tests {
         assert_eq!(
             synced_codex.configured_models[0].wire_api,
             Some(ProviderModelWireApi::OpenaiResponses)
+        );
+    }
+
+    #[test]
+    fn sync_shared_provider_preserves_multi_protocol_preset_binding_for_claude() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        apply_migrations(&mut conn).unwrap();
+
+        let now = 500;
+        let shared = ModelProviderProfile {
+            id: ModelProviderProfileId::new(),
+            legacy_provider_profile_id: None,
+            display_name: "OpenCode Go".to_string(),
+            vendor_hint: None,
+            endpoints: vec![
+                ModelProviderEndpoint {
+                    id: "chat".to_string(),
+                    kind: ModelProviderEndpointKind::Api,
+                    url: "https://opencode.ai/zen/go/v1".to_string(),
+                    wire_protocol_id: Some(WIRE_PROTOCOL_OPENAI_CHAT_COMPLETIONS.to_string()),
+                },
+                ModelProviderEndpoint {
+                    id: "anthropic".to_string(),
+                    kind: ModelProviderEndpointKind::Api,
+                    url: "https://opencode.ai/zen/go".to_string(),
+                    wire_protocol_id: Some(WIRE_PROTOCOL_ANTHROPIC_MESSAGES.to_string()),
+                },
+            ],
+            proxy_policy: ModelProviderProxyPolicy::InheritSystem,
+            credentials: Vec::new(),
+            configured_models: vec![ModelProviderCatalogEntry {
+                id: "claude-sonnet-4-5".to_string(),
+                display_name: None,
+                enabled: true,
+                metadata: vec![ProviderBindingMetadata {
+                    key: "wireApi".to_string(),
+                    value: WIRE_PROTOCOL_OPENAI_CHAT_COMPLETIONS.to_string(),
+                }],
+                capabilities: Default::default(),
+            }],
+            default_model_id: Some("claude-sonnet-4-5".to_string()),
+            headers: Vec::new(),
+            metadata: Default::default(),
+            status: ModelProviderProfileStatus::Enabled,
+            revision: 1,
+            created_at_ms: now,
+            updated_at_ms: now,
+            deleted_at_ms: None,
+        };
+        ModelProviderProfileRepository::insert(&conn, &shared).unwrap();
+
+        // Claude initially binds OpenCode Go on anthropic_messages even though
+        // the preset stamped openai_chat_completions on the shared model.
+        let mut claude = ProviderProfile::local_default(ProviderKind::Acp);
+        claude.id = ProviderProfileId::new();
+        claude.agent_id = AgentId::parse("claude").unwrap();
+        claude.status = ProviderProfileStatus::Enabled;
+        claude.base_url = Some("https://opencode.ai/zen/go".to_string());
+        claude.default_model = Some("claude-sonnet-4-5".to_string());
+        claude.configured_models = vec![ProviderConfiguredModel {
+            id: "claude-sonnet-4-5".to_string(),
+            display_name: None,
+            enabled: true,
+            wire_api: Some(ProviderModelWireApi::AnthropicMessages),
+            capabilities: Default::default(),
+        }];
+        claude
+            .provider_options
+            .entries
+            .push(ProviderBindingMetadata {
+                key: "wireApi".to_string(),
+                value: WIRE_PROTOCOL_ANTHROPIC_MESSAGES.to_string(),
+            });
+        ProviderProfileRepository::insert(&conn, &claude).unwrap();
+
+        let mut records = map_legacy_projection_records(&conn, &claude).unwrap();
+        records.binding.model_provider_profile_id = Some(shared.id.clone());
+        AgentRuntimeProfileRepository::insert(&conn, &records.agent_runtime).unwrap();
+        AgentModelProviderBindingRepository::insert(&conn, &records.binding).unwrap();
+
+        // Editing an unrelated field on OpenCode Go must keep Claude's bound
+        // model on anthropic_messages instead of dropping it.
+        let mut updated = shared.clone();
+        updated.display_name = "OpenCode Go (Renamed)".to_string();
+        updated.revision = 2;
+        updated.updated_at_ms = now + 1;
+        ModelProviderProfileRepository::update(&conn, &updated, 1).unwrap();
+
+        ProviderProjectionCompatibilityRepository::sync_shared_provider_to_bindings(
+            &conn, &updated,
+        )
+        .unwrap();
+
+        let synced_claude = ProviderProfileRepository::get(&conn, &claude.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(synced_claude.configured_models.len(), 1);
+        assert_eq!(synced_claude.configured_models[0].id, "claude-sonnet-4-5");
+        assert_eq!(
+            synced_claude.configured_models[0].wire_api,
+            Some(ProviderModelWireApi::AnthropicMessages)
         );
     }
 }

@@ -4348,11 +4348,29 @@ ProviderConfigService::{
   idempotent startup backfill repairs older mirrored rows that incorrectly used
   the full Provider model id as the Claude Agent model id.
 - An OpenCode model with no explicit Wire API inherits the legacy `wireApi`
-  option when present. Otherwise, exactly one non-empty protocol-specific URL
+  option when present (covering all six direct protocols: Responses, Chat
+  Completions, Anthropic Messages, Google Generative AI, Google Vertex, and AWS
+  Bedrock Converse). Otherwise, exactly one non-empty protocol-specific URL
   override defines the inherited protocol; zero or multiple overrides retain
   the backwards-compatible Responses default. Startup backfill repairs the
-  mirrored Wire protocol and SDK adapter, so an Anthropic-only profile cannot
+  mirrored Wire protocol and SDK adapter, so a non-Responses profile cannot
   launch as `@ai-sdk/openai` or select the wrong OpenCode provider namespace.
+- OpenCode projects explicitly declared `capabilities.reasoning_efforts` into
+  `provider.<id>.models.<model>.variants` using the target AI SDK adapter's
+  option shape: `@ai-sdk/openai` (`reasoningEffort`, plus `reasoningSummary` and
+  `include` on enabled levels), `@ai-sdk/openai-compatible` (`reasoningEffort`),
+  `@ai-sdk/anthropic` (`thinking.type = "disabled"` when off, `thinking.type =
+  "enabled"` + `budgetTokens` for numeric wire budgets, or `thinking.type =
+  "adaptive"` + `display = "summarized"` + `effort` for symbolic levels),
+  `@ai-sdk/google` / `@ai-sdk/google-vertex` (`thinkingConfig.thinkingBudget`
+  for numeric wire budgets, `thinkingConfig: { includeThoughts: false }` for
+  non-numeric disabled spellings so Gemini 4+ models that reject `thinkingBudget`
+  do not return HTTP 400, and `thinkingConfig.thinkingLevel` for symbolic
+  levels), and `@ai-sdk/amazon-bedrock` (`reasoningConfig`). A valueless `off`
+  maps to `{}`. When `capabilities.reasoning == Some(false)`, OpenCode emits
+  `reasoning: false` alongside `variants: {}` so OpenCode 2.x does not derive
+  default effort variants; when `reasoning_efforts` is unset and `reasoning` is
+  not `false`, `variants` stays omitted.
 - OpenCode protocol projection must translate Vibex endpoint semantics into the
   selected AI SDK adapter's base-URL semantics. `@ai-sdk/anthropic` expects the
   versioned API root and appends `/messages`; a provider root therefore projects
@@ -4391,19 +4409,32 @@ ProviderConfigService::{
   was derived from and for nobody else.
 - Each Agent's copy of the catalogue is that record filtered by the protocols
   the Agent declares (`model_interfaces`), so it is a *view*, not a second
-  authority. A v1 edit that reaches `merge_into_shared` therefore merges — new
-  Models and per-Model label/capability/visibility — and never prunes. Writing
-  the narrower view back wholesale is what deleted Models the other Agents could
-  still reach. Deleting a Model is the Providers page's job, where the full
-  catalogue is the input.
-- The projection keeps the Agent-owned half of a launch row: `wireApi` pin,
-  `protocolBaseUrl.<id>` entries, the ACP command/args/env, import markers,
-  `account_alias`, `reasoning_effort`, `sandbox/network/permission` defaults and
-  `projection_overrides`. `provider_secret_references.secret_ref_id` is a global
-  primary key, so every bound Agent gets its own id per Key — sharing one would
-  let the second Agent's insert take the first Agent's Secret away. The link
-  across rows is `lookup_key`, and ids are reused by it so `launch_revision`
-  stays put when nothing changed.
+  authority. When a shared Model declares `metadata["wireApi"]` and the target
+  Agent speaks that protocol, that declaration takes precedence on both initial
+  binding (`bind_provider_to_agent`) and fan-out sync
+  (`sync_shared_provider_to_bindings`) so shared protocol edits reach bound
+  multi-protocol Agents immediately. When a Model's declared `wireApi` is not
+  spoken by the target Agent (for example, multi-protocol presets such as
+  OpenCode Go stamp Chat Completions onto shared models that Claude calls over
+  Anthropic Messages), initial binding falls back to the Agent's chosen endpoint
+  protocol, and fan-out sync preserves an existing valid `previous_wire` on that
+  row while the Provider still publishes it; a newly added Model with no
+  `previous_wire` and an unsupported declaration is omitted by the interface
+  filter, and undeclared Models fall back to the row's current `wireApi` pin
+  after `sync_protocol_pins`. A v1 edit that reaches `merge_into_shared`
+  therefore merges — new Models and per-Model label/capability/visibility — and
+  never prunes. Writing the narrower view back wholesale is what deleted Models
+  the other Agents could still reach. Deleting a Model is the Providers page's
+  job, where the full catalogue is the input.
+- The projection keeps the Agent-owned half of a launch row: `wireApi` pin
+  (unless the shared Provider no longer publishes it), `protocolBaseUrl.<id>`
+  entries (synced from shared endpoints), the ACP command/args/env, import
+  markers, `account_alias`, `reasoning_effort`, `sandbox/network/permission`
+  defaults and `projection_overrides`. `provider_secret_references.secret_ref_id`
+  is a global primary key, so every bound Agent gets its own id per Key —
+  sharing one would let the second Agent's insert take the first Agent's Secret
+  away. The link across rows is `lookup_key`, and ids are reused by it so
+  `launch_revision` stays put when nothing changed.
 - The hidden `vibex.internal.profileRole = model_gateway` row is *not* projected
   from the upstream record: its Model ids are the listener's
   `group/<route>/<model>` names, written by `attach_gateway_to_agents` /

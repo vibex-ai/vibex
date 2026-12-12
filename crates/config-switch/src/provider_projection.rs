@@ -3633,6 +3633,13 @@ fn opencode_apply_model_capabilities(
 ///
 /// A `None` wire spelling (valid only for `off`) maps to `{}` so OpenCode
 /// exposes the level without attaching reasoning parameters to the request.
+/// Numeric wire spellings (e.g. `"0"`, `"8192"`) project as explicit token
+/// budgets for `@ai-sdk/anthropic` (`thinking.type = "enabled", budgetTokens`)
+/// and `@ai-sdk/google` / `@ai-sdk/google-vertex` (`thinkingConfig.thinkingBudget`),
+/// while symbolic spellings project as adaptive effort / `thinkingLevel`. For
+/// non-numeric disabled spellings (`"none"`, `"disabled"`), Google omits
+/// `thinkingBudget` so Gemini 4+ models that reject `thinkingBudget` do not fail
+/// with HTTP 400, and OpenAI omits `reasoningSummary` / `include`.
 fn opencode_reasoning_variant(
     npm: &str,
     level: vibex_core::ProviderReasoningEffortLevel,
@@ -3641,15 +3648,26 @@ fn opencode_reasoning_variant(
     let Some(wire) = wire else {
         return serde_json::json!({});
     };
+    let wire = wire.trim();
+    let numeric_budget = wire.parse::<u64>().ok();
     let is_disabled = level == vibex_core::ProviderReasoningEffortLevel::Off
         || wire.eq_ignore_ascii_case("none")
-        || wire.eq_ignore_ascii_case("disabled");
+        || wire.eq_ignore_ascii_case("disabled")
+        || numeric_budget == Some(0);
     match npm {
-        "@ai-sdk/openai" => serde_json::json!({
-            "reasoningEffort": wire,
-            "reasoningSummary": "auto",
-            "include": ["reasoning.encrypted_content"],
-        }),
+        "@ai-sdk/openai" => {
+            if is_disabled {
+                serde_json::json!({
+                    "reasoningEffort": wire,
+                })
+            } else {
+                serde_json::json!({
+                    "reasoningEffort": wire,
+                    "reasoningSummary": "auto",
+                    "include": ["reasoning.encrypted_content"],
+                })
+            }
+        }
         "@ai-sdk/openai-compatible" => serde_json::json!({
             "reasoningEffort": wire,
         }),
@@ -3657,6 +3675,13 @@ fn opencode_reasoning_variant(
             if is_disabled {
                 serde_json::json!({
                     "thinking": { "type": "disabled" },
+                })
+            } else if let Some(budget_tokens) = numeric_budget {
+                serde_json::json!({
+                    "thinking": {
+                        "type": "enabled",
+                        "budgetTokens": budget_tokens,
+                    },
                 })
             } else {
                 serde_json::json!({
@@ -3669,11 +3694,17 @@ fn opencode_reasoning_variant(
             }
         }
         "@ai-sdk/google" | "@ai-sdk/google-vertex" => {
-            if is_disabled {
+            if let Some(budget) = numeric_budget {
+                serde_json::json!({
+                    "thinkingConfig": {
+                        "includeThoughts": budget > 0,
+                        "thinkingBudget": budget,
+                    },
+                })
+            } else if is_disabled {
                 serde_json::json!({
                     "thinkingConfig": {
                         "includeThoughts": false,
-                        "thinkingBudget": 0,
                     },
                 })
             } else {
@@ -9887,7 +9918,6 @@ mod tests {
                 serde_json::json!({
                     "thinkingConfig": {
                         "includeThoughts": false,
-                        "thinkingBudget": 0,
                     },
                 }),
             ),
@@ -9910,8 +9940,6 @@ mod tests {
                 "@ai-sdk/openai",
                 serde_json::json!({
                     "reasoningEffort": "none",
-                    "reasoningSummary": "auto",
-                    "include": ["reasoning.encrypted_content"],
                 }),
             ),
         ];
@@ -9953,6 +9981,86 @@ mod tests {
 
             assert_eq!(
                 model["variants"]["off"], *expected_off,
+                "protocol={wire_protocol}"
+            );
+        }
+    }
+
+    #[test]
+    fn opencode_overlay_projects_numeric_thinking_budgets_for_anthropic_and_google() {
+        let cases: &[(&str, &str, serde_json::Value, serde_json::Value)] = &[
+            (
+                vibex_core::WIRE_PROTOCOL_ANTHROPIC_MESSAGES,
+                "@ai-sdk/anthropic",
+                serde_json::json!({
+                    "thinking": { "type": "disabled" },
+                }),
+                serde_json::json!({
+                    "thinking": {
+                        "type": "enabled",
+                        "budgetTokens": 16384,
+                    },
+                }),
+            ),
+            (
+                vibex_core::WIRE_PROTOCOL_GOOGLE_GENERATIVE_AI,
+                "@ai-sdk/google",
+                serde_json::json!({
+                    "thinkingConfig": {
+                        "includeThoughts": false,
+                        "thinkingBudget": 0,
+                    },
+                }),
+                serde_json::json!({
+                    "thinkingConfig": {
+                        "includeThoughts": true,
+                        "thinkingBudget": 16384,
+                    },
+                }),
+            ),
+        ];
+
+        for (wire_protocol, sdk_adapter, expected_off, expected_high) in cases {
+            let (mut provider, _, mut binding, _) =
+                fixture(ConfigOverlayStrategy::OpenCodeInlineProvider);
+            provider.endpoints[0].wire_protocol_id = Some((*wire_protocol).to_string());
+            binding.configured_models[0].wire_protocol_id = (*wire_protocol).to_string();
+            binding.configured_models[0].sdk_adapter_id = Some((*sdk_adapter).to_string());
+            provider.configured_models[0].capabilities = ProviderModelCapabilities {
+                sources: Default::default(),
+                reasoning: Some(true),
+                reasoning_efforts: Some(vibex_core::ProviderModelReasoningEfforts(
+                    std::collections::BTreeMap::from([
+                        (
+                            vibex_core::ProviderReasoningEffortLevel::Off,
+                            Some("0".to_string()),
+                        ),
+                        (
+                            vibex_core::ProviderReasoningEffortLevel::High,
+                            Some("16384".to_string()),
+                        ),
+                    ]),
+                )),
+                ..Default::default()
+            };
+            let endpoint = provider.endpoints.first().unwrap();
+
+            let content = opencode_overlay(&provider, &binding, Some(endpoint)).unwrap();
+            let overlay: serde_json::Value = serde_json::from_str(&content).unwrap();
+            let projected_provider = overlay["provider"]
+                .as_object()
+                .unwrap()
+                .values()
+                .next()
+                .unwrap();
+            let model = &projected_provider["models"]["model-a"];
+
+            assert_eq!(
+                model["variants"]["off"], *expected_off,
+                "protocol={wire_protocol}"
+            );
+            assert_eq!(
+                model["variants"]["high"], *expected_high,
                 "protocol={wire_protocol}"
             );
         }
