@@ -477,6 +477,7 @@ Thanks to every developer who has helped Vibex. If you run into a problem, open 
 - [Agent Client Protocol](https://agentclientprotocol.com) — Vibex implements its Agent communication on top of ACP.
 - [GPUI GPUI-KIT](https://gpui-kit.com/) — the GPUI core and the GPUI-KIT component library render the Vibex desktop and mobile apps.
 - [Cua](http://cua.ai/) — Vibex builds computer use on top of Cua.
+- [open-bot-avatar](https://github.com/DominikScholz/open-bot-avatar) — Vibex builds its interactive Bot avatars on the open-bot-avatar spec and design.
 - [Linux.do](https://linux.do/) — Linux.do gives Vibex a place to spread the word and talk with users.
 
 ---

@@ -465,6 +465,7 @@ pnpm check:mobile-native   # 移动端 crate 与原生项目契约
 - [Agent Client Protocol](https://agentclientprotocol.com) — Vibex 基于 ACP 协议实现与各类 Agent 通信
 - [GPUI GPUI-KIT](https://gpui-kit.com/) — GPUI 内核与 GPUI-KIT 组件库提供了对 Vibex 桌面端与移动端的渲染
 - [Cua](http://cua.ai/) —  Vibex 借助 Cua 实现了电脑操作
+- [open-bot-avatar](https://github.com/DominikScholz/open-bot-avatar) — Vibex 的交互式 Bot 形象基于 open-bot-avatar 的规范与设计实现
 - [Linux.do](https://linux.do/) — Linux.do 为 Vibex 提供了宣发与交流的平台
 
 ---
