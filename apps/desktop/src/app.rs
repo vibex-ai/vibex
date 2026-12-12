@@ -286,7 +286,8 @@ use crate::platform::{
 use crate::remote_access_pairing::open_remote_access_pairing;
 use crate::remote_client::{
     DesktopRemoteCredential, DesktopRuntimeRegistry, DesktopRuntimeRegistryStore, LOCAL_RUNTIME_ID,
-    RegisteredRuntime, claim_server_pairing_code, claim_server_pairing_link,
+    PairingEntryKind, RegisteredRuntime, claim_desktop_pairing_offer, claim_server_pairing_code,
+    claim_server_pairing_link,
 };
 use crate::responsive::WorkbenchVisibility;
 use crate::shimmer::ShimmerText;
@@ -25117,13 +25118,19 @@ impl VibexWorkbench {
             return;
         };
         self.remote_pairing_pending = true;
-        let link = pairing_entry_is_link(&entry);
+        let kind = PairingEntryKind::classify(&entry);
         let allow_insecure_local_dev = cfg!(debug_assertions);
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let credential = if link {
-                claim_server_pairing_link(entry, allow_insecure_local_dev).await
-            } else {
-                claim_server_pairing_code(server_url, entry, allow_insecure_local_dev).await
+            let credential = match kind {
+                PairingEntryKind::CodeLink => {
+                    claim_server_pairing_link(entry, allow_insecure_local_dev).await
+                }
+                PairingEntryKind::Offer => {
+                    claim_desktop_pairing_offer(entry, allow_insecure_local_dev).await
+                }
+                PairingEntryKind::BareCode => {
+                    claim_server_pairing_code(server_url, entry, allow_insecure_local_dev).await
+                }
             }
             .map_err(|error| (error.code, error.message))?;
             credential
@@ -108933,17 +108940,6 @@ fn parse_manual_ssh_target(raw: &str) -> Result<ParsedManualSshTarget, String> {
     Ok(ParsedManualSshTarget { host, user, port })
 }
 
-/// True when the pairing entry carries its own address, so the separate server
-/// field is unnecessary.
-///
-/// Only the headless runtime's `vibex://pair#/code/<payload>` connection string
-/// is accepted here. A phone-pairing offer (`#/pair/`) is a different claim
-/// endpoint and belongs to the mobile client, not to this runtime registry.
-fn pairing_entry_is_link(value: &str) -> bool {
-    let value = value.trim();
-    value.starts_with("vibex://") || value.contains("#/code/")
-}
-
 /// Recovery copy for pairing failures a reader can act on.
 ///
 /// The raw transport sentence describes the protocol, so it stays in the
@@ -108962,6 +108958,31 @@ fn pairing_entry_error_copy(code: &str) -> Option<&'static str> {
             "That is not a Vibex pairing entry. Paste the whole line that starts with vibex://",
             "无法识别这段内容，请粘贴以 vibex:// 开头的完整一行。",
             "無法辨識這段內容，請貼上以 vibex:// 開頭的完整一行。",
+        )),
+        "remote_pairing_offer_expired" => Some(locale::text(
+            "That pairing link has expired. Create a new one on the other desktop and paste it right away.",
+            "配对链接已过期，请在另一台桌面端重新生成后立即粘贴。",
+            "配對連結已過期，請在另一台桌面端重新產生後立即貼上。",
+        )),
+        "remote_pairing_relay_unsupported" => Some(locale::text(
+            "Relay links can't be used here yet. On the other desktop, turn on Tailscale or direct access and create a new link.",
+            "暂不支持中继链接。请在另一台桌面端开启 Tailscale 或直连后重新生成链接。",
+            "暫不支援中繼連結。請在另一台桌面端開啟 Tailscale 或直連後重新產生連結。",
+        )),
+        "remote_pairing_offer_already_claimed" => Some(locale::text(
+            "That pairing link has already been used. Create a new one on the other desktop.",
+            "该配对链接已被使用，请在另一台桌面端重新生成。",
+            "該配對連結已被使用，請在另一台桌面端重新產生。",
+        )),
+        "remote_pairing_offer_canceled" => Some(locale::text(
+            "That pairing link was canceled on the other desktop. Create a new one there.",
+            "该配对链接已在另一台桌面端取消，请在那里重新生成。",
+            "該配對連結已在另一台桌面端取消，請在那裡重新產生。",
+        )),
+        "remote_pairing_entry_route_mismatch" => Some(locale::text(
+            "The other desktop doesn't offer that route any more. Create a new link there.",
+            "另一台桌面端已不再提供该连接方式，请在那里重新生成链接。",
+            "另一台桌面端已不再提供該連線方式，請在那裡重新產生連結。",
         )),
         "remote_secure_context_required" | "remote_url_invalid" => Some(locale::text(
             "The server address must be an HTTPS URL, or HTTP on this machine in a debug build.",
@@ -116325,7 +116346,7 @@ impl FoundationSettings {
                     )
                 })
                 .unwrap_or_default();
-            let link = pairing_entry_is_link(&entry);
+            let kind = PairingEntryKind::classify(&entry);
             let mut body = v_flex()
                 .w_full()
                 .min_w_0()
@@ -116336,9 +116357,9 @@ impl FoundationSettings {
                         .text_color(cx.theme().muted_foreground)
                         .whitespace_normal()
                         .child(locale::text(
-                            "Paste the pairing link printed by vibex-server, or enter the runtime's address and its one-time pairing code. No SSH setup is needed.",
-                            "粘贴 vibex-server 输出的配对链接，或填写运行时地址和一次性配对码。无需配置 SSH。",
-                            "貼上 vibex-server 輸出的配對連結，或填寫執行階段位址和一次性配對碼。無需設定 SSH。",
+                            "Paste the pairing link printed by vibex-server or shown by another desktop under Connect a mobile device, or enter the runtime's address and its one-time pairing code. No SSH setup is needed.",
+                            "粘贴 vibex-server 输出的配对链接或另一台桌面端在“连接移动设备”中显示的链接，或填写运行时地址和一次性配对码。无需配置 SSH。",
+                            "貼上 vibex-server 輸出的配對連結或另一台桌面端在「連線行動裝置」中顯示的連結，或填寫執行階段位址和一次性配對碼。無需設定 SSH。",
                         )),
                 )
                 .child(
@@ -116358,17 +116379,26 @@ impl FoundationSettings {
                         )
                         .child(Input::new(&entry_input).small()),
                 );
-            if link {
+            if kind.carries_address() {
+                let note = if kind == PairingEntryKind::Offer {
+                    locale::text(
+                        "The link already contains the desktop's address and identity. It expires after 90 seconds.",
+                        "链接中已经包含该桌面端的地址和身份，90 秒后失效。",
+                        "連結中已經包含該桌面端的位址和身分，90 秒後失效。",
+                    )
+                } else {
+                    locale::text(
+                        "The link already contains the server address and its certificate.",
+                        "链接中已经包含服务器地址和证书。",
+                        "連結中已經包含伺服器位址和憑證。",
+                    )
+                };
                 body = body.child(
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .whitespace_normal()
-                        .child(locale::text(
-                            "The link already contains the server address and its certificate.",
-                            "链接中已经包含服务器地址和证书。",
-                            "連結中已經包含伺服器位址和憑證。",
-                        )),
+                        .child(note),
                 );
             } else {
                 body = body.child(
@@ -116496,7 +116526,7 @@ impl FoundationSettings {
             .value()
             .trim()
             .to_string();
-        if !pairing_entry_is_link(&entry) {
+        if !PairingEntryKind::classify(&entry).carries_address() {
             if server_url.is_empty() {
                 self.connections_pairing_error = Some(
                     locale::text(
@@ -155682,15 +155712,16 @@ mod tests {
     /// parser, would strand exactly the connection string this page restores.
     #[test]
     fn pairing_entries_are_classified_by_shape() {
-        assert!(pairing_entry_is_link("vibex://pair#/code/abc"));
-        assert!(pairing_entry_is_link("  #/code/abc  "));
-        assert!(!pairing_entry_is_link("123-456-789"));
+        let carries = |entry: &str| PairingEntryKind::classify(entry).carries_address();
+        assert!(carries("vibex://pair#/code/abc"));
+        assert!(carries("  #/code/abc  "));
         assert!(
-            !pairing_entry_is_link("https://host/#/pair/offer"),
-            "a phone-pairing offer is not a runtime connection string"
+            carries("vibex://open/tailnet#/pair/offer"),
+            "another desktop's offer carries its own address"
         );
-        assert!(!pairing_entry_is_link("https://192.168.1.10:8765"));
-        assert!(!pairing_entry_is_link(""));
+        assert!(!carries("123-456-789"));
+        assert!(!carries("https://192.168.1.10:8765"));
+        assert!(!carries(""));
 
         assert!(
             pairing_entry_error_copy("remote_pairing_code_invalid").is_some(),
@@ -155700,6 +155731,18 @@ mod tests {
             pairing_entry_error_copy("remote_pairing_link_invalid").is_some(),
             "a malformed link has recovery copy"
         );
+        for code in [
+            "remote_pairing_offer_expired",
+            "remote_pairing_offer_already_claimed",
+            "remote_pairing_offer_canceled",
+            "remote_pairing_relay_unsupported",
+            "remote_pairing_entry_route_mismatch",
+        ] {
+            assert!(
+                pairing_entry_error_copy(code).is_some(),
+                "{code} has recovery copy"
+            );
+        }
         assert!(pairing_entry_error_copy("remote_something_else").is_none());
 
         let source = include_str!("app.rs");
@@ -155727,6 +155770,7 @@ mod tests {
             .map(|(body, _)| body)
             .expect("the pairing claim should remain inspectable");
         assert!(claim.contains("claim_server_pairing_link"));
+        assert!(claim.contains("claim_desktop_pairing_offer"));
         assert!(claim.contains("claim_server_pairing_code"));
         assert!(claim.contains("DesktopRuntimeRegistryStore"));
         let success = source

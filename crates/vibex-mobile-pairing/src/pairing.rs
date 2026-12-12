@@ -11,11 +11,11 @@ use vibex_core::{
 };
 use vibex_remote_client::{
     AutoRemoteTransport, AutoRemoteTransportConfig, ClientDeviceIdentity, DirectCandidate,
-    DirectWebSocketTransport, LanPairingSession, PAIRING_FRAGMENT_PREFIX, PairingClaimRoute,
-    PairingEntryHint, PairingEntryHintKind, RelayClientConfig, RelayE2eeTransport,
-    RemoteClientConfig, RemoteCredentialRecord, WebRemoteBackend, ZeroConfigLanPairingSession,
-    choose_direct_candidate, claim_pairing_offer, claim_pairing_offer_via_relay,
-    pairing_claim_request, parse_pairing_offer_fragment, select_pairing_claim_route,
+    DirectWebSocketTransport, LanPairingSession, PairingClaimRoute, PairingEntryHint,
+    PairingEntryHintKind, RelayClientConfig, RelayE2eeTransport, RemoteClientConfig,
+    RemoteCredentialRecord, WebRemoteBackend, ZeroConfigLanPairingSession, choose_direct_candidate,
+    claim_pairing_offer, claim_pairing_offer_via_relay, pairing_claim_request,
+    pairing_offer_link_transport, parse_pairing_offer_fragment, select_pairing_claim_route,
 };
 
 pub const MOBILE_CREDENTIAL_SCHEMA_VERSION: &str = "vibex-native-mobile-credentials.v1";
@@ -664,7 +664,7 @@ pub async fn claim_pairing_link(
     }
     let now_ms = vibex_core::unix_timestamp_ms();
     let offer = parse_pairing_offer_fragment(&link, now_ms)?;
-    let transport = pairing_link_transport(&link)?.unwrap_or(preferred_transport(&offer)?);
+    let transport = pairing_offer_link_transport(&link)?.unwrap_or(preferred_transport(&offer)?);
     let hint = PairingEntryHint {
         schema_version: vibex_remote_client::PAIRING_ENTRY_HINT_SCHEMA_VERSION.to_string(),
         kind: PairingEntryHintKind::MobileApp,
@@ -838,30 +838,6 @@ fn is_pairing_code_link(link: &str) -> bool {
     link.contains(PAIRING_CODE_FRAGMENT_PREFIX)
 }
 
-fn pairing_link_transport(link: &str) -> BackendResult<Option<RemotePairingTransport>> {
-    let link = link.trim();
-    if link.starts_with(PAIRING_FRAGMENT_PREFIX) {
-        return Ok(None);
-    }
-    let url = Url::parse(link).map_err(|_| invalid_pairing_entry())?;
-    if url.scheme() != "vibex"
-        || url.host_str() != Some("open")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port().is_some()
-        || url.query().is_some()
-    {
-        return Err(invalid_pairing_entry());
-    }
-    let transport = match url.path() {
-        "/direct" => RemotePairingTransport::Direct,
-        "/tailnet" => RemotePairingTransport::Tailnet,
-        "/self_hosted_relay" => RemotePairingTransport::SelfHostedRelay,
-        _ => return Err(invalid_pairing_entry()),
-    };
-    Ok(Some(transport))
-}
-
 fn preferred_transport(offer: &RemotePairingOffer) -> BackendResult<RemotePairingTransport> {
     offer
         .summary
@@ -935,13 +911,6 @@ fn invalid_relay() -> BackendError {
     BackendError::failed(
         "remote_pairing_relay_candidate_invalid",
         "Relay pairing candidate is incomplete",
-    )
-}
-
-fn invalid_pairing_entry() -> BackendError {
-    BackendError::failed(
-        "remote_pairing_entry_invalid",
-        "pairing link is not a trusted Vibex mobile entry",
     )
 }
 
@@ -1092,28 +1061,6 @@ mod tests {
         bundle.route.as_mut().unwrap().relay.as_mut().unwrap().url =
             "https://relay.example".to_string();
         assert_eq!(bundle.host_label(), "relay.example");
-    }
-
-    #[test]
-    fn trusted_mobile_link_preserves_the_desktop_selected_transport() {
-        for (name, expected) in [
-            ("direct", RemotePairingTransport::Direct),
-            ("tailnet", RemotePairingTransport::Tailnet),
-            ("self_hosted_relay", RemotePairingTransport::SelfHostedRelay),
-        ] {
-            let link = format!("vibex://open/{name}#/pair/encoded-offer");
-            assert_eq!(pairing_link_transport(&link).unwrap(), Some(expected));
-        }
-        assert_eq!(
-            pairing_link_transport("#/pair/encoded-offer").unwrap(),
-            None
-        );
-        assert_eq!(
-            pairing_link_transport("https://host.example/#/pair/encoded-offer")
-                .unwrap_err()
-                .code,
-            "remote_pairing_entry_invalid"
-        );
     }
 
     #[test]

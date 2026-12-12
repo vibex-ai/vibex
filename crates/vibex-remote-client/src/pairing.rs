@@ -279,6 +279,44 @@ pub fn select_pairing_claim_route(
     }
 }
 
+/// The transport a desktop chose when it rendered a pairing offer link.
+///
+/// A trusted link is `vibex://open/<transport>#/pair/<offer>`; the path names
+/// the candidate the host selected, so a native client claims through exactly
+/// that route. A bare `#/pair/<offer>` fragment names no transport and returns
+/// `None`, leaving the choice to the caller. Any other shape is rejected
+/// before the offer is used for a network request.
+pub fn pairing_offer_link_transport(link: &str) -> BackendResult<Option<RemotePairingTransport>> {
+    let link = link.trim();
+    if link.starts_with(PAIRING_FRAGMENT_PREFIX) {
+        return Ok(None);
+    }
+    let url = Url::parse(link).map_err(|_| invalid_pairing_entry())?;
+    if url.scheme() != "vibex"
+        || url.host_str() != Some("open")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.query().is_some()
+    {
+        return Err(invalid_pairing_entry());
+    }
+    let transport = match url.path() {
+        "/direct" => RemotePairingTransport::Direct,
+        "/tailnet" => RemotePairingTransport::Tailnet,
+        "/self_hosted_relay" => RemotePairingTransport::SelfHostedRelay,
+        _ => return Err(invalid_pairing_entry()),
+    };
+    Ok(Some(transport))
+}
+
+fn invalid_pairing_entry() -> BackendError {
+    BackendError::failed(
+        "remote_pairing_entry_invalid",
+        "pairing link is not a trusted Vibex pairing entry",
+    )
+}
+
 fn invalid_entry_hint(message: &'static str) -> BackendError {
     BackendError::failed("remote_pairing_entry_hint_invalid", message)
 }
@@ -469,6 +507,35 @@ mod tests {
             pairing_claim_base_url(&parsed).unwrap(),
             "https://desktop.example.test"
         );
+    }
+
+    #[test]
+    fn trusted_offer_link_preserves_the_desktop_selected_transport() {
+        for (name, expected) in [
+            ("direct", RemotePairingTransport::Direct),
+            ("tailnet", RemotePairingTransport::Tailnet),
+            ("self_hosted_relay", RemotePairingTransport::SelfHostedRelay),
+        ] {
+            let link = format!("vibex://open/{name}#/pair/encoded-offer");
+            assert_eq!(pairing_offer_link_transport(&link).unwrap(), Some(expected));
+        }
+        assert_eq!(
+            pairing_offer_link_transport("  #/pair/encoded-offer  ").unwrap(),
+            None
+        );
+        for untrusted in [
+            "https://host.example/#/pair/encoded-offer",
+            "vibex://open/carrier_pigeon#/pair/encoded-offer",
+            "vibex://pair#/pair/encoded-offer",
+            "vibex://open:8080/direct#/pair/encoded-offer",
+            "vibex://open/direct?x=1#/pair/encoded-offer",
+        ] {
+            assert_eq!(
+                pairing_offer_link_transport(untrusted).unwrap_err().code,
+                "remote_pairing_entry_invalid",
+                "{untrusted} must be rejected"
+            );
+        }
     }
 
     #[test]

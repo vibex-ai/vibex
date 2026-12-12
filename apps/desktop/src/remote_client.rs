@@ -253,6 +253,166 @@ pub async fn claim_server_pairing_link(
     )
 }
 
+/// The three shapes a pasted pairing entry can take.
+///
+/// The dialog decides from the text alone whether the separate address field
+/// is needed, and the claim path picks the matching endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingEntryKind {
+    /// A headless runtime's `vibex://pair#/code/<payload>` connection string.
+    CodeLink,
+    /// Another desktop's `vibex://open/<transport>#/pair/<offer>` pairing
+    /// offer, the same link it renders for a phone.
+    Offer,
+    /// The numeric one-time code, claimed against a separately entered
+    /// address.
+    BareCode,
+}
+
+impl PairingEntryKind {
+    pub fn classify(value: &str) -> Self {
+        let value = value.trim();
+        // Offer payloads are base64url, which can never contain the `/` in
+        // `#/code/`, so checking the code marker first cannot misread an offer.
+        if value.contains(vibex_core::PAIRING_CODE_FRAGMENT_PREFIX) {
+            Self::CodeLink
+        } else if value.contains(vibex_remote_client::PAIRING_FRAGMENT_PREFIX) {
+            Self::Offer
+        } else if value.starts_with("vibex://") {
+            // A truncated or malformed link goes to the link parser so the
+            // reader is told the link is wrong, not asked for an address.
+            Self::CodeLink
+        } else {
+            Self::BareCode
+        }
+    }
+
+    /// True when the entry carries its own address.
+    pub fn carries_address(self) -> bool {
+        !matches!(self, Self::BareCode)
+    }
+}
+
+/// Pair with another desktop from the offer link it shows under "Connect a
+/// mobile device".
+///
+/// The claim follows the phone's path: the offer is decoded and validated
+/// before any request, the transport the host chose in the link selects one of
+/// the host's own candidates (the link can never inject a URL), and the
+/// returned grant pins the server identity the offer advertised.
+///
+/// Only Direct and Tailnet candidates are claimed here. A Relay-only offer is
+/// reported as unsupported until the registry can store a Relay route.
+pub async fn claim_desktop_pairing_offer(
+    link: String,
+    allow_insecure_local_dev: bool,
+) -> BackendResult<DesktopRemoteCredential> {
+    use vibex_core::{RemotePairingTransport, RequestId};
+    use vibex_remote_client::{
+        PAIRING_ENTRY_HINT_SCHEMA_VERSION, PairingClaimRoute, PairingEntryHint,
+        PairingEntryHintKind, claim_pairing_offer, pairing_claim_request,
+        pairing_offer_link_transport, parse_pairing_offer_fragment, select_pairing_claim_route,
+    };
+
+    let offer = parse_pairing_offer_fragment(&link, vibex_core::unix_timestamp_ms())?;
+    let transport = match pairing_offer_link_transport(&link)? {
+        Some(transport) => transport,
+        None => preferred_direct_transport(&offer)?,
+    };
+    if transport == RemotePairingTransport::SelfHostedRelay {
+        return Err(relay_offer_unsupported());
+    }
+    // `MobileApp` is the native-client hint: it selects by transport class
+    // and carries no origin, which is exactly the desktop's situation too.
+    let hint = PairingEntryHint {
+        schema_version: PAIRING_ENTRY_HINT_SCHEMA_VERSION.to_string(),
+        kind: PairingEntryHintKind::MobileApp,
+        origin: None,
+        transport: Some(transport),
+    };
+    let claim_base_url = match select_pairing_claim_route(&offer, &hint)? {
+        PairingClaimRoute::Direct { claim_base_url, .. } => claim_base_url,
+        PairingClaimRoute::Relay(_) => return Err(relay_offer_unsupported()),
+    };
+    // One credential per registered runtime, as with a pairing code.
+    let identity = ClientDeviceIdentity::generate(vibex_core::DeviceId::new())?;
+    let request = pairing_claim_request(
+        &offer,
+        "Vibex Desktop",
+        identity.public_key_base64(),
+        RequestId::new().into_string(),
+    )?;
+    let response = claim_pairing_offer(
+        claim_base_url.clone(),
+        request.clone(),
+        allow_insecure_local_dev,
+    )
+    .await?;
+    if response.device.status != vibex_core::RemoteDeviceStatus::Active
+        || response.device.public_key.as_deref()
+            != Some(request.device_identity_public_key.as_str())
+        || response.device_grant_token.trim().is_empty()
+    {
+        return Err(BackendError::failed(
+            "remote_pairing_claim_response_invalid",
+            "pairing claim did not return the expected active device grant",
+        ));
+    }
+    let identity = ClientDeviceIdentity::from_private_key_base64(
+        response.device.device_id.clone(),
+        &identity.private_key_base64(),
+    )?;
+    let credential = DesktopRemoteCredential {
+        schema_version: DESKTOP_CREDENTIAL_SCHEMA_VERSION.to_string(),
+        record: RemoteCredentialRecord {
+            server_url: claim_base_url,
+            auth: vibex_core::RemoteAuthProof {
+                device_id: response.device.device_id,
+                auth_token: response.device_grant_token,
+            },
+            device_identity_public_key: identity.public_key_base64(),
+            server_identity_public_key: Some(offer.summary.server_identity_public_key.clone()),
+        },
+        identity_private_key: identity.private_key_base64(),
+        expected_server_id: offer.summary.server_id.clone(),
+        allow_insecure_local_dev,
+        // The offer carries neither a name nor a runtime kind; the first
+        // handshake fills both in through the registry's observe hooks.
+        display_name: None,
+        server_kind: vibex_core::RemoteServerKind::Unknown,
+        pinned_tls_certificate_der: None,
+    };
+    credential.validate()?;
+    Ok(credential)
+}
+
+/// The route a bare `#/pair/` fragment is claimed through: Direct first, then
+/// Tailnet, matching the phone's preference.
+fn preferred_direct_transport(
+    offer: &vibex_core::RemotePairingOffer,
+) -> BackendResult<vibex_core::RemotePairingTransport> {
+    use vibex_core::RemotePairingTransport;
+    let candidates = &offer.summary.direct_candidates;
+    [
+        RemotePairingTransport::Direct,
+        RemotePairingTransport::Tailnet,
+    ]
+    .into_iter()
+    .find(|transport| {
+        candidates
+            .iter()
+            .any(|candidate| candidate.transport == *transport)
+    })
+    .ok_or_else(relay_offer_unsupported)
+}
+
+fn relay_offer_unsupported() -> BackendError {
+    BackendError::unsupported(
+        "remote_pairing_relay_unsupported",
+        "desktop pairing does not support Relay-only offers yet",
+    )
+}
+
 /// One paired remote runtime: the persisted grant plus the client-side
 /// metadata the runtime manager renders. `id` is the server id the credential
 /// already pins, so a runtime keeps its identity across renames.
@@ -1063,6 +1223,157 @@ mod tests {
             .validate()
             .expect_err("a pin must never be attached to a public host");
         assert_eq!(error.code, "remote_pinned_tls_route_invalid");
+    }
+
+    #[test]
+    fn pairing_entries_are_classified_into_three_kinds() {
+        use PairingEntryKind::*;
+        for (entry, expected) in [
+            ("vibex://pair#/code/abc", CodeLink),
+            ("  #/code/abc  ", CodeLink),
+            ("vibex://open/tailnet#/pair/eyJmb3Jt", Offer),
+            ("vibex://open/self_hosted_relay#/pair/eyJmb3Jt", Offer),
+            ("vibex://open/direct#/pair/eyJmb3Jt", Offer),
+            ("  #/pair/eyJmb3Jt ", Offer),
+            ("https://host/#/pair/offer", Offer),
+            // A truncated link is still a link, so the reader hears that the
+            // link is wrong instead of being asked for an address.
+            ("vibex://pair", CodeLink),
+            ("123-456-789", BareCode),
+            ("https://192.168.1.10:8765", BareCode),
+            ("", BareCode),
+        ] {
+            assert_eq!(PairingEntryKind::classify(entry), expected, "{entry:?}");
+        }
+        assert!(CodeLink.carries_address());
+        assert!(Offer.carries_address());
+        assert!(!BareCode.carries_address());
+    }
+
+    fn pairing_offer(
+        direct: &[(vibex_core::RemotePairingTransport, &str)],
+        relay: bool,
+    ) -> vibex_core::RemotePairingOffer {
+        use vibex_core::{
+            RemoteActionClass, RemoteDevicePermissionLevel, RemotePairingCandidate,
+            RemotePairingOfferSummary, RemotePairingTransport, RemoteProtocolVersionRange,
+            RequestId,
+        };
+        let candidate = |transport, url: &str| RemotePairingCandidate {
+            transport,
+            url: url.to_string(),
+            relay_room_id: None,
+            relay_pc_peer_id: None,
+            relay_pc_public_key: None,
+        };
+        vibex_core::RemotePairingOffer {
+            summary: RemotePairingOfferSummary {
+                format_version: 1,
+                protocol_range: RemoteProtocolVersionRange::v2(),
+                server_id: "server-desktop".into(),
+                server_identity_public_key: "server-public-key".into(),
+                offer_id: RequestId::new(),
+                expires_at_ms: vibex_core::unix_timestamp_ms() + 90_000,
+                direct_candidates: direct
+                    .iter()
+                    .map(|(transport, url)| candidate(*transport, url))
+                    .collect(),
+                relay_candidate: relay.then(|| RemotePairingCandidate {
+                    relay_room_id: Some(vibex_core::RelayRoomId::new()),
+                    relay_pc_peer_id: Some(vibex_core::RelayPeerId::new()),
+                    relay_pc_public_key: Some("relay-public-key".into()),
+                    ..candidate(
+                        RemotePairingTransport::SelfHostedRelay,
+                        "https://relay.example.test",
+                    )
+                }),
+                permission_level: RemoteDevicePermissionLevel::FullControl,
+                granted_permissions: vec![RemoteActionClass::ReadProject],
+                canceled: false,
+                claimed_device_id: None,
+            },
+            one_time_challenge: "pairing-challenge-at-least-twenty-four-bytes".into(),
+        }
+    }
+
+    fn offer_link(path: &str, offer: &vibex_core::RemotePairingOffer) -> String {
+        format!(
+            "vibex://open/{path}#/pair/{}",
+            base64_url(&serde_json::to_vec(offer).expect("offer json"))
+        )
+    }
+
+    fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(future)
+    }
+
+    /// Relay pairing needs a registry field this change does not add, so a
+    /// Relay link must fail before any network request rather than fall back
+    /// to a route the host did not choose.
+    #[test]
+    fn a_relay_offer_is_reported_as_unsupported_before_any_request() {
+        use vibex_core::RemotePairingTransport::Tailnet;
+        let offer = pairing_offer(&[(Tailnet, "https://desk.tailnet.test")], true);
+        let error = block_on(claim_desktop_pairing_offer(
+            offer_link("self_hosted_relay", &offer),
+            false,
+        ))
+        .expect_err("relay links are not claimed yet");
+        assert_eq!(error.code, "remote_pairing_relay_unsupported");
+
+        let relay_only = pairing_offer(&[], true);
+        let bare = format!(
+            "#/pair/{}",
+            base64_url(&serde_json::to_vec(&relay_only).expect("offer json"))
+        );
+        let error = block_on(claim_desktop_pairing_offer(bare, false))
+            .expect_err("a bare relay-only fragment has no direct route");
+        assert_eq!(error.code, "remote_pairing_relay_unsupported");
+    }
+
+    /// The link's transport has to name a candidate the host actually offered;
+    /// it can select a route but never invent one.
+    #[test]
+    fn an_offer_link_cannot_select_a_transport_the_host_did_not_offer() {
+        use vibex_core::RemotePairingTransport::Tailnet;
+        let offer = pairing_offer(&[(Tailnet, "https://desk.tailnet.test")], false);
+        let error = block_on(claim_desktop_pairing_offer(
+            offer_link("direct", &offer),
+            false,
+        ))
+        .expect_err("no Direct candidate was offered");
+        assert_eq!(error.code, "remote_pairing_entry_route_mismatch");
+
+        let error = block_on(claim_desktop_pairing_offer(
+            offer_link("carrier_pigeon", &offer),
+            false,
+        ))
+        .expect_err("unknown transports are rejected");
+        assert_eq!(error.code, "remote_pairing_entry_invalid");
+    }
+
+    #[test]
+    fn an_expired_or_tampered_offer_is_rejected_before_any_request() {
+        use vibex_core::RemotePairingTransport::Tailnet;
+        let mut expired = pairing_offer(&[(Tailnet, "https://desk.tailnet.test")], false);
+        expired.summary.expires_at_ms = 1;
+        let error = block_on(claim_desktop_pairing_offer(
+            offer_link("tailnet", &expired),
+            false,
+        ))
+        .expect_err("expired offers are rejected");
+        assert_eq!(error.code, "remote_pairing_offer_expired");
+
+        let error = block_on(claim_desktop_pairing_offer(
+            "vibex://open/tailnet#/pair/not+base64".to_string(),
+            false,
+        ))
+        .expect_err("malformed payloads are rejected");
+        assert_eq!(error.code, "remote_pairing_fragment_invalid");
     }
 
     /// A minimal DER envelope: the transport only decodes and pins it, the TLS
