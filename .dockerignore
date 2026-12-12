@@ -3,7 +3,6 @@
 !.git/packed-refs
 !.git/refs/
 !.git/refs/**
-.trellis/
 .vibex/
 .e2e-local-env/
 .agents/

@@ -1410,7 +1410,7 @@ pub enum ModelCapabilitySource {
 /// Vibex must not infer a capability from a Model id, and an undeclared field
 /// is omitted from Agent projections so the Agent keeps its own defaults. Only
 /// an explicit declaration or live probe may associate a capability with a
-/// Model. See `.trellis/spec/backend/agent-session-protocol.md`.
+/// Model. See `docs/specs/runtime/agent-session-protocol.md`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderModelCapabilities {

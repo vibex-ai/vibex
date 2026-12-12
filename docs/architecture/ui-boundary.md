@@ -2,7 +2,7 @@
 
 ## Authority
 
-`.trellis/spec/guides/architecture-baseline.md` is the product and architecture
+[Architecture Baseline](baseline.md) is the product and architecture
 authority. `apps/desktop` is the information-architecture and Agent-session
 baseline. The mobile client derives the same session semantics through typed
 remote projections and applies the native compact visual treatment used by
@@ -42,8 +42,10 @@ Shared across desktop and mobile:
 The native mobile renderer owns only platform bootstrap, pairing/storage, input,
 and the compact composition of those shared projections. It may not introduce a
 second Agent protocol, a local authority, or a separate terminal-first session
-experience. `crates/vibex-mobile-ui` is composition only: it
-depends on `nsh-core` and `nsh-base`, never on GPUI, transport or runtime code.
+experience. `crates/vibex-mobile-ui` is composition only: it depends on
+`nsh-core`, `nsh-base`, `nsh-extra`, `alacritty_terminal`, `vibex-brands`, and
+`vibex-locale` (plus leaf formatting/text utilities), never on GPUI, transport,
+or runtime code.
 
 ## Visual Contract
 

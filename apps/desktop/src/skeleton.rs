@@ -9,7 +9,7 @@
 //!
 //! A skeleton belongs on a first load only: the product spec requires a refresh
 //! to keep its previous content on screen
-//! (`.trellis/spec/frontend/state-management.md`), so every gate is
+//! (`docs/specs/surfaces/desktop-state.md`), so every gate is
 //! `loading && collection.is_empty()`. [`tests`] pins those gates.
 //!
 //! Reduced motion needs no handling here. gpui snaps a repeating

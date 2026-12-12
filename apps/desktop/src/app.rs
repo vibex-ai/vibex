@@ -8155,7 +8155,7 @@ pub struct SessionView {
     /// list layer: rows are replayed from the layer rather than rebuilt on every
     /// scrolled frame. `v_virtual_list` had no layer path at all, so the
     /// transcript composited nothing while it scrolled. See
-    /// `.trellis/spec/frontend/timeline-scrolling.md`.
+    /// `docs/specs/surfaces/timeline-scrolling.md`.
     timeline_scroll: gpui::ListState,
     /// Whether the backend reported history below this view's oldest item.
     ///
@@ -78028,7 +78028,7 @@ impl VibexWorkbench {
                             // `gpui_base::VirtualList` and has no layer path at
                             // all, so the transcript composited nothing while it
                             // scrolled. See
-                            // `.trellis/spec/frontend/timeline-scrolling.md`.
+                            // `docs/specs/surfaces/timeline-scrolling.md`.
                             gpui::list(
                                 self.timeline_scroll.clone(),
                                 move |index, window, cx| {
@@ -101615,7 +101615,7 @@ fn runtime_selection_cancellation_is_pending(
 /// draft with the bare catalogue option — the new session was then created with
 /// no depth at all, even though the reader had just chosen one. Only a
 /// dimension the catalogue actually populates can disprove a value; see
-/// `.trellis/spec/frontend/state-management.md`.
+/// `docs/specs/surfaces/gpui-workbench-projection.md`.
 fn catalog_has_runtime_selection(
     catalog: &SessionRuntimeOptionCatalog,
     selection: &SessionRuntimeSelection,
@@ -163671,11 +163671,11 @@ mod tests {
 
         assert_eq!(
             agent_file_operation_preview_path(
-                "/work/vibex/.trellis/spec/backend/remote-relay-protocol.md",
+                "/work/vibex/docs/specs/runtime/remote-protocol.md",
                 Some(workspace_root),
             )
             .as_deref(),
-            Some(".trellis/spec/backend/remote-relay-protocol.md")
+            Some("docs/specs/runtime/remote-protocol.md")
         );
         assert_eq!(
             agent_file_operation_preview_path(

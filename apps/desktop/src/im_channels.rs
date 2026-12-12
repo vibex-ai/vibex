@@ -16,7 +16,7 @@
 //! Results never become a strip pinned inside the page. The workbench's hint
 //! layer already carries action feedback above every dialog, so this page hands
 //! it a light hint like the rest of settings; see
-//! `.trellis/spec/frontend/quality-guidelines.md`.
+//! `docs/specs/surfaces/desktop-components.md`.
 
 use gpui::{
     Anchor, AnyElement, App, ClipboardItem, Context, Entity, Hsla, IntoElement, ParentElement as _,

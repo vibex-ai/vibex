@@ -19,8 +19,8 @@ git diff --check
 ```
 
 Confirm that the public repository contains only source-owned changes and that
-private Trellis task paths are not staged. Do not publish a package from a dirty
-or unverified source identity.
+local ignored paths (such as `docs/research/`) are not staged. Do not publish a
+package from a dirty or unverified source identity.
 
 `pnpm check:mobile-native` belongs to the preflight unconditionally now that the
 phone client is on the same backend the desktop runs on and mobile packaging is

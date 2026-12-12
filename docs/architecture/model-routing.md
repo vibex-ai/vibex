@@ -5,7 +5,8 @@
 This document describes the third routing wave: model-level route groups,
 ordered rules and classifiers, patience and first-token handling, the route
 builder, and the Gateway dashboard/live routing card. Durable contracts live in
-`.trellis/spec/backend/provider-config.md`; this is the operator-facing overview.
+[Model Gateway](../specs/runtime/model-gateway.md); this is the operator-facing
+overview.
 
 The gateway remains one loopback HTTP endpoint. It owns no Provider list: the
 Providers it can call are the members of enabled route groups. Request routing

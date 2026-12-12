@@ -2,7 +2,7 @@
 
 Remote Protocol v2 is the single business protocol for Direct and self-hosted
 Relay transports. `crates/core/src/remote_v2.rs` is the wire source of truth;
-native and WASM clients consume those Rust contracts directly.
+native clients (desktop, mobile, and TUI) consume those Rust contracts directly.
 
 ## Compatibility
 
@@ -128,7 +128,7 @@ return one preview item for a zero limit; clients can ignore it.
   the desktop public identity, permission summary, expiry, and one-time
   challenge. It never contains a long-lived grant, provider secret, private key,
   or workspace data.
-- WASM/WebView WebSockets exchange a device grant for a 30-second, single-use
+- WebSocket clients exchange a device grant for a 30-second, single-use
   ticket. The ticket travels in a controlled WebSocket subprotocol and never in
   a URL.
 - The hello proof binds the single-use ticket challenge, full hello transcript,

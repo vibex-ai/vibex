@@ -706,7 +706,7 @@ struct MarkdownFindState {
 /// anchor as a fresh search, so the panel re-selects its field after each
 /// keystroke and every character after the first replaces the previous one.
 /// Upstream fixes that on `main`, but copying or patching the crate is
-/// prohibited (see `.trellis/spec/backend/rust-dependency-sources.md`), so the
+/// prohibited (see `docs/specs/runtime/rust-dependencies.md`), so the
 /// bar lives here and drives the engine's public search API instead of the
 /// kit's panel.
 struct EditorFindState {

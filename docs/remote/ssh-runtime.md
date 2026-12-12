@@ -281,10 +281,11 @@ Trust chain: **SSH host key → your SSH authentication → pinned TLS certifica
   printed by `Debug`.
 - **Artifacts.** Only artifacts listed in a signed release manifest are
   downloaded; size and SHA-256 are checked on the desktop and again on the
-  host. There is no unsigned fallback in a release build. A debug build may
-  instead install a tarball you built yourself — see
+  host. There is no unsigned fallback in RC, Stable, or any signed release
+  build carrying `VIBEX_UPDATE_PUBLIC_KEY`. A debug or unsigned preview build
+  may instead install a tarball you built yourself — see
   [Developing the feature](#developing-the-feature) — and that path is compiled
-  out of every packaged desktop.
+  out of every RC, Stable, and signed release build.
 - **Remote commands.** Scripts are sent on stdin to `sh -s`; every argument is
   shell-quoted, and host names, paths, user names, and keys are validated
   before anything runs.
@@ -315,7 +316,7 @@ pnpm dev:server-artifact --release             # release build, faster runtime
 pnpm dev:server-artifact --target aarch64-unknown-linux-gnu
 
 # 2. Start the debug or preview desktop with the artifact it just printed.
-export VIBEX_DEV_SERVER_ARTIFACT="$PWD/target/dev-server-artifacts/vibex-server-0.1.9-linux-x86_64.tar.gz"
+export VIBEX_DEV_SERVER_ARTIFACT="$PWD/target/dev-server-artifacts/vibex-server-0.1.14-linux-x86_64.tar.gz"
 pnpm dev:desktop
 ```
 
@@ -327,7 +328,7 @@ host exactly as a release artifact is.
 | Variable | Meaning |
 | --- | --- |
 | `VIBEX_DEV_SERVER_ARTIFACT` | Path to a single tarball, or a directory containing per-target tarballs (e.g. `target/dev-server-artifacts` with both `linux-x86_64` and `macos-arm64`). Target OS and architecture are validated before upload so a mismatched binary is never pushed to the host. Unset means "use the signed manifest", which is what RC, Stable, and signed release builds do. |
-| `VIBEX_DEV_SERVER_VERSION` | Version to install it as. Defaults to the version in the file name (`vibex-server-0.1.9-linux-x86_64.tar.gz` → `0.1.9`), then to this desktop's own version. |
+| `VIBEX_DEV_SERVER_VERSION` | Version to install it as. Defaults to the version in the file name (`vibex-server-<version>-linux-x86_64.tar.gz` → `<version>`), then to this desktop's own version. |
 
 Notes:
 
@@ -342,8 +343,8 @@ Notes:
   a version by hand. A downgrade is still refused, and a release artifact keeps
   the strict newer-than rule.
 - The connection's channel is derived from the installed version, and a
-  development build reports its own version, so a `0.1.9` server pairs with a
-  `0.1.9` desktop. Building the server from a different version than the
+  development build reports its own version, so a `0.1.14` server pairs with a
+  `0.1.14` desktop. Building the server from a different version than the
   desktop puts the connection in `update_recommended` / `desktop_update_required`;
   keep them equal while developing.
 - **The tarball must run on the host.** A debug `vibex-server` links the
@@ -373,6 +374,7 @@ lines of `server.log`) and **Copy log command**.
 | Disk | `ssh_environment_disk_low` | Free at least 512 MiB under the remote home. |
 | glibc too old | `ssh_environment_glibc_too_old`, `ssh_environment_missing_glibc` | The host needs glibc 2.35+ (Ubuntu 22.04+, Debian 12+, RHEL 9+). musl-only hosts such as Alpine cannot run the runtime. |
 | Port busy | `ssh_environment_port_busy` | Another program holds the runtime port. Free it or Retry; the next free port is chosen. A port already served by this host's own Vibex runtime is kept, not skipped. |
+| Runtime home locked | `ssh_runtime_home_locked` | Another Vibex host (desktop, TUI authority, or another `vibex-server`) holds `<home>/.vibex-runtime.lock`. When the owner publishes `.vibex-runtime-owner.json`, choose **Attach without interrupting** (forwards over the live owner's loopback gateway) or **Take over as background server** (cooperatively yields the owner and starts `vibex-server`); for a legacy lock without owner metadata, close the other Vibex process or select a separate runtime home. |
 | Start failed | `ssh_launch_failed`, `ssh_runtime_start_failed`, `ssh_runtime_health_timeout`, `ssh_runtime_port_conflict`, … | View log, fix the cause it names, Retry. A runtime still bound to an older port is stopped and restarted on the port the connection uses. |
 | Version | `ssh_upgrade_incompatible` | Update runtime or Update Vibex, per the compatibility state. |
 | Tunnel | `ssh_tunnel_*` | Usually the local port is taken or SSH dropped; Retry. |
@@ -395,11 +397,43 @@ On the host (`$HOME` is the remote user's home):
 | `~/.local/state/vibex/server/runtime.pid` | PID file |
 | `~/Library/LaunchAgents/dev.vibex.server.<profile>.plist` | macOS *At login* lifecycle only |
 
+### Cooperative `VIBEX_HOME` ownership handover
+
+An SSH profile can adopt an existing data directory on the host (for example
+`~/.vibex/desktop-<channel>`) instead of the managed `~/.local/share/vibex/server/home/`.
+Only one process holds `<home>/.vibex-runtime.lock` at a time. Authoritative
+hosts (`vibex-desktop`, `vibex-server`, and a local `vibex` TUI authority) write
+`<home>/.vibex-runtime-owner.json` (`0600`) alongside a loopback authenticated
+control endpoint.
+
+When provisioning or reconnect encounters a locked home owned by a cooperative
+host, the desktop inspects it (`vibex-server home inspect --json`, never
+exposing the local control token) and prompts for an explicit choice:
+
+- **Attach without interrupting** — runs `vibex-server home ensure-gateway` so
+  the live owner exposes a loopback Remote v2 gateway and forwards the SSH
+  tunnel to it without stopping the owner.
+- **Take over as background server** — runs `vibex-server home yield --force`,
+  waits for `.vibex-runtime.lock` to clear, and starts `vibex-server`. A
+  yielded desktop or TUI authority automatically reattaches to the successor's
+  loopback gateway as a local client (and reclaims ownership if the external
+  host later exits).
+
+Because desktop, TUI authority, and `vibex-server` all derive their TLS
+certificate and `server_id` from the same `<home>/relay/desktop-identity.json`
+and share `trusted_devices` in SQLite WAL, switching between attaching to a
+live desktop and running `vibex-server` on the same home requires no re-pairing.
+Uninstalling the server removes only the install root, leaving an adopted
+runtime home intact.
+
 Manual control over SSH:
 
 ```bash
 # status (JSON)
 ssh <alias> 'set -a; . ~/.local/state/vibex/server/runtime.env; set +a; ~/.local/share/vibex/server/current/vibex-server status --json'
+
+# inspect or yield a home owner
+ssh <alias> 'set -a; . ~/.local/state/vibex/server/runtime.env; set +a; ~/.local/share/vibex/server/current/vibex-server home inspect --json'
 
 # stop
 ssh <alias> 'set -a; . ~/.local/state/vibex/server/runtime.env; set +a; ~/.local/share/vibex/server/current/vibex-server stop'
@@ -432,8 +466,8 @@ unchanged.
 
 ## Support matrix
 
-Status as verified for the 0.1.0 release candidates. Anything not listed is
-untested.
+Status as verified across the current `0.1.x` releases (including `0.1.14`).
+Anything not listed is untested.
 
 | Platform | Status | Verified on |
 | --- | --- | --- |
