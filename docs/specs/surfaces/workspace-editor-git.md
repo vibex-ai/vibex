@@ -706,3 +706,22 @@ if capabilities.git.supports(BackendOperation::GitWorktreeLifecycleMutate) {
 
 start_operation_assistance_task_without_blocking_other_agent_sessions();
 ```
+
+## Scenario: Commit Message From The Helper AI
+
+The Changes footer's row above the commit box carries the amend toggle and, on
+the right, a sparkle button ("Generate commit message"). It sends the selected
+changes' diffs and the last 10 commit subjects to the configured Utility /
+Helper AI and writes the answer into the box with `replace_all` (undoable).
+
+- Disabled with no selected change or while a Git mutation runs; a press while
+  generating cancels.
+- Helper AI Off, incomplete, or a remote runtime: no call; a dismissible hint
+  under the box links to Settings → Utility / Helper AI.
+- If the box changed while the request ran, the message is offered under the
+  box (**Replace message** / dismiss) instead of overwriting it.
+- Prompt limits, reply cleanup and error mapping are specified in
+  `docs/specs/runtime/helper-ai.md` (Consumers).
+- Tests: `code_workbench::commit_message` unit tests and the
+  `the_commit_message_button_*` / `a_generated_commit_message_*` tests in
+  `code_workbench.rs`.

@@ -5,7 +5,8 @@ model calls: rephrasing a composer draft, writing a commit message, and similar
 features. It is deliberately not an Agent session. A helper call is one system
 prompt, one user message and one text reply — no history, no tools, no process,
 no timeline. Tracking issue: vibex-ai/vibex#48 (PR1 is this foundation; the
-prompt rephraser and commit-message generation build on it).
+prompt rephraser and commit-message generation build on it; see
+[Consumers](#consumers)).
 
 ## Ownership
 
@@ -103,6 +104,45 @@ strips one unambiguous wrapping (a single fenced block, or one pair of straight
 double quotes with none inside); each feature decides whether to apply it,
 because a fence may be content for one helper and wrapping for another.
 
+## Consumers
+
+### Commit-message generation (Git panel)
+
+The Git panel's commit box has a sparkle button (`generate-commit-message`,
+`apps/desktop/src/code_workbench.rs`; pure logic in
+`apps/desktop/src/code_workbench/commit_message.rs`).
+
+- **Gate.** The target is resolved from `HelperAiUiState` at press time
+  (`commit_assist_run`). Source Off, an incomplete source, or a remote runtime
+  sends nothing: the box shows a short hint with a link to Settings → Utility /
+  Helper AI. The button is disabled while no change is selected or a Git
+  mutation runs.
+- **Input.** The changes the commit takes — the panel's selected rows, since a
+  commit with paths records their working-tree state — each read through
+  `git_diff` (staged and unstaged halves), plus the last 10 commit subjects
+  from `git_history`. Nothing else from the workspace is sent.
+- **Prompt.** `build_commit_prompt`: recent subjects, a file list with status
+  (≤ 200 names), then one `=== path ===` section per diff. The whole prompt is
+  capped at 24 KB; every section header is reserved first and the bodies share
+  the rest fairly, cut on line boundaries with a `[… diff truncated, N more
+  lines]` marker. Diffs are read for at most 64 files; the rest are counted. An
+  empty selection is refused (`commit_message_nothing_selected`) before any
+  call. The system prompt asks for a subject ≤ 72 characters in the imperative,
+  an optional body wrapped at 72, the repository's own conventions, and only
+  the message.
+- **Reply.** `unwrap_reply` is applied (a fence or quotes around a commit
+  message are always wrapping), a leading `Commit message:` label is dropped and
+  trailing spaces are trimmed. An empty result is `helper_empty_reply`.
+- **Placement.** The box's text is captured when the request leaves. If it is
+  unchanged when the reply arrives the message is written with `replace_all`,
+  so Ctrl+Z restores the previous text; otherwise the box is left alone and the
+  message is offered under it with **Replace message** / dismiss.
+- **Progress.** While running the button shows a spinner and a second press
+  cancels (dropping the task aborts the request). A workspace switch discards
+  the result.
+- **Errors.** Every `helper_*` code maps to its own localized line; codes are
+  never shown. Configuration-related ones link to the settings page.
+
 ## Tests
 
 - `crates/desktop-model/src/helper_ai.rs`, `ui_state.rs`: defaults, clamping,
@@ -116,3 +156,8 @@ because a fence may be content for one helper and wrapping for another.
   gateway serves the helper's non-streaming call and records it as `helper`.
 - `apps/desktop/src/app.rs`: section order, icon assets, localized page source,
   search routing, and the Test request built from preferences.
+- `apps/desktop/src/code_workbench/commit_message.rs`: prompt building (cap,
+  file headers kept, recent subjects, empty-selection refusal), reply cleanup,
+  the "edited meanwhile" guard, target resolution and error copy;
+  `apps/desktop/src/code_workbench.rs`: button placement (source guard), the
+  Off hint and the fill / offer paths (gpui tests).

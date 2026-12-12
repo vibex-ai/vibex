@@ -64675,6 +64675,17 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    /// The Utility / Helper AI preferences, for helpers outside the settings
+    /// page (the Git panel's commit-message button).
+    pub(crate) fn helper_ai_preferences(&self) -> &HelperAiUiState {
+        &self.ui_state.helper_ai
+    }
+
+    /// Opens Settings on the Utility / Helper AI page.
+    pub(crate) fn open_helper_ai_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_section(SettingsSection::HelperAi, window, cx);
+    }
+
     fn set_reduced_motion(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.ui_state.appearance.reduced_motion = enabled;
         self.queue_ui_state();
