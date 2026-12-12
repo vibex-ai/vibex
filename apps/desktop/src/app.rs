@@ -27428,7 +27428,7 @@ impl VibexWorkbench {
         } else if let Some(runtime) = runtime.as_ref() {
             summary_rows.push(runtime_detail_row(
                 locale::text("Address", "地址", "位址"),
-                runtime.credential.record.server_url.clone(),
+                runtime_address_label(&runtime.credential),
                 cx,
             ));
         }
@@ -28590,7 +28590,7 @@ impl VibexWorkbench {
                 ssh_profile_endpoint_label(&profile, Some(&runtime.display_label()))
             )
         } else {
-            runtime.credential.record.server_url.clone()
+            runtime_address_label(&runtime.credential)
         };
         // A failed pairing is the one runtime fact with no other home on the
         // row: the status lane says `Not connected` either way, so the reason
@@ -108940,6 +108940,16 @@ fn parse_manual_ssh_target(raw: &str) -> Result<ParsedManualSshTarget, String> {
     Ok(ParsedManualSshTarget { host, user, port })
 }
 
+/// The address a paired runtime is shown under. The built-in Relay origin is
+/// the same for every user, so a runtime reached only through it reads as
+/// "Vibex Relay" rather than as if that endpoint were the peer's own host.
+fn runtime_address_label(credential: &DesktopRemoteCredential) -> String {
+    credential.address_label().map_or_else(
+        || locale::text("Vibex Relay", "Vibex 中继", "Vibex 中繼").to_string(),
+        str::to_string,
+    )
+}
+
 /// Recovery copy for pairing failures a reader can act on.
 ///
 /// The raw transport sentence describes the protocol, so it stays in the
@@ -108964,10 +108974,10 @@ fn pairing_entry_error_copy(code: &str) -> Option<&'static str> {
             "配对链接已过期，请在另一台桌面端重新生成后立即粘贴。",
             "配對連結已過期，請在另一台桌面端重新產生後立即貼上。",
         )),
-        "remote_pairing_relay_unsupported" => Some(locale::text(
-            "Relay links can't be used here yet. On the other desktop, turn on Tailscale or direct access and create a new link.",
-            "暂不支持中继链接。请在另一台桌面端开启 Tailscale 或直连后重新生成链接。",
-            "暫不支援中繼連結。請在另一台桌面端開啟 Tailscale 或直連後重新產生連結。",
+        "remote_pairing_relay_routing_invalid" => Some(locale::text(
+            "That link's Relay route is incomplete. Create a new link on the other desktop.",
+            "该链接的中继路由不完整，请在另一台桌面端重新生成链接。",
+            "該連結的中繼路由不完整，請在另一台桌面端重新產生連結。",
         )),
         "remote_pairing_offer_already_claimed" => Some(locale::text(
             "That pairing link has already been used. Create a new one on the other desktop.",
@@ -117712,7 +117722,7 @@ impl FoundationSettings {
                     name: runtime.display_label(),
                     alias: String::new(),
                     user: String::new(),
-                    host: runtime.credential.record.server_url.clone(),
+                    host: runtime_address_label(&runtime.credential),
                     // The address carries its own port. `connection_detail`
                     // renders a direct row from the URL, not from this field.
                     port: 0,
@@ -155735,7 +155745,7 @@ mod tests {
             "remote_pairing_offer_expired",
             "remote_pairing_offer_already_claimed",
             "remote_pairing_offer_canceled",
-            "remote_pairing_relay_unsupported",
+            "remote_pairing_relay_routing_invalid",
             "remote_pairing_entry_route_mismatch",
         ] {
             assert!(
