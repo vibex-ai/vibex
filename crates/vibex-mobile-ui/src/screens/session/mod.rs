@@ -10318,6 +10318,7 @@ fn sidebar_filter_sheet(
     for filter in SidebarSessionFilter::ALL {
         let on_toggle = on_toggle_filter.clone();
         let test_id = match filter {
+            SidebarSessionFilter::Today => "sidebar-session-filter-today",
             SidebarSessionFilter::Running => "sidebar-session-filter-running",
             SidebarSessionFilter::WaitingForYou => "sidebar-session-filter-waiting",
             SidebarSessionFilter::Unread => "sidebar-session-filter-unread",

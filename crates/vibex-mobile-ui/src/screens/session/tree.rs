@@ -91,10 +91,11 @@ pub struct DraggedRow {
     pub trailing: SharedString,
 }
 
-/// One posture the sidebar can narrow sessions by, matching the Desktop left
-/// sidebar's filter checkboxes.
+/// One filter toggle the sidebar can narrow sessions by, matching the Desktop
+/// left sidebar's filter checkboxes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidebarSessionFilter {
+    Today,
     Running,
     WaitingForYou,
     Unread,
@@ -103,8 +104,9 @@ pub enum SidebarSessionFilter {
 }
 
 impl SidebarSessionFilter {
-    /// The selectable postures, in the order the filter surface lists them.
-    pub const ALL: [Self; 5] = [
+    /// The selectable filters, in the order the filter surface lists them.
+    pub const ALL: [Self; 6] = [
+        Self::Today,
         Self::Running,
         Self::WaitingForYou,
         Self::Unread,
@@ -114,6 +116,7 @@ impl SidebarSessionFilter {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Today => copy::text("Today's sessions", "今日会话", "今日會話"),
             Self::Running => copy::text("Running", "运行中", "執行中"),
             Self::WaitingForYou => copy::text("Waiting for you", "等待你处理", "等待你處理"),
             Self::Unread => copy::text("Unread", "未读", "未讀"),
@@ -129,15 +132,18 @@ impl SidebarSessionFilter {
             Self::Unread => 1 << 2,
             Self::Failed => 1 << 3,
             Self::Pinned => 1 << 4,
+            Self::Today => 1 << 5,
         }
     }
 }
 
-/// The union of postures the sidebar keeps visible, held as independent toggles.
+/// The active session filters held as independent toggles.
 ///
 /// An empty set means every session is shown ("All sessions"). Checking
-/// multiple postures forms a union (OR): a session stays visible when it
-/// matches any checked posture.
+/// multiple posture filters forms a union (OR): a session stays visible when
+/// it matches any checked posture. [`SidebarSessionFilter::Today`] restricts
+/// the visible set to sessions from today's local calendar day and intersects
+/// with any checked posture filters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SidebarSessionFilters {
     bits: u8,
@@ -150,6 +156,12 @@ impl SidebarSessionFilters {
 
     pub const fn contains(self, filter: SidebarSessionFilter) -> bool {
         self.bits & filter.bit() != 0
+    }
+
+    pub const fn without(self, filter: SidebarSessionFilter) -> Self {
+        Self {
+            bits: self.bits & !filter.bit(),
+        }
     }
 
     pub fn toggle(&mut self, filter: SidebarSessionFilter, checked: bool) {

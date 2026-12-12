@@ -33104,6 +33104,16 @@ pub static COPY_ROWS: &[CopyRow] = &[
         ru: "Сегодня 18:00",
     },
     CopyRow {
+        en: "Today's sessions",
+        ja: "今日のセッション",
+        ko: "오늘의 세션",
+        de: "Heutige Sitzungen",
+        fr: "Sessions d'aujourd'hui",
+        es: "Sesiones de hoy",
+        pt_br: "Sessões de hoje",
+        ru: "Сессии за сегодня",
+    },
+    CopyRow {
         en: "Todo",
         ja: "藤堂",
         ko: "토도",

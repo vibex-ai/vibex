@@ -13310,15 +13310,17 @@ enum SidebarMoveSelectionKind {
     Session,
 }
 
-/// One posture the sidebar can narrow its session rows to.
+/// One filter toggle the sidebar can narrow its session rows by.
 ///
 /// The Provider column narrows its list by what a record still needs; a session
-/// row is narrowed by the posture its status column already draws — what the
-/// Agent is doing, and what still asks for the reader. A filter never edits a
-/// session, it only decides which rows the column paints, so every action the
-/// rows carry keeps working on the sessions that remain.
+/// row is narrowed by the time window or posture its status column already
+/// draws — whether it is from today, what the Agent is doing, and what still
+/// asks for the reader. A filter never edits a session, it only decides which
+/// rows the column paints, so every action the rows carry keeps working on the
+/// sessions that remain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarSessionFilter {
+    Today,
     Running,
     WaitingForYou,
     Unread,
@@ -13327,8 +13329,9 @@ enum SidebarSessionFilter {
 }
 
 impl SidebarSessionFilter {
-    /// The selectable postures, in the order the filter surface lists them.
-    const ALL: [Self; 5] = [
+    /// The selectable filters, in the order the filter surface lists them.
+    const ALL: [Self; 6] = [
+        Self::Today,
         Self::Running,
         Self::WaitingForYou,
         Self::Unread,
@@ -13338,6 +13341,7 @@ impl SidebarSessionFilter {
 
     fn label(self) -> &'static str {
         match self {
+            Self::Today => locale::text("Today's sessions", "今日会话", "今日會話"),
             Self::Running => locale::text("Running", "运行中", "執行中"),
             Self::WaitingForYou => locale::text("Waiting for you", "等待你处理", "等待你處理"),
             Self::Unread => locale::text("Unread", "未读", "未讀"),
@@ -13353,16 +13357,20 @@ impl SidebarSessionFilter {
             Self::Unread => 1 << 2,
             Self::Failed => 1 << 3,
             Self::Pinned => 1 << 4,
+            Self::Today => 1 << 5,
         }
     }
 }
 
-/// The union of postures the sidebar keeps visible, held as independent toggles.
+/// The active session filters the sidebar keeps visible, held as independent
+/// toggles.
 ///
 /// An empty set means every session is shown, which is also the state the "All
-/// sessions" row selects. The checked postures are a union rather than an
+/// sessions" row selects. Checked posture filters form a union rather than an
 /// intersection: a session is kept when it matches any one of them, so checking
-/// a second filter widens the column instead of leaving it empty.
+/// a second posture widens the column instead of leaving it empty.
+/// [`SidebarSessionFilter::Today`] restricts visible sessions to today's local
+/// calendar day and intersects with any checked posture filters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct SidebarSessionFilters {
     bits: u8,
@@ -13375,6 +13383,12 @@ impl SidebarSessionFilters {
 
     fn contains(self, filter: SidebarSessionFilter) -> bool {
         self.bits & filter.bit() != 0
+    }
+
+    fn without(self, filter: SidebarSessionFilter) -> Self {
+        Self {
+            bits: self.bits & !filter.bit(),
+        }
     }
 
     fn toggle(&mut self, filter: SidebarSessionFilter, checked: bool) {
@@ -31669,6 +31683,7 @@ impl VibexWorkbench {
         let pinned = &self.sidebar_state.pinned_ids;
         let pending_user_request_ids = &self.pending_user_request_ids;
         let turn_pending = &self.pending_agent_turn_session_ids;
+        let today = chrono::Local::now().date_naive();
         let filtered = groups
             .iter()
             .filter_map(|group| {
@@ -31690,7 +31705,9 @@ impl VibexWorkbench {
                     } else {
                         state
                     };
-                    sidebar_session_matches_filter(session, filter, state, unread, pinned)
+                    sidebar_session_matches_filter_on_date(
+                        session, filter, state, unread, pinned, today,
+                    )
                 };
                 // A worktree whose band the filter emptied leaves the column
                 // with it: an empty card would claim that Worktree has no
@@ -105422,10 +105439,21 @@ fn sidebar_session_state_label(
     }
 }
 
+/// Whether a session was created or received a message on `today` in the local
+/// time zone.
+fn sidebar_session_is_today(session: &AgentSession, today: chrono::NaiveDate) -> bool {
+    let activity_at_ms = session.last_message_at_ms.max(session.created_at_ms);
+    activity_at_ms > 0
+        && chrono::DateTime::<chrono::Utc>::from_timestamp_millis(activity_at_ms)
+            .is_some_and(|timestamp| timestamp.with_timezone(&chrono::Local).date_naive() == today)
+}
+
 /// Whether one session answers the filters the reader checked.
 ///
-/// The checked postures form a union: a session stays visible when it matches
-/// any one of them. No checked posture is the "All sessions" state and keeps
+/// Checked posture filters form a union: a session stays visible when it
+/// matches any one of them. [`SidebarSessionFilter::Today`] narrows the column
+/// to sessions from today's local calendar day and intersects with any checked
+/// posture filters. No checked filter is the "All sessions" state and keeps
 /// every row.
 ///
 /// `display_state` is resolved by the caller the way
@@ -105440,7 +105468,32 @@ fn sidebar_session_matches_filter(
     unread: &BTreeSet<String>,
     pinned: &BTreeSet<String>,
 ) -> bool {
+    sidebar_session_matches_filter_on_date(
+        session,
+        filters,
+        display_state,
+        unread,
+        pinned,
+        chrono::Local::now().date_naive(),
+    )
+}
+
+fn sidebar_session_matches_filter_on_date(
+    session: &AgentSession,
+    filters: SidebarSessionFilters,
+    display_state: AgentSessionState,
+    unread: &BTreeSet<String>,
+    pinned: &BTreeSet<String>,
+    today: chrono::NaiveDate,
+) -> bool {
     if !filters.narrowed() {
+        return true;
+    }
+    if filters.contains(SidebarSessionFilter::Today) && !sidebar_session_is_today(session, today) {
+        return false;
+    }
+    let posture_filters = filters.without(SidebarSessionFilter::Today);
+    if !posture_filters.narrowed() {
         return true;
     }
     // An initializing session has no row yet for the reader to watch, so it
@@ -105449,13 +105502,15 @@ fn sidebar_session_matches_filter(
         display_state,
         AgentSessionState::Running | AgentSessionState::Initializing
     );
-    (filters.contains(SidebarSessionFilter::Running) && running)
-        || (filters.contains(SidebarSessionFilter::WaitingForYou)
+    (posture_filters.contains(SidebarSessionFilter::Running) && running)
+        || (posture_filters.contains(SidebarSessionFilter::WaitingForYou)
             && display_state == AgentSessionState::NeedsInput)
-        || (filters.contains(SidebarSessionFilter::Unread) && unread.contains(session.id.as_str()))
-        || (filters.contains(SidebarSessionFilter::Failed)
+        || (posture_filters.contains(SidebarSessionFilter::Unread)
+            && unread.contains(session.id.as_str()))
+        || (posture_filters.contains(SidebarSessionFilter::Failed)
             && display_state == AgentSessionState::Error)
-        || (filters.contains(SidebarSessionFilter::Pinned) && pinned.contains(session.id.as_str()))
+        || (posture_filters.contains(SidebarSessionFilter::Pinned)
+            && pinned.contains(session.id.as_str()))
 }
 
 /// What a branch is holding back, in the sidebar's own words.
@@ -140896,6 +140951,151 @@ mod tests {
         two.toggle(SidebarSessionFilter::Pinned, false);
         assert_eq!(two, SidebarSessionFilters::default());
         assert_eq!(two.label(), SidebarSessionFilters::all_label());
+    }
+
+    /// "Today's sessions" narrows to sessions created or messaged on today's
+    /// local calendar day, ignoring metadata-only updates, and intersects with
+    /// any checked posture filters.
+    #[test]
+    fn the_today_session_filter_keeps_todays_sessions_and_intersects_postures() {
+        let now = chrono::Local::now();
+        let today = now.date_naive();
+        let today_ms = now.timestamp_millis();
+        let yesterday_ms = (now - chrono::Duration::days(1)).timestamp_millis();
+
+        let empty = BTreeSet::new();
+        let filters = |options: &[SidebarSessionFilter]| {
+            let mut set = SidebarSessionFilters::default();
+            for &option in options {
+                set.toggle(option, true);
+            }
+            set
+        };
+
+        let make_session = |id: &str,
+                            title: &str,
+                            created_at_ms: i64,
+                            last_message_at_ms: i64,
+                            updated_at_ms: i64| {
+            AgentSession {
+                id: VibexSessionId::parse(id).expect("session id"),
+                title: title.into(),
+                project_id: ProjectId::parse("project_filter").expect("project id"),
+                workspace_id: WorkspaceId::new(),
+                workspace_root: "/tmp/vibex-filter".into(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                agent_id: AgentId::parse("codex").unwrap(),
+                state: AgentSessionState::Idle,
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                created_at_ms,
+                updated_at_ms,
+                last_message_at_ms,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+                tools: Default::default(),
+                transport: vibex_core::SessionTransport::Acp,
+                terminal: None,
+            }
+        };
+
+        let created_today = make_session(
+            "session_today_created",
+            "Created today",
+            today_ms,
+            0,
+            today_ms,
+        );
+        let active_today = make_session(
+            "session_today_active",
+            "Active today",
+            yesterday_ms,
+            today_ms,
+            today_ms,
+        );
+        // Metadata updates alone do not make an older session count as today's.
+        let yesterday = make_session(
+            "session_yesterday",
+            "Yesterday",
+            yesterday_ms,
+            yesterday_ms,
+            today_ms,
+        );
+        let unset = make_session("session_unset", "Unset", 0, 0, 0);
+
+        let today_only = filters(&[SidebarSessionFilter::Today]);
+        assert!(today_only.narrowed());
+        assert_eq!(today_only.label(), SidebarSessionFilter::Today.label());
+        assert!(sidebar_session_matches_filter_on_date(
+            &created_today,
+            today_only,
+            AgentSessionState::Idle,
+            &empty,
+            &empty,
+            today,
+        ));
+        assert!(sidebar_session_matches_filter_on_date(
+            &active_today,
+            today_only,
+            AgentSessionState::Running,
+            &empty,
+            &empty,
+            today,
+        ));
+        assert!(!sidebar_session_matches_filter_on_date(
+            &yesterday,
+            today_only,
+            AgentSessionState::Running,
+            &empty,
+            &empty,
+            today,
+        ));
+        assert!(!sidebar_session_matches_filter_on_date(
+            &unset,
+            today_only,
+            AgentSessionState::Idle,
+            &empty,
+            &empty,
+            today,
+        ));
+
+        // Today intersects with checked postures while checked postures remain a union.
+        let today_and_postures = filters(&[
+            SidebarSessionFilter::Today,
+            SidebarSessionFilter::Running,
+            SidebarSessionFilter::Failed,
+        ]);
+        assert!(!sidebar_session_matches_filter_on_date(
+            &created_today,
+            today_and_postures,
+            AgentSessionState::Idle,
+            &empty,
+            &empty,
+            today,
+        ));
+        assert!(sidebar_session_matches_filter_on_date(
+            &active_today,
+            today_and_postures,
+            AgentSessionState::Running,
+            &empty,
+            &empty,
+            today,
+        ));
+        assert!(sidebar_session_matches_filter_on_date(
+            &created_today,
+            today_and_postures,
+            AgentSessionState::Error,
+            &empty,
+            &empty,
+            today,
+        ));
+        assert!(!sidebar_session_matches_filter_on_date(
+            &yesterday,
+            today_and_postures,
+            AgentSessionState::Running,
+            &empty,
+            &empty,
+            today,
+        ));
     }
 
     /// Narrowing the column drops the rows it hides from a batch selection: an

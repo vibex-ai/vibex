@@ -689,13 +689,20 @@ fn sidebar_fixture(
                     return true;
                 }
                 use vibex_mobile_ui::screens::session::SidebarSessionFilter;
-                (filters.contains(SidebarSessionFilter::Running)
+                if filters.contains(SidebarSessionFilter::Today) && session.meta.ends_with('d') {
+                    return false;
+                }
+                let posture_filters = filters.without(SidebarSessionFilter::Today);
+                if !posture_filters.narrowed() {
+                    return true;
+                }
+                (posture_filters.contains(SidebarSessionFilter::Running)
                     && session.state == SessionState::Running)
-                    || (filters.contains(SidebarSessionFilter::WaitingForYou)
+                    || (posture_filters.contains(SidebarSessionFilter::WaitingForYou)
                         && session.state == SessionState::Waiting)
-                    || (filters.contains(SidebarSessionFilter::Failed)
+                    || (posture_filters.contains(SidebarSessionFilter::Failed)
                         && session.state == SessionState::Failed)
-                    || (filters.contains(SidebarSessionFilter::Pinned)
+                    || (posture_filters.contains(SidebarSessionFilter::Pinned)
                         && pinned.contains(&session.id))
             };
             let mut matched = sessions.iter().filter(matches).collect::<Vec<_>>();
@@ -4532,19 +4539,28 @@ fn the_drawer_filter_and_sort_sheet_narrows_sorts_and_resets_from_empty_state() 
 
     // Open the filter & sort sheet from the Projects header funnel button.
     app.press("id:sidebar-session-filter").unwrap();
+    app.wait_for("id:sidebar-session-filter-today").unwrap();
     app.wait_for("id:sidebar-session-filter-running").unwrap();
     app.wait_for("id:sidebar-session-sort-title").unwrap();
 
-    // Narrow to Running: sheet stays open so multiple postures can be combined.
+    // Narrow to Today first, then combine with Running: sheet stays open so
+    // filters can be combined without reopening.
+    app.press("id:sidebar-session-filter-today").unwrap();
     app.press("id:sidebar-session-filter-running").unwrap();
     app.wait_for("id:sidebar-session-filter-failed").unwrap();
 
     // Narrow to Failed instead (no sessions in fixture are Failed) -> empty state.
+    app.press("id:sidebar-session-filter-today").unwrap();
     app.press("id:sidebar-session-filter-running").unwrap();
     app.press("id:sidebar-session-filter-failed").unwrap();
 
     // Back closes the filter sheet without leaving the drawer.
     app.back().unwrap();
+    app.wait_for_gone(
+        "id:sidebar-session-filter-all",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
     app.wait_for("id:sidebar-clear-session-filter").unwrap();
 
     // Tapping "Show all sessions" in the empty state restores every session row.
@@ -4559,6 +4575,11 @@ fn the_drawer_filter_and_sort_sheet_narrows_sorts_and_resets_from_empty_state() 
     app.wait_for("id:sidebar-session-sort-title").unwrap();
     app.press("id:sidebar-session-sort-title").unwrap();
     app.back().unwrap();
+    app.wait_for_gone(
+        "id:sidebar-session-filter-all",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
 
     let fix_bounds = app
         .screen()

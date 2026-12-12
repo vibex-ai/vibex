@@ -433,26 +433,53 @@ pub fn session_matches_query(session: &AgentSession, query: &str) -> bool {
             .contains(query)
 }
 
-/// Whether a session matches the active posture filter union, using the exact
-/// same rules as the Desktop left sidebar's `sidebar_session_matches_filter`.
+/// Whether a session was created or received a message on `today` in the local
+/// time zone.
+fn session_is_today_on_date(session: &AgentSession, today: chrono::NaiveDate) -> bool {
+    let activity_at_ms = session.last_message_at_ms.max(session.created_at_ms);
+    activity_at_ms > 0
+        && chrono::DateTime::<chrono::Utc>::from_timestamp_millis(activity_at_ms)
+            .is_some_and(|timestamp| timestamp.with_timezone(&chrono::Local).date_naive() == today)
+}
+
+/// Whether a session matches the active filter selection, using the exact same
+/// rules as the Desktop left sidebar's `sidebar_session_matches_filter`.
 pub fn session_matches_filters(
     session: &AgentSession,
     view: &SidebarOrganizationView,
     filters: SidebarSessionFilters,
 ) -> bool {
+    session_matches_filters_on_date(session, view, filters, chrono::Local::now().date_naive())
+}
+
+/// Deterministic variant of [`session_matches_filters`] evaluated against an
+/// explicit local calendar day.
+pub fn session_matches_filters_on_date(
+    session: &AgentSession,
+    view: &SidebarOrganizationView,
+    filters: SidebarSessionFilters,
+    today: chrono::NaiveDate,
+) -> bool {
     if !filters.narrowed() {
+        return true;
+    }
+    if filters.contains(SidebarSessionFilter::Today) && !session_is_today_on_date(session, today) {
+        return false;
+    }
+    let posture_filters = filters.without(SidebarSessionFilter::Today);
+    if !posture_filters.narrowed() {
         return true;
     }
     let display_state = session.display_state();
     let running = session_working(display_state);
-    (filters.contains(SidebarSessionFilter::Running) && running)
-        || (filters.contains(SidebarSessionFilter::WaitingForYou)
+    (posture_filters.contains(SidebarSessionFilter::Running) && running)
+        || (posture_filters.contains(SidebarSessionFilter::WaitingForYou)
             && display_state == AgentSessionState::NeedsInput)
-        || (filters.contains(SidebarSessionFilter::Unread)
+        || (posture_filters.contains(SidebarSessionFilter::Unread)
             && view.unread_session_ids.contains(session.id.as_str()))
-        || (filters.contains(SidebarSessionFilter::Failed)
+        || (posture_filters.contains(SidebarSessionFilter::Failed)
             && display_state == AgentSessionState::Error)
-        || (filters.contains(SidebarSessionFilter::Pinned)
+        || (posture_filters.contains(SidebarSessionFilter::Pinned)
             && view.pinned_session_ids.contains(session.id.as_str()))
 }
 
@@ -629,6 +656,7 @@ pub fn sidebar_rows_with(
     let query = input.query.trim().to_lowercase();
     let searching = !query.is_empty();
     let filtering = filters.narrowed();
+    let today = chrono::Local::now().date_naive();
     let organization = &input.view.organization;
 
     let mut unfiltered_sessions_by_project = BTreeMap::<String, Vec<&AgentSession>>::new();
@@ -642,7 +670,7 @@ pub fn sidebar_rows_with(
             .entry(session.project_id.as_str().to_string())
             .or_default()
             .push(session);
-        if session_matches_filters(session, input.view, filters) {
+        if session_matches_filters_on_date(session, input.view, filters, today) {
             sessions_by_project
                 .entry(session.project_id.as_str().to_string())
                 .or_default()
@@ -690,7 +718,7 @@ pub fn sidebar_rows_with(
                 .entry(workspace_id.clone())
                 .or_default()
                 .push(session);
-            if session_matches_filters(session, input.view, filters) {
+            if session_matches_filters_on_date(session, input.view, filters, today) {
                 sessions_by_workspace
                     .entry(workspace_id)
                     .or_default()
@@ -3016,6 +3044,150 @@ mod tests {
                 .collect();
             assert_eq!(matched, vec![expected], "posture {posture:?}");
         }
+    }
+
+    #[test]
+    fn sidebar_today_filter_keeps_only_todays_sessions_and_intersects_postures() {
+        let now = chrono::Local::now();
+        let today = now.date_naive();
+        let today_ms = now.timestamp_millis();
+        let yesterday_ms = (now - chrono::Duration::days(1)).timestamp_millis();
+
+        let view = SidebarOrganizationView::default();
+
+        let mut created_today = session("created-today", "alpha", "Created today");
+        created_today.created_at_ms = today_ms;
+        created_today.last_message_at_ms = 0;
+        created_today.state = AgentSessionState::Idle;
+
+        let mut active_today = session("active-today", "alpha", "Active today");
+        active_today.created_at_ms = yesterday_ms;
+        active_today.last_message_at_ms = today_ms;
+        active_today.state = AgentSessionState::Running;
+
+        let mut failed_today = session("failed-today", "alpha", "Failed today");
+        failed_today.created_at_ms = today_ms;
+        failed_today.last_message_at_ms = today_ms;
+        failed_today.state = AgentSessionState::Error;
+
+        let mut running_yesterday = session("running-yesterday", "beta", "Running yesterday");
+        running_yesterday.created_at_ms = yesterday_ms;
+        running_yesterday.last_message_at_ms = yesterday_ms;
+        // Metadata updates alone do not turn an old session into today's session.
+        running_yesterday.updated_at_ms = today_ms;
+        running_yesterday.state = AgentSessionState::Running;
+
+        let mut unset_timestamp = session("unset", "beta", "Unset");
+        unset_timestamp.created_at_ms = 0;
+        unset_timestamp.last_message_at_ms = 0;
+
+        let mut today_only = SidebarSessionFilters::default();
+        today_only.toggle(SidebarSessionFilter::Today, true);
+        assert!(session_matches_filters_on_date(
+            &created_today,
+            &view,
+            today_only,
+            today
+        ));
+        assert!(session_matches_filters_on_date(
+            &active_today,
+            &view,
+            today_only,
+            today
+        ));
+        assert!(session_matches_filters_on_date(
+            &failed_today,
+            &view,
+            today_only,
+            today
+        ));
+        assert!(!session_matches_filters_on_date(
+            &running_yesterday,
+            &view,
+            today_only,
+            today
+        ));
+        assert!(!session_matches_filters_on_date(
+            &unset_timestamp,
+            &view,
+            today_only,
+            today
+        ));
+
+        // Today intersects with checked posture filters (which remain a union among themselves).
+        let mut today_and_running_or_failed = today_only;
+        today_and_running_or_failed.toggle(SidebarSessionFilter::Running, true);
+        today_and_running_or_failed.toggle(SidebarSessionFilter::Failed, true);
+        assert!(!session_matches_filters_on_date(
+            &created_today,
+            &view,
+            today_and_running_or_failed,
+            today
+        ));
+        assert!(session_matches_filters_on_date(
+            &active_today,
+            &view,
+            today_and_running_or_failed,
+            today
+        ));
+        assert!(session_matches_filters_on_date(
+            &failed_today,
+            &view,
+            today_and_running_or_failed,
+            today
+        ));
+        assert!(!session_matches_filters_on_date(
+            &running_yesterday,
+            &view,
+            today_and_running_or_failed,
+            today
+        ));
+
+        // Projects with only older sessions are pruned when Today is selected.
+        let sessions = vec![
+            created_today,
+            active_today,
+            failed_today,
+            running_yesterday,
+            unset_timestamp,
+        ];
+        let projects = vec![
+            SidebarProject {
+                id: "project_alpha".to_owned(),
+                label: "Alpha".to_owned(),
+            },
+            SidebarProject {
+                id: "project_beta".to_owned(),
+                label: "Beta".to_owned(),
+            },
+        ];
+        let rows = sidebar_rows_with(
+            SidebarRowInput {
+                view: &view,
+                projects: &projects,
+                workspaces: &[],
+                sessions: &sessions,
+                selected_session_id: None,
+                query: "",
+            },
+            today_only,
+            SidebarSessionSort::Created,
+        );
+        let project_ids: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.kind == SidebarRowKind::Project)
+            .map(SidebarRow::id)
+            .collect();
+        assert_eq!(project_ids, vec!["project_alpha"]);
+        let session_ids: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.kind == SidebarRowKind::Session)
+            .map(SidebarRow::id)
+            .collect();
+        assert_eq!(session_ids.len(), 3);
+        assert!(session_ids.contains(&"session_created-today"));
+        assert!(session_ids.contains(&"session_active-today"));
+        assert!(session_ids.contains(&"session_failed-today"));
     }
 
     #[test]
