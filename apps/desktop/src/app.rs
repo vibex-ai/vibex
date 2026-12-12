@@ -201,17 +201,17 @@ use vibex_desktop_model::{
     TimelineAnchorSpan, TimelineConversationTurn, TimelineDelegationProjection,
     TimelineFollowState, TimelineModel, TimelineProcessActivityGroup, TimelineRow, TimelineRowKind,
     UiStateStore, UnifiedDiffLineKind, UpdateChannelPreference, WorkbenchRoute,
-    WorkspaceContextProjection,
-    WorkspaceLayoutState, WorkspaceStateScope, WorktreeLifecycleDisplayState,
-    active_collaborations, clamp_editor_autosave_delay_ms, complete_string_order,
-    composer_trigger_at, current_active_goal, current_agent_plan, custom_worktree_path_is_absolute,
-    has_managed_child_agent_delegations, is_runtime_model_favorite, move_string_relative,
-    move_strings_relative, ordered_agent_ids, parse_unified_diff,
-    predicted_session_input_from_items, runtime_auth_source_use_count, runtime_selection_use_count,
-    sidebar_project_custom_logo_file_is_valid, sidebar_project_items_for_workspace_with_sort,
-    sidebar_project_items_with_sort, sidebar_project_projections_with_workspace_order_and_sort,
-    sidebar_root_items, split_share, timeline_agent_message_count_after_sequence,
-    timeline_conversation_turns, timeline_conversation_turns_with_leading_turn_start,
+    WorkspaceContextProjection, WorkspaceLayoutState, WorkspaceStateScope,
+    WorktreeLifecycleDisplayState, active_collaborations, clamp_editor_autosave_delay_ms,
+    complete_string_order, composer_trigger_at, current_active_goal, current_agent_plan,
+    custom_worktree_path_is_absolute, has_managed_child_agent_delegations,
+    is_runtime_model_favorite, move_string_relative, move_strings_relative, ordered_agent_ids,
+    parse_unified_diff, predicted_session_input_from_items, runtime_auth_source_use_count,
+    runtime_selection_use_count, sidebar_project_custom_logo_file_is_valid,
+    sidebar_project_items_for_workspace_with_sort, sidebar_project_items_with_sort,
+    sidebar_project_projections_with_workspace_order_and_sort, sidebar_root_items, split_share,
+    timeline_agent_message_count_after_sequence, timeline_conversation_turns,
+    timeline_conversation_turns_with_leading_turn_start,
     timeline_conversation_turns_with_reasoning_mode, timeline_row_delegation,
 };
 use vibex_desktop_runtime::DriverState;
@@ -24471,10 +24471,9 @@ impl VibexWorkbench {
                             let (inspection, upgrade_required) =
                                 match supervisor::inspect_remote_home(&command, &launch) {
                                     Ok(inspection) => (Some(inspection), false),
-                                    Err(inspect_error) => (
-                                        None,
-                                        inspect_error.is_legacy_home_command_unsupported(),
-                                    ),
+                                    Err(inspect_error) => {
+                                        (None, inspect_error.is_legacy_home_command_unsupported())
+                                    }
                                 };
                             return Err(SshRestoreError::HomeLocked {
                                 message: format!("{code}: {message}"),
@@ -112100,8 +112099,8 @@ impl FoundationSettings {
                         .await
                     });
                     let workbench = cx.entity().downgrade();
-                    cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
-                        match backup_task.await {
+                    cx.spawn(
+                        async move |_, cx: &mut gpui::AsyncApp| match backup_task.await {
                             Err(error) => {
                                 tracing::warn!(
                                     target: "vibex_desktop",
@@ -112134,8 +112133,8 @@ impl FoundationSettings {
                                     "Created pre-nightly database backup"
                                 );
                             }
-                        }
-                    })
+                        },
+                    )
                     .detach();
                 }
                 runtime.app_update().set_channel(target_channel);
@@ -114852,8 +114851,7 @@ impl FoundationSettings {
             .iter()
             .find(|profile| profile.id == profile_id)
             .is_some_and(|profile| {
-                let managed =
-                    format!("{}/home", profile.remote_install_root.trim_end_matches('/'));
+                let managed = format!("{}/home", profile.remote_install_root.trim_end_matches('/'));
                 !crate::ssh_connection::supervisor::homes_equal(
                     &profile.runtime_home_path(),
                     &managed,
@@ -117385,12 +117383,7 @@ impl FoundationSettings {
             .items_center()
             .gap_2()
             .child(div().size(px(6.0)).rounded_full().bg(status_color))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(foreground)
-                    .child(status_label),
-            );
+            .child(div().text_xs().text_color(foreground).child(status_label));
         let version = div()
             .text_xs()
             .text_color(muted)
@@ -122769,7 +122762,10 @@ impl FoundationSettings {
                     div()
                         .text_xs()
                         .font_medium()
-                        .text_color(theme::semantic_color("muted-foreground", cx.theme().is_dark()))
+                        .text_color(theme::semantic_color(
+                            "muted-foreground",
+                            cx.theme().is_dark(),
+                        ))
                         .child(if running_nightly { "Nightly" } else { "Stable" }),
                     stacked,
                     cx,
@@ -122812,7 +122808,11 @@ impl FoundationSettings {
                 software_update_rows.push(setting_row(
                     locale::text("Update channel", "更新通道", "更新通道"),
                     channel_description,
-                    h_flex().items_center().gap_1p5().child(stable_btn).child(nightly_btn),
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(stable_btn)
+                        .child(nightly_btn),
                     stacked,
                     cx,
                 ));
