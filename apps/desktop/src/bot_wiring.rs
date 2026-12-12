@@ -1210,29 +1210,19 @@ impl VibexWorkbench {
             .unwrap_or_else(|| bot_text("This computer", "本机", "本機").to_string())
     }
 
-    /// Renders the borderless solid-fill segmented mode switch at the top of the
-    /// desktop left sidebar (`Projects | Bots`) with a subtle, low-glare unread
-    /// indicator pill.
-    pub(super) fn render_sidebar_mode_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
-        let projects_label = text("Projects", "项目", "專案");
-        let bots_label = bot_text("Bots", "Bots", "Bots");
-        let bot_mode = self.bot_shell.bot_mode;
-        let total_unread = self.bot_shell.total_unread_count();
-        let theme = cx.theme();
-        let is_dark = theme.is_dark();
-        let track_bg = crate::theme::tab_strip_plate(theme);
-        let active_bg = theme.background;
-        let hover_bg = crate::theme::hover_wash(is_dark);
-        let active_fg = theme.foreground;
-        let inactive_fg = theme.muted_foreground;
-
-        let unread_badge = (total_unread > 0).then(|| {
-            let count_label = if total_unread > 99 {
+    fn render_mode_tab_unread_badge(
+        count: usize,
+        is_active: bool,
+        theme: &gpui_component::Theme,
+    ) -> Option<gpui::Div> {
+        (count > 0).then(|| {
+            let is_dark = theme.is_dark();
+            let count_label = if count > 99 {
                 "99+".to_string()
             } else {
-                total_unread.to_string()
+                count.to_string()
             };
-            let pill_bg = theme.success.opacity(if bot_mode {
+            let pill_bg = theme.success.opacity(if is_active {
                 if is_dark { 0.14 } else { 0.12 }
             } else if is_dark {
                 0.18
@@ -1241,6 +1231,7 @@ impl VibexWorkbench {
             });
             div()
                 .flex()
+                .flex_shrink_0()
                 .items_center()
                 .justify_center()
                 .min_w(px(16.0))
@@ -1253,11 +1244,34 @@ impl VibexWorkbench {
                 .line_height(crate::typography::ui_rems(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .child(count_label)
-        });
+        })
+    }
+
+    /// Renders the borderless solid-fill segmented mode switch at the top of the
+    /// desktop left sidebar (`Projects | Bots`) with a subtle, low-glare unread
+    /// indicator pill on whichever side has unseen messages.
+    pub(super) fn render_sidebar_mode_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+        let projects_label = text("Projects", "项目", "專案");
+        let bots_label = bot_text("Bots", "Bots", "Bots");
+        let bot_mode = self.bot_shell.bot_mode;
+        let projects_unread = self.projects_unread_count();
+        let bots_unread = self.bot_shell.total_unread_count();
+        let theme = cx.theme();
+        let is_dark = theme.is_dark();
+        let track_bg = crate::theme::tab_strip_plate(theme);
+        let active_bg = theme.background;
+        let hover_bg = crate::theme::hover_wash(is_dark);
+        let active_fg = theme.foreground;
+        let inactive_fg = theme.muted_foreground;
+
+        let projects_unread_badge =
+            Self::render_mode_tab_unread_badge(projects_unread, !bot_mode, theme);
+        let bots_unread_badge = Self::render_mode_tab_unread_badge(bots_unread, bot_mode, theme);
 
         let mut projects_tab = h_flex()
             .id("sidebar-mode-tab-projects")
             .flex_1()
+            .min_w_0()
             .h_full()
             .px(px(8.0))
             .rounded(px(6.5))
@@ -1281,6 +1295,9 @@ impl VibexWorkbench {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.exit_bot_mode(cx);
             }));
+        if let Some(badge) = projects_unread_badge {
+            projects_tab = projects_tab.child(badge);
+        }
         if !bot_mode {
             projects_tab = projects_tab.bg(active_bg).shadow_2xs();
         } else {
@@ -1290,6 +1307,7 @@ impl VibexWorkbench {
         let mut bots_tab = h_flex()
             .id("sidebar-mode-tab-bots")
             .flex_1()
+            .min_w_0()
             .h_full()
             .px(px(8.0))
             .rounded(px(6.5))
@@ -1313,7 +1331,7 @@ impl VibexWorkbench {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.enter_bot_mode(cx);
             }));
-        if let Some(badge) = unread_badge {
+        if let Some(badge) = bots_unread_badge {
             bots_tab = bots_tab.child(badge);
         }
         if bot_mode {
@@ -1396,6 +1414,12 @@ impl VibexWorkbench {
             .is_some_and(|sid| self.is_bot_session(sid));
         if active_is_bot {
             self.restore_non_bot_session_for_projects(cx);
+        } else if self.ui_state.workbench.active_tab == "agent"
+            && !self.new_session_open
+            && let Some(session_id) = self.selected_session_id.clone()
+            && self.mark_project_session_read(&session_id)
+        {
+            self.publish_sidebar_invalidation();
         }
         cx.notify();
     }

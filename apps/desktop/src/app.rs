@@ -9525,11 +9525,12 @@ fn agent_text_append_batch(events: &[TimelineLiveEvent]) -> bool {
 
 fn update_unread_agent_completions(
     unread_session_ids: &mut BTreeSet<String>,
+    unread_message_counts: &mut BTreeMap<String, usize>,
     completion_watermarks: &mut BTreeMap<String, i64>,
     selected_session_id: Option<&VibexSessionId>,
     events: &[TimelineLiveEvent],
 ) -> bool {
-    let previous_len = unread_session_ids.len();
+    let mut changed = false;
     for event in events {
         if !timeline_live_event_is_well_formed(event) {
             continue;
@@ -9547,7 +9548,7 @@ fn update_unread_agent_completions(
         // away. That replay is not a second completion: a final answer this
         // session has already accounted for — watched end, or already badged —
         // leaves the mark alone. Only an answer past the watermark can raise
-        // the dot.
+        // the dot or increment the unread count.
         if completion_watermarks
             .get(&session_id)
             .is_some_and(|watermark| event.sequence <= *watermark)
@@ -9558,16 +9559,22 @@ fn update_unread_agent_completions(
         if selected_session_id == Some(&event.session_id) {
             continue;
         }
-        unread_session_ids.insert(session_id);
+        unread_session_ids.insert(session_id.clone());
+        let entry = unread_message_counts.entry(session_id).or_insert(0);
+        *entry = entry.saturating_add(1);
+        changed = true;
     }
-    unread_session_ids.len() != previous_len
+    changed
 }
 
 fn mark_agent_session_read(
     unread_session_ids: &mut BTreeSet<String>,
+    unread_message_counts: &mut BTreeMap<String, usize>,
     session_id: &VibexSessionId,
 ) -> bool {
-    unread_session_ids.remove(session_id.as_str())
+    let removed_id = unread_session_ids.remove(session_id.as_str());
+    let removed_count = unread_message_counts.remove(session_id.as_str()).is_some();
+    removed_id || removed_count
 }
 
 /// Whether a session's row should still ask the reader for an answer.
@@ -14746,6 +14753,11 @@ pub struct VibexWorkbench {
     /// the entry.
     turn_stall_watches: BTreeMap<String, TurnStallWatch>,
     unread_agent_completion_session_ids: BTreeSet<String>,
+    /// Unread new-message count per non-Bot project session, driving the
+    /// `Projects` sidebar mode tab badge symmetrically with `BotShellState`'s
+    /// `Bots` tab unread badge. Kept in lockstep with
+    /// [`Self::unread_agent_completion_session_ids`].
+    unread_agent_message_counts: BTreeMap<String, usize>,
     /// The highest final-answer sequence already accounted for per session.
     ///
     /// The live event stream and the polling fallback both deliver the same
@@ -16707,6 +16719,7 @@ impl VibexWorkbench {
             session_turn_generations: BTreeMap::new(),
             turn_stall_watches: BTreeMap::new(),
             unread_agent_completion_session_ids: BTreeSet::new(),
+            unread_agent_message_counts: BTreeMap::new(),
             unread_completion_watermarks: BTreeMap::new(),
             pending_user_request_ids: BTreeMap::new(),
             notification_suppressed_session_ids: BTreeSet::new(),
@@ -19876,9 +19889,13 @@ impl VibexWorkbench {
                                 if *unread {
                                     self.unread_agent_completion_session_ids
                                         .insert(session_id.clone());
+                                    self.unread_agent_message_counts
+                                        .entry(session_id.clone())
+                                        .or_insert(1);
                                 } else {
                                     self.unread_agent_completion_session_ids
                                         .remove(session_id);
+                                    self.unread_agent_message_counts.remove(session_id);
                                 }
                             }
                         }
@@ -26488,6 +26505,7 @@ impl VibexWorkbench {
         self.archive_undo_notice = None;
         self.session_turn_generations.clear();
         self.unread_agent_completion_session_ids.clear();
+        self.unread_agent_message_counts.clear();
         self.unread_completion_watermarks.clear();
         self.pending_user_request_ids.clear();
         self.notified_timeline_sequences.clear();
@@ -39615,7 +39633,7 @@ impl VibexWorkbench {
         self.new_session_open = false;
         self.new_session_error = None;
         self.sync_agent_streaming_surface_visibility();
-        if mark_agent_session_read(&mut self.unread_agent_completion_session_ids, &session_id) {
+        if self.mark_project_session_read(&session_id) {
             self.publish_sidebar_invalidation();
         }
         let runtime = self.local_authority();
@@ -41057,10 +41075,12 @@ impl VibexWorkbench {
             .filter(|event| !self.is_bot_session(&event.session_id))
             .cloned()
             .collect();
+        let active_project_session_id = self.actively_viewed_project_session_id().cloned();
         let project_unread_changed = update_unread_agent_completions(
             &mut self.unread_agent_completion_session_ids,
+            &mut self.unread_agent_message_counts,
             &mut self.unread_completion_watermarks,
-            self.selected_session_id.as_ref(),
+            active_project_session_id.as_ref(),
             &project_events,
         );
         let bot_unread_changed = self.update_unread_bot_replies(&events);
@@ -41635,8 +41655,10 @@ impl VibexWorkbench {
                 // `upsert_session_snapshot` invalidates the cached projection
                 // itself, and the branch below handles the unknown row, so the
                 // mark only has to be raised.
-                if !hidden {
-                    self.mark_terminal_completions_unread(std::slice::from_ref(&session));
+                let terminal_unread_changed = !hidden
+                    && self.mark_terminal_completions_unread(std::slice::from_ref(&session));
+                if terminal_unread_changed {
+                    self.publish_sidebar_invalidation();
                 }
                 if changed {
                     if unknown {
@@ -41685,8 +41707,8 @@ impl VibexWorkbench {
                 session_update_should_repaint(
                     &self.ui_state.workbench.active_tab,
                     self.new_session_open,
-                    changed || control_cleared,
-                    sidebar_changed || control_cleared,
+                    changed || control_cleared || terminal_unread_changed,
+                    sidebar_changed || control_cleared || terminal_unread_changed,
                 )
             }
             DesktopEvent::SessionsRemoved(session_ids) => {
@@ -57827,6 +57849,8 @@ impl VibexWorkbench {
             .retain(|session_id, _| !session_ids.contains(session_id));
         self.unread_agent_completion_session_ids
             .retain(|session_id| !session_ids.contains(session_id));
+        self.unread_agent_message_counts
+            .retain(|session_id, _| !session_ids.contains(session_id));
         self.unread_completion_watermarks
             .retain(|session_id, _| !session_ids.contains(session_id));
         self.pending_user_request_ids
@@ -72045,6 +72069,51 @@ impl VibexWorkbench {
         }
     }
 
+    /// The project session currently visible in the main conversation viewport.
+    ///
+    /// Returns `None` while the workbench is in Bots mode, showing a secondary
+    /// tab (`management` / `usage`), or composing a new session, so project
+    /// replies arriving while the reader is elsewhere still increment the
+    /// `Projects` tab unread badge.
+    pub(super) fn actively_viewed_project_session_id(&self) -> Option<&VibexSessionId> {
+        if self.bot_shell.bot_mode
+            || self.ui_state.workbench.active_tab != "agent"
+            || self.new_session_open
+        {
+            return None;
+        }
+        let session_id = self.selected_session_id.as_ref()?;
+        (!self.is_bot_session(session_id)).then_some(session_id)
+    }
+
+    pub(super) fn mark_project_session_read(&mut self, session_id: &VibexSessionId) -> bool {
+        mark_agent_session_read(
+            &mut self.unread_agent_completion_session_ids,
+            &mut self.unread_agent_message_counts,
+            session_id,
+        )
+    }
+
+    /// Total unseen final replies across non-Bot project sessions, backing the
+    /// `Projects` sidebar mode tab unread pill.
+    pub(super) fn projects_unread_count(&self) -> usize {
+        self.unread_agent_completion_session_ids
+            .iter()
+            .filter(|session_id| {
+                VibexSessionId::parse(session_id.as_str())
+                    .ok()
+                    .is_none_or(|id| !self.is_bot_session(&id))
+            })
+            .map(|session_id| {
+                self.unread_agent_message_counts
+                    .get(session_id)
+                    .copied()
+                    .unwrap_or(1)
+                    .max(1)
+            })
+            .sum()
+    }
+
     /// Raises the unread mark for terminal turns that ended unseen.
     ///
     /// An ACP session's completion is a timeline item, which the live stream
@@ -72060,7 +72129,7 @@ impl VibexWorkbench {
     /// [`Self::unread_agent_completion_session_ids`]; the sidebar projection is
     /// invalidated by the snapshot upsert and by the unknown-row branch.
     fn mark_terminal_completions_unread(&mut self, sessions: &[AgentSession]) -> bool {
-        let selected = self.selected_session_id.clone();
+        let selected = self.actively_viewed_project_session_id().cloned();
         let mut changed = false;
         for session in sessions {
             if self.is_bot_session_record(session) {
@@ -72094,7 +72163,14 @@ impl VibexWorkbench {
             if selected.as_ref() == Some(&session.id) {
                 continue;
             }
-            changed |= self.unread_agent_completion_session_ids.insert(session_id);
+            self.unread_agent_completion_session_ids
+                .insert(session_id.clone());
+            let entry = self
+                .unread_agent_message_counts
+                .entry(session_id)
+                .or_insert(0);
+            *entry = entry.saturating_add(1);
+            changed = true;
         }
         changed
     }
@@ -129972,33 +130048,60 @@ mod tests {
             item: streaming_item,
         };
         let mut unread = BTreeSet::new();
+        let mut unread_counts = BTreeMap::new();
         let mut watermarks = BTreeMap::new();
 
         assert!(!update_unread_agent_completions(
             &mut unread,
+            &mut unread_counts,
             &mut watermarks,
             Some(&selected_session_id),
             &[streaming_event]
         ));
         assert!(update_unread_agent_completions(
             &mut unread,
+            &mut unread_counts,
             &mut watermarks,
             Some(&selected_session_id),
             std::slice::from_ref(&final_event)
         ));
         assert!(unread.contains(background_session_id.as_str()));
+        assert_eq!(unread_counts.get(background_session_id.as_str()), Some(&1));
         assert!(!update_unread_agent_completions(
             &mut unread,
+            &mut unread_counts,
             &mut watermarks,
             Some(&selected_session_id),
             std::slice::from_ref(&final_event)
         ));
-        assert!(mark_agent_session_read(&mut unread, &background_session_id));
+        assert_eq!(unread_counts.get(background_session_id.as_str()), Some(&1));
+
+        let second_final_item = indexed_timeline_item(&background_session_id, 5, "follow-up");
+        assert!(update_unread_agent_completions(
+            &mut unread,
+            &mut unread_counts,
+            &mut watermarks,
+            Some(&selected_session_id),
+            &[TimelineLiveEvent {
+                session_id: background_session_id.clone(),
+                sequence: second_final_item.sequence,
+                item: second_final_item,
+            }]
+        ));
+        assert_eq!(unread_counts.get(background_session_id.as_str()), Some(&2));
+
+        assert!(mark_agent_session_read(
+            &mut unread,
+            &mut unread_counts,
+            &background_session_id
+        ));
         assert!(unread.is_empty());
+        assert!(unread_counts.is_empty());
 
         let selected_item = indexed_timeline_item(&selected_session_id, 1, "visible");
         assert!(!update_unread_agent_completions(
             &mut unread,
+            &mut unread_counts,
             &mut watermarks,
             Some(&selected_session_id),
             &[TimelineLiveEvent {
@@ -130008,6 +130111,24 @@ mod tests {
             }]
         ));
         assert!(unread.is_empty());
+        assert!(unread_counts.is_empty());
+
+        // When no project session is actively viewed (e.g. while in Bots mode),
+        // even a previously selected project session accumulates unread replies.
+        let away_item = indexed_timeline_item(&selected_session_id, 2, "reply while in bots");
+        assert!(update_unread_agent_completions(
+            &mut unread,
+            &mut unread_counts,
+            &mut watermarks,
+            None,
+            &[TimelineLiveEvent {
+                session_id: selected_session_id.clone(),
+                sequence: away_item.sequence,
+                item: away_item,
+            }]
+        ));
+        assert!(unread.contains(selected_session_id.as_str()));
+        assert_eq!(unread_counts.get(selected_session_id.as_str()), Some(&1));
     }
 
     /// A completion the reader watched end in the selected session is not news
@@ -130029,31 +130150,37 @@ mod tests {
             item: final_item,
         };
         let mut unread = BTreeSet::new();
+        let mut unread_counts = BTreeMap::new();
         let mut watermarks = BTreeMap::new();
 
         // The final answer lands while its session is the selected one, so it
         // is read by the fact of being on screen.
         assert!(!update_unread_agent_completions(
             &mut unread,
+            &mut unread_counts,
             &mut watermarks,
             Some(&watched_session_id),
             std::slice::from_ref(&final_event)
         ));
         assert!(unread.is_empty());
+        assert!(unread_counts.is_empty());
 
         // The reader switches away, and the poll replays the same item: no dot.
         assert!(!update_unread_agent_completions(
             &mut unread,
+            &mut unread_counts,
             &mut watermarks,
             Some(&other_session_id),
             std::slice::from_ref(&final_event)
         ));
         assert!(unread.is_empty());
+        assert!(unread_counts.is_empty());
 
         // A genuinely later turn in that session is news, so it badges.
         let later_item = indexed_timeline_item(&watched_session_id, 9, "second answer");
         assert!(update_unread_agent_completions(
             &mut unread,
+            &mut unread_counts,
             &mut watermarks,
             Some(&other_session_id),
             &[TimelineLiveEvent {
@@ -130063,6 +130190,7 @@ mod tests {
             }]
         ));
         assert!(unread.contains(watched_session_id.as_str()));
+        assert_eq!(unread_counts.get(watched_session_id.as_str()), Some(&1));
     }
 
     #[test]
