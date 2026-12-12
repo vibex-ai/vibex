@@ -39,8 +39,40 @@ use crate::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkspaceChoice {
     pub id: String,
+    pub project_id: String,
     pub name: String,
     pub detail: String,
+}
+
+/// Where a new session is filed in the sidebar: under a folder or inside a
+/// session group. `None` files it at the project root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NewSessionFilingTarget {
+    Folder(String),
+    Group(String),
+}
+
+impl NewSessionFilingTarget {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Folder(id) | Self::Group(id) => id,
+        }
+    }
+
+    pub fn is_group(&self) -> bool {
+        matches!(self, Self::Group(_))
+    }
+}
+
+/// One folder or session group a project offers on the new-session page, in
+/// sidebar tree order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewSessionFilingChoice {
+    pub target: NewSessionFilingTarget,
+    pub label: String,
+    pub depth: usize,
+    pub project_id: String,
+    pub workspace_id: Option<String>,
 }
 
 /// What the page may do, and the state it shows.
@@ -49,6 +81,11 @@ pub struct NewSessionHost {
     pub workspaces: Signal<Vec<WorkspaceChoice>>,
     /// The chosen workspace's id.
     pub workspace: Signal<Option<String>>,
+    /// Folders and session groups offered across projects, in sidebar order.
+    /// Filtered to the chosen workspace and location on the page itself.
+    pub filing_choices: Signal<Vec<NewSessionFilingChoice>>,
+    /// Where the new session will be filed (`None` means the project root).
+    pub filing_target: Signal<Option<NewSessionFilingTarget>>,
     /// The Session settings picker shared with open sessions.
     pub runtime: RuntimePickerHost,
     pub busy: Signal<bool>,
@@ -87,6 +124,7 @@ enum Location {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Picker {
     Location,
+    Filing,
     Attachment,
 }
 
@@ -101,6 +139,8 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
     let busy = host.busy;
     let workspace = host.workspace;
     let workspaces = host.workspaces;
+    let filing_choices = host.filing_choices;
+    let filing_target = host.filing_target;
     let runtime = host.runtime.clone();
     let runtime_summary = runtime.summary;
     let runtime_busy = runtime.busy;
@@ -143,6 +183,79 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
                 .unwrap_or_else(|| copy::text("Choose project", "选择项目", "選擇專案").to_owned()),
         })
     };
+    let eligible_filing_choices = computed(move || {
+        let loc = location.get();
+        if loc == Location::Temporary {
+            return Vec::new();
+        }
+        let selected_workspace = workspaces.with(|choices| {
+            workspace.with(|selected| {
+                choices
+                    .iter()
+                    .find(|choice| selected.as_ref() == Some(&choice.id))
+                    .cloned()
+            })
+        });
+        let Some(selected) = selected_workspace else {
+            return Vec::new();
+        };
+        filing_choices.with(|choices| {
+            choices
+                .iter()
+                .filter(|choice| {
+                    choice.project_id == selected.project_id
+                        && match loc {
+                            Location::Workspace => choice
+                                .workspace_id
+                                .as_deref()
+                                .is_none_or(|ws| ws == selected.id),
+                            Location::Worktree => {
+                                !choice.target.is_group() && choice.workspace_id.is_none()
+                            }
+                            Location::Temporary => false,
+                        }
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+    let active_filing_target = computed(move || {
+        let target = filing_target.get()?;
+        eligible_filing_choices.with(|choices| {
+            choices
+                .iter()
+                .any(|choice| choice.target == target)
+                .then_some(target)
+        })
+    });
+    let filing_icon = move || {
+        if active_filing_target.with(|target| {
+            target
+                .as_ref()
+                .is_some_and(NewSessionFilingTarget::is_group)
+        }) {
+            icon!("layers")
+        } else {
+            icon!("folder")
+        }
+    };
+    let filing_label = move || {
+        SharedString::from(
+            active_filing_target
+                .get()
+                .and_then(|target| {
+                    eligible_filing_choices.with(|choices| {
+                        choices
+                            .iter()
+                            .find(|choice| choice.target == target)
+                            .map(|choice| choice.label.clone())
+                    })
+                })
+                .unwrap_or_else(|| {
+                    copy::text("Project root", "项目根目录", "專案根目錄").to_owned()
+                }),
+        )
+    };
     let prompt = host.prompt;
     let branch = host.worktree_branch;
     let attachments = host.attachments;
@@ -170,6 +283,35 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
         }
     };
     let on_remove_attachment = host.on_remove_attachment.clone();
+    let location_pill = selector_pill(
+        copy::text("Choose workspace", "选择工作区", "選擇工作區"),
+        None,
+        location_icon,
+        location_label,
+        move || {
+            dismiss_keyboard();
+            picker.set(Some(Picker::Location));
+        },
+    );
+    let filing_pill = when(
+        move || !eligible_filing_choices.with(Vec::is_empty),
+        move || {
+            selector_pill(
+                copy::text(
+                    "Folder or group this session is filed under",
+                    "会话所属文件夹或会话组",
+                    "會話所屬資料夾或會話組",
+                ),
+                Some("new-session-filing-trigger"),
+                filing_icon,
+                filing_label,
+                move || {
+                    dismiss_keyboard();
+                    picker.set(Some(Picker::Filing));
+                },
+            )
+        },
+    );
     view()
         .flex_1()
         .min_h(px(0.0))
@@ -183,12 +325,8 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
                 runtime_panel.set(RuntimePanel::Model);
                 on_open_runtime_hero();
             },
-            location_icon,
-            location_label,
-            move || {
-                dismiss_keyboard();
-                picker.set(Some(Picker::Location));
-            },
+            location_pill,
+            filing_pill,
         ))
         .child(session::composer_palettes(
             prompt,
@@ -435,6 +573,31 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
                             move |id| {
                                 workspace.set(Some(id.to_owned()));
                                 location.set(Location::Workspace);
+                                let still_valid =
+                                    filing_target.get_untracked().is_some_and(|target| {
+                                        workspaces.with_untracked(|choices| {
+                                            choices.iter().find(|choice| choice.id == id).is_some_and(
+                                                |selected| {
+                                                    filing_choices.with_untracked(|items| {
+                                                        items.iter().any(|item| {
+                                                            item.target == target
+                                                                && item.project_id
+                                                                    == selected.project_id
+                                                                && item
+                                                                    .workspace_id
+                                                                    .as_deref()
+                                                                    .is_none_or(|ws| {
+                                                                        ws == selected.id
+                                                                    })
+                                                        })
+                                                    })
+                                                },
+                                            )
+                                        })
+                                    });
+                                if !still_valid {
+                                    filing_target.set(None);
+                                }
                                 picker.set(None);
                             },
                         ))
@@ -453,6 +616,19 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
                                 ),
                                 move || {
                                     location.set(Location::Worktree);
+                                    let still_valid =
+                                        filing_target.get_untracked().is_some_and(|target| {
+                                            !target.is_group()
+                                                && filing_choices.with_untracked(|items| {
+                                                    items.iter().any(|item| {
+                                                        item.target == target
+                                                            && item.workspace_id.is_none()
+                                                    })
+                                                })
+                                        });
+                                    if !still_valid {
+                                        filing_target.set(None);
+                                    }
                                     picker.set(None);
                                 },
                             )
@@ -470,6 +646,7 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
                                 ),
                                 move || {
                                     location.set(Location::Temporary);
+                                    filing_target.set(None);
                                     picker.set(None);
                                 },
                             )
@@ -490,6 +667,64 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
                             copy::text("Title (optional)", "标题（可选）", "標題（選填）"),
                         )),
                 ),
+        ))
+        .child(choice_sheet(
+            picker,
+            Picker::Filing,
+            copy::text("Folder or group", "文件夹或会话组", "資料夾或會話組"),
+            chrome::sheet_card()
+                .child(
+                    surface::row(
+                        icon!("folder"),
+                        copy::text("Project root", "项目根目录", "專案根目錄"),
+                        move || {
+                            filing_target.set(None);
+                            picker.set(None);
+                        },
+                    )
+                    .border_b_1()
+                    .border_b_color(theme::hairline)
+                    .child(chosen_mark(move || {
+                        active_filing_target.with(Option::is_none)
+                    })),
+                )
+                .child(each(
+                    move || eligible_filing_choices.get(),
+                    |choice| {
+                        format!(
+                            "{}:{}:{}",
+                            if choice.target.is_group() { "g" } else { "f" },
+                            choice.target.id(),
+                            choice.depth
+                        )
+                    },
+                    move |choice, _| {
+                        let (target, depth) =
+                            choice.with_untracked(|item| (item.target.clone(), item.depth));
+                        let row_icon = if target.is_group() {
+                            icon!("layers")
+                        } else {
+                            icon!("folder")
+                        };
+                        let target_for_mark = target.clone();
+                        let target_for_select = target;
+                        surface::row(
+                            row_icon,
+                            move || SharedString::from(choice.with(|item| item.label.clone())),
+                            move || {
+                                filing_target.set(Some(target_for_select.clone()));
+                                picker.set(None);
+                            },
+                        )
+                        .pl(px(surface::ROW_INSET + (depth.min(6) as f32) * 14.0))
+                        .border_b_1()
+                        .border_b_color(theme::hairline)
+                        .child(chosen_mark(move || {
+                            active_filing_target
+                                .with(|selected| selected.as_ref() == Some(&target_for_mark))
+                        }))
+                    },
+                )),
         ))
         .child(session::runtime_sheet(runtime, runtime_panel))
         .child(choice_sheet(
@@ -527,16 +762,66 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
         ))
 }
 
+/// A compact pill trigger on the new-session hero answering where the session
+/// runs (workspace/worktree) or where it is filed (root/folder/group).
+fn selector_pill(
+    accessibility_label: &'static str,
+    test_id: Option<&'static str>,
+    icon: impl Fn() -> ImageSrc + 'static,
+    label: impl IntoReactive<SharedString>,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let mut trigger = button()
+        .accessibility_label(accessibility_label)
+        .on_press(on_press)
+        .h(px(34.0))
+        .max_w(relative(1.0))
+        .min_w(px(0.0))
+        .flex_shrink(1.0)
+        .pl(px(12.0))
+        .pr(px(10.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .rounded_full()
+        .bg(theme::background_card)
+        .active(|style| style.opacity(0.65));
+    if let Some(id) = test_id {
+        trigger = trigger.test_id(id);
+    }
+    trigger
+        .child(dynamic(move || {
+            svg(icon())
+                .size(px(14.0))
+                .flex_shrink_0()
+                .text_color(theme::text_secondary)
+        }))
+        .child(
+            text(label)
+                .min_w(px(0.0))
+                .flex_shrink(1.0)
+                .truncate()
+                .text_size(px(theme::font_caption()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::foreground),
+        )
+        .child(
+            svg(icon!("chevron-down"))
+                .size(px(11.0))
+                .flex_shrink_0()
+                .text_color(theme::text_muted),
+        )
+}
+
 /// Where the messages will be: the centered Vibex lockup, the slogan naming the
-/// chosen Agent (tapping its logo opens Session settings), and the workspace
-/// selector centered below.
+/// chosen Agent (tapping its logo opens Session settings), and the workspace and
+/// filing selectors centered below.
 fn canvas(
     runtime_summary: Signal<Option<RuntimeSummaryView>>,
     runtime_disabled: impl Fn() -> bool + 'static,
     on_open_runtime: impl Fn() + 'static,
-    location_icon: impl Fn() -> ImageSrc + 'static,
-    location_label: impl IntoReactive<SharedString>,
-    on_choose_location: impl Fn() + 'static,
+    location_pill: impl IntoElement,
+    filing_pill: impl IntoElement,
 ) -> impl IntoElement {
     view()
         .flex_1()
@@ -556,51 +841,13 @@ fn canvas(
             view()
                 .w_full()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_center()
+                .gap(px(theme::SPACING_SM))
                 .pt(px(theme::SPACING_SM))
-                .child(
-                    button()
-                        .accessibility_label(copy::text(
-                            "Choose workspace",
-                            "选择工作区",
-                            "選擇工作區",
-                        ))
-                        .on_press(on_choose_location)
-                        .h(px(34.0))
-                        .max_w(relative(1.0))
-                        .min_w(px(0.0))
-                        .flex_shrink(1.0)
-                        .pl(px(12.0))
-                        .pr(px(10.0))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .rounded_full()
-                        .bg(theme::background_card)
-                        .active(|style| style.opacity(0.65))
-                        .child(dynamic(move || {
-                            svg(location_icon())
-                                .size(px(14.0))
-                                .flex_shrink_0()
-                                .text_color(theme::text_secondary)
-                        }))
-                        .child(
-                            text(location_label)
-                                .min_w(px(0.0))
-                                .flex_shrink(1.0)
-                                .truncate()
-                                .text_size(px(theme::font_caption()))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::foreground),
-                        )
-                        .child(
-                            svg(icon!("chevron-down"))
-                                .size(px(11.0))
-                                .flex_shrink_0()
-                                .text_color(theme::text_muted),
-                        ),
-                ),
+                .child(location_pill)
+                .child(filing_pill),
         )
 }
 

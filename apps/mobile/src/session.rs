@@ -77,7 +77,10 @@ use vibex_mobile_ui::{
         BranchRow, CommitDetailPreview, CommitRow, GitChangeRow, GitDiffPreview, GitRemoteActivity,
         WorktreeConflictRow, WorktreeOperationRow, WorktreeRow,
     },
-    screens::new_session::{DirectoryEntry, ProjectBrowserHost, WorkspaceChoice},
+    screens::new_session::{
+        DirectoryEntry, NewSessionFilingChoice, NewSessionFilingTarget, ProjectBrowserHost,
+        WorkspaceChoice,
+    },
     screens::session::{
         ActivityDetail, ActivityGlyph, ActivityView, AttachmentItem, CommandEntry,
         ComposerHistoryEntry, ConversationState, EntryKind, GoalControl, GoalPhaseView, GoalView,
@@ -688,9 +691,11 @@ pub struct SessionService {
     new_title: Signal<String>,
     new_prompt: Signal<String>,
     new_attachments: Signal<Vec<AttachmentItem>>,
-    /// The folder a session created from its row menu is filed into once the
-    /// runtime answers. The folder row's menu promises that destination.
-    new_session_folder: Signal<Option<String>>,
+    /// Folders and session groups offered on the new-session page, in sidebar order.
+    new_filing_choices: Signal<Vec<NewSessionFilingChoice>>,
+    /// The folder or session group a newly created session is filed into once the
+    /// runtime answers (`None` files it at the project root).
+    new_session_filing: Signal<Option<NewSessionFilingTarget>>,
     /// The new-session page is working: a create, or the read of the choices
     /// it needs. The page's own controls read this.
     new_busy: Signal<bool>,
@@ -1085,7 +1090,8 @@ impl SessionService {
             new_title: signal(String::new()),
             new_prompt: signal(String::new()),
             new_attachments: signal(Vec::new()),
-            new_session_folder: signal(None),
+            new_filing_choices: signal(Vec::new()),
+            new_session_filing: signal(None),
             new_busy: signal(false),
             new_creating: Rc::new(Cell::new(false)),
             new_choices_busy: Rc::new(Cell::new(false)),
@@ -1622,6 +1628,8 @@ impl SessionService {
             new_session_open: self.new_session_open,
             new_workspaces: self.new_workspaces,
             new_workspace: self.new_workspace,
+            new_filing_choices: self.new_filing_choices,
+            new_filing_target: self.new_session_filing,
             new_runtime: RuntimePickerHost {
                 summary: self.new_runtime_summary,
                 options: self.new_runtime_option_views,
@@ -8553,7 +8561,9 @@ impl SessionService {
                 )
             })
             .collect::<BTreeMap<_, _>>();
+        let filing_choices = filing_choices_from_organization(&view.organization);
         self.sidebar_view.set(view);
+        self.new_filing_choices.set(filing_choices);
         self.pinned.set(snapshot.pinned_session_ids.clone());
         self.unread.set(snapshot.unread_session_ids.clone());
         let mut auto = snapshot
@@ -8784,11 +8794,19 @@ impl SessionService {
             on_new_session: {
                 let service = self.clone();
                 Rc::new(move |row| {
-                    let folder = (row.kind == SidebarRowKind::Folder).then(|| row.id.clone());
+                    let filing = match row.kind {
+                        SidebarRowKind::Folder => {
+                            Some(NewSessionFilingTarget::Folder(row.id.clone()))
+                        }
+                        SidebarRowKind::Group => {
+                            Some(NewSessionFilingTarget::Group(row.id.clone()))
+                        }
+                        _ => None,
+                    };
                     service.open_new_session_in(
                         row.workspace_id.clone(),
                         row.project_id.clone(),
-                        folder,
+                        filing,
                     )
                 })
             },
@@ -9543,7 +9561,7 @@ impl SessionService {
         &self,
         workspace: Option<String>,
         project: Option<String>,
-        folder: Option<String>,
+        filing: Option<NewSessionFilingTarget>,
     ) {
         // The page always opens. It used to be refused while the choices it
         // needs were still being read, so closing the page during that read
@@ -9558,7 +9576,7 @@ impl SessionService {
         // again only points it at the place that was asked for.
         let writing = self.new_session_open.get_untracked();
         self.new_session_open.set(true);
-        self.new_session_folder.set(folder);
+        self.new_session_filing.set(filing);
         self.new_error.set(None);
         self.clear_visible_palettes();
         if !writing {
@@ -9681,6 +9699,7 @@ impl SessionService {
             .iter()
             .map(|space| WorkspaceChoice {
                 id: space.workspace.id.as_str().to_owned(),
+                project_id: space.project.id.as_str().to_owned(),
                 name: space.project.name.clone(),
                 detail: space.workspace.root_path.clone(),
             })
@@ -10600,7 +10619,7 @@ impl SessionService {
             draft.command.is_some() || !draft.text.is_empty() || !draft.attachments.is_empty();
         self.new_runtime_open.set(false);
         self.new_session_open.set(false);
-        self.new_session_folder.set(None);
+        self.new_session_filing.set(None);
         self.new_prompt.set(String::new());
         self.new_attachments.set(Vec::new());
         self.new_title.set(String::new());
@@ -10654,7 +10673,7 @@ impl SessionService {
             attachments: self.new_attachments.get_untracked(),
             command,
             mentions,
-            folder: self.new_session_folder.get_untracked(),
+            filing: self.new_session_filing.get_untracked(),
         }
     }
 
@@ -10685,36 +10704,57 @@ impl SessionService {
         let has_prompt =
             draft.command.is_some() || !draft.text.is_empty() || !draft.attachments.is_empty();
         let already_active = self.active.get_untracked().as_deref() == Some(session.id.as_str());
-        if let Some(folder) = draft.folder.as_ref()
-            && self.sidebar_sections.with(|sections| {
-                sections.iter().any(|section| {
-                    section.kind == SidebarSectionKind::Folder
-                        && &section.id == folder
-                        && section
-                            .project_id
+        match draft.filing.as_ref() {
+            Some(NewSessionFilingTarget::Folder(folder)) => {
+                let valid = self.sidebar_view.with(|view| {
+                    view.organization.folder(folder).is_some_and(|item| {
+                        item.project_id
                             .as_deref()
-                            .is_none_or(|project| project == session.project_id.as_str())
-                        && section
-                            .workspace_id
-                            .as_deref()
-                            .is_none_or(|workspace| workspace == session.workspace_id.as_str())
-                })
-            })
-        {
-            self.sidebar_mutation(RemoteSidebarOrganizationMutation::MoveItems {
-                items: vec![vibex_core::RemoteSidebarItemRef {
-                    kind: RemoteSidebarItemKind::Session,
-                    id: session.id.as_str().to_owned(),
-                }],
-                anchor: Some(vibex_core::RemoteSidebarItemRef {
-                    kind: RemoteSidebarItemKind::Folder,
-                    id: folder.clone(),
-                }),
-                position: vibex_core::RemoteSidebarDropPosition::Into,
-                project_id: Some(session.project_id.as_str().to_owned()),
-            });
+                            .is_some_and(|project| project == session.project_id.as_str())
+                            && item
+                                .workspace_id
+                                .as_deref()
+                                .is_none_or(|workspace| workspace == session.workspace_id.as_str())
+                    })
+                });
+                if valid {
+                    self.set_sidebar_row_collapsed(SidebarRowKind::Folder, folder, false);
+                    self.sidebar_mutation(RemoteSidebarOrganizationMutation::MoveItems {
+                        items: vec![vibex_core::RemoteSidebarItemRef {
+                            kind: RemoteSidebarItemKind::Session,
+                            id: session.id.as_str().to_owned(),
+                        }],
+                        anchor: Some(vibex_core::RemoteSidebarItemRef {
+                            kind: RemoteSidebarItemKind::Folder,
+                            id: folder.clone(),
+                        }),
+                        position: vibex_core::RemoteSidebarDropPosition::Into,
+                        project_id: Some(session.project_id.as_str().to_owned()),
+                    });
+                }
+            }
+            Some(NewSessionFilingTarget::Group(group_id)) => {
+                let members = self.sidebar_view.with(|view| {
+                    view.organization
+                        .group(group_id)
+                        .filter(|group| {
+                            group.project_id == session.project_id.as_str()
+                                && group.workspace_id == session.workspace_id.as_str()
+                        })
+                        .map(|group| group.member_session_ids.clone())
+                });
+                if let Some(mut members) = members {
+                    let new_id = session.id.as_str().to_owned();
+                    if !members.contains(&new_id) {
+                        members.push(new_id);
+                    }
+                    self.set_sidebar_row_collapsed(SidebarRowKind::Group, group_id, false);
+                    self.set_group_members(group_id, &members);
+                }
+            }
+            None => {}
         }
-        self.new_session_folder.set(None);
+        self.new_session_filing.set(None);
         self.new_armed_command.borrow_mut().take();
         self.new_armed_mentions.borrow_mut().clear();
 
@@ -10990,7 +11030,8 @@ impl SessionService {
         self.new_creating.set(true);
         self.refresh_new_busy();
         self.new_error.set(None);
-        let draft = self.new_session_draft();
+        let mut draft = self.new_session_draft();
+        draft.filing = None;
         let raw_new_prompt = self.new_prompt.get_untracked();
         let raw_new_attachments = self.new_attachments.get_untracked();
         let service = self.clone();
@@ -14970,7 +15011,66 @@ struct NewSessionDraft {
     attachments: Vec<AttachmentItem>,
     command: Option<AgentCommandEntry>,
     mentions: Vec<VibexUseMention>,
-    folder: Option<String>,
+    filing: Option<NewSessionFilingTarget>,
+}
+
+/// Builds the ordered list of project folders and session groups the
+/// new-session page offers, matching desktop's `new_session_folder_choices`:
+/// per project, folders in sidebar tree order (with nesting depth), followed by
+/// session groups in sidebar order (indented under any parent folder).
+fn filing_choices_from_organization(
+    organization: &vibex_desktop_model::SidebarOrganizationState,
+) -> Vec<NewSessionFilingChoice> {
+    let mut project_ids = std::collections::BTreeSet::new();
+    for folder in organization.folders.values() {
+        if let Some(project_id) = folder.project_id.as_ref() {
+            project_ids.insert(project_id.clone());
+        }
+    }
+    for group in organization.groups.values() {
+        project_ids.insert(group.project_id.clone());
+    }
+    let mut choices = Vec::new();
+    for project_id in project_ids {
+        let folders = organization.folders_for_project(&project_id);
+        let mut depths = BTreeMap::new();
+        for (folder_id, _) in &folders {
+            let parent = organization.parent_of(
+                &vibex_desktop_model::SidebarOrganizationItem::Folder(folder_id.clone()),
+            );
+            let depth = parent
+                .as_ref()
+                .and_then(|parent| depths.get(parent).copied())
+                .map_or(0, |depth| depth + 1);
+            depths.insert(folder_id.clone(), depth);
+        }
+        for (folder_id, folder) in folders {
+            choices.push(NewSessionFilingChoice {
+                depth: depths.get(&folder_id).copied().unwrap_or(0),
+                target: NewSessionFilingTarget::Folder(folder_id),
+                label: folder.name.clone(),
+                project_id: project_id.clone(),
+                workspace_id: folder.workspace_id.clone(),
+            });
+        }
+        let groups = organization.groups_for_project(&project_id);
+        for (group_id, group) in groups {
+            let depth = organization
+                .parent_of(&vibex_desktop_model::SidebarOrganizationItem::Group(
+                    group_id.clone(),
+                ))
+                .and_then(|parent| depths.get(&parent).copied())
+                .map_or(0, |depth| depth + 1);
+            choices.push(NewSessionFilingChoice {
+                depth,
+                target: NewSessionFilingTarget::Group(group_id),
+                label: group.name.clone(),
+                project_id: project_id.clone(),
+                workspace_id: Some(group.workspace_id.clone()),
+            });
+        }
+    }
+    choices
 }
 
 /// Stable `virtual_list` render keys adopted from a `PendingTurn` when the
@@ -17607,7 +17707,7 @@ mod optimistic_send_tests {
             attachments: Vec::new(),
             command: None,
             mentions: Vec::new(),
-            folder: None,
+            filing: None,
         };
 
         let token = service.begin_pending_turn(&session_id, &workspace, &draft, &selection);
@@ -17836,7 +17936,7 @@ mod optimistic_send_tests {
             attachments: Vec::new(),
             command: None,
             mentions: Vec::new(),
-            folder: None,
+            filing: None,
         };
 
         assert!(
@@ -23445,5 +23545,100 @@ mod background_send_reconciliation_tests {
         >()))
         .unwrap();
         app.wait_for("unknown-temp-create-ok").unwrap();
+    }
+
+    #[test]
+    fn filing_choices_from_organization_preserves_tree_order_and_depths() {
+        use crate::session::{
+            NewSessionFilingChoice, NewSessionFilingTarget, filing_choices_from_organization,
+        };
+
+        let mut org = vibex_desktop_model::SidebarOrganizationState::default();
+        // Root-level folder (no project) must be excluded.
+        assert!(org.create_folder("root-only", "RootOnly", None, None));
+        assert!(org.create_folder("f-parent", "Parent", Some("p1".to_owned()), None));
+        assert!(org.create_folder(
+            "f-child",
+            "Child",
+            Some("p1".to_owned()),
+            Some("f-parent".to_owned()),
+        ));
+        assert!(org.create_folder_with_workspace(
+            "f-ws",
+            "WorktreeFolder",
+            Some("p1".to_owned()),
+            Some("w1".to_owned()),
+            None,
+        ));
+        org.groups.insert(
+            "g-root".to_owned(),
+            vibex_desktop_model::SessionGroupUiState::new(
+                "TopGroup",
+                "p1",
+                "w1",
+                vec!["s1".to_owned()],
+            ),
+        );
+        org.groups.insert(
+            "g-nested".to_owned(),
+            vibex_desktop_model::SessionGroupUiState::new(
+                "NestedGroup",
+                "p1",
+                "w1",
+                vec!["s2".to_owned()],
+            ),
+        );
+        org.placements
+            .push(vibex_desktop_model::SidebarOrganizationPlacement {
+                item: vibex_desktop_model::SidebarOrganizationItem::Group("g-root".to_owned()),
+                parent_folder_id: None,
+            });
+        org.placements
+            .push(vibex_desktop_model::SidebarOrganizationPlacement {
+                item: vibex_desktop_model::SidebarOrganizationItem::Group("g-nested".to_owned()),
+                parent_folder_id: Some("f-parent".to_owned()),
+            });
+
+        let choices = filing_choices_from_organization(&org);
+        assert_eq!(
+            choices,
+            vec![
+                NewSessionFilingChoice {
+                    target: NewSessionFilingTarget::Folder("f-ws".to_owned()),
+                    label: "WorktreeFolder".to_owned(),
+                    depth: 0,
+                    project_id: "p1".to_owned(),
+                    workspace_id: Some("w1".to_owned()),
+                },
+                NewSessionFilingChoice {
+                    target: NewSessionFilingTarget::Folder("f-parent".to_owned()),
+                    label: "Parent".to_owned(),
+                    depth: 0,
+                    project_id: "p1".to_owned(),
+                    workspace_id: None,
+                },
+                NewSessionFilingChoice {
+                    target: NewSessionFilingTarget::Folder("f-child".to_owned()),
+                    label: "Child".to_owned(),
+                    depth: 1,
+                    project_id: "p1".to_owned(),
+                    workspace_id: None,
+                },
+                NewSessionFilingChoice {
+                    target: NewSessionFilingTarget::Group("g-root".to_owned()),
+                    label: "TopGroup".to_owned(),
+                    depth: 0,
+                    project_id: "p1".to_owned(),
+                    workspace_id: Some("w1".to_owned()),
+                },
+                NewSessionFilingChoice {
+                    target: NewSessionFilingTarget::Group("g-nested".to_owned()),
+                    label: "NestedGroup".to_owned(),
+                    depth: 1,
+                    project_id: "p1".to_owned(),
+                    workspace_id: Some("w1".to_owned()),
+                },
+            ]
+        );
     }
 }

@@ -16,7 +16,10 @@ use vibex_mobile_ui::screens::git::{
     BranchRow, CommitDetailPreview, CommitRow, GitChangeRow, GitDiffPreview, GitRemoteActivity,
     WorktreeConflictRow, WorktreeOperationRow, WorktreeRow,
 };
-use vibex_mobile_ui::screens::new_session::{DirectoryEntry, ProjectBrowserHost, WorkspaceChoice};
+use vibex_mobile_ui::screens::new_session::{
+    DirectoryEntry, NewSessionFilingChoice, NewSessionFilingTarget, ProjectBrowserHost,
+    WorkspaceChoice,
+};
 use vibex_mobile_ui::screens::session::{
     self, ActivityDetail, ActivityGlyph, ActivityView, AttachmentItem, CommandEntry,
     ComposerHistoryEntry, ConversationState, EntryKind, GoalPhaseView, GoalView, PendingPermission,
@@ -1181,10 +1184,13 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
     let new_session_open = signal(false);
     let new_workspaces = signal(vec![WorkspaceChoice {
         id: "w1".to_owned(),
+        project_id: "p1".to_owned(),
         name: "Vibex".to_owned(),
         detail: "/code/vibex".to_owned(),
     }]);
     let new_workspace = signal(Some("w1".to_owned()));
+    let new_filing_choices = signal(Vec::<NewSessionFilingChoice>::new());
+    let new_filing_target = signal(None::<NewSessionFilingTarget>);
     let new_runtime_open = signal(false);
     let new_runtime_summary = signal(Some(RuntimeSummaryView {
         agent_id: "claude".to_owned(),
@@ -1725,6 +1731,8 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
         new_session_open,
         new_workspaces,
         new_workspace,
+        new_filing_choices,
+        new_filing_target,
         new_runtime,
         new_busy,
         new_error,
@@ -5027,6 +5035,96 @@ fn predicted_input_bar_dismiss_hides_suggestion() {
     app.press("id:composer-predicted-input-dismiss").unwrap();
     app.wait_for_gone(
         "id:composer-predicted-input",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+}
+
+#[component]
+fn NewSessionFilingShell() -> impl IntoElement {
+    let host = host_with(None, None);
+    host.new_workspaces.set(vec![
+        WorkspaceChoice {
+            id: "w1".to_owned(),
+            project_id: "p1".to_owned(),
+            name: "Vibex".to_owned(),
+            detail: "/code/vibex".to_owned(),
+        },
+        WorkspaceChoice {
+            id: "w2".to_owned(),
+            project_id: "p2".to_owned(),
+            name: "EmptyProj".to_owned(),
+            detail: "/code/empty".to_owned(),
+        },
+    ]);
+    host.new_workspace.set(Some("w1".to_owned()));
+    host.new_filing_choices.set(vec![
+        NewSessionFilingChoice {
+            target: NewSessionFilingTarget::Folder("folder-work".to_owned()),
+            label: "Work".to_owned(),
+            depth: 0,
+            project_id: "p1".to_owned(),
+            workspace_id: None,
+        },
+        NewSessionFilingChoice {
+            target: NewSessionFilingTarget::Folder("folder-nested".to_owned()),
+            label: "Mobile".to_owned(),
+            depth: 1,
+            project_id: "p1".to_owned(),
+            workspace_id: Some("w1".to_owned()),
+        },
+        NewSessionFilingChoice {
+            target: NewSessionFilingTarget::Group("group-pair".to_owned()),
+            label: "Pair review".to_owned(),
+            depth: 0,
+            project_id: "p1".to_owned(),
+            workspace_id: Some("w1".to_owned()),
+        },
+    ]);
+    host.new_session_open.set(true);
+    on_back_press(session::handle_back);
+    session::session(host)
+}
+
+#[test]
+fn new_session_home_offers_root_folder_and_group_filing_dropdown() {
+    let mut app = Headless::start(EngineConfig::new(Root::of::<NewSessionFilingShell>())).unwrap();
+    app.wait_for("id:new-session-filing-trigger").unwrap();
+    assert!(app.screen().shows("Project root"));
+
+    // Open filing sheet and pick a folder.
+    app.press("id:new-session-filing-trigger").unwrap();
+    app.wait_for("Folder or group").unwrap();
+    assert!(app.screen().shows("Work"));
+    assert!(app.screen().shows("Mobile"));
+    assert!(app.screen().shows("Pair review"));
+    app.press("Work").unwrap();
+    app.wait_for_gone("Folder or group", std::time::Duration::from_secs(3))
+        .unwrap();
+    assert!(app.screen().shows("Work"));
+
+    // Switch to a session group.
+    app.press("id:new-session-filing-trigger").unwrap();
+    app.wait_for("Folder or group").unwrap();
+    app.press("Pair review").unwrap();
+    app.wait_for_gone("Folder or group", std::time::Duration::from_secs(3))
+        .unwrap();
+    assert!(app.screen().shows("Pair review"));
+
+    // Reset back to project root.
+    app.press("id:new-session-filing-trigger").unwrap();
+    app.wait_for("Folder or group").unwrap();
+    app.press("Project root").unwrap();
+    app.wait_for_gone("Folder or group", std::time::Duration::from_secs(3))
+        .unwrap();
+    assert!(app.screen().shows("Project root"));
+
+    // Switching to a workspace without folders or groups hides the filing trigger.
+    app.press("role:button[Choose workspace]").unwrap();
+    app.wait_for("EmptyProj").unwrap();
+    app.press("EmptyProj").unwrap();
+    app.wait_for_gone(
+        "id:new-session-filing-trigger",
         std::time::Duration::from_secs(3),
     )
     .unwrap();

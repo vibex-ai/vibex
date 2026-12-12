@@ -578,8 +578,8 @@ type OpenDiff = CollapseAction;
 type SessionMenu = FolderNameAction;
 
 use crate::screens::new_session::{
-    NewSessionHost, ProjectBrowserHost, WorkspaceChoice, new_session as new_session_page,
-    project_browser_sheet as project_browser,
+    NewSessionFilingChoice, NewSessionFilingTarget, NewSessionHost, ProjectBrowserHost,
+    WorkspaceChoice, new_session as new_session_page, project_browser_sheet as project_browser,
 };
 
 /// A callback with no arguments.
@@ -866,6 +866,8 @@ pub struct SessionHost {
     pub new_session_open: Signal<bool>,
     pub new_workspaces: Signal<Vec<WorkspaceChoice>>,
     pub new_workspace: Signal<Option<String>>,
+    pub new_filing_choices: Signal<Vec<NewSessionFilingChoice>>,
+    pub new_filing_target: Signal<Option<NewSessionFilingTarget>>,
     pub new_runtime: RuntimePickerHost,
     pub new_busy: Signal<bool>,
     pub new_error: Signal<Option<SharedString>>,
@@ -1501,6 +1503,8 @@ fn shell(
     let create_host = NewSessionHost {
         workspaces: host.new_workspaces,
         workspace: host.new_workspace,
+        filing_choices: host.new_filing_choices,
+        filing_target: host.new_filing_target,
         runtime: host.new_runtime.clone(),
         busy: host.new_busy,
         error: host.new_error,
@@ -8675,6 +8679,7 @@ fn group_menu(
     row: &SidebarRowView,
     anchor: f32,
     sheets: SectionSheets,
+    on_new_session: Rc<dyn Fn(&SidebarRowView)>,
 ) -> Menu {
     let id = row.id.clone();
     let section = host.sidebar_sections.with_untracked(|sections| {
@@ -8691,6 +8696,14 @@ fn group_menu(
         .map(|section| section.session_ids)
         .unwrap_or_default();
     Menu::at(anchor)
+        .entry(MenuEntry::new(
+            icon!("message-square"),
+            new_chat_in_group_label(&row.title),
+            {
+                let row = row.clone();
+                move || on_new_session(&row)
+            },
+        ))
         .entry(MenuEntry::new(
             icon!("pencil"),
             copy::text("Rename", "重命名", "重新命名"),
@@ -9562,7 +9575,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                     SidebarRowKind::Folder => {
                         folder_menu(&host, row, anchor, sheets, on_new_session_in.clone())
                     }
-                    SidebarRowKind::Group => group_menu(&host, row, anchor, sheets),
+                    SidebarRowKind::Group => {
+                        group_menu(&host, row, anchor, sheets, on_new_session_in.clone())
+                    }
                     SidebarRowKind::Project | SidebarRowKind::Workspace => {
                         scope_menu(&host, row, anchor, on_new_session_in.clone())
                     }
@@ -10627,6 +10642,19 @@ fn new_chat_in_folder_label(name: &str) -> String {
             format!("在「{name}」資料夾中建立會話")
         }
         _ => format!("New chat in folder {name}"),
+    }
+}
+
+/// The entry that starts a session inside one group, in the desktop's words.
+fn new_chat_in_group_label(name: &str) -> String {
+    match copy::language() {
+        copy::Language::SimplifiedChinese => {
+            format!("在「{name}」会话组中新建会话")
+        }
+        copy::Language::TraditionalChinese => {
+            format!("在「{name}」會話組中建立會話")
+        }
+        _ => format!("New chat in group {name}"),
     }
 }
 
