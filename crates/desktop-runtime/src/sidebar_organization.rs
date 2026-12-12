@@ -15,16 +15,24 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use sha2::{Digest as _, Sha256};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use vibex_core::{
-    GroupPresentationCommand, GroupPresentationReply, MessageAttachment, ProjectRecord,
-    RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationSnapshot, RequestId,
-    SessionGroupId, VibexError, VibexResult, VibexSessionId, VibexUsePresentationCapability,
-    VibexUseUnavailableReason, WorkspaceRecord,
+    AgentAuthContextId, AgentSessionState, FetchTimelineRequest, GroupPresentationCommand,
+    GroupPresentationReply, HumanAgentMessageRequest, MessageAttachment, MessageProvenance,
+    ProjectRecord, RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationSnapshot, RequestId,
+    SendAgentMessageRequest, SessionGroupId, SessionRuntimeSelection, SteerAgentMessageRequest,
+    SteerMessageOutcome, UserMessageDelivery, VibexError, VibexResult, VibexSessionId,
+    VibexUsePresentationCapability, VibexUseUnavailableReason, WorkspaceRecord,
+    latest_timeline_turn_ended_normally, unix_timestamp_ms,
 };
-use vibex_desktop_model::{SidebarMutationOutcome, SidebarOrganizationView, UiStateStore};
+use vibex_desktop_model::{
+    ComposerQueueEntry, SidebarMutationOutcome, SidebarOrganizationView, UiStateStore,
+};
 use vibex_remote::{RemoteGateway, RemoteSidebarOrganizationSource};
+
+use crate::events::DesktopEvent;
+use crate::vibex_use::VibexUseService;
 
 /// How long a compact client waits for the Desktop shell to answer before the
 /// request is reported as unavailable. The shell answers on its next frame, so
@@ -89,9 +97,61 @@ fn complete_workspace_order(
     }
 }
 
+#[derive(Default)]
+struct HeadlessQueueState {
+    manual_initialized: bool,
+    manual_session_ids: BTreeSet<String>,
+    paused_session_ids: BTreeSet<String>,
+    in_flight_sessions: BTreeSet<String>,
+    steering_dispatches: BTreeMap<String, u64>,
+    interrupting_for_steer: BTreeSet<String>,
+}
+
+impl HeadlessQueueState {
+    fn sync_from_loaded(
+        &mut self,
+        state: &vibex_desktop_model::DesktopUiStateV1,
+        view: &mut SidebarOrganizationView,
+    ) {
+        if !self.manual_initialized {
+            self.manual_session_ids = view.manual_queue_session_ids.clone();
+            self.manual_initialized = true;
+        }
+        let queued_sessions: BTreeSet<&str> = state
+            .composer
+            .queue
+            .iter()
+            .map(|entry| entry.session_id.as_str())
+            .collect();
+        self.paused_session_ids
+            .retain(|session_id| queued_sessions.contains(session_id.as_str()));
+        view.manual_queue_session_ids = self.manual_session_ids.clone();
+        view.paused_queue_session_ids = self.paused_session_ids.clone();
+        view.refresh_revision();
+    }
+
+    fn apply_view_flags(&mut self, view: &SidebarOrganizationView) {
+        self.manual_initialized = true;
+        self.manual_session_ids = view.manual_queue_session_ids.clone();
+        self.paused_session_ids = view.paused_queue_session_ids.clone();
+    }
+
+    fn clear_empty_pause(&mut self, queue: &[ComposerQueueEntry], session_id: &str) {
+        if !queue.iter().any(|entry| entry.session_id == session_id) {
+            self.paused_session_ids.remove(session_id);
+        }
+    }
+}
+
+enum HeadlessQueueAction {
+    Evaluate,
+    SendNow { session_id: String, message_id: u64 },
+}
+
 fn load_headless_sidebar_view(
     store: &UiStateStore,
     workspaces: &[(ProjectRecord, WorkspaceRecord)],
+    queue_state: &mut HeadlessQueueState,
 ) -> VibexResult<(
     vibex_desktop_model::DesktopUiStateV1,
     SidebarOrganizationView,
@@ -99,7 +159,7 @@ fn load_headless_sidebar_view(
     let loaded = store.load_read_only().map_err(sidebar_state_error)?;
     let mut view = SidebarOrganizationView::from_desktop_ui_state(&loaded.state);
     complete_workspace_order(&mut view, workspaces);
-    view.refresh_revision();
+    queue_state.sync_from_loaded(&loaded.state, &mut view);
     Ok((loaded.state, view))
 }
 
@@ -197,20 +257,64 @@ pub fn materialize_sidebar_mutation_data_image_attachments(
     }
 }
 
+async fn resolve_headless_queued_runtime(
+    session_id: &str,
+    desired_runtime: Option<&SessionRuntimeSelection>,
+    agent: &crate::AgentHandle,
+    state: &vibex_desktop_model::DesktopUiStateV1,
+) -> Option<SessionRuntimeSelection> {
+    if let Some(runtime) = desired_runtime {
+        return Some(runtime.clone());
+    }
+    if let Ok(parsed) = VibexSessionId::parse(session_id) {
+        if let Ok(selection) = agent.runtime_selection().get_selection_state(&parsed) {
+            return Some(selection.desired);
+        }
+        if let Some(default_runtime) = state.composer.default_runtime_selection.clone() {
+            return Some(default_runtime);
+        }
+        if let Ok(session) = agent.manager().get_session(&parsed).await {
+            return Some(SessionRuntimeSelection::agent_default(
+                session.agent_id,
+                AgentAuthContextId::new(),
+            ));
+        }
+    }
+    state.composer.default_runtime_selection.clone()
+}
+
+fn insert_headless_queue_entry(queue: &mut Vec<ComposerQueueEntry>, entry: ComposerQueueEntry) {
+    let insert_at = queue
+        .iter()
+        .position(|existing| existing.session_id == entry.session_id)
+        .map(|first| {
+            queue[first..]
+                .iter()
+                .position(|existing| existing.session_id != entry.session_id)
+                .map_or(queue.len(), |offset| first + offset)
+        })
+        .unwrap_or(queue.len());
+    queue.insert(insert_at, entry);
+}
+
 async fn apply_headless_sidebar_mutation(
     ui_state_path: &PathBuf,
     agent: &crate::AgentHandle,
     workspace: &crate::WorkspaceHandle,
     gateway: &RemoteGateway,
+    queue_state: &mut HeadlessQueueState,
     mut mutation: RemoteSidebarOrganizationMutation,
     expected_revision: Option<u64>,
-) -> VibexResult<RemoteSidebarOrganizationSnapshot> {
+) -> VibexResult<(
+    RemoteSidebarOrganizationSnapshot,
+    Option<HeadlessQueueAction>,
+)> {
     if let Some(home_dir) = ui_state_path.parent() {
         materialize_sidebar_mutation_data_image_attachments(home_dir, &mut mutation);
     }
     let store = UiStateStore::new(ui_state_path);
     let workspaces = workspace.list().unwrap_or_default();
-    let (mut state, mut view) = load_headless_sidebar_view(&store, &workspaces)?;
+    let (mut state, mut view) = load_headless_sidebar_view(&store, &workspaces, queue_state)?;
     if expected_revision.is_some_and(|revision| revision != view.revision) {
         return Err(VibexError::validation(
             "remote_sidebar_organization_stale_revision",
@@ -228,6 +332,7 @@ async fn apply_headless_sidebar_mutation(
         | RemoteSidebarOrganizationMutation::SetQueuePaused { .. }
         | RemoteSidebarOrganizationMutation::SetQueueManual { .. }
         | RemoteSidebarOrganizationMutation::EnqueueQueuedSend { .. }
+        | RemoteSidebarOrganizationMutation::EnqueueScheduledSend { .. }
         | RemoteSidebarOrganizationMutation::MoveQueuedSend { .. }
         | RemoteSidebarOrganizationMutation::SendQueuedSendNow { .. } => Vec::new(),
         _ => agent.list_sessions(false).await?,
@@ -303,8 +408,9 @@ async fn apply_headless_sidebar_mutation(
         }
     };
     if !changed {
-        return Ok(view.to_remote());
+        return Ok((view.to_remote(), None));
     }
+    let mut follow_up: Option<HeadlessQueueAction> = None;
     match &mutation {
         RemoteSidebarOrganizationMutation::RemoveQueuedSend {
             session_id,
@@ -314,6 +420,8 @@ async fn apply_headless_sidebar_mutation(
                 .composer
                 .queue
                 .retain(|entry| !(entry.session_id == *session_id && entry.id == *message_id));
+            queue_state.clear_empty_pause(&state.composer.queue, session_id);
+            follow_up = Some(HeadlessQueueAction::Evaluate);
         }
         RemoteSidebarOrganizationMutation::EnqueueQueuedSend {
             session_id,
@@ -322,16 +430,14 @@ async fn apply_headless_sidebar_mutation(
             mentions,
             desired_runtime,
         } => {
-            let desired_runtime = desired_runtime
-                .clone()
-                .or_else(|| {
-                    VibexSessionId::parse(session_id)
-                        .ok()
-                        .and_then(|id| agent.runtime_selection().get_selection_state(&id).ok())
-                        .map(|selection| selection.desired)
-                })
-                .or_else(|| state.composer.default_runtime_selection.clone());
-            let Some(desired_runtime) = desired_runtime else {
+            let Some(desired_runtime) = resolve_headless_queued_runtime(
+                session_id,
+                desired_runtime.as_ref(),
+                agent,
+                &state,
+            )
+            .await
+            else {
                 return Err(VibexError::validation(
                     "composer_queue_runtime_unavailable",
                     "the session's runtime selection is not ready to queue a message",
@@ -345,10 +451,9 @@ async fn apply_headless_sidebar_mutation(
                 .max()
                 .unwrap_or(0)
                 .saturating_add(1);
-            state
-                .composer
-                .queue
-                .push(vibex_desktop_model::ComposerQueueEntry {
+            insert_headless_queue_entry(
+                &mut state.composer.queue,
+                ComposerQueueEntry {
                     id,
                     session_id: session_id.clone(),
                     desired_runtime,
@@ -358,7 +463,9 @@ async fn apply_headless_sidebar_mutation(
                     command: None,
                     scheduled_at_ms: None,
                     dispatch_key: Some(format!("queued:{}", RequestId::new().as_str())),
-                });
+                },
+            );
+            follow_up = Some(HeadlessQueueAction::Evaluate);
         }
         RemoteSidebarOrganizationMutation::EnqueueScheduledSend {
             session_id,
@@ -368,16 +475,14 @@ async fn apply_headless_sidebar_mutation(
             scheduled_at_ms,
             desired_runtime,
         } => {
-            let desired_runtime = desired_runtime
-                .clone()
-                .or_else(|| {
-                    VibexSessionId::parse(session_id)
-                        .ok()
-                        .and_then(|id| agent.runtime_selection().get_selection_state(&id).ok())
-                        .map(|selection| selection.desired)
-                })
-                .or_else(|| state.composer.default_runtime_selection.clone());
-            let Some(desired_runtime) = desired_runtime else {
+            let Some(desired_runtime) = resolve_headless_queued_runtime(
+                session_id,
+                desired_runtime.as_ref(),
+                agent,
+                &state,
+            )
+            .await
+            else {
                 return Err(VibexError::validation(
                     "composer_queue_runtime_unavailable",
                     "the session's runtime selection is not ready to schedule a message",
@@ -391,20 +496,21 @@ async fn apply_headless_sidebar_mutation(
                 .max()
                 .unwrap_or(0)
                 .saturating_add(1);
-            state
-                .composer
-                .queue
-                .push(vibex_desktop_model::ComposerQueueEntry {
-                    id,
-                    session_id: session_id.clone(),
-                    desired_runtime,
-                    text: text.clone(),
-                    attachments: attachments.clone(),
-                    mentions: mentions.clone(),
-                    command: None,
-                    scheduled_at_ms: Some(*scheduled_at_ms),
-                    dispatch_key: Some(format!("queued:{}", RequestId::new().as_str())),
-                });
+            state.composer.queue.push(ComposerQueueEntry {
+                id,
+                session_id: session_id.clone(),
+                desired_runtime,
+                text: text.clone(),
+                attachments: attachments.clone(),
+                mentions: mentions.clone(),
+                command: None,
+                scheduled_at_ms: Some(*scheduled_at_ms),
+                dispatch_key: Some(format!("queued:{}", RequestId::new().as_str())),
+            });
+            follow_up = Some(HeadlessQueueAction::Evaluate);
+        }
+        RemoteSidebarOrganizationMutation::SetScheduledSend { .. } => {
+            follow_up = Some(HeadlessQueueAction::Evaluate);
         }
         RemoteSidebarOrganizationMutation::MoveQueuedSend {
             session_id,
@@ -417,14 +523,394 @@ async fn apply_headless_sidebar_mutation(
                 *message_id,
                 *before_message_id,
             );
+            follow_up = Some(HeadlessQueueAction::Evaluate);
+        }
+        RemoteSidebarOrganizationMutation::SetQueuePaused { paused, .. } => {
+            if !*paused {
+                follow_up = Some(HeadlessQueueAction::Evaluate);
+            }
+        }
+        RemoteSidebarOrganizationMutation::SetQueueManual { manual, .. } => {
+            if !*manual {
+                follow_up = Some(HeadlessQueueAction::Evaluate);
+            }
+        }
+        RemoteSidebarOrganizationMutation::SendQueuedSendNow {
+            session_id,
+            message_id,
+        } => {
+            follow_up = Some(HeadlessQueueAction::SendNow {
+                session_id: session_id.clone(),
+                message_id: *message_id,
+            });
         }
         _ => {}
     }
+    queue_state.apply_view_flags(&view);
     view.apply_to_desktop_ui_state(&mut state);
     store.save(&state).map_err(sidebar_state_error)?;
     let _ = gateway.publish_sidebar_invalidation();
-    let (_, refreshed) = load_headless_sidebar_view(&store, &workspaces)?;
-    Ok(refreshed.to_remote())
+    let (_, refreshed) = load_headless_sidebar_view(&store, &workspaces, queue_state)?;
+    Ok((refreshed.to_remote(), follow_up))
+}
+
+fn dispatch_headless_queue_entry(
+    ui_state_path: &Path,
+    vibex_use: &Arc<VibexUseService>,
+    gateway: &RemoteGateway,
+    queue_state: &mut HeadlessQueueState,
+    done_tx: &mpsc::UnboundedSender<String>,
+    message_id: u64,
+    delivery: UserMessageDelivery,
+) -> bool {
+    let store = UiStateStore::new(ui_state_path);
+    let Ok(mut loaded) = store.load_read_only() else {
+        return false;
+    };
+    let Some(index) = loaded
+        .state
+        .composer
+        .queue
+        .iter()
+        .position(|entry| entry.id == message_id)
+    else {
+        return false;
+    };
+    let entry = loaded.state.composer.queue.remove(index);
+    let session_key = entry.session_id.clone();
+    let Ok(session_id) = VibexSessionId::parse(&session_key) else {
+        let _ = store.save(&loaded.state);
+        let _ = gateway.publish_sidebar_invalidation();
+        return false;
+    };
+    queue_state.clear_empty_pause(&loaded.state.composer.queue, &session_key);
+    if store.save(&loaded.state).is_err() {
+        return false;
+    }
+    let _ = gateway.publish_sidebar_invalidation();
+    queue_state.in_flight_sessions.insert(session_key.clone());
+
+    let vibex_use = vibex_use.clone();
+    let done_tx = done_tx.clone();
+    let bounce_ui_state_path = ui_state_path.to_path_buf();
+    let bounce_gateway = gateway.clone();
+    let bounced_entry = entry.clone();
+    let idempotency_key = entry
+        .dispatch_key
+        .unwrap_or_else(|| format!("queued:{}", RequestId::new().as_str()));
+    let reasoning_effort = entry.desired_runtime.reasoning_effort.clone();
+    tokio::spawn(async move {
+        let request = HumanAgentMessageRequest {
+            mentions: entry.mentions,
+            message: SendAgentMessageRequest {
+                session_id: session_id.clone(),
+                message_idempotency_key: idempotency_key,
+                desired_runtime: entry.desired_runtime,
+                text: entry.text,
+                attachments: entry.attachments,
+                reasoning_effort,
+                correlation_id: None,
+                delivery,
+                prompt_context: None,
+                provenance: MessageProvenance::HumanInput,
+                mentions: Vec::new(),
+            },
+        };
+        if let Err(error) = vibex_use
+            .human_send_message_with_mentions(request, "human:local".to_string())
+            .await
+        {
+            if error.code == "session_busy" {
+                let store = UiStateStore::new(&bounce_ui_state_path);
+                if let Ok(mut loaded) = store.load_read_only()
+                    && !loaded
+                        .state
+                        .composer
+                        .queue
+                        .iter()
+                        .any(|queued| queued.id == bounced_entry.id)
+                {
+                    let insert_at = index.min(loaded.state.composer.queue.len());
+                    loaded.state.composer.queue.insert(insert_at, bounced_entry);
+                    let _ = store.save(&loaded.state);
+                    let _ = bounce_gateway.publish_sidebar_invalidation();
+                }
+            }
+            tracing::warn!(
+                target: "vibex_desktop",
+                session_id = %session_id,
+                error_code = %error.code,
+                error_message = %error.message,
+                "Headless queued message dispatch failed"
+            );
+        }
+        let _ = done_tx.send(session_key);
+    });
+    true
+}
+
+async fn handle_headless_send_now(
+    ui_state_path: &Path,
+    agent: &crate::AgentHandle,
+    vibex_use: &Arc<VibexUseService>,
+    gateway: &RemoteGateway,
+    queue_state: &mut HeadlessQueueState,
+    done_tx: &mpsc::UnboundedSender<String>,
+    session_id: &str,
+    message_id: u64,
+) {
+    let store = UiStateStore::new(ui_state_path);
+    let Ok(mut loaded) = store.load_read_only() else {
+        return;
+    };
+    let Some(entry) = loaded
+        .state
+        .composer
+        .queue
+        .iter()
+        .find(|entry| entry.session_id == session_id && entry.id == message_id)
+        .cloned()
+    else {
+        return;
+    };
+    let Ok(parsed_session_id) = VibexSessionId::parse(session_id) else {
+        return;
+    };
+    let session_running = agent
+        .manager()
+        .get_session(&parsed_session_id)
+        .await
+        .ok()
+        .is_some_and(|session| {
+            matches!(
+                session.state,
+                AgentSessionState::Running | AgentSessionState::NeedsInput
+            )
+        });
+    if session_running {
+        if entry.mentions.is_empty() && entry.command.is_none() {
+            let steered = agent
+                .manager()
+                .steer_message(SteerAgentMessageRequest {
+                    session_id: parsed_session_id.clone(),
+                    text: entry.text.clone(),
+                    attachments: entry.attachments.clone(),
+                    correlation_id: None,
+                })
+                .await;
+            if matches!(steered, Ok(result) if result.outcome == SteerMessageOutcome::Injected) {
+                loaded
+                    .state
+                    .composer
+                    .queue
+                    .retain(|queued| !(queued.session_id == session_id && queued.id == message_id));
+                queue_state.clear_empty_pause(&loaded.state.composer.queue, session_id);
+                let _ = store.save(&loaded.state);
+                let _ = gateway.publish_sidebar_invalidation();
+                return;
+            }
+        }
+        queue_state
+            .interrupting_for_steer
+            .insert(session_id.to_string());
+        queue_state
+            .steering_dispatches
+            .insert(session_id.to_string(), message_id);
+        let _ = agent.manager().interrupt(&parsed_session_id).await;
+        evaluate_headless_queue(
+            ui_state_path,
+            agent,
+            vibex_use,
+            gateway,
+            queue_state,
+            done_tx,
+        )
+        .await;
+        return;
+    }
+    dispatch_headless_queue_entry(
+        ui_state_path,
+        vibex_use,
+        gateway,
+        queue_state,
+        done_tx,
+        message_id,
+        UserMessageDelivery::Resend,
+    );
+}
+
+async fn evaluate_headless_queue(
+    ui_state_path: &Path,
+    agent: &crate::AgentHandle,
+    vibex_use: &Arc<VibexUseService>,
+    gateway: &RemoteGateway,
+    queue_state: &mut HeadlessQueueState,
+    done_tx: &mpsc::UnboundedSender<String>,
+) {
+    // 1. Honor any SendQueuedSendNow whose interrupted turn has now settled.
+    let pending_steers: Vec<(String, u64)> = queue_state
+        .steering_dispatches
+        .iter()
+        .map(|(sid, mid)| (sid.clone(), *mid))
+        .collect();
+    for (session_id, message_id) in pending_steers {
+        if queue_state.in_flight_sessions.contains(&session_id) {
+            continue;
+        }
+        let Ok(parsed_session_id) = VibexSessionId::parse(&session_id) else {
+            queue_state.steering_dispatches.remove(&session_id);
+            queue_state.interrupting_for_steer.remove(&session_id);
+            continue;
+        };
+        let busy = agent
+            .manager()
+            .get_session(&parsed_session_id)
+            .await
+            .ok()
+            .is_some_and(|session| {
+                matches!(
+                    session.state,
+                    AgentSessionState::Running | AgentSessionState::NeedsInput
+                )
+            });
+        if !busy {
+            queue_state.steering_dispatches.remove(&session_id);
+            queue_state.interrupting_for_steer.remove(&session_id);
+            dispatch_headless_queue_entry(
+                ui_state_path,
+                vibex_use,
+                gateway,
+                queue_state,
+                done_tx,
+                message_id,
+                UserMessageDelivery::Resend,
+            );
+        }
+    }
+
+    // 2. Evaluate the queue head under the same rules as Desktop's dispatcher.
+    let store = UiStateStore::new(ui_state_path);
+    for _ in 0..8 {
+        let Ok(mut loaded) = store.load_read_only() else {
+            return;
+        };
+        if !queue_state.manual_initialized {
+            let mut view = SidebarOrganizationView::from_desktop_ui_state(&loaded.state);
+            queue_state.sync_from_loaded(&loaded.state, &mut view);
+        }
+        let Some(head) = loaded.state.composer.queue.first().cloned() else {
+            return;
+        };
+        let now_ms = unix_timestamp_ms();
+        let is_scheduled = head.scheduled_at_ms.is_some();
+        if head.scheduled_at_ms.is_some_and(|at_ms| at_ms > now_ms) {
+            return;
+        }
+        if queue_state.paused_session_ids.contains(&head.session_id) {
+            return;
+        }
+        if !is_scheduled && queue_state.manual_session_ids.contains(&head.session_id) {
+            return;
+        }
+        if queue_state.in_flight_sessions.contains(&head.session_id) {
+            return;
+        }
+        let Ok(session_id) = VibexSessionId::parse(&head.session_id) else {
+            loaded
+                .state
+                .composer
+                .queue
+                .retain(|entry| entry.id != head.id);
+            let _ = store.save(&loaded.state);
+            let _ = gateway.publish_sidebar_invalidation();
+            continue;
+        };
+        match agent.manager().get_session(&session_id).await {
+            Ok(session) => {
+                if session.deleted_at_ms.is_some()
+                    || session.archived_at_ms.is_some()
+                    || matches!(
+                        session.state,
+                        AgentSessionState::Closed | AgentSessionState::Archived
+                    )
+                {
+                    loaded
+                        .state
+                        .composer
+                        .queue
+                        .retain(|entry| entry.session_id != head.session_id);
+                    queue_state.clear_empty_pause(&loaded.state.composer.queue, &head.session_id);
+                    let _ = store.save(&loaded.state);
+                    let _ = gateway.publish_sidebar_invalidation();
+                    continue;
+                }
+                if matches!(
+                    session.state,
+                    AgentSessionState::Running | AgentSessionState::NeedsInput
+                ) {
+                    return;
+                }
+                if !is_scheduled
+                    && matches!(
+                        session.state,
+                        AgentSessionState::Idle | AgentSessionState::Error
+                    )
+                {
+                    let ended_normally = agent
+                        .fetch_timeline(FetchTimelineRequest {
+                            session_id: session_id.clone(),
+                            after_sequence: None,
+                            before_sequence: None,
+                            limit: 500,
+                            max_turns: None,
+                            max_bytes: None,
+                        })
+                        .await
+                        .ok()
+                        .and_then(|page| latest_timeline_turn_ended_normally(&page.items));
+                    if ended_normally == Some(false) {
+                        return;
+                    }
+                }
+            }
+            Err(error) if error.code == "session_not_found" => {
+                loaded
+                    .state
+                    .composer
+                    .queue
+                    .retain(|entry| entry.session_id != head.session_id);
+                queue_state.clear_empty_pause(&loaded.state.composer.queue, &head.session_id);
+                let _ = store.save(&loaded.state);
+                let _ = gateway.publish_sidebar_invalidation();
+                continue;
+            }
+            Err(_) => return,
+        }
+        dispatch_headless_queue_entry(
+            ui_state_path,
+            vibex_use,
+            gateway,
+            queue_state,
+            done_tx,
+            head.id,
+            UserMessageDelivery::Prompt,
+        );
+        return;
+    }
+}
+
+fn next_headless_schedule_delay(ui_state_path: &Path) -> Option<Duration> {
+    let loaded = UiStateStore::new(ui_state_path).load_read_only().ok()?;
+    let now_ms = unix_timestamp_ms();
+    let earliest = loaded
+        .state
+        .composer
+        .queue
+        .iter()
+        .filter_map(|entry| entry.scheduled_at_ms)
+        .min()?;
+    let remaining_ms = earliest.saturating_sub(now_ms).max(0) as u64;
+    Some(Duration::from_millis(remaining_ms.max(50)))
 }
 
 /// Spawns a file-backed responder on [`SidebarOrganizationBridge`] for runtimes
@@ -434,40 +920,172 @@ async fn apply_headless_sidebar_mutation(
 /// The process holds the runtime home lock, so `<home>/desktop-ui-state.json`
 /// has no competing Desktop writer. Serving and mutating that file directly
 /// keeps remote Desktop, mobile, and TUI clients aligned with the host's real
-/// folder tree and project ordering.
+/// folder tree, project ordering, and pre-send message queue — and automatically
+/// dispatches queued and scheduled messages as turns settle.
 pub(crate) fn spawn_headless_sidebar_organization_bridge(
     bridge: Arc<SidebarOrganizationBridge>,
     ui_state_path: PathBuf,
     agent: crate::AgentHandle,
     workspace: crate::WorkspaceHandle,
+    vibex_use: Arc<VibexUseService>,
     gateway: RemoteGateway,
+    mut events: broadcast::Receiver<DesktopEvent>,
 ) -> JoinHandle<()> {
     let mut requests = bridge.attach();
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<String>();
     tokio::spawn(async move {
-        while let Some(request) = requests.recv().await {
-            match request {
-                SidebarOrganizationRequest::Snapshot { reply } => {
-                    let store = UiStateStore::new(&ui_state_path);
-                    let workspaces = workspace.list().unwrap_or_default();
-                    let outcome = load_headless_sidebar_view(&store, &workspaces)
-                        .map(|(_, view)| view.to_remote());
-                    let _ = reply.send(outcome);
+        let mut queue_state = HeadlessQueueState::default();
+        loop {
+            let schedule_delay = next_headless_schedule_delay(&ui_state_path);
+            let schedule_sleep = async {
+                match schedule_delay {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => std::future::pending::<()>().await,
                 }
-                SidebarOrganizationRequest::Mutate {
-                    mutation,
-                    expected_revision,
-                    reply,
-                } => {
-                    let outcome = apply_headless_sidebar_mutation(
+            };
+            tokio::select! {
+                maybe_request = requests.recv() => {
+                    let Some(request) = maybe_request else {
+                        break;
+                    };
+                    match request {
+                        SidebarOrganizationRequest::Snapshot { reply } => {
+                            let store = UiStateStore::new(&ui_state_path);
+                            let workspaces = workspace.list().unwrap_or_default();
+                            let outcome = load_headless_sidebar_view(&store, &workspaces, &mut queue_state)
+                                .map(|(_, view)| view.to_remote());
+                            let _ = reply.send(outcome);
+                        }
+                        SidebarOrganizationRequest::Mutate {
+                            mutation,
+                            expected_revision,
+                            reply,
+                        } => {
+                            let outcome = apply_headless_sidebar_mutation(
+                                &ui_state_path,
+                                &agent,
+                                &workspace,
+                                &gateway,
+                                &mut queue_state,
+                                *mutation,
+                                expected_revision,
+                            )
+                            .await;
+                            match outcome {
+                                Ok((snapshot, follow_up)) => {
+                                    let _ = reply.send(Ok(snapshot));
+                                    match follow_up {
+                                        Some(HeadlessQueueAction::Evaluate) => {
+                                            evaluate_headless_queue(
+                                                &ui_state_path,
+                                                &agent,
+                                                &vibex_use,
+                                                &gateway,
+                                                &mut queue_state,
+                                                &done_tx,
+                                            )
+                                            .await;
+                                        }
+                                        Some(HeadlessQueueAction::SendNow {
+                                            session_id,
+                                            message_id,
+                                        }) => {
+                                            handle_headless_send_now(
+                                                &ui_state_path,
+                                                &agent,
+                                                &vibex_use,
+                                                &gateway,
+                                                &mut queue_state,
+                                                &done_tx,
+                                                &session_id,
+                                                message_id,
+                                            )
+                                            .await;
+                                        }
+                                        None => {}
+                                    }
+                                }
+                                Err(error) => {
+                                    let _ = reply.send(Err(error));
+                                }
+                            }
+                        }
+                    }
+                }
+                event = events.recv() => {
+                    match event {
+                        Ok(DesktopEvent::SessionInterrupted(session_id)) => {
+                            let sid = session_id.as_str();
+                            if !queue_state.interrupting_for_steer.contains(sid) {
+                                let has_queued = UiStateStore::new(&ui_state_path)
+                                    .load_read_only()
+                                    .ok()
+                                    .is_some_and(|loaded| {
+                                        loaded
+                                            .state
+                                            .composer
+                                            .queue
+                                            .iter()
+                                            .any(|entry| entry.session_id == sid)
+                                    });
+                                if has_queued && queue_state.paused_session_ids.insert(sid.to_string()) {
+                                    let _ = gateway.publish_sidebar_invalidation();
+                                }
+                            }
+                        }
+                        Ok(DesktopEvent::SessionUpdated(session)) => {
+                            if !matches!(
+                                session.state,
+                                AgentSessionState::Running | AgentSessionState::NeedsInput
+                            ) {
+                                evaluate_headless_queue(
+                                    &ui_state_path,
+                                    &agent,
+                                    &vibex_use,
+                                    &gateway,
+                                    &mut queue_state,
+                                    &done_tx,
+                                )
+                                .await;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            evaluate_headless_queue(
+                                &ui_state_path,
+                                &agent,
+                                &vibex_use,
+                                &gateway,
+                                &mut queue_state,
+                                &done_tx,
+                            )
+                            .await;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                        _ => {}
+                    }
+                }
+                Some(session_key) = done_rx.recv() => {
+                    queue_state.in_flight_sessions.remove(&session_key);
+                    evaluate_headless_queue(
                         &ui_state_path,
                         &agent,
-                        &workspace,
+                        &vibex_use,
                         &gateway,
-                        *mutation,
-                        expected_revision,
+                        &mut queue_state,
+                        &done_tx,
                     )
                     .await;
-                    let _ = reply.send(outcome);
+                }
+                () = schedule_sleep => {
+                    evaluate_headless_queue(
+                        &ui_state_path,
+                        &agent,
+                        &vibex_use,
+                        &gateway,
+                        &mut queue_state,
+                        &done_tx,
+                    )
+                    .await;
                 }
             }
         }
@@ -719,6 +1337,180 @@ mod tests {
                 project_a.id.as_str().to_string(),
                 project_b.id.as_str().to_string(),
             ]
+        );
+
+        let _ = runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn headless_bridge_auto_dispatches_queued_sends_and_respects_holds() {
+        let temp_dir = tempfile::tempdir().expect("temp dir should create");
+        let repo = temp_dir.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+
+        let mut config = crate::DesktopRuntimeConfig::isolated_test(temp_dir.path().join("home"));
+        config.remote_gateway.service.enabled = false;
+        let runtime = crate::DesktopRuntime::start(config)
+            .await
+            .expect("test runtime should start");
+
+        let (project, workspace) = runtime
+            .workspace()
+            .open(&vibex_core::OpenWorkspaceRequest {
+                root_path: repo.to_string_lossy().to_string(),
+                mode: None,
+            })
+            .expect("open repo");
+
+        let now = unix_timestamp_ms();
+        let mut session = vibex_core::AgentSession {
+            id: VibexSessionId::new(),
+            title: "Queued Mobile Session".to_string(),
+            project_id: project.id.clone(),
+            workspace_id: workspace.id.clone(),
+            workspace_root: workspace.root_path.clone(),
+            workspace_mode: workspace.mode,
+            agent_id: vibex_core::AgentId::parse("codex").expect("codex agent id"),
+            state: AgentSessionState::Running,
+            safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_message_at_ms: now,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+        {
+            let conn = vibex_db::open_database(&runtime.config().database_path)
+                .expect("open test database");
+            vibex_db::SessionRepository::insert(&conn, &session).expect("insert test session");
+        }
+
+        runtime.start_headless_sidebar_organization_bridge();
+        let bridge = runtime.sidebar_organization_bridge();
+
+        // 1. Enqueue while the session is Running: must remain held until the turn ends.
+        let queued = bridge
+            .mutate_sidebar_organization(
+                RemoteSidebarOrganizationMutation::EnqueueQueuedSend {
+                    session_id: session.id.as_str().to_string(),
+                    text: "Run after turn ends".to_string(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
+                    desired_runtime: None,
+                },
+                None,
+            )
+            .await
+            .expect("enqueue while running");
+        assert_eq!(queued.queued_sends.len(), 1);
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let still_held = bridge
+            .sidebar_organization()
+            .await
+            .expect("snapshot while running");
+        assert_eq!(
+            still_held.queued_sends.len(),
+            1,
+            "queued message must wait while session is still Running"
+        );
+
+        // 2. Session settles to Idle -> headless dispatcher automatically drains the queue.
+        session.state = AgentSessionState::Idle;
+        session.updated_at_ms = unix_timestamp_ms();
+        {
+            let conn = vibex_db::open_database(&runtime.config().database_path)
+                .expect("open test database");
+            vibex_db::SessionRepository::update_state(&conn, &session.id, AgentSessionState::Idle)
+                .expect("set session idle");
+        }
+        let _ = runtime
+            .events
+            .send(DesktopEvent::SessionUpdated(session.clone()));
+
+        let mut drained = false;
+        for _ in 0..40 {
+            let snap = bridge.sidebar_organization().await.expect("poll snapshot");
+            if snap.queued_sends.is_empty() {
+                drained = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            drained,
+            "headless bridge should automatically dispatch queued message once turn settles"
+        );
+
+        // 3. Manual mode holds queued messages until switched back to Auto.
+        bridge
+            .mutate_sidebar_organization(
+                RemoteSidebarOrganizationMutation::SetQueueManual {
+                    session_id: session.id.as_str().to_string(),
+                    manual: true,
+                },
+                None,
+            )
+            .await
+            .expect("enable manual mode");
+        let manual_queued = bridge
+            .mutate_sidebar_organization(
+                RemoteSidebarOrganizationMutation::EnqueueQueuedSend {
+                    session_id: session.id.as_str().to_string(),
+                    text: "Wait for Auto".to_string(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
+                    desired_runtime: None,
+                },
+                None,
+            )
+            .await
+            .expect("enqueue in manual mode");
+        assert_eq!(manual_queued.queued_sends.len(), 1);
+        assert!(
+            manual_queued
+                .manual_queue_session_ids
+                .iter()
+                .any(|id| id == session.id.as_str())
+        );
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let manual_snap = bridge
+            .sidebar_organization()
+            .await
+            .expect("snapshot in manual mode");
+        assert_eq!(
+            manual_snap.queued_sends.len(),
+            1,
+            "manual mode must hold queued sends even on an idle session"
+        );
+
+        bridge
+            .mutate_sidebar_organization(
+                RemoteSidebarOrganizationMutation::SetQueueManual {
+                    session_id: session.id.as_str().to_string(),
+                    manual: false,
+                },
+                None,
+            )
+            .await
+            .expect("switch back to auto mode");
+
+        let mut drained_after_auto = false;
+        for _ in 0..40 {
+            let snap = bridge.sidebar_organization().await.expect("poll snapshot");
+            if snap.queued_sends.is_empty() {
+                drained_after_auto = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            drained_after_auto,
+            "switching from Manual back to Auto should automatically dispatch the waiting head"
         );
 
         let _ = runtime.shutdown().await;

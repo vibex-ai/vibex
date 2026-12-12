@@ -14666,6 +14666,7 @@ pub struct VibexWorkbench {
     composer_queue_manual_session_ids: BTreeSet<String>,
     composer_queue_paused_session_ids: BTreeSet<String>,
     composer_queue_ready_after_continuation_session_ids: BTreeSet<String>,
+    composer_queue_flush_scheduled: bool,
     composer_queue_interrupted_session_ids: BTreeSet<String>,
     composer_queue_steering_dispatches: BTreeMap<String, u64>,
     /// One fence per session whose handed-over message the queue is still
@@ -16673,6 +16674,7 @@ impl VibexWorkbench {
             composer_queue_manual_session_ids: BTreeSet::new(),
             composer_queue_paused_session_ids: BTreeSet::new(),
             composer_queue_ready_after_continuation_session_ids: BTreeSet::new(),
+            composer_queue_flush_scheduled: false,
             composer_queue_interrupted_session_ids: BTreeSet::new(),
             composer_queue_steering_dispatches: BTreeMap::new(),
             composer_queue_dispatch_fences: BTreeMap::new(),
@@ -18564,16 +18566,20 @@ impl VibexWorkbench {
     }
 
     /// Whether the connected remote authority already runs its own queue
-    /// dispatcher and schedule clock (`RemoteServerKind::Desktop`).
+    /// dispatcher and schedule clock (`RemoteServerKind::Desktop` or
+    /// `RemoteServerKind::Headless`).
     ///
-    /// Headless remote runtimes (`vibex-server`) persist and mirror the queue
-    /// via sidebar organization mutations without running a background
-    /// dispatcher, so the Desktop client still dispatches queued messages
-    /// against them.
+    /// Legacy or unknown remote runtimes that do not advertise either kind
+    /// still rely on the Desktop client to dispatch queued messages locally.
     pub(super) fn remote_authority_dispatches_composer_queue(&self) -> bool {
         self.remote_client.is_some()
             && !self.remote_sidebar_queue_sync_disabled
-            && self.remote_server_kind() == Some(vibex_core::RemoteServerKind::Desktop)
+            && matches!(
+                self.remote_server_kind(),
+                Some(
+                    vibex_core::RemoteServerKind::Desktop | vibex_core::RemoteServerKind::Headless
+                )
+            )
     }
 
     fn park_active_composer_queue(&mut self, authority: &str) {
@@ -18960,6 +18966,16 @@ impl VibexWorkbench {
                 .retain(|session_id| queued_sessions.contains(session_id.as_str()));
         }
         self.apply_pending_scheduled_titles();
+        if !self.remote_authority_dispatches_composer_queue() {
+            let queued_sessions: Vec<VibexSessionId> = self
+                .composer_queue
+                .iter()
+                .map(|message| message.session_id.clone())
+                .collect();
+            for session_id in queued_sessions {
+                self.mark_composer_queue_for_recheck(&session_id);
+            }
+        }
     }
 
     pub(super) fn enqueue_remote_queue_mutation(
@@ -19363,6 +19379,7 @@ impl VibexWorkbench {
                             if this.pending_remote_sidebar_mutations.is_empty() {
                                 this.apply_remote_sidebar_organization_snapshot(&snapshot);
                                 this.reconcile_sidebar_state();
+                                this.schedule_composer_queue_flush(cx);
                                 cx.notify();
                             } else {
                                 this.remote_sidebar_organization_revision = Some(snapshot.revision);
@@ -19568,15 +19585,27 @@ impl VibexWorkbench {
                             // The view only reports that an hour moved; the
                             // queue it belongs to and the clock that keeps it
                             // are this shell's, and the message keeps its place
-                            // in that queue either way.
-                            let window_handle = self.window_handle;
-                            self.set_queued_send_schedule(
+                            // in that queue either way. Window work (re-arming
+                            // the schedule clock or releasing a newly due head)
+                            // runs through `deferred_queue_work` so this bridge
+                            // update never re-enters the workbench entity.
+                            if self.set_queued_send_schedule(
                                 session_id,
                                 *message_id,
                                 *scheduled_at_ms,
-                                window_handle,
+                                None,
                                 cx,
-                            );
+                            ) {
+                                deferred_queue_work.push(QueueWorkDeferred::ArmClock);
+                                if scheduled_at_ms.is_none_or(|at| at <= unix_timestamp_ms())
+                                    && let Ok(session_id) = VibexSessionId::parse(session_id)
+                                {
+                                    deferred_queue_work.push(QueueWorkDeferred::ReleaseHead {
+                                        session_id,
+                                        behavior: ComposerQueueDispatchBehavior::Automatic,
+                                    });
+                                }
+                            }
                         }
                         if effect.queue {
                             // The view publishes the queue a client edits; the
@@ -19603,7 +19632,18 @@ impl VibexWorkbench {
                                     session_id,
                                     message_id,
                                 } => {
-                                    self.remove_queued_send(session_id, *message_id);
+                                    if self.remove_queued_send(session_id, *message_id) {
+                                        deferred_queue_work.push(QueueWorkDeferred::ArmClock);
+                                        if let Ok(session_id) = VibexSessionId::parse(session_id) {
+                                            deferred_queue_work.push(
+                                                QueueWorkDeferred::ReleaseHead {
+                                                    session_id,
+                                                    behavior:
+                                                        ComposerQueueDispatchBehavior::Automatic,
+                                                },
+                                            );
+                                        }
+                                    }
                                 }
                                 _ => {}
                             }
@@ -19695,12 +19735,18 @@ impl VibexWorkbench {
                                 message_id,
                                 before_message_id,
                             } => {
-                                if let Ok(session_id) = VibexSessionId::parse(session_id) {
-                                    self.move_queued_send(
+                                if let Ok(session_id) = VibexSessionId::parse(session_id)
+                                    && self.move_queued_send(
                                         &session_id,
                                         *message_id,
                                         *before_message_id,
-                                    );
+                                    )
+                                {
+                                    deferred_queue_work.push(QueueWorkDeferred::ArmClock);
+                                    deferred_queue_work.push(QueueWorkDeferred::ReleaseHead {
+                                        session_id,
+                                        behavior: ComposerQueueDispatchBehavior::Automatic,
+                                    });
                                 }
                             }
                             vibex_core::RemoteSidebarOrganizationMutation::SendQueuedSendNow {
@@ -19928,6 +19974,57 @@ impl VibexWorkbench {
                 }
             },
         ));
+    }
+
+    /// Schedules a deferred window pass to evaluate ready composer queue
+    /// entries, arm the schedule timer, and adopt a restored queue without
+    /// waiting for GPUI to invoke [`Self::render`].
+    ///
+    /// When the Desktop app is minimized, occluded, hidden on another Space, or
+    /// screen-locked while the user operates from Mobile, GPUI may stop calling
+    /// `render()`. Relying solely on `render()` to drain
+    /// `composer_queue_ready_after_continuation_session_ids` would strand
+    /// auto-send queued messages indefinitely after a turn finishes.
+    fn schedule_composer_queue_flush(&mut self, cx: &mut Context<Self>) {
+        if self.composer_queue_flush_scheduled || self.remote_authority_dispatches_composer_queue()
+        {
+            return;
+        }
+        let has_ready_work = !self
+            .composer_queue_ready_after_continuation_session_ids
+            .is_empty()
+            || !self.composer_queue_steering_dispatches.is_empty()
+            || (self.composer_queue_restore_pending && self.sessions_loaded)
+            || (self.message_schedule_task.is_none()
+                && self
+                    .composer_queue
+                    .iter()
+                    .any(|message| message.scheduled_at_ms.is_some()));
+        if !has_ready_work {
+            return;
+        }
+        let Some(handle) = self.window_handle else {
+            return;
+        };
+        let entity = cx.weak_entity();
+        self.composer_queue_flush_scheduled = true;
+        cx.defer(move |cx| {
+            let window_entity = entity.clone();
+            let updated = cx.update_window(handle, move |_, window, cx| {
+                let _ = window_entity.update(cx, |this, cx| {
+                    this.composer_queue_flush_scheduled = false;
+                    this.adopt_restored_composer_queue_if_ready(window, cx);
+                    this.start_message_schedule_timer(window, cx);
+                    this.flush_composer_queue_dispatches_after_continuation(window, cx);
+                    cx.notify();
+                });
+            });
+            if updated.is_err() {
+                let _ = entity.update(cx, |this, _| {
+                    this.composer_queue_flush_scheduled = false;
+                });
+            }
+        });
     }
 
     fn apply_loaded_ui_state(&mut self, mut state: DesktopUiStateV1, cx: &mut Context<Self>) {
@@ -28917,6 +29014,7 @@ impl VibexWorkbench {
                 self.refresh_agent_token_usage(&session_id, cx),
             ));
         }
+        self.schedule_composer_queue_flush(cx);
         repaint
     }
 
@@ -29352,6 +29450,7 @@ impl VibexWorkbench {
                                 this.sync_unsynced_remote_composer_queue_messages(cx);
                             }
                             this.reconcile_sidebar_state();
+                            this.schedule_composer_queue_flush(cx);
                             this.recover_session_group_presentations(cx);
                             this.publish_sidebar_invalidation();
                             this.refresh_workspace_contexts(cx);
@@ -30894,6 +30993,7 @@ impl VibexWorkbench {
                             ended_normally,
                             cx,
                         );
+                        this.schedule_composer_queue_flush(cx);
                         if changed {
                             cx.notify();
                         }
@@ -51611,6 +51711,7 @@ impl VibexWorkbench {
                             }
                         } else if queue_behavior == ComposerQueueInterruptBehavior::Steer {
                             this.mark_composer_queue_for_recheck(&interrupted_session_id);
+                            this.schedule_composer_queue_flush(cx);
                         }
                     }
                     Ok(Err(error)) => {
@@ -51921,6 +52022,7 @@ impl VibexWorkbench {
                         // after the continuation has completed successfully.
                         this.composer_queue_ready_after_continuation_session_ids
                             .insert(continued_session_id.as_str().to_string());
+                        this.schedule_composer_queue_flush(cx);
                     }
                     if !agent_turn_completion_is_active(
                         this.session_generation,

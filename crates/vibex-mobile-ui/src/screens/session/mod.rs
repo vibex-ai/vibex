@@ -7208,9 +7208,9 @@ fn queue_card(
                 .child(action::link(
                     move || {
                         SharedString::from(if manual.get() {
-                            copy::text("Auto", "自动", "自動")
+                            copy::text("Manual", "手动发送", "手動傳送")
                         } else {
-                            copy::text("Manual", "手动", "手動")
+                            copy::text("Auto", "自动发送", "自動傳送")
                         })
                     },
                     move || on_toggle_manual(),

@@ -941,3 +941,51 @@ fn a_client_queue_mutation_never_re_enters_the_workbench() {
         "and only then opens the window and updates the view once"
     );
 }
+
+#[test]
+fn ready_queues_flush_without_waiting_for_workbench_render() {
+    let source = include_str!("app.rs");
+
+    let flush_scheduler = source
+        .split_once("    fn schedule_composer_queue_flush(")
+        .and_then(|(_, tail)| tail.split_once("\n    fn apply_loaded_ui_state("))
+        .map(|(body, _)| body)
+        .expect("schedule_composer_queue_flush should remain inspectable");
+    assert!(
+        flush_scheduler.contains("cx.defer(")
+            && flush_scheduler.contains("cx.update_window(")
+            && flush_scheduler.contains("flush_composer_queue_dispatches_after_continuation("),
+        "deferred queue flush must run through cx.defer + cx.update_window without needing a paint"
+    );
+
+    let signals = source
+        .split_once("    fn apply_runtime_ui_signals(")
+        .and_then(|(_, tail)| tail.split_once("\n    fn load_agent_configured_catalog("))
+        .map(|(body, _)| body)
+        .expect("apply_runtime_ui_signals should remain inspectable");
+    assert!(
+        signals.contains("self.schedule_composer_queue_flush(cx);"),
+        "runtime session updates must flush waiting queues even when Desktop is in the background"
+    );
+
+    let probe = source
+        .split_once("    fn start_auto_continue_probe(")
+        .and_then(|(_, tail)| tail.split_once("\n    fn retry_auto_continue_probe("))
+        .map(|(body, _)| body)
+        .expect("start_auto_continue_probe should remain inspectable");
+    assert!(
+        probe.contains("this.schedule_composer_queue_flush(cx);"),
+        "completion probes must flush waiting queues even when Desktop is not rendering"
+    );
+
+    let remote_dispatch = source
+        .split_once("    pub(super) fn remote_authority_dispatches_composer_queue(")
+        .and_then(|(_, tail)| tail.split_once("\n    fn park_active_composer_queue("))
+        .map(|(body, _)| body)
+        .expect("remote_authority_dispatches_composer_queue should remain inspectable");
+    assert!(
+        remote_dispatch.contains("RemoteServerKind::Desktop")
+            && remote_dispatch.contains("RemoteServerKind::Headless"),
+        "both Desktop and headless vibex-server authorities dispatch their own composer queues"
+    );
+}

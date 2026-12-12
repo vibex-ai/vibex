@@ -1498,7 +1498,7 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
         queued,
         queue_paused,
         queue_manual,
-        on_toggle_queue_manual: Rc::new(|| {}),
+        on_toggle_queue_manual: Rc::new(move || queue_manual.update(|manual| *manual = !*manual)),
         editable_sequence,
         editing,
         on_edit_message: Rc::new(|_, _| {}),
@@ -1821,7 +1821,13 @@ fn the_composer_opens_the_runtime_choices() {
     assert!(app.screen().shows("Continue"));
     assert!(app.screen().shows("Current plan"));
     assert!(app.screen().shows("Pause"));
-    assert!(app.screen().shows("Manual"));
+    assert!(app.screen().shows("Auto"));
+    assert!(!app.screen().shows("Manual"));
+    app.press("role:button[Auto]").unwrap();
+    app.wait_for("Manual").unwrap();
+    assert!(!app.screen().shows("Auto"));
+    app.press("role:button[Manual]").unwrap();
+    app.wait_for("Auto").unwrap();
     assert!(app.screen().shows("Queued · 1"));
     assert!(app.screen().shows("Hold this (+1)"));
     for step in ["Move up", "Move down", "Send now", "Remove"] {
