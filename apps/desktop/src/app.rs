@@ -19657,18 +19657,13 @@ impl VibexWorkbench {
                                 vibex_core::RemoteSidebarOrganizationMutation::RemoveQueuedSend {
                                     session_id,
                                     message_id,
-                                } => {
-                                    if self.remove_queued_send(session_id, *message_id) {
-                                        deferred_queue_work.push(QueueWorkDeferred::ArmClock);
-                                        if let Ok(session_id) = VibexSessionId::parse(session_id) {
-                                            deferred_queue_work.push(
-                                                QueueWorkDeferred::ReleaseHead {
-                                                    session_id,
-                                                    behavior:
-                                                        ComposerQueueDispatchBehavior::Automatic,
-                                                },
-                                            );
-                                        }
+                                } if self.remove_queued_send(session_id, *message_id) => {
+                                    deferred_queue_work.push(QueueWorkDeferred::ArmClock);
+                                    if let Ok(session_id) = VibexSessionId::parse(session_id) {
+                                        deferred_queue_work.push(QueueWorkDeferred::ReleaseHead {
+                                            session_id,
+                                            behavior: ComposerQueueDispatchBehavior::Automatic,
+                                        });
                                     }
                                 }
                                 _ => {}

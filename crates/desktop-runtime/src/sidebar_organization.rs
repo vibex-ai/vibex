@@ -649,6 +649,7 @@ fn dispatch_headless_queue_entry(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_headless_send_now(
     ui_state_path: &Path,
     agent: &crate::AgentHandle,

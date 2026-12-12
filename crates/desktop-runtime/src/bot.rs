@@ -1808,22 +1808,22 @@ impl BotService {
                 }
             }
             let deleted = BotRepository::delete(&conn, bot_id)?;
-            if deleted && let Some(bot) = existing.as_ref() {
-                if let Ok(Some((project, workspace))) =
+            if deleted
+                && let Some(bot) = existing.as_ref()
+                && let Ok(Some((project, workspace))) =
                     WorkspaceRepository::get(&conn, &bot.home_workspace_id)
-                    && self
-                        .home_fs
-                        .is_bot_home_dir(std::path::Path::new(&workspace.root_path))
-                    && let Err(err) = WorkspaceRepository::delete_project(&mut conn, &project.id)
-                {
-                    tracing::warn!(
-                        bot_id = %bot.id,
-                        project_id = %project.id,
-                        workspace_id = %workspace.id,
-                        error = %err,
-                        "failed to soft-delete bot home project during bot deletion"
-                    );
-                }
+                && self
+                    .home_fs
+                    .is_bot_home_dir(std::path::Path::new(&workspace.root_path))
+                && let Err(err) = WorkspaceRepository::delete_project(&mut conn, &project.id)
+            {
+                tracing::warn!(
+                    bot_id = %bot.id,
+                    project_id = %project.id,
+                    workspace_id = %workspace.id,
+                    error = %err,
+                    "failed to soft-delete bot home project during bot deletion"
+                );
             }
             deleted
         };

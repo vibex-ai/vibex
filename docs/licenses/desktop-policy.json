@@ -121,6 +121,7 @@
   "expressionNormalizations": {
     "Apache-2.0 / MIT": "Apache-2.0 OR MIT",
     "Apache-2.0/MIT": "Apache-2.0 OR MIT",
+    "BSD-3-Clause/MIT": "BSD-3-Clause OR MIT",
     "MIT / Apache-2.0": "MIT OR Apache-2.0",
     "MIT/Apache-2.0": "MIT OR Apache-2.0",
     "Unlicense/MIT": "Unlicense OR MIT"
@@ -150,11 +151,11 @@
       "extensions": [
         ".svg"
       ],
-      "expectedFileCount": 240,
-      "treeSha256": "4eb9a8e63e479cd279a075f587a43385374f64f0373441b04fe939639f5ec6f7",
+      "expectedFileCount": 243,
+      "treeSha256": "31c6ad17e78e7c4555ac916f361afca6daaf2911573631b8ff96720e2b237b18",
       "licenseExpression": "AGPL-3.0-or-later AND ISC AND MIT AND CC0-1.0 AND LicenseRef-Third-Party-Brand-Marks",
       "source": "https://github.com/vibex-ai/vibex/tree/main/apps/desktop/assets/icons",
-      "licenseEvidence": "86 Lucide SVGs (ISC); 15 SVG Logos and 3 Simple Icons SVGs (CC0-1.0); 1 Material Icon Theme, 1 VSCode Icons SVG, and 1 Ant Design icon (MIT); 1 Vibex mark and 3 drawn interface icons (AGPL-3.0-or-later); 30 Agent brand SVGs from the Agent Client Protocol registry and official vendor sources; 59 OpenRouter model/provider brand SVGs vectorized from the OpenRouter model catalog and linked provider marks; 24 provider marks from the LobeHub static icon set (MIT), redistributed as monochrome vectors; several monochrome provider marks redrawn from the same vendors' public logos for theme-paintable use. All vendor brand marks are third-party marks: brand names and marks remain the property of their respective owners.",
+      "licenseEvidence": "86 Lucide SVGs (ISC); 15 SVG Logos and 3 Simple Icons SVGs (CC0-1.0); 1 Material Icon Theme, 1 VSCode Icons SVG, and 1 Ant Design icon (MIT); 1 Vibex mark and 6 drawn interface icons (AGPL-3.0-or-later); 30 Agent brand SVGs from the Agent Client Protocol registry and official vendor sources; 59 OpenRouter model/provider brand SVGs vectorized from the OpenRouter model catalog and linked provider marks; 24 provider marks from the LobeHub static icon set (MIT), redistributed as monochrome vectors; several monochrome provider marks redrawn from the same vendors' public logos for theme-paintable use. All vendor brand marks are third-party marks: brand names and marks remain the property of their respective owners.",
       "sourceComponents": [
         {
           "name": "Lucide",
@@ -188,7 +189,7 @@
         },
         {
           "name": "Vibex marks and drawn interface icons",
-          "fileCount": 4,
+          "fileCount": 7,
           "licenseExpression": "AGPL-3.0-or-later",
           "source": "https://github.com/vibex-ai/vibex"
         },
