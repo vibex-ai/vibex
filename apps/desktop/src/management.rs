@@ -55833,9 +55833,13 @@ mod gateway_surface_tests {
         let row = cx
             .debug_bounds(leaked)
             .expect("the first record is laid out");
-        // The far right of the row: past every value, where nothing carries a
-        // handler of its own.
-        let empty = gpui::point(row.right() - px(4.0), row.center().y);
+        // Empty space on the right side of the row, clear of the vertical
+        // scrollbar overlay so the row itself receives the click.
+        let empty_x = cx
+            .debug_bounds("management-gateway-request-cost-0")
+            .map(|cost| (cost.left() - px(8.0)).max(row.left() + px(4.0)))
+            .unwrap_or_else(|| row.right() - px(24.0));
+        let empty = gpui::point(empty_x, row.center().y);
         cx.simulate_click(empty, gpui::Modifiers::none());
         cx.update(|window, cx| {
             let _ = window.draw(cx);

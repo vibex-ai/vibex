@@ -1688,8 +1688,17 @@ fn breadcrumb_segments(path: &Path, home: Option<&Path>, home_label: &str) -> Ve
     // target stays absolute; segments below the home fold would otherwise
     // browse a relative path and fail to list.
     let mut accumulated = folded.unwrap_or_default();
-    for component in visible.components() {
+    let mut components = visible.components().peekable();
+    while let Some(component) = components.next() {
         accumulated.push(component.as_os_str());
+        // On Windows, `C:\media` yields `Prefix("C:")` followed by `RootDir`.
+        // Combine them into one absolute root crumb (`C:\`) instead of
+        // emitting a drive-relative `C:` crumb.
+        if matches!(component, std::path::Component::Prefix(_))
+            && matches!(components.peek(), Some(std::path::Component::RootDir))
+        {
+            continue;
+        }
         let label = accumulated
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -1967,22 +1976,33 @@ mod tests {
 
     #[test]
     fn breadcrumb_segments_outside_home_show_full_path() {
-        let crumbs = breadcrumb_segments(
-            Path::new("/media/backup"),
-            Some(Path::new("/home/ada")),
-            "Home",
-        );
+        let (outside, home, root_label, root_path) = if cfg!(windows) {
+            (
+                Path::new(r"C:\media\backup"),
+                Path::new(r"C:\Users\ada"),
+                r"C:\",
+                Path::new(r"C:\"),
+            )
+        } else {
+            (
+                Path::new("/media/backup"),
+                Path::new("/home/ada"),
+                "/",
+                Path::new("/"),
+            )
+        };
+        let crumbs = breadcrumb_segments(outside, Some(home), "Home");
         assert!(crumbs.iter().all(|crumb| crumb.path.is_absolute()));
         // The leading filesystem-root crumb ("label /", path /) is present
         // and clickable on paths outside the home fold.
-        assert_eq!(crumbs[0].label.as_ref(), "/");
-        assert_eq!(crumbs[0].path, Path::new("/"));
+        assert_eq!(crumbs[0].label.as_ref(), root_label);
+        assert_eq!(crumbs[0].path, root_path);
         assert_eq!(
             crumbs
                 .iter()
                 .map(|crumb| crumb.label.as_ref())
                 .collect::<Vec<_>>(),
-            vec!["/", "media", "backup"]
+            vec![root_label, "media", "backup"]
         );
     }
 
@@ -1999,7 +2019,10 @@ mod tests {
     fn expand_query_resolves_tilde_forms() {
         let home = Path::new("/home/ada");
         assert_eq!(expand_query("~", Some(home)), "/home/ada");
-        assert_eq!(expand_query("~/docs", Some(home)), "/home/ada/docs");
+        assert_eq!(
+            expand_query("~/docs", Some(home)),
+            home.join("docs").to_string_lossy()
+        );
         assert_eq!(expand_query("/opt", Some(home)), "/opt");
         assert_eq!(expand_query("~", None), "");
     }
@@ -2007,7 +2030,12 @@ mod tests {
     #[test]
     fn query_reads_as_path_follows_the_browsed_filesystem() {
         // Local: this machine's absolute paths and its home shorthand.
-        assert!(query_reads_as_path("/opt/vibex", false));
+        let local_absolute = if cfg!(windows) {
+            r"C:\opt\vibex"
+        } else {
+            "/opt/vibex"
+        };
+        assert!(query_reads_as_path(local_absolute, false));
         assert!(query_reads_as_path("~/docs", false));
         assert!(!query_reads_as_path("", false));
         assert!(!query_reads_as_path("vibex", false));

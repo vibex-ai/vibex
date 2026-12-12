@@ -7034,7 +7034,8 @@ impl CodeWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let path_str = html_path.to_string_lossy().to_string();
+        let path_str = normalized_preview_path(&html_path.to_string_lossy())
+            .unwrap_or_else(|| html_path.to_string_lossy().to_string());
         self.ui_surface_previews.insert(path_str.clone(), meta);
         if let Some((browser_tab_id, preview_tab_id)) =
             self.preview.browser_tab_for_preview_path(&path_str)
@@ -33352,9 +33353,11 @@ mod tests {
             else {
                 unreachable!("the entry was filtered to browser tabs")
             };
+            let expected_preview_path = normalized_preview_path(&page.to_string_lossy())
+                .expect("the local page path normalizes");
             assert_eq!(
                 preview_path.as_deref(),
-                Some(page.to_string_lossy().as_ref()),
+                Some(expected_preview_path.as_str()),
                 "the tab remembers the file it renders"
             );
             assert!(workbench.browser_bindings.contains_key(browser_tab_id));

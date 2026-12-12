@@ -6013,6 +6013,7 @@ pub struct AutoRemoteTransport {
     config: AutoRemoteTransportConfig,
     active: Shared<Mutex<ActiveRemoteRoute>>,
     selected: Shared<AsyncMutex<Option<Shared<dyn RemoteTransport>>>>,
+    selected_close_reported: Shared<AtomicBool>,
     transition: Shared<AsyncMutex<()>>,
     state: Shared<Mutex<RemoteConnectionSnapshot>>,
     last_server_info: Shared<Mutex<Option<RemoteServerInfoV2>>>,
@@ -6058,6 +6059,7 @@ impl AutoRemoteTransport {
             config,
             active: Shared::new(Mutex::new(ActiveRemoteRoute::None)),
             selected: Shared::new(AsyncMutex::new(None)),
+            selected_close_reported: Shared::new(AtomicBool::new(false)),
             transition: Shared::new(AsyncMutex::new(())),
             state: Shared::new(Mutex::new(RemoteConnectionSnapshot::default())),
             last_server_info: Shared::new(Mutex::new(None)),
@@ -6137,6 +6139,38 @@ impl AutoRemoteTransport {
         self.selected().await
     }
 
+    async fn selected_for_event_wait(&self) -> BackendResult<Shared<dyn RemoteTransport>> {
+        let terminal_state = self.state.lock().ok().is_some_and(|state| {
+            matches!(
+                state.state,
+                RemoteConnectionState::Revoked | RemoteConnectionState::Incompatible
+            )
+        });
+        if terminal_state {
+            return self.selected_for_operation().await;
+        }
+        if let Some(selected) = self.selected.lock().await.clone() {
+            let snapshot = selected.state();
+            if snapshot.state == RemoteConnectionState::Online {
+                return Ok(selected);
+            }
+            if matches!(
+                snapshot.state,
+                RemoteConnectionState::Revoked | RemoteConnectionState::Incompatible
+            ) {
+                return self.selected_for_operation().await;
+            }
+            // If the underlying transport closed before the consumer polled
+            // `next_domain_event` / `next_event`, still drain its queued
+            // close event once so disconnect listeners and recovery start
+            // immediately instead of blocking across the full backoff budget.
+            if !self.selected_close_reported.load(Ordering::Acquire) {
+                return Ok(selected);
+            }
+        }
+        self.selected_for_operation().await
+    }
+
     async fn reselect_inner(&self, force: bool) -> BackendResult<RemoteServerInfoV2> {
         let _guard = self.transition.lock().await;
         if let Ok(state) = self.state.lock()
@@ -6209,6 +6243,7 @@ impl AutoRemoteTransport {
             .and_then(|slot| slot.clone());
         transport.set_phone_frame_ack_handler(frame_ack_handler);
         *self.selected.lock().await = Some(transport.clone());
+        self.selected_close_reported.store(false, Ordering::Release);
         if let Ok(mut active) = self.active.lock() {
             *active = route;
         }
@@ -6771,18 +6806,21 @@ impl RemoteTransport for AutoRemoteTransport {
 
     fn next_event(&self) -> BackendFuture<'_, Option<RemoteTransportEvent>> {
         Box::pin(async move {
-            let selected = self.selected_for_operation().await?;
+            let selected = self.selected_for_event_wait().await?;
             let result = selected.next_event().await;
             match &result {
                 Ok(Some(RemoteTransportEvent::Closed)) | Ok(None) => {
+                    self.selected_close_reported.store(true, Ordering::Release);
                     self.schedule_reselection(false)
                 }
                 Ok(Some(RemoteTransportEvent::Control(RemoteControlMessageV2::Close(reason))))
                     if close_requires_reselection(reason) =>
                 {
+                    self.selected_close_reported.store(true, Ordering::Release);
                     self.schedule_reselection(false)
                 }
                 Ok(Some(RemoteTransportEvent::Control(RemoteControlMessageV2::Close(reason)))) => {
+                    self.selected_close_reported.store(true, Ordering::Release);
                     let state = match reason.code {
                         RemoteCloseCode::UnsupportedVersion => RemoteConnectionState::Incompatible,
                         RemoteCloseCode::AuthenticationRequired
@@ -6792,6 +6830,7 @@ impl RemoteTransport for AutoRemoteTransport {
                     set_state(&self.state, state, None);
                 }
                 Err(error) if error.kind == BackendErrorKind::Offline => {
+                    self.selected_close_reported.store(true, Ordering::Release);
                     self.schedule_reselection(false)
                 }
                 _ => {}
@@ -6802,18 +6841,21 @@ impl RemoteTransport for AutoRemoteTransport {
 
     fn next_domain_event(&self) -> BackendFuture<'_, Option<RemoteTransportEvent>> {
         Box::pin(async move {
-            let selected = self.selected_for_operation().await?;
+            let selected = self.selected_for_event_wait().await?;
             let result = selected.next_domain_event().await;
             match &result {
                 Ok(Some(RemoteTransportEvent::Closed)) | Ok(None) => {
+                    self.selected_close_reported.store(true, Ordering::Release);
                     self.schedule_reselection(false)
                 }
                 Ok(Some(RemoteTransportEvent::Control(RemoteControlMessageV2::Close(reason))))
                     if close_requires_reselection(reason) =>
                 {
+                    self.selected_close_reported.store(true, Ordering::Release);
                     self.schedule_reselection(false)
                 }
                 Ok(Some(RemoteTransportEvent::Control(RemoteControlMessageV2::Close(reason)))) => {
+                    self.selected_close_reported.store(true, Ordering::Release);
                     let state = match reason.code {
                         RemoteCloseCode::UnsupportedVersion => RemoteConnectionState::Incompatible,
                         RemoteCloseCode::AuthenticationRequired
@@ -6823,6 +6865,7 @@ impl RemoteTransport for AutoRemoteTransport {
                     set_state(&self.state, state, None);
                 }
                 Err(error) if error.kind == BackendErrorKind::Offline => {
+                    self.selected_close_reported.store(true, Ordering::Release);
                     self.schedule_reselection(false)
                 }
                 _ => {}

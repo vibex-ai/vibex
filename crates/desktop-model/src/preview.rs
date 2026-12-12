@@ -710,12 +710,15 @@ impl PreviewState {
 
     /// Finds the browser tab already rendering `path`, if any.
     pub fn browser_tab_for_preview_path(&self, path: &str) -> Option<(&str, &str)> {
+        let normalized = path.trim().replace('\\', "/");
         self.tabs.values().find_map(|tab| match &tab.target {
             PreviewTarget::Browser {
                 browser_tab_id,
                 preview_path: Some(preview_path),
                 ..
-            } if preview_path == path => Some((browser_tab_id.as_str(), tab.id.as_str())),
+            } if preview_path == path || preview_path.replace('\\', "/") == normalized => {
+                Some((browser_tab_id.as_str(), tab.id.as_str()))
+            }
             _ => None,
         })
     }
