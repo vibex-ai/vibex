@@ -25,7 +25,7 @@ use crate::runtime_selection::RuntimeSelectionService;
 /// Backend error code for a durable binding whose authentication source
 /// revision moved. The binding may only be replaced by a durable switch, so the
 /// lifecycle service hands the session to the runtime selection service once.
-const STALE_AUTH_SOURCE_REVISION_CODE: &str = "runtime_auth_source_revision_stale";
+pub(crate) const STALE_AUTH_SOURCE_REVISION_CODE: &str = "runtime_auth_source_revision_stale";
 
 pub const DEFAULT_RUNTIME_CLIENT_HEARTBEAT: Duration = Duration::from_secs(30);
 pub const DEFAULT_RUNTIME_CLIENT_TTL: Duration = Duration::from_secs(90);

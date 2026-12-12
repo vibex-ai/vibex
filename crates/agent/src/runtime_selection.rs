@@ -24,6 +24,7 @@ use vibex_db::{
 };
 
 use crate::adapter::ProviderEvent;
+use crate::runtime_lifecycle::STALE_AUTH_SOURCE_REVISION_CODE;
 use crate::runtime_switch::{
     RuntimeSwitchCoordinator, RuntimeSwitchReconcileReport, RuntimeSwitchRequest,
 };
@@ -32,6 +33,7 @@ use crate::{RuntimeLogContext, RuntimeLogLevel, RuntimeMetricName, RuntimeMetric
 pub const DEFAULT_SEAMLESS_RUNTIME_SWITCH_WAIT_DEADLINE_MS: u64 = 5 * 60 * 1000;
 pub const DEFAULT_RUNTIME_SELECTION_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const DEFAULT_RUNTIME_SELECTION_BROADCAST_CAPACITY: usize = 64;
+const MAX_AUTH_SOURCE_REFRESH_ATTEMPTS: usize = 1024;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedRuntimeSelection {
@@ -396,10 +398,26 @@ impl RuntimeSelectionService {
             && state.runtime_selection_status
                 == Some(SessionRuntimeSelectionStatus::FailedUsingPrevious)
         {
-            self.inner
+            match self
+                .inner
                 .resolver
                 .materialize_current_runtime(&request.session_id)
-                .await?;
+                .await
+            {
+                Ok(()) => {}
+                Err(error) if error.code == STALE_AUTH_SOURCE_REVISION_CODE => {
+                    if !self
+                        .refresh_stale_auth_source_revision(&request.session_id)
+                        .await?
+                    {
+                        self.inner
+                            .resolver
+                            .materialize_current_runtime(&request.session_id)
+                            .await?;
+                    }
+                }
+                Err(error) => return Err(error),
+            }
         }
         let event = self.emit_authoritative(&request.session_id)?;
         if let DesiredRuntimeSwitchEnqueueResult::Enqueued(record) = result {
@@ -456,19 +474,17 @@ impl RuntimeSelectionService {
         if resolved.auth_source_revision == binding.auth_source_revision {
             return Ok(false);
         }
-        let outcome = self
+        let idempotency_key = self.next_refresh_idempotency_key(
+            session_id,
+            &binding_id,
+            resolved.auth_source_revision,
+        )?;
+        let outcome = match self
             .inner
             .coordinator
             .request_switch(RuntimeSwitchRequest {
                 session_id: session_id.clone(),
-                // Deterministic per (binding, revision) so a retry after an
-                // interrupted attempt replays the same durable switch instead
-                // of reserving another one.
-                idempotency_key: format!(
-                    "runtime-refresh:{}:{}",
-                    binding_id.as_str(),
-                    resolved.auth_source_revision
-                ),
+                idempotency_key,
                 expected_revision: state.revision,
                 expected_current_binding_id: Some(binding_id),
                 desired_selection_revision: state.selection_revision,
@@ -479,8 +495,16 @@ impl RuntimeSelectionService {
                 active_work_policy: self.seamless_active_work_policy(),
                 requested_session_config: resolved.session_config,
             })
-            .await?;
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let _ = self.emit_authoritative(session_id);
+                return Err(error);
+            }
+        };
         if outcome.status != RuntimeSwitchStatus::Committed {
+            let _ = self.emit_authoritative(session_id);
             return Err(VibexError::process(
                 "runtime_auth_source_refresh_failed",
                 "runtime could not be refreshed after its authentication source changed",
@@ -491,6 +515,47 @@ impl RuntimeSelectionService {
         }
         self.emit_authoritative(session_id)?;
         Ok(true)
+    }
+
+    fn next_refresh_idempotency_key(
+        &self,
+        session_id: &VibexSessionId,
+        binding_id: &RuntimeBindingId,
+        auth_source_revision: i64,
+    ) -> VibexResult<String> {
+        let base = format!(
+            "runtime-refresh:{}:{}",
+            binding_id.as_str(),
+            auth_source_revision
+        );
+        let conn = open_database(self.inner.coordinator.database_path())?;
+        for attempt in 1..=MAX_AUTH_SOURCE_REFRESH_ATTEMPTS {
+            let candidate = if attempt == 1 {
+                base.clone()
+            } else {
+                format!("{base}:retry-{attempt}")
+            };
+            let Some(existing) =
+                RuntimeSwitchRepository::get_by_idempotency_key(&conn, session_id, &candidate)?
+            else {
+                return Ok(candidate);
+            };
+            if !matches!(
+                existing.status,
+                RuntimeSwitchStatus::Failed
+                    | RuntimeSwitchStatus::Cancelled
+                    | RuntimeSwitchStatus::Superseded
+            ) {
+                // Keep in-flight refreshes deduplicated on the same durable
+                // switch, replay Committed if already done, and fail closed on
+                // AmbiguousExternalEffect instead of automatically retrying.
+                return Ok(candidate);
+            }
+        }
+        Err(VibexError::conflict(
+            "runtime_auth_source_refresh_retry_limit_exceeded",
+            "runtime authentication source refresh exceeded its bounded retry attempts",
+        ))
     }
 
     pub async fn switch_runtime(
@@ -1041,8 +1106,10 @@ mod tests {
     struct TestResolver {
         adapter_id: AcpAdapterId,
         calls: Arc<Mutex<usize>>,
+        auth_source_revision: Arc<Mutex<i64>>,
         initial: Arc<Mutex<Option<ResolvedInitialRuntimeSelection>>>,
         materialize_calls: Arc<Mutex<usize>>,
+        materialize_error: Arc<Mutex<Option<VibexError>>>,
         db_path: PathBuf,
         session_id: VibexSessionId,
         current_binding_id: RuntimeBindingId,
@@ -1054,12 +1121,20 @@ mod tests {
             *self.calls.lock().unwrap()
         }
 
+        fn set_auth_source_revision(&self, revision: i64) {
+            *self.auth_source_revision.lock().unwrap() = revision;
+        }
+
         fn set_initial(&self, initial: Option<ResolvedInitialRuntimeSelection>) {
             *self.initial.lock().unwrap() = initial;
         }
 
         fn materialize_call_count(&self) -> usize {
             *self.materialize_calls.lock().unwrap()
+        }
+
+        fn set_materialize_error(&self, error: Option<VibexError>) {
+            *self.materialize_error.lock().unwrap() = error;
         }
     }
 
@@ -1080,7 +1155,7 @@ mod tests {
             }
             Ok(ResolvedRuntimeSelection {
                 adapter_id: self.adapter_id.clone(),
-                auth_source_revision: 1,
+                auth_source_revision: *self.auth_source_revision.lock().unwrap(),
                 selection: selection.clone(),
                 session_config: Some(serde_json::json!({
                     "model": selection.model_id(),
@@ -1107,6 +1182,9 @@ mod tests {
             session_id: &VibexSessionId,
         ) -> VibexResult<()> {
             *self.materialize_calls.lock().unwrap() += 1;
+            if let Some(error) = self.materialize_error.lock().unwrap().clone() {
+                return Err(error);
+            }
             if session_id != &self.session_id {
                 return Err(VibexError::conflict(
                     "runtime_selection_current_session_mismatch",
@@ -1133,11 +1211,16 @@ mod tests {
     struct TestExecutorState {
         calls: Vec<String>,
         create_delay: Duration,
+        create_error: Option<VibexError>,
     }
 
     impl TestExecutor {
         fn set_create_delay(&self, delay: Duration) {
             self.state.lock().unwrap().create_delay = delay;
+        }
+
+        fn set_create_error(&self, error: Option<VibexError>) {
+            self.state.lock().unwrap().create_error = error;
         }
 
         fn calls(&self) -> Vec<String> {
@@ -1240,6 +1323,9 @@ mod tests {
             _operation: &JournaledOperation,
         ) -> VibexResult<PreparedAttachment> {
             self.record("create_session").await;
+            if let Some(error) = self.state.lock().unwrap().create_error.clone() {
+                return Err(error);
+            }
             Ok(Self::attachment(intent))
         }
 
@@ -1484,8 +1570,10 @@ mod tests {
             let resolver = TestResolver {
                 adapter_id,
                 calls: Arc::new(Mutex::new(0)),
+                auth_source_revision: Arc::new(Mutex::new(1)),
                 initial: Arc::new(Mutex::new(None)),
                 materialize_calls: Arc::new(Mutex::new(0)),
+                materialize_error: Arc::new(Mutex::new(None)),
                 db_path: db_path.clone(),
                 session_id: session_id.clone(),
                 current_binding_id: source_binding.binding_id.clone(),
@@ -1740,6 +1828,166 @@ mod tests {
         assert_eq!(recovered.desired, env.effective);
         assert_eq!(recovered.effective, env.effective);
         assert!(recovered.actionable_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn refresh_stale_auth_source_revision_retries_after_failed_switch() {
+        let env = TestEnvironment::new("refresh-retry-after-fail", 500);
+        env.resolver.set_auth_source_revision(2);
+        env.executor.set_create_error(Some(VibexError::storage(
+            "timeline_decode_failed",
+            "simulated legacy timeline decode failure",
+        )));
+
+        let first_error = env
+            .service
+            .refresh_stale_auth_source_revision(&env.session_id)
+            .await
+            .unwrap_err();
+        assert_eq!(first_error.code, "timeline_decode_failed");
+        let base_key = format!(
+            "runtime-refresh:{}:2",
+            env.source_binding.binding_id.as_str()
+        );
+        assert_eq!(
+            env.switch_by_key(&base_key).status,
+            RuntimeSwitchStatus::Failed
+        );
+        let failed_state = env.service.get_selection_state(&env.session_id).unwrap();
+        assert_eq!(
+            failed_state.status,
+            SessionRuntimeSelectionStatus::FailedUsingPrevious
+        );
+
+        env.executor.set_create_error(None);
+        let refreshed = env
+            .service
+            .refresh_stale_auth_source_revision(&env.session_id)
+            .await
+            .unwrap();
+        assert!(refreshed);
+
+        let retry_key = format!("{base_key}:retry-2");
+        assert_eq!(
+            env.switch_by_key(&retry_key).status,
+            RuntimeSwitchStatus::Committed
+        );
+        let ready = env.service.get_selection_state(&env.session_id).unwrap();
+        assert_eq!(ready.status, SessionRuntimeSelectionStatus::Ready);
+        assert!(ready.actionable_error.is_none());
+        assert_ne!(
+            ready.current_binding_id.as_ref(),
+            Some(&env.source_binding.binding_id)
+        );
+        let conn = open_database(&env.db_path).unwrap();
+        let new_binding =
+            RuntimeBindingRepository::get(&conn, ready.current_binding_id.as_ref().unwrap())
+                .unwrap()
+                .unwrap();
+        assert_eq!(new_binding.auth_source_revision, 2);
+    }
+
+    #[tokio::test]
+    async fn refresh_stale_auth_source_revision_does_not_retry_ambiguous_switch() {
+        let env = TestEnvironment::new("refresh-fail-closed-ambiguous", 500);
+        env.resolver.set_auth_source_revision(2);
+        env.executor.set_create_error(Some(VibexError::storage(
+            "timeline_decode_failed",
+            "simulated failure before forcing ambiguous status",
+        )));
+
+        let _ = env
+            .service
+            .refresh_stale_auth_source_revision(&env.session_id)
+            .await
+            .unwrap_err();
+        let base_key = format!(
+            "runtime-refresh:{}:2",
+            env.source_binding.binding_id.as_str()
+        );
+        let first_switch = env.switch_by_key(&base_key);
+        let conn = open_database(&env.db_path).unwrap();
+        conn.execute(
+            "UPDATE runtime_switches SET status = 'ambiguous_external_effect' WHERE switch_id = ?1",
+            [first_switch.switch_id.as_str()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let create_calls_before = env
+            .executor
+            .calls()
+            .iter()
+            .filter(|call| call.as_str() == "create_session")
+            .count();
+        env.executor.set_create_error(None);
+
+        let error = env
+            .service
+            .refresh_stale_auth_source_revision(&env.session_id)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "runtime_auth_source_refresh_failed");
+        let create_calls_after = env
+            .executor
+            .calls()
+            .iter()
+            .filter(|call| call.as_str() == "create_session")
+            .count();
+        assert_eq!(create_calls_after, create_calls_before);
+        let conn = open_database(&env.db_path).unwrap();
+        assert!(
+            RuntimeSwitchRepository::get_by_idempotency_key(
+                &conn,
+                &env.session_id,
+                &format!("{base_key}:retry-2"),
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_unchanged_selection_retry_refreshes_stale_auth_source_revision() {
+        let env = TestEnvironment::new("retry-current-stale-auth", 500);
+        env.resolver.set_auth_source_revision(2);
+        env.executor.set_create_error(Some(VibexError::storage(
+            "timeline_decode_failed",
+            "simulated legacy timeline decode failure",
+        )));
+        let _ = env
+            .service
+            .refresh_stale_auth_source_revision(&env.session_id)
+            .await
+            .unwrap_err();
+
+        env.executor.set_create_error(None);
+        env.resolver
+            .set_materialize_error(Some(VibexError::conflict(
+                STALE_AUTH_SOURCE_REVISION_CODE,
+                "current binding auth source revision is stale",
+            )));
+
+        let recovered = env
+            .service
+            .set_desired_runtime(env.request("retry-current-stale", 0, "model-source"))
+            .await
+            .unwrap();
+        assert_eq!(env.resolver.materialize_call_count(), 1);
+        assert_eq!(recovered.status, SessionRuntimeSelectionStatus::Ready);
+        assert!(recovered.actionable_error.is_none());
+        assert_ne!(
+            recovered.current_binding_id.as_ref(),
+            Some(&env.source_binding.binding_id)
+        );
+        let retry_key = format!(
+            "runtime-refresh:{}:2:retry-2",
+            env.source_binding.binding_id.as_str()
+        );
+        assert_eq!(
+            env.switch_by_key(&retry_key).status,
+            RuntimeSwitchStatus::Committed
+        );
     }
 
     #[tokio::test]

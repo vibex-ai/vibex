@@ -801,6 +801,7 @@ impl MessageSubmissionCoordinator {
     }
 
     async fn await_runtime(&self, record: &MessageSubmissionRecord) -> VibexResult<()> {
+        let mut attempted_failed_current_recovery = false;
         loop {
             let current = self.required_submission(&record.submission_id)?;
             if current.status != MessageSubmissionStatus::AwaitingRuntime {
@@ -926,32 +927,77 @@ impl MessageSubmissionCoordinator {
             } else if state.status == SessionRuntimeSelectionStatus::FailedUsingPrevious
                 && state.pending_switch_id.is_none()
             {
-                let error_code = state
-                    .actionable_error
-                    .as_ref()
-                    .map(|error| error.code.as_str())
-                    .unwrap_or("message_submission_runtime_unavailable");
-                // The product sentence alone ("configuration unavailable")
-                // tells the reader nothing about which model or option the
-                // Agent refused, so a recorded refusal travels with it.
-                let error_detail = state
-                    .actionable_error
-                    .as_ref()
-                    .map(|error| match error.detail.as_deref() {
-                        Some(detail) => format!("{} {detail}", error.message),
-                        None => error.message.clone(),
-                    })
-                    .unwrap_or_else(|| "required runtime did not become effective".to_string());
-                let conn = self.open_connection()?;
-                MessageSubmissionRepository::fail(
-                    &conn,
-                    &current.submission_id,
-                    MessageSubmissionStatus::AwaitingRuntime,
-                    &safe_error_code(error_code),
-                    Some(&safe_error_detail(&error_detail)),
-                )?;
-                self.record_queue_wait(&current, RuntimeMetricResult::Failure);
-                return Ok(());
+                if !attempted_failed_current_recovery
+                    && state.effective == current.desired_runtime_selection
+                    && state.current_binding_id.is_some()
+                {
+                    let result = self
+                        .runtime_selection
+                        .set_desired_runtime(SetDesiredAgentSessionRuntimeRequest {
+                            session_id: current.session_id.clone(),
+                            idempotency_key: format!(
+                                "message-recover:{}",
+                                current.submission_id.as_str()
+                            ),
+                            expected_revision: state.session_revision,
+                            expected_selection_revision: state.selection_revision,
+                            desired: current.desired_runtime_selection.clone(),
+                            interaction: RuntimeSelectionInteraction::Seamless,
+                        })
+                        .await;
+                    match result {
+                        Ok(next) => {
+                            attempted_failed_current_recovery = true;
+                            if next.desired != current.desired_runtime_selection {
+                                let mut conn = self.open_connection()?;
+                                MessageSubmissionRepository::normalize_runtime_selection(
+                                    &mut conn,
+                                    &current.submission_id,
+                                    &current.desired_runtime_selection,
+                                    &next.desired,
+                                )?;
+                            }
+                            if let Some(switch_id) = next.pending_switch_id.as_ref() {
+                                let conn = self.open_connection()?;
+                                MessageSubmissionRepository::associate_required_switch(
+                                    &conn,
+                                    &current.submission_id,
+                                    switch_id,
+                                )?;
+                            }
+                            continue;
+                        }
+                        Err(error) if is_runtime_revision_conflict(&error) => {}
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    let error_code = state
+                        .actionable_error
+                        .as_ref()
+                        .map(|error| error.code.as_str())
+                        .unwrap_or("message_submission_runtime_unavailable");
+                    // The product sentence alone ("configuration unavailable")
+                    // tells the reader nothing about which model or option the
+                    // Agent refused, so a recorded refusal travels with it.
+                    let error_detail = state
+                        .actionable_error
+                        .as_ref()
+                        .map(|error| match error.detail.as_deref() {
+                            Some(detail) => format!("{} {detail}", error.message),
+                            None => error.message.clone(),
+                        })
+                        .unwrap_or_else(|| "required runtime did not become effective".to_string());
+                    let conn = self.open_connection()?;
+                    MessageSubmissionRepository::fail(
+                        &conn,
+                        &current.submission_id,
+                        MessageSubmissionStatus::AwaitingRuntime,
+                        &safe_error_code(error_code),
+                        Some(&safe_error_detail(&error_detail)),
+                    )?;
+                    self.record_queue_wait(&current, RuntimeMetricResult::Failure);
+                    return Ok(());
+                }
             } else if state.desired == current.desired_runtime_selection {
                 if let Some(switch_id) = state.pending_switch_id.as_ref() {
                     let conn = self.open_connection()?;
@@ -1791,6 +1837,8 @@ mod tests {
         set_calls: AtomicUsize,
         fresh_calls: AtomicUsize,
         normalized_desired: Mutex<Option<SessionRuntimeSelection>>,
+        set_desired_error: Mutex<Option<VibexError>>,
+        keep_failed_on_set: AtomicBool,
     }
 
     #[async_trait]
@@ -1836,10 +1884,16 @@ mod tests {
             request: SetDesiredAgentSessionRuntimeRequest,
         ) -> VibexResult<AgentSessionRuntimeSelectionState> {
             self.set_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(error) = self.set_desired_error.lock().unwrap().clone() {
+                return Err(error);
+            }
             let mut states = self.states.lock().unwrap();
             let state = states.get_mut(&request.session_id).ok_or_else(|| {
                 VibexError::validation("session_not_found", "Agent session was not found")
             })?;
+            if self.keep_failed_on_set.load(Ordering::SeqCst) {
+                return Ok(state.clone());
+            }
             let resolved = self
                 .normalized_desired
                 .lock()
@@ -1849,6 +1903,7 @@ mod tests {
             state.desired = resolved.clone();
             state.effective = resolved;
             state.status = SessionRuntimeSelectionStatus::Ready;
+            state.actionable_error = None;
             state.selection_revision += 1;
             state.pending_switch_id = None;
             Ok(state.clone())
@@ -2174,6 +2229,8 @@ mod tests {
             set_calls: AtomicUsize::new(0),
             fresh_calls: AtomicUsize::new(0),
             normalized_desired: Mutex::new(None),
+            set_desired_error: Mutex::new(None),
+            keep_failed_on_set: AtomicBool::new(false),
         });
         let dispatcher = Arc::new(MockDispatcher {
             db_path: db_path.to_path_buf(),
@@ -2870,6 +2927,111 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, "runtime_switch_configuration_unavailable");
+        assert_eq!(dispatcher.calls.load(Ordering::SeqCst), 0);
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn failed_current_runtime_with_binding_recovers_and_dispatches_on_new_submission() {
+        let db_path = temp_db_path("runtime-failed-current-recover");
+        let initial = selection("gpt-5");
+        let session_id = seed_session(&db_path, "runtime-failed-current-recover", initial.clone());
+        let (coordinator, runtime, dispatcher) =
+            harness(&db_path, &session_id, initial.clone(), false);
+        runtime.states.lock().unwrap().insert(
+            session_id.clone(),
+            AgentSessionRuntimeSelectionState {
+                desired: initial.clone(),
+                effective: initial.clone(),
+                status: SessionRuntimeSelectionStatus::FailedUsingPrevious,
+                session_revision: 0,
+                selection_revision: 1,
+                current_binding_id: Some(RuntimeBindingId::new()),
+                activation_generation: 1,
+                pending_switch_id: None,
+                actionable_error: Some(
+                    RuntimeSelectionActionableError::new(
+                        "timeline_decode_failed",
+                        "previous refresh failed",
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            },
+        );
+
+        let items = coordinator
+            .submit(request(&session_id, "recover-current", initial))
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(runtime.set_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(dispatcher.calls.load(Ordering::SeqCst), 1);
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn failed_current_runtime_recovery_failure_settles_submission_without_looping() {
+        let db_path = temp_db_path("runtime-failed-current-stay-failed");
+        let initial = selection("gpt-5");
+        let session_id = seed_session(
+            &db_path,
+            "runtime-failed-current-stay-failed",
+            initial.clone(),
+        );
+        let (coordinator, runtime, dispatcher) =
+            harness(&db_path, &session_id, initial.clone(), false);
+        runtime.keep_failed_on_set.store(true, Ordering::SeqCst);
+        runtime.states.lock().unwrap().insert(
+            session_id.clone(),
+            AgentSessionRuntimeSelectionState {
+                desired: initial.clone(),
+                effective: initial.clone(),
+                status: SessionRuntimeSelectionStatus::FailedUsingPrevious,
+                session_revision: 0,
+                selection_revision: 1,
+                current_binding_id: Some(RuntimeBindingId::new()),
+                activation_generation: 1,
+                pending_switch_id: None,
+                actionable_error: Some(
+                    RuntimeSelectionActionableError::new(
+                        "timeline_decode_failed",
+                        "previous refresh failed",
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            },
+        );
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            coordinator.submit(request(
+                &session_id,
+                "recover-current-still-failed",
+                initial.clone(),
+            )),
+        )
+        .await
+        .expect("failed recovery must settle without looping")
+        .unwrap_err();
+        assert_eq!(error.code, "timeline_decode_failed");
+        assert_eq!(runtime.set_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(dispatcher.calls.load(Ordering::SeqCst), 0);
+
+        *runtime.set_desired_error.lock().unwrap() = Some(VibexError::process(
+            "runtime_auth_source_refresh_failed",
+            "refresh still failing",
+        ));
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            coordinator.submit(request(&session_id, "recover-current-error", initial)),
+        )
+        .await
+        .expect("errored recovery must settle without looping")
+        .unwrap_err();
+        assert_eq!(error.code, "runtime_auth_source_refresh_failed");
+        assert_eq!(runtime.set_calls.load(Ordering::SeqCst), 2);
         assert_eq!(dispatcher.calls.load(Ordering::SeqCst), 0);
         cleanup_db(db_path);
     }
