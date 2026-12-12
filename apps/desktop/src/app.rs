@@ -20,6 +20,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 mod bot_nsh_host;
 #[path = "bot_wiring.rs"]
 mod bot_wiring;
+#[path = "composer_rephrase.rs"]
+mod composer_rephrase;
+use composer_rephrase::ComposerRephrase;
 #[path = "inline_tokens.rs"]
 mod inline_tokens;
 #[path = "message_schedule.rs"]
@@ -246,10 +249,10 @@ use crate::actions::{
     CloseSessionPane, FocusNextSessionPane, FocusPrevSessionPane, FocusSettingsSearch,
     FocusWorkspaceSearch, FormatActiveFile, GoToLineInEditor, NavigateBack, NavigateForward,
     NewSession, OpenCommandPalette, OpenConversationFind, OpenDocumentOutline, OpenQuickOpen,
-    OpenRuntimeManager, OpenSettings, PairMobileDevice, RedoImageEdit, RetryRuntime,
-    SaveActiveFile, SendSelectionToChat, SplitSessionDown, SplitSessionRight, ToggleComposerMode,
-    ToggleLineComment, TogglePreview, ToggleRightRail, ToggleSidebar, UndoImageEdit, ZoomEditorIn,
-    ZoomEditorOut, ZoomEditorReset,
+    OpenRuntimeManager, OpenSettings, PairMobileDevice, RedoImageEdit, RephraseComposerDraft,
+    RetryRuntime, SaveActiveFile, SendSelectionToChat, SplitSessionDown, SplitSessionRight,
+    ToggleComposerMode, ToggleLineComment, TogglePreview, ToggleRightRail, ToggleSidebar,
+    UndoImageEdit, ZoomEditorIn, ZoomEditorOut, ZoomEditorReset,
 };
 
 use crate::activity_indicator::ActivityIndicator;
@@ -1734,6 +1737,9 @@ const COMPOSER_INSTRUMENT_HOVER_INK: f32 = 0.92;
 const COMPOSER_ATTACH_HOVER_KEY: &str = "composer:attach";
 const COMPOSER_EXPAND_HOVER_KEY: &str = "composer:expand";
 const COMPOSER_TERMINAL_HOVER_KEY: &str = "composer:terminal";
+const COMPOSER_REPHRASE_HOVER_KEY: &str = "composer:rephrase";
+/// The prompt rephraser's mark: Lucide's `wand-sparkles` (ISC).
+const COMPOSER_REPHRASE_ICON: &str = "icons/vibex/wand-sparkles.svg";
 /// How much of the square it is given `ProgressCircle` actually paints.
 ///
 /// The kit draws its ring at three quarters of the size it is handed, so a
@@ -5526,7 +5532,7 @@ fn composer_wrapped_rows(input: &TextareaState, text: &str) -> usize {
 /// The width the one-line bar gives its input.
 ///
 /// The bar is one row, so its input is whatever the surface leaves after the
-/// controls beside the text: attach and expand are each
+/// controls beside the text: attach, expand and the rephraser's wand are each
 /// [`COMPOSER_SLIM_ROW_CONTROL_SIZE`], the send action is
 /// [`COMPOSER_SLIM_PRIMARY_ACTION_SIZE`], the gaps are the row's own, and the
 /// run-configuration control is the one variable width the caller measures.
@@ -5560,7 +5566,8 @@ fn composer_slim_input_width(
     (surface_width
         - 2.0 * COMPOSER_SLIM_HORIZONTAL_PADDING
         - 2.0
-        - 4.0 * 8.0
+        - 5.0 * 8.0
+        - COMPOSER_SLIM_ROW_CONTROL_SIZE
         - COMPOSER_SLIM_ROW_CONTROL_SIZE
         - COMPOSER_SLIM_ROW_CONTROL_SIZE
         - COMPOSER_SLIM_PRIMARY_ACTION_SIZE
@@ -8434,6 +8441,8 @@ pub struct SessionView {
     composer_history: ComposerHistoryState,
     composer_expanded: bool,
     composer_run_tray_collapsed: bool,
+    /// The prompt rephraser's panel, run and Undo for this view's draft.
+    composer_rephrase: Option<ComposerRephrase>,
     /// The session whose draft the surface's height morph last painted. A
     /// borrow that moved to another session snaps the morph instead of
     /// gliding between two sessions' heights.
@@ -8617,6 +8626,7 @@ impl SessionView {
             composer_history: ComposerHistoryState::default(),
             composer_expanded: false,
             composer_run_tray_collapsed: false,
+            composer_rephrase: None,
             composer_surface_session: None,
             composer_density_probe: None,
             composer_applied_placeholder: SharedString::default(),
@@ -15024,6 +15034,9 @@ fn subscribe_composer_input(
                 // the arrows stop walking history and the preserved draft is
                 // dropped instead of overwriting the edit later.
                 this.reset_composer_history();
+                // An edit retires the rephraser's Undo: restoring the old
+                // draft now would throw the edit away.
+                this.expire_composer_rephrase_undo(cx);
                 this.sync_inline_composer_attachments(false, cx);
                 this.sync_composer_command_entry(ComposerTarget::Session, cx);
                 this.refresh_suggestions(ComposerTarget::Session, window, cx);
@@ -63433,6 +63446,23 @@ impl VibexWorkbench {
         });
     }
 
+    /// The rephraser's shortcut acts on the selected session's Composer: the
+    /// first press opens the panel, a press on an open, ready panel runs it.
+    fn on_rephrase_composer_draft(
+        &mut self,
+        _: &RephraseComposerDraft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.onboarding.open
+            || !self.conversation_context_active()
+            || self.composer_terminal_mode
+        {
+            return;
+        }
+        self.toggle_composer_rephrase_from_shortcut(window, cx);
+    }
+
     fn insert_composer_text_reference(
         &mut self,
         text: String,
@@ -96853,6 +96883,21 @@ impl VibexWorkbench {
         // slim bar's own row or the full box's control row — so the branch
         // that mounts it takes it out of the slot.
         let mut primary_action = Some(primary_action);
+        // The prompt rephraser's wand rides the bottom-right controls just
+        // before the run configuration, in either density, and takes the
+        // seat size of the row it lands on. Its Undo pill rides above the
+        // surface, so it never chooses the density.
+        let mut rephrase_control = Some(self.render_composer_rephrase_control(
+            if composer_is_slim {
+                COMPOSER_SLIM_ROW_CONTROL_SIZE
+            } else {
+                primary_action_size
+            },
+            composer_draft.as_str(),
+            enabled,
+            cx,
+        ));
+        let rephrase_undo = self.render_composer_rephrase_undo(cx);
         v_flex()
             .id("agent-composer")
             .relative()
@@ -97119,6 +97164,19 @@ impl VibexWorkbench {
                                 .min_w_0()
                                 .pb_2()
                                 .child(status),
+                        )
+                    })
+                    // The rephraser's Undo rides above the docked trays (queue,
+                    // goal, phone strip), which sit flush on the surface, and
+                    // stays visible even when the run trays are collapsed.
+                    .when_some(rephrase_undo, |this, undo| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
+                                .pb_2()
+                                .child(undo),
                         )
                     })
                     .when(tray_collapsible, |this| {
@@ -97731,6 +97789,7 @@ impl VibexWorkbench {
                                                         cx.notify();
                                                     })),
                                             ))
+                                            .children(rephrase_control.take())
                                             .children(runtime_controls_cascade.take())
                                             .children(primary_action.take())
                                         } else {
@@ -97877,6 +97936,7 @@ impl VibexWorkbench {
                                                     )
                                                 },
                                             )
+                                            .children(rephrase_control.take())
                                             .children(runtime_controls_cascade.take()),
                                     )
                                     .child(
@@ -110952,6 +111012,7 @@ const FOUNDATION_SHORTCUTS: &[(&str, &str)] = &[
     ("toggle_preview", "cmd-shift-e"),
     ("toggle_right_rail", "cmd-shift-r"),
     ("toggle_composer_mode", "cmd-shift-t"),
+    ("rephrase_composer_draft", "cmd-shift-e"),
     ("open_settings", "cmd-,"),
     ("open_runtime_manager", "cmd-shift-o"),
     ("open_conversation_find", "cmd-f"),
@@ -111018,6 +111079,14 @@ fn shortcut_action_label(action: &str, strings: &'static Strings) -> &'static st
             "Toggle conversation / terminal",
             "切换对话/终端模式",
             "切換對話/終端機模式",
+        ),
+        "rephrase_composer_draft" => locale::text_for(
+            locale,
+            "Rephrase draft with Helper AI",
+            // The shortcuts page keeps its Chinese labels free of Latin
+            // letters, so these name the action without the "AI" acronym.
+            "改写输入框草稿",
+            "改寫輸入框草稿",
         ),
         "open_settings" => locale::text_for(locale, "Open settings", "打开设置", "開啟設定"),
         "open_runtime_manager" => {
@@ -111127,7 +111196,9 @@ fn shortcut_action_group(action: &str, strings: &'static Strings) -> &'static st
         | "focus_next_session_pane"
         | "focus_prev_session_pane"
         | "close_session_pane" => locale::text_for(locale, "Workbench", "工作台", "工作台"),
-        "toggle_composer_mode" => locale::text_for(locale, "Composer", "输入框", "輸入框"),
+        "toggle_composer_mode" | "rephrase_composer_draft" => {
+            locale::text_for(locale, "Composer", "输入框", "輸入框")
+        }
         "new_session"
         | "open_settings"
         | "open_conversation_find"
@@ -129369,6 +129440,7 @@ impl Render for VibexWorkbench {
             .on_action(cx.listener(Self::on_zoom_editor_out))
             .on_action(cx.listener(Self::on_zoom_editor_reset))
             .on_action(cx.listener(Self::on_send_selection_to_chat))
+            .on_action(cx.listener(Self::on_rephrase_composer_draft))
             .on_action(cx.listener(Self::on_navigate_back))
             .on_action(cx.listener(Self::on_close_session_pane))
             .on_action(cx.listener(Self::on_split_session_right))
@@ -130283,6 +130355,9 @@ fn bind_action(
         "toggle_composer_mode" | "vibex::ToggleComposerMode" => {
             push!(ToggleComposerMode, "vibex::ToggleComposerMode")
         }
+        "rephrase_composer_draft" | "vibex::RephraseComposerDraft" => {
+            push!(RephraseComposerDraft, "vibex::RephraseComposerDraft")
+        }
         "open_settings" | "vibex::OpenSettings" => push!(OpenSettings, "vibex::OpenSettings"),
         "open_runtime_manager" | "vibex::OpenRuntimeManager" => {
             push!(OpenRuntimeManager, "vibex::OpenRuntimeManager")
@@ -130357,6 +130432,7 @@ fn action_name(action: &str) -> &'static str {
         "toggle_preview" => "vibex::TogglePreview",
         "toggle_right_rail" => "vibex::ToggleRightRail",
         "toggle_composer_mode" => "vibex::ToggleComposerMode",
+        "rephrase_composer_draft" => "vibex::RephraseComposerDraft",
         "open_settings" => "vibex::OpenSettings",
         "open_runtime_manager" => "vibex::OpenRuntimeManager",
         "open_conversation_find" => "vibex::OpenConversationFind",
@@ -131733,6 +131809,12 @@ fn helper_ai_saved_provider_missing(state: &HelperAiUiState, catalog: &HelperAiC
             .provider_profile_id
             .as_ref()
             .is_some_and(|id| !catalog.providers.iter().any(|provider| &provider.id == id))
+}
+
+/// Where the Helper AI preferences send a call, or `None` when the source is
+/// off or incomplete. Delegates to `HelperAiUiState::target`.
+fn helper_ai_target(state: &HelperAiUiState) -> Option<vibex_core::HelperTarget> {
+    state.target()
 }
 
 /// The Test button's request, or `None` when the source is off or incomplete.
@@ -154807,11 +154889,12 @@ mod tests {
         let surface = 1152.0;
         let trigger = COMPOSER_SLIM_RUNTIME_TRIGGER_MAX_WIDTH;
         let wide = composer_slim_input_width(surface, trigger, None);
-        // Minus the row's insets, hairline, four 8px gaps, the fixed controls
-        // (attach 30 + expand 30 + send 32) and the widest runtime chip.
+        // Minus the row's insets, hairline, five 8px gaps, the fixed controls
+        // (attach 30 + expand 30 + rephrase 30 + send 32) and the widest
+        // runtime chip.
         assert_eq!(
             wide,
-            1152.0 - 20.0 - 2.0 - 32.0 - 92.0 - COMPOSER_RUNTIME_CHIP_MAX_WIDTH
+            1152.0 - 20.0 - 2.0 - 40.0 - 122.0 - COMPOSER_RUNTIME_CHIP_MAX_WIDTH
         );
         // The estimate and the chip share one cap: drift between them is how
         // the probe wraps a line later than the painted bar.
@@ -154828,7 +154911,7 @@ mod tests {
         );
         assert_eq!(compact, wide + COMPOSER_RUNTIME_CHIP_MAX_WIDTH - 32.0);
         // No runtime selection and nothing to enable: the row is just the text
-        // and the three fixed controls.
+        // and the four fixed controls.
         let bare = composer_slim_input_width(
             surface,
             composer_slim_runtime_control_width(false, false, false),

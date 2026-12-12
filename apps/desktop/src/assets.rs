@@ -817,6 +817,15 @@ const VIBEX_ASSETS: &[(&str, &[u8])] = &[
     // The Provider section's filter-and-sort button draws this glyph. It lives
     // outside the gpui-kit default bundle, so naming it there resolved to an
     // unregistered path and the button drew an empty frame.
+    // The Composer's prompt rephraser. It is Lucide's `wand-sparkles` (ISC, the
+    // same set `gpui-kit-assets` bundles), which the kit's curated list lacks.
+    (
+        "icons/vibex/wand-sparkles.svg",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/icons/wand-sparkles.svg"
+        )),
+    ),
     (
         "icons/vibex/funnel.svg",
         include_bytes!(concat!(
