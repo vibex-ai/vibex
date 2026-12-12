@@ -243,6 +243,24 @@ impl SidebarOrganizationState {
         ordered_session_projects: &[(String, String)],
         retained_member_ids: &BTreeSet<String>,
     ) {
+        self.reconcile_with_group_members_and_pins(
+            ordered_project_ids,
+            ordered_session_projects,
+            retained_member_ids,
+            &BTreeSet::new(),
+        );
+    }
+
+    /// Reconciles organization placements while keeping pinned sessions in
+    /// their own slot band so a pinned row never steals a newly created
+    /// session's position above folders and session groups.
+    pub fn reconcile_with_group_members_and_pins(
+        &mut self,
+        ordered_project_ids: &[String],
+        ordered_session_projects: &[(String, String)],
+        retained_member_ids: &BTreeSet<String>,
+        pinned_session_ids: &BTreeSet<String>,
+    ) {
         self.normalize();
         let valid_project_ids = ordered_project_ids.iter().cloned().collect::<BTreeSet<_>>();
         let session_projects = ordered_session_projects
@@ -374,22 +392,31 @@ impl SidebarOrganizationState {
                 new_sessions.push((item, project_id.clone()));
             }
         }
-        for (item, project_id) in new_sessions {
-            // A newly discovered session is the only item allowed to move when
-            // the authoritative list changes. Insert it before the first root
-            // session in its project instead of appending it to the placement
-            // tail. The subsequent root-session alignment can then update the
-            // session order without shifting existing sessions across folders.
+        // Newly discovered sessions default to landing above folders, session
+        // groups, and existing sessions (and below pinned rows, which are
+        // partitioned above this band when projected). Iterating in reverse
+        // preserves their relative order from `ordered_session_projects`.
+        for (item, project_id) in new_sessions.into_iter().rev() {
             let insertion_index = self
                 .placements
                 .iter()
                 .position(|placement| {
                     placement.parent_folder_id.is_none()
-                        && matches!(
-                            &placement.item,
-                            SidebarOrganizationItem::Session(existing_id)
-                                if session_projects.get(existing_id) == Some(&project_id)
-                        )
+                        && match &placement.item {
+                            SidebarOrganizationItem::Folder(folder_id) => {
+                                self.folders.get(folder_id).is_some_and(|folder| {
+                                    folder.project_id.as_deref() == Some(project_id.as_str())
+                                })
+                            }
+                            SidebarOrganizationItem::Group(group_id) => self
+                                .groups
+                                .get(group_id)
+                                .is_some_and(|group| group.project_id == project_id),
+                            SidebarOrganizationItem::Session(existing_id) => {
+                                session_projects.get(existing_id) == Some(&project_id)
+                            }
+                            SidebarOrganizationItem::Project(_) => false,
+                        }
                 })
                 .unwrap_or(self.placements.len());
             self.placements.insert(
@@ -401,7 +428,7 @@ impl SidebarOrganizationState {
             );
         }
         self.enforce_placement_limit();
-        self.align_root_session_order(ordered_session_projects);
+        self.align_root_session_order(ordered_session_projects, pinned_session_ids);
         self.collapsed_folder_ids
             .retain(|id| self.folders.contains_key(id));
         self.collapsed_group_ids
@@ -1407,20 +1434,29 @@ impl SidebarOrganizationState {
         if parent_folder_id.is_none() {
             // Newly discovered items without a placement fall back to the scope
             // root; placed items must appear only below their recorded parent.
-            // Only this branch needs to know which items are placed at all, so
-            // the other callers — every folder level of every render — do not
-            // pay for collecting the placement set.
+            // Unplaced sessions default above folders, groups, and older
+            // sessions (below pinned items once projected), while other
+            // unplaced items stay at the tail.
             let placed = self
                 .placements
                 .iter()
                 .map(|placement| placement.item.clone())
                 .collect::<BTreeSet<_>>();
-            children.extend(
-                available_items
-                    .iter()
-                    .filter(|item| !placed.contains(*item) && seen.insert((*item).clone()))
-                    .cloned(),
-            );
+            let mut unplaced_sessions = Vec::new();
+            let mut unplaced_other = Vec::new();
+            for item in available_items {
+                if !placed.contains(item) && seen.insert(item.clone()) {
+                    if matches!(item, SidebarOrganizationItem::Session(_)) {
+                        unplaced_sessions.push(item.clone());
+                    } else {
+                        unplaced_other.push(item.clone());
+                    }
+                }
+            }
+            if !unplaced_sessions.is_empty() {
+                children.splice(0..0, unplaced_sessions);
+            }
+            children.extend(unplaced_other);
         }
         children
     }
@@ -1604,8 +1640,10 @@ impl SidebarOrganizationState {
     /// [`Self::move_into`] only re-parents items that already carry a placement.
     /// A Session created moments ago has none yet, so the new-session flow needs
     /// an insert that honors the same scope rule: an item only lands in a folder
-    /// that shares its scope. The item becomes the folder's last child, exactly
-    /// where a drop into that folder would have put it.
+    /// that shares its scope. A newly created session is inserted ahead of the
+    /// folder's existing children (subfolders, session groups, and older
+    /// sessions) so it sits right below pinned rows; other items append at the
+    /// end, matching a drop into that folder.
     pub fn place_into_folder(
         &mut self,
         item: &SidebarOrganizationItem,
@@ -1622,7 +1660,11 @@ impl SidebarOrganizationState {
         {
             return self.move_into(item, target_folder_id, session_projects);
         }
-        let insertion_index = self.folder_child_insertion_index(target_folder_id);
+        let insertion_index = if matches!(item, SidebarOrganizationItem::Session(_)) {
+            self.folder_first_child_insertion_index(target_folder_id)
+        } else {
+            self.folder_child_insertion_index(target_folder_id)
+        };
         self.placements.insert(
             insertion_index,
             SidebarOrganizationPlacement {
@@ -1631,6 +1673,24 @@ impl SidebarOrganizationState {
             },
         );
         true
+    }
+
+    /// Where a newly created session filed directly into `target_folder_id`
+    /// belongs: ahead of the folder's existing children, or directly below the
+    /// folder row when it has none.
+    fn folder_first_child_insertion_index(&self, target_folder_id: &str) -> usize {
+        self.placements
+            .iter()
+            .position(|placement| placement.parent_folder_id.as_deref() == Some(target_folder_id))
+            .unwrap_or_else(|| {
+                self.placements
+                    .iter()
+                    .position(|placement| {
+                        placement.item
+                            == SidebarOrganizationItem::Folder(target_folder_id.to_string())
+                    })
+                    .map_or(self.placements.len(), |index| index + 1)
+            })
     }
 
     /// Where a new child of `target_folder_id` belongs: after the folder's last
@@ -1811,7 +1871,11 @@ impl SidebarOrganizationState {
         false
     }
 
-    fn align_root_session_order(&mut self, ordered_session_projects: &[(String, String)]) {
+    fn align_root_session_order(
+        &mut self,
+        ordered_session_projects: &[(String, String)],
+        pinned_session_ids: &BTreeSet<String>,
+    ) {
         let desired_positions = ordered_session_projects
             .iter()
             .enumerate()
@@ -1821,7 +1885,7 @@ impl SidebarOrganizationState {
             .iter()
             .cloned()
             .collect::<BTreeMap<_, _>>();
-        let mut slots_by_project = BTreeMap::<String, Vec<usize>>::new();
+        let mut slots_by_band = BTreeMap::<(String, bool), Vec<usize>>::new();
         for (index, placement) in self.placements.iter().enumerate() {
             let SidebarOrganizationItem::Session(session_id) = &placement.item else {
                 continue;
@@ -1830,14 +1894,15 @@ impl SidebarOrganizationState {
                 continue;
             }
             if let Some(project_id) = session_projects.get(session_id) {
-                slots_by_project
-                    .entry(project_id.clone())
+                let pinned = pinned_session_ids.contains(session_id);
+                slots_by_band
+                    .entry((project_id.clone(), pinned))
                     .or_default()
                     .push(index);
             }
         }
 
-        for slots in slots_by_project.into_values() {
+        for slots in slots_by_band.into_values() {
             let mut sessions = slots
                 .iter()
                 .map(|index| self.placements[*index].item.clone())
@@ -4708,5 +4773,201 @@ mod tests {
         assert!(state.archive_group("group-1", 4000).is_some());
         assert!(state.detach_archived_session("session-b"));
         assert!(state.archived_groups.is_empty());
+    }
+
+    #[test]
+    fn reconcile_places_new_sessions_below_pinned_and_above_folders_and_groups() {
+        let mut state = SidebarOrganizationState::default();
+        let initial_sessions = [
+            ("pinned".to_string(), "project-a".to_string()),
+            ("old".to_string(), "project-a".to_string()),
+            ("member".to_string(), "project-a".to_string()),
+            ("pinned-member".to_string(), "project-a".to_string()),
+        ];
+        let pinned = BTreeSet::from(["pinned".to_string()]);
+        state.reconcile_with_group_members_and_pins(
+            &["project-a".into()],
+            &initial_sessions,
+            &BTreeSet::new(),
+            &pinned,
+        );
+        assert!(state.create_folder("folder-1", "Folder", Some("project-a".into()), None));
+        let workspaces = BTreeMap::from([
+            ("member".to_string(), "workspace-a".to_string()),
+            ("pinned-member".to_string(), "workspace-a".to_string()),
+        ]);
+        assert!(state.create_group(
+            "group-1",
+            "Group",
+            "project-a",
+            "workspace-a",
+            &["member".to_string()],
+            &workspaces,
+            None,
+        ));
+        assert!(state.create_group(
+            "group-pinned",
+            "Pinned Group",
+            "project-a",
+            "workspace-a",
+            &["pinned-member".to_string()],
+            &workspaces,
+            None,
+        ));
+        assert!(state.set_group_pinned("group-pinned", true));
+
+        let with_new = [
+            ("pinned".to_string(), "project-a".to_string()),
+            ("new-2".to_string(), "project-a".to_string()),
+            ("new-1".to_string(), "project-a".to_string()),
+            ("old".to_string(), "project-a".to_string()),
+            ("member".to_string(), "project-a".to_string()),
+            ("pinned-member".to_string(), "project-a".to_string()),
+        ];
+        state.reconcile_with_group_members_and_pins(
+            &["project-a".into()],
+            &with_new,
+            &BTreeSet::new(),
+            &pinned,
+        );
+
+        let session_ids = with_new
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for sort in [
+            crate::SidebarSessionSort::Created,
+            crate::SidebarSessionSort::Manual,
+        ] {
+            let items = crate::sidebar_project_items_with_sort(
+                &state,
+                "project-a",
+                &session_ids,
+                &pinned,
+                None,
+                sort,
+            );
+            assert_eq!(
+                items,
+                vec![
+                    SidebarOrganizationItem::Group("group-pinned".into()),
+                    SidebarOrganizationItem::Session("pinned".into()),
+                    SidebarOrganizationItem::Session("new-2".into()),
+                    SidebarOrganizationItem::Session("new-1".into()),
+                    SidebarOrganizationItem::Group("group-1".into()),
+                    SidebarOrganizationItem::Folder("folder-1".into()),
+                    SidebarOrganizationItem::Session("old".into()),
+                ],
+                "sort={sort:?} should keep new sessions below pinned items and above folders/groups"
+            );
+        }
+    }
+
+    #[test]
+    fn reconcile_places_new_session_above_folder_when_no_root_sessions_exist() {
+        let mut state = SidebarOrganizationState::default();
+        assert!(state.create_folder("folder-1", "Folder", Some("project-a".into()), None));
+        let projects = BTreeMap::from([("filed".to_string(), "project-a".to_string())]);
+        assert!(state.place_into_folder(
+            &SidebarOrganizationItem::Session("filed".into()),
+            "folder-1",
+            &projects,
+        ));
+
+        state.reconcile(
+            &["project-a".into()],
+            &[
+                ("new".into(), "project-a".into()),
+                ("filed".into(), "project-a".into()),
+            ],
+        );
+        let items = crate::sidebar_project_items(
+            &state,
+            "project-a",
+            &["new".into(), "filed".into()],
+            &BTreeSet::new(),
+            None,
+        );
+        assert_eq!(
+            items,
+            vec![
+                SidebarOrganizationItem::Session("new".into()),
+                SidebarOrganizationItem::Folder("folder-1".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn place_into_folder_inserts_new_session_below_pinned_and_above_subfolders_and_groups() {
+        let mut state = SidebarOrganizationState::default();
+        assert!(state.create_folder("parent", "Parent", Some("project-a".into()), None));
+        assert!(state.create_folder(
+            "child",
+            "Child",
+            Some("project-a".into()),
+            Some("parent".into()),
+        ));
+        let workspaces = BTreeMap::from([("grouped".to_string(), "workspace-a".to_string())]);
+        assert!(state.create_group(
+            "group-1",
+            "Group",
+            "project-a",
+            "workspace-a",
+            &["grouped".to_string()],
+            &workspaces,
+            Some("parent".into()),
+        ));
+        let projects = BTreeMap::from([
+            ("pinned".to_string(), "project-a".to_string()),
+            ("old".to_string(), "project-a".to_string()),
+            ("new".to_string(), "project-a".to_string()),
+            ("grouped".to_string(), "project-a".to_string()),
+        ]);
+        // Existing sessions already sitting inside `parent`.
+        state.placements.push(SidebarOrganizationPlacement {
+            item: SidebarOrganizationItem::Session("pinned".into()),
+            parent_folder_id: Some("parent".into()),
+        });
+        state.placements.push(SidebarOrganizationPlacement {
+            item: SidebarOrganizationItem::Session("old".into()),
+            parent_folder_id: Some("parent".into()),
+        });
+
+        assert!(state.place_into_folder(
+            &SidebarOrganizationItem::Session("new".into()),
+            "parent",
+            &projects,
+        ));
+        let pinned = BTreeSet::from(["pinned".to_string()]);
+        let session_ids = vec![
+            "pinned".to_string(),
+            "new".to_string(),
+            "old".to_string(),
+            "grouped".to_string(),
+        ];
+        for sort in [
+            crate::SidebarSessionSort::Created,
+            crate::SidebarSessionSort::Manual,
+        ] {
+            let items = crate::sidebar_project_items_with_sort(
+                &state,
+                "project-a",
+                &session_ids,
+                &pinned,
+                Some("parent"),
+                sort,
+            );
+            assert_eq!(
+                items,
+                vec![
+                    SidebarOrganizationItem::Session("pinned".into()),
+                    SidebarOrganizationItem::Session("new".into()),
+                    SidebarOrganizationItem::Group("group-1".into()),
+                    SidebarOrganizationItem::Folder("child".into()),
+                    SidebarOrganizationItem::Session("old".into()),
+                ],
+                "sort={sort:?} should keep a new session filed in a folder below pinned and above subfolders/groups"
+            );
+        }
     }
 }

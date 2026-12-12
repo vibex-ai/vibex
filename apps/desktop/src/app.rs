@@ -30014,10 +30014,11 @@ impl VibexWorkbench {
         self.ui_state
             .sidebar
             .organization
-            .reconcile_with_group_members(
+            .reconcile_with_group_members_and_pins(
                 &ordered_project_ids,
                 &ordered_session_projects,
                 &valid_session_ids,
+                &self.sidebar_state.pinned_ids,
             );
         let valid_group_ids = self
             .ui_state

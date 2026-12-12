@@ -2373,9 +2373,9 @@ mod tests {
             kinds,
             vec![
                 (SidebarRowKind::Project, "project_project".to_string(), 0),
+                (SidebarRowKind::Session, "session_session-a".to_string(), 1),
                 (SidebarRowKind::Folder, "folder".to_string(), 1),
                 (SidebarRowKind::Session, "session_session-b".to_string(), 2),
-                (SidebarRowKind::Session, "session_session-a".to_string(), 1),
             ]
         );
     }

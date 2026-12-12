@@ -1167,19 +1167,51 @@ impl SidebarOrganizationView {
                     });
             }
         }
-        for session_id in self.session_order.iter().chain(ordered_session_ids.iter()) {
-            if !ordered_session_ids.iter().any(|id| id == session_id) {
-                continue;
-            }
+        let known_manual = self
+            .session_order
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        let mut missing_sessions = Vec::new();
+        for session_id in ordered_session_ids
+            .iter()
+            .filter(|id| !known_manual.contains(id.as_str()))
+            .chain(
+                self.session_order
+                    .iter()
+                    .filter(|id| ordered_session_ids.iter().any(|known| known == *id)),
+            )
+        {
             let item = SidebarOrganizationItem::Session(session_id.clone());
             if placed.insert(item.clone()) {
-                self.organization
-                    .placements
-                    .push(crate::SidebarOrganizationPlacement {
-                        item,
-                        parent_folder_id: None,
-                    });
+                missing_sessions.push(crate::SidebarOrganizationPlacement {
+                    item,
+                    parent_folder_id: None,
+                });
             }
+        }
+        if !missing_sessions.is_empty() {
+            let insertion_index = self
+                .organization
+                .placements
+                .iter()
+                .position(|placement| {
+                    placement.parent_folder_id.is_none()
+                        && match &placement.item {
+                            SidebarOrganizationItem::Folder(folder_id) => self
+                                .organization
+                                .folders
+                                .get(folder_id)
+                                .is_some_and(|folder| folder.project_id.is_some()),
+                            SidebarOrganizationItem::Group(_)
+                            | SidebarOrganizationItem::Session(_) => true,
+                            SidebarOrganizationItem::Project(_) => false,
+                        }
+                })
+                .unwrap_or(self.organization.placements.len());
+            self.organization
+                .placements
+                .splice(insertion_index..insertion_index, missing_sessions);
         }
     }
 
@@ -2015,21 +2047,26 @@ pub fn sidebar_project_items_for_workspace_with_sort(
     } else {
         organization.ordered_children(parent_folder_id, &available)
     };
-    // A field sort is a view over the same tree: sessions keep the slots their
-    // placements gave them, but the sessions filling those slots follow the
-    // reader's order. Rebuilding the placements instead would turn a glance at
-    // another sort into a manual arrangement and lose the drag order the reader
-    // returns to.
-    let ordered = if session_sort == SidebarSessionSort::Manual {
-        ordered
-    } else {
-        sidebar_items_in_session_order(ordered, &session_ids)
-    };
     let (pinned, rest): (Vec<_>, Vec<_>) = ordered.into_iter().partition(|item| match item {
         SidebarOrganizationItem::Session(id) => pinned_session_ids.contains(id),
         SidebarOrganizationItem::Group(id) => organization.group_is_pinned(id),
         _ => false,
     });
+    // A field sort is a view over the same tree: sessions keep the slots their
+    // placements gave them, but the sessions filling those slots follow the
+    // reader's order. Rebuilding the placements instead would turn a glance at
+    // another sort into a manual arrangement and lose the drag order the reader
+    // returns to. Partitioning pinned items first keeps a pinned session from
+    // stealing an unpinned session slot above folders and groups before being
+    // hoisted into the pinned band.
+    let (pinned, rest) = if session_sort == SidebarSessionSort::Manual {
+        (pinned, rest)
+    } else {
+        (
+            sidebar_items_in_session_order(pinned, &session_ids),
+            sidebar_items_in_session_order(rest, &session_ids),
+        )
+    };
     pinned.into_iter().chain(rest).collect()
 }
 
@@ -2074,12 +2111,21 @@ fn ordered_scope_root_children(
         .iter()
         .map(|placement| placement.item.clone())
         .collect::<BTreeSet<_>>();
-    ordered.extend(
-        available
-            .iter()
-            .filter(|item| !placed.contains(*item) && seen.insert((*item).clone()))
-            .cloned(),
-    );
+    let mut unplaced_sessions = Vec::new();
+    let mut unplaced_other = Vec::new();
+    for item in available {
+        if !placed.contains(item) && seen.insert(item.clone()) {
+            if matches!(item, SidebarOrganizationItem::Session(_)) {
+                unplaced_sessions.push(item.clone());
+            } else {
+                unplaced_other.push(item.clone());
+            }
+        }
+    }
+    if !unplaced_sessions.is_empty() {
+        ordered.splice(0..0, unplaced_sessions);
+    }
+    ordered.extend(unplaced_other);
     ordered
 }
 
@@ -3914,6 +3960,86 @@ mod tests {
                 })
                 .collect::<Vec<_>>(),
             vec!["proj-c", "proj-b", "proj-a"]
+        );
+    }
+
+    #[test]
+    fn unplaced_new_sessions_project_below_pinned_and_above_folders_and_groups() {
+        let mut view = view_with_folder();
+        let workspaces =
+            BTreeMap::from([("session-grouped".to_string(), "workspace-a".to_string())]);
+        assert!(view.organization.create_group(
+            "group-1",
+            "Group",
+            "project-1",
+            "workspace-a",
+            &["session-grouped".to_string()],
+            &workspaces,
+            None,
+        ));
+        let pinned = BTreeSet::from(["session-a".to_string()]);
+        let session_ids = vec![
+            "session-a".to_string(),
+            "session-new".to_string(),
+            "session-b".to_string(),
+            "session-grouped".to_string(),
+        ];
+
+        for sort in [SidebarSessionSort::Created, SidebarSessionSort::Manual] {
+            let items = sidebar_project_items_with_sort(
+                &view.organization,
+                "project-1",
+                &session_ids,
+                &pinned,
+                None,
+                sort,
+            );
+            assert_eq!(
+                items,
+                vec![
+                    SidebarOrganizationItem::Session("session-a".into()),
+                    SidebarOrganizationItem::Session("session-new".into()),
+                    SidebarOrganizationItem::Group("group-1".into()),
+                    SidebarOrganizationItem::Folder("folder-1".into()),
+                    SidebarOrganizationItem::Session("session-b".into()),
+                ],
+                "sort={sort:?} should project unplaced new sessions below pinned and above folders/groups"
+            );
+        }
+    }
+
+    #[test]
+    fn seed_missing_placements_inserts_new_sessions_above_project_folders_and_groups() {
+        let mut view = view_with_folder();
+        view.session_order = vec!["session-a".to_string(), "session-b".to_string()];
+        view.seed_missing_placements(
+            &["project-1".to_string()],
+            &[
+                "session-new".to_string(),
+                "session-a".to_string(),
+                "session-b".to_string(),
+            ],
+        );
+
+        let items = sidebar_project_items(
+            &view.organization,
+            "project-1",
+            &[
+                "session-new".to_string(),
+                "session-a".to_string(),
+                "session-b".to_string(),
+            ],
+            &BTreeSet::new(),
+            None,
+        );
+        assert_eq!(
+            items,
+            vec![
+                SidebarOrganizationItem::Session("session-new".into()),
+                SidebarOrganizationItem::Folder("folder-1".into()),
+                SidebarOrganizationItem::Session("session-a".into()),
+                SidebarOrganizationItem::Session("session-b".into()),
+            ]
         );
     }
 }
