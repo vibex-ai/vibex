@@ -2272,6 +2272,10 @@ pub struct DesktopUiStateV1 {
     /// which route.
     #[serde(default)]
     pub phone: crate::PhoneUiState,
+    /// Utility / Helper AI preferences: where one-shot helper calls go and how
+    /// they run. Off until the user picks a source.
+    #[serde(default)]
+    pub helper_ai: crate::HelperAiUiState,
     pub right_rail: RightRailUiState,
     #[serde(default)]
     pub session: SessionUiState,
@@ -2325,6 +2329,7 @@ impl Default for DesktopUiStateV1 {
             browser: crate::BrowserUiState::default(),
             phone: crate::PhoneUiState::default(),
             computer: crate::ComputerUiState::default(),
+            helper_ai: crate::HelperAiUiState::default(),
             right_rail: RightRailUiState::default(),
             session: SessionUiState::default(),
             desktop_behavior: DesktopBehaviorUiState::default(),
@@ -2356,6 +2361,7 @@ impl DesktopUiStateV1 {
             .ok_or(UiStateError::Validation("source app version is empty"))?;
         self.onboarding.normalize();
         self.computer.normalize();
+        self.helper_ai.normalize();
         self.arena.normalize();
         self.bot_sidebar.normalize();
         self.appearance.window_scale_percent = self.appearance.window_scale_percent.clamp(75, 200);
@@ -4642,6 +4648,45 @@ mod tests {
             decoded.terminal_preferences.open_mode,
             TerminalOpenMode::BottomPanel
         );
+    }
+
+    #[test]
+    fn legacy_state_without_helper_ai_decodes_with_helpers_off() {
+        let mut value = serde_json::to_value(DesktopUiStateV1::default()).unwrap();
+        value.as_object_mut().unwrap().remove("helperAi");
+
+        let decoded = decode_and_migrate(&serde_json::to_vec(&value).unwrap()).unwrap();
+
+        assert_eq!(decoded.helper_ai, crate::HelperAiUiState::default());
+        assert_eq!(decoded.helper_ai.source, crate::HelperAiSource::Off);
+    }
+
+    #[test]
+    fn helper_ai_preferences_round_trip_and_are_clamped_on_load() {
+        let state = DesktopUiStateV1 {
+            helper_ai: crate::HelperAiUiState {
+                source: crate::HelperAiSource::Provider,
+                gateway_model: Some("group/r1/deepseek-chat".to_string()),
+                provider_profile_id: Some("model_provider_1".to_string()),
+                provider_model: Some("deepseek-chat".to_string()),
+                temperature_tenths: 7,
+                max_output_tokens: 2_048,
+                timeout_secs: 45,
+                include_project_context: true,
+            },
+            ..DesktopUiStateV1::default()
+        };
+
+        let decoded = decode_and_migrate(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(decoded.helper_ai, state.helper_ai);
+
+        let mut value = serde_json::to_value(&state).unwrap();
+        value["helperAi"]["timeoutSecs"] = serde_json::json!(0);
+        value["helperAi"]["maxOutputTokens"] = serde_json::json!(1_000_000);
+        let mut decoded = decode_and_migrate(&serde_json::to_vec(&value).unwrap()).unwrap();
+        decoded.normalize().unwrap();
+        assert_eq!(decoded.helper_ai.timeout_secs, 5);
+        assert_eq!(decoded.helper_ai.max_output_tokens, 8_192);
     }
 
     #[test]

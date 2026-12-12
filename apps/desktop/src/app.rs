@@ -214,6 +214,7 @@ use vibex_desktop_model::{
     timeline_conversation_turns_with_leading_turn_start,
     timeline_conversation_turns_with_reasoning_mode, timeline_row_delegation,
 };
+use vibex_desktop_model::{HelperAiSource, HelperAiUiState};
 use vibex_desktop_runtime::DriverState;
 use vibex_desktop_runtime::{
     AuthoritativeRefetch, DesktopEvent, DesktopEventStream, DesktopRuntime, DesktopRuntimeConfig,
@@ -1899,6 +1900,7 @@ const ARCHIVED_SETTINGS_ICON: &str = "icons/vibex/archive.svg";
 const COMPUTER_SETTINGS_ICON: &str = "icons/vibex/monitor.svg";
 const PHONE_SETTINGS_ICON: &str = "icons/vibex/smartphone.svg";
 const IM_CHANNELS_SETTINGS_ICON: &str = "icons/vibex/chat-circle.svg";
+const HELPER_AI_SETTINGS_ICON: &str = "icons/vibex/sparkles.svg";
 const SETTINGS_SEARCH_RESULT_LIMIT: usize = 32;
 const SETTINGS_SEARCH_RESULT_MAX_HEIGHT: f32 = 480.0;
 const SETTINGS_DIALOG_MAX_WIDTH: f32 = 1200.0;
@@ -64062,6 +64064,14 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    /// Stores the Utility / Helper AI preferences.
+    fn set_helper_ai(&mut self, mut preferences: HelperAiUiState, cx: &mut Context<Self>) {
+        preferences.normalize();
+        self.ui_state.helper_ai = preferences;
+        self.queue_ui_state();
+        cx.notify();
+    }
+
     fn set_reduced_motion(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.ui_state.appearance.reduced_motion = enabled;
         self.queue_ui_state();
@@ -108019,6 +108029,7 @@ enum SettingsSection {
     Channels,
     Session,
     Archived,
+    HelperAi,
     Terminal,
     Browser,
     Computer,
@@ -108597,6 +108608,18 @@ fn settings_section_for_query(query: &str) -> Option<SettingsSection> {
         "飛書",
     ]) {
         Some(SettingsSection::Channels)
+    } else if matches(&[
+        "helper",
+        "helper ai",
+        "utility",
+        "rephrase",
+        "辅助",
+        "輔助",
+        "助手",
+        "改写",
+        "改寫",
+    ]) {
+        Some(SettingsSection::HelperAi)
     } else if matches(&[
         "archived", "archive", "restore", "归档", "封存", "復原", "复原",
     ]) {
@@ -109593,6 +109616,38 @@ fn settings_search_candidates(strings: &'static Strings) -> Vec<SettingsSearchCa
             ],
         ),
         settings_search_candidate(
+            SettingsSection::HelperAi,
+            locale::text("Helper AI source", "辅助 AI 来源", "輔助 AI 來源"),
+            locale::text(
+                "Where small built-in AI helpers send their one-shot requests: the Model Gateway or a saved Provider.",
+                "内置小型 AI 辅助功能发送单次请求的去向：模型网关或已保存的供应商。",
+                "內建小型 AI 輔助功能傳送單次請求的去向：模型閘道或已儲存的供應商。",
+            ),
+            &[
+                "helper",
+                "utility",
+                "rephrase",
+                "model",
+                "provider",
+                "gateway",
+                "辅助",
+                "輔助",
+                "模型",
+                "供应商",
+                "供應商",
+            ],
+        ),
+        settings_search_candidate(
+            SettingsSection::HelperAi,
+            locale::text("Test the Helper AI", "测试辅助 AI", "測試輔助 AI"),
+            locale::text(
+                "Send a short test request with the current Helper AI settings.",
+                "使用当前辅助 AI 设置发送一条简短的测试请求。",
+                "使用目前輔助 AI 設定傳送一則簡短的測試請求。",
+            ),
+            &["helper", "test", "辅助", "輔助", "测试", "測試"],
+        ),
+        settings_search_candidate(
             SettingsSection::Archived,
             locale::text("Archived sessions", "已归档会话", "已封存會話"),
             locale::text(
@@ -110172,6 +110227,11 @@ fn settings_section_label(section: SettingsSection) -> &'static str {
         SettingsSection::Channels => locale::text("IM channels", "IM 频道", "IM 頻道"),
         SettingsSection::Session => locale::text("Session", "会话", "會話"),
         SettingsSection::Archived => locale::text("Archived sessions", "已归档会话", "已封存會話"),
+        SettingsSection::HelperAi => locale::text(
+            "Utility / Helper AI",
+            "实用工具 / 辅助 AI",
+            "實用工具 / 輔助 AI",
+        ),
         SettingsSection::Terminal => locale::text("Terminal", "终端", "終端機"),
         SettingsSection::Browser => locale::text("Browser", "浏览器", "瀏覽器"),
         SettingsSection::Computer => locale::text("Computer use", "电脑操作", "電腦操作"),
@@ -110191,6 +110251,7 @@ fn settings_section_icon(section: SettingsSection) -> Icon {
         SettingsSection::Workbench => Icon::new(IconName::LayoutDashboard),
         SettingsSection::Session => Icon::new(IconName::Bot),
         SettingsSection::Archived => Icon::default().path(ARCHIVED_SETTINGS_ICON),
+        SettingsSection::HelperAi => Icon::default().path(HELPER_AI_SETTINGS_ICON),
         SettingsSection::Terminal => Icon::new(IconName::SquareTerminal),
         SettingsSection::Browser => Icon::new(IconName::Globe),
         SettingsSection::Computer => Icon::default().path(COMPUTER_SETTINGS_ICON),
@@ -111268,6 +111329,47 @@ struct FoundationSettings {
     archived_preview: Option<ArchivedSessionPreviewState>,
     themes_expanded: bool,
     nightly_opt_in_confirmation: bool,
+    /// What the Helper AI page offers in its dropdowns, read from the runtime
+    /// when the page opens.
+    helper_ai_catalog: HelperAiCatalog,
+    helper_ai_catalog_task: Option<Task<()>>,
+    /// The last Test button result. A settings change clears it, because it
+    /// no longer describes the configuration on screen.
+    helper_ai_test: HelperAiTestState,
+    helper_ai_test_task: Option<Task<()>>,
+}
+
+/// The Helper AI page's choices: the gateway's routable models and the saved
+/// Providers with their models.
+#[derive(Debug, Clone, Default)]
+struct HelperAiCatalog {
+    loaded: bool,
+    gateway_running: bool,
+    gateway_models: Vec<HelperAiGatewayModel>,
+    providers: Vec<HelperAiProviderChoice>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HelperAiGatewayModel {
+    /// The routable `group/<route>/<model>` id.
+    id: String,
+    label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HelperAiProviderChoice {
+    id: String,
+    name: String,
+    models: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HelperAiTestState {
+    Idle,
+    Running,
+    Passed(String),
+    Failed(String),
 }
 
 /// Localized release-notes source currently shown on the About page.
@@ -111852,6 +111954,10 @@ impl FoundationSettings {
                 archived_preview: None,
                 themes_expanded: false,
                 nightly_opt_in_confirmation: false,
+                helper_ai_catalog: HelperAiCatalog::default(),
+                helper_ai_catalog_task: None,
+                helper_ai_test: HelperAiTestState::Idle,
+                helper_ai_test_task: None,
             }
         })
     }
@@ -111874,6 +111980,9 @@ impl FoundationSettings {
         }
         if section == SettingsSection::Archived {
             self.request_archived_sessions_load(cx);
+        }
+        if section == SettingsSection::HelperAi {
+            self.request_helper_ai_catalog_load(cx);
         }
         if section == SettingsSection::General {
             self.request_local_clients_refresh(cx);
@@ -112025,6 +112134,169 @@ impl FoundationSettings {
         cx.defer(move |cx| {
             settings.update(cx, |settings, cx| settings.read_local_clients(cx));
         });
+    }
+
+    /// Reads the Helper AI page's choices once the workbench is off the stack.
+    ///
+    /// Deferred for the same reason as [`Self::request_local_clients_refresh`]:
+    /// the page can be activated from inside `VibexWorkbench::update`, and the
+    /// read needs the workbench's backend.
+    fn request_helper_ai_catalog_load(&mut self, cx: &mut Context<Self>) {
+        let settings = cx.entity();
+        cx.defer(move |cx| {
+            settings.update(cx, |settings, cx| settings.load_helper_ai_catalog(cx));
+        });
+    }
+
+    fn helper_ai_backend(&self, cx: &App) -> Option<vibex_backend::BackendFacade> {
+        self.workbench
+            .read_with(cx, |workbench, _| workbench.backend_facade())
+            .ok()
+            .flatten()
+    }
+
+    /// Reads the gateway's models and the saved Providers for the dropdowns.
+    fn load_helper_ai_catalog(&mut self, cx: &mut Context<Self>) {
+        if self.helper_ai_catalog_task.is_some() {
+            return;
+        }
+        let Some(backend) = self.helper_ai_backend(cx) else {
+            self.helper_ai_catalog = HelperAiCatalog {
+                loaded: true,
+                error: Some(
+                    locale::text(
+                        "The runtime has no active backend.",
+                        "当前运行时没有活动后端。",
+                        "目前執行階段沒有作用中的後端。",
+                    )
+                    .to_string(),
+                ),
+                ..HelperAiCatalog::default()
+            };
+            cx.notify();
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let management = backend.management();
+            let gateway = management.model_gateway_snapshot().await;
+            let providers = management.list_model_provider_profiles().await;
+            (gateway, providers)
+        });
+        self.helper_ai_catalog_task = Some(cx.spawn(async move |entity, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.helper_ai_catalog_task = None;
+                this.helper_ai_catalog = match outcome {
+                    Ok((gateway, providers)) => helper_ai_catalog(gateway, providers),
+                    Err(error) => HelperAiCatalog {
+                        loaded: true,
+                        error: Some(error.to_string()),
+                        ..HelperAiCatalog::default()
+                    },
+                };
+                cx.notify();
+            });
+        }));
+    }
+
+    fn helper_ai(&self, cx: &App) -> HelperAiUiState {
+        self.workbench
+            .read_with(cx, |this, _| this.ui_state.helper_ai.clone())
+            .unwrap_or_default()
+    }
+
+    /// Applies one change to the Helper AI preferences and stores them.
+    fn update_helper_ai(
+        &mut self,
+        change: impl FnOnce(&mut HelperAiUiState),
+        cx: &mut Context<Self>,
+    ) {
+        let mut next = self.helper_ai(cx);
+        change(&mut next);
+        let _ = self
+            .workbench
+            .update(cx, |this, cx| this.set_helper_ai(next, cx));
+        if self.helper_ai_test_task.is_none() {
+            self.helper_ai_test = HelperAiTestState::Idle;
+        }
+        cx.notify();
+    }
+
+    /// Picks a Provider and, when the current model is not one of its own, the
+    /// Provider's first model.
+    fn set_helper_ai_provider(&mut self, profile_id: String, cx: &mut Context<Self>) {
+        let models = self
+            .helper_ai_catalog
+            .providers
+            .iter()
+            .find(|provider| provider.id == profile_id)
+            .map(|provider| provider.models.clone())
+            .unwrap_or_default();
+        self.update_helper_ai(
+            move |state| {
+                let keep = state
+                    .provider_model
+                    .as_ref()
+                    .is_some_and(|model| models.contains(model));
+                state.provider_profile_id = Some(profile_id);
+                if !keep {
+                    state.provider_model = models.first().cloned();
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Sends "Reply with OK" through the configured Helper AI.
+    fn run_helper_ai_test(&mut self, cx: &mut Context<Self>) {
+        if self.helper_ai_test_task.is_some() {
+            return;
+        }
+        let Some(request) = helper_ai_test_request(&self.helper_ai(cx)) else {
+            self.helper_ai_test = HelperAiTestState::Failed(
+                locale::text(
+                    "Choose a source and a model first.",
+                    "请先选择来源和模型。",
+                    "請先選擇來源與模型。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        let Some(backend) = self.helper_ai_backend(cx) else {
+            self.helper_ai_test = HelperAiTestState::Failed(
+                locale::text(
+                    "The runtime has no active backend.",
+                    "当前运行时没有活动后端。",
+                    "目前執行階段沒有作用中的後端。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.management().helper_complete(request).await
+        });
+        self.helper_ai_test = HelperAiTestState::Running;
+        self.helper_ai_test_task = Some(cx.spawn(async move |entity, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.helper_ai_test_task = None;
+                this.helper_ai_test = match outcome {
+                    Ok(Ok(completion)) => {
+                        HelperAiTestState::Passed(helper_ai_test_summary(&completion))
+                    }
+                    Ok(Err(error)) => {
+                        HelperAiTestState::Failed(format!("{}: {}", error.code, error.message))
+                    }
+                    Err(error) => HelperAiTestState::Failed(error.to_string()),
+                };
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     /// Reads where same-machine client access stands.
@@ -114394,6 +114666,7 @@ impl FoundationSettings {
                     (SettingsSection::Workbench, IconName::LayoutDashboard),
                     (SettingsSection::Session, IconName::Bot),
                     (SettingsSection::Archived, IconName::Inbox),
+                    (SettingsSection::HelperAi, IconName::Bot),
                 ],
             ),
             (
@@ -114449,6 +114722,9 @@ impl FoundationSettings {
                             SettingsSection::Phone => Icon::default().path(PHONE_SETTINGS_ICON),
                             SettingsSection::Channels => {
                                 Icon::default().path(IM_CHANNELS_SETTINGS_ICON)
+                            }
+                            SettingsSection::HelperAi => {
+                                Icon::default().path(HELPER_AI_SETTINGS_ICON)
                             }
                             _ => Icon::new(icon.clone()),
                         }
@@ -125012,6 +125288,412 @@ impl FoundationSettings {
             .into_any_element()
     }
 
+    fn render_helper_ai_page(&self, stacked: bool, cx: &mut Context<Self>) -> AnyElement {
+        let helper = self.helper_ai(cx);
+        let catalog = &self.helper_ai_catalog;
+        let muted_foreground = cx.theme().muted_foreground;
+        let source_control = settings_segmented_control(
+            "helper-ai-source",
+            vec![
+                settings_segmented_option(
+                    locale::text("Off", "关闭", "關閉"),
+                    helper.source == HelperAiSource::Off,
+                    cx.listener(|this, _, _, cx| {
+                        this.update_helper_ai(|state| state.source = HelperAiSource::Off, cx)
+                    }),
+                ),
+                settings_segmented_option(
+                    locale::text("Model Gateway", "模型网关", "模型閘道"),
+                    helper.source == HelperAiSource::Gateway,
+                    cx.listener(|this, _, _, cx| {
+                        this.update_helper_ai(|state| state.source = HelperAiSource::Gateway, cx)
+                    }),
+                ),
+                settings_segmented_option(
+                    locale::text("Provider", "供应商", "供應商"),
+                    helper.source == HelperAiSource::Provider,
+                    cx.listener(|this, _, _, cx| {
+                        this.update_helper_ai(|state| state.source = HelperAiSource::Provider, cx)
+                    }),
+                ),
+            ],
+        );
+        let mut source_rows = vec![setting_row(
+            locale::text("Source", "来源", "來源"),
+            locale::text(
+                "Where helper requests go. The Model Gateway applies your routes, limits and usage statistics, where helper calls appear as \"helper\"; a Provider is called directly.",
+                "辅助请求的去向。模型网关会应用你的路由、限额与用量统计，辅助调用会以 \"helper\" 显示；选择供应商则直接调用。",
+                "輔助請求的去向。模型閘道會套用你的路由、限額與用量統計，輔助呼叫會以 \"helper\" 顯示；選擇供應商則直接呼叫。",
+            ),
+            source_control,
+            stacked,
+            cx,
+        )];
+        let entity = cx.weak_entity();
+        match helper.source {
+            HelperAiSource::Off => {}
+            HelperAiSource::Gateway => {
+                let selected = helper.gateway_model.clone();
+                let label = selected
+                    .as_ref()
+                    .map(|id| {
+                        catalog
+                            .gateway_models
+                            .iter()
+                            .find(|model| &model.id == id)
+                            .map(|model| model.label.clone())
+                            .unwrap_or_else(|| id.clone())
+                    })
+                    .unwrap_or_else(|| {
+                        locale::text("Choose a model", "选择模型", "選擇模型").to_string()
+                    });
+                let models = catalog.gateway_models.clone();
+                let menu_entity = entity.clone();
+                let menu_selected = selected.clone();
+                let gateway_model_control = Button::new("helper-ai-gateway-model")
+                    .small()
+                    .secondary()
+                    .label(label)
+                    .icon(Icon::new(IconName::ChevronDown).size(px(12.0)))
+                    .disabled(models.is_empty())
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for model in &models {
+                            let entity = menu_entity.clone();
+                            let id = model.id.clone();
+                            let checked = menu_selected.as_deref() == Some(model.id.as_str());
+                            menu = menu.item(
+                                PopupMenuItem::new(model.label.clone())
+                                    .checked(checked)
+                                    .on_click(move |_, _, cx| {
+                                        let id = id.clone();
+                                        let _ = entity.update(cx, |this, cx| {
+                                            this.update_helper_ai(
+                                                |state| state.gateway_model = Some(id),
+                                                cx,
+                                            )
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    });
+                source_rows.push(setting_row(
+                    locale::text("Gateway model", "网关模型", "閘道模型"),
+                    locale::text(
+                        "A model one of your enabled route groups serves.",
+                        "由已启用的路由分组提供的模型。",
+                        "由已啟用的路由群組提供的模型。",
+                    ),
+                    gateway_model_control,
+                    stacked,
+                    cx,
+                ));
+                if catalog.loaded && !catalog.gateway_running {
+                    source_rows.push(helper_ai_note(
+                        locale::text(
+                            "The Model Gateway is not running. Turn it on in the Config Center, or choose a Provider instead.",
+                            "模型网关未运行。请在配置中心开启它，或改为选择供应商。",
+                            "模型閘道未執行。請在設定中心開啟它，或改為選擇供應商。",
+                        ),
+                        cx.theme().warning,
+                    ));
+                } else if catalog.loaded && catalog.gateway_models.is_empty() {
+                    source_rows.push(helper_ai_note(
+                        locale::text(
+                            "The Model Gateway serves no models yet. Create a route group in the Config Center first.",
+                            "模型网关尚未提供任何模型。请先在配置中心创建路由分组。",
+                            "模型閘道尚未提供任何模型。請先在設定中心建立路由群組。",
+                        ),
+                        muted_foreground,
+                    ));
+                }
+            }
+            HelperAiSource::Provider => {
+                let selected_provider = helper.provider_profile_id.clone();
+                let provider = selected_provider
+                    .as_ref()
+                    .and_then(|id| catalog.providers.iter().find(|provider| &provider.id == id));
+                let provider_label = match (&selected_provider, provider) {
+                    (_, Some(provider)) => provider.name.clone(),
+                    (Some(id), None) => id.clone(),
+                    (None, None) => {
+                        locale::text("Choose a Provider", "选择供应商", "選擇供應商").to_string()
+                    }
+                };
+                let providers = catalog.providers.clone();
+                let menu_entity = entity.clone();
+                let menu_selected = selected_provider.clone();
+                let provider_control = Button::new("helper-ai-provider")
+                    .small()
+                    .secondary()
+                    .label(provider_label)
+                    .icon(Icon::new(IconName::ChevronDown).size(px(12.0)))
+                    .disabled(providers.is_empty())
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for provider in &providers {
+                            let entity = menu_entity.clone();
+                            let id = provider.id.clone();
+                            let checked = menu_selected.as_deref() == Some(provider.id.as_str());
+                            menu = menu.item(
+                                PopupMenuItem::new(provider.name.clone())
+                                    .checked(checked)
+                                    .on_click(move |_, _, cx| {
+                                        let id = id.clone();
+                                        let _ = entity.update(cx, |this, cx| {
+                                            this.set_helper_ai_provider(id, cx)
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    });
+                let models = provider
+                    .map(|provider| provider.models.clone())
+                    .unwrap_or_default();
+                let selected_model = helper.provider_model.clone();
+                let model_label = selected_model.clone().unwrap_or_else(|| {
+                    locale::text("Choose a model", "选择模型", "選擇模型").to_string()
+                });
+                let menu_entity = entity.clone();
+                let model_control = Button::new("helper-ai-provider-model")
+                    .small()
+                    .secondary()
+                    .label(model_label)
+                    .icon(Icon::new(IconName::ChevronDown).size(px(12.0)))
+                    .disabled(models.is_empty())
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for model in &models {
+                            let entity = menu_entity.clone();
+                            let id = model.clone();
+                            let checked = selected_model.as_deref() == Some(model.as_str());
+                            menu = menu.item(
+                                PopupMenuItem::new(model.clone()).checked(checked).on_click(
+                                    move |_, _, cx| {
+                                        let id = id.clone();
+                                        let _ = entity.update(cx, |this, cx| {
+                                            this.update_helper_ai(
+                                                |state| state.provider_model = Some(id),
+                                                cx,
+                                            )
+                                        });
+                                    },
+                                ),
+                            );
+                        }
+                        menu
+                    });
+                source_rows.push(setting_row(
+                    locale::text("Provider", "供应商", "供應商"),
+                    locale::text(
+                        "A saved Provider, called directly with its own Key.",
+                        "已保存的供应商，使用其自身的密钥直接调用。",
+                        "已儲存的供應商，使用其自身的金鑰直接呼叫。",
+                    ),
+                    provider_control,
+                    stacked,
+                    cx,
+                ));
+                source_rows.push(setting_row(
+                    locale::text("Model", "模型", "模型"),
+                    locale::text(
+                        "One of the Provider's enabled models.",
+                        "该供应商已启用的模型之一。",
+                        "該供應商已啟用的模型之一。",
+                    ),
+                    model_control,
+                    stacked,
+                    cx,
+                ));
+                if catalog.loaded && catalog.providers.is_empty() {
+                    source_rows.push(helper_ai_note(
+                        locale::text(
+                            "No Provider is configured yet. Add one in the Config Center first.",
+                            "尚未配置任何供应商。请先在配置中心添加。",
+                            "尚未設定任何供應商。請先在設定中心新增。",
+                        ),
+                        muted_foreground,
+                    ));
+                }
+            }
+        }
+        if let Some(error) = catalog.error.clone() {
+            source_rows.push(helper_ai_note(error, cx.theme().danger));
+        }
+
+        let temperature_control = settings_segmented_control(
+            "helper-ai-temperature",
+            HELPER_AI_TEMPERATURE_CHOICES
+                .iter()
+                .map(|&tenths| {
+                    settings_segmented_option(
+                        format!("{:.1}", f64::from(tenths) / 10.0),
+                        helper.temperature_tenths == tenths,
+                        cx.listener(move |this, _, _, cx| {
+                            this.update_helper_ai(|state| state.temperature_tenths = tenths, cx)
+                        }),
+                    )
+                })
+                .collect(),
+        );
+        let tokens_control = settings_segmented_control(
+            "helper-ai-max-tokens",
+            HELPER_AI_MAX_TOKEN_CHOICES
+                .iter()
+                .map(|&tokens| {
+                    settings_segmented_option(
+                        tokens.to_string(),
+                        helper.max_output_tokens == tokens,
+                        cx.listener(move |this, _, _, cx| {
+                            this.update_helper_ai(|state| state.max_output_tokens = tokens, cx)
+                        }),
+                    )
+                })
+                .collect(),
+        );
+        let timeout_control = settings_number_stepper(
+            "helper-ai-timeout",
+            helper.timeout_secs,
+            Some("s"),
+            vibex_desktop_model::HELPER_AI_TIMEOUT_SECS_MIN,
+            vibex_desktop_model::HELPER_AI_TIMEOUT_SECS_MAX,
+            cx.listener(|this, _, _, cx| {
+                this.update_helper_ai(
+                    |state| state.timeout_secs = state.timeout_secs.saturating_sub(5),
+                    cx,
+                )
+            }),
+            cx.listener(|this, _, _, cx| {
+                this.update_helper_ai(
+                    |state| state.timeout_secs = state.timeout_secs.saturating_add(5),
+                    cx,
+                )
+            }),
+            locale::text("Shorter timeout", "缩短超时", "縮短逾時"),
+            locale::text("Longer timeout", "延长超时", "延長逾時"),
+            cx,
+        );
+        let context_switch = Switch::new("helper-ai-project-context")
+            .small()
+            .checked(helper.include_project_context)
+            .on_click(cx.listener(|this, enabled, _, cx| {
+                let enabled = *enabled;
+                this.update_helper_ai(|state| state.include_project_context = enabled, cx)
+            }));
+        let run_rows = vec![
+            setting_row(
+                locale::text("Temperature", "温度", "溫度"),
+                locale::text(
+                    "Lower is steadier; higher is more varied.",
+                    "越低越稳定，越高越多样。",
+                    "越低越穩定，越高越多樣。",
+                ),
+                temperature_control,
+                stacked,
+                cx,
+            ),
+            setting_row(
+                locale::text("Max output tokens", "最大输出 Token", "最大輸出 Token"),
+                locale::text(
+                    "The longest reply a helper may ask for.",
+                    "单次辅助回复的最大长度。",
+                    "單次輔助回覆的最大長度。",
+                ),
+                tokens_control,
+                stacked,
+                cx,
+            ),
+            setting_row(
+                locale::text("Timeout", "超时", "逾時"),
+                locale::text(
+                    "How long one helper request may take before it is abandoned.",
+                    "单次辅助请求在放弃前最多等待的时间。",
+                    "單次輔助請求在放棄前最多等待的時間。",
+                ),
+                timeout_control,
+                stacked,
+                cx,
+            ),
+            setting_row(
+                locale::text(
+                    "Include project context",
+                    "包含项目上下文",
+                    "包含專案上下文",
+                ),
+                locale::text(
+                    "Let helpers that support it also send the project's CLAUDE.md and AGENTS.md.",
+                    "允许支持此功能的辅助工具同时发送项目的 CLAUDE.md 与 AGENTS.md。",
+                    "允許支援此功能的輔助工具同時傳送專案的 CLAUDE.md 與 AGENTS.md。",
+                ),
+                context_switch,
+                stacked,
+                cx,
+            ),
+        ];
+
+        let running = self.helper_ai_test_task.is_some();
+        let test_button = Button::new("helper-ai-test")
+            .small()
+            .secondary()
+            .label(locale::text("Test", "测试", "測試"))
+            .loading(running)
+            .disabled(running || helper.source == HelperAiSource::Off)
+            .on_click(cx.listener(|this, _, _, cx| this.run_helper_ai_test(cx)));
+        let mut test_rows = vec![setting_row(
+            locale::text("Test", "测试", "測試"),
+            locale::text(
+                "Sends \"Reply with OK\" with the settings above.",
+                "使用以上设置发送 \"Reply with OK\"。",
+                "使用以上設定傳送 \"Reply with OK\"。",
+            ),
+            test_button,
+            stacked,
+            cx,
+        )];
+        match &self.helper_ai_test {
+            HelperAiTestState::Idle | HelperAiTestState::Running => {}
+            HelperAiTestState::Passed(summary) => test_rows.push(helper_ai_note(
+                format!(
+                    "{} {summary}",
+                    locale::text("Connected:", "连接成功：", "連線成功：")
+                ),
+                cx.theme().success,
+            )),
+            HelperAiTestState::Failed(reason) => {
+                test_rows.push(helper_ai_note(reason.clone(), cx.theme().danger))
+            }
+        }
+        test_rows.push(helper_ai_note(
+            locale::text(
+                "Privacy: drafts are sent to the selected provider. Helper requests carry only the text a helper works on, and nothing is sent while the source is Off.",
+                "隐私：草稿会发送给所选的供应商。辅助请求只包含该辅助功能处理的文本；来源为“关闭”时不会发送任何内容。",
+                "隱私：草稿會傳送給所選的供應商。輔助請求只包含該輔助功能處理的文字；來源為「關閉」時不會傳送任何內容。",
+            ),
+            muted_foreground,
+        ));
+
+        settings_page(
+            locale::text(
+                "Utility / Helper AI",
+                "实用工具 / 辅助 AI",
+                "實用工具 / 輔助 AI",
+            ),
+            locale::text(
+                "One model configuration shared by small built-in AI helpers.",
+                "内置小型 AI 辅助功能共用的模型配置。",
+                "內建小型 AI 輔助功能共用的模型設定。",
+            ),
+            vec![
+                SettingsGroup::unlabeled(source_rows),
+                SettingsGroup::new(
+                    locale::text("Run options", "运行选项", "執行選項"),
+                    run_rows,
+                ),
+                SettingsGroup::new(locale::text("Check", "检查", "檢查"), test_rows),
+            ],
+            cx,
+        )
+    }
+
     fn render_developer_page(&self, stacked: bool, cx: &mut Context<Self>) -> AnyElement {
         let developer = self.developer(cx);
         let fps_monitor_switch = Switch::new("developer-fps-monitor")
@@ -125149,6 +125831,7 @@ impl Render for FoundationSettings {
                 self.render_session_page(&session, &desktop_behavior, stacked_rows, strings, cx)
             }
             SettingsSection::Archived => self.render_archived_page(stacked_rows, cx),
+            SettingsSection::HelperAi => self.render_helper_ai_page(stacked_rows, cx),
             SettingsSection::Workbench => self.render_workbench_page(&workbench, stacked_rows, cx),
             SettingsSection::Connections => self.render_connections_page(stacked_rows, cx),
             SettingsSection::OperatorAccess => self.operator_access_view.clone().into_any_element(),
@@ -128056,6 +128739,143 @@ fn settings_number_stepper(
 
 fn adjust_u16(value: u16, delta: i16, minimum: u16, maximum: u16) -> u16 {
     (value as i32 + delta as i32).clamp(minimum as i32, maximum as i32) as u16
+}
+
+/// Temperatures the Helper AI page offers, in tenths.
+const HELPER_AI_TEMPERATURE_CHOICES: [u8; 5] = [0, 2, 5, 8, 10];
+/// Reply budgets the Helper AI page offers.
+const HELPER_AI_MAX_TOKEN_CHOICES: [u32; 5] = [256, 512, 1_024, 2_048, 4_096];
+
+/// A line of explanation or status inside a Helper AI settings group.
+fn helper_ai_note(text: impl Into<SharedString>, color: gpui::Hsla) -> AnyElement {
+    div()
+        .w_full()
+        .px_4()
+        .py_2()
+        .child(
+            div()
+                .max_w(px(560.0))
+                .text_xs()
+                .text_color(color)
+                .child(text.into()),
+        )
+        .into_any_element()
+}
+
+/// The Helper AI page's choices from what the runtime answered.
+///
+/// Either read may fail on its own — a runtime without the gateway still has
+/// Providers — so each half degrades separately and only its error is shown.
+fn helper_ai_catalog(
+    gateway: vibex_backend::BackendResult<vibex_core::GatewaySnapshot>,
+    providers: vibex_backend::BackendResult<Vec<vibex_core::ModelProviderProfile>>,
+) -> HelperAiCatalog {
+    let mut errors = Vec::new();
+    let (gateway_running, gateway_models) = match gateway {
+        Ok(snapshot) => {
+            let mut models: Vec<HelperAiGatewayModel> = Vec::new();
+            for model in snapshot.models {
+                if model.display_id.trim().is_empty()
+                    || models.iter().any(|known| known.id == model.display_id)
+                {
+                    continue;
+                }
+                let label = if model.provider_name.trim().is_empty() {
+                    model.model_id.clone()
+                } else {
+                    format!("{} · {}", model.provider_name, model.model_id)
+                };
+                models.push(HelperAiGatewayModel {
+                    id: model.display_id,
+                    label,
+                });
+            }
+            (snapshot.runtime.base_url().is_some(), models)
+        }
+        Err(error) => {
+            errors.push(format!("{}: {}", error.code, error.message));
+            (false, Vec::new())
+        }
+    };
+    let providers = match providers {
+        Ok(profiles) => profiles
+            .into_iter()
+            .filter(|profile| profile.status == vibex_core::ModelProviderProfileStatus::Enabled)
+            .map(|profile| {
+                let mut models = profile
+                    .configured_models
+                    .iter()
+                    .filter(|model| model.enabled)
+                    .map(|model| model.id.clone())
+                    .collect::<Vec<_>>();
+                if let Some(default) = profile.default_model_id.as_ref()
+                    && !default.trim().is_empty()
+                    && !models.contains(default)
+                {
+                    models.insert(0, default.clone());
+                }
+                HelperAiProviderChoice {
+                    id: profile.id.as_str().to_string(),
+                    name: profile.display_name.clone(),
+                    models,
+                }
+            })
+            .collect(),
+        Err(error) => {
+            errors.push(format!("{}: {}", error.code, error.message));
+            Vec::new()
+        }
+    };
+    HelperAiCatalog {
+        loaded: true,
+        gateway_running,
+        gateway_models,
+        providers,
+        error: (!errors.is_empty()).then(|| errors.join("\n")),
+    }
+}
+
+/// The Test button's request, or `None` when the source is off or incomplete.
+fn helper_ai_test_request(state: &HelperAiUiState) -> Option<vibex_core::HelperCompletionRequest> {
+    let target = match state.source {
+        HelperAiSource::Off => return None,
+        HelperAiSource::Gateway => vibex_core::HelperTarget::Gateway {
+            model: state.gateway_model.clone()?,
+        },
+        HelperAiSource::Provider => vibex_core::HelperTarget::Provider {
+            profile_id: vibex_core::ModelProviderProfileId::parse(
+                state.provider_profile_id.clone()?,
+            )
+            .ok()?,
+            model: state.provider_model.clone()?,
+        },
+    };
+    Some(vibex_core::HelperCompletionRequest {
+        target,
+        system: "You are a connectivity check. Reply with exactly: OK".to_string(),
+        user: "Reply with OK".to_string(),
+        temperature: Some(state.temperature()),
+        max_tokens: state.max_output_tokens,
+        timeout: std::time::Duration::from_secs(u64::from(state.timeout_secs)),
+    })
+}
+
+/// One line describing a successful test: the model and a bounded reply.
+fn helper_ai_test_summary(completion: &vibex_core::HelperCompletion) -> String {
+    const MAX_CHARS: usize = 80;
+    let reply = completion
+        .text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let reply = if reply.chars().count() > MAX_CHARS {
+        let mut bounded = reply.chars().take(MAX_CHARS).collect::<String>();
+        bounded.push('…');
+        bounded
+    } else {
+        reply
+    };
+    format!("{} — \"{reply}\"", completion.model)
 }
 
 /// One segment of a [`settings_segmented_control`]: a ghost button that pops
@@ -158130,6 +158950,7 @@ mod tests {
             "SettingsSection::Workbench",
             "SettingsSection::Session",
             "SettingsSection::Archived",
+            "SettingsSection::HelperAi",
             "SettingsSection::Terminal",
             "SettingsSection::Browser",
             "SettingsSection::Computer",
@@ -158284,6 +159105,145 @@ mod tests {
         assert_eq!(
             settings_section_for_query("fps"),
             Some(SettingsSection::Developer)
+        );
+    }
+
+    /// The Helper AI page is localized through `locale::text`, sits in the
+    /// workspace group, and is reachable from settings search.
+    #[test]
+    fn helper_ai_page_is_localized_and_discoverable() {
+        let source = include_str!("app.rs");
+        let page = source
+            .split_once("    fn render_helper_ai_page(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_developer_page("))
+            .map(|(body, _)| body)
+            .expect("the Helper AI page should remain inspectable");
+        assert!(page.contains("locale::text(\"Source\", \"来源\", \"來源\")"));
+        assert!(page.contains("locale::text(\"Test\", \"测试\", \"測試\")"));
+        assert!(page.contains("drafts are sent to the selected provider"));
+        assert!(page.contains("this.run_helper_ai_test(cx)"));
+        // Every user-facing string goes through the locale table: a bare
+        // English literal handed to a row or a note would never translate.
+        assert!(!page.contains("setting_row(\n            \""));
+        assert!(!page.contains("helper_ai_note(\n            \""));
+        assert!(page.matches("locale::text(").count() >= 20);
+        assert_eq!(
+            settings_section_label(SettingsSection::HelperAi),
+            locale::text(
+                "Utility / Helper AI",
+                "实用工具 / 辅助 AI",
+                "實用工具 / 輔助 AI"
+            )
+        );
+
+        let navigation = source
+            .split_once("    fn render_navigation(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_general_page("))
+            .map(|(body, _)| body)
+            .expect("settings navigation should remain inspectable");
+        let workspace = navigation
+            .split_once("locale::text(\"WORKSPACE\", \"工作区\", \"工作區\")")
+            .and_then(|(_, tail)| tail.split_once("locale::text(\"TOOLS & CONTROL\""))
+            .map(|(body, _)| body)
+            .expect("the workspace group should remain inspectable");
+        assert!(workspace.contains("SettingsSection::HelperAi"));
+
+        let english = locale::strings(locale::ResolvedLocale::En);
+        assert!(
+            settings_search_candidates_for_query("helper", english)
+                .iter()
+                .any(|candidate| candidate.section == SettingsSection::HelperAi)
+        );
+        assert_eq!(
+            settings_section_for_query("helper"),
+            Some(SettingsSection::HelperAi)
+        );
+    }
+
+    #[test]
+    fn helper_ai_test_request_follows_the_chosen_source() {
+        let mut state = HelperAiUiState::default();
+        assert!(
+            helper_ai_test_request(&state).is_none(),
+            "Off sends nothing"
+        );
+
+        state.source = HelperAiSource::Gateway;
+        assert!(helper_ai_test_request(&state).is_none(), "no model yet");
+        state.gateway_model = Some("group/r1/deepseek-chat".to_string());
+        state.temperature_tenths = 5;
+        state.timeout_secs = 45;
+        let request = helper_ai_test_request(&state).expect("a gateway test");
+        assert_eq!(
+            request.target,
+            vibex_core::HelperTarget::Gateway {
+                model: "group/r1/deepseek-chat".to_string()
+            }
+        );
+        assert_eq!(request.user, "Reply with OK");
+        assert_eq!(request.temperature, Some(0.5));
+        assert_eq!(request.timeout, std::time::Duration::from_secs(45));
+        request.validate().expect("the test request is valid");
+
+        let profile_id = vibex_core::ModelProviderProfileId::new();
+        state.source = HelperAiSource::Provider;
+        state.provider_profile_id = Some(profile_id.as_str().to_string());
+        assert!(helper_ai_test_request(&state).is_none(), "no model yet");
+        state.provider_model = Some("deepseek-chat".to_string());
+        let request = helper_ai_test_request(&state).expect("a provider test");
+        assert_eq!(
+            request.target,
+            vibex_core::HelperTarget::Provider {
+                profile_id,
+                model: "deepseek-chat".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn helper_ai_catalog_keeps_each_half_when_the_other_fails() {
+        let profile = vibex_core::ModelProviderProfile {
+            display_name: "DeepSeek".to_string(),
+            status: vibex_core::ModelProviderProfileStatus::Enabled,
+            default_model_id: Some("deepseek-chat".to_string()),
+            configured_models: vec![vibex_core::ModelProviderCatalogEntry {
+                id: "deepseek-reasoner".to_string(),
+                display_name: None,
+                enabled: true,
+                metadata: Vec::new(),
+                capabilities: Default::default(),
+            }],
+            ..vibex_core::ModelProviderProfile::default()
+        };
+        let disabled = vibex_core::ModelProviderProfile {
+            display_name: "Off".to_string(),
+            ..vibex_core::ModelProviderProfile::default()
+        };
+        let catalog = helper_ai_catalog(
+            Err(vibex_backend::BackendError::failed(
+                "model_gateway_unavailable",
+                "no gateway",
+            )),
+            Ok(vec![profile.clone(), disabled]),
+        );
+        assert!(catalog.loaded);
+        assert!(!catalog.gateway_running);
+        assert!(catalog.gateway_models.is_empty());
+        assert_eq!(
+            catalog.providers.len(),
+            1,
+            "a disabled Provider is not offered"
+        );
+        assert_eq!(catalog.providers[0].id, profile.id.as_str());
+        assert_eq!(
+            catalog.providers[0].models,
+            vec!["deepseek-chat".to_string(), "deepseek-reasoner".to_string()]
+        );
+        assert!(
+            catalog
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("model_gateway_unavailable"))
         );
     }
 
@@ -160934,6 +161894,7 @@ mod tests {
             SettingsSection::Workbench,
             SettingsSection::Session,
             SettingsSection::Archived,
+            SettingsSection::HelperAi,
             SettingsSection::Terminal,
             SettingsSection::Browser,
             SettingsSection::Computer,
@@ -160953,6 +161914,7 @@ mod tests {
                 SettingsSection::Workbench => IconName::LayoutDashboard.path(),
                 SettingsSection::Session => IconName::Bot.path(),
                 SettingsSection::Archived => ARCHIVED_SETTINGS_ICON.into(),
+                SettingsSection::HelperAi => HELPER_AI_SETTINGS_ICON.into(),
                 SettingsSection::Terminal => IconName::SquareTerminal.path(),
                 SettingsSection::Browser => IconName::Globe.path(),
                 SettingsSection::Computer => COMPUTER_SETTINGS_ICON.into(),
