@@ -5662,14 +5662,6 @@ pub fn render_room_chat_stage(
             let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
                 snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
 
-            let header_members: Vec<(BotAvatar, BotExpressionState)> = room
-                .member_bot_ids
-                .iter()
-                .filter_map(|id| status_by_id.get(id))
-                .take(3)
-                .map(|s| (s.bot.avatar.clone(), s.expression))
-                .collect();
-
             let working_count = room
                 .member_bot_ids
                 .iter()
@@ -5955,13 +5947,7 @@ pub fn render_room_chat_stage(
                         .w_full()
                         .py(px(56.0))
                         .items_center()
-                        .gap(px(12.0))
-                        .child(bot_group_avatar(
-                            &header_members,
-                            68.0,
-                            theme.canvas_bg,
-                            theme.dark,
-                        ))
+                        .gap(px(8.0))
                         .child(
                             text(room.title.clone())
                                 .text_size(px(19.0))

@@ -1064,9 +1064,15 @@ fn normalize_peer_dedup_text(text: &str) -> String {
 
 #[derive(Debug, Default)]
 struct RoomTurnState {
-    /// Bots that have already posted a visible message OR been claimed by a handoff
-    /// in this root turn.
-    claimed_or_spoke: HashSet<BotId>,
+    /// Monotonic counter incremented each time any Bot posts a visible reply in
+    /// this root user turn.
+    post_seq: u64,
+    /// Most recent `post_seq` at which each Bot posted a visible reply.
+    last_post_seq: HashMap<BotId, u64>,
+    /// Bots that have already been claimed for a Bot-to-Bot `@mention` handoff
+    /// in this root user turn (capped at one handoff wake per Bot to prevent
+    /// ping-pong loops while still allowing `B(early) -> A -> B` and `A -> B -> A`).
+    handoff_claimed: HashSet<BotId>,
     /// Bots still executing their initial turn for this root message.
     in_flight_initial: HashSet<BotId>,
 }
@@ -1080,33 +1086,50 @@ impl RoomTurnTracker {
     fn new(initial_targets: &[BotId]) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(RoomTurnState {
-                claimed_or_spoke: HashSet::new(),
+                post_seq: 0,
+                last_post_seq: HashMap::new(),
+                handoff_claimed: HashSet::new(),
                 in_flight_initial: initial_targets.iter().cloned().collect(),
             }),
             notify: Notify::new(),
         })
     }
 
-    fn finish_initial_turn(&self, bot_id: &BotId, posted: bool) {
-        {
+    fn finish_initial_turn(&self, bot_id: &BotId, posted: bool) -> Option<u64> {
+        let seq = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.in_flight_initial.remove(bot_id);
             if posted {
-                state.claimed_or_spoke.insert(bot_id.clone());
+                state.post_seq += 1;
+                let seq = state.post_seq;
+                state.last_post_seq.insert(bot_id.clone(), seq);
+                Some(seq)
+            } else {
+                None
             }
-        }
+        };
         self.notify.notify_waiters();
+        seq
     }
 
-    fn record_spoke(&self, bot_id: &BotId) {
-        {
+    fn record_spoke(&self, bot_id: &BotId) -> u64 {
+        let seq = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.claimed_or_spoke.insert(bot_id.clone());
-        }
+            state.post_seq += 1;
+            let seq = state.post_seq;
+            state.last_post_seq.insert(bot_id.clone(), seq);
+            seq
+        };
         self.notify.notify_waiters();
+        seq
     }
 
-    async fn wait_and_claim_handoff(&self, bot_id: &BotId, timeout: Duration) -> bool {
+    async fn wait_and_claim_handoff(
+        &self,
+        bot_id: &BotId,
+        trigger_seq: u64,
+        timeout: Duration,
+    ) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let notified = self.notify.notified();
@@ -1115,12 +1138,26 @@ impl RoomTurnTracker {
             {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if !state.in_flight_initial.contains(bot_id) {
-                    return state.claimed_or_spoke.insert(bot_id.clone());
+                    if state
+                        .last_post_seq
+                        .get(bot_id)
+                        .is_some_and(|&seq| seq > trigger_seq)
+                    {
+                        return false;
+                    }
+                    return state.handoff_claimed.insert(bot_id.clone());
                 }
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                return state.claimed_or_spoke.insert(bot_id.clone());
+                if state
+                    .last_post_seq
+                    .get(bot_id)
+                    .is_some_and(|&seq| seq > trigger_seq)
+                {
+                    return false;
+                }
+                return state.handoff_claimed.insert(bot_id.clone());
             }
         }
     }
@@ -1141,16 +1178,16 @@ impl InitialTurnGuard {
         }
     }
 
-    fn finish(mut self, posted: bool) {
+    fn finish(mut self, posted: bool) -> Option<u64> {
         self.settled = true;
-        self.tracker.finish_initial_turn(&self.bot_id, posted);
+        self.tracker.finish_initial_turn(&self.bot_id, posted)
     }
 }
 
 impl Drop for InitialTurnGuard {
     fn drop(&mut self) {
         if !self.settled {
-            self.tracker.finish_initial_turn(&self.bot_id, false);
+            let _ = self.tracker.finish_initial_turn(&self.bot_id, false);
         }
     }
 }
@@ -5247,8 +5284,7 @@ impl BotService {
 
         let recent_transcript = format_room_transcript_lines(&recent_history);
         let turn_tracker = RoomTurnTracker::new(&outcome.target_bot_ids);
-        let allow_quiet =
-            room.reply_mode == BotRoomReplyMode::All || outcome.target_bot_ids.len() > 1;
+        let allow_quiet = outcome.target_bot_ids.len() > 1;
         let defer_typing_indicator =
             room.reply_mode == BotRoomReplyMode::All && outcome.target_bot_ids.len() > 1;
 
@@ -5367,12 +5403,17 @@ impl BotService {
             .map(|m| format!("@{}", m.name))
             .collect::<Vec<_>>()
             .join(", ");
+        let lead_name = members
+            .iter()
+            .find(|m| m.bot_id == room.lead_bot_id)
+            .map(|m| m.name.as_str())
+            .unwrap_or("Lead");
         let mut room_rules = String::from(
-            "Writing @MemberName in your reply automatically hands off the next turn to that teammate in this room — only @mention members you want to respond. Do NOT call vibex_bot_message_peer for teammates in this room; group chat and DMs are isolated.",
+            "Writing @MemberName in your final reply automatically wakes that teammate to take the next turn in this room. Only write @MemberName when you want that teammate to reply next — do NOT put `@` in front of a teammate's name when merely referring to them. Do NOT call vibex_bot_message_peer for teammates in this room; group chat and DMs are isolated.",
         );
         if allow_quiet {
             room_rules.push_str(
-                " If another teammate is better suited or you have nothing meaningful to add, reply with ONLY `[[QUIET]]` to stay silent.",
+                " Multiple members received this message in parallel. If the user's message is addressed to another teammate, or describes a multi-step task where you are a downstream step waiting on an upstream teammate (e.g., waiting for a topic, plan, or output first), or you have nothing meaningful to add, reply with ONLY `[[QUIET]]` and wait to be @mentioned. Never post filler acknowledgements like \"好呀，交给 @xxx\" just to defer.",
             );
         }
         let sender_display = if sender_label.trim().is_empty() {
@@ -5382,15 +5423,17 @@ impl BotService {
         };
         let turn_heading = if is_handoff {
             format!(
-                "[Handoff from @{sender_display} · hop {handoff_depth}/{MAX_ROOM_HANDOFF_DEPTH}]"
+                "[Handoff from @{sender_display} · hop {handoff_depth}/{MAX_ROOM_HANDOFF_DEPTH}]\n@{sender_display} mentioned you (@{}) in its reply to take the next turn.",
+                target_bot.name
             )
         } else {
             format!("[New message from {sender_display}]")
         };
         let room_text = format!(
-            "[Group Chat: {} · You are: @{} · Members: {}]\n[Room rules] {}{}\n{}\n{}",
+            "[Group Chat: {} · You are: @{} · Lead: @{} · Members: {}]\n[Room rules] {}{}\n{}\n{}",
             room.title,
             target_bot.name,
+            lead_name,
             member_names,
             room_rules,
             recent_transcript,
@@ -5437,17 +5480,20 @@ impl BotService {
                             emitted_streaming,
                         )
                         .await;
-                    if let Some(guard) = initial_guard.take() {
-                        guard.finish(posted);
+                    let trigger_seq = if let Some(guard) = initial_guard.take() {
+                        guard.finish(posted)
                     } else if posted {
-                        turn_tracker.record_spoke(&target_bot.id);
-                    }
-                    if posted {
+                        Some(turn_tracker.record_spoke(&target_bot.id))
+                    } else {
+                        None
+                    };
+                    if let Some(trigger_seq) = trigger_seq {
                         self.spawn_room_handoffs(
                             room.id.clone(),
                             target_bot.clone(),
                             reply_text,
                             handoff_depth,
+                            trigger_seq,
                             turn_tracker,
                         );
                     }
@@ -5581,17 +5627,20 @@ impl BotService {
                                             streaming_emitted,
                                         )
                                         .await;
-                                    if let Some(guard) = initial_guard.take() {
-                                        guard.finish(posted);
+                                    let trigger_seq = if let Some(guard) = initial_guard.take() {
+                                        guard.finish(posted)
                                     } else if posted {
-                                        turn_tracker.record_spoke(&target_bot_clone.id);
-                                    }
-                                    if posted {
+                                        Some(turn_tracker.record_spoke(&target_bot_clone.id))
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(trigger_seq) = trigger_seq {
                                         service.spawn_room_handoffs(
                                             room_id_owned.clone(),
                                             target_bot_clone.clone(),
                                             reply_text,
                                             handoff_depth,
+                                            trigger_seq,
                                             turn_tracker,
                                         );
                                     }
@@ -5715,6 +5764,7 @@ impl BotService {
         speaker_bot: BotRecord,
         reply_text: String,
         current_depth: usize,
+        trigger_seq: u64,
         turn_tracker: Arc<RoomTurnTracker>,
     ) {
         if current_depth >= MAX_ROOM_HANDOFF_DEPTH {
@@ -5756,10 +5806,10 @@ impl BotService {
             let tracker_clone = Arc::clone(&turn_tracker);
             tokio::spawn(async move {
                 // Wait for any concurrent initial turn on `handoff_bot_id` to settle first.
-                // Bots that settled as `[[QUIET]]` (did not post) remain eligible for handoff;
-                // bots that already spoke or were already claimed are skipped to avoid loops.
+                // Skip stale handoffs when `handoff_bot_id` already posted after `trigger_seq`
+                // or already consumed its per-turn handoff claim.
                 if !tracker_clone
-                    .wait_and_claim_handoff(&handoff_bot_id, ROOM_HANDOFF_WAIT_TIMEOUT)
+                    .wait_and_claim_handoff(&handoff_bot_id, trigger_seq, ROOM_HANDOFF_WAIT_TIMEOUT)
                     .await
                 {
                     return;
@@ -6992,7 +7042,7 @@ mod tests {
         assert_eq!(dedup_route.target_bot_ids, vec![reviewer.id.clone()]);
         assert_eq!(dedup_route.deduped_bot_ids, vec![reviewer.id.clone()]);
 
-        let sticky_route = bots
+        let default_route = bots
             .route_bot_room_message(
                 &room.id,
                 "Owner",
@@ -7000,9 +7050,9 @@ mod tests {
                 Vec::new(),
             )
             .await
-            .expect("sticky route");
-        assert_eq!(sticky_route.target_bot_ids, vec![reviewer.id.clone()]);
-        assert!(sticky_route.used_sticky_routing);
+            .expect("default lead route");
+        assert_eq!(default_route.target_bot_ids, vec![lead.id.clone()]);
+        assert!(!default_route.used_sticky_routing);
 
         let everyone_route = bots
             .route_bot_room_message(
@@ -7823,48 +7873,90 @@ mod tests {
         let tracker = RoomTurnTracker::new(&[bot_a.clone(), bot_b.clone()]);
         let guard_a = InitialTurnGuard::new(Arc::clone(&tracker), bot_a.clone());
         let guard_b = InitialTurnGuard::new(Arc::clone(&tracker), bot_b.clone());
-        guard_b.finish(false); // stayed quiet
-        guard_a.finish(true); // posted and @mentioned bot_b
+        assert_eq!(guard_b.finish(false), None); // stayed quiet
+        let seq_a = guard_a.finish(true).expect("bot_a posted"); // posted and @mentioned bot_b
 
         assert!(
             tracker
-                .wait_and_claim_handoff(&bot_b, Duration::from_secs(1))
+                .wait_and_claim_handoff(&bot_b, seq_a, Duration::from_secs(1))
                 .await,
             "quiet initial bot must remain eligible for handoff"
         );
         // Second claim to the same bot in the same turn is rejected.
         assert!(
             !tracker
-                .wait_and_claim_handoff(&bot_b, Duration::from_secs(1))
+                .wait_and_claim_handoff(&bot_b, seq_a, Duration::from_secs(1))
                 .await
         );
-        // Ping-pong back to bot_a (which already spoke) is rejected.
+        // After Bot B completes its handoff, a relay back to Bot A (A -> B -> A review) is allowed once...
+        let seq_b = tracker.record_spoke(&bot_b);
+        assert!(
+            tracker
+                .wait_and_claim_handoff(&bot_a, seq_b, Duration::from_secs(1))
+                .await,
+            "relay back to initial speaker for review must succeed once"
+        );
+        // ...but a further ping-pong back to Bot B (already claimed a handoff) is blocked.
+        let seq_a2 = tracker.record_spoke(&bot_a);
         assert!(
             !tracker
-                .wait_and_claim_handoff(&bot_a, Duration::from_secs(1))
-                .await
+                .wait_and_claim_handoff(&bot_b, seq_a2, Duration::from_secs(1))
+                .await,
+            "ping-pong loop back to already-handed-off bot must be rejected"
         );
 
-        // Scenario B: Bot A hands off while Bot B is still in flight; guard drops on early exit.
+        // Scenario B: Both A and B wake in parallel; B speaks early ("交给 @A"), then A posts
+        // the real prompt ("主题是... @B 轮到你了").
+        // B's stale handoff to A must be skipped (A already posted after B), while A's fresh
+        // handoff to B MUST succeed so B actually responds to A's prompt.
+        let tracker_parallel = RoomTurnTracker::new(&[bot_a.clone(), bot_b.clone()]);
+        let guard_a_p = InitialTurnGuard::new(Arc::clone(&tracker_parallel), bot_a.clone());
+        let guard_b_p = InitialTurnGuard::new(Arc::clone(&tracker_parallel), bot_b.clone());
+        let seq_b_early = guard_b_p.finish(true).expect("bot_b spoke early");
+        let stale_waiter = {
+            let tracker_ref = Arc::clone(&tracker_parallel);
+            let bot_a_ref = bot_a.clone();
+            tokio::spawn(async move {
+                tracker_ref
+                    .wait_and_claim_handoff(&bot_a_ref, seq_b_early, Duration::from_secs(2))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let seq_a_topic = guard_a_p.finish(true).expect("bot_a posted topic");
+        assert!(
+            !stale_waiter.await.expect("join stale waiter"),
+            "stale handoff from B -> A must be skipped after A posted its initial reply"
+        );
+        assert!(
+            tracker_parallel
+                .wait_and_claim_handoff(&bot_b, seq_a_topic, Duration::from_secs(1))
+                .await,
+            "fresh handoff from A -> B must wake B even though B spoke earlier in hop 0"
+        );
+
+        // Scenario C: Bot A hands off while Bot B is still in flight; guard drops on early exit.
         let tracker2 = RoomTurnTracker::new(&[bot_a.clone(), bot_b.clone(), bot_c.clone()]);
+        let guard_a2 = InitialTurnGuard::new(Arc::clone(&tracker2), bot_a.clone());
         let guard_b2 = InitialTurnGuard::new(Arc::clone(&tracker2), bot_b.clone());
         let guard_c2 = InitialTurnGuard::new(Arc::clone(&tracker2), bot_c.clone());
+        let seq_a_trigger = guard_a2.finish(true).expect("bot_a posted");
         let waiter_tracker = Arc::clone(&tracker2);
         let bot_b_wait = bot_b.clone();
         let waiter = tokio::spawn(async move {
             waiter_tracker
-                .wait_and_claim_handoff(&bot_b_wait, Duration::from_secs(2))
+                .wait_and_claim_handoff(&bot_b_wait, seq_a_trigger, Duration::from_secs(2))
                 .await
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
         drop(guard_b2); // simulates early exit / quiet without explicit finish
         assert!(waiter.await.expect("join waiter"));
 
-        // Scenario C: Bot C actually posted, so handoff to Bot C is skipped.
-        guard_c2.finish(true);
+        // Scenario D: Bot C posts AFTER seq_a_trigger, so Bot A's earlier handoff to Bot C is skipped.
+        let _seq_c = guard_c2.finish(true).expect("bot_c posted");
         assert!(
             !tracker2
-                .wait_and_claim_handoff(&bot_c, Duration::from_secs(1))
+                .wait_and_claim_handoff(&bot_c, seq_a_trigger, Duration::from_secs(1))
                 .await
         );
     }

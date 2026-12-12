@@ -3296,16 +3296,12 @@ pub fn render_room_inspector(
                 .get(&room.lead_bot_id)
                 .map(|s| s.bot.name.clone())
                 .unwrap_or_else(|| "Bot".to_string());
-            let sticky_name = room
+            let last_spoke_name = room
                 .last_addressed_bot_id
                 .as_ref()
                 .and_then(|id| status_by_id.get(id))
                 .map(|s| s.bot.name.clone())
-                .unwrap_or_else(|| {
-                    locale
-                        .tr("Auto (Lead)", "自动（主责）", "自動（主責）")
-                        .to_string()
-                });
+                .unwrap_or_else(|| "—".to_string());
 
             let confirming = sig.confirm_delete_room.get().as_deref() == Some(room.id.as_str());
             let b_del = bridge.clone();
@@ -3381,9 +3377,9 @@ pub fn render_room_inspector(
                         }
                         let mode_hint = match room.reply_mode {
                             BotRoomReplyMode::DefaultBot => locale.tr(
-                                "Replies default to the active Bot unless @mentioned. Bots can @Name teammates to hand off.",
-                                "未 @提及时由当前活跃 Bot 回复；Bot 在回复中 @成员 会自动接力下一轮。",
-                                "未 @提及時由目前活躍 Bot 回覆；Bot 在回覆中 @成員 會自動接力下一輪。",
+                                "Replies default to the Lead Bot unless @mentioned. Bots can @Name teammates to hand off.",
+                                "未 @提及时固定由主责 Bot 回复；Bot 在回复中 @成员 会自动接力下一轮。",
+                                "未 @提及時固定由主責 Bot 回覆；Bot 在回覆中 @成員 會自動接力下一輪。",
                             ),
                             BotRoomReplyMode::All => locale.tr(
                                 "Unaddressed messages notify all members; Bots with nothing to add stay quiet automatically.",
@@ -3423,8 +3419,8 @@ pub fn render_room_inspector(
                                 theme,
                             ))
                             .child(info_row(
-                                locale.tr("Active Reply Target", "当前粘性回复", "目前黏性回覆"),
-                                sticky_name,
+                                locale.tr("Last Spoke", "最近发言", "最近發言"),
+                                last_spoke_name,
                                 theme,
                             ))
                     })

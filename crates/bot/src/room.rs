@@ -225,10 +225,13 @@ pub fn extract_room_mentions(text: &str, members: &[BotRoomMember]) -> (Vec<BotI
     // Sort candidate member handles longest-first so `@release-bot` wins over `@release`.
     let mut candidate_handles: Vec<(String, &BotId)> = Vec::new();
     for member in members {
+        let hyphenated = member.name.replace(' ', "-");
+        let compact: String = member.name.split_whitespace().collect();
         for raw in [
             member.slug.as_str(),
             member.name.as_str(),
-            &member.name.replace(' ', "-"),
+            hyphenated.as_str(),
+            compact.as_str(),
         ] {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
@@ -271,9 +274,12 @@ pub fn extract_room_mentions(text: &str, members: &[BotRoomMember]) -> (Vec<BotI
                     let handle = after[..token_end].trim().to_ascii_lowercase();
                     if !handle.is_empty()
                         && let Some(member) = members.iter().find(|member| {
+                            let lower_name = member.name.to_ascii_lowercase();
+                            let compact_name: String = lower_name.split_whitespace().collect();
                             member.slug.to_ascii_lowercase() == handle
-                                || member.name.to_ascii_lowercase() == handle
-                                || member.name.to_ascii_lowercase().replace(' ', "-") == handle
+                                || lower_name == handle
+                                || lower_name.replace(' ', "-") == handle
+                                || compact_name == handle
                         })
                         && seen.insert(member.bot_id.clone())
                     {
@@ -380,10 +386,13 @@ fn strip_bare_name_conjunction(text: &str) -> Option<&str> {
 fn extract_leading_bare_name_targets(text: &str, members: &[BotRoomMember]) -> Vec<BotId> {
     let mut candidate_handles: Vec<(String, &BotId)> = Vec::new();
     for member in members {
+        let hyphenated = member.name.replace(' ', "-");
+        let compact: String = member.name.split_whitespace().collect();
         for raw in [
             member.name.as_str(),
             member.slug.as_str(),
-            &member.name.replace(' ', "-"),
+            hyphenated.as_str(),
+            compact.as_str(),
         ] {
             let trimmed = raw.trim();
             if trimmed.chars().count() >= 2 {
@@ -430,8 +439,9 @@ fn collect_unique_room_members(room: &BotRoomRecord) -> (Vec<BotId>, bool) {
     (targets, truncated)
 }
 
-/// Strips Markdown fenced code blocks, inline code spans, and `>` blockquote
-/// lines so Bot-to-Bot `@mention` handoff detection only matches live prose.
+/// Strips Markdown fenced code blocks, inline code spans, `>` blockquote
+/// lines, and single-line double/curved quoted strings (`"..."` / `“...”`) so
+/// Bot-to-Bot `@mention` handoff detection only matches live prose.
 fn strip_markdown_non_handoff_regions(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -546,9 +556,56 @@ fn strip_markdown_non_handoff_regions(text: &str) -> String {
             continue;
         }
 
+        // Mask single-line ASCII double-quoted strings ("...") when closed on the same line.
+        if bytes[i] == b'"' {
+            let mut k = i + 1;
+            let mut closed_end = None;
+            while k < bytes.len() && bytes[k] != b'\n' {
+                if bytes[k] == b'\\' && k + 1 < bytes.len() && bytes[k + 1] != b'\n' {
+                    k += 2;
+                    continue;
+                }
+                if bytes[k] == b'"' {
+                    closed_end = Some(k + 1);
+                    break;
+                }
+                k += 1;
+            }
+            if let Some(end) = closed_end {
+                out.push(' ');
+                at_line_start = false;
+                i = end;
+                continue;
+            }
+        }
+
         let Some(ch) = text[i..].chars().next() else {
             break;
         };
+
+        // Mask single-line Chinese curved-quoted strings (“...”) when closed on the same line.
+        if ch == '\u{201C}' {
+            let mut k = i + ch.len_utf8();
+            let mut closed_end = None;
+            while let Some(next_ch) = text[k..].chars().next() {
+                if next_ch == '\n' {
+                    break;
+                }
+                let next_k = k + next_ch.len_utf8();
+                if next_ch == '\u{201D}' {
+                    closed_end = Some(next_k);
+                    break;
+                }
+                k = next_k;
+            }
+            if let Some(end) = closed_end {
+                out.push(' ');
+                at_line_start = false;
+                i = end;
+                continue;
+            }
+        }
+
         out.push(ch);
         at_line_start = ch == '\n';
         i += ch.len_utf8();
@@ -559,9 +616,10 @@ fn strip_markdown_non_handoff_regions(text: &str) -> String {
 
 /// Extracts `@mention` handoff targets from a Bot's completed room reply.
 ///
-/// Only scans prose outside Markdown code fences, inline code spans, and
-/// blockquotes. Ignores `@everyone` broadcasts and self-mentions to prevent
-/// runaway fan-out or self-loops.
+/// Only scans prose outside Markdown code fences, inline code spans,
+/// blockquotes, and single-line quoted strings (`"..."` / `“...”`).
+/// Ignores `@everyone` broadcasts and self-mentions to prevent runaway
+/// fan-out or self-loops.
 pub fn extract_room_reply_handoff_mentions(
     reply_text: &str,
     members: &[BotRoomMember],
@@ -631,6 +689,17 @@ pub fn preview_room_draft_audience(
     match room.reply_mode {
         BotRoomReplyMode::MentionsOnly => BotRoomDraftAudience::SilentMentionsOnly,
         BotRoomReplyMode::All => {
+            if !is_natural_broadcast_message(draft) {
+                let bare_targets: Vec<BotId> = extract_leading_bare_name_targets(draft, members)
+                    .into_iter()
+                    .filter(|bot_id| member_set.contains(bot_id))
+                    .collect();
+                if !bare_targets.is_empty() {
+                    return BotRoomDraftAudience::Mentioned {
+                        bot_ids: bare_targets,
+                    };
+                }
+            }
             let (targets, _) = collect_unique_room_members(room);
             if targets.is_empty() {
                 BotRoomDraftAudience::None
@@ -677,16 +746,6 @@ pub fn preview_room_draft_audience(
             if !bare_targets.is_empty() {
                 return BotRoomDraftAudience::Mentioned {
                     bot_ids: bare_targets,
-                };
-            }
-            if let Some(last) = room
-                .last_addressed_bot_id
-                .as_ref()
-                .filter(|bot_id| member_set.contains(bot_id))
-            {
-                return BotRoomDraftAudience::DefaultTarget {
-                    bot_id: last.clone(),
-                    is_sticky: true,
                 };
             }
             let fallback = if member_set.contains(&room.lead_bot_id) {
@@ -787,6 +846,22 @@ pub fn route_bot_room_message(
             reason: "Mentions-only mode: no explicit @mention provided; staying quiet.".to_string(),
         },
         BotRoomReplyMode::All => {
+            if !is_natural_broadcast_message(text) {
+                let bare_targets: Vec<BotId> = extract_leading_bare_name_targets(text, members)
+                    .into_iter()
+                    .filter(|bot_id| member_set.contains(bot_id))
+                    .collect();
+                if !bare_targets.is_empty() {
+                    return BotRoomRouteOutcome {
+                        room_id: room.id.clone(),
+                        target_bot_ids: bare_targets,
+                        deduped_bot_ids: Vec::new(),
+                        used_sticky_routing: false,
+                        used_everyone_funnel: false,
+                        reason: "Routed directly to room member(s) addressed by name.".to_string(),
+                    };
+                }
+            }
             let (targets, truncated) = collect_unique_room_members(room);
             BotRoomRouteOutcome {
                 room_id: room.id.clone(),
@@ -854,28 +929,22 @@ pub fn route_bot_room_message(
                 };
             }
 
-            // 3d. Sticky route to `last_addressed_bot_id` (or fallback to lead).
-            let sticky_bot = room
-                .last_addressed_bot_id
-                .as_ref()
-                .filter(|bot_id| member_set.contains(bot_id))
-                .cloned()
-                .or_else(|| {
-                    if member_set.contains(&room.lead_bot_id) {
-                        Some(room.lead_bot_id.clone())
-                    } else {
-                        room.member_bot_ids.first().cloned()
-                    }
-                });
+            // 3d. Deterministic default route to `lead_bot_id` (falling back to first member)
+            // without sticky drift to whichever Bot happened to speak last.
+            let default_bot = if member_set.contains(&room.lead_bot_id) {
+                Some(room.lead_bot_id.clone())
+            } else {
+                room.member_bot_ids.first().cloned()
+            };
 
-            let target_bot_ids = sticky_bot.into_iter().collect();
+            let target_bot_ids = default_bot.into_iter().collect();
             BotRoomRouteOutcome {
                 room_id: room.id.clone(),
                 target_bot_ids,
                 deduped_bot_ids: Vec::new(),
-                used_sticky_routing: true,
+                used_sticky_routing: false,
                 used_everyone_funnel: false,
-                reason: "No @mention provided; routed via lastAddressedBot sticky routing."
+                reason: "No @mention provided; routed to the room's default (Lead) Bot."
                     .to_string(),
             }
         }
@@ -922,11 +991,11 @@ mod tests {
     }
 
     #[test]
-    fn sticky_routing_targets_last_addressed_bot_without_waking_room() {
-        let (room, members, _, review, _) = sample_room();
+    fn default_bot_mode_routes_unaddressed_messages_to_lead_without_sticky_drift() {
+        let (room, members, lead, _, _) = sample_room();
         let outcome = route_bot_room_message(&room, &members, "Can you check the diff again?", &[]);
-        assert_eq!(outcome.target_bot_ids, vec![review]);
-        assert!(outcome.used_sticky_routing);
+        assert_eq!(outcome.target_bot_ids, vec![lead]);
+        assert!(!outcome.used_sticky_routing);
         assert!(!outcome.used_everyone_funnel);
     }
 
@@ -1036,12 +1105,19 @@ I checked the diff — looks good to me.
 ```txt
 @eng-lead inside fenced code
 ```
-Also ignore `@eng-lead` in inline code, @everyone, and self @reviewer.
-Over to @release-bot to cut the tag!";
+Also ignore `@eng-lead` in inline code, \"@eng-lead\" in ASCII quotes, \u{201C}@eng-lead 明天发版\u{201D} in Chinese quotes, @everyone, and self @reviewer.
+Topic: \u{201C}Midnight Lamp\u{201D} — over to @release-bot to cut the tag!";
         let targets = extract_room_reply_handoff_mentions(reply, &members, &review);
-        assert_eq!(targets, vec![release]);
+        assert_eq!(targets, vec![release.clone()]);
         assert!(!targets.contains(&lead));
         assert!(!targets.contains(&review));
+
+        // An unclosed ASCII quote on a line must not swallow a valid live @mention.
+        let unclosed = "Need a 3\" pipe spec from @release-bot please";
+        assert_eq!(
+            extract_room_reply_handoff_mentions(unclosed, &members, &review),
+            vec![release]
+        );
     }
 
     #[test]
@@ -1050,8 +1126,8 @@ Over to @release-bot to cut the tag!";
         assert_eq!(
             preview_room_draft_audience(&room, &members, ""),
             BotRoomDraftAudience::DefaultTarget {
-                bot_id: review.clone(),
-                is_sticky: true,
+                bot_id: lead.clone(),
+                is_sticky: false,
             }
         );
         assert_eq!(
@@ -1089,7 +1165,7 @@ Over to @release-bot to cut the tag!";
     }
 
     #[test]
-    fn default_bot_mode_routes_leading_bare_name_over_sticky_target() {
+    fn default_bot_mode_routes_leading_bare_name_and_fixed_lead_default() {
         let cat = BotId::new();
         let big = BotId::new();
         let room = BotRoomRecord {
@@ -1116,7 +1192,7 @@ Over to @release-bot to cut the tag!";
             },
         ];
 
-        // Leading bare name overrides sticky `big`
+        // Leading bare name wakes the addressed member directly
         let eval = route_bot_room_message(&room, &members, "小猫你评价下吧，可以给他点建议", &[]);
         assert_eq!(eval.target_bot_ids, vec![cat.clone()]);
         assert!(!eval.used_sticky_routing);
@@ -1126,6 +1202,12 @@ Over to @release-bot to cut the tag!";
                 bot_ids: vec![cat.clone()],
             }
         );
+
+        // Unaddressed prompt routes deterministically to Lead (`cat`), never drifting to `big`
+        let unaddressed =
+            route_bot_room_message(&room, &members, "你给我的大 Bot 想个主题让它写首诗", &[]);
+        assert_eq!(unaddressed.target_bot_ids, vec![cat.clone()]);
+        assert!(!unaddressed.used_sticky_routing);
 
         // Talking to `小猫` about `我的大 Bot` wakes only `小猫`, not `我的大 Bot`
         let assign = route_bot_room_message(
@@ -1145,14 +1227,14 @@ Over to @release-bot to cut the tag!";
         assert_eq!(both.target_bot_ids, vec![cat.clone(), big.clone()]);
 
         // English prefix + boundary check
-        let (en_room, en_members, lead, review, release) = sample_room();
+        let (en_room, en_members, lead, _review, release) = sample_room();
         let en = route_bot_room_message(&en_room, &en_members, "Hey Release Bot, cut the tag", &[]);
         assert_eq!(en.target_bot_ids, vec![release.clone()]);
-        // Unrelated text still falls back to sticky target (`review`)
-        let sticky = route_bot_room_message(&en_room, &en_members, "history looks clean", &[]);
-        assert_eq!(sticky.target_bot_ids, vec![review]);
-        assert!(sticky.used_sticky_routing);
-        let _ = lead;
+        // Unrelated text falls back deterministically to Lead (`lead`), not sticky `review`
+        let default_route =
+            route_bot_room_message(&en_room, &en_members, "history looks clean", &[]);
+        assert_eq!(default_route.target_bot_ids, vec![lead]);
+        assert!(!default_route.used_sticky_routing);
 
         // MentionsOnly still stays quiet without explicit `@`
         let mut mentions_only = room.clone();
@@ -1167,5 +1249,50 @@ Over to @release-bot to cut the tag!";
                 .target_bot_ids
                 .is_empty()
         );
+
+        // All mode also honors unambiguous leading bare-name addressing so
+        // `"小猫你想个主题让 大Bot 写首诗"` wakes only `小猫`, while still
+        // waking everyone on unaddressed / broadcast prompts.
+        let mut all_room = room.clone();
+        all_room.reply_mode = BotRoomReplyMode::All;
+        let single_in_all =
+            route_bot_room_message(&all_room, &members, "小猫你想个主题让 大Bot 写首诗", &[]);
+        assert_eq!(single_in_all.target_bot_ids, vec![cat.clone()]);
+        assert_eq!(
+            preview_room_draft_audience(&all_room, &members, "小猫你想个主题让 大Bot 写首诗"),
+            BotRoomDraftAudience::Mentioned {
+                bot_ids: vec![cat.clone()],
+            }
+        );
+        let broadcast_in_all = route_bot_room_message(&all_room, &members, "hi，各位", &[]);
+        assert_eq!(
+            broadcast_in_all.target_bot_ids,
+            vec![cat.clone(), big.clone()]
+        );
+
+        // Space-collapsed bare names & @mentions match members whose names contain spaces.
+        let compact_bare = route_bot_room_message(&all_room, &members, "我的大Bot写一首诗", &[]);
+        assert_eq!(compact_bare.target_bot_ids, vec![big.clone()]);
+        let handoff_with_space = extract_room_reply_handoff_mentions(
+            "@我的大 Bot 轮到你了喵～就照这个主题写一首吧",
+            &members,
+            &cat,
+        );
+        assert_eq!(handoff_with_space, vec![big.clone()]);
+        let handoff_compact = extract_room_reply_handoff_mentions(
+            "@我的大Bot 轮到你了喵～就照这个主题写一首吧",
+            &members,
+            &cat,
+        );
+        assert_eq!(handoff_compact, vec![big.clone()]);
+
+        // Quoted @mentions do not trigger handoffs.
+        let quoted_only = extract_room_reply_handoff_mentions(
+            "你可以输入 \"@我的大 Bot\" 或者 \u{201C}@我的大Bot\u{201D} 来测试。",
+            &members,
+            &cat,
+        );
+        assert!(quoted_only.is_empty());
+        let _ = big;
     }
 }
