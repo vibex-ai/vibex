@@ -389,6 +389,7 @@ fn settings_host(
     let show_generation_status = settings.show_generation_status;
     let show_reasoning = settings.show_reasoning;
     let auto_continue = settings.auto_continue;
+    let update_channel = settings.update_channel;
     let settings_for_appearance = settings.clone();
     let settings_for_language = settings.clone();
     let settings_for_haptics = settings.clone();
@@ -404,6 +405,7 @@ fn settings_host(
     let settings_for_generation = settings.clone();
     let settings_for_reasoning = settings.clone();
     let settings_for_auto_continue = settings.clone();
+    let settings_for_update_channel = settings.clone();
     let services_for_token = services;
     let services_for_plan = services;
     let services_for_generation = services;
@@ -517,6 +519,7 @@ fn settings_host(
         show_generation_status,
         show_reasoning,
         auto_continue,
+        update_channel,
         runtime: pairing.connected_label(),
         saved: pairing.saved(),
         #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
@@ -574,6 +577,9 @@ fn settings_host(
             if let Some(service) = services_for_reasoning.get_untracked() {
                 service.set_show_reasoning(enabled);
             }
+        }),
+        on_update_channel: Rc::new(move |channel| {
+            settings_for_update_channel.set_update_channel(channel);
         }),
         on_install_update: Rc::new(crate::host::request_update_install),
         on_auto_continue: Rc::new(move |enabled| {

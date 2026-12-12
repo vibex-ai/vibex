@@ -199,6 +199,8 @@ pub struct SettingsHost {
     pub show_generation_status: Signal<bool>,
     pub show_reasoning: Signal<bool>,
     pub auto_continue: Signal<bool>,
+    /// The release channel the phone checks for updates (`Stable` or `Nightly`).
+    pub update_channel: Signal<update::UpdateChannel>,
     /// The connected runtime's label, when there is one.
     pub runtime: Signal<Option<SharedString>>,
     /// The runtimes this phone saved.
@@ -221,6 +223,7 @@ pub struct SettingsHost {
     pub on_show_generation_status: Rc<dyn Fn(bool)>,
     pub on_show_reasoning: Rc<dyn Fn(bool)>,
     pub on_auto_continue: Rc<dyn Fn(bool)>,
+    pub on_update_channel: Rc<dyn Fn(update::UpdateChannel)>,
     pub on_install_update: Rc<dyn Fn(&str)>,
     pub on_disconnect: Rc<dyn Fn()>,
     pub on_reconnect: Rc<dyn Fn()>,
@@ -3393,6 +3396,24 @@ fn reset_policy_dialog(host: SettingsHost, open: Signal<bool>) -> impl IntoEleme
 
 fn about_page(host: SettingsHost) -> impl IntoElement {
     let on_install = host.on_install_update.clone();
+    let update_channel = host.update_channel;
+    let on_update_channel = host.on_update_channel.clone();
+    let nightly_enabled = signal(update_channel.get_untracked() == update::UpdateChannel::Nightly);
+    let confirm_nightly = signal(false);
+    effect(move || {
+        nightly_enabled.set(update_channel.get() == update::UpdateChannel::Nightly);
+    });
+    let on_toggle_nightly: Rc<dyn Fn(bool)> = {
+        let on_update_channel = on_update_channel.clone();
+        Rc::new(move |want_nightly| {
+            if want_nightly {
+                confirm_nightly.set(true);
+            } else {
+                confirm_nightly.set(false);
+                on_update_channel(update::UpdateChannel::Stable);
+            }
+        })
+    };
     view()
         .w_full()
         .flex_col()
@@ -3472,6 +3493,82 @@ fn about_page(host: SettingsHost) -> impl IntoElement {
         ]))
         .child(section_label(copy::text("Updates", "更新", "更新")))
         .child(plain_card(vec![
+            toggle_row(
+                copy::text("Nightly builds", "Nightly 每日构建", "Nightly 每日建置"),
+                copy::text(
+                    "Receive daily builds from main (03:00 CST) instead of Stable releases.",
+                    "接收每日 03:00（UTC+8）从 main 自动构建的尝鲜版。",
+                    "接收每日 03:00（UTC+8）從 main 自動建置的嘗鮮版。",
+                ),
+                nightly_enabled,
+                on_toggle_nightly,
+                None,
+            )
+            .into_element(),
+            when(move || confirm_nightly.get(), {
+                let on_update_channel = on_update_channel.clone();
+                move || {
+                    let on_confirm = on_update_channel.clone();
+                    view()
+                        .w_full()
+                        .px(px(theme::SPACING_LG))
+                        .pb(px(theme::SPACING_MD))
+                        .flex_col()
+                        .gap(px(theme::SPACING_SM))
+                        .child(
+                            text(copy::text(
+                                "Nightly builds may contain unfinished changes. Switching back to Stable takes effect on the next Stable release.",
+                                "Nightly 可能包含未完全稳定的改动；切回 Stable 后将在下一版正式版发布时平滑恢复。",
+                                "Nightly 可能包含尚未穩定的改動；切回 Stable 後將在下一版正式版發佈時平滑恢復。",
+                            ))
+                            .text_size(px(theme::font_micro()))
+                            .text_color(theme::text_secondary),
+                        )
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .justify_end()
+                                .gap(px(theme::SPACING_SM))
+                                .child(
+                                    button()
+                                        .on_press(move || confirm_nightly.set(false))
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .rounded(px(8.0))
+                                        .bg(theme::block_inset)
+                                        .child(
+                                            text(copy::text("Cancel", "取消", "取消"))
+                                                .text_size(px(theme::font_micro()))
+                                                .text_color(theme::foreground),
+                                        ),
+                                )
+                                .child(
+                                    button()
+                                        .on_press(move || {
+                                            confirm_nightly.set(false);
+                                            on_confirm(update::UpdateChannel::Nightly);
+                                        })
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .rounded(px(8.0))
+                                        .bg(theme::accent_success)
+                                        .child(
+                                            text(copy::text(
+                                                "Enable Nightly",
+                                                "确认启用",
+                                                "確認啟用",
+                                            ))
+                                            .text_size(px(theme::font_micro()))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::background),
+                                        ),
+                                ),
+                        )
+                }
+            })
+            .into_element(),
+            divider().into_element(),
             nav_row(
                 copy::text("Check for updates", "检查更新", "檢查更新"),
                 icon(include_str!("../../assets/icons/refresh.svg")),
@@ -3519,7 +3616,7 @@ fn about_page(host: SettingsHost) -> impl IntoElement {
             nav_row(
                 copy::text("Release notes", "发布说明", "發佈說明"),
                 icon(include_str!("../../assets/icons/history.svg")),
-                || open_url("https://github.com/vibex-ai/vibex/releases"),
+                || open_url(update::releases_page()),
             )
             .into_element(),
         ]))

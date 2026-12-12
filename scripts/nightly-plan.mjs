@@ -1,0 +1,383 @@
+#!/usr/bin/env node
+// Resolve whether today's Nightly release should run and allocate its version.
+//
+// Reads the current base version from `package.json`, locates the latest green
+// CI commit on `main` (unless `--commit-sha` is supplied), compares it against
+// the `<!-- vibex-source-sha: <sha> -->` marker embedded in the latest release
+// of `vibex-ai/vibex-nightly`, and computes the next monotonic version:
+//
+//   <major>.<minor>.<patch+1>-nightly.<seq>.<YYYYMMDD>   (1 <= seq <= 99)
+//
+// The date stamp uses Asia/Shanghai (UTC+8) so the scheduled 03:00 CST run
+// carries the calendar day users expect.
+
+import { appendFileSync, readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const DEFAULT_SOURCE_REPO = "vibex-ai/vibex";
+const DEFAULT_NIGHTLY_REPO = "vibex-ai/vibex-nightly";
+const DEFAULT_BRANCH = "main";
+const DEFAULT_WORKFLOW = "ci.yml";
+const MAX_NIGHTLY_SEQUENCE = 99;
+const SOURCE_SHA_MARKER = /<!--\s*vibex-source-sha:\s*([0-9a-f]{7,40})\s*-->/iu;
+
+function fail(message) {
+  throw new Error(message);
+}
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+export function formatShanghaiDate(date = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).formatToParts(date);
+  const year = parts.find((part) => part.type === "year")?.value ?? "";
+  const month = parts.find((part) => part.type === "month")?.value ?? "";
+  const day = parts.find((part) => part.type === "day")?.value ?? "";
+  const formatted = `${year}${month}${day}`;
+  if (!/^\d{8}$/u.test(formatted)) {
+    fail(`failed to format Asia/Shanghai date: ${formatted}`);
+  }
+  return formatted;
+}
+
+export function nextNightlyBaseVersion(currentVersion) {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$/u.exec(currentVersion.trim());
+  if (!match) fail(`invalid base version in package.json: ${currentVersion}`);
+  const major = Number.parseInt(match[1], 10);
+  const minor = Number.parseInt(match[2], 10);
+  const patch = Number.parseInt(match[3], 10);
+  return `${major}.${minor}.${patch + 1}`;
+}
+
+export function extractSourceSha(releaseBody) {
+  if (typeof releaseBody !== "string") return "";
+  const match = SOURCE_SHA_MARKER.exec(releaseBody);
+  return match ? match[1].toLowerCase() : "";
+}
+
+export function nextNightlySequence(existingTags, nextBase) {
+  const pattern = new RegExp(`^v${escapeRegExp(nextBase)}-nightly\\.([1-9]\\d?)\\.(\\d{8})$`, "u");
+  let maxSequence = 0;
+  for (const tag of existingTags) {
+    const match = pattern.exec(tag.trim());
+    if (!match) continue;
+    const sequence = Number.parseInt(match[1], 10);
+    if (sequence > maxSequence) maxSequence = sequence;
+  }
+  const next = maxSequence + 1;
+  if (next > MAX_NIGHTLY_SEQUENCE) {
+    fail(
+      `nightly sequence for ${nextBase} reached ${MAX_NIGHTLY_SEQUENCE}; cut ${nextBase} or bump package.json before publishing more nightly builds`
+    );
+  }
+  return next;
+}
+
+export function computeNightlyPlan({
+  baseVersion,
+  dateStamp,
+  existingTags = [],
+  targetSha,
+  previousSha = "",
+  force = false
+}) {
+  if (!/^[0-9a-f]{7,40}$/iu.test(targetSha)) {
+    fail(`invalid target commit SHA: ${targetSha}`);
+  }
+  if (!/^\d{8}$/u.test(dateStamp)) {
+    fail(`invalid date stamp (expected YYYYMMDD): ${dateStamp}`);
+  }
+  const normalizedTarget = targetSha.toLowerCase();
+  const normalizedPrevious = previousSha.trim().toLowerCase();
+  const nextBase = nextNightlyBaseVersion(baseVersion);
+  const sequence = nextNightlySequence(existingTags, nextBase);
+  const version = `${nextBase}-nightly.${sequence}.${dateStamp}`;
+  const tag = `v${version}`;
+
+  if (!force && normalizedPrevious && normalizedTarget === normalizedPrevious) {
+    return {
+      shouldRelease: false,
+      reason: `no new commits since last nightly release (${normalizedPrevious.slice(0, 12)})`,
+      version,
+      tag,
+      commitSha: normalizedTarget,
+      previousSha: normalizedPrevious,
+      baseVersion,
+      nextBase,
+      sequence
+    };
+  }
+
+  return {
+    shouldRelease: true,
+    reason: force
+      ? "forced nightly release"
+      : normalizedPrevious
+        ? `new commits after ${normalizedPrevious.slice(0, 12)}`
+        : "initial nightly release",
+    version,
+    tag,
+    commitSha: normalizedTarget,
+    previousSha: normalizedPrevious,
+    baseVersion,
+    nextBase,
+    sequence
+  };
+}
+
+function parseArguments(argv) {
+  const options = {
+    sourceRepo: process.env.GITHUB_REPOSITORY || DEFAULT_SOURCE_REPO,
+    nightlyRepo: DEFAULT_NIGHTLY_REPO,
+    branch: DEFAULT_BRANCH,
+    workflow: DEFAULT_WORKFLOW,
+    commitSha: "",
+    dateStamp: "",
+    force: false,
+    githubOutput: "",
+    selfTest: false,
+    help: false
+  };
+  for (let index = 0; index < argv.length; index += 1) {
+    const flag = argv[index];
+    switch (flag) {
+      case "--source-repo": options.sourceRepo = argv[++index] ?? ""; break;
+      case "--nightly-repo": options.nightlyRepo = argv[++index] ?? ""; break;
+      case "--branch": options.branch = argv[++index] ?? ""; break;
+      case "--workflow": options.workflow = argv[++index] ?? ""; break;
+      case "--commit-sha": options.commitSha = argv[++index] ?? ""; break;
+      case "--date": options.dateStamp = argv[++index] ?? ""; break;
+      case "--force": options.force = true; break;
+      case "--github-output": options.githubOutput = argv[++index] ?? ""; break;
+      case "--self-test": options.selfTest = true; break;
+      case "--help":
+      case "-h":
+        options.help = true;
+        break;
+      default:
+        fail(`unexpected argument: ${flag}`);
+    }
+  }
+  return options;
+}
+
+async function githubJson(path, { token = "", allowNotFound = false } = {}) {
+  const headers = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "vibex-nightly-plan",
+    "X-GitHub-Api-Version": "2022-11-28"
+  };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const response = await fetch(`https://api.github.com${path}`, { headers });
+  if (allowNotFound && response.status === 404) return null;
+  if (!response.ok) {
+    const body = await response.text().catch(() => "");
+    fail(`GitHub API ${path} failed (${response.status}): ${body.slice(0, 300)}`);
+  }
+  return response.json();
+}
+
+async function resolveLatestGreenSha({ sourceRepo, branch, workflow, token }) {
+  const pushRuns = await githubJson(
+    `/repos/${sourceRepo}/actions/workflows/${encodeURIComponent(workflow)}/runs?branch=${encodeURIComponent(branch)}&status=success&event=push&per_page=10`,
+    { token }
+  );
+  const pushRun = pushRuns?.workflow_runs?.find((run) => run.conclusion === "success" && run.head_sha);
+  if (pushRun?.head_sha) return pushRun.head_sha;
+
+  const anyRuns = await githubJson(
+    `/repos/${sourceRepo}/actions/workflows/${encodeURIComponent(workflow)}/runs?branch=${encodeURIComponent(branch)}&status=success&per_page=10`,
+    { token }
+  );
+  const anyRun = anyRuns?.workflow_runs?.find((run) => run.conclusion === "success" && run.head_sha);
+  if (anyRun?.head_sha) return anyRun.head_sha;
+
+  fail(`no successful ${workflow} run found on ${sourceRepo}@${branch}`);
+}
+
+async function resolvePreviousNightlySha({ nightlyRepo, token }) {
+  const latest = await githubJson(`/repos/${nightlyRepo}/releases/latest`, {
+    token,
+    allowNotFound: true
+  });
+  if (latest?.body) {
+    const sha = extractSourceSha(latest.body);
+    if (sha) return sha;
+  }
+  const releases = await githubJson(`/repos/${nightlyRepo}/releases?per_page=10`, {
+    token,
+    allowNotFound: true
+  });
+  if (Array.isArray(releases)) {
+    for (const release of releases) {
+      if (release.draft) continue;
+      const sha = extractSourceSha(release.body);
+      if (sha) return sha;
+    }
+  }
+  return "";
+}
+
+async function fetchNightlyTags({ nightlyRepo, token }) {
+  const tags = [];
+  for (let page = 1; page <= 5; page += 1) {
+    const batch = await githubJson(`/repos/${nightlyRepo}/tags?per_page=100&page=${page}`, {
+      token,
+      allowNotFound: true
+    });
+    if (!Array.isArray(batch) || batch.length === 0) break;
+    for (const entry of batch) {
+      if (typeof entry?.name === "string") tags.push(entry.name);
+    }
+    if (batch.length < 100) break;
+  }
+  return tags;
+}
+
+function writeGithubOutput(outputPath, plan) {
+  const lines = [
+    `should_release=${plan.shouldRelease ? "true" : "false"}`,
+    `reason=${plan.reason}`,
+    `version=${plan.version}`,
+    `tag=${plan.tag}`,
+    `commit_sha=${plan.commitSha}`,
+    `previous_sha=${plan.previousSha}`
+  ];
+  appendFileSync(outputPath, `${lines.join("\n")}\n`, "utf8");
+}
+
+function assert(condition, message) {
+  if (!condition) fail(`self-test failed: ${message}`);
+}
+
+function runSelfTest() {
+  assert(nextNightlyBaseVersion("0.1.14") === "0.1.15", "next patch base version");
+  assert(nextNightlyBaseVersion("0.1.14-rc.1") === "0.1.15", "prerelease base still increments patch");
+  assert(
+    extractSourceSha("hello\n<!-- vibex-source-sha: 0123456789abcdef0123456789abcdef01234567 -->\n") ===
+      "0123456789abcdef0123456789abcdef01234567",
+    "extractSourceSha reads marker"
+  );
+  assert(extractSourceSha("no marker") === "", "extractSourceSha returns empty when absent");
+
+  const existing = [
+    "v0.1.14-nightly.5.20261201",
+    "v0.1.15-nightly.1.20261212",
+    "v0.1.15-nightly.2.20261213",
+    "v0.1.15-nightly.12.20261223"
+  ];
+  assert(nextNightlySequence(existing, "0.1.15") === 13, "sequence uses numeric max + 1");
+  assert(nextNightlySequence(existing, "0.1.16") === 1, "new patch resets sequence to 1");
+
+  const skipped = computeNightlyPlan({
+    baseVersion: "0.1.14",
+    dateStamp: "20261213",
+    existingTags: existing,
+    targetSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    previousSha: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    force: false
+  });
+  assert(skipped.shouldRelease === false, "unchanged sha skips release");
+
+  const forced = computeNightlyPlan({
+    baseVersion: "0.1.14",
+    dateStamp: "20261213",
+    existingTags: existing,
+    targetSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    previousSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    force: true
+  });
+  assert(forced.shouldRelease === true, "force overrides unchanged sha");
+  assert(forced.version === "0.1.15-nightly.13.20261213", `unexpected version ${forced.version}`);
+  assert(forced.tag === "v0.1.15-nightly.13.20261213", `unexpected tag ${forced.tag}`);
+
+  let overflowed = false;
+  try {
+    nextNightlySequence(["v0.1.15-nightly.99.20261231"], "0.1.15");
+  } catch {
+    overflowed = true;
+  }
+  assert(overflowed, "sequence 100 must be rejected");
+
+  assert(/^\d{8}$/u.test(formatShanghaiDate(new Date("2026-12-12T19:05:00Z"))), "formats Shanghai date");
+  assert(
+    formatShanghaiDate(new Date("2026-12-12T19:05:00Z")) === "20261213",
+    "19:05 UTC is next calendar day in Asia/Shanghai"
+  );
+  console.log("nightly-plan self-test passed");
+}
+
+async function main() {
+  const options = parseArguments(process.argv.slice(2));
+  if (options.help) {
+    console.log(`Usage: node scripts/nightly-plan.mjs [options]
+
+  --source-repo <owner/repo>   Source repo for green CI lookup (default: ${DEFAULT_SOURCE_REPO})
+  --nightly-repo <owner/repo>  Nightly release repo (default: ${DEFAULT_NIGHTLY_REPO})
+  --branch <name>              Branch to watch (default: ${DEFAULT_BRANCH})
+  --workflow <file>            CI workflow file (default: ${DEFAULT_WORKFLOW})
+  --commit-sha <sha>           Explicit commit SHA override
+  --date <YYYYMMDD>            Explicit date stamp override (default: Asia/Shanghai date)
+  --force                      Release even when commit SHA matches previous nightly
+  --github-output <path>       Append key=value outputs to GITHUB_OUTPUT
+  --self-test                  Run unit tests and exit`);
+    return;
+  }
+  if (options.selfTest) {
+    runSelfTest();
+    return;
+  }
+
+  const sourceToken = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || "";
+  const nightlyToken =
+    process.env.VIBEX_NIGHTLY_RELEASE_TOKEN || process.env.NIGHTLY_GITHUB_TOKEN || sourceToken;
+
+  const packageJson = JSON.parse(readFileSync(resolve(ROOT, "package.json"), "utf8"));
+  const baseVersion = packageJson.version;
+  const dateStamp = options.dateStamp || formatShanghaiDate();
+  const targetSha =
+    options.commitSha.trim() ||
+    (await resolveLatestGreenSha({
+      sourceRepo: options.sourceRepo,
+      branch: options.branch,
+      workflow: options.workflow,
+      token: sourceToken
+    }));
+  const previousSha = await resolvePreviousNightlySha({
+    nightlyRepo: options.nightlyRepo,
+    token: nightlyToken
+  });
+  const existingTags = await fetchNightlyTags({
+    nightlyRepo: options.nightlyRepo,
+    token: nightlyToken
+  });
+
+  const plan = computeNightlyPlan({
+    baseVersion,
+    dateStamp,
+    existingTags,
+    targetSha,
+    previousSha,
+    force: options.force
+  });
+
+  if (options.githubOutput) {
+    writeGithubOutput(options.githubOutput, plan);
+  }
+  console.log(JSON.stringify(plan, null, 2));
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main().catch((error) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  });
+}

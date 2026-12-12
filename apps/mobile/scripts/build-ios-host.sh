@@ -71,19 +71,31 @@ cp "$simulator_lib" "$ios/Frameworks/iphonesimulator/libvibex_mobile.a"
 # grow. The expression mirrors `apps/mobile/android/app/build.gradle`.
 version_args=()
 if [[ -n "${VIBEX_MOBILE_VERSION:-}" ]]; then
-    if [[ ! "${VIBEX_MOBILE_VERSION}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-(preview|rc)\.([0-9]+))?$ ]]; then
+    if [[ "${VIBEX_MOBILE_VERSION}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-(preview|rc)\.([0-9]+))?$ ]]; then
+        major="${BASH_REMATCH[1]}"
+        minor="${BASH_REMATCH[2]}"
+        patch="${BASH_REMATCH[3]}"
+        channel="${BASH_REMATCH[5]}"
+        sequence="${BASH_REMATCH[6]:-0}"
+    elif [[ "${VIBEX_MOBILE_VERSION}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)-(nightly)\.([0-9]+)\.([0-9]{8})$ ]]; then
+        major="${BASH_REMATCH[1]}"
+        minor="${BASH_REMATCH[2]}"
+        patch="${BASH_REMATCH[3]}"
+        channel="${BASH_REMATCH[4]}"
+        sequence="${BASH_REMATCH[5]}"
+    else
         echo "error: cannot derive an iOS build number from '${VIBEX_MOBILE_VERSION}'" >&2
         exit 1
     fi
-    major="${BASH_REMATCH[1]}"
-    minor="${BASH_REMATCH[2]}"
-    patch="${BASH_REMATCH[3]}"
-    channel="${BASH_REMATCH[5]}"
-    sequence="${BASH_REMATCH[6]:-0}"
+    if (( 10#$sequence > 99 )) || [[ "${channel}" == "nightly" && $((10#$sequence)) -lt 1 ]]; then
+        echo "error: prerelease sequence ${sequence} in '${VIBEX_MOBILE_VERSION}' overflows the build number" >&2
+        exit 1
+    fi
     case "${channel}" in
         "") rank=999 ;;
-        rc) rank=$((500 + sequence)) ;;
-        *) rank=$((100 + sequence)) ;;
+        rc) rank=$((500 + 10#$sequence)) ;;
+        preview) rank=$((100 + 10#$sequence)) ;;
+        nightly) rank=$((10#$sequence)) ;;
     esac
     build_number=$((major * 10000000 + minor * 100000 + patch * 1000 + rank))
     version_args+=("MARKETING_VERSION=${VIBEX_MOBILE_VERSION}" "CURRENT_PROJECT_VERSION=${build_number}")

@@ -54,9 +54,12 @@ function fail(message) {
 function parseArguments(argv) {
   const values = {
     version: "",
+    channel: "stable",
     archiveDir: "",
     flake: DEFAULT_FLAKE,
-    repository: REPOSITORY,
+    sourceFlake: "",
+    targetRepoDir: "",
+    repository: "",
     branch: DEFAULT_BRANCH,
     dryRun: false,
     skipPush: false
@@ -65,8 +68,11 @@ function parseArguments(argv) {
     const flag = argv[index];
     switch (flag) {
       case "--version": values.version = argv[++index] ?? ""; break;
+      case "--channel": values.channel = (argv[++index] ?? "").toLowerCase(); break;
       case "--archive-dir": values.archiveDir = argv[++index] ?? ""; break;
       case "--flake": values.flake = argv[++index] ?? ""; break;
+      case "--source-flake": values.sourceFlake = argv[++index] ?? ""; break;
+      case "--target-repo-dir": values.targetRepoDir = argv[++index] ?? ""; break;
       case "--repository": values.repository = argv[++index] ?? ""; break;
       case "--branch": values.branch = argv[++index] ?? ""; break;
       case "--dry-run": values.dryRun = true; break;
@@ -74,6 +80,12 @@ function parseArguments(argv) {
       case "--help": values.help = true; break;
       default: fail(`unexpected argument ${flag}`);
     }
+  }
+  if (!["stable", "nightly"].includes(values.channel)) {
+    fail(`unsupported --channel '${values.channel}' (expected stable or nightly)`);
+  }
+  if (!values.repository) {
+    values.repository = values.channel === "nightly" ? "vibex-ai/vibex-nightly" : REPOSITORY;
   }
   if (!values.help && !values.version) fail("--version is required");
   return values;
@@ -83,6 +95,12 @@ function parseArguments(argv) {
 function assertStable(version) {
   if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.test(version)) {
     fail(`refusing to pin the Nix flake to a non-stable version: ${version}`);
+  }
+}
+
+function assertNightly(version) {
+  if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-nightly\.[1-9]\d?\.\d{8}$/u.test(version)) {
+    fail(`refusing to pin the Nightly Nix flake to an invalid nightly version: ${version}`);
   }
 }
 
@@ -116,6 +134,19 @@ function withVersion(source, version) {
   return source.replace(pattern, (line) => line.replace(/"[^"]*"/u, `"${version}"`));
 }
 
+function withReleaseRepository(source, repository) {
+  if (repository === REPOSITORY) return source;
+  return source
+    .replaceAll(
+      `https://github.com/${REPOSITORY}/releases/`,
+      `https://github.com/${repository}/releases/`
+    )
+    .replaceAll(
+      `downloadPage = "https://github.com/${REPOSITORY}/releases";`,
+      `downloadPage = "https://github.com/${repository}/releases";`
+    );
+}
+
 // One `debHashes` entry per platform. The attribute name is matched literally
 // and anchored at the start of a line, so a `x86_64-linux` hash can never land
 // in the `aarch64-linux` entry, and an architecture missing from the table
@@ -143,8 +174,8 @@ function pinnedVersion(source) {
 // of the newest branch tip instead of failing a job that has already proven the
 // package builds. The rebase only runs on a clean worktree: replaying someone
 // else's uncommitted work is never the right recovery.
-function push(branch, version) {
-  const attempt = () => run("git", ["push", "origin", `HEAD:${branch}`], { cwd: ROOT });
+function push(branch, version, repoDir) {
+  const attempt = () => run("git", ["push", "origin", `HEAD:${branch}`], { cwd: repoDir });
   try {
     attempt();
   } catch (error) {
@@ -153,10 +184,10 @@ function push(branch, version) {
     // local modifications to tracked files, while a stray untracked file (a
     // local `result` symlink, an editor backup) is not something the rebase
     // would touch.
-    const status = run("git", ["status", "--porcelain", "--untracked-files=no"], { cwd: ROOT });
+    const status = run("git", ["status", "--porcelain", "--untracked-files=no"], { cwd: repoDir });
     if (status !== "") fail(`push rejected and the worktree is not clean: ${subject}`);
-    run("git", ["fetch", "origin", branch], { cwd: ROOT });
-    run("git", [...gitIdentityArgs(), "rebase", `origin/${branch}`], { cwd: ROOT });
+    run("git", ["fetch", "origin", branch], { cwd: repoDir });
+    run("git", [...gitIdentityArgs(), "rebase", `origin/${branch}`], { cwd: repoDir });
     attempt();
   }
   console.log(`pushed the ${version} flake bump to ${branch}`);
@@ -165,21 +196,29 @@ function push(branch, version) {
 async function main() {
   const args = parseArguments(process.argv.slice(2));
   if (args.help) {
-    console.log(`Usage: node scripts/publish-nix.mjs --version <x.y.z> [options]
+    console.log(`Usage: node scripts/publish-nix.mjs --version <version> [options]
 
-  --version <x.y.z>     stable release to pin (required)
-  --archive-dir <dir>   use local .deb files instead of downloading them
-  --flake <path>        flake to rewrite (default: ${DEFAULT_FLAKE})
-  --repository <owner/repo>  release source (default: ${REPOSITORY})
-  --branch <name>       branch to commit the bump on (default: ${DEFAULT_BRANCH})
-  --dry-run             rewrite and verify, print the result, publish nothing
-  --skip-push           rewrite and verify without committing or pushing`);
+  --version <version>        release to pin (required)
+  --channel <stable|nightly> release channel (default: stable)
+  --archive-dir <dir>        use local .deb files instead of downloading them
+  --flake <path>             flake to rewrite (default: ${DEFAULT_FLAKE})
+  --source-flake <path>      optional template flake to seed from before rewriting
+  --target-repo-dir <dir>    git repo root to commit/push in (default: repo root)
+  --repository <owner/repo>  release source (default: ${REPOSITORY} or vibex-ai/vibex-nightly)
+  --branch <name>            branch to commit the bump on (default: ${DEFAULT_BRANCH})
+  --dry-run                  rewrite and verify, print the result, publish nothing
+  --skip-push                rewrite and verify without committing or pushing`);
     return;
   }
 
   const version = args.version;
-  assertStable(version);
+  if (args.channel === "nightly") {
+    assertNightly(version);
+  } else {
+    assertStable(version);
+  }
 
+  const repoDir = args.targetRepoDir ? resolve(ROOT, args.targetRepoDir) : ROOT;
   const staging = mkdtempSync(join(tmpdir(), "vibex-nix-"));
   const hashes = {};
   try {
@@ -196,14 +235,28 @@ async function main() {
       hashes[system] = sha256Sri(local);
     }
 
-    const flakePath = resolve(ROOT, args.flake);
-    let source = readFileSync(flakePath, "utf8");
+    const flakePath = resolve(repoDir, args.flake);
+    const templatePath = args.sourceFlake ? resolve(ROOT, args.sourceFlake) : flakePath;
+    let source = readFileSync(templatePath, "utf8");
+    source = withReleaseRepository(source, args.repository);
     source = withVersion(source, version);
     for (const [system, hash] of Object.entries(hashes)) {
       source = withHash(source, system, hash);
     }
     writeFileSync(flakePath, source);
     console.log(`rewrote ${args.flake} for ${version}`);
+
+    const filesToStage = [args.flake];
+    if (args.sourceFlake) {
+      const sourceLock = join(dirname(templatePath), "flake.lock");
+      const targetLock = join(dirname(flakePath), "flake.lock");
+      if (existsSync(sourceLock) && !existsSync(targetLock)) {
+        writeFileSync(targetLock, readFileSync(sourceLock));
+      }
+      if (existsSync(targetLock)) {
+        filesToStage.push("flake.lock");
+      }
+    }
 
     // Read the file back instead of trusting the replacements: a formatting
     // change in the template must fail here rather than publish a flake that
@@ -223,20 +276,19 @@ async function main() {
       return;
     }
 
-    // One tracked file changes. `git add` names it explicitly so nothing else
-    // in the worktree can ride along, exactly like the AUR publish.
-    run("git", ["add", args.flake], { cwd: ROOT });
+    // Explicit paths only so nothing else in the worktree can ride along.
+    run("git", ["add", ...filesToStage], { cwd: repoDir });
     // A replayed workflow rewrites the same bytes a completed run already
     // committed. `git commit` would then abort with "nothing to commit" and
     // turn a successful replay into a failure, so an empty staged diff means
     // the flake is already pinned and the push has nothing left to do.
-    if (run("git", ["diff", "--cached", "--name-only"], { cwd: ROOT }) === "") {
+    if (run("git", ["diff", "--cached", "--name-only"], { cwd: repoDir }) === "") {
       console.log(`${args.flake} already pins ${version}; nothing to publish`);
       return;
     }
     const { name, email } = identity();
     run("git", ["commit", "-m", `chore(nix): pin the flake to ${version}`], {
-      cwd: ROOT,
+      cwd: repoDir,
       env: {
         ...process.env,
         GIT_AUTHOR_NAME: name,
@@ -245,7 +297,7 @@ async function main() {
         GIT_COMMITTER_EMAIL: email
       }
     });
-    push(args.branch, version);
+    push(args.branch, version, repoDir);
   } finally {
     rmSync(staging, { recursive: true, force: true });
   }

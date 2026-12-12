@@ -3709,7 +3709,7 @@ impl DesktopRuntime {
         };
         let app_update_config = AppUpdateConfig::for_current_build(
             env!("CARGO_PKG_VERSION"),
-            update_channel_for_mode(config.mode),
+            default_update_channel_for_mode(config.mode, env!("CARGO_PKG_VERSION")),
             &config.home_dir,
         )
         .map_err(|error| VibexError::validation(error.code, error.message))?;
@@ -5668,6 +5668,35 @@ impl DesktopRuntime {
         self.backup.clone()
     }
 
+    /// Creates a consistent SQLite backup snapshot before switching into the
+    /// Nightly update channel or installing a Nightly update, retaining only
+    /// the three newest pre-nightly backups under `<home_dir>/backups/`.
+    pub fn create_pre_nightly_backup(&self) -> VibexResult<PathBuf> {
+        let backups_root = self.config.home_dir.join("backups");
+        std::fs::create_dir_all(&backups_root).map_err(|error| {
+            VibexError::storage(
+                "pre_nightly_backup_dir_create_failed",
+                "failed to prepare pre-nightly backup directory",
+            )
+            .with_diagnostic("error", error.to_string())
+        })?;
+        let version: String = env!("CARGO_PKG_VERSION")
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let timestamp_ms = vibex_core::unix_timestamp_ms();
+        let backup_dir = backups_root.join(format!("pre-nightly-{timestamp_ms}-{version}"));
+        let result = self.backup.create(backup_dir)?;
+        prune_pre_nightly_backups(&backups_root, 3);
+        Ok(result.backup_dir)
+    }
+
     pub fn remote(&self) -> RemoteHandle {
         self.remote.clone()
     }
@@ -6004,11 +6033,44 @@ impl RemoteMcpAppBridgeSource for McpAppBridgeSource {
     }
 }
 
-fn update_channel_for_mode(mode: DesktopRuntimeMode) -> UpdateChannel {
+fn default_update_channel_for_mode(
+    mode: DesktopRuntimeMode,
+    current_version: &str,
+) -> UpdateChannel {
     match mode {
-        DesktopRuntimeMode::Stable | DesktopRuntimeMode::ReleaseStable => UpdateChannel::Stable,
+        DesktopRuntimeMode::Stable | DesktopRuntimeMode::ReleaseStable => {
+            if vibex_app_update::is_nightly_version_str(current_version) {
+                UpdateChannel::Nightly
+            } else {
+                UpdateChannel::Stable
+            }
+        }
         DesktopRuntimeMode::ReleaseCandidate => UpdateChannel::Rc,
         DesktopRuntimeMode::Preview | DesktopRuntimeMode::Headless => UpdateChannel::Preview,
+    }
+}
+
+fn prune_pre_nightly_backups(backups_root: &Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(backups_root) else {
+        return;
+    };
+    let mut dirs: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().to_str()?.to_string();
+            name.starts_with("pre-nightly-").then_some((name, path))
+        })
+        .collect();
+    if dirs.len() <= keep {
+        return;
+    }
+    dirs.sort_by(|left, right| right.0.cmp(&left.0));
+    for (_, stale) in dirs.into_iter().skip(keep) {
+        let _ = std::fs::remove_dir_all(stale);
     }
 }
 
@@ -7010,15 +7072,15 @@ mod tests {
     #[test]
     fn release_runtime_modes_select_their_exact_update_channel() {
         assert_eq!(
-            update_channel_for_mode(DesktopRuntimeMode::Preview),
+            default_update_channel_for_mode(DesktopRuntimeMode::Preview, "0.1.14"),
             UpdateChannel::Preview
         );
         assert_eq!(
-            update_channel_for_mode(DesktopRuntimeMode::ReleaseCandidate),
+            default_update_channel_for_mode(DesktopRuntimeMode::ReleaseCandidate, "0.1.14"),
             UpdateChannel::Rc
         );
         assert_eq!(
-            update_channel_for_mode(DesktopRuntimeMode::ReleaseStable),
+            default_update_channel_for_mode(DesktopRuntimeMode::ReleaseStable, "0.1.14"),
             UpdateChannel::Stable
         );
     }
@@ -7029,5 +7091,61 @@ mod tests {
         config.database_path = config.home_dir.join("nested/../outside.db");
         let error = config.validate().unwrap_err();
         assert_eq!(error.code, "desktop_runtime_path_traversal");
+    }
+
+    #[test]
+    fn nightly_version_defaults_stable_mode_to_nightly_channel_only() {
+        assert_eq!(
+            default_update_channel_for_mode(
+                DesktopRuntimeMode::ReleaseStable,
+                "0.1.15-nightly.1.20261213"
+            ),
+            UpdateChannel::Nightly
+        );
+        assert_eq!(
+            default_update_channel_for_mode(DesktopRuntimeMode::ReleaseStable, "0.1.14"),
+            UpdateChannel::Stable
+        );
+        assert_eq!(
+            default_update_channel_for_mode(
+                DesktopRuntimeMode::Preview,
+                "0.1.15-nightly.1.20261213"
+            ),
+            UpdateChannel::Preview
+        );
+        assert_eq!(
+            default_update_channel_for_mode(
+                DesktopRuntimeMode::ReleaseCandidate,
+                "0.1.15-nightly.1.20261213"
+            ),
+            UpdateChannel::Rc
+        );
+    }
+
+    #[test]
+    fn prune_pre_nightly_backups_keeps_three_newest_snapshots() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for name in [
+            "pre-nightly-1000-0.1.14",
+            "pre-nightly-2000-0.1.14",
+            "pre-nightly-3000-0.1.15-nightly.1.20261213",
+            "pre-nightly-4000-0.1.15-nightly.2.20261214",
+            "unrelated-backup",
+        ] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        prune_pre_nightly_backups(root, 3);
+        assert!(!root.join("pre-nightly-1000-0.1.14").exists());
+        assert!(root.join("pre-nightly-2000-0.1.14").exists());
+        assert!(
+            root.join("pre-nightly-3000-0.1.15-nightly.1.20261213")
+                .exists()
+        );
+        assert!(
+            root.join("pre-nightly-4000-0.1.15-nightly.2.20261214")
+                .exists()
+        );
+        assert!(root.join("unrelated-backup").exists());
     }
 }

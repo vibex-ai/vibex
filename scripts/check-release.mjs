@@ -1091,11 +1091,51 @@ function validateSelfTest() {
   assert(rejected, "release checker self-test accepted a flake pinned ahead of the workspace");
 }
 
+function validateNightlyRelease() {
+  const workflow = workflowSource(".github/workflows/nightly-release.yml");
+  for (const required of [
+    "vibex-ai/vibex-nightly",
+    "VIBEX_NIGHTLY_RELEASE_TOKEN",
+    "scripts/nightly-plan.mjs",
+    "scripts/inject-nightly-version.mjs",
+    "scripts/nightly-notes.mjs",
+    "scripts/prune-nightly-releases.mjs",
+    "--channel nightly",
+    "VIBEX_RELEASE_CHANNEL: nightly",
+    "vibex-source-sha:"
+  ]) {
+    assert(workflow.includes(required), `nightly release workflow is missing ${required}`);
+  }
+  const aurNightly = source("packaging/aur/vibex-nightly-bin/PKGBUILD");
+  assert(/^pkgname=vibex-nightly-bin$/mu.test(aurNightly), "nightly AUR package name drifted");
+  assert(
+    aurNightly.includes("vibex-ai/vibex-nightly"),
+    "nightly AUR PKGBUILD must download from vibex-ai/vibex-nightly"
+  );
+  assert(
+    aurNightly.includes("conflicts=('vibex' 'vibex-bin')"),
+    "nightly AUR PKGBUILD must conflict with vibex and vibex-bin"
+  );
+  assert(
+    aurNightly.includes("StartupWMClass=dev.vibex.desktop"),
+    "nightly AUR desktop entry must keep the stable window class"
+  );
+  assert(
+    source("scripts/compress-deb.mjs").includes("normalizeControlTarVersion"),
+    "compress-deb.mjs must normalize Debian prerelease versions with ~"
+  );
+  assert(
+    source("docs/operations/release.md").includes("## Nightly"),
+    "docs/operations/release.md is missing the Nightly section"
+  );
+}
+
 const checks = [
   runCheck("stable_identity", validateStableIdentity),
   runCheck("packaging", validatePackaging),
   runCheck("server_release", validateServerRelease),
   runCheck("nix_flake", validateNixFlake),
+  runCheck("nightly_release", validateNightlyRelease),
   runCheck("ui_state_safety", validateUiStateSafety),
   runCheck("current_release_docs", validateCurrentReleaseDocs),
   runCheck("dependency_and_supply_chain", validateDependencyAndSupplyChain)

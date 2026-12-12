@@ -19,22 +19,40 @@ import { fileURLToPath } from "node:url";
 import { dirname } from "node:path";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const PACKAGE = "vibex-bin";
+const DEFAULT_PACKAGE = "vibex-bin";
+const NIGHTLY_PACKAGE = "vibex-nightly-bin";
 const DEFAULT_PKGBUILD = "packaging/aur/vibex-bin/PKGBUILD";
+const NIGHTLY_PKGBUILD = "packaging/aur/vibex-nightly-bin/PKGBUILD";
 const ARCHITECTURES = ["x86_64", "aarch64"];
 const AUR_RPC = "https://aur.archlinux.org/rpc/v5/info";
-const REPOSITORY = "vibex-ai/vibex";
+const DEFAULT_REPOSITORY = "vibex-ai/vibex";
+const NIGHTLY_REPOSITORY = "vibex-ai/vibex-nightly";
+const LICENSE_REPOSITORY = "vibex-ai/vibex";
 
 function fail(message) {
   throw new Error(message);
 }
 
 function parseArguments(argv) {
-  const values = { version: "", archiveDir: "", pkgbuild: DEFAULT_PKGBUILD, dryRun: false, skipPush: false };
+  const values = {
+    version: "",
+    channel: "stable",
+    packageName: "",
+    repository: "",
+    licenseRef: "",
+    archiveDir: "",
+    pkgbuild: "",
+    dryRun: false,
+    skipPush: false
+  };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
     switch (flag) {
       case "--version": values.version = argv[++index] ?? ""; break;
+      case "--channel": values.channel = (argv[++index] ?? "").toLowerCase(); break;
+      case "--package": values.packageName = argv[++index] ?? ""; break;
+      case "--repository": values.repository = argv[++index] ?? ""; break;
+      case "--license-ref": values.licenseRef = argv[++index] ?? ""; break;
       case "--archive-dir": values.archiveDir = argv[++index] ?? ""; break;
       case "--pkgbuild": values.pkgbuild = argv[++index] ?? ""; break;
       case "--dry-run": values.dryRun = true; break;
@@ -43,25 +61,56 @@ function parseArguments(argv) {
       default: fail(`unexpected argument ${flag}`);
     }
   }
+  if (!["stable", "nightly"].includes(values.channel)) {
+    fail(`unsupported --channel '${values.channel}' (expected stable or nightly)`);
+  }
+  if (!values.packageName) {
+    values.packageName = values.channel === "nightly" ? NIGHTLY_PACKAGE : DEFAULT_PACKAGE;
+  }
+  if (!values.repository) {
+    values.repository = values.channel === "nightly" ? NIGHTLY_REPOSITORY : DEFAULT_REPOSITORY;
+  }
+  if (!values.pkgbuild) {
+    values.pkgbuild = values.channel === "nightly" ? NIGHTLY_PKGBUILD : DEFAULT_PKGBUILD;
+  }
   if (!values.help && !values.version) fail("--version is required");
   return values;
 }
 
 // SemVer "MAJOR.MINOR.PATCH" with no prerelease or build suffix. AUR must only
-// ever receive a stable release, so anything else is rejected outright.
+// ever receive a stable release on the stable channel, so anything else is
+// rejected outright.
 function assertStable(version) {
   if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.test(version)) {
     fail(`refusing to publish a non-stable version to the AUR: ${version}`);
   }
 }
 
+function assertNightly(version) {
+  if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-nightly\.[1-9]\d?\.\d{8}$/u.test(version)) {
+    fail(`refusing to publish an invalid nightly version to the AUR: ${version}`);
+  }
+}
+
+function aurPackageVersion(version, channel) {
+  return channel === "nightly" ? version.replace(/-/gu, ".") : version;
+}
+
 function compareVersions(left, right) {
-  const parse = (value) => value.split(".").map((part) => Number.parseInt(part, 10));
-  const a = parse(left);
-  const b = parse(right);
+  // Strip AUR `-pkgrel` suffix before comparing dotted pkgver components.
+  const normalize = (value) => value.split("-")[0].split(".");
+  const a = normalize(left);
+  const b = normalize(right);
   for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
-    const delta = (a[index] ?? 0) - (b[index] ?? 0);
-    if (delta !== 0) return Math.sign(delta);
+    const leftPart = a[index] ?? "0";
+    const rightPart = b[index] ?? "0";
+    const leftNum = /^\d+$/u.test(leftPart) ? Number.parseInt(leftPart, 10) : null;
+    const rightNum = /^\d+$/u.test(rightPart) ? Number.parseInt(rightPart, 10) : null;
+    if (leftNum !== null && rightNum !== null) {
+      if (leftNum !== rightNum) return Math.sign(leftNum - rightNum);
+    } else if (leftPart !== rightPart) {
+      return leftPart.localeCompare(rightPart);
+    }
   }
   return 0;
 }
@@ -96,8 +145,8 @@ async function download(url, destination) {
   return bytes.length;
 }
 
-async function currentAurVersion() {
-  const response = await fetch(`${AUR_RPC}?arg[]=${PACKAGE}`);
+async function currentAurVersion(packageName) {
+  const response = await fetch(`${AUR_RPC}?arg[]=${encodeURIComponent(packageName)}`);
   if (!response.ok) fail(`AUR RPC answered ${response.status}`);
   const payload = await response.json();
   const result = payload?.results?.[0];
@@ -128,25 +177,41 @@ function runMakepkg(args, cwd) {
 async function main() {
   const args = parseArguments(process.argv.slice(2));
   if (args.help) {
-    console.log(`Usage: node scripts/publish-aur.mjs --version <x.y.z> [options]
+    console.log(`Usage: node scripts/publish-aur.mjs --version <version> [options]
 
-  --version <x.y.z>     stable release to package (required)
-  --archive-dir <dir>   use local .deb files instead of downloading them
-  --pkgbuild <path>     PKGBUILD to rewrite (default: ${DEFAULT_PKGBUILD})
-  --dry-run             rewrite and verify, print the result, publish nothing
-  --skip-push           rewrite and verify without touching the AUR remote`);
+  --version <version>      release version to package (required)
+  --channel <stable|nightly>  release channel (default: stable)
+  --package <name>         AUR package name (default: ${DEFAULT_PACKAGE} or ${NIGHTLY_PACKAGE})
+  --repository <owner/repo>   GitHub release repository (default: ${DEFAULT_REPOSITORY} or ${NIGHTLY_REPOSITORY})
+  --license-ref <ref>      Git ref in ${LICENSE_REPOSITORY} for LICENSE (default: v<version> or main)
+  --archive-dir <dir>      use local .deb files instead of downloading them
+  --pkgbuild <path>        PKGBUILD to rewrite (default: ${DEFAULT_PKGBUILD} or ${NIGHTLY_PKGBUILD})
+  --dry-run                rewrite and verify, print the result, publish nothing
+  --skip-push              rewrite and verify without touching the AUR remote`);
     return;
   }
 
   const version = args.version;
-  assertStable(version);
+  if (args.channel === "nightly") {
+    assertNightly(version);
+  } else {
+    assertStable(version);
+  }
+  const pkgver = aurPackageVersion(version, args.channel);
+  const licenseRef = args.licenseRef || (args.channel === "nightly" ? "main" : `v${version}`);
 
-  const published = await currentAurVersion();
-  if (published && compareVersions(version, published) <= 0) {
-    console.log(`AUR already carries ${PACKAGE} ${published}; nothing newer to publish for ${version}.`);
+  const published = await currentAurVersion(args.packageName);
+  if (published && compareVersions(pkgver, published) <= 0) {
+    console.log(
+      `AUR already carries ${args.packageName} ${published}; nothing newer to publish for ${pkgver}.`
+    );
     return;
   }
-  console.log(published ? `AUR ${PACKAGE} ${published} -> ${version}` : `AUR ${PACKAGE} is new at ${version}`);
+  console.log(
+    published
+      ? `AUR ${args.packageName} ${published} -> ${pkgver}`
+      : `AUR ${args.packageName} is new at ${pkgver}`
+  );
 
   const staging = mkdtempSync(join(tmpdir(), "vibex-aur-"));
   const archives = {};
@@ -157,7 +222,7 @@ async function main() {
       if (args.archiveDir) {
         if (!existsSync(local)) fail(`missing local archive ${local}`);
       } else {
-        const url = `https://github.com/${REPOSITORY}/releases/download/v${version}/${name}`;
+        const url = `https://github.com/${args.repository}/releases/download/v${version}/${name}`;
         const bytes = await download(url, local);
         console.log(`downloaded ${name} (${bytes} bytes)`);
       }
@@ -170,19 +235,28 @@ async function main() {
       if (!existsSync(provided)) fail(`missing local license copy ${provided}`);
       writeFileSync(license, readFileSync(provided));
     } else {
-      await download(`https://raw.githubusercontent.com/${REPOSITORY}/v${version}/LICENSE`, license);
+      await download(
+        `https://raw.githubusercontent.com/${LICENSE_REPOSITORY}/${licenseRef}/LICENSE`,
+        license
+      );
     }
     const licenseSha = sha256(license);
 
     const pkgbuildPath = resolve(ROOT, args.pkgbuild);
     let source = readFileSync(pkgbuildPath, "utf8");
-    source = source.replace(/^pkgver=.*$/mu, `pkgver=${version}`);
+    if (/^_tag=.*$/mu.test(source)) {
+      source = source.replace(/^_tag=.*$/mu, `_tag=${version}`);
+    }
+    if (/^_license_ref=.*$/mu.test(source)) {
+      source = source.replace(/^_license_ref=.*$/mu, `_license_ref=${licenseRef}`);
+    }
+    source = source.replace(/^pkgver=.*$/mu, `pkgver=${pkgver}`);
     source = source.replace(/^pkgrel=.*$/mu, "pkgrel=1");
     for (const arch of ARCHITECTURES) {
       source = replaceArray(source, `sha256sums_${arch}`, [archives[arch].sha256, licenseSha]);
     }
     writeFileSync(pkgbuildPath, source);
-    console.log(`rewrote ${args.pkgbuild} for ${version}`);
+    console.log(`rewrote ${args.pkgbuild} for ${pkgver}`);
 
     // .SRCINFO is what the AUR actually parses; a stale one hides the version
     // bump from every AUR helper.
@@ -200,10 +274,10 @@ async function main() {
       }
     }
     writeFileSync(join(dirname(pkgbuildPath), ".SRCINFO"), `${srcinfo}\n`);
-    if (packageVersionFromSrcinfo(srcinfo) !== version) {
-      fail(`generated .SRCINFO reports ${packageVersionFromSrcinfo(srcinfo)} instead of ${version}`);
+    if (packageVersionFromSrcinfo(srcinfo) !== pkgver) {
+      fail(`generated .SRCINFO reports ${packageVersionFromSrcinfo(srcinfo)} instead of ${pkgver}`);
     }
-    console.log(`regenerated .SRCINFO for ${version}`);
+    console.log(`regenerated .SRCINFO for ${pkgver}`);
 
     if (args.dryRun || args.skipPush) {
       console.log(args.dryRun ? "dry run: not publishing" : "skip-push: not publishing");
@@ -212,24 +286,28 @@ async function main() {
 
     // Publishing is a clone-copy-commit-push of exactly the two files the AUR
     // tracks. Anything else in the staging tree would be committed by accident.
-    const checkout = join(staging, PACKAGE);
-    run("git", ["clone", `ssh://aur@aur.archlinux.org/${PACKAGE}.git`, checkout]);
+    const checkout = join(staging, args.packageName);
+    run("git", ["clone", `ssh://aur@aur.archlinux.org/${args.packageName}.git`, checkout]);
     for (const file of ["PKGBUILD", ".SRCINFO"]) {
       writeFileSync(join(checkout, file), readFileSync(join(dirname(pkgbuildPath), file)));
     }
     run("git", ["add", "PKGBUILD", ".SRCINFO"], { cwd: checkout });
-    run("git", ["commit", "-m", `upgpkg: ${PACKAGE} ${version}-1`, "-m", `Release ${version}`], {
-      cwd: checkout,
-      env: {
-        ...process.env,
-        GIT_AUTHOR_NAME: process.env.AUR_GIT_NAME || "PeatBoy",
-        GIT_AUTHOR_EMAIL: process.env.AUR_GIT_EMAIL || "peatboy@outlook.com",
-        GIT_COMMITTER_NAME: process.env.AUR_GIT_NAME || "PeatBoy",
-        GIT_COMMITTER_EMAIL: process.env.AUR_GIT_EMAIL || "peatboy@outlook.com"
+    run(
+      "git",
+      ["commit", "-m", `upgpkg: ${args.packageName} ${pkgver}-1`, "-m", `Release ${version}`],
+      {
+        cwd: checkout,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: process.env.AUR_GIT_NAME || "PeatBoy",
+          GIT_AUTHOR_EMAIL: process.env.AUR_GIT_EMAIL || "peatboy@outlook.com",
+          GIT_COMMITTER_NAME: process.env.AUR_GIT_NAME || "PeatBoy",
+          GIT_COMMITTER_EMAIL: process.env.AUR_GIT_EMAIL || "peatboy@outlook.com"
+        }
       }
-    });
+    );
     run("git", ["push", "origin", "HEAD:master"], { cwd: checkout });
-    console.log(`published ${PACKAGE} ${version}-1 to the AUR`);
+    console.log(`published ${args.packageName} ${pkgver}-1 to the AUR`);
   } finally {
     rmSync(staging, { recursive: true, force: true });
   }

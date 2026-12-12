@@ -231,6 +231,7 @@ struct FileIdentity {
 
 struct ServiceInner {
     config: AppUpdateConfig,
+    channel: std::sync::RwLock<UpdateChannel>,
     source: Arc<dyn UpdateSource>,
     initial_target_identity: Option<FileIdentity>,
     snapshot: Mutex<UpdateSnapshot>,
@@ -272,11 +273,13 @@ impl AppUpdateService {
             .target_path
             .as_deref()
             .and_then(file_identity);
+        let channel = config.channel;
         let snapshot = UpdateSnapshot::default();
         let (snapshot_tx, _) = watch::channel(snapshot.clone());
         Ok(Self {
             inner: Arc::new(ServiceInner {
                 config,
+                channel: std::sync::RwLock::new(channel),
                 source,
                 initial_target_identity,
                 snapshot: Mutex::new(snapshot),
@@ -294,6 +297,7 @@ impl AppUpdateService {
             .target_path
             .as_deref()
             .and_then(file_identity);
+        let channel = config.channel;
         let snapshot = UpdateSnapshot {
             seq: 1,
             state: UpdateState::Error {
@@ -308,6 +312,7 @@ impl AppUpdateService {
         Self {
             inner: Arc::new(ServiceInner {
                 config,
+                channel: std::sync::RwLock::new(channel),
                 source: Arc::new(UnavailableSource { error }),
                 initial_target_identity,
                 snapshot: Mutex::new(snapshot),
@@ -316,6 +321,52 @@ impl AppUpdateService {
                 operation_notify: Notify::new(),
             }),
         }
+    }
+
+    pub fn channel(&self) -> UpdateChannel {
+        *self
+            .inner
+            .channel
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Switches the active update channel at runtime.
+    ///
+    /// Returns `true` when the channel actually changed. Any idle/available/staged/error
+    /// state belonging to the previous channel is cleared back to `Idle` so a pending
+    /// download from the old channel cannot be installed after switching.
+    pub fn set_channel(&self, next_channel: UpdateChannel) -> bool {
+        {
+            let mut guard = self
+                .inner
+                .channel
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *guard == next_channel {
+                return false;
+            }
+            *guard = next_channel;
+        }
+        let should_reset = !matches!(
+            self.snapshot().state,
+            UpdateState::Downloading { .. }
+                | UpdateState::Verifying { .. }
+                | UpdateState::Installing { .. }
+                | UpdateState::RestartRequired { .. }
+        );
+        if should_reset {
+            self.publish_state(UpdateState::Idle);
+        }
+        true
+    }
+
+    pub fn installation(&self) -> &Installation {
+        &self.inner.config.installation
+    }
+
+    pub fn current_version(&self) -> &Version {
+        &self.inner.config.current_version
     }
 
     pub fn snapshot(&self) -> UpdateSnapshot {
@@ -506,19 +557,15 @@ impl AppUpdateService {
                     "this Vibex build does not contain an update verification key",
                 )
             })?;
-        let Some(signed) = self
-            .inner
-            .source
-            .latest_signed_manifest(self.inner.config.channel)
-            .await?
-        else {
+        let channel = self.channel();
+        let Some(signed) = self.inner.source.latest_signed_manifest(channel).await? else {
             return Ok(None);
         };
         verify_manifest(
             &signed.manifest,
             &signed.signature_base64,
             public_key,
-            self.inner.config.channel,
+            channel,
             &signed.tag,
         )
         .map(Some)
@@ -536,12 +583,8 @@ impl AppUpdateService {
                     "this Vibex build does not contain an update verification key",
                 )
             })?;
-        let Some(signed) = self
-            .inner
-            .source
-            .latest_signed_manifest(self.inner.config.channel)
-            .await?
-        else {
+        let channel = self.channel();
+        let Some(signed) = self.inner.source.latest_signed_manifest(channel).await? else {
             return Ok(CheckOutcome {
                 state: UpdateState::Idle,
                 current_notes: self.current_version_notes().await,
@@ -551,7 +594,7 @@ impl AppUpdateService {
             &signed.manifest,
             &signed.signature_base64,
             public_key,
-            self.inner.config.channel,
+            channel,
             &signed.tag,
         )?;
         if verified.manifest.version <= self.inner.config.current_version {
@@ -847,9 +890,11 @@ impl AppUpdateService {
     }
 
     fn check_interval(&self) -> Duration {
-        match self.inner.config.channel {
+        match self.channel() {
             UpdateChannel::Stable => STABLE_CHECK_INTERVAL,
-            UpdateChannel::Rc | UpdateChannel::Preview => PRERELEASE_CHECK_INTERVAL,
+            UpdateChannel::Rc | UpdateChannel::Preview | UpdateChannel::Nightly => {
+                PRERELEASE_CHECK_INTERVAL
+            }
         }
     }
 }
@@ -1719,5 +1764,22 @@ mod tests {
             "expected RestartRequired after external upgrade, got {:?}",
             installed.state
         );
+    }
+
+    #[tokio::test]
+    async fn set_channel_switches_active_channel_and_resets_available_state() {
+        let (config, source) = fixture();
+        let service = AppUpdateService::with_source(config, source).unwrap();
+        assert_eq!(service.channel(), UpdateChannel::Stable);
+
+        let checked = service.check(CheckReason::Manual).await.unwrap();
+        assert!(matches!(checked.state, UpdateState::Available { .. }));
+
+        assert!(service.set_channel(UpdateChannel::Nightly));
+        assert_eq!(service.channel(), UpdateChannel::Nightly);
+        assert!(matches!(service.snapshot().state, UpdateState::Idle));
+
+        // Setting the same channel again is a no-op.
+        assert!(!service.set_channel(UpdateChannel::Nightly));
     }
 }

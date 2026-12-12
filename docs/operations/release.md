@@ -542,3 +542,66 @@ step fails and the bump has to go through a pull request instead.
 NixOS supplies the graphics driver through `/run/opengl-driver`; `libglvnd` and
 `vulkan-loader` are on the package RUNPATH and pick the host Mesa/NVIDIA driver
 up at runtime, which is why no driver is bundled.
+
+## Nightly
+
+`.github/workflows/nightly-release.yml` publishes automated daily builds from
+the latest green `ci.yml` commit on `main` at `03:05 Asia/Shanghai`
+(`5 19 * * *` UTC). Releases are hosted in the dedicated public repository
+`vibex-ai/vibex-nightly` so daily tags never pollute `vibex-ai/vibex` or crowd
+Stable releases out of its `releases.atom` feed.
+
+### Version scheme and ordering
+
+Each Nightly derives its version from the next patch above `package.json`:
+
+```text
+<major>.<minor>.<patch+1>-nightly.<seq>.<YYYYMMDD>   (1 <= seq <= 99)
+```
+
+For example, while `package.json` is `0.1.14`, Nightly builds ship as
+`0.1.15-nightly.1.20261213`, `0.1.15-nightly.2.20261214`, and so on. That
+preserves strict monotonic ordering across every surface:
+
+- **SemVer / updater**: `0.1.14 < 0.1.15-nightly.1.* < 0.1.15-preview.1 < 0.1.15-rc.1 < 0.1.15`
+- **Debian / RPM**: `scripts/compress-deb.mjs` and `scripts/build-rpm.mjs`
+  normalize the prerelease hyphen to `~` (`0.1.15~nightly.1.* < 0.1.15`)
+- **Android / iOS**: `versionCode` and `CFBundleVersion` assign rank `seq`
+  (`1..99`), below `preview` (`101..199`), `rc` (`501..599`), and Stable (`999`)
+- **AUR**: `vibex-nightly-bin` maps `-` to `.` in `pkgver` while fetching the
+  exact `v<_tag>` release payload from `vibex-ai/vibex-nightly`
+
+Nightly desktop builds reuse the Stable application ID (`dev.vibex.desktop`)
+and Stable data home so users can opt in and return to Stable in place from
+**Settings -> About**. Before opting in or applying a Nightly update, Vibex
+writes an automatic SQLite backup snapshot under
+`<home>/backups/pre-nightly-*` (retaining the 3 newest snapshots).
+
+### Setup and dispatch
+
+1. Create the public repository `vibex-ai/vibex-nightly` (empty or initialized
+   with `main`).
+2. Add the repository secret `VIBEX_NIGHTLY_RELEASE_TOKEN` on `vibex-ai/vibex`
+   (a fine-grained PAT with `Contents: Read and write` on
+   `vibex-ai/vibex-nightly`).
+3. Reuse the existing `VIBEX_UPDATE_SIGNING_KEY`, `VIBEX_UPDATE_PUBLIC_KEY`,
+   `VIBEX_ANDROID_KEYSTORE_*`, and `AUR_SSH_PRIVATE_KEY` secrets. Nightly
+   Android builds require the official release keystore so they upgrade Stable
+   installs in place.
+
+Each Nightly release body carries `<!-- vibex-source-sha: <sha> -->`; scheduled
+runs skip automatically when `main` has no new green commit since the previous
+Nightly, and `scripts/prune-nightly-releases.mjs` prunes releases older than 30
+days while retaining at least the 10 newest builds. External Nightly surfaces
+(`vibex-nightly-bin` on AUR, `github:vibex-ai/vibex-nightly` Nix flake, and
+`ghcr.io/vibex-ai/vibex-{server,relay}:nightly`) run with
+`continue-on-error: true` so a downstream outage never blocks the Nightly
+release.
+
+Manual trigger:
+
+```bash
+gh workflow run nightly-release.yml --ref main -f force=true
+gh workflow run nightly-release.yml --ref main -f commit_sha=<sha> -f skip_mobile=true
+```
+

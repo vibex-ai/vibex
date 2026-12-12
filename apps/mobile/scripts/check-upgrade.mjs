@@ -84,17 +84,27 @@ function assert(condition, code) {
  */
 function gradleVersionCode(text) {
   const match = text.match(
-    /def preRank = channel == null \? 999 : \(channel == 'rc' \? 500 : 100\) \+ sequence\s*\n\s*return major \* 10000000 \+ minor \* 100000 \+ patch \* 1000 \+ preRank/u
+    /def preRank = channel == null \? 999 : \(channel == 'rc' \? 500 : \(channel == 'preview' \? 100 : 0\)\) \+ sequence\s*\n\s*return major \* 10000000 \+ minor \* 100000 \+ patch \* 1000 \+ preRank/u
   );
   return match !== null;
 }
 
 /** The same arithmetic, as the checker's own reference implementation. */
 export function referenceVersionCode(version) {
-  const match = version.match(/^(\d+)\.(\d+)\.(\d+)(?:-(preview|rc)\.(\d+))?$/u);
+  const match = version.match(
+    /^(\d+)\.(\d+)\.(\d+)(?:-(preview|rc)\.(\d+)|-(nightly)\.(\d+)\.(\d{8}))?$/u
+  );
   if (!match) throw new Error(`cannot derive a versionCode from '${version}'`);
-  const [, major, minor, patch, channel, sequence] = match;
-  const rank = channel === undefined ? 999 : (channel === "rc" ? 500 : 100) + Number(sequence ?? 0);
+  const [, major, minor, patch, preChannel, preSeq, nightlyChannel, nightlySeq] = match;
+  const channel = preChannel ?? nightlyChannel;
+  const seq = Number(preSeq ?? nightlySeq ?? 0);
+  if (seq > 99 || (channel === "nightly" && seq < 1)) {
+    throw new Error(`prerelease sequence ${seq} in '${version}' overflows the versionCode`);
+  }
+  const rank =
+    channel === undefined
+      ? 999
+      : (channel === "rc" ? 500 : channel === "preview" ? 100 : 0) + seq;
   return Number(major) * 10000000 + Number(minor) * 100000 + Number(patch) * 1000 + rank;
 }
 
@@ -226,6 +236,17 @@ function runSelfTest() {
       `self_test_version_code_drift: ${version} derives ${actual}, published as ${expected}`
     );
   }
+  assert(
+    referenceVersionCode("0.1.14") < referenceVersionCode("0.1.15-nightly.1.20261213") &&
+      referenceVersionCode("0.1.15-nightly.1.20261213") === 115001 &&
+      referenceVersionCode("0.1.15-nightly.1.20261213") <
+        referenceVersionCode("0.1.15-nightly.99.20270322") &&
+      referenceVersionCode("0.1.15-nightly.99.20270322") <
+        referenceVersionCode("0.1.15-preview.1") &&
+      referenceVersionCode("0.1.15-preview.1") < referenceVersionCode("0.1.15-rc.1") &&
+      referenceVersionCode("0.1.15-rc.1") < referenceVersionCode("0.1.15"),
+    "self_test_nightly_version_code_ordering_broken"
+  );
 
   const files = new Map(
     [ANDROID_BUILD, IOS_PROJECT, IOS_BUILD, APP_MANIFEST, MIGRATION, APP_ROOT].map((path) => [

@@ -26,6 +26,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// it detects a stalled transfer without capping a progressing one.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const OFFICIAL_RELEASES_FEED: &str = "https://github.com/vibex-ai/vibex/releases.atom";
+const OFFICIAL_NIGHTLY_RELEASES_FEED: &str =
+    "https://github.com/vibex-ai/vibex-nightly/releases.atom";
 const RELEASE_NOTES_ASSET: &str = "vibex-release-notes.md";
 
 pub type UpdateDownloadProgress = Arc<dyn Fn(u64, u64) + Send + Sync>;
@@ -74,8 +76,9 @@ struct FeedCache {
 
 pub struct GitHubReleaseSource {
     client: Client,
+    redirect_probe_client: Client,
     feed_url: Url,
-    cache: tokio::sync::Mutex<FeedCache>,
+    cache: tokio::sync::Mutex<std::collections::HashMap<String, FeedCache>>,
 }
 
 impl GitHubReleaseSource {
@@ -96,20 +99,68 @@ impl GitHubReleaseSource {
                 "the update feed URL is invalid",
             ));
         }
-        let client = update_http_client()?;
+        let client = update_http_client(true)?;
+        let redirect_probe_client = update_http_client(false)?;
         Ok(Self {
             client,
+            redirect_probe_client,
             feed_url,
-            cache: tokio::sync::Mutex::new(FeedCache::default()),
+            cache: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
-    async fn feed_bytes(&self) -> AppUpdateResult<Vec<u8>> {
+    fn feed_url_for_channel(&self, channel: UpdateChannel) -> Url {
+        if channel == UpdateChannel::Nightly && self.feed_url.as_str() == OFFICIAL_RELEASES_FEED {
+            Url::parse(OFFICIAL_NIGHTLY_RELEASES_FEED)
+                .expect("official nightly update feed URL is valid")
+        } else {
+            self.feed_url.clone()
+        }
+    }
+
+    /// Resolves the `releases/latest` redirect on `github.com` directly without
+    /// consuming the `api.github.com` unauthenticated quota or depending on the
+    /// 10-entry Atom feed window.
+    async fn latest_redirect_tag(&self, channel: UpdateChannel) -> AppUpdateResult<Option<String>> {
+        let repo_path = channel.repository_path();
+        let url = Url::parse(&format!("https://github.com{repo_path}/releases/latest"))
+            .expect("releases/latest URL is valid");
+        let response = self
+            .redirect_probe_client
+            .head(url)
+            .send()
+            .await
+            .map_err(network_error)?;
+        if response.status().is_redirection()
+            && let Some(location) = response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+        {
+            let resolved = if location.starts_with('/') {
+                format!("https://github.com{location}")
+            } else {
+                location.to_string()
+            };
+            if let Some((tag, version)) = release_from_link(&resolved, repo_path)
+                && channel.accepts(&version)
+            {
+                return Ok(Some(tag));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn feed_bytes(&self, feed_url: &Url) -> AppUpdateResult<Vec<u8>> {
+        let cache_key = feed_url.as_str().to_string();
         let (etag, last_modified) = {
-            let cache = self.cache.lock().await;
-            (cache.etag.clone(), cache.last_modified.clone())
+            let caches = self.cache.lock().await;
+            caches
+                .get(&cache_key)
+                .map(|cache| (cache.etag.clone(), cache.last_modified.clone()))
+                .unwrap_or((None, None))
         };
-        let mut request = self.client.get(self.feed_url.clone());
+        let mut request = self.client.get(feed_url.clone());
         if let Some(etag) = etag {
             request = request.header(header::IF_NONE_MATCH, etag);
         }
@@ -118,12 +169,18 @@ impl GitHubReleaseSource {
         }
         let response = request.send().await.map_err(network_error)?;
         if response.status() == StatusCode::NOT_MODIFIED {
-            return self.cache.lock().await.bytes.clone().ok_or_else(|| {
-                AppUpdateError::retryable(
-                    "app_update_feed_cache_missing",
-                    "the update feed cache is unavailable",
-                )
-            });
+            return self
+                .cache
+                .lock()
+                .await
+                .get(&cache_key)
+                .and_then(|cache| cache.bytes.clone())
+                .ok_or_else(|| {
+                    AppUpdateError::retryable(
+                        "app_update_feed_cache_missing",
+                        "the update feed cache is unavailable",
+                    )
+                });
         }
         let response = require_success(response, "app_update_feed_request_failed")?;
         let response_etag = response
@@ -137,17 +194,24 @@ impl GitHubReleaseSource {
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
         let bytes = bounded_response(response, MAX_FEED_BYTES, "app_update_feed_too_large").await?;
-        let mut cache = self.cache.lock().await;
-        cache.etag = response_etag;
-        cache.last_modified = response_last_modified;
-        cache.bytes = Some(bytes.clone());
+        let mut caches = self.cache.lock().await;
+        let entry = caches.entry(cache_key).or_default();
+        entry.etag = response_etag;
+        entry.last_modified = response_last_modified;
+        entry.bytes = Some(bytes.clone());
         Ok(bytes)
     }
 
-    async fn release_asset(&self, tag: &str, name: &str, limit: usize) -> AppUpdateResult<Vec<u8>> {
+    async fn release_asset(
+        &self,
+        repo_path: &str,
+        tag: &str,
+        name: &str,
+        limit: usize,
+    ) -> AppUpdateResult<Vec<u8>> {
         validate_release_tag(tag)?;
         let url = Url::parse(&format!(
-            "https://github.com/vibex-ai/vibex/releases/download/{tag}/{name}"
+            "https://github.com{repo_path}/releases/download/{tag}/{name}"
         ))
         .expect("release asset URL is valid");
         let response = self.client.get(url).send().await.map_err(network_error)?;
@@ -162,18 +226,39 @@ impl UpdateSource for GitHubReleaseSource {
         &self,
         channel: UpdateChannel,
     ) -> AppUpdateResult<Option<SignedManifest>> {
-        let feed = under_deadline(DISCOVERY_TIMEOUT, self.feed_bytes()).await?;
-        let Some((tag, _)) = latest_channel_release(&feed, channel)? else {
-            return Ok(None);
+        let repo_path = channel.repository_path();
+        let direct_tag = if matches!(channel, UpdateChannel::Stable | UpdateChannel::Nightly) {
+            under_deadline(DISCOVERY_TIMEOUT, self.latest_redirect_tag(channel))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let tag = match direct_tag {
+            Some(tag) => tag,
+            None => {
+                let feed_url = self.feed_url_for_channel(channel);
+                let feed = under_deadline(DISCOVERY_TIMEOUT, self.feed_bytes(&feed_url)).await?;
+                let Some((tag, _)) = latest_channel_release(&feed, channel)? else {
+                    return Ok(None);
+                };
+                tag
+            }
         };
         let manifest = under_deadline(
             DISCOVERY_TIMEOUT,
-            self.release_asset(&tag, "vibex-update.json", MAX_MANIFEST_BYTES),
+            self.release_asset(repo_path, &tag, "vibex-update.json", MAX_MANIFEST_BYTES),
         )
         .await?;
         let signature = under_deadline(
             DISCOVERY_TIMEOUT,
-            self.release_asset(&tag, "vibex-update.json.sig", MAX_SIGNATURE_BYTES),
+            self.release_asset(
+                repo_path,
+                &tag,
+                "vibex-update.json.sig",
+                MAX_SIGNATURE_BYTES,
+            ),
         )
         .await?;
         let signature_base64 = String::from_utf8(signature).map_err(|_| {
@@ -191,8 +276,9 @@ impl UpdateSource for GitHubReleaseSource {
 
     async fn release_notes(&self, tag: &str) -> AppUpdateResult<Option<String>> {
         validate_release_tag(tag)?;
+        let repo_path = crate::manifest::repository_path_for_tag(tag);
         let url = Url::parse(&format!(
-            "https://github.com/vibex-ai/vibex/releases/download/{tag}/{RELEASE_NOTES_ASSET}"
+            "https://github.com{repo_path}/releases/download/{tag}/{RELEASE_NOTES_ASSET}"
         ))
         .expect("release notes URL is valid");
         let response = self.client.get(url).send().await.map_err(network_error)?;
@@ -338,12 +424,9 @@ impl UpdateSource for GitHubReleaseSource {
 /// leaf omits an OCSP responder, so the Android build pins the bundled Mozilla
 /// WebPKI store — the same decision the remote client makes for its own HTTP
 /// traffic.
-fn update_http_client() -> AppUpdateResult<Client> {
-    let builder = Client::builder()
-        .user_agent(format!("Vibex/{} updater", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+fn update_http_client(follow_redirects: bool) -> AppUpdateResult<Client> {
+    let redirect_policy = if follow_redirects {
+        reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 5 {
                 return attempt.error("too many update redirects");
             }
@@ -352,7 +435,15 @@ fn update_http_client() -> AppUpdateResult<Client> {
             } else {
                 attempt.error("update redirect left the trusted GitHub boundary")
             }
-        }));
+        })
+    } else {
+        reqwest::redirect::Policy::none()
+    };
+    let builder = Client::builder()
+        .user_agent(format!("Vibex/{} updater", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .redirect(redirect_policy);
     #[cfg(target_os = "android")]
     let builder = {
         let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
@@ -380,6 +471,7 @@ fn latest_channel_release(
     feed: &[u8],
     channel: UpdateChannel,
 ) -> AppUpdateResult<Option<(String, Version)>> {
+    let repo_path = channel.repository_path();
     let mut reader = Reader::from_reader(feed);
     reader.config_mut().trim_text(true);
     let mut buffer = Vec::new();
@@ -404,7 +496,7 @@ fn latest_channel_release(
             }
             Ok(Event::End(event)) if event.name().as_ref() == b"entry" => {
                 if let Some(link) = entry_link.take()
-                    && let Some((tag, version)) = release_from_link(&link)
+                    && let Some((tag, version)) = release_from_link(&link, repo_path)
                     && channel.accepts(&version)
                 {
                     releases.push((tag, version));
@@ -444,7 +536,7 @@ fn validate_release_tag(tag: &str) -> AppUpdateResult<()> {
     Ok(())
 }
 
-fn release_from_link(link: &str) -> Option<(String, Version)> {
+fn release_from_link(link: &str, repo_path: &str) -> Option<(String, Version)> {
     let url = Url::parse(link).ok()?;
     if url.scheme() != "https"
         || url.host_str() != Some("github.com")
@@ -453,8 +545,8 @@ fn release_from_link(link: &str) -> Option<(String, Version)> {
     {
         return None;
     }
-    let prefix = "/vibex-ai/vibex/releases/tag/";
-    let tag = url.path().strip_prefix(prefix)?;
+    let prefix = format!("{repo_path}/releases/tag/");
+    let tag = url.path().strip_prefix(&prefix)?;
     if tag.is_empty() || tag.contains('/') {
         return None;
     }
@@ -625,6 +717,31 @@ mod tests {
                 .unwrap()
                 .0,
             "v0.3.0-preview.2"
+        );
+        assert!(
+            latest_channel_release(feed, UpdateChannel::Nightly)
+                .unwrap()
+                .is_none()
+        );
+
+        let nightly_feed = br#"<?xml version="1.0" encoding="UTF-8"?>
+          <feed xmlns="http://www.w3.org/2005/Atom">
+            <entry><link href="https://github.com/vibex-ai/vibex-nightly/releases/tag/v0.1.15-nightly.1.20261213" /></entry>
+            <entry><link href="https://github.com/vibex-ai/vibex-nightly/releases/tag/v0.1.15-nightly.2.20261214" /></entry>
+            <entry><link href="https://github.com/vibex-ai/vibex-nightly/releases/tag/v0.1.15" /></entry>
+            <entry><link href="https://github.com/vibex-ai/vibex/releases/tag/v0.1.15-nightly.9.20261220" /></entry>
+          </feed>"#;
+        assert_eq!(
+            latest_channel_release(nightly_feed, UpdateChannel::Nightly)
+                .unwrap()
+                .unwrap()
+                .0,
+            "v0.1.15-nightly.2.20261214"
+        );
+        assert!(
+            latest_channel_release(nightly_feed, UpdateChannel::Stable)
+                .unwrap()
+                .is_none()
         );
     }
 

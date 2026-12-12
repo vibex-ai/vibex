@@ -87,8 +87,8 @@ if [[ -n "$keystore_base64" ]]; then
   store_password="$VIBEX_ANDROID_KEYSTORE_PASSWORD"
   key_password="${VIBEX_ANDROID_KEY_PASSWORD:-$store_password}"
 else
-  if [[ "$release_channel" == "stable" ]]; then
-    echo "VIBEX_ANDROID_KEYSTORE_BASE64 is required for stable Android releases" >&2
+  if [[ "$release_channel" == "stable" || "$release_channel" == "nightly" ]]; then
+    echo "VIBEX_ANDROID_KEYSTORE_BASE64 is required for ${release_channel} Android releases" >&2
     exit 1
   fi
   key_alias="vibex-ci"

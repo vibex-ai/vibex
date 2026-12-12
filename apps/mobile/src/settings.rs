@@ -147,6 +147,8 @@ struct StoredSettings {
     show_reasoning: bool,
     #[serde(default)]
     auto_continue: bool,
+    #[serde(default)]
+    update_channel: String,
 }
 
 impl Default for StoredSettings {
@@ -167,6 +169,7 @@ impl Default for StoredSettings {
             show_generation_status: true,
             show_reasoning: true,
             auto_continue: false,
+            update_channel: String::new(),
         }
     }
 }
@@ -197,6 +200,8 @@ pub struct SettingsState {
     pub show_generation_status: Signal<bool>,
     pub show_reasoning: Signal<bool>,
     pub auto_continue: Signal<bool>,
+    /// The release channel the app checks for updates (`Stable` or `Nightly`).
+    pub update_channel: Signal<vibex_mobile_ui::update::UpdateChannel>,
     /// Bumped on every language change: the root rebuilds the copy in place.
     pub revision: Signal<u64>,
 }
@@ -217,6 +222,13 @@ impl SettingsState {
                     .map(StoredSettings::from)
                     .unwrap_or_default(),
             };
+        let initial_channel =
+            vibex_mobile_ui::update::UpdateChannel::from_storage(&stored.update_channel)
+                .unwrap_or_else(|| {
+                    vibex_mobile_ui::update::UpdateChannel::default_for_version(env!(
+                        "CARGO_PKG_VERSION"
+                    ))
+                });
         let state = Self {
             appearance: signal(appearance_from_storage(&stored.appearance)),
             language: signal(LanguagePreference::from_storage(&stored.language)),
@@ -233,6 +245,7 @@ impl SettingsState {
             show_generation_status: signal(stored.show_generation_status),
             show_reasoning: signal(stored.show_reasoning),
             auto_continue: signal(stored.auto_continue),
+            update_channel: signal(initial_channel),
             revision: signal(0),
         };
         if imported {
@@ -260,6 +273,7 @@ impl SettingsState {
         vibex_mobile_ui::theme::set_font_scale_percent(self.font_scale.get_untracked());
         self.refresh_notifications();
         vibex_mobile_ui::motion::set_reduce_motion(self.reduce_motion.get_untracked());
+        vibex_mobile_ui::update::set_channel(self.update_channel.get_untracked());
     }
 
     /// Chooses an appearance and keeps it.
@@ -387,6 +401,16 @@ impl SettingsState {
         self.persist();
     }
 
+    pub fn set_update_channel(&self, channel: vibex_mobile_ui::update::UpdateChannel) {
+        if self.update_channel.get_untracked() == channel {
+            return;
+        }
+        self.update_channel.set(channel);
+        vibex_mobile_ui::update::set_channel(channel);
+        vibex_mobile_ui::update::refresh();
+        self.persist();
+    }
+
     fn refresh_notifications(&self) {
         NOTIFICATION_POLICY.store(
             notification_policy(
@@ -416,6 +440,7 @@ impl SettingsState {
             show_generation_status: self.show_generation_status.get_untracked(),
             show_reasoning: self.show_reasoning.get_untracked(),
             auto_continue: self.auto_continue.get_untracked(),
+            update_channel: self.update_channel.get_untracked().to_storage().to_owned(),
         };
         if let Ok(text) = serde_json::to_string(&stored) {
             let _ = Storage::set_item(SETTINGS_KEY, text);
@@ -443,6 +468,7 @@ impl From<crate::migration::ImportedSettings> for StoredSettings {
             show_generation_status: true,
             show_reasoning: true,
             auto_continue: false,
+            update_channel: String::new(),
         }
     }
 }

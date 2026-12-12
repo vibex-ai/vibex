@@ -34,6 +34,17 @@ const RELEASES_API: &str = "https://api.github.com/repos/vibex-ai/vibex/releases
 const RELEASES_PAGE: &str = "https://github.com/vibex-ai/vibex/releases";
 /// Exact URL prefix every trusted Android release package must sit beneath.
 const RELEASES_DOWNLOAD_PREFIX: &str = "https://github.com/vibex-ai/vibex/releases/download/";
+/// Nightly release manifest served from the dedicated nightly repository.
+const NIGHTLY_RELEASES_MANIFEST: &str =
+    "https://github.com/vibex-ai/vibex-nightly/releases/latest/download/vibex-update.json";
+/// Fallback Nightly Releases API endpoint.
+const NIGHTLY_RELEASES_API: &str =
+    "https://api.github.com/repos/vibex-ai/vibex-nightly/releases/latest";
+/// Nightly releases page.
+const NIGHTLY_RELEASES_PAGE: &str = "https://github.com/vibex-ai/vibex-nightly/releases";
+/// Exact URL prefix every trusted Nightly Android release package must sit beneath.
+const NIGHTLY_RELEASES_DOWNLOAD_PREFIX: &str =
+    "https://github.com/vibex-ai/vibex-nightly/releases/download/";
 /// How long an answer is trusted before the app asks again.
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 /// How long after a failed check the app may ask again, so a phone that
@@ -46,6 +57,88 @@ const INSTALL_COOLDOWN: Duration = Duration::from_secs(5);
 /// GitHub's release API answers a request that does not say who makes it
 /// with a refusal.
 const USER_AGENT: &str = concat!("Vibex/", env!("CARGO_PKG_VERSION"), " (mobile)");
+
+/// Mobile release update channel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Nightly,
+}
+
+impl UpdateChannel {
+    pub fn from_storage(value: &str) -> Option<Self> {
+        match value.trim() {
+            "stable" => Some(Self::Stable),
+            "nightly" => Some(Self::Nightly),
+            _ => None,
+        }
+    }
+
+    pub const fn to_storage(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Nightly => "nightly",
+        }
+    }
+
+    pub fn default_for_version(version: &str) -> Self {
+        if version.contains("-nightly.") {
+            Self::Nightly
+        } else {
+            Self::Stable
+        }
+    }
+
+    pub const fn manifest_url(self) -> &'static str {
+        match self {
+            Self::Stable => RELEASES_MANIFEST,
+            Self::Nightly => NIGHTLY_RELEASES_MANIFEST,
+        }
+    }
+
+    pub const fn releases_api_url(self) -> &'static str {
+        match self {
+            Self::Stable => RELEASES_API,
+            Self::Nightly => NIGHTLY_RELEASES_API,
+        }
+    }
+
+    pub const fn releases_page_url(self) -> &'static str {
+        match self {
+            Self::Stable => RELEASES_PAGE,
+            Self::Nightly => NIGHTLY_RELEASES_PAGE,
+        }
+    }
+
+    pub const fn download_prefix(self) -> &'static str {
+        match self {
+            Self::Stable => RELEASES_DOWNLOAD_PREFIX,
+            Self::Nightly => NIGHTLY_RELEASES_DOWNLOAD_PREFIX,
+        }
+    }
+}
+
+/// Active mobile update channel.
+pub fn channel() -> Signal<UpdateChannel> {
+    global::<UpdateChannel>()
+}
+
+/// Switches the active update channel and clears cached availability.
+pub fn set_channel(next: UpdateChannel) {
+    let current = channel();
+    if current.get_untracked() != next {
+        current.set(next);
+        NEXT_CHECK_MS.with(|cell| cell.set(0));
+        HANDED_OFF.with(|slot| *slot.borrow_mut() = None);
+        status().set(Availability::Unknown);
+    }
+}
+
+/// Releases page URL for the currently selected update channel.
+pub fn releases_page() -> &'static str {
+    channel().get_untracked().releases_page_url()
+}
 
 /// What the last check said.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -121,6 +214,7 @@ fn refresh_inner(explicit: bool) {
     if CHECKING.replace(true) {
         return;
     }
+    let active_channel = channel().get_untracked();
     let state = status();
     let previous = state.get_untracked();
     if explicit || !matches!(previous, Availability::Available { .. }) {
@@ -128,7 +222,7 @@ fn refresh_inner(explicit: bool) {
     }
     Owner::detached().run(move || {
         drop(spawn(async move {
-            let next = ask_release_feed().await;
+            let next = ask_release_feed(active_channel).await;
             let wait = if matches!(next, Availability::Failed(_)) {
                 RETRY_INTERVAL
             } else {
@@ -136,6 +230,9 @@ fn refresh_inner(explicit: bool) {
             };
             NEXT_CHECK_MS.with(|cell| cell.set(now_ms() + wait.as_millis() as u64));
             CHECKING.set(false);
+            if channel().get_untracked() != active_channel {
+                return;
+            }
             if !explicit
                 && matches!(next, Availability::Failed(_))
                 && matches!(previous, Availability::Available { .. })
@@ -232,9 +329,9 @@ fn platform_download_for_os(download: Option<String>, is_ios: bool) -> Option<St
     if is_ios { None } else { download }
 }
 
-fn trusted_apk_url(raw: &str) -> Option<String> {
+fn trusted_apk_url_for_channel(raw: &str, channel: UpdateChannel) -> Option<String> {
     let url = raw.trim();
-    let rest = url.strip_prefix(RELEASES_DOWNLOAD_PREFIX)?;
+    let rest = url.strip_prefix(channel.download_prefix())?;
     if rest.is_empty()
         || rest.contains("..")
         || rest.contains('?')
@@ -248,6 +345,11 @@ fn trusted_apk_url(raw: &str) -> Option<String> {
         return None;
     }
     Some(url.to_owned())
+}
+
+#[cfg(test)]
+fn trusted_apk_url(raw: &str) -> Option<String> {
+    trusted_apk_url_for_channel(raw, UpdateChannel::Stable)
 }
 
 fn availability_from_release(release: Release) -> Availability {
@@ -264,31 +366,33 @@ fn availability_from_release(release: Release) -> Availability {
     }
 }
 
-async fn ask_release_feed() -> Availability {
+async fn ask_release_feed(channel: UpdateChannel) -> Availability {
     // Prefer the published `vibex-update.json` manifest served directly from
     // `github.com` so normal update checks do not hit GitHub's unauthenticated
     // `api.github.com` 60 req/hr rate limit. Fall back to the Releases REST API
     // if a release omits the manifest or the host fails to follow redirects.
-    let manifest_request = HttpRequest::get(RELEASES_MANIFEST)
+    let manifest_request = HttpRequest::get(channel.manifest_url())
         .header("Accept", "application/json")
         .header("User-Agent", USER_AGENT);
     if let Ok(response) = fetch(manifest_request).await
         && response.ok()
-        && let Some(release) = release_from_manifest(&response.text())
+        && let Some(release) = release_from_manifest_for_channel(&response.text(), channel)
     {
         return availability_from_release(release);
     }
 
-    let request = HttpRequest::get(RELEASES_API)
+    let request = HttpRequest::get(channel.releases_api_url())
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", USER_AGENT);
     match fetch(request).await {
-        Ok(response) if response.ok() => match release_from(&response.text()) {
-            Some(release) => availability_from_release(release),
-            None => Availability::Failed(Some(
-                copy::text("No release information", "没有发布信息", "沒有發佈資訊").to_owned(),
-            )),
-        },
+        Ok(response) if response.ok() => {
+            match release_from_for_channel(&response.text(), channel) {
+                Some(release) => availability_from_release(release),
+                None => Availability::Failed(Some(
+                    copy::text("No release information", "没有发布信息", "沒有發佈資訊").to_owned(),
+                )),
+            }
+        }
         Ok(response) => Availability::Failed(Some(format!("HTTP {}", response.status()))),
         Err(error) => Availability::Failed(Some(error)),
     }
@@ -301,9 +405,10 @@ fn refresh_if_stale() {
 }
 
 fn open_releases() {
+    let url = releases_page();
     Owner::detached().run(|| {
         drop(spawn(async move {
-            let _ = nsh_core::element::open_url(RELEASES_PAGE).await;
+            let _ = nsh_core::element::open_url(url).await;
         }));
     });
 }
@@ -318,6 +423,8 @@ struct Release {
 
 #[derive(serde::Deserialize)]
 struct ManifestBody {
+    #[serde(default)]
+    channel: String,
     #[serde(default)]
     version: String,
     #[serde(default)]
@@ -352,8 +459,13 @@ struct AssetBody {
     browser_download_url: String,
 }
 
-fn release_from_manifest(body: &str) -> Option<Release> {
+fn release_from_manifest_for_channel(body: &str, channel: UpdateChannel) -> Option<Release> {
     let manifest: ManifestBody = serde_json::from_str(body).ok()?;
+    let declared_channel = manifest.channel.trim();
+    if !declared_channel.is_empty() && !declared_channel.eq_ignore_ascii_case(channel.to_storage())
+    {
+        return None;
+    }
     let raw_version = if !manifest.version.trim().is_empty() {
         manifest.version.trim()
     } else {
@@ -371,11 +483,16 @@ fn release_from_manifest(body: &str) -> Option<Release> {
                 && (artifact.package.eq_ignore_ascii_case("apk")
                     || artifact.url.trim().ends_with(".apk"))
         })
-        .find_map(|artifact| trusted_apk_url(&artifact.url));
+        .find_map(|artifact| trusted_apk_url_for_channel(&artifact.url, channel));
     Some(Release { version, download })
 }
 
-fn release_from(body: &str) -> Option<Release> {
+#[cfg(test)]
+fn release_from_manifest(body: &str) -> Option<Release> {
+    release_from_manifest_for_channel(body, UpdateChannel::Stable)
+}
+
+fn release_from_for_channel(body: &str, channel: UpdateChannel) -> Option<Release> {
     let release: ReleaseBody = serde_json::from_str(body).ok()?;
     let version = release.tag_name.trim().trim_start_matches('v').to_owned();
     if version.is_empty() {
@@ -385,8 +502,13 @@ fn release_from(body: &str) -> Option<Release> {
         .assets
         .iter()
         .filter(|asset| asset.name.ends_with(".apk"))
-        .find_map(|asset| trusted_apk_url(&asset.browser_download_url));
+        .find_map(|asset| trusted_apk_url_for_channel(&asset.browser_download_url, channel));
     Some(Release { version, download })
+}
+
+#[cfg(test)]
+fn release_from(body: &str) -> Option<Release> {
+    release_from_for_channel(body, UpdateChannel::Stable)
 }
 
 fn is_newer(remote: &str, local: &str) -> bool {
@@ -558,5 +680,60 @@ mod tests {
             download: None,
         };
         assert!(format!("{:?}", available).contains("0.2.0"));
+    }
+
+    #[test]
+    fn nightly_channel_uses_dedicated_repo_and_enforces_boundary() {
+        assert_eq!(
+            UpdateChannel::Nightly.manifest_url(),
+            "https://github.com/vibex-ai/vibex-nightly/releases/latest/download/vibex-update.json"
+        );
+        assert_eq!(
+            UpdateChannel::Nightly.releases_page_url(),
+            "https://github.com/vibex-ai/vibex-nightly/releases"
+        );
+        assert_eq!(
+            UpdateChannel::default_for_version("0.1.15-nightly.1.20261213"),
+            UpdateChannel::Nightly
+        );
+        assert_eq!(
+            UpdateChannel::default_for_version("0.1.14"),
+            UpdateChannel::Stable
+        );
+
+        let nightly_manifest = r#"{
+            "schema": 1,
+            "channel": "nightly",
+            "version": "0.1.15-nightly.2.20261214",
+            "tag": "v0.1.15-nightly.2.20261214",
+            "artifacts": [
+                {"os": "android", "arch": "arm64", "package": "apk",
+                 "url": "https://github.com/vibex-ai/vibex-nightly/releases/download/v0.1.15-nightly.2.20261214/vibex-0.1.15-nightly.2.20261214-android-arm64.apk"}
+            ]
+        }"#;
+        let release = release_from_manifest_for_channel(nightly_manifest, UpdateChannel::Nightly)
+            .expect("nightly manifest parses");
+        assert_eq!(release.version, "0.1.15-nightly.2.20261214");
+        assert!(release.download.is_some());
+
+        // Cross-channel rejection: Stable must reject a Nightly manifest.
+        assert!(
+            release_from_manifest_for_channel(nightly_manifest, UpdateChannel::Stable).is_none()
+        );
+        // Cross-repo APK URL rejection: Nightly must reject a Stable repo APK URL.
+        assert!(
+            trusted_apk_url_for_channel(
+                "https://github.com/vibex-ai/vibex/releases/download/v0.2.0/vibex-0.2.0-android-arm64.apk",
+                UpdateChannel::Nightly
+            )
+            .is_none()
+        );
+        // Nightly version ordering against Stable.
+        assert!(is_newer("0.1.15-nightly.1.20261213", "0.1.14"));
+        assert!(is_newer(
+            "0.1.15-nightly.2.20261214",
+            "0.1.15-nightly.1.20261213"
+        ));
+        assert!(is_newer("0.1.15", "0.1.15-nightly.99.20270322"));
     }
 }

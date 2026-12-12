@@ -128,7 +128,8 @@ mod timeline_tests;
 use tokio::sync::{mpsc, oneshot, watch};
 use vibex_agent_acp::build_runtime_option_catalog_for_agents;
 use vibex_app_update::{
-    AppUpdateError, CheckReason, UpdateRelease, UpdateSnapshot, UpdateState, select_notes_section,
+    AppUpdateError, CheckReason, InstallationKind, UpdateChannel, UpdateRelease, UpdateSnapshot,
+    UpdateState, is_nightly_version, is_nightly_version_str, select_notes_section,
 };
 use vibex_backend::{
     AgentBackend as _, BackendError, BackendEvent, BackendEventStream, BackendFacade,
@@ -199,7 +200,8 @@ use vibex_desktop_model::{
     TerminalWorkingDirectory, ThemeMode as ModelThemeMode, ThrottledUiStateWriter,
     TimelineAnchorSpan, TimelineConversationTurn, TimelineDelegationProjection,
     TimelineFollowState, TimelineModel, TimelineProcessActivityGroup, TimelineRow, TimelineRowKind,
-    UiStateStore, UnifiedDiffLineKind, WorkbenchRoute, WorkspaceContextProjection,
+    UiStateStore, UnifiedDiffLineKind, UpdateChannelPreference, WorkbenchRoute,
+    WorkspaceContextProjection,
     WorkspaceLayoutState, WorkspaceStateScope, WorktreeLifecycleDisplayState,
     active_collaborations, clamp_editor_autosave_delay_ms, complete_string_order,
     composer_trigger_at, current_active_goal, current_agent_plan, custom_worktree_path_is_absolute,
@@ -13535,6 +13537,43 @@ fn update_channel_for_mode(mode: DesktopRuntimeMode) -> vibex_app_update::Update
     }
 }
 
+fn effective_update_channel_for_preference(
+    build_channel: ReleaseChannel,
+    preference: Option<UpdateChannelPreference>,
+    current_version: &str,
+) -> UpdateChannel {
+    match build_channel {
+        ReleaseChannel::Stable => match preference {
+            Some(UpdateChannelPreference::Nightly) => UpdateChannel::Nightly,
+            Some(UpdateChannelPreference::Stable) => UpdateChannel::Stable,
+            None => {
+                if is_nightly_version_str(current_version) {
+                    UpdateChannel::Nightly
+                } else {
+                    UpdateChannel::Stable
+                }
+            }
+        },
+        ReleaseChannel::ReleaseCandidate => UpdateChannel::Rc,
+        ReleaseChannel::Preview => UpdateChannel::Preview,
+    }
+}
+
+fn maybe_backup_before_nightly_install(runtime: &DesktopRuntime) {
+    let snapshot = runtime.app_update().snapshot();
+    let installing_nightly = snapshot
+        .state
+        .release()
+        .is_some_and(|release| is_nightly_version(&release.version));
+    if installing_nightly && let Err(error) = runtime.create_pre_nightly_backup() {
+        tracing::warn!(
+            target: "vibex_desktop",
+            error_code = error.code,
+            "Automatic pre-nightly database backup failed before update install"
+        );
+    }
+}
+
 fn ssh_tunnel_spec_matches_profile(spec: &TunnelSpec, profile: &SshConnectionProfile) -> bool {
     spec.local_port == profile.local_tunnel_port
         && (spec.destination == profile.ssh_destination()
@@ -16745,6 +16784,7 @@ impl VibexWorkbench {
             let shutdown = this.runtime.clone().map(|runtime| {
                 gpui_tokio::Tokio::spawn(cx, async move {
                     if install_on_exit {
+                        maybe_backup_before_nightly_install(&runtime);
                         match runtime.app_update().install().await {
                             Ok(_) => eprintln!("vibex-foundation: update-installed-on-exit"),
                             Err(error) => eprintln!(
@@ -20035,6 +20075,14 @@ impl VibexWorkbench {
 
     fn attach_update_status(&mut self, runtime: Arc<DesktopRuntime>, cx: &mut Context<Self>) {
         let service = runtime.app_update();
+        if let Ok(build_channel) = release_channel() {
+            let desired = effective_update_channel_for_preference(
+                build_channel,
+                self.ui_state.desktop_behavior.update_channel,
+                env!("CARGO_PKG_VERSION"),
+            );
+            service.set_channel(desired);
+        }
         let mut updates = service.subscribe();
         self.apply_update_snapshot(updates.borrow_and_update().clone(), cx);
         let (signal_tx, mut signal_rx) = mpsc::channel(8);
@@ -20188,8 +20236,10 @@ impl VibexWorkbench {
         let Some(runtime) = self.runtime.clone() else {
             return;
         };
-        let runner =
-            gpui_tokio::Tokio::spawn(cx, async move { runtime.app_update().install().await });
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            maybe_backup_before_nightly_install(&runtime);
+            runtime.app_update().install().await
+        });
         self.update_action_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
@@ -20219,6 +20269,7 @@ impl VibexWorkbench {
             return;
         };
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            maybe_backup_before_nightly_install(&runtime);
             let service = runtime.app_update();
             let snapshot = service.install().await?;
             if matches!(snapshot.state, UpdateState::RestartRequired { .. }) {
@@ -23052,9 +23103,19 @@ impl VibexWorkbench {
         if let Some(runtime) = self.runtime.as_ref() {
             return Ok(runtime.app_update());
         }
+        let channel = match config.mode {
+            DesktopRuntimeMode::Stable | DesktopRuntimeMode::ReleaseStable => {
+                effective_update_channel_for_preference(
+                    ReleaseChannel::Stable,
+                    self.ui_state.desktop_behavior.update_channel,
+                    env!("CARGO_PKG_VERSION"),
+                )
+            }
+            other => update_channel_for_mode(other),
+        };
         let app_update_config = vibex_app_update::AppUpdateConfig::for_current_build(
             env!("CARGO_PKG_VERSION"),
-            update_channel_for_mode(config.mode),
+            channel,
             &config.home_dir,
         )
         .map_err(|error| format!("{}: {}", error.code, error.message))?;
@@ -109397,6 +109458,7 @@ struct FoundationSettings {
     archived_selected_items: BTreeSet<ArchivedSelectionKey>,
     archived_preview: Option<ArchivedSessionPreviewState>,
     themes_expanded: bool,
+    nightly_opt_in_confirmation: bool,
 }
 
 /// Localized release-notes source currently shown on the About page.
@@ -109978,6 +110040,7 @@ impl FoundationSettings {
                 archived_selected_items: BTreeSet::new(),
                 archived_preview: None,
                 themes_expanded: false,
+                nightly_opt_in_confirmation: false,
             }
         })
     }
@@ -111859,6 +111922,71 @@ impl FoundationSettings {
             this.sync_update_panel(cx);
             this.maybe_auto_download(cx);
             this.queue_ui_state();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn set_update_channel(&mut self, preference: UpdateChannelPreference, cx: &mut Context<Self>) {
+        self.nightly_opt_in_confirmation = false;
+        let _ = self.workbench.update(cx, |this, cx| {
+            this.ui_state.desktop_behavior.update_channel = Some(preference);
+            this.queue_ui_state();
+            let target_channel = match preference {
+                UpdateChannelPreference::Stable => UpdateChannel::Stable,
+                UpdateChannelPreference::Nightly => UpdateChannel::Nightly,
+            };
+            if let Some(runtime) = this.runtime.clone() {
+                if preference == UpdateChannelPreference::Nightly {
+                    let backup_runtime = runtime.clone();
+                    let backup_task = gpui_tokio::Tokio::spawn(cx, async move {
+                        tokio::task::spawn_blocking(move || {
+                            backup_runtime.create_pre_nightly_backup()
+                        })
+                        .await
+                    });
+                    let workbench = cx.entity().downgrade();
+                    cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
+                        match backup_task.await {
+                            Err(error) => {
+                                tracing::warn!(
+                                    target: "vibex_desktop",
+                                    error = %error,
+                                    "Pre-nightly backup task failed to join"
+                                );
+                            }
+                            Ok(Err(error)) => {
+                                tracing::warn!(
+                                    target: "vibex_desktop",
+                                    error = %error,
+                                    "Pre-nightly backup blocking task failed"
+                                );
+                            }
+                            Ok(Ok(Err(error))) => {
+                                let _ = workbench.update(cx, |this, cx| {
+                                    this.queue_settings_operation_notice(
+                                        SettingsOperationNotice::error(format!(
+                                            "Pre-nightly backup warning ({}): {}",
+                                            error.code, error.message
+                                        )),
+                                        cx,
+                                    );
+                                });
+                            }
+                            Ok(Ok(Ok(backup_dir))) => {
+                                tracing::info!(
+                                    target: "vibex_desktop",
+                                    backup_dir = %backup_dir.display(),
+                                    "Created pre-nightly database backup"
+                                );
+                            }
+                        }
+                    })
+                    .detach();
+                }
+                runtime.app_update().set_channel(target_channel);
+                this.request_update_check(cx);
+            }
             cx.notify();
         });
         cx.notify();
@@ -122091,9 +122219,29 @@ impl FoundationSettings {
         resolved_locale: locale::ResolvedLocale,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let channel = release_channel()
-            .map(|channel| format!("{channel:?}"))
-            .unwrap_or_else(|_| "Preview".into());
+        let build_channel = release_channel().unwrap_or(ReleaseChannel::Preview);
+        let running_nightly = is_nightly_version_str(env!("CARGO_PKG_VERSION"));
+        let active_update_channel = effective_update_channel_for_preference(
+            build_channel,
+            desktop_behavior.update_channel,
+            env!("CARGO_PKG_VERSION"),
+        );
+        let channel = match (build_channel, active_update_channel) {
+            (ReleaseChannel::Stable, UpdateChannel::Nightly) => "Nightly".to_string(),
+            (ReleaseChannel::Stable, UpdateChannel::Stable) if running_nightly => {
+                "Nightly (returning to Stable)".to_string()
+            }
+            _ => format!("{build_channel:?}"),
+        };
+        let installation = self
+            .workbench
+            .read_with(cx, |this, _| {
+                this.runtime
+                    .as_ref()
+                    .map(|runtime| runtime.app_update().installation().clone())
+            })
+            .ok()
+            .flatten();
         let update_snapshot = self
             .workbench
             .read_with(cx, |this, _| this.update_snapshot.clone())
@@ -122343,6 +122491,190 @@ impl FoundationSettings {
             .on_click(
                 cx.listener(|this, enabled, _, cx| this.set_show_update_prompts(*enabled, cx)),
             );
+        let releases_page_url = active_update_channel.releases_page_url();
+        let mut software_update_rows = vec![update_card];
+        if build_channel == ReleaseChannel::Stable {
+            let is_external_package = installation
+                .as_ref()
+                .is_some_and(|install| install.kind == InstallationKind::ExternalPackage);
+            if is_external_package {
+                let package_name = installation
+                    .as_ref()
+                    .map(|install| install.package.as_str())
+                    .unwrap_or("");
+                let external_hint = match package_name {
+                    "pacman" => locale::text(
+                        "Managed by pacman/AUR. Switch between vibex-bin (Stable) and vibex-nightly-bin (Nightly) via your AUR helper.",
+                        "当前由 pacman/AUR 管理。请通过 AUR 助手在 vibex-bin（稳定版）与 vibex-nightly-bin（每日构建）之间切换。",
+                        "目前由 pacman/AUR 管理。請透過 AUR 助手在 vibex-bin（穩定版）與 vibex-nightly-bin（每日建置）之間切換。",
+                    ),
+                    "nix" => locale::text(
+                        "Managed by Nix. Switch channels with github:vibex-ai/vibex (Stable) or github:vibex-ai/vibex-nightly (Nightly).",
+                        "当前由 Nix 管理。可通过 github:vibex-ai/vibex（稳定版）或 github:vibex-ai/vibex-nightly（每日构建）切换通道。",
+                        "目前由 Nix 管理。可透過 github:vibex-ai/vibex（穩定版）或 github:vibex-ai/vibex-nightly（每日建置）切換通道。",
+                    ),
+                    _ => locale::text(
+                        "Managed by an external package manager. Use your package source to switch between Stable and Nightly.",
+                        "当前由外部包管理器管理，请通过对应的包源在 Stable 与 Nightly 之间切换。",
+                        "目前由外部套件管理器管理，請透過對應的套件來源在 Stable 與 Nightly 之間切換。",
+                    ),
+                };
+                software_update_rows.push(setting_row(
+                    locale::text("Update channel", "更新通道", "更新通道"),
+                    external_hint,
+                    div()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(theme::semantic_color("muted-foreground", cx.theme().is_dark()))
+                        .child(if running_nightly { "Nightly" } else { "Stable" }),
+                    stacked,
+                    cx,
+                ));
+            } else {
+                let is_nightly_selected = active_update_channel == UpdateChannel::Nightly;
+                let channel_description = if running_nightly && !is_nightly_selected {
+                    locale::text(
+                        "Currently running a Nightly build. Vibex will smoothly return to Stable when the next Stable release is published.",
+                        "当前正在运行 Nightly 版本，下一版 Stable 发布后将自动平滑切回 Stable。",
+                        "目前正在執行 Nightly 版本，下一版 Stable 發佈後將自動平滑切回 Stable。",
+                    )
+                } else {
+                    locale::text(
+                        "Stable receives tested releases. Nightly ships daily automated builds from main at 03:00 CST with automatic database backup.",
+                        "Stable 接收经过验证的正式版；Nightly 每日 03:00（UTC+8）自动从 main 构建发布，切换和更新前会自动备份数据库。",
+                        "Stable 接收經過驗證的正式版；Nightly 每日 03:00（UTC+8）自動從 main 建置發佈，切換與更新前會自動備份資料庫。",
+                    )
+                };
+                let stable_btn = Button::new("update-channel-stable")
+                    .small()
+                    .label(locale::text("Stable", "稳定版", "穩定版"))
+                    .when(!is_nightly_selected, |btn| btn.primary())
+                    .when(is_nightly_selected, |btn| btn.secondary())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_update_channel(UpdateChannelPreference::Stable, cx);
+                    }));
+                let nightly_btn = Button::new("update-channel-nightly")
+                    .small()
+                    .label("Nightly")
+                    .when(is_nightly_selected, |btn| btn.primary())
+                    .when(!is_nightly_selected, |btn| btn.secondary())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if is_nightly_selected {
+                            return;
+                        }
+                        this.nightly_opt_in_confirmation = true;
+                        cx.notify();
+                    }));
+                software_update_rows.push(setting_row(
+                    locale::text("Update channel", "更新通道", "更新通道"),
+                    channel_description,
+                    h_flex().items_center().gap_1p5().child(stable_btn).child(nightly_btn),
+                    stacked,
+                    cx,
+                ));
+                if self.nightly_opt_in_confirmation {
+                    let is_dark = cx.theme().is_dark();
+                    let muted_foreground = theme::semantic_color("muted-foreground", is_dark);
+                    software_update_rows.push(
+                        div()
+                            .w_full()
+                            .px_4()
+                            .py_3()
+                            .bg(theme::module_surface(is_dark))
+                            .border_t_1()
+                            .border_color(theme::semantic_color("border", is_dark))
+                            .child(
+                                v_flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted_foreground)
+                                            .whitespace_normal()
+                                            .child(locale::text(
+                                                "Nightly builds are compiled daily from main and may contain unfinished features or database schema changes. Vibex will back up your SQLite database before switching. Switching back to Stable takes effect on the next Stable release.",
+                                                "Nightly 每日自动从 main 分支构建，可能包含尚未稳定的功能或数据库结构变更。切换前 Vibex 会自动备份你的 SQLite 数据库；后续切回 Stable 将在下一个 Stable 正式版发布时平滑生效。",
+                                                "Nightly 每日自動從 main 分支建置，可能包含尚未穩定的功能或資料庫結構變更。切換前 Vibex 會自動備份你的 SQLite 資料庫；後續切回 Stable 將在下一個 Stable 正式版發佈時平滑生效。",
+                                            )),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("cancel-nightly-opt-in")
+                                                    .small()
+                                                    .secondary()
+                                                    .label(locale::text("Cancel", "取消", "取消"))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.nightly_opt_in_confirmation = false;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("confirm-nightly-opt-in")
+                                                    .small()
+                                                    .primary()
+                                                    .label(locale::text(
+                                                        "Switch to Nightly",
+                                                        "确认切换到 Nightly",
+                                                        "確認切換到 Nightly",
+                                                    ))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.set_update_channel(
+                                                            UpdateChannelPreference::Nightly,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+        software_update_rows.push(setting_row(
+            locale::text("Automatic updates", "自动更新", "自動更新"),
+            locale::text(
+                "Download a signed release as soon as it is found. Install it now, or let Vibex install it when you quit.",
+                "发现已签名的新版本后立即下载；可立即安装，或在退出应用时自动安装。",
+                "發現已簽署的新版本後立即下載；可立即安裝，或在結束應用程式時自動安裝。",
+            ),
+            auto_update,
+            stacked,
+            cx,
+        ));
+        software_update_rows.push(setting_row(
+            locale::text("Update prompts", "更新提示", "更新提示"),
+            locale::text(
+                "Show the title-bar update button and update panel. Background security checks remain enabled.",
+                "显示标题栏更新按钮和更新浮层；后台安全检查始终保持启用。",
+                "顯示標題列更新按鈕與更新浮層；背景安全檢查始終保持啟用。",
+            ),
+            update_prompts,
+            stacked,
+            cx,
+        ));
+        software_update_rows.push(setting_row(
+            locale::text("Release notes", "发行说明", "發行說明"),
+            locale::text(
+                "Review changes for published releases.",
+                "查看已发布版本的变更。",
+                "檢視已發行版本的變更。",
+            ),
+            Button::new("open-releases")
+                .small()
+                .secondary()
+                .icon(IconName::ExternalLink)
+                .label(locale::text("Open", "打开", "開啟"))
+                .on_click(move |_, _, _| {
+                    let _ = open_external_url(releases_page_url);
+                }),
+            stacked,
+            cx,
+        ));
         let summary = format!(
             "Vibex {}\nChannel: {}\nPlatform: {} {}\nRust: {}",
             env!("CARGO_PKG_VERSION"),
@@ -122363,51 +122695,7 @@ impl FoundationSettings {
             vec![
                 SettingsGroup::new(
                     locale::text("Software update", "软件更新", "軟體更新"),
-                    vec![
-                        update_card,
-                        setting_row(
-                            locale::text("Automatic updates", "自动更新", "自動更新"),
-                            locale::text(
-                                "Download a signed release as soon as it is found. Install it now, or let Vibex install it when you quit.",
-                                "发现已签名的新版本后立即下载；可立即安装，或在退出应用时自动安装。",
-                                "發現已簽署的新版本後立即下載；可立即安裝，或在結束應用程式時自動安裝。",
-                            ),
-                            auto_update,
-                            stacked,
-                            cx,
-                        ),
-                        setting_row(
-                            locale::text("Update prompts", "更新提示", "更新提示"),
-                            locale::text(
-                                "Show the title-bar update button and update panel. Background security checks remain enabled.",
-                                "显示标题栏更新按钮和更新浮层；后台安全检查始终保持启用。",
-                                "顯示標題列更新按鈕與更新浮層；背景安全檢查始終保持啟用。",
-                            ),
-                            update_prompts,
-                            stacked,
-                            cx,
-                        ),
-                        setting_row(
-                            locale::text("Release notes", "发行说明", "發行說明"),
-                            locale::text(
-                                "Review changes for published releases.",
-                                "查看已发布版本的变更。",
-                                "檢視已發行版本的變更。",
-                            ),
-                            Button::new("open-releases")
-                                .small()
-                                .secondary()
-                                .icon(IconName::ExternalLink)
-                                .label(locale::text("Open", "打开", "開啟"))
-                                .on_click(|_, _, _| {
-                                    let _ = open_external_url(
-                                        "https://github.com/vibex-ai/vibex/releases",
-                                    );
-                                }),
-                            stacked,
-                            cx,
-                        ),
-                    ],
+                    software_update_rows,
                 ),
                 SettingsGroup::new(
                     locale::text("Contact & feedback", "联系与反馈", "聯絡與意見回饋"),

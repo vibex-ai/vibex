@@ -254,4 +254,27 @@ assert.throws(
   "a notes document without English was accepted"
 );
 
+// Nightly releases host assets in vibex-ai/vibex-nightly while comparing
+// source commits in vibex-ai/vibex.
+const nightlyBody = buildReleaseBody({
+  version: "0.1.15-nightly.1.20261213",
+  repository: "vibex-ai/vibex-nightly",
+  sourceRepository: "vibex-ai/vibex",
+  tag: "v0.1.15-nightly.1.20261213",
+  toRef: "bbbbbbbbbbbb",
+  from: "aaaaaaaaaaaa",
+  notesDocument: "## English\n\n- Nightly test.\n\n## 简体中文\n\n- 每日构建测试。\n",
+  assetNames: ["vibex-0.1.15-nightly.1.20261213-linux-x86_64-deb.deb"]
+});
+assert.ok(
+  nightlyBody.includes(
+    "https://github.com/vibex-ai/vibex-nightly/releases/download/v0.1.15-nightly.1.20261213/vibex-0.1.15-nightly.1.20261213-linux-x86_64-deb.deb"
+  ),
+  "nightly downloads must point to the nightly repository"
+);
+assert.ok(
+  nightlyBody.includes("https://github.com/vibex-ai/vibex/compare/aaaaaaaaaaaa...bbbbbbbbbbbb"),
+  "nightly comparison link must point to the source repository"
+);
+
 console.log("release-body self-test passed");

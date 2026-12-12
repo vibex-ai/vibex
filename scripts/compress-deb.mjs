@@ -119,6 +119,79 @@ function formatBytes(bytes) {
   return `${(bytes / 1_000_000).toFixed(1)} MB`;
 }
 
+const TAR_BLOCK_BYTES = 512;
+const DEB_PRERELEASE_VERSION_LINE =
+  /^(Version:\s*[0-9]+\.[0-9]+\.[0-9]+)-((?:nightly|preview|rc|alpha|beta)\b[^\r\n]*)$/mu;
+
+function readTarString(buffer, start, end) {
+  const slice = buffer.subarray(start, end);
+  const zero = slice.indexOf(0);
+  return slice.subarray(0, zero === -1 ? slice.length : zero).toString("utf8");
+}
+
+function readTarSize(buffer, offset) {
+  const raw = readTarString(buffer, offset + 124, offset + 136).trim();
+  if (raw === "") return 0;
+  const size = Number.parseInt(raw, 8);
+  if (!Number.isSafeInteger(size) || size < 0) {
+    throw new Error(`invalid tar entry size: ${raw}`);
+  }
+  return size;
+}
+
+/**
+ * Debian's dpkg orders `-` as a Debian revision greater than the upstream
+ * version (`0.1.15-nightly.1 > 0.1.15`), whereas `~` sorts before the final
+ * release (`0.1.15~nightly.1 < 0.1.15`). Replacing the first `-` of a
+ * prerelease Version line with `~` keeps byte length identical, so the tar
+ * header and checksum stay valid in-place.
+ */
+export function normalizeControlTarVersion(tarBuffer) {
+  const output = Buffer.from(tarBuffer);
+  let offset = 0;
+  while (offset + TAR_BLOCK_BYTES <= output.length) {
+    let allZero = true;
+    for (let i = 0; i < TAR_BLOCK_BYTES; i += 1) {
+      if (output[offset + i] !== 0) {
+        allZero = false;
+        break;
+      }
+    }
+    if (allZero) break;
+
+    const baseName = readTarString(output, offset, offset + 100);
+    const magic = readTarString(output, offset + 257, offset + 263);
+    const prefix = magic.startsWith("ustar")
+      ? readTarString(output, offset + 345, offset + 500)
+      : "";
+    const fullName = prefix ? `${prefix}/${baseName}` : baseName;
+    const size = readTarSize(output, offset);
+    const dataStart = offset + TAR_BLOCK_BYTES;
+    const dataEnd = dataStart + size;
+    if (dataEnd > output.length) {
+      throw new Error(`truncated tar entry: ${fullName}`);
+    }
+
+    const normalizedName = fullName.replace(/^\.\/+/u, "");
+    if (normalizedName === "control") {
+      const original = output.subarray(dataStart, dataEnd).toString("utf8");
+      const updated = original.replace(DEB_PRERELEASE_VERSION_LINE, "$1~$2");
+      if (updated !== original) {
+        const updatedBytes = Buffer.from(updated, "utf8");
+        if (updatedBytes.length !== size) {
+          throw new Error("Debian control version normalization changed byte length");
+        }
+        updatedBytes.copy(output, dataStart);
+      }
+      break;
+    }
+
+    const paddedSize = Math.ceil(size / TAR_BLOCK_BYTES) * TAR_BLOCK_BYTES;
+    offset = dataStart + paddedSize;
+  }
+  return output;
+}
+
 /**
  * Replaces the gzipped tar members of one .deb with xz-compressed equivalents.
  * Returns `null` when the archive is already xz-compressed, so packaging steps
@@ -135,7 +208,10 @@ export function compressDebPackage(path) {
   for (const member of members) {
     const replacement = replacements.get(member.name);
     if (!replacement) continue;
-    const tar = gunzipSync(member.data);
+    let tar = gunzipSync(member.data);
+    if (member.name === "control.tar.gz") {
+      tar = normalizeControlTarVersion(tar);
+    }
     member.data = xzCompress(tar);
     member.name = replacement;
     changed = true;

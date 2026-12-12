@@ -79,15 +79,17 @@ const MOBILE_PLATFORMS = ["Android arm64", "iOS"];
 
 const USAGE = `usage: node scripts/release-body.mjs --version <version> --notes <file> [options]
 
-  --version <version>       Release version, without the leading v
-  --tag <tag>               Release tag (default: v<version>)
-  --repository <owner/name> GitHub repository (default: $GITHUB_REPOSITORY or ${DEFAULT_REPOSITORY})
-  --notes <file>            Tagged release notes document with one section per language
-  --assets <directory>      Published asset directory used to render the Downloads table
-  --changelog <file>        GitHub generated release notes; its names and links are reused
-  --contributors <file>     Email-to-login map for the release range (email<TAB>login)
-  --previous-tag <tag>      Tag the page compares against (default: git describe of the tag)
-  --output <file>           Write the body here instead of printing it
+  --version <version>             Release version, without the leading v
+  --tag <tag>                     Release tag (default: v<version>)
+  --repository <owner/name>       GitHub release repository (default: $GITHUB_REPOSITORY or ${DEFAULT_REPOSITORY})
+  --source-repository <owner/name> GitHub source repository for commit compare links (default: --repository)
+  --notes <file>                  Tagged release notes document with one section per language
+  --assets <directory>            Published asset directory used to render the Downloads table
+  --changelog <file>              GitHub generated release notes; its names and links are reused
+  --contributors <file>           Email-to-login map for the release range (email<TAB>login)
+  --previous-tag <tag>            Tag or commit the page compares against (default: git describe of the tag)
+  --to-ref <ref>                  Target git ref for log & compare links when tag lives in another repo
+  --output <file>                 Write the body here instead of printing it
 `;
 
 function fail(message) {
@@ -112,11 +114,13 @@ function parseArguments(argv) {
       "--version": "version",
       "--tag": "tag",
       "--repository": "repository",
+      "--source-repository": "sourceRepository",
       "--notes": "notes",
       "--assets": "assets",
       "--changelog": "changelog",
       "--contributors": "contributors",
       "--previous-tag": "previousTag",
+      "--to-ref": "toRef",
       "--output": "output"
     }[flag];
     if (!key) fail(`unknown argument ${flag}`);
@@ -287,7 +291,16 @@ export function renderDownloads({ version, repository, tag, assetNames }) {
 // ready-to-render list lines, so a GitHub-generated credit keeps the pull
 // request it points at, while a resolved login is the @ mention that gives the
 // release page an avatar.
-export function renderClosing({ repository, from, to, contributors = [], newContributors = [], fullChangelog = "" }) {
+export function renderClosing({
+  repository,
+  compareRepository = repository,
+  from,
+  to,
+  compareTo = to,
+  contributors = [],
+  newContributors = [],
+  fullChangelog = ""
+}) {
   const lines = [];
   if (contributors.length > 0) {
     lines.push("## Contributors", "", ...contributors, "");
@@ -298,7 +311,7 @@ export function renderClosing({ repository, from, to, contributors = [], newCont
   const comparison =
     fullChangelog.trim() ||
     (from
-      ? `**Full Changelog**: https://github.com/${repository}/compare/${from}...${to}`
+      ? `**Full Changelog**: https://github.com/${compareRepository}/compare/${from}...${compareTo}`
       : `**Full Changelog**: https://github.com/${repository}/releases/tag/${to}`);
   lines.push(comparison);
   return lines.join("\n").trimEnd();
@@ -434,7 +447,9 @@ function revisionFor(tag) {
 export function buildReleaseBody({
   version,
   repository,
+  sourceRepository = repository,
   tag,
+  toRef = "",
   notesDocument,
   assetNames = [],
   changelog = "",
@@ -452,9 +467,10 @@ export function buildReleaseBody({
 
   const generated = parseGeneratedNotes(changelog);
   const loginByEmail = parseContributorMap(contributorMap);
+  const gitTo = toRef || tag;
   const range =
     from || loginByEmail.size > 0
-      ? readGitRange({ from, to: tag, loginByEmail })
+      ? readGitRange({ from, to: gitTo, loginByEmail })
       : { contributors: [], newContributors: [] };
 
   // Every author in the range, plus any pull-request author the generated
@@ -500,8 +516,10 @@ export function buildReleaseBody({
 
   const closing = renderClosing({
     repository,
+    compareRepository: sourceRepository,
     from,
     to: tag,
+    compareTo: gitTo,
     contributors: contributorLines,
     newContributors: newContributorLines,
     fullChangelog: generated.fullChangelog
@@ -524,6 +542,10 @@ function compose(options) {
   const tag = options.tag ?? `v${version}`;
   const repository = options.repository ?? process.env.GITHUB_REPOSITORY ?? DEFAULT_REPOSITORY;
   if (!REPOSITORY_PATTERN.test(repository)) fail(`--repository must be owner/name: ${repository}`);
+  const sourceRepository = options.sourceRepository ?? repository;
+  if (!REPOSITORY_PATTERN.test(sourceRepository)) {
+    fail(`--source-repository must be owner/name: ${sourceRepository}`);
+  }
 
   const notesPath = resolve(ROOT, options.notes);
   if (!existsSync(notesPath)) fail(`release notes do not exist: ${options.notes}`);
@@ -538,10 +560,22 @@ function compose(options) {
   if (options.contributors && existsSync(resolve(ROOT, options.contributors))) {
     contributorMap = readFileSync(resolve(ROOT, options.contributors), "utf8");
   }
-  const to = revisionFor(tag);
+  const toRef = options.toRef ?? "";
+  const to = toRef || revisionFor(tag);
   const from = options.previousTag ?? previousTagFor(to);
 
-  return buildReleaseBody({ version, repository, tag, notesDocument, assetNames, changelog, contributorMap, from });
+  return buildReleaseBody({
+    version,
+    repository,
+    sourceRepository,
+    tag,
+    toRef,
+    notesDocument,
+    assetNames,
+    changelog,
+    contributorMap,
+    from
+  });
 }
 
 function main(argv) {

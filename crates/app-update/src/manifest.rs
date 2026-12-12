@@ -12,7 +12,8 @@ const MAX_MANIFEST_BYTES: usize = 512 * 1024;
 const MAX_ARTIFACTS: usize = 32;
 const MAX_ARTIFACT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const OFFICIAL_REPOSITORY_HOST: &str = "github.com";
-const OFFICIAL_REPOSITORY_PATH: &str = "/vibex-ai/vibex";
+pub(crate) const OFFICIAL_REPOSITORY_PATH: &str = "/vibex-ai/vibex";
+pub(crate) const OFFICIAL_NIGHTLY_REPOSITORY_PATH: &str = "/vibex-ai/vibex-nightly";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -20,6 +21,7 @@ pub enum UpdateChannel {
     Stable,
     Rc,
     Preview,
+    Nightly,
 }
 
 impl UpdateChannel {
@@ -28,6 +30,21 @@ impl UpdateChannel {
             Self::Stable => "stable",
             Self::Rc => "rc",
             Self::Preview => "preview",
+            Self::Nightly => "nightly",
+        }
+    }
+
+    pub const fn repository_path(self) -> &'static str {
+        match self {
+            Self::Nightly => OFFICIAL_NIGHTLY_REPOSITORY_PATH,
+            Self::Stable | Self::Rc | Self::Preview => OFFICIAL_REPOSITORY_PATH,
+        }
+    }
+
+    pub const fn releases_page_url(self) -> &'static str {
+        match self {
+            Self::Nightly => "https://github.com/vibex-ai/vibex-nightly/releases",
+            Self::Stable | Self::Rc | Self::Preview => "https://github.com/vibex-ai/vibex/releases",
         }
     }
 
@@ -46,7 +63,51 @@ impl UpdateChannel {
                 .split('.')
                 .next()
                 .is_some_and(|identifier| identifier == "preview"),
+            Self::Nightly => is_nightly_version(version),
         }
+    }
+}
+
+/// Returns true when `version` is a valid Vibex nightly SemVer prerelease
+/// (`X.Y.Z-nightly.<seq>.<YYYYMMDD>` with `1 <= seq <= 99`).
+pub fn is_nightly_version(version: &Version) -> bool {
+    let mut parts = version.pre.as_str().split('.');
+    let Some("nightly") = parts.next() else {
+        return false;
+    };
+    let Some(seq_str) = parts.next() else {
+        return false;
+    };
+    let Some(date_str) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    let Ok(seq) = seq_str.parse::<u32>() else {
+        return false;
+    };
+    (1..=99).contains(&seq)
+        && date_str.len() == 8
+        && date_str.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Returns true when `version` string parses as a valid Vibex nightly SemVer
+/// prerelease (`X.Y.Z-nightly.<seq>.<YYYYMMDD>` with `1 <= seq <= 99`).
+pub fn is_nightly_version_str(version: &str) -> bool {
+    Version::parse(version.trim()).is_ok_and(|parsed| is_nightly_version(&parsed))
+}
+
+/// Returns true when `tag` (`v...`) names a nightly release version.
+pub fn is_nightly_tag(tag: &str) -> bool {
+    tag.strip_prefix('v').is_some_and(is_nightly_version_str)
+}
+
+pub(crate) fn repository_path_for_tag(tag: &str) -> &'static str {
+    if is_nightly_tag(tag) {
+        OFFICIAL_NIGHTLY_REPOSITORY_PATH
+    } else {
+        OFFICIAL_REPOSITORY_PATH
     }
 }
 
@@ -220,7 +281,8 @@ fn validate_manifest(
             "this Vibex version cannot safely install the published update",
         ));
     }
-    validate_release_url(&manifest.notes_url, &manifest.tag, false)?;
+    let repo_path = manifest.channel.repository_path();
+    validate_release_url(&manifest.notes_url, repo_path, &manifest.tag, false)?;
     if manifest.published_at.trim().is_empty() || manifest.published_at.len() > 80 {
         return Err(AppUpdateError::new(
             "app_update_published_at_invalid",
@@ -234,7 +296,7 @@ fn validate_manifest(
         ));
     }
     for artifact in &manifest.artifacts {
-        validate_artifact(artifact, &manifest.tag)?;
+        validate_artifact(artifact, repo_path, &manifest.tag)?;
     }
     if manifest.server_artifacts.len() > MAX_ARTIFACTS {
         return Err(AppUpdateError::new(
@@ -244,7 +306,7 @@ fn validate_manifest(
     }
     let mut server_targets = std::collections::BTreeSet::new();
     for artifact in &manifest.server_artifacts {
-        validate_server_artifact(artifact, &manifest.tag)?;
+        validate_server_artifact(artifact, repo_path, &manifest.tag)?;
         if !server_targets.insert((artifact.os.as_str(), artifact.arch.as_str())) {
             return Err(AppUpdateError::new(
                 "app_update_server_artifact_duplicate",
@@ -255,7 +317,11 @@ fn validate_manifest(
     Ok(())
 }
 
-fn validate_server_artifact(artifact: &ServerArtifact, tag: &str) -> AppUpdateResult<()> {
+fn validate_server_artifact(
+    artifact: &ServerArtifact,
+    repo_path: &str,
+    tag: &str,
+) -> AppUpdateResult<()> {
     if !matches!(artifact.os.as_str(), "linux" | "macos") {
         return Err(AppUpdateError::new(
             "app_update_server_artifact_target_invalid",
@@ -282,7 +348,7 @@ fn validate_server_artifact(artifact: &ServerArtifact, tag: &str) -> AppUpdateRe
             "a headless runtime artifact digest is invalid",
         ));
     }
-    validate_release_url(&artifact.url, tag, true)
+    validate_release_url(&artifact.url, repo_path, tag, true)
 }
 
 fn validate_target_token(token: &str) -> AppUpdateResult<()> {
@@ -300,7 +366,7 @@ fn validate_target_token(token: &str) -> AppUpdateResult<()> {
     Ok(())
 }
 
-fn validate_artifact(artifact: &UpdateArtifact, tag: &str) -> AppUpdateResult<()> {
+fn validate_artifact(artifact: &UpdateArtifact, repo_path: &str, tag: &str) -> AppUpdateResult<()> {
     for token in [&artifact.os, &artifact.arch, &artifact.package] {
         validate_target_token(token)?;
     }
@@ -321,14 +387,14 @@ fn validate_artifact(artifact: &UpdateArtifact, tag: &str) -> AppUpdateResult<()
             "an update artifact digest is invalid",
         ));
     }
-    validate_release_url(&artifact.url, tag, true)
+    validate_release_url(&artifact.url, repo_path, tag, true)
 }
 
-fn validate_release_url(url: &Url, tag: &str, asset: bool) -> AppUpdateResult<()> {
+fn validate_release_url(url: &Url, repo_path: &str, tag: &str, asset: bool) -> AppUpdateResult<()> {
     let expected_prefix = if asset {
-        format!("{OFFICIAL_REPOSITORY_PATH}/releases/download/{tag}/")
+        format!("{repo_path}/releases/download/{tag}/")
     } else {
-        format!("{OFFICIAL_REPOSITORY_PATH}/releases/tag/{tag}")
+        format!("{repo_path}/releases/tag/{tag}")
     };
     let valid = url.scheme() == "https"
         && url.host_str() == Some(OFFICIAL_REPOSITORY_HOST)
@@ -614,6 +680,98 @@ mod tests {
             .unwrap_err()
             .code,
             "app_update_server_artifact_target_invalid"
+        );
+    }
+
+    #[test]
+    fn verifies_nightly_manifest_and_enforces_nightly_repository_boundary() {
+        let nightly = json!({
+            "schema": 1,
+            "channel": "nightly",
+            "version": "0.1.15-nightly.1.20261213",
+            "tag": "v0.1.15-nightly.1.20261213",
+            "minimum_updater_version": "1",
+            "notes_url": "https://github.com/vibex-ai/vibex-nightly/releases/tag/v0.1.15-nightly.1.20261213",
+            "artifacts": [{
+                "os": "linux",
+                "arch": "x86_64",
+                "package": "deb",
+                "install_mode": "system_installer",
+                "url": "https://github.com/vibex-ai/vibex-nightly/releases/download/v0.1.15-nightly.1.20261213/vibex-0.1.15-nightly.1.20261213-linux-x86_64-deb.deb",
+                "size": 3,
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }],
+            "server_artifacts": [{
+                "os": "linux",
+                "arch": "x86_64",
+                "url": "https://github.com/vibex-ai/vibex-nightly/releases/download/v0.1.15-nightly.1.20261213/vibex-server-0.1.15-nightly.1.20261213-linux-x86_64.tar.gz",
+                "size": 4,
+                "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }]
+        });
+        let (raw, signature, public_key) = signed_manifest(nightly.clone());
+        let verified = verify_manifest(
+            &raw,
+            &signature,
+            &public_key,
+            UpdateChannel::Nightly,
+            "v0.1.15-nightly.1.20261213",
+        )
+        .unwrap();
+        assert_eq!(verified.manifest.channel, UpdateChannel::Nightly);
+        assert!(is_nightly_version(&verified.manifest.version));
+        assert!(is_nightly_tag(&verified.manifest.tag));
+
+        // A nightly manifest pointing at the main repository is rejected.
+        let mut wrong_repo = nightly;
+        wrong_repo["artifacts"][0]["url"] = json!(
+            "https://github.com/vibex-ai/vibex/releases/download/v0.1.15-nightly.1.20261213/vibex-0.1.15-nightly.1.20261213-linux-x86_64-deb.deb"
+        );
+        let (raw, signature, public_key) = signed_manifest(wrong_repo);
+        assert_eq!(
+            verify_manifest(
+                &raw,
+                &signature,
+                &public_key,
+                UpdateChannel::Nightly,
+                "v0.1.15-nightly.1.20261213",
+            )
+            .unwrap_err()
+            .code,
+            "app_update_release_url_invalid"
+        );
+
+        // A stable manifest pointing at vibex-nightly is rejected.
+        let mut stable_pointing_nightly = manifest();
+        stable_pointing_nightly["notes_url"] =
+            json!("https://github.com/vibex-ai/vibex-nightly/releases/tag/v0.2.0");
+        let (raw, signature, public_key) = signed_manifest(stable_pointing_nightly);
+        assert_eq!(
+            verify_manifest(
+                &raw,
+                &signature,
+                &public_key,
+                UpdateChannel::Stable,
+                "v0.2.0",
+            )
+            .unwrap_err()
+            .code,
+            "app_update_release_url_invalid"
+        );
+
+        // Malformed nightly sequence or date is rejected.
+        assert!(
+            !UpdateChannel::Nightly.accepts(&Version::parse("0.1.15-nightly.0.20261213").unwrap())
+        );
+        assert!(
+            !UpdateChannel::Nightly
+                .accepts(&Version::parse("0.1.15-nightly.100.20261213").unwrap())
+        );
+        assert!(
+            !UpdateChannel::Nightly.accepts(&Version::parse("0.1.15-nightly.20261213").unwrap())
+        );
+        assert!(
+            UpdateChannel::Nightly.accepts(&Version::parse("0.1.15-nightly.99.20261213").unwrap())
         );
     }
 }

@@ -1893,6 +1893,19 @@ const fn default_predict_session_input() -> bool {
     true
 }
 
+/// Opt-in desktop update channel selected on stable builds.
+///
+/// Preview and RC builds remain locked to their isolated channels and ignore
+/// this preference. On a stable build, `None` follows the installed binary
+/// (`Nightly` when running a `-nightly.` build, otherwise `Stable`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannelPreference {
+    #[default]
+    Stable,
+    Nightly,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopBehaviorUiState {
@@ -1916,6 +1929,8 @@ pub struct DesktopBehaviorUiState {
     pub show_update_prompts: bool,
     #[serde(default = "default_auto_update_enabled")]
     pub auto_update: bool,
+    #[serde(default)]
+    pub update_channel: Option<UpdateChannelPreference>,
 }
 
 impl Default for DesktopBehaviorUiState {
@@ -1930,6 +1945,7 @@ impl Default for DesktopBehaviorUiState {
             notify_agent_failed: default_notifications_enabled(),
             show_update_prompts: default_update_prompts_enabled(),
             auto_update: default_auto_update_enabled(),
+            update_channel: None,
         }
     }
 }

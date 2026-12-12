@@ -49,15 +49,16 @@ fn run() -> Result<(), String> {
     let arguments = parse_arguments(env::args().skip(1).collect())?;
     let signing_key = signing_key_from_environment()?;
     let tag = format!("v{}", arguments.version);
+    let repo_path = arguments.channel.repository_path();
     let artifacts = arguments
         .artifacts
         .into_iter()
-        .map(|artifact| build_artifact(artifact, &tag))
+        .map(|artifact| build_artifact(artifact, repo_path, &tag))
         .collect::<Result<Vec<_>, _>>()?;
     let server_artifacts = arguments
         .server_artifacts
         .into_iter()
-        .map(|artifact| build_server_artifact(artifact, &tag))
+        .map(|artifact| build_server_artifact(artifact, repo_path, &tag))
         .collect::<Result<Vec<_>, _>>()?;
     let manifest = UpdateManifest {
         schema: 1,
@@ -66,10 +67,8 @@ fn run() -> Result<(), String> {
         tag: tag.clone(),
         published_at: arguments.published_at,
         minimum_updater_version: "1".to_string(),
-        notes_url: Url::parse(&format!(
-            "https://github.com/vibex-ai/vibex/releases/tag/{tag}"
-        ))
-        .expect("release notes URL is valid"),
+        notes_url: Url::parse(&format!("https://github.com{repo_path}/releases/tag/{tag}"))
+            .expect("release notes URL is valid"),
         artifacts,
         server_artifacts,
     };
@@ -150,7 +149,8 @@ fn parse_channel(value: &str) -> Result<UpdateChannel, String> {
         "stable" => Ok(UpdateChannel::Stable),
         "rc" => Ok(UpdateChannel::Rc),
         "preview" => Ok(UpdateChannel::Preview),
-        _ => Err("--channel must be stable, rc, or preview".to_string()),
+        "nightly" => Ok(UpdateChannel::Nightly),
+        _ => Err("--channel must be stable, rc, preview, or nightly".to_string()),
     }
 }
 
@@ -193,6 +193,7 @@ fn parse_server_artifact(value: &str) -> Result<ServerArtifactArgument, String> 
 
 fn build_server_artifact(
     argument: ServerArtifactArgument,
+    repo_path: &str,
     tag: &str,
 ) -> Result<ServerArtifact, String> {
     let (size, sha256, _) = hash_file(&argument.path)?;
@@ -205,7 +206,7 @@ fn build_server_artifact(
     if !argument
         .url
         .path()
-        .starts_with(&format!("/vibex-ai/vibex/releases/download/{tag}/"))
+        .starts_with(&format!("{repo_path}/releases/download/{tag}/"))
     {
         return Err("server artifact URL tag does not match the manifest version".to_string());
     }
@@ -218,7 +219,11 @@ fn build_server_artifact(
     })
 }
 
-fn build_artifact(argument: ArtifactArgument, tag: &str) -> Result<UpdateArtifact, String> {
+fn build_artifact(
+    argument: ArtifactArgument,
+    repo_path: &str,
+    tag: &str,
+) -> Result<UpdateArtifact, String> {
     let (size, sha256, sha512) = hash_file(&argument.path)?;
     if size == 0 {
         return Err(format!("artifact is empty: {}", argument.path.display()));
@@ -226,7 +231,7 @@ fn build_artifact(argument: ArtifactArgument, tag: &str) -> Result<UpdateArtifac
     if !argument
         .url
         .path()
-        .starts_with(&format!("/vibex-ai/vibex/releases/download/{tag}/"))
+        .starts_with(&format!("{repo_path}/releases/download/{tag}/"))
     {
         return Err("artifact URL tag does not match the manifest version".to_string());
     }
