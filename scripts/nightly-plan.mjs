@@ -87,6 +87,7 @@ export function computeNightlyPlan({
   existingTags = [],
   targetSha,
   previousSha = "",
+  comparisonStatus = "",
   force = false
 }) {
   if (!/^[0-9a-f]{7,40}$/iu.test(targetSha)) {
@@ -97,15 +98,34 @@ export function computeNightlyPlan({
   }
   const normalizedTarget = targetSha.toLowerCase();
   const normalizedPrevious = previousSha.trim().toLowerCase();
+  const normalizedComparison = comparisonStatus.trim().toLowerCase();
   const nextBase = nextNightlyBaseVersion(baseVersion);
   const sequence = nextNightlySequence(existingTags, nextBase);
   const version = `${nextBase}-nightly.${sequence}.${dateStamp}`;
   const tag = `v${version}`;
 
-  if (!force && normalizedPrevious && normalizedTarget === normalizedPrevious) {
+  if (
+    !force &&
+    normalizedPrevious &&
+    (normalizedTarget === normalizedPrevious || normalizedComparison === "identical")
+  ) {
     return {
       shouldRelease: false,
       reason: `no new commits since last nightly release (${normalizedPrevious.slice(0, 12)})`,
+      version,
+      tag,
+      commitSha: normalizedTarget,
+      previousSha: normalizedPrevious,
+      baseVersion,
+      nextBase,
+      sequence
+    };
+  }
+
+  if (!force && normalizedPrevious && normalizedComparison === "behind") {
+    return {
+      shouldRelease: false,
+      reason: `target commit (${normalizedTarget.slice(0, 12)}) is behind last nightly release (${normalizedPrevious.slice(0, 12)})`,
       version,
       tag,
       commitSha: normalizedTarget,
@@ -203,6 +223,14 @@ async function resolveLatestGreenSha({ sourceRepo, branch, workflow, token }) {
   fail(`no successful ${workflow} run found on ${sourceRepo}@${branch}`);
 }
 
+async function resolveCommitComparison({ sourceRepo, previousSha, targetSha, token }) {
+  const comparison = await githubJson(
+    `/repos/${sourceRepo}/compare/${encodeURIComponent(previousSha)}...${encodeURIComponent(targetSha)}`,
+    { token, allowNotFound: true }
+  );
+  return typeof comparison?.status === "string" ? comparison.status.toLowerCase() : "";
+}
+
 async function resolvePreviousNightlySha({ nightlyRepo, token }) {
   const latest = await githubJson(`/repos/${nightlyRepo}/releases/latest`, {
     token,
@@ -287,6 +315,40 @@ function runSelfTest() {
   });
   assert(skipped.shouldRelease === false, "unchanged sha skips release");
 
+  const skippedBehind = computeNightlyPlan({
+    baseVersion: "0.1.14",
+    dateStamp: "20261213",
+    existingTags: existing,
+    targetSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    previousSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    comparisonStatus: "behind",
+    force: false
+  });
+  assert(skippedBehind.shouldRelease === false, "older commit behind previous nightly skips release");
+  assert(skippedBehind.reason.includes("behind"), "behind skip reason explains regression guard");
+
+  const forcedBehind = computeNightlyPlan({
+    baseVersion: "0.1.14",
+    dateStamp: "20261213",
+    existingTags: existing,
+    targetSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    previousSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    comparisonStatus: "behind",
+    force: true
+  });
+  assert(forcedBehind.shouldRelease === true, "force overrides behind comparison");
+
+  const ahead = computeNightlyPlan({
+    baseVersion: "0.1.14",
+    dateStamp: "20261213",
+    existingTags: existing,
+    targetSha: "cccccccccccccccccccccccccccccccccccccccc",
+    previousSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    comparisonStatus: "ahead",
+    force: false
+  });
+  assert(ahead.shouldRelease === true, "ahead commit releases normally");
+
   const forced = computeNightlyPlan({
     baseVersion: "0.1.14",
     dateStamp: "20261213",
@@ -360,12 +422,25 @@ async function main() {
     token: nightlyToken
   });
 
+  const normalizedTarget = targetSha.trim().toLowerCase();
+  const normalizedPrevious = previousSha.trim().toLowerCase();
+  const comparisonStatus =
+    !options.force && normalizedPrevious && normalizedTarget !== normalizedPrevious
+      ? await resolveCommitComparison({
+          sourceRepo: options.sourceRepo,
+          previousSha: normalizedPrevious,
+          targetSha: normalizedTarget,
+          token: sourceToken
+        })
+      : "";
+
   const plan = computeNightlyPlan({
     baseVersion,
     dateStamp,
     existingTags,
-    targetSha,
-    previousSha,
+    targetSha: normalizedTarget,
+    previousSha: normalizedPrevious,
+    comparisonStatus,
     force: options.force
   });
 
