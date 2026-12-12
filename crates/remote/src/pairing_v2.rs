@@ -5,8 +5,8 @@ use url::Url;
 use vibex_core::{
     RemoteAuditAction, RemoteAuditOutcome, RemoteAuditTargetKind, RemoteCancelPairingOfferRequest,
     RemoteClaimPairingOfferRequest, RemoteClaimPairingOfferResponse,
-    RemoteCreatePairingOfferRequest, RemoteCreatePairingOfferResponse, RemotePairingCandidate,
-    RemotePairingOffer, RemotePairingOfferSummary, RemotePairingTransport,
+    RemoteCreatePairingOfferRequest, RemoteCreatePairingOfferResponse, RemoteDeviceRole,
+    RemotePairingCandidate, RemotePairingOffer, RemotePairingOfferSummary, RemotePairingTransport,
     RemoteProtocolVersionRange, RequestId, VibexError, VibexResult, remote_permissions_for_level,
     unix_timestamp_ms,
 };
@@ -15,7 +15,7 @@ use vibex_db::{
     RemotePairingOfferRepository,
 };
 
-use super::{RemoteIdentity, RemoteTrustService, hash_secret, remote_error};
+use super::{RemoteIdentity, RemoteTrustService, hash_secret, pairing_role_mismatch, remote_error};
 
 impl RemoteTrustService {
     pub const DEFAULT_PAIRING_OFFER_TTL_MS: u32 = 90_000;
@@ -96,6 +96,9 @@ impl RemoteTrustService {
                 canceled_at_ms: None,
                 claim_nonce_hash: None,
                 device_ephemeral_public_key: None,
+                // Offers are rendered for phones and desktops; a compute worker
+                // pairs only through a worker code.
+                device_role: RemoteDeviceRole::Client,
             },
         )?;
         Self::insert_audit(
@@ -262,6 +265,12 @@ impl RemoteTrustService {
                 "pairing offer challenge is invalid",
             ));
         }
+        // Every offer claim comes from a phone, desktop, or terminal client.
+        // An offer minted for another role is refused before anything is
+        // written, so it stays claimable by the device it was minted for.
+        if record.device_role != RemoteDeviceRole::Client {
+            return Err(pairing_role_mismatch());
+        }
 
         let device_grant_token = secure_secret("grant");
         let device = RemoteTrustService::paired_device(
@@ -276,6 +285,7 @@ impl RemoteTrustService {
             &RemoteDeviceRecord {
                 detail: device.clone(),
                 auth_secret_hash: hash_secret(&device_grant_token),
+                device_role: record.device_role,
             },
         )?;
         if !RemotePairingOfferRepository::claim(

@@ -14,6 +14,7 @@ pub mod automation_graph;
 pub mod bot;
 pub mod browser;
 pub mod canonical_json;
+pub mod compute_exec;
 pub mod computer;
 pub mod delegation;
 pub mod diagnostics;
@@ -164,6 +165,9 @@ pub use browser::{
 };
 
 pub use canonical_json::canonical_json_vec;
+pub use compute_exec::{
+    ComputeExecStatusRequest, ComputeExecStatusResponse, ComputeWorkerCapacity, ComputeWorkerQueue,
+};
 pub use computer::{
     AGENTS_WITH_NATIVE_COMPUTER_USE, AGENTS_WITHOUT_MCP_DELIVERY, COMPUTER_APPROVAL_TTL_MS,
     COMPUTER_CALL_TIMEOUT_CHOICES_MS, COMPUTER_CALL_TIMEOUT_DEFAULT_MS,

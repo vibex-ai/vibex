@@ -22,6 +22,8 @@ vibex-desktop-runtime = { path = "../../crates/desktop-runtime", default-feature
 vibex-im-channel = { path = "../../crates/im-channel" }
 vibex-operator = { path = "../../crates/operator" }
 vibex-remote = { path = "../../crates/remote" }
+vibex-remote-client = { path = "../../crates/vibex-remote-client" }
+vibex-backend = { path = "../../crates/vibex-backend" }
 vibex-client = { path = "../tui", default-features = false }
 vibex-tui = { path = "../../crates/vibex-tui" }
 

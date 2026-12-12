@@ -415,6 +415,10 @@ pub struct RemoteAuthContext {
     pub device_id: DeviceId,
     pub display_name: String,
     pub permission_level: RemoteDevicePermissionLevel,
+    /// The role stored with the device row. Omitted on the wire for ordinary
+    /// clients so existing payloads are unchanged.
+    #[serde(default, skip_serializing_if = "crate::RemoteDeviceRole::is_client")]
+    pub device_role: crate::RemoteDeviceRole,
     pub authenticated_at_ms: i64,
 }
 

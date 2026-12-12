@@ -302,6 +302,11 @@ pub struct RemoteClientConfig {
     pub max_reconnect_attempts: u32,
     pub event_queue_capacity: usize,
     pub binary_queue_capacity: usize,
+    /// Capabilities this connection advertises in its hello on top of the
+    /// built-in set and the process-wide `set_extra_client_capability` list.
+    /// A compute worker uses it for `compute_exec.v1` so the capability is
+    /// scoped to the worker's own connections.
+    pub extra_capabilities: Vec<String>,
 }
 
 impl fmt::Debug for RemoteClientConfig {
@@ -327,6 +332,7 @@ impl fmt::Debug for RemoteClientConfig {
             .field("reconnect_initial", &self.reconnect_initial)
             .field("reconnect_max", &self.reconnect_max)
             .field("max_reconnect_attempts", &self.max_reconnect_attempts)
+            .field("extra_capabilities", &self.extra_capabilities)
             .finish()
     }
 }
@@ -349,7 +355,27 @@ impl RemoteClientConfig {
             max_reconnect_attempts: 8,
             event_queue_capacity: DEFAULT_EVENT_QUEUE_CAPACITY,
             binary_queue_capacity: DEFAULT_BINARY_QUEUE_CAPACITY,
+            extra_capabilities: Vec::new(),
         }
+    }
+
+    /// The capabilities a hello from this config advertises.
+    fn hello_capabilities(&self) -> Vec<String> {
+        let mut caps = vec![
+            "rpc".to_string(),
+            "server_events".to_string(),
+            "binary_terminal".to_string(),
+            "binary_file_contract".to_string(),
+        ];
+        for cap in extra_client_capabilities()
+            .into_iter()
+            .chain(self.extra_capabilities.iter().cloned())
+        {
+            if !caps.iter().any(|existing| existing == &cap) {
+                caps.push(cap);
+            }
+        }
+        caps
     }
 
     pub fn with_device_identity(mut self, identity: ClientDeviceIdentity) -> Self {
@@ -738,7 +764,22 @@ pub fn claim_pairing_code_with_pinned_certificate(
     allow_insecure_local_dev: bool,
     pinned_certificate_der: Option<Vec<u8>>,
 ) -> BackendFuture<'static, RemoteClaimPairingCodeResponse> {
-    let base_url = base_url.into();
+    claim_pairing_code_at(
+        base_url.into(),
+        "/api/v2/pairing/code/claim",
+        request,
+        allow_insecure_local_dev,
+        pinned_certificate_der,
+    )
+}
+
+fn claim_pairing_code_at(
+    base_url: String,
+    claim_path: &'static str,
+    request: RemoteClaimPairingCodeRequest,
+    allow_insecure_local_dev: bool,
+    pinned_certificate_der: Option<Vec<u8>>,
+) -> BackendFuture<'static, RemoteClaimPairingCodeResponse> {
     Box::pin(async move {
         if request.pairing_code.trim().is_empty() || request.display_name.trim().is_empty() {
             return Err(BackendError::failed(
@@ -781,7 +822,7 @@ pub fn claim_pairing_code_with_pinned_certificate(
         }
         url.set_query(None);
         url.set_fragment(None);
-        let endpoint = endpoint_url(&url, "/api/v2/pairing/code/claim")?;
+        let endpoint = endpoint_url(&url, claim_path)?;
         http_json(
             remote_http_client_for_claim(&url, pinned_certificate_der.as_deref())?
                 .post(endpoint)
@@ -916,6 +957,7 @@ pub fn claim_pairing_code_with_identity_and_certificate(
             allow_insecure_local_dev,
             pinned_certificate_der,
             previous_identity,
+            PairingClaimant::Client,
         )
         .await
     })
@@ -946,6 +988,58 @@ pub fn claim_pairing_code_link_with_identity(
             allow_insecure_local_dev,
             certificate,
             previous_identity,
+            PairingClaimant::Client,
+        )
+        .await
+    })
+}
+
+/// Which kind of device a pairing-code claim is made for. It selects the
+/// runtime's claim entry point; the role the device ends up with is the one
+/// the runtime stored with the code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairingClaimant {
+    Client,
+    ComputeWorker,
+}
+
+impl PairingClaimant {
+    const fn claim_path(self) -> &'static str {
+        match self {
+            Self::Client => "/api/v2/pairing/code/claim",
+            Self::ComputeWorker => vibex_core::REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH,
+        }
+    }
+}
+
+/// Pair this process as a compute worker with a code the runtime minted for
+/// one (`vibex-server pairing-code --compute-worker`).
+///
+/// The claim goes to the runtime's worker entry point, which refuses a code
+/// minted for a phone, desktop, or terminal client with
+/// `remote_pairing_role_mismatch` without consuming it. `pinned_certificate_der`
+/// is the runtime's certificate when it serves its own (it arrives out of band
+/// in the pairing link); `None` trusts the platform roots.
+pub fn claim_compute_worker_pairing_code(
+    base_url: impl Into<String>,
+    pairing_code: impl Into<String>,
+    display_name: impl Into<String>,
+    allow_insecure_local_dev: bool,
+    pinned_certificate_der: Option<Vec<u8>>,
+    previous_identity: Option<ClientDeviceIdentity>,
+) -> BackendFuture<'static, PairingCodeClientBundle> {
+    let base_url = base_url.into();
+    let pairing_code = pairing_code.into();
+    let display_name = display_name.into();
+    Box::pin(async move {
+        complete_pairing_code_claim(
+            base_url,
+            pairing_code,
+            display_name,
+            allow_insecure_local_dev,
+            pinned_certificate_der,
+            previous_identity,
+            PairingClaimant::ComputeWorker,
         )
         .await
     })
@@ -958,6 +1052,7 @@ async fn complete_pairing_code_claim(
     allow_insecure_local_dev: bool,
     pinned_certificate_der: Option<Vec<u8>>,
     previous_identity: Option<ClientDeviceIdentity>,
+    claimant: PairingClaimant,
 ) -> BackendResult<PairingCodeClientBundle> {
     let provisional = match previous_identity {
         Some(identity) => identity,
@@ -968,8 +1063,9 @@ async fn complete_pairing_code_claim(
         display_name,
         public_key: Some(provisional.public_key_base64()),
     };
-    let response = claim_pairing_code_with_pinned_certificate(
+    let response = claim_pairing_code_at(
         base_url.clone(),
+        claimant.claim_path(),
         request,
         allow_insecure_local_dev,
         pinned_certificate_der.clone(),
@@ -2120,20 +2216,7 @@ impl DirectWebSocketTransport {
             relay_auth: None,
             transport_endpoint: None,
             permission_context_hash: None,
-            capabilities: {
-                let mut caps = vec![
-                    "rpc".to_string(),
-                    "server_events".to_string(),
-                    "binary_terminal".to_string(),
-                    "binary_file_contract".to_string(),
-                ];
-                for cap in extra_client_capabilities() {
-                    if !caps.iter().any(|existing| existing == &cap) {
-                        caps.push(cap);
-                    }
-                }
-                caps
-            },
+            capabilities: self.config.hello_capabilities(),
             enabled_features: gateway.enabled_features.clone(),
             last_session_epoch,
             cursors,
@@ -3022,20 +3105,7 @@ impl RelayE2eeTransport {
             relay_auth: Some(self.config.remote.auth.clone()),
             transport_endpoint: Some(endpoint.clone()),
             permission_context_hash: Some(permission_context_hash),
-            capabilities: {
-                let mut caps = vec![
-                    "rpc".to_string(),
-                    "server_events".to_string(),
-                    "binary_terminal".to_string(),
-                    "binary_file_contract".to_string(),
-                ];
-                for cap in extra_client_capabilities() {
-                    if !caps.iter().any(|existing| existing == &cap) {
-                        caps.push(cap);
-                    }
-                }
-                caps
-            },
+            capabilities: self.config.remote.hello_capabilities(),
             enabled_features: Vec::new(),
             last_session_epoch: self.state().session_epoch,
             cursors: self.cursors(),

@@ -1408,6 +1408,19 @@ impl crate::RemoteHandle {
         RemoteTrustService::create_pairing_code(&connection, request)
     }
 
+    /// Mints a code that pairs a compute worker and nothing else (the
+    /// "Add compute worker" action). Client pairing never produces one.
+    pub fn create_compute_worker_pairing_code(
+        &self,
+        ttl_ms: Option<u32>,
+    ) -> VibexResult<RemoteCreatePairingCodeResponse> {
+        let _claim = self
+            .mutation_guard
+            .claim("remote:pairing:create-compute-worker")?;
+        let connection = migrated(&self.db_path)?;
+        RemoteTrustService::create_compute_worker_pairing_code(&connection, ttl_ms)
+    }
+
     pub fn create_pairing_offer(
         &self,
         request: RemoteCreatePairingOfferRequest,

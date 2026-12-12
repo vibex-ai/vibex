@@ -48,25 +48,26 @@ use vibex_core::{
     RemoteAuthContext, RemoteAuthProof, RemoteCapabilitySummary, RemoteClaimPairingCodeRequest,
     RemoteClaimPairingCodeResponse, RemoteCreatePairingCodeRequest,
     RemoteCreatePairingCodeResponse, RemoteDeepLinkResolution, RemoteDeepLinkResolutionStatus,
-    RemoteDeleteDeviceRequest, RemoteDeviceDetail, RemoteDevicePermissionLevel, RemoteDeviceStatus,
-    RemoteFileCopyResponse, RemoteFileCreateDirectoryResponse, RemoteFileDeleteResponse,
-    RemoteFileReadResponse, RemoteFileRenameResponse, RemoteFileSearchResponse,
-    RemoteFileTreeResponse, RemoteFileWriteResponse, RemoteGitBlameResponse,
-    RemoteGitBranchListResponse, RemoteGitCommitDetailResponse, RemoteGitCommitResponse,
-    RemoteGitDiffResponse, RemoteGitHistoryResponse, RemoteGitMergeResponse,
-    RemoteGitRebaseResponse, RemoteGitRemoteActionResponse, RemoteGitStatusMutationResponse,
-    RemoteGitStatusResponse, RemoteGitWorktreeCreateResponse, RemoteGitWorktreeEligibilityResponse,
-    RemoteGitWorktreeMergePlanResponse, RemoteGitWorktreeOperationResponse,
-    RemoteGitWorktreePreflightResponse, RemoteGitWorktreeReadinessResponse,
-    RemoteGitWorktreeRenameBranchResponse, RemoteGitWorktreeSnapshotResponse,
-    RemoteHandshakeResponse, RemoteHealthState, RemoteHealthStatus, RemoteLiveEventChannel,
-    RemoteLiveEventEnvelope, RemoteOperationKind, RemotePairingCode, RemoteProtocolVersion,
-    RemoteProviderFailoverRecommendationListResponse, RemoteProviderHealthSummaryListResponse,
-    RemoteProviderInjectionPreviewResponse, RemoteProviderProfileListResponse,
-    RemoteProviderRequest, RemoteProviderRunHealthProbesResponse,
-    RemoteProviderUsageSummaryListResponse, RemoteRenameDeviceRequest, RemoteRequestEnvelope,
-    RemoteResponseEnvelope, RemoteRestoreDeviceRequest, RemoteRevokeDeviceRequest,
-    RemoteServiceInfo, RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationResponse,
+    RemoteDeleteDeviceRequest, RemoteDeviceDetail, RemoteDevicePermissionLevel, RemoteDeviceRole,
+    RemoteDeviceStatus, RemoteFileCopyResponse, RemoteFileCreateDirectoryResponse,
+    RemoteFileDeleteResponse, RemoteFileReadResponse, RemoteFileRenameResponse,
+    RemoteFileSearchResponse, RemoteFileTreeResponse, RemoteFileWriteResponse,
+    RemoteGitBlameResponse, RemoteGitBranchListResponse, RemoteGitCommitDetailResponse,
+    RemoteGitCommitResponse, RemoteGitDiffResponse, RemoteGitHistoryResponse,
+    RemoteGitMergeResponse, RemoteGitRebaseResponse, RemoteGitRemoteActionResponse,
+    RemoteGitStatusMutationResponse, RemoteGitStatusResponse, RemoteGitWorktreeCreateResponse,
+    RemoteGitWorktreeEligibilityResponse, RemoteGitWorktreeMergePlanResponse,
+    RemoteGitWorktreeOperationResponse, RemoteGitWorktreePreflightResponse,
+    RemoteGitWorktreeReadinessResponse, RemoteGitWorktreeRenameBranchResponse,
+    RemoteGitWorktreeSnapshotResponse, RemoteHandshakeResponse, RemoteHealthState,
+    RemoteHealthStatus, RemoteLiveEventChannel, RemoteLiveEventEnvelope, RemoteOperationKind,
+    RemotePairingCode, RemoteProtocolVersion, RemoteProviderFailoverRecommendationListResponse,
+    RemoteProviderHealthSummaryListResponse, RemoteProviderInjectionPreviewResponse,
+    RemoteProviderProfileListResponse, RemoteProviderRequest,
+    RemoteProviderRunHealthProbesResponse, RemoteProviderUsageSummaryListResponse,
+    RemoteRenameDeviceRequest, RemoteRequestEnvelope, RemoteResponseEnvelope,
+    RemoteRestoreDeviceRequest, RemoteRevokeDeviceRequest, RemoteServiceInfo,
+    RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationResponse,
     RemoteSidebarOrganizationSnapshot, RemoteTerminalCreateResponse, RemoteTerminalKillResponse,
     RemoteTerminalListResponse, RemoteTerminalResizeResponse, RemoteTerminalSnapshotResponse,
     RemoteTerminalWriteResponse, RemoteWorkbenchBrowseDirectoriesResponse,
@@ -1556,6 +1557,34 @@ impl RemoteTrustService {
         conn: &DbConnection,
         request: RemoteCreatePairingCodeRequest,
     ) -> VibexResult<RemoteCreatePairingCodeResponse> {
+        Self::create_pairing_code_with_role(conn, request, RemoteDeviceRole::Client)
+    }
+
+    /// Mints a one-time code that pairs a compute worker, and nothing else.
+    ///
+    /// This is the only path that creates a worker code: the role is written
+    /// to the pairing record here and the claim never supplies it. The device
+    /// it produces holds no action class, so the permission level stored with
+    /// it is the least one and has no effect.
+    pub fn create_compute_worker_pairing_code(
+        conn: &DbConnection,
+        ttl_ms: Option<u32>,
+    ) -> VibexResult<RemoteCreatePairingCodeResponse> {
+        Self::create_pairing_code_with_role(
+            conn,
+            RemoteCreatePairingCodeRequest {
+                permission_level: RemoteDevicePermissionLevel::ReadOnly,
+                ttl_ms,
+            },
+            RemoteDeviceRole::ComputeWorker,
+        )
+    }
+
+    fn create_pairing_code_with_role(
+        conn: &DbConnection,
+        request: RemoteCreatePairingCodeRequest,
+        device_role: RemoteDeviceRole,
+    ) -> VibexResult<RemoteCreatePairingCodeResponse> {
         let now = unix_timestamp_ms();
         let ttl_ms = request
             .ttl_ms
@@ -1579,6 +1608,7 @@ impl RemoteTrustService {
             &RemotePairingCodeRecord {
                 pairing: pairing.clone(),
                 code_hash: hash_secret(&pairing_code),
+                device_role,
             },
         )?;
         Self::insert_audit(
@@ -1588,10 +1618,16 @@ impl RemoteTrustService {
             RemoteAuditTargetKind::PairingCode,
             Some(pairing.pairing_id.as_str().to_string()),
             RemoteAuditOutcome::Created,
-            format!(
-                "Pairing code created for {:?} device permission",
-                request.permission_level
-            ),
+            match device_role {
+                RemoteDeviceRole::Client => format!(
+                    "Pairing code created for {:?} device permission",
+                    request.permission_level
+                ),
+                _ => format!(
+                    "Pairing code created for a {} device",
+                    device_role.wire_name()
+                ),
+            },
             None,
             None,
         )?;
@@ -1645,9 +1681,32 @@ impl RemoteTrustService {
         })
     }
 
+    /// Claims a pairing code on behalf of a phone, desktop, or terminal
+    /// client. A compute-worker code is refused here without being consumed.
     pub fn claim_pairing_code(
         conn: &DbConnection,
         request: RemoteClaimPairingCodeRequest,
+    ) -> VibexResult<RemoteClaimPairingCodeResponse> {
+        Self::claim_pairing_code_as(conn, request, RemoteDeviceRole::Client)
+    }
+
+    /// Claims a pairing code on behalf of a compute worker. Only a code minted
+    /// by [`Self::create_compute_worker_pairing_code`] is accepted; a client
+    /// code is refused here without being consumed.
+    ///
+    /// The claimant's kind comes from which entry point it called, never from
+    /// the claim body, and the device's role comes from the pairing record.
+    pub fn claim_compute_worker_pairing_code(
+        conn: &DbConnection,
+        request: RemoteClaimPairingCodeRequest,
+    ) -> VibexResult<RemoteClaimPairingCodeResponse> {
+        Self::claim_pairing_code_as(conn, request, RemoteDeviceRole::ComputeWorker)
+    }
+
+    fn claim_pairing_code_as(
+        conn: &DbConnection,
+        request: RemoteClaimPairingCodeRequest,
+        claimant: RemoteDeviceRole,
     ) -> VibexResult<RemoteClaimPairingCodeResponse> {
         if request.display_name.trim().is_empty() {
             return Err(remote_error(
@@ -1716,6 +1775,27 @@ impl RemoteTrustService {
             ));
         }
 
+        // Checked before anything is written, so a code presented to the wrong
+        // entry point stays claimable by the kind of device it was minted for.
+        if pairing_record.device_role != claimant {
+            Self::insert_audit(
+                conn,
+                None,
+                RemoteAuditAction::PairingCodeRejected,
+                RemoteAuditTargetKind::PairingCode,
+                Some(pairing_record.pairing.pairing_id.as_str().to_string()),
+                RemoteAuditOutcome::Denied,
+                format!(
+                    "Pairing claim rejected: a {} code was presented by a {} device",
+                    pairing_record.device_role.wire_name(),
+                    claimant.wire_name()
+                ),
+                None,
+                None,
+            )?;
+            return Err(pairing_role_mismatch());
+        }
+
         let auth_token = generate_secret("auth");
         let device = Self::paired_device(
             conn,
@@ -1735,6 +1815,7 @@ impl RemoteTrustService {
             &RemoteDeviceRecord {
                 detail: device.clone(),
                 auth_secret_hash: hash_secret(&auth_token),
+                device_role: pairing_record.device_role,
             },
         )?;
         RemotePairingCodeRepository::mark_claimed(
@@ -1809,6 +1890,7 @@ impl RemoteTrustService {
             device_id: device.detail.device_id,
             display_name: device.detail.display_name,
             permission_level: device.detail.permission_level,
+            device_role: device.device_role,
             authenticated_at_ms: now,
         })
     }
@@ -1847,6 +1929,7 @@ impl RemoteTrustService {
             device_id: device.detail.device_id,
             display_name: device.detail.display_name,
             permission_level: device.detail.permission_level,
+            device_role: device.device_role,
             authenticated_at_ms: unix_timestamp_ms(),
         })
     }
@@ -2091,7 +2174,9 @@ impl RemoteTrustService {
         request_id: Option<RequestId>,
         correlation_id: Option<vibex_core::CorrelationId>,
     ) -> VibexResult<()> {
-        let allowed = permission_allows(auth.permission_level, action);
+        // A compute worker holds no action class at any permission level.
+        let allowed = auth.device_role.grants_business_actions()
+            && permission_allows(auth.permission_level, action);
         Self::insert_audit(
             conn,
             Some(auth.device_id.clone()),
@@ -2174,6 +2259,16 @@ impl RemoteTrustService {
             },
         )
     }
+}
+
+/// The error a pairing claim gets when the code was minted for another kind
+/// of device. It names no role so a probe learns nothing about the code.
+pub(crate) fn pairing_role_mismatch() -> VibexError {
+    VibexError::new(
+        ErrorCategory::Permission,
+        "remote_pairing_role_mismatch",
+        "this pairing code is for a different kind of device",
+    )
 }
 
 fn generate_secret(prefix: &str) -> String {
@@ -10574,6 +10669,149 @@ mod tests {
             audit_target_for_action(RemoteActionClass::MutateAgentAuthentication),
             RemoteAuditTargetKind::AgentAuthentication
         );
+    }
+
+    #[test]
+    fn compute_worker_codes_and_client_codes_bind_only_their_own_kind() {
+        let mut conn = vibex_db::DbConnection::open_in_memory().unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let claim = |code: &str, name: &str, key: &str| RemoteClaimPairingCodeRequest {
+            pairing_code: code.to_string(),
+            display_name: name.to_string(),
+            public_key: Some(key.to_string()),
+        };
+
+        // A worker code presented by a phone, desktop, or terminal is refused
+        // and stays claimable.
+        let worker_code =
+            RemoteTrustService::create_compute_worker_pairing_code(&conn, Some(60_000)).unwrap();
+        let stored = RemotePairingCodeRepository::get_by_hash(
+            &conn,
+            &hash_secret(&worker_code.pairing_code),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(stored.device_role, RemoteDeviceRole::ComputeWorker);
+        let refused = RemoteTrustService::claim_pairing_code(
+            &conn,
+            claim(&worker_code.pairing_code, "Pixel", "phone-key"),
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, "remote_pairing_role_mismatch");
+        assert_eq!(refused.category, ErrorCategory::Permission);
+        assert!(
+            RemotePairingCodeRepository::get_by_id(&conn, &worker_code.pairing.pairing_id)
+                .unwrap()
+                .unwrap()
+                .pairing
+                .claimed_at_ms
+                .is_none(),
+            "a refused claim must not consume the worker code"
+        );
+        assert!(
+            RemoteDeviceRepository::find_by_public_key(&conn, "phone-key")
+                .unwrap()
+                .is_none()
+        );
+
+        let worker = RemoteTrustService::claim_compute_worker_pairing_code(
+            &conn,
+            claim(&worker_code.pairing_code, "build-box", "worker-key"),
+        )
+        .unwrap();
+        let worker_row = RemoteDeviceRepository::get(&conn, &worker.device.device_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(worker_row.device_role, RemoteDeviceRole::ComputeWorker);
+
+        // A client code presented by a worker is refused the same way.
+        let client_code = RemoteTrustService::create_pairing_code(
+            &conn,
+            RemoteCreatePairingCodeRequest {
+                permission_level: RemoteDevicePermissionLevel::FullControl,
+                ttl_ms: Some(60_000),
+            },
+        )
+        .unwrap();
+        let refused = RemoteTrustService::claim_compute_worker_pairing_code(
+            &conn,
+            claim(&client_code.pairing_code, "build-box-2", "worker-key-2"),
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, "remote_pairing_role_mismatch");
+        let client = RemoteTrustService::claim_pairing_code(
+            &conn,
+            claim(&client_code.pairing_code, "Pixel", "phone-key"),
+        )
+        .expect("the refused worker claim left the client code claimable");
+        assert_eq!(
+            RemoteDeviceRepository::get(&conn, &client.device.device_id)
+                .unwrap()
+                .unwrap()
+                .device_role,
+            RemoteDeviceRole::Client
+        );
+
+        let rejected = RemoteAuditRepository::list(
+            &conn,
+            &RemoteAuditListRequest {
+                device_id: None,
+                limit: Some(50),
+            },
+        )
+        .unwrap()
+        .into_iter()
+        .filter(|audit| audit.action == RemoteAuditAction::PairingCodeRejected)
+        .count();
+        assert_eq!(rejected, 2, "both refused claims are audited");
+    }
+
+    #[test]
+    fn compute_worker_device_is_denied_every_action_class_at_full_control() {
+        let mut conn = vibex_db::DbConnection::open_in_memory().unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let code =
+            RemoteTrustService::create_compute_worker_pairing_code(&conn, Some(60_000)).unwrap();
+        let worker = RemoteTrustService::claim_compute_worker_pairing_code(
+            &conn,
+            RemoteClaimPairingCodeRequest {
+                pairing_code: code.pairing_code,
+                display_name: "build-box".to_string(),
+                public_key: Some("worker-key".to_string()),
+            },
+        )
+        .unwrap();
+        let mut auth = RemoteTrustService::authenticate(
+            &conn,
+            RemoteAuthProof {
+                device_id: worker.device.device_id.clone(),
+                auth_token: worker.auth_token.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(auth.device_role, RemoteDeviceRole::ComputeWorker);
+        // Even a level that would grant everything to a client grants nothing
+        // to a worker.
+        auth.permission_level = RemoteDevicePermissionLevel::FullControl;
+        for action in [
+            RemoteActionClass::ReadProject,
+            RemoteActionClass::ReadAgentSession,
+            RemoteActionClass::ResolvePermission,
+            RemoteActionClass::ResolveElicitation,
+            RemoteActionClass::MutateAgentSession,
+            RemoteActionClass::MutateAgentAuthentication,
+            RemoteActionClass::MutateFile,
+            RemoteActionClass::MutateGit,
+            RemoteActionClass::MutateTerminal,
+            RemoteActionClass::ReadProviderSettings,
+            RemoteActionClass::MutateProviderSettings,
+            RemoteActionClass::ReadDeviceManagement,
+            RemoteActionClass::MutateDeviceManagement,
+        ] {
+            let denied =
+                RemoteTrustService::authorize_action(&conn, &auth, action, None, None).unwrap_err();
+            assert_eq!(denied.code, "remote_permission_denied", "{action:?}");
+        }
     }
 
     #[test]

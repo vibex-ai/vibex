@@ -254,9 +254,18 @@ introducing a second connection:
   capabilities in `hello`: `android_vscreen.v1` (core phone virtual-screen RPCs),
   `android_vscreen.stream.v1` (live pushed frames), and `android_vscreen.ocr.v1`
   (optional on-device OCR merging `source: "ocr"` nodes into sparse trees).
+  A compute worker (`clientType = compute_worker`) advertises `compute_exec.v1`.
+  The gateway honours `compute_exec.*` capabilities only from a device whose
+  stored role is `compute_worker`, and drops them from any other hello. See
+  [Workspace Snapshot, Compute Worker, and Project Port](./workspace-snapshot-compute-port.md)
+  §B.8.
 - **Routing and liveness** (`crates/remote/src/gateway.rs`):
   - `RemoteGateway::call_device_rpc` dispatches to the authenticated device
-    connection (preferring Direct over Relay when both are connected), tracks the
+    connection that carries the capability the method's namespace needs. For
+    `device.exec.*` that is `compute_exec.v1`, and a call fails with
+    `remote_device_capability_unavailable` when no connection carries it. For
+    `device.phone.*` that is `android_vscreen.v1`, which is preferred but not
+    required. Among equal candidates the gateway picks Direct over Relay. It tracks the
     in-flight call in `pending_device_rpcs` with a bounded timeout, and surfaces
     `remote_device_rpc_timeout` / `remote_device_rpc_aborted` /
     `remote_device_rpc_encode_failed` on failure.

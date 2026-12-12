@@ -32,26 +32,29 @@ use tokio::task::JoinHandle;
 use url::Url;
 use vibex_core::{
     CorrelationId, DeviceId, ErrorCategory, EventId, REMOTE_CAPABILITY_ANDROID_VSCREEN_V1,
-    REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1, REMOTE_LOCAL_LAN_TLS_HOSTNAME,
-    REMOTE_PHONE_STREAM_ID_PREFIX, REMOTE_V2_MAX_BINARY_PAYLOAD_BYTES, RelayEncryptedFrame,
-    RelayRemoteHandshakeContext, RelaySessionId, RemoteActionClass, RemoteAttachmentAcceptedV2,
-    RemoteAttachmentKind, RemoteAuthContext, RemoteAuthProof, RemoteBinaryFrame,
-    RemoteBinaryFrameHeader, RemoteBinaryFrameKind, RemoteCancelPairingOfferRequest,
-    RemoteClaimPairingCodeRequest, RemoteClaimPairingCodeResponse, RemoteClaimPairingOfferRequest,
+    REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1, REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH,
+    REMOTE_LOCAL_LAN_TLS_HOSTNAME, REMOTE_PHONE_STREAM_ID_PREFIX,
+    REMOTE_V2_MAX_BINARY_PAYLOAD_BYTES, RelayEncryptedFrame, RelayRemoteHandshakeContext,
+    RelaySessionId, RemoteActionClass, RemoteAttachmentAcceptedV2, RemoteAttachmentKind,
+    RemoteAuthContext, RemoteAuthProof, RemoteBinaryFrame, RemoteBinaryFrameHeader,
+    RemoteBinaryFrameKind, RemoteCancelPairingOfferRequest, RemoteClaimPairingCodeRequest,
+    RemoteClaimPairingCodeResponse, RemoteClaimPairingOfferRequest,
     RemoteClaimPairingOfferResponse, RemoteCloseCode, RemoteCloseReason, RemoteControlMessageV2,
     RemoteCreatePairingOfferRequest, RemoteCreatePairingOfferResponse, RemoteDeviceEventV2,
     RemoteDeviceLanPairingResponse, RemoteDeviceListResponse, RemoteDevicePermissionLevel,
-    RemoteDeviceRequest, RemoteDeviceRpcRequestV2, RemoteDeviceRpcResponseV2, RemoteEventV2,
-    RemoteHello, RemoteJsonMessageV2, RemoteLanPairingDiscoverySummary, RemoteLanPairingRequest,
-    RemoteLanPairingRequestAccepted, RemoteLanPairingStatusRequest, RemoteLanPairingStatusResponse,
-    RemoteLanPairingWindowSnapshot, RemoteLiveEventEnvelope, RemoteMutationContract,
-    RemoteOperationKind, RemotePairingCandidate, RemotePairingOfferSummary, RemotePairingTransport,
-    RemotePhoneFrameAckV2, RemotePing, RemoteProtocolError, RemoteProtocolVersion,
-    RemoteProtocolVersionRange, RemoteResyncRequired, RemoteRetryClass, RemoteRpcRequestV2,
-    RemoteRpcResponseV2, RemoteRpcResultMetadata, RemoteServerInfoV2, RemoteSubscribeRequestV2,
-    RemoteSubscriptionAcceptedV2, RemoteTimeoutClass, RemoteWsTicketRequest,
-    RemoteWsTicketResponse, RemoteZeroConfigLanPairingHello, RequestId, TerminalId, VibexError,
-    VibexResult, VibexSessionId, WorkspaceId, remote_permissions_for_level, unix_timestamp_ms,
+    RemoteDeviceRequest, RemoteDeviceRole, RemoteDeviceRpcRequestV2, RemoteDeviceRpcResponseV2,
+    RemoteEventV2, RemoteHello, RemoteJsonMessageV2, RemoteLanPairingDiscoverySummary,
+    RemoteLanPairingRequest, RemoteLanPairingRequestAccepted, RemoteLanPairingStatusRequest,
+    RemoteLanPairingStatusResponse, RemoteLanPairingWindowSnapshot, RemoteLiveEventEnvelope,
+    RemoteMutationContract, RemoteOperationKind, RemotePairingCandidate, RemotePairingOfferSummary,
+    RemotePairingTransport, RemotePhoneFrameAckV2, RemotePing, RemoteProtocolError,
+    RemoteProtocolVersion, RemoteProtocolVersionRange, RemoteResyncRequired, RemoteRetryClass,
+    RemoteRpcRequestV2, RemoteRpcResponseV2, RemoteRpcResultMetadata, RemoteServerInfoV2,
+    RemoteSubscribeRequestV2, RemoteSubscriptionAcceptedV2, RemoteTimeoutClass,
+    RemoteWsTicketRequest, RemoteWsTicketResponse, RemoteZeroConfigLanPairingHello, RequestId,
+    TerminalId, VibexError, VibexResult, VibexSessionId, WorkspaceId,
+    remote_device_capabilities_for_role, remote_device_rpc_capability_requirement,
+    remote_permissions_for_device, remote_permissions_for_level, unix_timestamp_ms,
 };
 use vibex_db::RemotePairingOfferRepository;
 use vibex_terminal::TerminalManager;
@@ -1672,6 +1675,7 @@ impl RemoteGateway {
             device_id: device.detail.device_id,
             display_name: device.detail.display_name,
             permission_level: device.detail.permission_level,
+            device_role: device.device_role,
             authenticated_at_ms: unix_timestamp_ms(),
         };
         let ticket = WsTicketRecord {
@@ -1704,7 +1708,10 @@ impl RemoteGateway {
             session_key_confirmation: session_crypto.session_key_confirmation,
             capabilities: gateway_capabilities(),
             enabled_features: gateway_features(&state),
-            device_permissions: remote_permissions_for_level(auth.permission_level),
+            device_permissions: remote_permissions_for_device(
+                auth.permission_level,
+                auth.device_role,
+            ),
             server_kind: state.config.server_kind,
             server_display_name: gateway_server_display_name(&state, &connection),
             device_display_name: auth.display_name.clone(),
@@ -1748,7 +1755,10 @@ impl RemoteGateway {
                 state.registry.update_relay_device_capabilities(
                     &context.device_id,
                     &context.proof_challenge,
-                    hello.capabilities.clone(),
+                    remote_device_capabilities_for_role(
+                        ticket.auth.device_role,
+                        hello.capabilities.clone(),
+                    ),
                 );
                 Ok(vec![RemoteJsonMessageV2::Control(
                     RemoteControlMessageV2::ServerInfo(self.relay_server_info(context, &hello)?),
@@ -1768,10 +1778,11 @@ impl RemoteGateway {
                     };
                     let state = state.clone();
                     let proof = proof.clone();
+                    let device_role = ticket.auth.device_role;
                     let outbound = outbound.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        let response = run_rpc_isolated(state, proof, request).await;
+                        let response = run_rpc_isolated(state, proof, device_role, request).await;
                         let _ = outbound
                             .send(RelayRemoteOutbound::Json(RemoteJsonMessageV2::RpcResponse(
                                 response,
@@ -1781,7 +1792,13 @@ impl RemoteGateway {
                     Ok(Vec::new())
                 } else {
                     Ok(vec![RemoteJsonMessageV2::RpcResponse(
-                        run_rpc_isolated(state.clone(), proof.clone(), request).await,
+                        run_rpc_isolated(
+                            state.clone(),
+                            proof.clone(),
+                            ticket.auth.device_role,
+                            request,
+                        )
+                        .await,
                     )])
                 }
             }
@@ -1801,10 +1818,10 @@ impl RemoteGateway {
             RemoteJsonMessageV2::Control(RemoteControlMessageV2::Subscribe(request)) => {
                 self.relay_authenticated_proof(context, authenticated_proof)?;
                 Ok(vec![RemoteJsonMessageV2::Control(
-                    RemoteControlMessageV2::Subscribed(update_subscriptions(
+                    RemoteControlMessageV2::Subscribed(update_device_subscriptions(
                         subscriptions,
                         request,
-                        ticket.auth.permission_level,
+                        &ticket.auth,
                     )),
                 )])
             }
@@ -2184,6 +2201,7 @@ impl RemoteGateway {
             device_id: device.detail.device_id,
             display_name: device.detail.display_name,
             permission_level: device.detail.permission_level,
+            device_role: device.device_role,
             authenticated_at_ms: unix_timestamp_ms(),
         };
         Ok((
@@ -3322,17 +3340,29 @@ impl ConnectionRegistry {
                 is_relay: bool,
             }
 
+            // A device may hold several connections (Direct and Relay, or a
+            // reconnect overlapping its old socket), and not all of them need
+            // advertise the same capabilities. The method's namespace names the
+            // capability that can answer it; a connection carrying it wins,
+            // then Direct over Relay, then the most recently active.
+            let requirement = remote_device_rpc_capability_requirement(&request.method);
             let connections = self.connections.lock().map_err(|_| gateway_state_error())?;
             let mut best: Option<Candidate> = None;
+            let mut device_connected = false;
             for (conn_id, conn) in connections.iter() {
                 if &conn.device_id != device_id || conn.outbound.is_closed() {
                     continue;
                 }
-                let has_vscreen = conn
-                    .capabilities
-                    .iter()
-                    .any(|cap| cap == REMOTE_CAPABILITY_ANDROID_VSCREEN_V1);
-                let tier = match (conn.relay, has_vscreen) {
+                device_connected = true;
+                let has_capability = requirement.is_some_and(|requirement| {
+                    conn.capabilities
+                        .iter()
+                        .any(|cap| cap == requirement.capability)
+                });
+                if requirement.is_some_and(|requirement| requirement.required) && !has_capability {
+                    continue;
+                }
+                let tier = match (conn.relay, has_capability) {
                     (false, true) => 3,
                     (true, true) => 2,
                     (false, false) => 1,
@@ -3355,12 +3385,19 @@ impl ConnectionRegistry {
                     candidate.is_relay,
                 )
             })
-            .ok_or_else(|| {
-                VibexError::new(
+            .ok_or_else(|| match requirement {
+                Some(requirement) if device_connected => VibexError::capability(
+                    "remote_device_capability_unavailable",
+                    format!(
+                        "paired device '{}' does not offer {}",
+                        device_id, requirement.capability
+                    ),
+                ),
+                _ => VibexError::new(
                     ErrorCategory::Remote,
                     "remote_device_offline",
                     format!("paired device '{}' is not currently connected", device_id),
-                )
+                ),
             })?
         };
 
@@ -3548,6 +3585,10 @@ fn build_gateway_router(state: GatewayState) -> Router {
         .route("/api/v2/info", get(gateway_info))
         .route("/api/v2/pairing/claim", post(claim_pairing_offer))
         .route("/api/v2/pairing/code/claim", post(claim_pairing_code))
+        .route(
+            REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH,
+            post(claim_compute_worker_pairing_code),
+        )
         .route("/api/v2/ws-ticket", post(issue_ws_ticket))
         .route("/ws/v2", get(ws_v2))
         .with_state(state.clone())
@@ -3950,6 +3991,41 @@ async fn claim_pairing_code(
     }
 }
 
+/// Claim a compute-worker pairing code. The worker posts here instead of to
+/// `/api/v2/pairing/code/claim`, so which kind of device is claiming is decided
+/// by the entry point, not by a field in the body; the role the device gets is
+/// the one stored with the code. A client code presented here, or a worker
+/// code presented to the client endpoint, fails `remote_pairing_role_mismatch`
+/// and stays claimable.
+async fn claim_compute_worker_pairing_code(
+    State(state): State<GatewayState>,
+    peer: Option<axum::Extension<PeerKey>>,
+    Json(request): Json<RemoteClaimPairingCodeRequest>,
+) -> Response {
+    let peer = peer_from_extensions(peer);
+    let now_ms = unix_timestamp_ms();
+    if let PeerLimitDecision::Limited { retry_after_ms } =
+        state
+            .peer_limiter
+            .check_auth_attempt(&peer, &state.config.peer_limits, now_ms)
+    {
+        return rate_limited_response(retry_after_ms);
+    }
+    let connection = match open_migrated_database(&state.db_path) {
+        Ok(connection) => connection,
+        Err(error) => return protocol_error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
+    };
+    match RemoteTrustService::claim_compute_worker_pairing_code(&connection, request) {
+        Ok(response) => Json::<RemoteClaimPairingCodeResponse>(response).into_response(),
+        Err(error) => {
+            state
+                .peer_limiter
+                .record_auth_failure(&peer, &state.config.peer_limits, now_ms);
+            protocol_error_response(status_for_error(&error), error)
+        }
+    }
+}
+
 async fn issue_ws_ticket(
     State(state): State<GatewayState>,
     peer: Option<axum::Extension<PeerKey>>,
@@ -4182,7 +4258,9 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
         connection_id.clone(),
         ticket.auth.device_id.clone(),
         outbound_tx.clone(),
-        hello.capabilities.clone(),
+        // Compute capabilities count only from a device paired as a compute
+        // worker; anything else advertising them has them dropped here.
+        remote_device_capabilities_for_role(ticket.auth.device_role, hello.capabilities.clone()),
         state.config.max_connections,
         false,
     ) {
@@ -4215,7 +4293,10 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
         session_key_confirmation: session_crypto.session_key_confirmation,
         capabilities: gateway_capabilities(),
         enabled_features: gateway_features(&state),
-        device_permissions: remote_permissions_for_level(ticket.auth.permission_level),
+        device_permissions: remote_permissions_for_device(
+            ticket.auth.permission_level,
+            ticket.auth.device_role,
+        ),
         server_kind: state.config.server_kind,
         server_display_name,
         device_display_name: ticket.auth.display_name.clone(),
@@ -4378,6 +4459,15 @@ fn verify_hello_device_identity(
             ErrorCategory::Remote,
             "remote_device_identity_mismatch",
             "hello device identity does not match the paired device",
+        ));
+    }
+    // The stored role decides; the hello only has to agree with it. A compute
+    // worker must say it is one, and nothing else may claim to be one.
+    if !device.device_role.accepts_client_type(hello.client_type) {
+        return Err(VibexError::new(
+            ErrorCategory::Permission,
+            "remote_device_role_mismatch",
+            "hello client type does not match the role this device was paired with",
         ));
     }
     let device_public = decode_x25519_public_key(public_key, "remote_device_identity_key_invalid")?;
@@ -4620,10 +4710,11 @@ async fn handle_active_text(
             };
             let state = state.clone();
             let proof = ticket.proof.clone();
+            let device_role = ticket.auth.device_role;
             let outbound = outbound.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                let response = run_rpc_isolated(state, proof, request).await;
+                let response = run_rpc_isolated(state, proof, device_role, request).await;
                 let _ = send_json(&outbound, RemoteJsonMessageV2::RpcResponse(response)).await;
             });
             true
@@ -4708,8 +4799,7 @@ async fn handle_control(
         }
         RemoteControlMessageV2::Pong(_) => {}
         RemoteControlMessageV2::Subscribe(request) => {
-            let accepted =
-                update_subscriptions(subscriptions, request, ticket.auth.permission_level);
+            let accepted = update_device_subscriptions(subscriptions, request, &ticket.auth);
             let _ = send_json(
                 outbound,
                 RemoteJsonMessageV2::Control(RemoteControlMessageV2::Subscribed(accepted)),
@@ -4911,6 +5001,7 @@ fn authenticate_active_ticket(
         device_id: device.detail.device_id,
         display_name: device.detail.display_name,
         permission_level: device.detail.permission_level,
+        device_role: device.device_role,
         authenticated_at_ms: unix_timestamp_ms(),
     })
 }
@@ -4941,6 +5032,21 @@ impl GatewaySubscriptions {
                 .as_ref()
                 .is_none_or(|sessions| sessions.contains(session_id))
     }
+}
+
+/// Applies a subscription for an authenticated device. A device whose role
+/// holds no action class (a compute worker) is subscribed to nothing: every
+/// topic maps to a read it does not have.
+fn update_device_subscriptions(
+    subscriptions: &Arc<Mutex<GatewaySubscriptions>>,
+    mut request: RemoteSubscribeRequestV2,
+    auth: &RemoteAuthContext,
+) -> RemoteSubscriptionAcceptedV2 {
+    if !auth.device_role.grants_business_actions() {
+        request.topics.clear();
+        request.cursors.clear();
+    }
+    update_subscriptions(subscriptions, request, auth.permission_level)
 }
 
 fn update_subscriptions(
@@ -5741,6 +5847,7 @@ fn audit_terminal_binary_input(
 async fn run_rpc_isolated(
     state: GatewayState,
     proof: RemoteAuthProof,
+    device_role: RemoteDeviceRole,
     request: RemoteRpcRequestV2,
 ) -> RemoteRpcResponseV2 {
     let request_id = request.request_id.clone();
@@ -5749,7 +5856,7 @@ async fn run_rpc_isolated(
     if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
         let blocking_handle = handle.clone();
         match tokio::task::spawn_blocking(move || {
-            blocking_handle.block_on(process_rpc(&state, &proof, request))
+            blocking_handle.block_on(process_rpc(&state, &proof, device_role, request))
         })
         .await
         {
@@ -5765,17 +5872,33 @@ async fn run_rpc_isolated(
             ),
         }
     } else {
-        process_rpc(&state, &proof, request).await
+        process_rpc(&state, &proof, device_role, request).await
     }
 }
 
 async fn process_rpc(
     state: &GatewayState,
     proof: &RemoteAuthProof,
+    device_role: RemoteDeviceRole,
     request: RemoteRpcRequestV2,
 ) -> RemoteRpcResponseV2 {
     let request_id = request.request_id.clone();
     let correlation_id = request.correlation_id.clone();
+    // A compute worker is exec-only: it answers device RPCs and calls no
+    // runtime operation, whatever its permission level says. This check runs
+    // before dispatch so it holds for operations that never reach
+    // `RemoteTrustService::authorize_action`.
+    if !device_role.grants_business_actions() {
+        return rpc_error_response(
+            request_id,
+            correlation_id,
+            VibexError::new(
+                ErrorCategory::Permission,
+                "remote_permission_denied",
+                "this device's role does not allow runtime operations",
+            ),
+        );
+    }
     match process_rpc_inner(state, proof, request).await {
         Ok(response) => response,
         Err(error) => rpc_error_response(request_id, correlation_id, error),
@@ -7943,6 +8066,7 @@ mod tests {
                 device_id: auth.device_id.clone(),
                 display_name: "Integration Browser".to_string(),
                 permission_level: RemoteDevicePermissionLevel::ReadOnly,
+                device_role: RemoteDeviceRole::Client,
                 authenticated_at_ms: unix_timestamp_ms(),
             },
             expires_at_ms: unix_timestamp_ms() + 30_000,
@@ -7981,6 +8105,7 @@ mod tests {
                 device_id: auth.device_id,
                 display_name: "Integration Browser".to_string(),
                 permission_level: RemoteDevicePermissionLevel::FullControl,
+                device_role: RemoteDeviceRole::Client,
                 authenticated_at_ms: unix_timestamp_ms(),
             },
             expires_at_ms: unix_timestamp_ms() + 30_000,
@@ -8070,6 +8195,7 @@ mod tests {
                 device_id: auth.device_id.clone(),
                 display_name: "Integration Browser".to_string(),
                 permission_level: RemoteDevicePermissionLevel::ReadOnly,
+                device_role: RemoteDeviceRole::Client,
                 authenticated_at_ms: unix_timestamp_ms(),
             },
             expires_at_ms: unix_timestamp_ms() + 30_000,
@@ -8101,6 +8227,120 @@ mod tests {
             Ok(_) => panic!("non-contributory identity key must be rejected"),
             Err(error) => assert_eq!(error.code, "remote_device_identity_key_invalid"),
         }
+    }
+
+    #[test]
+    fn hello_client_type_must_agree_with_the_stored_device_role() {
+        let directory = tempfile::tempdir().unwrap();
+        let gateway = test_gateway(
+            &directory,
+            RemoteGatewayConfig::loopback_enabled("127.0.0.1:0"),
+        );
+        let database = directory.path().join("gateway.db");
+        // The zero key fails identity verification only after the role check,
+        // so the error says which check a hello reached.
+        let zero_public_key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; 32]);
+        let client = pair_test_device(
+            &database,
+            RemoteDevicePermissionLevel::FullControl,
+            Some(zero_public_key.clone()),
+        );
+        let connection = open_migrated_database(&database).unwrap();
+        let code =
+            RemoteTrustService::create_compute_worker_pairing_code(&connection, Some(60_000))
+                .unwrap();
+        let worker_key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([1u8; 32]);
+        let worker = RemoteTrustService::claim_compute_worker_pairing_code(
+            &connection,
+            RemoteClaimPairingCodeRequest {
+                pairing_code: code.pairing_code,
+                display_name: "build-box".to_string(),
+                public_key: Some(worker_key.clone()),
+            },
+        )
+        .unwrap();
+        let state = gateway_state_for_test(&gateway);
+        let attempt = |device_id: &DeviceId,
+                       key: &str,
+                       role: RemoteDeviceRole,
+                       client_type: vibex_core::RemoteClientType| {
+            let ticket = WsTicketRecord {
+                proof: RemoteAuthProof {
+                    device_id: device_id.clone(),
+                    auth_token: String::new(),
+                },
+                auth: RemoteAuthContext {
+                    device_id: device_id.clone(),
+                    display_name: "device".to_string(),
+                    permission_level: RemoteDevicePermissionLevel::FullControl,
+                    device_role: role,
+                    authenticated_at_ms: unix_timestamp_ms(),
+                },
+                expires_at_ms: unix_timestamp_ms() + 30_000,
+                proof_challenge: "proof-challenge".to_string(),
+                relay_authenticated: false,
+            };
+            let hello = RemoteHello {
+                client_id: "role-check".to_string(),
+                client_type,
+                app_version: "test".to_string(),
+                protocol_range: RemoteProtocolVersionRange::v2(),
+                device_id: device_id.clone(),
+                device_identity_public_key: key.to_string(),
+                client_ephemeral_public_key: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(PublicKey::from(&StaticSecret::random_from_rng(OsRng)).as_bytes()),
+                identity_proof: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; 32]),
+                relay_auth: None,
+                transport_endpoint: None,
+                permission_context_hash: None,
+                capabilities: Vec::new(),
+                enabled_features: Vec::new(),
+                last_session_epoch: None,
+                cursors: Vec::new(),
+            };
+            match verify_hello_device_identity(&state, &hello, &ticket) {
+                Ok(_) => "ok".to_string(),
+                Err(error) => error.code,
+            }
+        };
+
+        assert_eq!(
+            attempt(
+                &client.device_id,
+                &zero_public_key,
+                RemoteDeviceRole::Client,
+                vibex_core::RemoteClientType::ComputeWorker,
+            ),
+            "remote_device_role_mismatch"
+        );
+        assert_eq!(
+            attempt(
+                &client.device_id,
+                &zero_public_key,
+                RemoteDeviceRole::Client,
+                vibex_core::RemoteClientType::Native,
+            ),
+            "remote_device_identity_key_invalid"
+        );
+        // The ticket's role is not what decides: the stored row is.
+        assert_eq!(
+            attempt(
+                &worker.device.device_id,
+                &worker_key,
+                RemoteDeviceRole::Client,
+                vibex_core::RemoteClientType::Mobile,
+            ),
+            "remote_device_role_mismatch"
+        );
+        assert_ne!(
+            attempt(
+                &worker.device.device_id,
+                &worker_key,
+                RemoteDeviceRole::ComputeWorker,
+                vibex_core::RemoteClientType::ComputeWorker,
+            ),
+            "remote_device_role_mismatch"
+        );
     }
 
     /// A paired client has to be able to tell a desktop it can also sit in
@@ -10067,7 +10307,7 @@ mod tests {
                 .unwrap(),
             ),
         );
-        let response = run_rpc_isolated(state, admin, request).await;
+        let response = run_rpc_isolated(state, admin, RemoteDeviceRole::Client, request).await;
         assert!(
             response.error.is_none(),
             "unexpected RPC error: {:?}",
@@ -11063,6 +11303,129 @@ mod tests {
             "only the silent Relay session should be evicted while the active session remains (active_connections={})",
             gateway.status().active_connections
         );
+    }
+
+    #[tokio::test]
+    async fn connection_registry_routes_device_exec_only_to_a_compute_capable_connection() {
+        let registry = ConnectionRegistry::default();
+        let device = DeviceId::new();
+        let worker_conn = RequestId::new();
+        let plain_conn = RequestId::new();
+        let (worker_tx, mut worker_rx) = mpsc::channel(4);
+        let (plain_tx, mut plain_rx) = mpsc::channel(4);
+        let policy = RelayLivePreviewPolicy {
+            local_allowed: true,
+            server_allowed: true,
+        };
+
+        // The compute connection is older and on Relay; the plain one is newer
+        // and Direct. Without capability-aware selection the plain one wins.
+        registry
+            .register_with_outbound(
+                worker_conn.clone(),
+                device.clone(),
+                worker_tx,
+                vec![vibex_core::REMOTE_CAPABILITY_COMPUTE_EXEC_V1.to_string()],
+                8,
+                true,
+            )
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        registry
+            .register_with_outbound(
+                plain_conn.clone(),
+                device.clone(),
+                plain_tx,
+                vec!["rpc".to_string()],
+                8,
+                false,
+            )
+            .unwrap();
+
+        let request = RemoteDeviceRpcRequestV2::new(
+            vibex_core::REMOTE_DEVICE_RPC_EXEC_STATUS,
+            None,
+            5_000,
+            None,
+        );
+        let request_id = request.request_id.clone();
+        let reg_clone = registry.clone();
+        let device_clone = device.clone();
+        let rpc_task = tokio::spawn(async move {
+            reg_clone
+                .call_device_rpc(&device_clone, request, policy)
+                .await
+        });
+        let delivered = tokio::time::timeout(Duration::from_secs(1), worker_rx.recv())
+            .await
+            .expect("device.exec must route to the connection carrying compute_exec.v1")
+            .unwrap();
+        assert!(matches!(delivered, OutboundFrame::Text(_)));
+        assert!(plain_rx.try_recv().is_err());
+        registry.complete_device_rpc(
+            &device,
+            RemoteDeviceRpcResponseV2::success(request_id, Some(serde_json::json!({})), false),
+        );
+        assert!(rpc_task.await.unwrap().unwrap().response.ok);
+
+        // Methods outside the exec namespace keep the old preference: the
+        // newest Direct connection.
+        let request = RemoteDeviceRpcRequestV2::new("device.phone.status", None, 5_000, None);
+        let request_id = request.request_id.clone();
+        let reg_clone = registry.clone();
+        let device_clone = device.clone();
+        let rpc_task = tokio::spawn(async move {
+            reg_clone
+                .call_device_rpc(&device_clone, request, policy)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(1), plain_rx.recv())
+            .await
+            .expect("phone RPCs route to the newest Direct connection")
+            .unwrap();
+        registry.complete_device_rpc(
+            &device,
+            RemoteDeviceRpcResponseV2::success(request_id, None, false),
+        );
+        rpc_task.await.unwrap().unwrap();
+
+        // Without any compute connection the call fails at once instead of
+        // reaching a device that cannot answer it.
+        registry.unregister(&worker_conn);
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            registry.call_device_rpc(
+                &device,
+                RemoteDeviceRpcRequestV2::new(
+                    vibex_core::REMOTE_DEVICE_RPC_EXEC_STATUS,
+                    None,
+                    5_000,
+                    None,
+                ),
+                policy,
+            ),
+        )
+        .await
+        .expect("an unroutable exec RPC must not wait for its timeout")
+        .unwrap_err();
+        assert_eq!(error.code, "remote_device_capability_unavailable");
+        assert!(plain_rx.try_recv().is_err());
+
+        registry.unregister(&plain_conn);
+        let error = registry
+            .call_device_rpc(
+                &device,
+                RemoteDeviceRpcRequestV2::new(
+                    vibex_core::REMOTE_DEVICE_RPC_EXEC_STATUS,
+                    None,
+                    5_000,
+                    None,
+                ),
+                policy,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "remote_device_offline");
     }
 
     #[tokio::test]
