@@ -222,6 +222,90 @@ fn avatar_rgba_to_hsla(rgba: AvatarRgba) -> Hsla {
     })
 }
 
+fn linearize_srgb(channel: f32) -> f32 {
+    if channel <= 0.03928 {
+        channel / 12.92
+    } else {
+        ((channel + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn hsla_relative_luminance(color: Hsla) -> f32 {
+    let rgba = Rgba::from(color);
+    0.2126 * linearize_srgb(rgba.r)
+        + 0.7152 * linearize_srgb(rgba.g)
+        + 0.0722 * linearize_srgb(rgba.b)
+}
+
+/// Adapts a Bot mascot's primary body color so inline text matches the avatar's
+/// signature hue and tone while staying legible on light and dark surfaces.
+fn adapt_bot_color_for_surface(body: AvatarRgba, dark: bool) -> Hsla {
+    let base = avatar_rgba_to_hsla(AvatarRgba::rgb(body.r, body.g, body.b));
+    let lum = hsla_relative_luminance(base);
+
+    if dark {
+        // Dark surface (~#141417, Y≈0.01): require >= 4.5:1 contrast (Y >= 0.22).
+        const MIN_DARK_LUMINANCE: f32 = 0.22;
+        if lum >= MIN_DARK_LUMINANCE {
+            return base;
+        }
+        if base.s < 0.08 {
+            return gpui::hsla(base.h, base.s, 0.80, 1.0);
+        }
+        let mut lo = base.l;
+        let mut hi = 0.88_f32;
+        for _ in 0..12 {
+            let mid = (lo + hi) * 0.5;
+            if hsla_relative_luminance(gpui::hsla(base.h, base.s, mid, 1.0)) >= MIN_DARK_LUMINANCE {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        gpui::hsla(base.h, base.s, hi, 1.0)
+    } else {
+        // Light surface (~#F5F5F7, Y≈0.92): require >= 3.2:1 contrast (Y <= 0.253).
+        const MAX_LIGHT_LUMINANCE: f32 = 0.253;
+        if lum <= MAX_LIGHT_LUMINANCE {
+            return base;
+        }
+        let mut lo = 0.0_f32;
+        let mut hi = base.l;
+        for _ in 0..12 {
+            let mid = (lo + hi) * 0.5;
+            if hsla_relative_luminance(gpui::hsla(base.h, base.s, mid, 1.0)) <= MAX_LIGHT_LUMINANCE
+            {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        gpui::hsla(base.h, base.s, lo, 1.0)
+    }
+}
+
+/// Returns the foreground text color matching a Bot avatar's primary body color
+/// with light/dark readability adaptation.
+pub(super) fn bot_avatar_inline_text_color(avatar: &BotAvatar, dark: bool) -> Hsla {
+    let body = AvatarRenderPalette::from_bot_color(avatar.tile_color, dark).body_front;
+    adapt_bot_color_for_surface(body, dark)
+}
+
+/// Resolves the foreground color for an inline token, matching Bot references
+/// to the Bot avatar's primary body color when available.
+pub(super) fn resolved_inline_token_color(
+    kind: InlineTokenKind,
+    bot_avatar: Option<&BotAvatar>,
+    cx: &App,
+) -> Hsla {
+    if kind == InlineTokenKind::Bot
+        && let Some(avatar) = bot_avatar
+    {
+        return bot_avatar_inline_text_color(avatar, cx.theme().is_dark());
+    }
+    inline_token_color(kind, cx)
+}
+
 /// Returns `(badge_bg, badge_border, primary_accent)` for a Bot's visual palette.
 pub(super) fn bot_avatar_accent_colors(avatar: &BotAvatar, cx: &App) -> (Hsla, Hsla, Hsla) {
     let palette = AvatarRenderPalette::from_bot_color(avatar.tile_color, cx.theme().is_dark());
@@ -425,7 +509,7 @@ pub(super) fn render_styled_composer_token(
     let bot_avatar = (kind == InlineTokenKind::Bot)
         .then(|| resolve_composer_bot_avatar(token.id(), token.label(), bots))
         .flatten();
-    let color = inline_token_color(kind, cx);
+    let color = resolved_inline_token_color(kind, bot_avatar, cx);
     let theme = cx.theme();
     let selected = if super::composer_token_is_collaborator(token) {
         active
@@ -645,7 +729,7 @@ impl MarkdownPlugin for InlineTokenMarkdownPlugin {
             ParsedInlineToken::Attachment { kind, label, .. } => (*kind, label.clone(), None, None),
         };
 
-        let color = inline_token_color(kind, cx);
+        let color = resolved_inline_token_color(kind, bot_avatar, cx);
         let font_size = f32::from(context.font_size()).max(11.0);
         let line_height = f32::from(context.line_height()).max(font_size * 1.25);
         let pill_height = (font_size * 1.38).min(line_height);
@@ -830,5 +914,62 @@ mod tests {
             bot_avatar_fingerprint(&base, true),
             bot_avatar_fingerprint(&emoji, true)
         );
+    }
+
+    #[test]
+    fn bot_avatar_inline_text_color_matches_body_and_stays_legible() {
+        for color in BotAvatarColor::ALL {
+            let avatar = BotAvatar {
+                tile_color: color,
+                ..BotAvatar::default()
+            };
+            let light = bot_avatar_inline_text_color(&avatar, false);
+            let dark = bot_avatar_inline_text_color(&avatar, true);
+            assert!(
+                hsla_relative_luminance(light) <= 0.255,
+                "light text color for {color:?} should stay legible on light surfaces: {light:?}"
+            );
+            assert!(
+                hsla_relative_luminance(dark) >= 0.22,
+                "dark text color for {color:?} should stay legible on dark surfaces: {dark:?}"
+            );
+        }
+
+        let monochrome = BotAvatar {
+            tile_color: BotAvatarColor::Monochrome,
+            ..BotAvatar::default()
+        };
+        let mono_light = bot_avatar_inline_text_color(&monochrome, false);
+        let mono_dark = bot_avatar_inline_text_color(&monochrome, true);
+        assert!(mono_light.l < 0.15);
+        assert!(mono_dark.l > 0.90);
+
+        let amber = BotAvatar {
+            tile_color: BotAvatarColor::Amber,
+            ..BotAvatar::default()
+        };
+        let amber_base = avatar_rgba_to_hsla(
+            AvatarRenderPalette::from_bot_color(BotAvatarColor::Amber, true).body_front,
+        );
+        let amber_light = bot_avatar_inline_text_color(&amber, false);
+        let amber_dark = bot_avatar_inline_text_color(&amber, true);
+        assert!((amber_light.h - amber_base.h).abs() < 1e-3);
+        assert_eq!(amber_dark, amber_base);
+
+        for custom in [
+            BotAvatarColor::Custom { r: 0, g: 0, b: 0 },
+            BotAvatarColor::Custom {
+                r: 255,
+                g: 255,
+                b: 255,
+            },
+        ] {
+            let avatar = BotAvatar {
+                tile_color: custom,
+                ..BotAvatar::default()
+            };
+            assert!(hsla_relative_luminance(bot_avatar_inline_text_color(&avatar, false)) <= 0.255);
+            assert!(hsla_relative_luminance(bot_avatar_inline_text_color(&avatar, true)) >= 0.22);
+        }
     }
 }
