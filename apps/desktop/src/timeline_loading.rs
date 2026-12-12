@@ -69,6 +69,7 @@ pub(super) struct TimelineLoadUpdates {
     revision: u64,
     invalidated: bool,
     items: BTreeMap<i64, TimelineItem>,
+    settled_epoch_at_load_start: u64,
 }
 
 impl TimelineLoadUpdates {
@@ -174,6 +175,7 @@ impl VibexWorkbench {
             revision: self.timeline.revision,
             invalidated: false,
             items: BTreeMap::new(),
+            settled_epoch_at_load_start: self.current_optimistic_settle_epoch(),
         }));
         self.timeline_load_updates = Rc::downgrade(&updates);
         updates
@@ -292,7 +294,7 @@ impl VibexWorkbench {
         } else {
             None
         };
-        self.reconcile_optimistic_user_message();
+        self.reconcile_optimistic_user_message_after_load(updates.settled_epoch_at_load_start);
         TimelineInstall::Installed
     }
 
@@ -505,6 +507,7 @@ mod tests {
             revision: 1,
             invalidated: false,
             items: BTreeMap::new(),
+            settled_epoch_at_load_start: 0,
         };
         updates.record(
             &[answer.clone(), appended.clone()]
@@ -532,6 +535,7 @@ mod tests {
             revision: 1,
             invalidated: false,
             items: BTreeMap::new(),
+            settled_epoch_at_load_start: 0,
         }));
         let weak = Rc::downgrade(&updates);
         updates.borrow_mut().record(&[], 2);

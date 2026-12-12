@@ -14700,6 +14700,15 @@ pub struct VibexWorkbench {
     /// here until the reader retries or discards it — and the next send in the
     /// same session appends beside it instead of replacing it.
     optimistic_user_messages: BTreeMap<String, Vec<OptimisticUserMessage>>,
+    /// Monotonic counter incremented whenever an optimistic user message's
+    /// underlying submission settles on the authority.
+    optimistic_settle_epoch: u64,
+    /// Per-row settle epoch keyed by synthetic `OptimisticUserMessage::item_id`.
+    /// Rows with an entry here already settled on the authority and are only
+    /// waiting for the view to catch up — they must retire if the view has
+    /// paginated past `after_sequence` or once an authoritative load that
+    /// started at or after their settle epoch installs.
+    settled_optimistic_item_epochs: BTreeMap<TimelineItemId, u64>,
     /// Idempotency keys of optimistic rows hydrated from authority-level
     /// pending submissions initiated by another client (e.g. mobile/TUI/IM),
     /// keyed by idempotency key to session id so terminal settlement cleans up
@@ -16684,6 +16693,8 @@ impl VibexWorkbench {
             in_flight_native_steer_message_ids: BTreeMap::new(),
             in_flight_interrupt_sessions: BTreeSet::new(),
             optimistic_user_messages: BTreeMap::new(),
+            optimistic_settle_epoch: 0,
+            settled_optimistic_item_epochs: BTreeMap::new(),
             remote_pending_submission_keys: BTreeMap::new(),
             parked_optimistic_submissions: BTreeMap::new(),
             startup_loading: true,
@@ -18718,12 +18729,17 @@ impl VibexWorkbench {
         session_id: &VibexSessionId,
         message_idempotency_key: &str,
     ) {
+        let mut removed_item_ids = Vec::new();
         let Some(parked) = self.parked_optimistic_submissions.get_mut(authority) else {
             return;
         };
         if let Some(rows) = parked.optimistic_user_messages.get_mut(session_id.as_str()) {
             rows.retain(|row| {
-                row.message_idempotency_key.as_deref() != Some(message_idempotency_key)
+                let keep = row.message_idempotency_key.as_deref() != Some(message_idempotency_key);
+                if !keep {
+                    removed_item_ids.push(row.item_id.clone());
+                }
+                keep
             });
             if rows.is_empty() {
                 parked.optimistic_user_messages.remove(session_id.as_str());
@@ -18746,13 +18762,20 @@ impl VibexWorkbench {
         if parked.is_empty() {
             self.parked_optimistic_submissions.remove(authority);
         }
+        for item_id in removed_item_ids {
+            self.settled_optimistic_item_epochs.remove(&item_id);
+        }
     }
 
     fn discard_parked_optimistic_session(&mut self, authority: &str, session_id: &VibexSessionId) {
         let Some(parked) = self.parked_optimistic_submissions.get_mut(authority) else {
             return;
         };
-        parked.optimistic_user_messages.remove(session_id.as_str());
+        let removed_item_ids = parked
+            .optimistic_user_messages
+            .remove(session_id.as_str())
+            .map(|rows| rows.into_iter().map(|row| row.item_id).collect::<Vec<_>>())
+            .unwrap_or_default();
         parked
             .remote_pending_submission_keys
             .retain(|_, sid| sid != session_id);
@@ -18767,6 +18790,9 @@ impl VibexWorkbench {
             .remove(session_id.as_str());
         if parked.is_empty() {
             self.parked_optimistic_submissions.remove(authority);
+        }
+        for item_id in removed_item_ids {
+            self.settled_optimistic_item_epochs.remove(&item_id);
         }
     }
 
@@ -26669,7 +26695,13 @@ impl VibexWorkbench {
         }
         if let Some(authority) = removed_authority {
             self.parked_composer_queues.remove(&authority);
-            self.parked_optimistic_submissions.remove(&authority);
+            if let Some(parked) = self.parked_optimistic_submissions.remove(&authority) {
+                for rows in parked.optimistic_user_messages.values() {
+                    for row in rows {
+                        self.settled_optimistic_item_epochs.remove(&row.item_id);
+                    }
+                }
+            }
         }
         self.settings_view.update(cx, |settings, cx| {
             settings.reload_connections_profiles();
@@ -29138,6 +29170,16 @@ impl VibexWorkbench {
             .as_ref()
             .map(|workflow| workflow.agent.clone());
         let local_authority = self.local_authority();
+        let reconciles_remote_pending_submissions = local_authority.is_some();
+        let known_remote_pending_keys: Vec<(String, VibexSessionId)> =
+            if reconciles_remote_pending_submissions {
+                self.remote_pending_submission_keys
+                    .iter()
+                    .map(|(key, session_id)| (key.clone(), session_id.clone()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
         self.agent_error = None;
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let sessions = if let Some(shared_agent) = shared_agent {
@@ -29212,6 +29254,21 @@ impl VibexWorkbench {
                                 // this load must not undo.
                                 this.optimistic_session_deletion_reconciliation_pending = false;
                                 this.optimistically_removed_session_ids.clear();
+                            }
+                            if reconciles_remote_pending_submissions {
+                                let active_keys: BTreeSet<&str> = pending_submissions
+                                    .iter()
+                                    .map(|pending| pending.message_idempotency_key.as_str())
+                                    .collect();
+                                for (key, session_id) in known_remote_pending_keys {
+                                    if !active_keys.contains(key.as_str()) {
+                                        this.settle_remote_pending_message_submission(
+                                            &session_id,
+                                            &key,
+                                            MessageSubmissionStatus::Completed,
+                                        );
+                                    }
+                                }
                             }
                             for pending in pending_submissions {
                                 this.apply_remote_pending_message_submission(pending);
@@ -38531,8 +38588,15 @@ impl VibexWorkbench {
         // A second projection for the same submission is the same message, not
         // a new one: the send paths re-install when a queue entry is dispatched
         // after its install site already ran.
+        let settled_epochs = &mut self.settled_optimistic_item_epochs;
         if let Some(key) = message.message_idempotency_key.as_deref() {
-            rows.retain(|row| row.message_idempotency_key.as_deref() != Some(key));
+            rows.retain(|row| {
+                let remove = row.message_idempotency_key.as_deref() == Some(key);
+                if remove {
+                    settled_epochs.remove(&row.item_id);
+                }
+                !remove
+            });
         }
         rows.push(message);
         if self.selected_session_id.as_ref() == Some(&session_id) {
@@ -38558,7 +38622,14 @@ impl VibexWorkbench {
             return false;
         };
         let before = rows.len();
-        rows.retain(|row| row.message_idempotency_key.as_deref() != Some(message_idempotency_key));
+        let settled_epochs = &mut self.settled_optimistic_item_epochs;
+        rows.retain(|row| {
+            let remove = row.message_idempotency_key.as_deref() == Some(message_idempotency_key);
+            if remove {
+                settled_epochs.remove(&row.item_id);
+            }
+            !remove
+        });
         let removed = rows.len() != before;
         if rows.is_empty() {
             self.optimistic_user_messages.remove(session_id.as_str());
@@ -38580,6 +38651,7 @@ impl VibexWorkbench {
         session_id: &VibexSessionId,
         item_id: &TimelineItemId,
     ) -> bool {
+        self.settled_optimistic_item_epochs.remove(item_id);
         let Some(rows) = self.optimistic_user_messages.get_mut(session_id.as_str()) else {
             return false;
         };
@@ -38599,12 +38671,11 @@ impl VibexWorkbench {
     /// Drops every unsent row of a session, for the paths that remove the
     /// session itself rather than one message.
     fn discard_optimistic_user_messages(&mut self, session_id: &VibexSessionId) -> bool {
-        if self
-            .optimistic_user_messages
-            .remove(session_id.as_str())
-            .is_none()
-        {
+        let Some(removed_rows) = self.optimistic_user_messages.remove(session_id.as_str()) else {
             return false;
+        };
+        for row in removed_rows {
+            self.settled_optimistic_item_epochs.remove(&row.item_id);
         }
         if self.selected_session_id.as_ref() == Some(session_id) {
             self.invalidate_timeline_render_caches();
@@ -38613,7 +38684,106 @@ impl VibexWorkbench {
         true
     }
 
+    pub(super) fn current_optimistic_settle_epoch(&self) -> u64 {
+        self.optimistic_settle_epoch
+    }
+
+    fn next_optimistic_settle_epoch(&mut self) -> u64 {
+        self.optimistic_settle_epoch = self.optimistic_settle_epoch.wrapping_add(1).max(1);
+        self.optimistic_settle_epoch
+    }
+
+    /// Marks a durable optimistic user message as settled on the authority
+    /// (completed or delivered to the provider).
+    ///
+    /// If the session's loaded timeline already confirms the row or has
+    /// paginated past its send sequence, the optimistic row is discarded
+    /// immediately. Otherwise it stays visible until an authoritative timeline
+    /// load started after this settlement installs (or confirms it earlier),
+    /// preventing both premature flicker and permanent ghost rows.
+    fn mark_optimistic_user_message_settled(
+        &mut self,
+        session_id: &VibexSessionId,
+        message_idempotency_key: &str,
+    ) -> bool {
+        let Some(rows) = self.optimistic_user_messages.get(session_id.as_str()) else {
+            return false;
+        };
+        let matching_indices: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                (row.message_idempotency_key.as_deref() == Some(message_idempotency_key))
+                    .then_some(index)
+            })
+            .collect();
+        if matching_indices.is_empty() {
+            return false;
+        }
+        let matching_item_ids: Vec<TimelineItemId> = matching_indices
+            .iter()
+            .map(|&index| rows[index].item_id.clone())
+            .collect();
+        let can_discard_now = matching_indices.iter().all(|&index| {
+            let row = &rows[index];
+            self.session_view_has_paginated_past(session_id, row.after_sequence)
+                || self
+                    .session_view_timeline(session_id)
+                    .is_some_and(|timeline| !confirmed_optimistic_rows(&[row], timeline).is_empty())
+        });
+        let epoch = self.next_optimistic_settle_epoch();
+        for item_id in matching_item_ids {
+            self.settled_optimistic_item_epochs.insert(item_id, epoch);
+        }
+        if can_discard_now {
+            return self.discard_optimistic_user_message(session_id, message_idempotency_key);
+        }
+        false
+    }
+
+    /// Marks a synthetic-id optimistic row (such as a natively steered
+    /// message) as accepted by the authority.
+    fn mark_optimistic_user_message_settled_by_item_id(
+        &mut self,
+        session_id: &VibexSessionId,
+        item_id: &TimelineItemId,
+    ) -> bool {
+        let can_discard_now = {
+            let Some(rows) = self.optimistic_user_messages.get(session_id.as_str()) else {
+                return false;
+            };
+            let Some(row) = rows.iter().find(|row| &row.item_id == item_id) else {
+                return false;
+            };
+            self.session_view_has_paginated_past(session_id, row.after_sequence)
+                || self
+                    .session_view_timeline(session_id)
+                    .is_some_and(|timeline| !confirmed_optimistic_rows(&[row], timeline).is_empty())
+        };
+        let epoch = self.next_optimistic_settle_epoch();
+        self.settled_optimistic_item_epochs
+            .insert(item_id.clone(), epoch);
+        if can_discard_now {
+            return self.discard_optimistic_user_message_by_item_id(session_id, item_id);
+        }
+        false
+    }
+
     fn reconcile_optimistic_user_message(&mut self) -> bool {
+        self.reconcile_optimistic_user_message_with_load_epoch(None)
+    }
+
+    pub(super) fn reconcile_optimistic_user_message_after_load(
+        &mut self,
+        settled_epoch_at_load_start: u64,
+    ) -> bool {
+        self.reconcile_optimistic_user_message_with_load_epoch(Some(settled_epoch_at_load_start))
+    }
+
+    fn reconcile_optimistic_user_message_with_load_epoch(
+        &mut self,
+        load_settled_epoch: Option<u64>,
+    ) -> bool {
         let Some(session_id) = self
             .timeline
             .session_id
@@ -38627,16 +38797,34 @@ impl VibexWorkbench {
             return false;
         };
         // Rows retire one at a time, each against the authoritative row it
-        // actually produced. Dropping the whole slot on one match took the
-        // older, still-unsent message with it — the same loss the single-slot
-        // store caused on install.
+        // actually produced — or once settled and overtaken by pagination or an
+        // authoritative reload started after settlement. Dropping the whole
+        // slot on one match took the older, still-unsent message with it — the
+        // same loss the single-slot store caused on install.
         let before = rows.len();
         let confirmed = confirmed_optimistic_rows(&rows.iter().collect::<Vec<_>>(), &self.timeline);
+        let first_window_sequence = self
+            .timeline_has_older
+            .then(|| self.timeline.items.first().map(|item| item.sequence))
+            .flatten();
+        let settled_epochs = &mut self.settled_optimistic_item_epochs;
         let mut index = 0;
-        rows.retain(|_| {
-            let keep = !confirmed.contains(&index);
+        rows.retain(|row| {
+            let row_settled_epoch = settled_epochs.get(&row.item_id).copied();
+            let paginated_past_settled = row_settled_epoch.is_some()
+                && first_window_sequence
+                    .is_some_and(|first_sequence| first_sequence > row.after_sequence);
+            let superseded_by_post_settle_load = load_settled_epoch.is_some_and(|load_epoch| {
+                row_settled_epoch.is_some_and(|row_epoch| row_epoch <= load_epoch)
+            });
+            let retire = confirmed.contains(&index)
+                || paginated_past_settled
+                || superseded_by_post_settle_load;
+            if retire {
+                settled_epochs.remove(&row.item_id);
+            }
             index += 1;
-            keep
+            !retire
         });
         let reconciled = rows.len() != before;
         if !rows.is_empty() {
@@ -38767,9 +38955,12 @@ impl VibexWorkbench {
             attachments: pending.attachments,
             mentions: pending.mentions,
         };
-        if self
-            .session_view_timeline(&session_id)
-            .is_some_and(|timeline| !confirmed_optimistic_rows(&[&candidate], timeline).is_empty())
+        if self.session_view_has_paginated_past(&session_id, pending.after_sequence)
+            || self
+                .session_view_timeline(&session_id)
+                .is_some_and(|timeline| {
+                    !confirmed_optimistic_rows(&[&candidate], timeline).is_empty()
+                })
         {
             return false;
         }
@@ -38829,6 +39020,10 @@ impl VibexWorkbench {
             .remove(message_idempotency_key)
             .is_none()
         {
+            if status == vibex_core::MessageSubmissionStatus::Completed {
+                return self
+                    .mark_optimistic_user_message_settled(session_id, message_idempotency_key);
+            }
             return false;
         }
         let mut changed = self.discard_optimistic_user_message(session_id, message_idempotency_key);
@@ -45860,6 +46055,11 @@ impl VibexWorkbench {
                                 &submitted_session_id,
                                 &submit_key,
                             );
+                        } else {
+                            this.mark_optimistic_user_message_settled(
+                                &submitted_session_id,
+                                &submit_key,
+                            );
                         }
                         if no_newer_turn_dispatched {
                             if let Ok((_, Some(session), _)) = &outcome {
@@ -45918,6 +46118,11 @@ impl VibexWorkbench {
                     // until the authoritative `UserMessage` reconciles it.
                     if this.session_view_has_paginated_past(&submitted_session_id, after_sequence) {
                         this.discard_optimistic_user_message(&submitted_session_id, &submit_key);
+                    } else {
+                        this.mark_optimistic_user_message_settled(
+                            &submitted_session_id,
+                            &submit_key,
+                        );
                     }
                 }
                 // A remote submission that never landed cannot produce the
@@ -46241,6 +46446,7 @@ impl VibexWorkbench {
                         .retain(|locator| locator.message_idempotency_key != submit_key);
                     this.composer_submission_states
                         .retain(|state| state.message_idempotency_key != submit_key);
+                    this.mark_optimistic_user_message_settled(&submitted_session_id, &submit_key);
                 }
                 // A submission that never landed, or a command that runs no
                 // conversational turn of its own, cannot produce the completion
@@ -47512,6 +47718,14 @@ impl VibexWorkbench {
                     .any(|locator| locator.session_id == state.session_id)
             {
                 unadmitted_session_ids.insert(state.session_id.as_str().to_string());
+            }
+            if state.status == MessageSubmissionStatus::Completed
+                || composer_submission_failure_reached_provider(state)
+            {
+                self.mark_optimistic_user_message_settled(
+                    &state.session_id,
+                    &state.message_idempotency_key,
+                );
             }
             if state.status == MessageSubmissionStatus::Completed {
                 completed_session_ids.insert(state.session_id.as_str().to_string());
@@ -51849,6 +52063,10 @@ impl VibexWorkbench {
                     Ok(Ok(result)) if result.outcome == SteerMessageOutcome::Injected
                 );
                 if injected {
+                    this.mark_optimistic_user_message_settled_by_item_id(
+                        &session_id,
+                        &optimistic_item_id,
+                    );
                     this.native_steering_supported_session_ids
                         .insert(session_id.as_str().to_string());
                     this.native_steering_unsupported_session_ids
@@ -55151,7 +55369,18 @@ impl VibexWorkbench {
                         return;
                     }
                     match outcome {
-                        Ok(Ok((session_id, initial_message_sent, _, refreshed_session))) => {
+                        Ok(Ok((
+                            session_id,
+                            initial_message_sent,
+                            initial_message_error,
+                            refreshed_session,
+                        ))) => {
+                            if initial_message_sent
+                                && initial_message_error.is_none()
+                                && let Some(key) = initial_optimistic_submit_key.as_deref()
+                            {
+                                this.mark_optimistic_user_message_settled(&session_id, key);
+                            }
                             let no_newer_turn_dispatched =
                                 this.session_turn_generation(&session_id) == 0;
                             if has_initial_message
@@ -55192,6 +55421,12 @@ impl VibexWorkbench {
                         initial_message_error,
                         refreshed_session,
                     ))) => {
+                        if initial_message_sent
+                            && initial_message_error.is_none()
+                            && let Some(key) = initial_optimistic_submit_key.as_deref()
+                        {
+                            this.mark_optimistic_user_message_settled(&session_id, key);
+                        }
                         if !turn_is_current {
                             this.reconcile_sidebar_state();
                             this.publish_sidebar_invalidation();
@@ -168146,6 +168381,254 @@ mod route_picker_tests {
             load_remote.contains("this.rebuild_timeline_sizes();"),
             "load_agent_session_timeline_remote must rebuild timeline sizes after install_prepared_timeline"
         );
+    }
+
+    #[gpui::test]
+    fn settled_optimistic_user_messages_retire_on_paginated_and_post_settlement_loads(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            gpui_tokio::init(cx);
+            hint_layer::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let workbench = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let ui_state = DesktopUiStateV1::default();
+            let view =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+        let tokio_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        let session_id = VibexSessionId::parse("session_paginated_settled_optimistic").unwrap();
+        let make_user_item = |sequence: i64, text: &str| vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::new(),
+            session_id: session_id.clone(),
+            sequence,
+            timestamp_ms: sequence * 100,
+            source: vibex_core::TimelineSource::User,
+            kind: vibex_core::TimelineItemKind::UserMessage,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload: vibex_core::TimelinePayload::UserMessage(UserMessagePayload {
+                text: text.into(),
+                ..Default::default()
+            }),
+        };
+        let make_assistant_item = |sequence: i64, text: &str| vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::new(),
+            session_id: session_id.clone(),
+            sequence,
+            timestamp_ms: sequence * 100,
+            source: vibex_core::TimelineSource::Agent,
+            kind: vibex_core::TimelineItemKind::AgentMessage,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload: vibex_core::TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                text: text.into(),
+                is_final: true,
+            }),
+        };
+
+        workbench.update(cx, |this, _cx| {
+            this.selected_session_id = Some(session_id.clone());
+            this.view_session_id = Some(session_id.clone());
+            this.timeline.session_id = Some(session_id.clone());
+            this.timeline.items = vec![make_user_item(10, "较早的对话")];
+            this.timeline.revision = 1;
+
+            // 1. A locally installed queued message (not in `remote_pending_submission_keys`)
+            //    settles via `MessageSubmissionLiveEvent::Settled(Completed)` while the loaded
+            //    window is still at sequence 10.
+            let settled_item_id = TimelineItemId::new();
+            this.install_optimistic_user_message(OptimisticUserMessage {
+                session_id: session_id.clone(),
+                message_idempotency_key: Some("gpui:queued:mobile-1".into()),
+                item_id: settled_item_id.clone(),
+                after_sequence: 10,
+                submitted_at_ms: 1100,
+                text: "移动端发送的队列消息".into(),
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+            });
+            // Also keep an unsettled (e.g. refused) optimistic row to verify it is not dropped.
+            let unsettled_item_id = TimelineItemId::new();
+            this.install_optimistic_user_message(OptimisticUserMessage {
+                session_id: session_id.clone(),
+                message_idempotency_key: Some("gpui:failed:refused-1".into()),
+                item_id: unsettled_item_id.clone(),
+                after_sequence: 10,
+                submitted_at_ms: 1150,
+                text: "发送失败保留的消息".into(),
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+            });
+
+            // Completed settlement marks the local optimistic row settled without flickering it
+            // away before the newer timeline window lands.
+            assert!(!this.settle_remote_pending_message_submission(
+                &session_id,
+                "gpui:queued:mobile-1",
+                MessageSubmissionStatus::Completed,
+            ));
+            assert!(
+                this.settled_optimistic_item_epochs
+                    .contains_key(&settled_item_id)
+            );
+            assert_eq!(
+                this.optimistic_user_messages
+                    .get(session_id.as_str())
+                    .map(Vec::len),
+                Some(2)
+            );
+
+            // When the desktop later reloads only the newest paginated window (seqs 200..201),
+            // the settled mobile row must retire instead of stacking as a ghost turn at the
+            // bottom, while the unsettled/refused row stays visible.
+            let paginated_updates = this.begin_timeline_load();
+            let paginated_prepared = tokio_rt
+                .block_on(timeline_loading::PreparedTimeline::prepare_with_older(
+                    session_id.clone(),
+                    vec![
+                        make_user_item(200, "最新一轮提问"),
+                        make_assistant_item(201, "最新一轮回复"),
+                    ],
+                    true,
+                    false,
+                    None,
+                    None,
+                    Some(AgentSessionState::Idle),
+                    false,
+                    ReasoningDisplayMode::LatestAtBottom,
+                ))
+                .expect("prepare paginated timeline");
+            assert!(matches!(
+                this.install_prepared_timeline(
+                    paginated_prepared,
+                    &mut paginated_updates.borrow_mut()
+                ),
+                timeline_loading::TimelineInstall::Installed
+            ));
+            this.rebuild_timeline_sizes();
+
+            let remaining = this
+                .optimistic_user_messages
+                .get(session_id.as_str())
+                .expect("unsettled refused row should remain");
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(remaining[0].item_id, unsettled_item_id);
+            assert!(
+                !this
+                    .settled_optimistic_item_epochs
+                    .contains_key(&settled_item_id)
+            );
+
+            // Remote pending projections older than the paginated window must also be skipped.
+            assert!(!this.apply_remote_pending_message_submission(
+                vibex_core::PendingMessageSubmission {
+                    submission_id: vibex_core::MessageSubmissionId::new(),
+                    session_id: session_id.clone(),
+                    message_idempotency_key: "remote:stale:older".into(),
+                    after_sequence: 50,
+                    submitted_at_ms: 5000,
+                    text: "早已被分页越过的远端待发送消息".into(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
+                }
+            ));
+
+            // 2. Epoch fencing: a stale unpaginated read started BEFORE settlement must not drop
+            //    a row that settled while the read was in flight, whereas a read started AFTER
+            //    settlement must retire it cleanly.
+            this.discard_optimistic_user_message(&session_id, "gpui:failed:refused-1");
+            let in_flight_item_id = TimelineItemId::new();
+            this.install_optimistic_user_message(OptimisticUserMessage {
+                session_id: session_id.clone(),
+                message_idempotency_key: Some("gpui:in-flight:2".into()),
+                item_id: in_flight_item_id.clone(),
+                after_sequence: 201,
+                submitted_at_ms: 20_200,
+                text: "刚发出去的消息".into(),
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+            });
+
+            let stale_updates = this.begin_timeline_load();
+            assert!(!this.mark_optimistic_user_message_settled(&session_id, "gpui:in-flight:2"));
+            let stale_prepared = tokio_rt
+                .block_on(timeline_loading::PreparedTimeline::prepare(
+                    session_id.clone(),
+                    vec![
+                        make_user_item(200, "最新一轮提问"),
+                        make_assistant_item(201, "最新一轮回复"),
+                    ],
+                    Some(AgentSessionState::Idle),
+                    false,
+                    ReasoningDisplayMode::LatestAtBottom,
+                ))
+                .expect("prepare stale unpaginated timeline");
+            assert!(matches!(
+                this.install_prepared_timeline(stale_prepared, &mut stale_updates.borrow_mut()),
+                timeline_loading::TimelineInstall::Installed
+            ));
+            assert_eq!(
+                this.optimistic_user_messages
+                    .get(session_id.as_str())
+                    .map(Vec::len),
+                Some(1),
+                "a stale read started before settlement must preserve the newly settled row"
+            );
+
+            let post_settle_updates = this.begin_timeline_load();
+            let post_settle_prepared = tokio_rt
+                .block_on(timeline_loading::PreparedTimeline::prepare(
+                    session_id.clone(),
+                    vec![
+                        make_user_item(200, "最新一轮提问"),
+                        make_assistant_item(201, "最新一轮回复"),
+                    ],
+                    Some(AgentSessionState::Idle),
+                    false,
+                    ReasoningDisplayMode::LatestAtBottom,
+                ))
+                .expect("prepare post-settlement timeline");
+            assert!(matches!(
+                this.install_prepared_timeline(
+                    post_settle_prepared,
+                    &mut post_settle_updates.borrow_mut()
+                ),
+                timeline_loading::TimelineInstall::Installed
+            ));
+            assert!(
+                !this
+                    .optimistic_user_messages
+                    .contains_key(session_id.as_str()),
+                "a load started after settlement must retire the settled optimistic row"
+            );
+            assert!(
+                !this
+                    .settled_optimistic_item_epochs
+                    .contains_key(&in_flight_item_id)
+            );
+        });
     }
 
     #[test]
