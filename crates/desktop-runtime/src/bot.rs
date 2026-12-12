@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
 use vibex_agent::{AgentManager, RuntimeSelectionService};
 use vibex_bot::{
@@ -1009,6 +1009,122 @@ struct ActiveBotTurnContext {
     productive_tool_calls: usize,
 }
 
+const PEER_DISPATCH_DEDUP_WINDOW_MS: i64 = 120_000;
+const ROOM_HANDOFF_WAIT_TIMEOUT: Duration = Duration::from_secs(90);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PeerDispatchDedupKey {
+    from_bot_id: BotId,
+    to_bot_id: BotId,
+    kind: BotPeerMessageKind,
+    normalized_title: String,
+    normalized_message: String,
+}
+
+#[derive(Debug, Clone)]
+struct RecentPeerDispatch {
+    dispatched_at_ms: i64,
+    item_id: Option<BotItemId>,
+    target_session_id: Option<VibexSessionId>,
+}
+
+fn normalize_peer_dedup_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[derive(Debug, Default)]
+struct RoomTurnState {
+    /// Bots that have already posted a visible message OR been claimed by a handoff
+    /// in this root turn.
+    claimed_or_spoke: HashSet<BotId>,
+    /// Bots still executing their initial turn for this root message.
+    in_flight_initial: HashSet<BotId>,
+}
+
+struct RoomTurnTracker {
+    state: Mutex<RoomTurnState>,
+    notify: Notify,
+}
+
+impl RoomTurnTracker {
+    fn new(initial_targets: &[BotId]) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(RoomTurnState {
+                claimed_or_spoke: HashSet::new(),
+                in_flight_initial: initial_targets.iter().cloned().collect(),
+            }),
+            notify: Notify::new(),
+        })
+    }
+
+    fn finish_initial_turn(&self, bot_id: &BotId, posted: bool) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.in_flight_initial.remove(bot_id);
+            if posted {
+                state.claimed_or_spoke.insert(bot_id.clone());
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn record_spoke(&self, bot_id: &BotId) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.claimed_or_spoke.insert(bot_id.clone());
+        }
+        self.notify.notify_waiters();
+    }
+
+    async fn wait_and_claim_handoff(&self, bot_id: &BotId, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !state.in_flight_initial.contains(bot_id) {
+                    return state.claimed_or_spoke.insert(bot_id.clone());
+                }
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                return state.claimed_or_spoke.insert(bot_id.clone());
+            }
+        }
+    }
+}
+
+struct InitialTurnGuard {
+    tracker: Arc<RoomTurnTracker>,
+    bot_id: BotId,
+    settled: bool,
+}
+
+impl InitialTurnGuard {
+    fn new(tracker: Arc<RoomTurnTracker>, bot_id: BotId) -> Self {
+        Self {
+            tracker,
+            bot_id,
+            settled: false,
+        }
+    }
+
+    fn finish(mut self, posted: bool) {
+        self.settled = true;
+        self.tracker.finish_initial_turn(&self.bot_id, posted);
+    }
+}
+
+impl Drop for InitialTurnGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.tracker.finish_initial_turn(&self.bot_id, false);
+        }
+    }
+}
+
 struct BotService {
     db_path: PathBuf,
     home_fs: BotHomeFs,
@@ -1025,6 +1141,7 @@ struct BotService {
     explicit_forget_sessions: Mutex<HashSet<VibexSessionId>>,
     stall_trackers: Mutex<HashMap<VibexSessionId, BotStallTracker>>,
     active_turn_contexts: Mutex<HashMap<VibexSessionId, ActiveBotTurnContext>>,
+    recent_peer_dispatches: Mutex<HashMap<PeerDispatchDedupKey, RecentPeerDispatch>>,
 }
 
 impl BotService {
@@ -1057,6 +1174,7 @@ impl BotService {
             explicit_forget_sessions: Mutex::new(HashSet::new()),
             stall_trackers: Mutex::new(HashMap::new()),
             active_turn_contexts: Mutex::new(HashMap::new()),
+            recent_peer_dispatches: Mutex::new(HashMap::new()),
         }
     }
 
@@ -2592,6 +2710,16 @@ impl BotService {
                     format!("bot item '{}' not found", id.as_str()),
                 )
             })?;
+            if existing.bot_id != *bot_id {
+                return Err(VibexError::validation(
+                    "bot_item_forbidden",
+                    format!(
+                        "bot item '{}' belongs to another Bot and cannot be modified by '{}'",
+                        id.as_str(),
+                        bot_id.as_str()
+                    ),
+                ));
+            }
             existing.title = title;
             existing.summary = summary;
             existing.status = status;
@@ -4095,8 +4223,47 @@ impl BotService {
         })
     }
 
-    async fn collaborate_between_bots(
+    fn check_recent_peer_dispatch(
         &self,
+        key: &PeerDispatchDedupKey,
+        now_ms: i64,
+    ) -> Option<RecentPeerDispatch> {
+        let mut map = self
+            .recent_peer_dispatches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, entry| {
+            now_ms.saturating_sub(entry.dispatched_at_ms) < PEER_DISPATCH_DEDUP_WINDOW_MS
+        });
+        map.get(key).cloned()
+    }
+
+    fn record_recent_peer_dispatch(
+        &self,
+        key: PeerDispatchDedupKey,
+        now_ms: i64,
+        item_id: Option<BotItemId>,
+        target_session_id: Option<VibexSessionId>,
+    ) {
+        let mut map = self
+            .recent_peer_dispatches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, entry| {
+            now_ms.saturating_sub(entry.dispatched_at_ms) < PEER_DISPATCH_DEDUP_WINDOW_MS
+        });
+        map.insert(
+            key,
+            RecentPeerDispatch {
+                dispatched_at_ms: now_ms,
+                item_id,
+                target_session_id,
+            },
+        );
+    }
+
+    async fn collaborate_between_bots(
+        self: &Arc<Self>,
         request: BotPeerCollaborationRequest,
     ) -> VibexResult<BotPeerCollaborationOutcome> {
         let source_bot = self.get_bot(&request.from_bot_id)?;
@@ -4108,8 +4275,21 @@ impl BotService {
             ));
         }
 
-        let (caller_role, target_has_active_turn) = {
+        let (caller_role, target_has_active_turn, shared_room_title) = {
             let conn = self.open()?;
+            let shared_room_title = if let Some(from_session_id) = request.from_session_id.as_ref()
+                && let Some(link) = BotSessionRepository::get_by_session(&conn, from_session_id)?
+                && let Some(room_id) = link
+                    .external_ref
+                    .as_deref()
+                    .and_then(|r| r.strip_prefix("bot_room:"))
+                && let Some(room) = BotRoomRepository::get(&conn, room_id)?
+                && room.member_bot_ids.contains(&target_bot.id)
+            {
+                Some(room.title)
+            } else {
+                None
+            };
             let caller_role = self.resolve_peer_caller_role(
                 &conn,
                 &request.from_bot_id,
@@ -4120,8 +4300,18 @@ impl BotService {
                 .as_ref()
                 .and_then(|sid| SessionRepository::get(&conn, sid).ok().flatten())
                 .is_some_and(|session| session.state == AgentSessionState::Running);
-            (caller_role, target_active)
+            (caller_role, target_active, shared_room_title)
         };
+
+        if let Some(room_title) = shared_room_title {
+            return Err(VibexError::validation(
+                "bot_room_use_mention",
+                format!(
+                    "Both Bots belong to group chat '{room_title}'. Group chat and DMs are isolated: do not call vibex_bot_message_peer for teammates in this room — mention @{} directly in your group chat reply to hand off inside the room.",
+                    target_bot.name
+                ),
+            ));
+        }
 
         let decision = evaluate_peer_collaboration(
             &caller_role,
@@ -4131,11 +4321,36 @@ impl BotService {
             request.prefer_steer,
         );
 
+        let now_ms = unix_timestamp_ms();
+        let dedup_key = PeerDispatchDedupKey {
+            from_bot_id: request.from_bot_id.clone(),
+            to_bot_id: request.to_bot_id.clone(),
+            kind: request.kind,
+            normalized_title: normalize_peer_dedup_text(&request.title),
+            normalized_message: normalize_peer_dedup_text(&request.message),
+        };
+
         match decision {
             BotPeerPolicyDecision::Reject { code, reason } => {
                 Err(VibexError::validation(code, reason))
             }
             BotPeerPolicyDecision::RecordStatusOnlyNoWake => {
+                if let Some(existing) = self.check_recent_peer_dispatch(&dedup_key, now_ms)
+                    && (request.item_id.is_none() || request.item_id == existing.item_id)
+                {
+                    return Ok(BotPeerCollaborationOutcome {
+                        kind: BotPeerMessageKind::Status,
+                        woke_target: false,
+                        steered_existing: false,
+                        target_session_id: existing
+                            .target_session_id
+                            .or(target_bot.home_session_id),
+                        delegation_id: None,
+                        item_id: existing.item_id,
+                        note: "Deduplicated identical peer status already recorded recently."
+                            .to_string(),
+                    });
+                }
                 let item = self.upsert_item(
                     &target_bot.id,
                     request.item_id,
@@ -4155,6 +4370,12 @@ impl BotService {
                     Vec::new(),
                     None,
                 )?;
+                self.record_recent_peer_dispatch(
+                    dedup_key,
+                    now_ms,
+                    Some(item.id.clone()),
+                    target_bot.home_session_id.clone(),
+                );
                 Ok(BotPeerCollaborationOutcome {
                     kind: BotPeerMessageKind::Status,
                     woke_target: false,
@@ -4170,6 +4391,22 @@ impl BotService {
                 read_only_instruction,
                 ..
             } => {
+                if let Some(existing) = self.check_recent_peer_dispatch(&dedup_key, now_ms)
+                    && (request.item_id.is_none() || request.item_id == existing.item_id)
+                {
+                    return Ok(BotPeerCollaborationOutcome {
+                        kind: BotPeerMessageKind::Consult,
+                        woke_target: false,
+                        steered_existing: false,
+                        target_session_id: existing
+                            .target_session_id
+                            .or(target_bot.home_session_id),
+                        delegation_id: None,
+                        item_id: existing.item_id.or(request.item_id),
+                        note: "Deduplicated identical peer consult already dispatched recently."
+                            .to_string(),
+                    });
+                }
                 let delivery = if prefer_steer {
                     UserMessageDelivery::Steer
                 } else {
@@ -4193,36 +4430,49 @@ impl BotService {
                         note: "Target Bot is paused; read-only consult deferred.".to_string(),
                     });
                 }
-                let dispatch = self
-                    .send_bot_message_with_delivery(
-                        &target_bot.id,
-                        target_bot.home_session_id.clone(),
-                        prompt,
-                        Vec::new(),
-                        &source_bot.name,
-                        "bot_consult",
-                        BotInputAuthority::InfoOnly,
-                        delivery,
-                    )
-                    .await;
-                let (woke_target, note) = match dispatch {
-                    Ok(_) => (
-                        true,
-                        if prefer_steer {
-                            "Steered active target Bot with read-only consult.".to_string()
-                        } else {
-                            "Woke target Bot for read-only consult.".to_string()
-                        },
-                    ),
-                    Err(err) => (
-                        false,
-                        format!("Read-only consult queued; target wake deferred ({err})."),
-                    ),
+                self.record_recent_peer_dispatch(
+                    dedup_key,
+                    now_ms,
+                    request.item_id.clone(),
+                    target_bot.home_session_id.clone(),
+                );
+                // Dispatch asynchronously so callers (e.g. MCP broker with 30s timeout)
+                // never block on the peer Bot's full turn or cancel its InfoOnly guard.
+                let service = Arc::clone(self);
+                let target_bot_id = target_bot.id.clone();
+                let target_home_session_id = target_bot.home_session_id.clone();
+                let source_name = source_bot.name.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = service
+                        .send_bot_message_with_delivery(
+                            &target_bot_id,
+                            target_home_session_id,
+                            prompt,
+                            Vec::new(),
+                            &source_name,
+                            "bot_consult",
+                            BotInputAuthority::InfoOnly,
+                            delivery,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            target: "vibex_bot",
+                            target_bot_id = %target_bot_id.as_str(),
+                            error = %err,
+                            "background peer consult dispatch failed"
+                        );
+                    }
+                });
+                let note = if prefer_steer {
+                    "Dispatched read-only consult to steer active target Bot.".to_string()
+                } else {
+                    "Dispatched read-only consult to wake target Bot.".to_string()
                 };
                 Ok(BotPeerCollaborationOutcome {
                     kind: BotPeerMessageKind::Consult,
-                    woke_target,
-                    steered_existing: prefer_steer && woke_target,
+                    woke_target: true,
+                    steered_existing: prefer_steer,
                     target_session_id: target_bot.home_session_id,
                     delegation_id: None,
                     item_id: request.item_id,
@@ -4230,6 +4480,21 @@ impl BotService {
                 })
             }
             BotPeerPolicyDecision::AllowHandoff { prefer_steer, .. } => {
+                if let Some(existing) = self.check_recent_peer_dispatch(&dedup_key, now_ms)
+                    && (request.item_id.is_none() || request.item_id == existing.item_id)
+                {
+                    return Ok(BotPeerCollaborationOutcome {
+                        kind: BotPeerMessageKind::Handoff,
+                        woke_target: false,
+                        steered_existing: false,
+                        target_session_id: existing
+                            .target_session_id
+                            .or(target_bot.home_session_id),
+                        delegation_id: None,
+                        item_id: existing.item_id,
+                        note: "Deduplicated identical peer handoff already dispatched recently; no duplicate item or turn created.".to_string(),
+                    });
+                }
                 let item = self.upsert_item(
                     &target_bot.id,
                     request.item_id,
@@ -4249,6 +4514,12 @@ impl BotService {
                     Vec::new(),
                     None,
                 )?;
+                self.record_recent_peer_dispatch(
+                    dedup_key,
+                    now_ms,
+                    Some(item.id.clone()),
+                    target_bot.home_session_id.clone(),
+                );
                 if target_bot.paused {
                     return Ok(BotPeerCollaborationOutcome {
                         kind: BotPeerMessageKind::Handoff,
@@ -4267,43 +4538,51 @@ impl BotService {
                     UserMessageDelivery::Prompt
                 };
                 let prompt = format!(
-                    "Task handoff from peer Bot `{}` ({}) for Item #{}:\nTitle: {}\n\n{}",
+                    "Task handoff from peer Bot `{}` ({}) for Item #{} (`{}`):\nTitle: {}\n\n{}",
                     source_bot.name,
                     source_bot.slug,
                     item.number,
+                    item.id.as_str(),
                     item.title,
                     request.message.trim()
                 );
-                let dispatch = self
-                    .send_bot_message_with_delivery(
-                        &target_bot.id,
-                        target_bot.home_session_id.clone(),
-                        prompt,
-                        Vec::new(),
-                        &source_bot.name,
-                        "bot_handoff",
-                        BotInputAuthority::InfoOnly,
-                        delivery,
-                    )
-                    .await;
-                let (woke_target, note) = match dispatch {
-                    Ok(_) => (
-                        true,
-                        if prefer_steer {
-                            "Steered active target Bot with handoff item.".to_string()
-                        } else {
-                            "Woke target Bot to execute handoff item.".to_string()
-                        },
-                    ),
-                    Err(err) => (
-                        false,
-                        format!("Recorded handoff item; target wake deferred ({err})."),
-                    ),
+                // Dispatch asynchronously so callers (e.g. MCP broker with 30s timeout)
+                // never block on the peer Bot's full turn or cancel its InfoOnly guard.
+                let service = Arc::clone(self);
+                let target_bot_id = target_bot.id.clone();
+                let target_home_session_id = target_bot.home_session_id.clone();
+                let source_name = source_bot.name.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = service
+                        .send_bot_message_with_delivery(
+                            &target_bot_id,
+                            target_home_session_id,
+                            prompt,
+                            Vec::new(),
+                            &source_name,
+                            "bot_handoff",
+                            BotInputAuthority::InfoOnly,
+                            delivery,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            target: "vibex_bot",
+                            target_bot_id = %target_bot_id.as_str(),
+                            error = %err,
+                            "background peer handoff dispatch failed"
+                        );
+                    }
+                });
+                let note = if prefer_steer {
+                    "Dispatched handoff item to steer active target Bot.".to_string()
+                } else {
+                    "Dispatched handoff item to wake target Bot.".to_string()
                 };
                 Ok(BotPeerCollaborationOutcome {
                     kind: BotPeerMessageKind::Handoff,
-                    woke_target,
-                    steered_existing: prefer_steer && woke_target,
+                    woke_target: true,
+                    steered_existing: prefer_steer,
                     target_session_id: target_bot.home_session_id,
                     delegation_id: None,
                     item_id: Some(item.id),
@@ -4516,7 +4795,7 @@ impl BotService {
         let recent_history = self
             .open()
             .ok()
-            .and_then(|conn| BotRoomMessageRepository::list_by_room(&conn, room_id, Some(10)).ok())
+            .and_then(|conn| BotRoomMessageRepository::list_by_room(&conn, room_id, Some(20)).ok())
             .unwrap_or_default();
         format_room_transcript_lines(&recent_history)
     }
@@ -4533,7 +4812,7 @@ impl BotService {
 
         let recent_history = {
             let conn = self.open()?;
-            let recent = BotRoomMessageRepository::list_by_room(&conn, &room.id, Some(10))
+            let recent = BotRoomMessageRepository::list_by_room(&conn, &room.id, Some(20))
                 .unwrap_or_default();
             if (outcome.target_bot_ids.len() == 1 || room.last_addressed_bot_id.is_none())
                 && let Some(primary) = outcome.target_bot_ids.first()
@@ -4563,13 +4842,7 @@ impl BotService {
         }
 
         let recent_transcript = format_room_transcript_lines(&recent_history);
-        let visited_bot_ids = Arc::new(Mutex::new(
-            outcome
-                .target_bot_ids
-                .iter()
-                .cloned()
-                .collect::<HashSet<_>>(),
-        ));
+        let turn_tracker = RoomTurnTracker::new(&outcome.target_bot_ids);
         let allow_quiet =
             room.reply_mode == BotRoomReplyMode::All || outcome.target_bot_ids.len() > 1;
         let defer_typing_indicator =
@@ -4583,7 +4856,7 @@ impl BotService {
             let sender_label_owned = sender_label.to_string();
             let text_ref = text.clone();
             let recent_transcript_ref = recent_transcript.clone();
-            let visited_clone = Arc::clone(&visited_bot_ids);
+            let tracker_clone = Arc::clone(&turn_tracker);
             async move {
                 service
                     .dispatch_room_turn_for_bot(
@@ -4595,7 +4868,7 @@ impl BotService {
                         recent_transcript_ref,
                         false,
                         0,
-                        visited_clone,
+                        tracker_clone,
                         allow_quiet,
                         defer_typing_indicator,
                     )
@@ -4618,10 +4891,12 @@ impl BotService {
         recent_transcript: String,
         is_handoff: bool,
         handoff_depth: usize,
-        visited_bot_ids: Arc<Mutex<HashSet<BotId>>>,
+        turn_tracker: Arc<RoomTurnTracker>,
         allow_quiet: bool,
         defer_typing_indicator: bool,
     ) {
+        let mut initial_guard = (!is_handoff)
+            .then(|| InitialTurnGuard::new(Arc::clone(&turn_tracker), target_bot_id.clone()));
         let Ok(target_bot) = self.get_bot(&target_bot_id) else {
             return;
         };
@@ -4689,7 +4964,7 @@ impl BotService {
             .collect::<Vec<_>>()
             .join(", ");
         let mut room_rules = String::from(
-            "Writing @MemberName in your reply automatically hands off the next turn to that teammate in this room — only @mention members you want to respond.",
+            "Writing @MemberName in your reply automatically hands off the next turn to that teammate in this room — only @mention members you want to respond. Do NOT call vibex_bot_message_peer for teammates in this room; group chat and DMs are isolated.",
         );
         if allow_quiet {
             room_rules.push_str(
@@ -4758,13 +5033,18 @@ impl BotService {
                             emitted_streaming,
                         )
                         .await;
+                    if let Some(guard) = initial_guard.take() {
+                        guard.finish(posted);
+                    } else if posted {
+                        turn_tracker.record_spoke(&target_bot.id);
+                    }
                     if posted {
                         self.spawn_room_handoffs(
                             room.id.clone(),
                             target_bot.clone(),
                             reply_text,
                             handoff_depth,
-                            visited_bot_ids,
+                            turn_tracker,
                         );
                     }
                 } else {
@@ -4773,6 +5053,7 @@ impl BotService {
                     let room_id_owned = room.id.clone();
                     let target_bot_clone = target_bot.clone();
                     tokio::spawn(async move {
+                        let mut initial_guard = initial_guard;
                         let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
                         let mut streamed_text = String::new();
                         let mut saw_final_answer_phase = false;
@@ -4896,23 +5177,33 @@ impl BotService {
                                             streaming_emitted,
                                         )
                                         .await;
+                                    if let Some(guard) = initial_guard.take() {
+                                        guard.finish(posted);
+                                    } else if posted {
+                                        turn_tracker.record_spoke(&target_bot_clone.id);
+                                    }
                                     if posted {
                                         service.spawn_room_handoffs(
                                             room_id_owned.clone(),
                                             target_bot_clone.clone(),
                                             reply_text,
                                             handoff_depth,
-                                            visited_bot_ids,
+                                            turn_tracker,
                                         );
                                     }
-                                } else if streaming_emitted {
-                                    let _ = service.events.send(BotEvent::RoomReplyCompleted {
-                                        room_id: room_id_owned.clone(),
-                                        bot_id: target_bot_clone.id.clone(),
-                                    });
-                                    let _ = service.events.send(BotEvent::BotUpdated {
-                                        bot: target_bot_clone.clone(),
-                                    });
+                                } else {
+                                    if let Some(guard) = initial_guard.take() {
+                                        guard.finish(false);
+                                    }
+                                    if streaming_emitted {
+                                        let _ = service.events.send(BotEvent::RoomReplyCompleted {
+                                            room_id: room_id_owned.clone(),
+                                            bot_id: target_bot_clone.id.clone(),
+                                        });
+                                        let _ = service.events.send(BotEvent::BotUpdated {
+                                            bot: target_bot_clone.clone(),
+                                        });
+                                    }
                                 }
                                 break;
                             }
@@ -5020,7 +5311,7 @@ impl BotService {
         speaker_bot: BotRecord,
         reply_text: String,
         current_depth: usize,
-        visited_bot_ids: Arc<Mutex<HashSet<BotId>>>,
+        turn_tracker: Arc<RoomTurnTracker>,
     ) {
         if current_depth >= MAX_ROOM_HANDOFF_DEPTH {
             return;
@@ -5034,36 +5325,42 @@ impl BotService {
             return;
         }
 
-        let mut next_targets = Vec::new();
-        if let Ok(mut visited) = visited_bot_ids.lock() {
-            for bot_id in candidates {
-                if !room.member_bot_ids.contains(&bot_id) {
-                    continue;
-                }
-                if let Ok(bot) = self.get_bot(&bot_id)
-                    && !bot.paused
-                    && bot.archived_at_ms.is_none()
-                    && visited.insert(bot_id.clone())
-                {
-                    next_targets.push(bot_id);
-                }
+        let mut eligible_targets = Vec::new();
+        for bot_id in candidates {
+            if !room.member_bot_ids.contains(&bot_id) {
+                continue;
+            }
+            if let Ok(bot) = self.get_bot(&bot_id)
+                && !bot.paused
+                && bot.archived_at_ms.is_none()
+            {
+                eligible_targets.push(bot_id);
             }
         }
-        if next_targets.is_empty() {
+        if eligible_targets.is_empty() {
             return;
         }
 
-        let transcript = self.format_recent_room_transcript(&room_id);
         let next_depth = current_depth + 1;
-        for handoff_bot_id in next_targets {
+        for handoff_bot_id in eligible_targets {
             let service = Arc::clone(self);
+            let room_id_owned = room_id.clone();
             let room_clone = room.clone();
             let members_clone = members.clone();
             let sender_name = speaker_bot.name.clone();
             let handoff_text = reply_text.clone();
-            let transcript_clone = transcript.clone();
-            let visited_clone = Arc::clone(&visited_bot_ids);
+            let tracker_clone = Arc::clone(&turn_tracker);
             tokio::spawn(async move {
+                // Wait for any concurrent initial turn on `handoff_bot_id` to settle first.
+                // Bots that settled as `[[QUIET]]` (did not post) remain eligible for handoff;
+                // bots that already spoke or were already claimed are skipped to avoid loops.
+                if !tracker_clone
+                    .wait_and_claim_handoff(&handoff_bot_id, ROOM_HANDOFF_WAIT_TIMEOUT)
+                    .await
+                {
+                    return;
+                }
+                let transcript_clone = service.format_recent_room_transcript(&room_id_owned);
                 service
                     .dispatch_room_turn_for_bot(
                         room_clone,
@@ -5074,7 +5371,7 @@ impl BotService {
                         transcript_clone,
                         true,
                         next_depth,
-                        visited_clone,
+                        tracker_clone,
                         true,
                         false,
                     )
@@ -5389,29 +5686,44 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
+const MAX_ROOM_TRANSCRIPT_MESSAGES: usize = 16;
+const MAX_ROOM_TRANSCRIPT_MESSAGE_CHARS: usize = 1600;
+const MAX_ROOM_TRANSCRIPT_TOTAL_CHARS: usize = 8000;
+
 fn format_room_transcript_lines(recent_history: &[BotRoomMessage]) -> String {
     if recent_history.is_empty() {
         return String::new();
     }
-    let lines = recent_history
+    let mut selected = Vec::new();
+    let mut total_chars = 0usize;
+    for m in recent_history
         .iter()
         .rev()
-        .take(8)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .map(|m| {
-            let snippet = m.text.trim();
-            let truncated = if snippet.chars().count() > 220 {
-                let head: String = snippet.chars().take(220).collect();
-                format!("{head}…")
-            } else {
-                snippet.to_string()
-            };
-            format!("- {}: {}", m.sender_label, truncated.replace('\n', " "))
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+        .take(MAX_ROOM_TRANSCRIPT_MESSAGES)
+    {
+        let snippet = m.text.trim();
+        let body = if snippet.chars().count() > MAX_ROOM_TRANSCRIPT_MESSAGE_CHARS {
+            let head: String = snippet
+                .chars()
+                .take(MAX_ROOM_TRANSCRIPT_MESSAGE_CHARS)
+                .collect();
+            format!("{head}…")
+        } else {
+            snippet.to_string()
+        };
+        let indented = body.replace('\n', "\n  ");
+        let entry = format!("- {}: {}", m.sender_label, indented);
+        let entry_chars = entry.chars().count();
+        if !selected.is_empty()
+            && total_chars.saturating_add(entry_chars) > MAX_ROOM_TRANSCRIPT_TOTAL_CHARS
+        {
+            break;
+        }
+        total_chars = total_chars.saturating_add(entry_chars);
+        selected.push(entry);
+    }
+    selected.reverse();
+    let lines = selected.join("\n");
     format!("\n[Recent room messages]\n{lines}")
 }
 
@@ -7095,5 +7407,275 @@ mod tests {
         assert!(second.is_none());
 
         let _ = runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn room_turn_tracker_allows_handoff_to_quiet_bot_and_blocks_ping_pong() {
+        let bot_a = BotId::new();
+        let bot_b = BotId::new();
+        let bot_c = BotId::new();
+
+        // Scenario A: Bot B finishes initial turn with [[QUIET]] before Bot A hands off.
+        let tracker = RoomTurnTracker::new(&[bot_a.clone(), bot_b.clone()]);
+        let guard_a = InitialTurnGuard::new(Arc::clone(&tracker), bot_a.clone());
+        let guard_b = InitialTurnGuard::new(Arc::clone(&tracker), bot_b.clone());
+        guard_b.finish(false); // stayed quiet
+        guard_a.finish(true); // posted and @mentioned bot_b
+
+        assert!(
+            tracker
+                .wait_and_claim_handoff(&bot_b, Duration::from_secs(1))
+                .await,
+            "quiet initial bot must remain eligible for handoff"
+        );
+        // Second claim to the same bot in the same turn is rejected.
+        assert!(
+            !tracker
+                .wait_and_claim_handoff(&bot_b, Duration::from_secs(1))
+                .await
+        );
+        // Ping-pong back to bot_a (which already spoke) is rejected.
+        assert!(
+            !tracker
+                .wait_and_claim_handoff(&bot_a, Duration::from_secs(1))
+                .await
+        );
+
+        // Scenario B: Bot A hands off while Bot B is still in flight; guard drops on early exit.
+        let tracker2 = RoomTurnTracker::new(&[bot_a.clone(), bot_b.clone(), bot_c.clone()]);
+        let guard_b2 = InitialTurnGuard::new(Arc::clone(&tracker2), bot_b.clone());
+        let guard_c2 = InitialTurnGuard::new(Arc::clone(&tracker2), bot_c.clone());
+        let waiter_tracker = Arc::clone(&tracker2);
+        let bot_b_wait = bot_b.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_tracker
+                .wait_and_claim_handoff(&bot_b_wait, Duration::from_secs(2))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(guard_b2); // simulates early exit / quiet without explicit finish
+        assert!(waiter.await.expect("join waiter"));
+
+        // Scenario C: Bot C actually posted, so handoff to Bot C is skipped.
+        guard_c2.finish(true);
+        assert!(
+            !tracker2
+                .wait_and_claim_handoff(&bot_c, Duration::from_secs(1))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_collaboration_enforces_room_isolation_dedup_and_item_ownership() {
+        let home = test_tempdir();
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let bots = runtime.bots();
+
+        let cat = bots
+            .create_bot(CreateBotRequest {
+                name: "小猫".to_string(),
+                description: Some("Lead".to_string()),
+                template_id: None,
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create cat");
+        let big = bots
+            .create_bot(CreateBotRequest {
+                name: "我的大 Bot".to_string(),
+                description: Some("Writer".to_string()),
+                template_id: None,
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create big");
+
+        let room = bots
+            .create_bot_room(CreateBotRoomRequest {
+                title: "AAAA".to_string(),
+                member_bot_ids: vec![cat.id.clone(), big.id.clone()],
+                lead_bot_id: Some(cat.id.clone()),
+                group_id: None,
+                reply_mode: Some(BotRoomReplyMode::All),
+            })
+            .expect("create room");
+
+        // Link a BotRoom thread session for `cat`.
+        let room_sid = VibexSessionId::new();
+        {
+            let conn = bots.service.open().expect("open db");
+            let (proj, ws) = WorkspaceRepository::get(&conn, &cat.home_workspace_id)
+                .expect("get ws")
+                .expect("ws exists");
+            let now = unix_timestamp_ms();
+            let session = AgentSession {
+                id: room_sid.clone(),
+                title: "小猫 · AAAA".to_string(),
+                project_id: proj.id,
+                workspace_id: ws.id,
+                workspace_root: ws.root_path,
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                agent_id: AgentId::parse("codex").expect("agent id"),
+                transport: vibex_core::SessionTransport::Acp,
+                terminal: None,
+                tools: SessionToolSettings::default(),
+                state: AgentSessionState::Idle,
+                safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+                created_at_ms: now,
+                updated_at_ms: now,
+                last_message_at_ms: now,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+            };
+            SessionRepository::insert(&conn, &session).expect("insert room session");
+            BotSessionRepository::link(
+                &conn,
+                &BotSessionLink {
+                    bot_id: cat.id.clone(),
+                    session_id: room_sid.clone(),
+                    kind: BotSessionKind::Thread,
+                    external_ref: Some(format!("bot_room:{}", room.id)),
+                    is_home: false,
+                    created_at_ms: now,
+                },
+            )
+            .expect("link room session");
+        }
+
+        // 1. Calling peer DM handoff from a BotRoom thread targeting a room teammate is rejected.
+        let room_err = bots
+            .collaborate_between_bots(BotPeerCollaborationRequest {
+                from_bot_id: cat.id.clone(),
+                from_session_id: Some(room_sid.clone()),
+                to_bot_id: big.id.clone(),
+                kind: BotPeerMessageKind::Handoff,
+                title: "写散文".to_string(),
+                message: "请写一篇散文".to_string(),
+                item_id: None,
+                prefer_steer: true,
+            })
+            .await
+            .expect_err("same-room peer DM handoff must be rejected");
+        assert_eq!(room_err.code, "bot_room_use_mention");
+        assert!(
+            bots.list_items(&big.id, true)
+                .expect("list big items")
+                .is_empty()
+        );
+
+        // 2. DM-originated peer handoff succeeds and deduplicates repeated identical calls.
+        let _ = bots.pause_bot(&big.id).await.expect("pause big");
+        let first = bots
+            .collaborate_between_bots(BotPeerCollaborationRequest {
+                from_bot_id: cat.id.clone(),
+                from_session_id: cat.home_session_id.clone(),
+                to_bot_id: big.id.clone(),
+                kind: BotPeerMessageKind::Handoff,
+                title: "写一首诗".to_string(),
+                message: "以秋天为主题写一首短诗".to_string(),
+                item_id: None,
+                prefer_steer: true,
+            })
+            .await
+            .expect("first DM handoff");
+        let first_item_id = first.item_id.expect("created item");
+
+        let dup = bots
+            .collaborate_between_bots(BotPeerCollaborationRequest {
+                from_bot_id: cat.id.clone(),
+                from_session_id: cat.home_session_id.clone(),
+                to_bot_id: big.id.clone(),
+                kind: BotPeerMessageKind::Handoff,
+                title: "  写一首诗 ".to_string(),
+                message: "以秋天为主题写一首短诗  ".to_string(),
+                item_id: None,
+                prefer_steer: true,
+            })
+            .await
+            .expect("deduplicated DM handoff");
+        assert_eq!(dup.item_id.as_ref(), Some(&first_item_id));
+        assert!(!dup.woke_target);
+        assert!(dup.note.starts_with("Deduplicated "));
+        assert_eq!(
+            bots.list_items(&big.id, true)
+                .expect("list big items")
+                .len(),
+            1
+        );
+
+        // 3. Cross-Bot upsert_item targeting another Bot's item is rejected.
+        let own_err = bots
+            .upsert_item(
+                &cat.id,
+                Some(first_item_id.clone()),
+                "Hijack".to_string(),
+                None,
+                BotItemStatus::Done,
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .expect_err("cross-bot item update must fail");
+        assert_eq!(own_err.code, "bot_item_forbidden");
+
+        let _ = runtime.shutdown().await;
+    }
+
+    #[test]
+    fn room_transcript_formatting_preserves_long_replies_within_budget() {
+        let long_poem = format!("第一段：{}\n第二段：落叶与晚风", "秋色".repeat(200));
+        let msg = BotRoomMessage {
+            id: "rmsg-1".to_string(),
+            room_id: "room-1".to_string(),
+            sender_kind: BotRoomSenderKind::Bot,
+            sender_bot_id: Some(BotId::new()),
+            sender_label: "我的大 Bot".to_string(),
+            text: long_poem.clone(),
+            routed_bot_ids: Vec::new(),
+            created_at_ms: 1,
+        };
+        let rendered = format_room_transcript_lines(&[msg]);
+        assert!(rendered.contains("第二段：落叶与晚风"));
+        assert!(rendered.contains("\n  第二段：落叶与晚风"));
+        assert!(!rendered.contains('…'));
+
+        // Exceeding total char budget caps older messages while always keeping the newest.
+        let many: Vec<BotRoomMessage> = (0..20)
+            .map(|i| BotRoomMessage {
+                id: format!("rmsg-{i}"),
+                room_id: "room-1".to_string(),
+                sender_kind: BotRoomSenderKind::Bot,
+                sender_bot_id: None,
+                sender_label: format!("Bot{i}"),
+                text: "x".repeat(1200),
+                routed_bot_ids: Vec::new(),
+                created_at_ms: i as i64,
+            })
+            .collect();
+        let bounded = format_room_transcript_lines(&many);
+        assert!(bounded.contains("Bot19"));
+        assert!(!bounded.contains("Bot0:"));
+        assert!(bounded.chars().count() <= MAX_ROOM_TRANSCRIPT_TOTAL_CHARS + 64);
     }
 }

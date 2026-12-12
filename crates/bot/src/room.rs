@@ -129,6 +129,7 @@ pub fn is_natural_broadcast_message(text: &str) -> bool {
         "全体",
         "每个人",
         "每人",
+        "大家好",
         "大家都",
         "大家说",
         "大家来",
@@ -136,9 +137,10 @@ pub fn is_natural_broadcast_message(text: &str) -> bool {
         "大家打个招呼",
         "大家打招呼",
         "大家给",
-        "各位都",
-        "各位说",
-        "各位打",
+        "大家觉得",
+        "大家看",
+        "大家怎么",
+        "各位",
         "你们都",
         "你们几个",
         "一起说",
@@ -284,6 +286,133 @@ pub fn extract_room_mentions(text: &str, members: &[BotRoomMember]) -> (Vec<BotI
     }
 
     (mentioned, has_everyone)
+}
+
+fn match_leading_bare_handle<'a>(input: &'a str, handle: &str) -> Option<&'a str> {
+    if handle.chars().count() < 2 {
+        return None;
+    }
+    let handle_lower = handle.to_lowercase();
+    let handle_chars: Vec<char> = handle_lower.chars().collect();
+    let mut iter = input.char_indices();
+    let mut end_byte = 0usize;
+    for expected in &handle_chars {
+        let (idx, actual) = iter.next()?;
+        if actual.to_lowercase().next() != Some(*expected) {
+            return None;
+        }
+        end_byte = idx + actual.len_utf8();
+    }
+    let rest = &input[end_byte..];
+    if let Some(next_ch) = rest.chars().next() {
+        let handle_is_ascii = handle_chars.iter().all(|c| c.is_ascii());
+        if handle_is_ascii {
+            if next_ch.is_ascii() && !is_mention_boundary_char(next_ch) {
+                return None;
+            }
+        } else if let Some(&last_ch) = handle_chars.last()
+            && is_ascii_word_char(last_ch)
+            && is_ascii_word_char(next_ch)
+        {
+            return None;
+        }
+    }
+    Some(rest)
+}
+
+fn strip_leading_address_prefix(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    const ASCII_PREFIXES: &[&str] = &["hello", "hey", "hi"];
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ASCII_PREFIXES {
+        if let Some(after) = lower.strip_prefix(prefix) {
+            let rest = &trimmed[prefix.len()..];
+            if let Some(next_ch) = after.chars().next()
+                && (next_ch.is_whitespace() || matches!(next_ch, ',' | '，' | ':' | '：'))
+            {
+                return rest.trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | '，' | ':' | '：')
+                });
+            }
+        }
+    }
+    const ZH_PREFIXES: &[&str] = &[
+        "帮我叫",
+        "帮我问",
+        "请问",
+        "问一下",
+        "问下",
+        "麻烦",
+        "请",
+        "让",
+        "叫",
+        "问",
+    ];
+    for prefix in ZH_PREFIXES {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return rest.trim_start();
+        }
+    }
+    trimmed
+}
+
+fn strip_bare_name_conjunction(text: &str) -> Option<&str> {
+    let trimmed = text.trim_start();
+    for sep in ["、", "和", "跟", "与", "&", "，", ","] {
+        if let Some(rest) = trimmed.strip_prefix(sep) {
+            return Some(rest.trim_start());
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("and")
+        && trimmed[3..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_whitespace())
+    {
+        return Some(trimmed[3..].trim_start());
+    }
+    None
+}
+
+/// Detects unambiguous leading bare-name addressing (without `@`) such as
+/// `"小猫你评价下吧"`, `"请旺财写首诗"`, or `"Reviewer, please check this"`.
+fn extract_leading_bare_name_targets(text: &str, members: &[BotRoomMember]) -> Vec<BotId> {
+    let mut candidate_handles: Vec<(String, &BotId)> = Vec::new();
+    for member in members {
+        for raw in [
+            member.name.as_str(),
+            member.slug.as_str(),
+            &member.name.replace(' ', "-"),
+        ] {
+            let trimmed = raw.trim();
+            if trimmed.chars().count() >= 2 {
+                candidate_handles.push((trimmed.to_string(), &member.bot_id));
+            }
+        }
+    }
+    candidate_handles.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
+
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cursor = strip_leading_address_prefix(text);
+
+    loop {
+        let Some((bot_id, rest)) = candidate_handles.iter().find_map(|(handle, bot_id)| {
+            match_leading_bare_handle(cursor, handle).map(|rest| (*bot_id, rest))
+        }) else {
+            break;
+        };
+        if seen.insert(bot_id.clone()) {
+            targets.push(bot_id.clone());
+        }
+        let Some(after_sep) = strip_bare_name_conjunction(rest) else {
+            break;
+        };
+        cursor = after_sep;
+    }
+
+    targets
 }
 
 fn collect_unique_room_members(room: &BotRoomRecord) -> (Vec<BotId>, bool) {
@@ -544,6 +673,15 @@ pub fn preview_room_draft_audience(
                     return BotRoomDraftAudience::Others { bot_ids: others };
                 }
             }
+            let bare_targets: Vec<BotId> = extract_leading_bare_name_targets(draft, members)
+                .into_iter()
+                .filter(|bot_id| member_set.contains(bot_id))
+                .collect();
+            if !bare_targets.is_empty() {
+                return BotRoomDraftAudience::Mentioned {
+                    bot_ids: bare_targets,
+                };
+            }
             if let Some(last) = room
                 .last_addressed_bot_id
                 .as_ref()
@@ -703,7 +841,23 @@ pub fn route_bot_room_message(
                 }
             }
 
-            // 3c. Sticky route to `last_addressed_bot_id` (or fallback to lead).
+            // 3c. Unambiguous leading bare-name addressing (e.g. "小猫你评价下吧").
+            let bare_targets: Vec<BotId> = extract_leading_bare_name_targets(text, members)
+                .into_iter()
+                .filter(|bot_id| member_set.contains(bot_id))
+                .collect();
+            if !bare_targets.is_empty() {
+                return BotRoomRouteOutcome {
+                    room_id: room.id.clone(),
+                    target_bot_ids: bare_targets,
+                    deduped_bot_ids: Vec::new(),
+                    used_sticky_routing: false,
+                    used_everyone_funnel: false,
+                    reason: "Routed directly to room member(s) addressed by name.".to_string(),
+                };
+            }
+
+            // 3d. Sticky route to `last_addressed_bot_id` (or fallback to lead).
             let sticky_bot = room
                 .last_addressed_bot_id
                 .as_ref()
@@ -916,6 +1070,105 @@ Over to @release-bot to cut the tag!";
                 bot_ids: vec![lead, review, release],
                 explicit_everyone: false,
             }
+        );
+    }
+
+    #[test]
+    fn natural_broadcast_handles_gewei_and_dajiahao() {
+        let (room, members, lead, review, release) = sample_room();
+        let all = vec![lead, review, release];
+        for msg in ["hi，各位", "大家好", "各位怎么看？"] {
+            let outcome = route_bot_room_message(&room, &members, msg, &[]);
+            assert_eq!(outcome.target_bot_ids, all, "failed for: {msg}");
+            assert!(!outcome.used_sticky_routing);
+            assert_eq!(
+                preview_room_draft_audience(&room, &members, msg),
+                BotRoomDraftAudience::AllMembers {
+                    bot_ids: all.clone(),
+                    explicit_everyone: false,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn default_bot_mode_routes_leading_bare_name_over_sticky_target() {
+        let cat = BotId::new();
+        let big = BotId::new();
+        let room = BotRoomRecord {
+            id: "room-zh".to_string(),
+            group_id: None,
+            title: "AAAA".to_string(),
+            member_bot_ids: vec![cat.clone(), big.clone()],
+            lead_bot_id: cat.clone(),
+            reply_mode: BotRoomReplyMode::DefaultBot,
+            last_addressed_bot_id: Some(big.clone()),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let members = vec![
+            BotRoomMember {
+                bot_id: cat.clone(),
+                slug: "xiao-mao".to_string(),
+                name: "小猫".to_string(),
+            },
+            BotRoomMember {
+                bot_id: big.clone(),
+                slug: "big-bot".to_string(),
+                name: "我的大 Bot".to_string(),
+            },
+        ];
+
+        // Leading bare name overrides sticky `big`
+        let eval = route_bot_room_message(&room, &members, "小猫你评价下吧，可以给他点建议", &[]);
+        assert_eq!(eval.target_bot_ids, vec![cat.clone()]);
+        assert!(!eval.used_sticky_routing);
+        assert_eq!(
+            preview_room_draft_audience(&room, &members, "小猫你评价下吧，可以给他点建议"),
+            BotRoomDraftAudience::Mentioned {
+                bot_ids: vec![cat.clone()],
+            }
+        );
+
+        // Talking to `小猫` about `我的大 Bot` wakes only `小猫`, not `我的大 Bot`
+        let assign = route_bot_room_message(
+            &room,
+            &members,
+            "小猫给我的大 Bot 布置一个写散文的任务",
+            &[],
+        );
+        assert_eq!(assign.target_bot_ids, vec![cat.clone()]);
+
+        // Polite/imperative prefix still addresses the named member
+        let polite = route_bot_room_message(&room, &members, "请小猫评价一下", &[]);
+        assert_eq!(polite.target_bot_ids, vec![cat.clone()]);
+
+        // Conjoined leading bare names wake both in order
+        let both = route_bot_room_message(&room, &members, "小猫和我的大 Bot 看看这个", &[]);
+        assert_eq!(both.target_bot_ids, vec![cat.clone(), big.clone()]);
+
+        // English prefix + boundary check
+        let (en_room, en_members, lead, review, release) = sample_room();
+        let en = route_bot_room_message(&en_room, &en_members, "Hey Release Bot, cut the tag", &[]);
+        assert_eq!(en.target_bot_ids, vec![release.clone()]);
+        // Unrelated text still falls back to sticky target (`review`)
+        let sticky = route_bot_room_message(&en_room, &en_members, "history looks clean", &[]);
+        assert_eq!(sticky.target_bot_ids, vec![review]);
+        assert!(sticky.used_sticky_routing);
+        let _ = lead;
+
+        // MentionsOnly still stays quiet without explicit `@`
+        let mut mentions_only = room.clone();
+        mentions_only.reply_mode = BotRoomReplyMode::MentionsOnly;
+        assert!(
+            route_bot_room_message(&mentions_only, &members, "小猫你评价下吧", &[])
+                .target_bot_ids
+                .is_empty()
+        );
+        assert!(
+            route_bot_room_message(&mentions_only, &members, "hi，各位", &[])
+                .target_bot_ids
+                .is_empty()
         );
     }
 }

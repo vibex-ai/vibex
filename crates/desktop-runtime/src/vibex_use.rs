@@ -5665,9 +5665,32 @@ impl VibexUseService {
         arguments: &serde_json::Value,
     ) -> VibexResult<serde_json::Value> {
         let (bots, bot) = self.require_bot_context(actor)?;
-        let item_id = optional_string(arguments, "itemId", 128)
-            .map(vibex_core::BotItemId::parse)
-            .transpose()?;
+        let item_id = match optional_string(arguments, "itemId", 128) {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                let num_candidate = trimmed.strip_prefix('#').unwrap_or(trimmed);
+                if !num_candidate.is_empty()
+                    && num_candidate.chars().all(|c| c.is_ascii_digit())
+                    && let Ok(number) = num_candidate.parse::<u64>()
+                {
+                    let resolved = bots
+                        .list_items(&bot.id, true)?
+                        .into_iter()
+                        .find(|item| item.number == number)
+                        .map(|item| item.id)
+                        .ok_or_else(|| {
+                            VibexError::validation(
+                                "bot_item_not_found",
+                                format!("bot item #{number} not found for Bot '{}'", bot.name),
+                            )
+                        })?;
+                    Some(resolved)
+                } else {
+                    Some(vibex_core::BotItemId::parse(trimmed.to_string())?)
+                }
+            }
+            None => None,
+        };
         let title = required_string(arguments, "title", 256)?;
         let summary = optional_string(arguments, "summary", 2048);
         let status_str = required_string(arguments, "status", 32)?;
@@ -6049,36 +6072,38 @@ impl VibexUseService {
             })
             .await?;
 
-        let preview = message.chars().take(120).collect::<String>();
-        let _ = bots.append_bot_timeline_event(
-            &actor.session_id,
-            vibex_core::BotTimelineEventPayload {
-                kind: vibex_core::BotTimelineEventKind::MessagedBot,
-                bot_id: Some(target_bot.id.clone()),
-                bot_name: Some(target_bot.name.clone()),
-                task_id: None,
-                title: None,
-                detail: Some(preview.clone()),
-                avatar: None,
-            },
-        );
-        if let Some(target_session_id) = outcome
-            .target_session_id
-            .as_ref()
-            .or(target_bot.home_session_id.as_ref())
-        {
+        if !outcome.note.starts_with("Deduplicated ") {
+            let preview = message.chars().take(120).collect::<String>();
             let _ = bots.append_bot_timeline_event(
-                target_session_id,
+                &actor.session_id,
                 vibex_core::BotTimelineEventPayload {
-                    kind: vibex_core::BotTimelineEventKind::MessageFromBot,
-                    bot_id: Some(caller_bot.id.clone()),
-                    bot_name: Some(caller_bot.name.clone()),
+                    kind: vibex_core::BotTimelineEventKind::MessagedBot,
+                    bot_id: Some(target_bot.id.clone()),
+                    bot_name: Some(target_bot.name.clone()),
                     task_id: None,
                     title: None,
-                    detail: Some(preview),
+                    detail: Some(preview.clone()),
                     avatar: None,
                 },
             );
+            if let Some(target_session_id) = outcome
+                .target_session_id
+                .as_ref()
+                .or(target_bot.home_session_id.as_ref())
+            {
+                let _ = bots.append_bot_timeline_event(
+                    target_session_id,
+                    vibex_core::BotTimelineEventPayload {
+                        kind: vibex_core::BotTimelineEventKind::MessageFromBot,
+                        bot_id: Some(caller_bot.id.clone()),
+                        bot_name: Some(caller_bot.name.clone()),
+                        task_id: None,
+                        title: None,
+                        detail: Some(preview),
+                        avatar: None,
+                    },
+                );
+            }
         }
 
         serde_json::to_value(&outcome).map_err(internal_encode_error)
