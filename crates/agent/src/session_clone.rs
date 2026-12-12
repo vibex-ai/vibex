@@ -34,8 +34,8 @@ use vibex_core::{
     ImportedCloneSessionMapping, MAX_CLONE_TIMELINE_ITEMS_PER_SESSION,
     MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION, MAX_SESSION_CLONE_ARTIFACT_CHUNKS,
     NativeSessionCloneArtifact, NativeStateHomeId, OpenCodeClonedMessage, OpenCodeClonedPart,
-    ProviderProfile, ProviderProfileId, RuntimeAuthSource, RuntimeBinding, RuntimeBindingId,
-    SESSION_CLONE_ARTIFACT_CHUNK_BYTES, SessionCloneBundle,
+    PathRewriteMap, PathRewriter, ProviderProfile, ProviderProfileId, RuntimeAuthSource,
+    RuntimeBinding, RuntimeBindingId, SESSION_CLONE_ARTIFACT_CHUNK_BYTES, SessionCloneBundle,
     SessionCloneDownloadArtifactChunkRequest, SessionCloneDownloadArtifactChunkResponse,
     SessionCloneExportRequest, SessionCloneImportRequest, SessionCloneImportResult,
     SessionCloneUploadArtifactChunkRequest, SessionCloneUploadArtifactChunkResponse,
@@ -50,6 +50,10 @@ use vibex_db::{
 };
 
 use crate::AgentManager;
+
+mod path_rewrite;
+
+use path_rewrite::{rewrite_claude_record, rewrite_cloned_timeline, rewrite_codex_payload};
 
 const CLAUDE_AGENT_ID: &str = "claude";
 const CODEX_AGENT_ID: &str = "codex";
@@ -246,6 +250,7 @@ fn export_bundle_blocking(
             native_artifact = Some(stage_exported_native_artifact(db_path, artifact)?);
         }
 
+        let session_workspace_root = session.workspace_root.clone();
         exported_sessions.push(ExportedCloneSession {
             source_session_id: session.id,
             title: session.title,
@@ -261,6 +266,7 @@ fn export_bundle_blocking(
             timeline_items,
             native_artifact,
             native_artifact_omitted,
+            source_workspace_root: Some(session_workspace_root),
         });
     }
 
@@ -340,7 +346,9 @@ fn import_bundle_blocking(
     let (project, workspace) =
         WorkspaceRepository::ensure(&conn, &target_dir, request.workspace_mode)?;
     let target_workspace_root = workspace.root_path.clone();
-    let source_workspace_root = request.source_workspace_root.trim().to_string();
+    let bundle_source_root = request.source_workspace_root.trim().to_string();
+    let rewrite_prose = request.rewrite_prose;
+    let base_root_map = request.root_map.clone().unwrap_or_default();
 
     let mut imported_sessions = Vec::with_capacity(request.sessions.len());
     let mut sessions_with_items = Vec::with_capacity(request.sessions.len());
@@ -367,7 +375,23 @@ fn import_bundle_blocking(
                     .flatten()
             });
 
-        let timeline_items = normalize_exported_timeline(exported.timeline_items);
+        // Each session is rewritten against its own source root (worktree
+        // sessions differ from the bundle root) plus every root of the map.
+        let session_source_root = exported
+            .source_workspace_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|root| !root.is_empty())
+            .unwrap_or(bundle_source_root.as_str())
+            .to_string();
+        let rewriter = session_root_rewriter(
+            &base_root_map,
+            &session_source_root,
+            &bundle_source_root,
+            &target_workspace_root,
+        );
+        let mut timeline_items = normalize_exported_timeline(exported.timeline_items);
+        rewrite_cloned_timeline(&mut timeline_items, &rewriter, rewrite_prose);
         let max_sequence = timeline_items.len() as i64;
 
         let resolved_artifact = match exported.native_artifact.as_ref() {
@@ -395,8 +419,12 @@ fn import_bundle_blocking(
                 db_path,
                 &exported.agent_id,
                 artifact,
-                &source_workspace_root,
-                &target_workspace_root,
+                &NativeImportPaths {
+                    source_workspace_root: &session_source_root,
+                    target_workspace_root: &target_workspace_root,
+                    rewriter: &rewriter,
+                    rewrite_prose,
+                },
                 target_profile.as_ref(),
             ) {
                 Ok(Some(new_native_session_id)) => build_seeded_clone_binding(
@@ -487,6 +515,24 @@ fn import_bundle_blocking(
         },
         sessions_with_items,
     })
+}
+
+/// Builds the rewrite map for one imported session: every pair of the
+/// request's root map, then the session's own source root and the bundle
+/// root mapped to the target workspace when the map does not cover them.
+fn session_root_rewriter(
+    base: &PathRewriteMap,
+    session_source_root: &str,
+    bundle_source_root: &str,
+    target_workspace_root: &str,
+) -> PathRewriter {
+    let mut map = base.clone();
+    for source in [session_source_root, bundle_source_root] {
+        if !source.is_empty() && map.rewrite_path(source).is_none() {
+            map.push_pair(source, target_workspace_root);
+        }
+    }
+    map.compile()
 }
 
 fn resolve_session_runtime_selection_for_export(
@@ -1420,44 +1466,43 @@ fn export_antigravity_conversation_from_home(
     })
 }
 
+/// Single-root whole-path remap, kept for the importers that still take one
+/// root pair (OpenCode, Antigravity, extended agents). It is a thin wrapper
+/// over [`PathRewriteMap`], so Windows sources match case-insensitively and
+/// separators follow the target style.
 pub(crate) fn remap_workspace_path_string(
     raw: &str,
     source_workspace_root: &str,
     target_workspace_root: &str,
 ) -> String {
-    let source = source_workspace_root.trim_end_matches(['/', '\\']);
-    let target = target_workspace_root.trim_end_matches(['/', '\\']);
-    if source.is_empty() || target.is_empty() || source == target {
-        return raw.to_string();
-    }
-    if raw == source {
-        return target.to_string();
-    }
-    if let Some(rest) = raw.strip_prefix(source)
-        && (rest.starts_with('/') || rest.starts_with('\\'))
-    {
-        return format!("{target}{rest}");
-    }
-    raw.to_string()
+    PathRewriteMap::single(source_workspace_root, target_workspace_root)
+        .rewrite_path(raw)
+        .unwrap_or_else(|| raw.to_string())
+}
+
+/// Roots and rewrite settings for one native artifact import.
+struct NativeImportPaths<'a> {
+    /// The session's own source root (per-session, not the bundle's).
+    source_workspace_root: &'a str,
+    /// The target workspace the session is registered in.
+    target_workspace_root: &'a str,
+    /// Every project root mapped to its target root.
+    rewriter: &'a PathRewriter,
+    rewrite_prose: bool,
 }
 
 fn import_native_session_artifact(
     db_path: &Path,
     agent_id: &AgentId,
     artifact: &NativeSessionCloneArtifact,
-    source_workspace_root: &str,
-    target_workspace_root: &str,
+    paths: &NativeImportPaths<'_>,
     target_profile: Option<&ProviderProfile>,
 ) -> VibexResult<Option<String>> {
+    let source_workspace_root = paths.source_workspace_root;
+    let target_workspace_root = paths.target_workspace_root;
     match (agent_id.as_str(), artifact) {
         (CLAUDE_AGENT_ID, NativeSessionCloneArtifact::ClaudeTranscript { jsonl_utf8 }) => {
-            import_claude_transcript(
-                jsonl_utf8,
-                source_workspace_root,
-                target_workspace_root,
-                target_profile,
-            )
-            .map(Some)
+            import_claude_transcript(jsonl_utf8, paths, target_profile).map(Some)
         }
         (
             CODEX_AGENT_ID,
@@ -1471,8 +1516,7 @@ fn import_native_session_artifact(
             relative_date_dir,
             rollout_jsonl_utf8,
             thread_title.as_deref(),
-            source_workspace_root,
-            target_workspace_root,
+            paths,
             target_profile,
         )
         .map(Some),
@@ -1533,10 +1577,10 @@ fn import_native_session_artifact(
 
 fn import_claude_transcript(
     jsonl_utf8: &str,
-    source_workspace_root: &str,
-    target_workspace_root: &str,
+    paths: &NativeImportPaths<'_>,
     target_profile: Option<&ProviderProfile>,
 ) -> VibexResult<String> {
+    let target_workspace_root = paths.target_workspace_root;
     let claude_home = claude_home_candidates(target_profile)
         .into_iter()
         .next()
@@ -1562,17 +1606,13 @@ fn import_claude_transcript(
                         Value::String(new_session_id.clone()),
                     );
                 }
-                if let Some(cwd) = obj.get("cwd").and_then(Value::as_str) {
-                    let mapped = remap_workspace_path_string(
-                        cwd,
-                        source_workspace_root,
-                        target_workspace_root,
-                    );
-                    obj.insert("cwd".to_string(), Value::String(mapped));
-                } else if matches!(
-                    obj.get("type").and_then(Value::as_str),
-                    Some("user" | "assistant" | "system")
-                ) {
+                rewrite_claude_record(obj, paths.rewriter, paths.rewrite_prose);
+                if !obj.get("cwd").is_some_and(Value::is_string)
+                    && matches!(
+                        obj.get("type").and_then(Value::as_str),
+                        Some("user" | "assistant" | "system")
+                    )
+                {
                     obj.insert(
                         "cwd".to_string(),
                         Value::String(target_workspace_root.to_string()),
@@ -1623,10 +1663,10 @@ fn import_codex_rollout(
     relative_date_dir: &str,
     rollout_jsonl_utf8: &str,
     thread_title: Option<&str>,
-    source_workspace_root: &str,
-    target_workspace_root: &str,
+    paths: &NativeImportPaths<'_>,
     target_profile: Option<&ProviderProfile>,
 ) -> VibexResult<String> {
+    let target_workspace_root = paths.target_workspace_root;
     let new_session_id = Uuid::new_v4().to_string();
     let mut rewritten = String::with_capacity(rollout_jsonl_utf8.len() + 256);
 
@@ -1642,19 +1682,13 @@ fn import_codex_rollout(
                 .unwrap_or_default()
                 .to_string();
             if let Some(payload) = value.get_mut("payload").and_then(Value::as_object_mut) {
+                rewrite_codex_payload(&record_type, payload, paths.rewriter, paths.rewrite_prose);
                 if record_type == "session_meta" {
                     payload.insert("id".to_string(), Value::String(new_session_id.clone()));
                     payload.insert(
                         "cwd".to_string(),
                         Value::String(target_workspace_root.to_string()),
                     );
-                } else if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
-                    let mapped = remap_workspace_path_string(
-                        cwd,
-                        source_workspace_root,
-                        target_workspace_root,
-                    );
-                    payload.insert("cwd".to_string(), Value::String(mapped));
                 }
             }
             if let Ok(serialized) = serde_json::to_string(&value) {
@@ -2842,9 +2876,9 @@ mod tests {
     use std::collections::BTreeMap;
     use vibex_core::{
         AcpAdapterId, AgentMessagePayload, AgentSessionSafety, ImportCloneSessionEntry,
-        PermissionMode, ProviderConfiguredModel, ProviderKind, ProviderProfileCreateRequest,
-        RuntimeModelSelection, SessionToolSettings, TimelineRedactionState, TimelineSource,
-        UserMessagePayload, WorkspaceMode,
+        PathRewriteMap, PermissionMode, ProviderConfiguredModel, ProviderKind,
+        ProviderProfileCreateRequest, RuntimeModelSelection, SessionToolSettings,
+        TimelineRedactionState, TimelineSource, UserMessagePayload, WorkspaceMode,
     };
     use vibex_db::TimelineRepository;
 
@@ -2861,6 +2895,180 @@ mod tests {
         assert_eq!(
             remap_workspace_path_string("/src/repo-other/file.rs", "/src/repo", "/dst/work"),
             "/src/repo-other/file.rs"
+        );
+        // Windows sources match case-insensitively and convert separators.
+        assert_eq!(
+            remap_workspace_path_string(
+                r"c:/Users/Me/Repo\src\a.rs",
+                r"C:\Users\me\repo",
+                "/dst/work"
+            ),
+            "/dst/work/src/a.rs"
+        );
+        assert_eq!(
+            remap_workspace_path_string("/src/repo/a/b.rs", "/src/repo", r"D:\work"),
+            r"D:\work\a\b.rs"
+        );
+    }
+
+    #[tokio::test]
+    async fn import_rewrites_worktree_session_with_root_map_in_timeline_and_claude_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("target.db");
+        let manager = AgentManager::new(&db_path).unwrap();
+        let dst_primary = dir.path().join("dst").join("app");
+        let dst_worktree = dir.path().join("dst").join("worktrees").join("app-feat");
+        fs::create_dir_all(&dst_primary).unwrap();
+        fs::create_dir_all(&dst_worktree).unwrap();
+        let claude_home = dir.path().join("claude-home");
+        let claude = AgentId::parse("claude").unwrap();
+
+        let profile_id = {
+            let conn = vibex_db::open_database(&db_path).unwrap();
+            let acp_config = json!({"env": [{
+                "key": "CLAUDE_CONFIG_DIR",
+                "value": claude_home.to_string_lossy(),
+            }]});
+            let profile =
+                ProviderProfileRepository::from_create_request(ProviderProfileCreateRequest {
+                    agent_id: Some(claude.clone()),
+                    kind: ProviderKind::Acp,
+                    display_name: "Claude Proxy".to_string(),
+                    account_alias: None,
+                    base_url: None,
+                    default_model: Some("claude-sonnet-4-5".to_string()),
+                    small_model: None,
+                    large_model: None,
+                    configured_models: Vec::new(),
+                    reasoning_effort: None,
+                    sandbox_defaults: None,
+                    network_defaults: None,
+                    permission_defaults: None,
+                    provider_options: Some(vibex_core::ProviderOptions {
+                        schema_version: 1,
+                        entries: vec![vibex_core::ProviderBindingMetadata {
+                            key: "acp_config_json".to_string(),
+                            value: acp_config.to_string(),
+                        }],
+                    }),
+                    secret_references: Vec::new(),
+                });
+            ProviderProfileRepository::insert(&conn, &profile).unwrap();
+            profile.id
+        };
+
+        let transcript = format!(
+            "{}\n{}\n",
+            json!({"type": "user", "sessionId": "old", "cwd": "/src/app-feat",
+                "message": {"role": "user", "content": "look at /src/app-feat/a.rs"}}),
+            json!({"type": "assistant", "sessionId": "old", "cwd": "/src/app-feat",
+                "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "Read",
+                     "input": {"file_path": "/src/app/src/lib.rs"}}]}}),
+        );
+        let timeline_entry = |payload| ClonedTimelineEntry {
+            source: TimelineSource::Agent,
+            payload,
+            created_at_ms: 1,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: TimelineRedactionState::None,
+            execution_attribution: None,
+        };
+        let exported = ExportedCloneSession {
+            source_session_id: VibexSessionId::new(),
+            title: "Worktree session".to_string(),
+            agent_id: claude.clone(),
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: SessionToolSettings::default(),
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            last_message_at_ms: 2,
+            archived_at_ms: None,
+            runtime_selection: None,
+            provider_hint: None,
+            timeline_items: vec![
+                timeline_entry(TimelinePayload::Command(vibex_core::CommandPayload {
+                    command: "cd /src/app-feat && cargo test".to_string(),
+                    cwd: Some("/src/app-feat".to_string()),
+                    status: vibex_core::CommandStatus::Completed,
+                    exit_code: Some(0),
+                    output_summary: None,
+                    raw_extension: None,
+                })),
+                timeline_entry(TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "keep /src/app-feat in prose".to_string(),
+                    ..Default::default()
+                })),
+            ],
+            native_artifact: Some(NativeSessionCloneArtifact::ClaudeTranscript {
+                jsonl_utf8: transcript,
+            }),
+            native_artifact_omitted: false,
+            source_workspace_root: Some("/src/app-feat".to_string()),
+        };
+        let primary_target = dst_primary.to_string_lossy().into_owned();
+        let worktree_target = dst_worktree.to_string_lossy().into_owned();
+        let result = manager
+            .import_session_clone_bundle(SessionCloneImportRequest {
+                source_workspace_root: "/src/app".to_string(),
+                target_workspace_root: primary_target.clone(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                sessions: vec![ImportCloneSessionEntry {
+                    session: exported,
+                    mapped_runtime_selection: Some(SessionRuntimeSelection::provider(
+                        claude.clone(),
+                        profile_id,
+                        "claude-sonnet-4-5",
+                    )),
+                }],
+                root_map: Some(
+                    PathRewriteMap::default()
+                        .with_pair("/src/app", primary_target.clone())
+                        .with_pair("/src/app-feat", worktree_target.clone()),
+                ),
+                rewrite_prose: false,
+            })
+            .await
+            .expect("import");
+        let mapping = &result.imported_sessions[0];
+        assert!(mapping.native_state_restorable);
+
+        let sep = std::path::MAIN_SEPARATOR;
+        let conn = vibex_db::open_database(&db_path).unwrap();
+        let page =
+            TimelineRepository::fetch_after(&conn, &mapping.target_session.id, None, 50).unwrap();
+        let TimelinePayload::Command(command) = &page.items[0].payload else {
+            panic!("expected command item");
+        };
+        assert_eq!(
+            command.command,
+            format!("cd {worktree_target} && cargo test")
+        );
+        assert_eq!(command.cwd.as_deref(), Some(worktree_target.as_str()));
+        let TimelinePayload::UserMessage(message) = &page.items[1].payload else {
+            panic!("expected user message");
+        };
+        assert_eq!(message.text, "keep /src/app-feat in prose");
+
+        let bindings =
+            RuntimeBindingRepository::list_by_session(&conn, &mapping.target_session.id).unwrap();
+        let native_id = bindings[0].native_session_id.clone().unwrap();
+        let transcript_path = claude_home
+            .join("projects")
+            .join(claude_project_slug(&result.target_workspace_root))
+            .join(format!("{native_id}.jsonl"));
+        let lines: Vec<Value> = fs::read_to_string(transcript_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines[0]["cwd"], worktree_target.as_str());
+        assert_eq!(lines[0]["sessionId"], native_id.as_str());
+        assert_eq!(lines[0]["message"]["content"], "look at /src/app-feat/a.rs");
+        assert_eq!(
+            lines[1]["message"]["content"][0]["input"]["file_path"],
+            format!("{primary_target}{sep}src{sep}lib.rs").as_str()
         );
     }
 
@@ -3091,6 +3299,8 @@ mod tests {
                     session: exported.clone(),
                     mapped_runtime_selection: Some(mapped_selection_b.clone()),
                 }],
+                root_map: None,
+                rewrite_prose: false,
             })
             .await
             .expect("import bundle");
@@ -3160,6 +3370,7 @@ mod tests {
             timeline_items: Vec::new(),
             native_artifact: None,
             native_artifact_omitted: false,
+            source_workspace_root: None,
         };
 
         let result = manager
@@ -3171,6 +3382,8 @@ mod tests {
                     session: exported_session.clone(),
                     mapped_runtime_selection: None,
                 }],
+                root_map: None,
+                rewrite_prose: false,
             })
             .await
             .expect("import should auto-create missing target workspace directory");
@@ -3196,6 +3409,8 @@ mod tests {
                     session: exported_session,
                     mapped_runtime_selection: None,
                 }],
+                root_map: None,
+                rewrite_prose: false,
             })
             .await
             .expect_err("existing regular file must be rejected as workspace root");
@@ -3470,6 +3685,8 @@ mod tests {
                     session: exported.clone(),
                     mapped_runtime_selection: Some(mapped_selection_b),
                 }],
+                root_map: None,
+                rewrite_prose: false,
             })
             .await
             .expect("import antigravity bundle");
@@ -3692,6 +3909,7 @@ mod tests {
                 sidecar_meta_json: None,
             }),
             native_artifact_omitted: false,
+            source_workspace_root: None,
         };
         let result = manager
             .import_session_clone_bundle(SessionCloneImportRequest {
@@ -3702,6 +3920,8 @@ mod tests {
                     session: exported_session,
                     mapped_runtime_selection: None,
                 }],
+                root_map: None,
+                rewrite_prose: false,
             })
             .await
             .expect("corrupt native artifact should degrade cleanly without failing import");

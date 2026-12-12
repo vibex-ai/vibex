@@ -1,10 +1,10 @@
 # Workspace Snapshot, Ephemeral Compute Worker, and Project Port
 
-> Draft design for vibex-ai/vibex#45 (ephemeral compute worker) and #46 (port a
-> complete project between machines). Intended home:
-> `docs/specs/runtime/workspace-snapshot-compute-port.md`, indexed under
-> "Remote, Relay & SSH Runtime" in `docs/specs/README.md`. Status: **proposal,
-> no code yet**.
+> Design for vibex-ai/vibex#45 (ephemeral compute worker) and #46 (port a
+> complete project between machines), indexed under "Remote, Relay & SSH
+> Runtime" in `docs/specs/README.md`. Status: **#46 Phase 1 implemented**
+> (local → local snapshot + multi-root path rewriting, see §10); everything
+> else is still a proposal.
 
 Related references: [Remote Protocol v2](./remote-protocol.md), [Remote Domain APIs](./remote-domain-apis.md),
 [Remote Relay](./remote-relay.md), [Vibex Use](./vibex-use.md), [Worktree Coordinator](./worktree-coordinator.md),
@@ -783,3 +783,86 @@ in move mode; importing sessions before files commit.
     `FullControl` + `MutateFile` + `MutateGit`.
 11. **Temporary git refs.** Created only in a private alternates-backed staging repo,
     namespaced by `snapshotId` (§A.3); the source repository's refs are never written.
+
+---
+
+## 10. Phase 1 Implementation Notes (#46)
+
+What shipped, and where it deliberately differs from the sections above.
+
+**Crate and DTOs.** `crates/workspace-snapshot` (`pack_workspace_snapshot`,
+`restore_workspace_snapshot`, `read_manifest`, `validate_manifest_paths`,
+`sweep_stale_staging_repos`) with the manifest DTOs in
+`crates/core/src/workspace_snapshot.rs`. A local snapshot is a directory:
+`manifest.json` plus `parts/git-bundle` and `parts/blob-pack-NNNN`. The crate
+depends on `vibex-core` and `vibex-bot`; it carries its own minimal git runner
+instead of `vibex-git` because it needs raw stdout bytes, stdin, per-call
+environment, and `-c` overrides that `vibex-git` keeps private.
+
+**Git `all` mode.** As in §A.3, with these refinements:
+
+- Index trees are written with a *copy* of the root's index (`GIT_INDEX_FILE`)
+  and `GIT_OBJECT_DIRECTORY` pointing at the staging repository, so the source
+  repository gains no objects either. If the copy cannot be used (for example a
+  split index), the packer falls back to the source index, whose only side effect
+  is the unreferenced tree objects §A.3 already allows. Unmerged indexes fail
+  with `snapshot_index_unmerged`.
+- Each root's `HEAD` also gets a `refs/vibex-port/<snapshotId>/head/<rootId>`
+  ref in staging, so detached worktree commits that no branch references still
+  travel in the bundle.
+- `refs/stash` is not copied; stashes travel only as the `stash/<n>` refs and
+  are rebuilt with `git stash store` (oldest first).
+- `head` mode packs the primary root only, because its bundle carries no other
+  branch.
+
+**Overlay detection.** Tracked files are compared by their *raw* git blob id
+(computed in process, SHA-1 or SHA-256 to match the repository) against `HEAD`,
+not by `git diff`. A file that git treats as clean but whose working-tree bytes
+differ from the blob because of `autocrlf`/`eol`/filters is therefore shipped in
+the overlay, which is what makes the restore byte-for-byte. Restore makes
+checkout raw by writing `* -text -eol -filter -ident -working-tree-encoding` to
+`$GIT_DIR/info/attributes` (highest precedence) for the duration of the restore,
+together with the `-c core.autocrlf=false -c core.eol=lf -c core.longpaths=true`
+overrides and `GIT_ATTR_NOSYSTEM=1`; the index is refreshed before that file is
+removed so the target's own config does not see phantom changes. On Windows,
+tracked symlinks stored as plain files (`core.symlinks=false`) are packed as
+`symlink` entries.
+
+**Not yet covered.** Non-git workspaces (`snapshot_not_a_git_repository`) and
+submodules (excluded with reason `submodule`). Blob compression is zstd level 3
+per blob; unchanged tracked files are still read once to hash them.
+
+**Restore.** Staging directory `<target parent>/.vibex-port-<importId>/`,
+renamed into place; any failure removes everything restore created. Worktrees
+are recreated after the rename with `git worktree add --no-checkout` at the
+caller's path or `<primary parent>/<source basename>`. Registering a managed
+worktree through `WorktreeCoordinator` (and its `git_managed_worktrees` row) is
+left to the runtime wiring in Phase 2. The restore report lists each root's
+kind and target path, and `RestoreReport::path_rewrite_map()` builds the root
+map for session import. `symlinks: skip` skips only the links that fail to
+create and lists them as `skipped_symlinks`. Post-verify failures set
+`verified = false` but keep the restored copy.
+
+**Secret scan.** The content rules stay in `crates/bot/src/redaction.rs`; a new
+value-free `find_secret_matches` returns rule id + line. They are not moved into
+`vibex-core`, which would then need `regex` and also builds for wasm. Filename
+rules (`filename.dotenv`, `.pem`, `.p12`/`.pfx`, `id_*` without an extension,
+`credentials*.json`) live in the snapshot crate. Findings live only in the
+manifest; nothing in Phase 1 blocks on them.
+
+**Path rewriting.** `PathRewriteMap` and its matcher live in
+`crates/core/src/path_rewrite.rs`, because `SessionCloneImportRequest` carries the
+map. They are applied by `crates/agent/src/session_clone/path_rewrite.rs`.
+Additive serde fields: `ExportedCloneSession.sourceWorkspaceRoot`, plus
+`SessionCloneImportRequest.rootMap` and `.rewriteProse`. Bundles and requests
+written before these fields existed still decode. Each session is rewritten
+against the request's root map plus its *own* source root, so worktree sessions
+no longer map against the bundle's primary root. `remap_workspace_path_string`
+is now a single-pair wrapper over the map, used by the OpenCode, Antigravity,
+and extended importers (multi-root for those stays in Phase 3). For Codex,
+every string leaf of non-prose payloads is rewritten (`session_meta`,
+`turn_context`, tool calls/outputs, `exec_command_*`, `patch_apply_*` keys)
+rather than an enumerated field list. For Claude, `toolUseResult` is rewritten
+too. Deferred: `workspaceBySourceRoot` (sessions still land in the single
+target workspace and their native transcript is placed under it), and the
+hidden root-map `SystemNotice`, which needs a hidden notice variant first.

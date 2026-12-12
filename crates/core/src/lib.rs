@@ -33,6 +33,7 @@ pub mod model_gateway;
 pub mod model_route;
 pub mod operator;
 pub mod pairing_code_link;
+pub mod path_rewrite;
 pub mod permission;
 #[cfg(not(target_family = "wasm"))]
 pub mod process_environment;
@@ -55,6 +56,7 @@ pub mod usage;
 pub mod vibex_use;
 pub mod workbench;
 pub mod workspace;
+pub mod workspace_snapshot;
 
 pub use acp_catalog::{
     ACP_AGENT_HOST_BROWSER_LOGIN_METHODS, ACP_AGENT_MANUAL_VERSION, AcpAgentCatalogEntry,
@@ -690,6 +692,9 @@ pub use terminal_agent::{
 };
 pub use time::unix_timestamp_ms;
 pub mod team;
+pub use path_rewrite::{
+    MAX_PATH_REWRITE_PAIRS, PathRewriteMap, PathRewritePair, PathRewriter, PathStyle,
+};
 pub use session_clone::*;
 pub use team::*;
 pub use timeline::{

@@ -11082,6 +11082,7 @@ version = "0.1.15"
 dependencies = [
  "base64 0.22.1",
  "js-sys",
+ "percent-encoding",
  "semver",
  "serde",
  "serde_json",
@@ -11745,6 +11746,23 @@ dependencies = [
  "serde_json",
  "vibex-core",
  "vibex-ui",
+]
+
+[[package]]
+name = "vibex-workspace-snapshot"
+version = "0.1.14"
+dependencies = [
+ "globset",
+ "icu_normalizer",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
+ "tempfile",
+ "uuid",
+ "vibex-bot",
+ "vibex-core",
+ "zstd",
 ]
 
 [[package]]

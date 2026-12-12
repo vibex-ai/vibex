@@ -2840,6 +2840,8 @@ impl SessionCloneDialog {
                             target_workspace_root: confirmed_root.clone(),
                             workspace_mode: target_mode,
                             sessions: chunk,
+                            root_map: None,
+                            rewrite_prose: false,
                         })
                         .with_idempotency_key(format!("clone-{attempt_id}-chunk-{chunk_idx}")),
                     )
@@ -4669,6 +4671,7 @@ mod tests {
             timeline_items: Vec::new(),
             native_artifact: None,
             native_artifact_omitted: false,
+            source_workspace_root: None,
         }];
 
         let actions = compute_missing_provider_actions(&exported, &[], &[], &[], &[], &[], &[]);
@@ -5075,6 +5078,7 @@ mod tests {
                     }
                 }),
                 native_artifact_omitted: false,
+                source_workspace_root: None,
             },
             mapped_runtime_selection: None,
         };

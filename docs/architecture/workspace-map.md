@@ -18,7 +18,7 @@ tokens. There is no browser or DOM UI product.
 
 ## Crates (`crates/`)
 
-All 38 workspace crates grouped by architectural domain:
+All 39 workspace crates grouped by architectural domain:
 
 ### Core, Model & Runtime
 | Crate | Responsibility |
@@ -49,6 +49,7 @@ All 38 workspace crates grouped by architectural domain:
 | `crates/db` | SQLite persistence, WAL configuration, schema migrations, and durable repositories |
 | `crates/fs` | Workspace filesystem service with path canonicalization, revision guards, and symlink safety |
 | `crates/git` | Git status, staging, commit, diff, branch checkout, and managed worktree lifecycle |
+| `crates/workspace-snapshot` | Workspace Snapshot packer/unpacker: git bundle via a private staging repo, byte-for-byte overlay, path safety, secret-scan hook, staged restore |
 | `crates/terminal` | PTY ownership, `TerminalManager`, and bounded terminal session lifecycle |
 | `crates/content` | Native PDF, Office document, and terminal content rendering/inspection adapters |
 | `crates/diagnostics` | Redacted diagnostic bundle export and support evidence collection |

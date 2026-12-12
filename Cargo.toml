@@ -46,6 +46,7 @@ members = [
   "crates/vibex-ui",
   "crates/vibex-terminal-ui",
   "crates/vibex-tui",
+  "crates/workspace-snapshot",
   "apps/tui",
 ]
 resolver = "3"

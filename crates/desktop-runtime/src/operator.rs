@@ -2664,6 +2664,8 @@ impl OperatorPort for RuntimeOperatorPort {
                     target_workspace_root: target_workspace_root.clone(),
                     workspace_mode,
                     sessions: entries,
+                    root_map: None,
+                    rewrite_prose: false,
                 })
                 .await?;
             target_project_id = Some(result.target_project_id);
