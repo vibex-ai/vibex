@@ -140,11 +140,19 @@ SnapshotHaveQuery     { snapshotId, blobHashes[] (≤ 4096/page), gitOids[] } ->
    - `none` — no `.git`; worker default for build/test jobs.
    - `head` — `git bundle create <f> HEAD` (plus `--not <prerequisites>` when the
      receiver already has commits). Worker opt-in for jobs that need `git describe`.
-   - `all` — #46 default. Before bundling, write each `stash@{n}` to a temporary
-     ref `refs/vibex-port/stash/<n>` and each root's index as
-     `refs/vibex-port/index/<rootId>` (commit wrapping `git write-tree`), then
-     `git bundle create <f> --all`; delete the temporary refs afterwards in a
-     `finally` path. Stash *messages* go in the manifest (bundles keep no reflog).
+   - `all` — #46 default. The source repository's `refs/` are **never mutated**.
+     The packer creates a private staging repository
+     `<runtime tmp>/vibex-snapshot-<snapshotId>.git` whose `objects/info/alternates`
+     points at the source object store, copies the source refs into it
+     (`for-each-ref` → `update-ref`), and adds the extra refs only there:
+     `refs/vibex-port/<snapshotId>/stash/<n>` for each `stash@{n}` and
+     `refs/vibex-port/<snapshotId>/index/<rootId>` for each root's index (a commit
+     wrapping `git write-tree`). `git bundle create <f> --all` runs against the
+     staging repository, which is then deleted. A crash leaves only that staging
+     directory, which the runtime sweeps by prefix on start; nothing stale can be
+     pushed by a later `git push --all`. The only side effect on the source is
+     unreferenced loose objects from `write-tree`, which normal `git gc` removes.
+     Stash *messages* go in the manifest (bundles keep no reflog).
 3. Files per root: `tracked_modified` and `untracked` (non-ignored) by default;
    `ignored_selected` only when matched by explicit `ignoredGlobs`; deletions of
    tracked files listed in `deletions`. Worker jobs with `gitMode: none` include
@@ -210,6 +218,36 @@ SnapshotHaveQuery     { snapshotId, blobHashes[] (≤ 4096/page), gitOids[] } ->
 | File count | 200,000 | |
 | Manifest JSON | 16 MiB, sent as its own part | so a large manifest never exceeds a frame |
 | Free disk precheck | receiver needs ≥ 2× declared size | fail before first chunk |
+
+**Cross-platform rules** [I] — Windows desktops are first-class sources, targets and
+clients from day one (only native Windows *workers* wait for Phase 4):
+
+- **Byte-for-byte content.** Overlay blobs are read, hashed, packed and restored as raw
+  bytes with no `core.autocrlf`/`eol`/filter conversion: the packer reads working-tree
+  bytes directly (never through `git show`/smudge), and the restorer writes them directly
+  and runs `git checkout` / `git read-tree` with `-c core.autocrlf=false -c core.eol=lf`
+  overrides plus `GIT_ATTR_NOSYSTEM=1`, so post-verify SHA-256 checks match and no
+  phantom dirty files appear across Windows ↔ POSIX ports. The source's own
+  `.gitattributes` is carried as an ordinary file; the target's normal git config applies
+  only after restore completes.
+- **Executable bits.** Mode is taken from the git index (`100755`) for tracked files and
+  from the filesystem only where it is meaningful (POSIX); a Windows source therefore
+  preserves `+x` for `./gradlew` and hooks. Untracked files from a Windows source default
+  to `100644` unless the manifest marks them executable.
+- **Filenames.** The manifest stores NFC-normalised, `/`-separated relative paths. Before
+  restoring onto a target platform the validator rejects (with the offending path) case
+  collisions on case-insensitive targets, NFC/NFD collisions on APFS, and on Windows:
+  `< > : " | ? *`, control characters, trailing dots/spaces, reserved device names
+  (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, with or without an extension),
+  and paths longer than 260 characters unless restore uses `\\?\` long paths (Windows
+  restore always does). Error: `snapshot_path_unrepresentable { path, target_os, reason }`.
+- **Symlinks.** Packed as link targets, never followed. On a Windows target without
+  `SeCreateSymbolicLinkPrivilege` / Developer Mode, restore fails with an actionable
+  `snapshot_symlink_unsupported` listing the links, unless the user chose
+  `symlinks: skip` (recorded in the manifest and in the post-restore report); links are
+  never silently downgraded to copies.
+- **Absolute paths in metadata** (worktree roots, path rewrite maps) carry their source
+  OS so the rewrite can convert drive-letter ↔ POSIX forms (§C.3).
 
 ### 4. Validation & Error Matrix [I]
 
@@ -312,6 +350,17 @@ WipeReceipt { jobId|leaseId, removedBytes, verifiedAbsent: bool, completedAtMs }
   clients listing devices would fail to decode it.
 - `compute_exec.v1` is honoured only from a `compute_worker` device; the role is fixed
   when the pairing code/offer is minted.
+- **Minting is separate from client pairing.** A worker code is created only by a
+  dedicated action ("Add compute worker" in Remote access, or
+  `vibex-server worker pair --runtime <url>` on the worker printing a code the desktop
+  confirms). The role is stored server-side on the pairing record (a `device_role`
+  column next to the code/offer hash), never read from the claim body, and never
+  appears in offers rendered for phones or desktops.
+- **Binding is enforced both ways at claim time.** A worker claim presents
+  `client_type = compute_worker` in its hello; a regular code claimed by a worker, or a
+  worker code claimed by a phone/desktop/TUI client, fails with
+  `remote_pairing_role_mismatch` and consumes nothing (the code stays claimable by the
+  intended kind until it expires).
 - `ComputeRuntime` **[I]** (`crates/desktop-runtime/src/compute.rs`, mirroring
   `PhoneRuntime`) keeps a per-worker enable flag (like `set_device_allowed` **[V]**)
   and a `RemoteComputeDriver` that wraps `call_device_rpc`. Generalise the gateway
@@ -437,6 +486,16 @@ New `VibexUseTool` variants, gated by a new capability snapshot field
   `AcpTerminalHost` **[V]** that transparently routes matching ACP `terminal/create`
   commands (user-configured patterns such as `cargo test*`) to the worker.
 
+**OS-neutral worker abstractions** [I]. Process-tree teardown, private directory
+creation and shell execution sit behind one `WorkerPlatform` trait in the worker crate:
+`spawn(job) -> ProcessTree` (Unix process groups, cgroup v2 when available; Windows Job
+Objects later), `private_dir(path)` (`0700` on POSIX; owner-only ACL on Windows),
+`shell(command)` (POSIX `sh -c`; `pwsh -NoProfile -Command` / `cmd /C` on Windows) and
+`wipe(path)` (no symlink following on any OS). The protocol and manifest name no OS
+primitives, so a native Windows worker in Phase 4 needs a new trait implementation, not
+a protocol or manifest change. `device.exec.status` reports `os`, `arch` and the shells
+the worker offers so clients can pick `argv` vs `command` forms.
+
 ### 5. Validation & Error Matrix [I]
 
 | Condition | Result |
@@ -504,11 +563,18 @@ ExportedCloneSession      += { sourceWorkspaceRoot, sourceWorkspaceMode, timelin
 PortMode = copy | move
 ```
 
-Action classes **[I]**: new `RemoteActionClass::ExportWorkspace` (full_control only)
-for export/preview/download; `PrepareWorkspaceImport`/`Upload`/`Commit` require
-`MutateFile` + `MutateGit`. Today clone export needs only `ReadAgentSession` **[V]**,
-which is acceptable for transcripts but too weak for a whole tree including
-ignored `.env` files.
+Permissions **[I]**: **no new `RemoteActionClass` in v1.** `RemoteActionClass`
+(`crates/core/src/remote.rs:440` **[V]**) is a plain `snake_case` enum without an
+unknown fallback, and `remote_permissions_for_level` serializes it into
+`RemoteHelloAckV2.device_permissions` and `RemotePairingOfferSummary.granted_permissions`
+**[V]**; a new variant would make existing mobile/desktop/TUI clients fail to decode the
+handshake or a pairing offer. Instead, export/preview/download are gated server-side on
+`permission_level == FullControl` **and** the existing `MutateFile` + `MutateGit`
+classes; `PrepareWorkspaceImport`/`Upload`/`Commit` require `MutateFile` + `MutateGit`.
+Today clone export needs only `ReadAgentSession` **[V]**, which is acceptable for
+transcripts but too weak for a whole tree including ignored `.env` files. A
+finer-grained class can come later, only after `RemoteActionClass` gains an unknown-safe
+fallback and that has shipped for a release cycle.
 
 ### 3. Contracts
 
@@ -530,10 +596,12 @@ A persisted desktop journal (`port_jobs` **[I]**) lets the dialog resume after r
 `<target parent>/.vibex-port-<importId>/` then renamed into place on the same
 filesystem; any failure removes staging and leaves the target untouched):
 
-1. `git init` → `git fetch <bundle> 'refs/*:refs/*'` (excluding `refs/vibex-port/*`
-   into a temp namespace) → set `HEAD` to the source branch (or detached oid).
+1. `git init` → `git fetch <bundle> 'refs/*:refs/*'` with
+   `refs/vibex-port/<snapshotId>/*` fetched into the staging directory's own
+   namespace only → set `HEAD` to the source branch (or detached oid).
 2. Stashes: for `n = max..0`, `git stash store -m <message> <oid>` so
-   `git stash list` order matches; then delete `refs/vibex-port/stash/*`.
+   `git stash list` order matches; then delete `refs/vibex-port/<snapshotId>/*`
+   (the staging directory is discarded either way).
 3. Primary root: `git checkout` the branch, apply the overlay (write blobs, apply
    deletions, set exec bits, recreate symlinks), then `git read-tree` the
    `indexTrees` entry so staged-vs-unstaged state matches.
@@ -615,7 +683,7 @@ lifting the 32 MiB staged cap and adding per-chunk hashes.
 
 | Condition | Result |
 | --- | --- |
-| Device lacks `ExportWorkspace` / `MutateFile`+`MutateGit` | `remote_permission_denied` before staging |
+| Device is not `FullControl` or lacks `MutateFile`+`MutateGit` | `remote_permission_denied` before staging |
 | Target path conflict | `port_target_conflict` / `port_target_dirty` with path diagnostic |
 | Bundle fetch / stash store / worktree create fails | `port_git_restore_failed` with step; staging removed; no sessions imported |
 | Post-verify hash mismatch | `port_verify_failed`; move mode blocked; copy kept for inspection only if the user chooses |
@@ -650,7 +718,8 @@ in move mode; importing sessions before files commit.
 ## 7. Security Considerations
 
 - **Least privilege per role.** Workers get zero `RemoteActionClass` on client runtimes;
-  client runtimes get only `device.exec.*` on workers; port export needs `ExportWorkspace`.
+  client runtimes get only `device.exec.*` on workers; port export needs a `FullControl`
+  device holding `MutateFile` + `MutateGit` (no new action class, see §C.2).
 - **Data at rest.** Worker source exists only under `jobs/`/`leases/` and is wiped with a
   verified receipt; build caches are labelled source-derived; port staging is 0700 and
   TTL-swept. Redacted audit rows (remote audit rules **[V]**) for worker pairing/role, job
@@ -681,26 +750,36 @@ in move mode; importing sessions before files commit.
 | --- | --- | --- |
 | 0 | This spec merged; `docs/specs/README.md` index row | same |
 | 1 | **First PR:** `crates/workspace-snapshot` packer/unpacker (git `all` mode with stash + index refs, overlay of untracked/selected ignored, manifest, hashes, path safety, secret hook) + `PathRewriteMap` replacing `remap_workspace_path_string` for every root incl. worktrees, applied to Vibex timeline + Claude + Codex importers; per-session `sourceWorkspaceRoot` in the bundle. Local→local only (no remote RPCs), fixture tests from §A.6/§C.6. | **First PR:** core DTOs + `compute_exec.v1` constant, `RemoteDeviceRole` column/migration with the empty action-class mapping, capability-aware connection selection in the gateway, and `device.exec.status` end-to-end (worker subcommand skeleton that pairs and answers status). No exec yet. |
-| 2 | Remote snapshot RPCs (`ExportWorkspace` class, chunk RPCs with per-chunk hash + device binding + activity TTL), dialog Workspace step with preview, conflict matrix, resume journal. | Job engine (tempdir isolation, submit/read/cancel/collect/release, wipe receipts, crash sweep), `ComputeRuntime` + ledger, `vibex_remote_exec` / `vibex_remote_job` / `vibex_remote_job_cancel`, approvals, desktop status view. |
+| 2 | Remote snapshot RPCs (`FullControl` + `MutateFile`/`MutateGit` gate, chunk RPCs with per-chunk hash + device binding + activity TTL), dialog Workspace step with preview, conflict matrix, resume journal. | Job engine (tempdir isolation, submit/read/cancel/collect/release, wipe receipts, crash sweep), `ComputeRuntime` + ledger, `vibex_remote_exec` / `vibex_remote_job` / `vibex_remote_job_cancel`, approvals, desktop status view. |
 | 3 | Move mode, same-repo adopt, OpenCode/Antigravity/generic rewrite with all roots, native artifacts on snapshot parts, binary-frame fast path. | Leases + incremental `have`, dependency caches, fairness tuning, container isolation, artifacts download, optional `RemoteAcpTerminalHost`. |
 | 4 | Direct runtime-to-runtime transfer, rsync-over-SSH fast path for SSH targets. | Native Windows worker; multi-worker selection policies. |
 
 ---
 
-## 9. Open Questions
+## 9. Resolved Decisions (from review on #50)
 
-1. **Containers by default?** Proposal: temp dir + dedicated user by default (works
-   on macOS too), container opt-in via `compute_exec.container.v1`. Strong enough?
-2. **Cache partitioning.** Default `(client runtime, project)`. Share dependency caches
-   across runtimes of the same human? Vibex has no cross-runtime user identity, only
-   devices **[I, from reading the trust model]**.
-3. **Worker process form.** A `vibex-server worker` subcommand or `apps/worker`; can
-   it reuse `vibex-remote-client` transport unchanged?
-4. **Direct runtime-to-runtime transfer** for #46 (needs a new short-lived transfer
-   grant primitive). Needed in v1 for >1 GB repos, or is relaying via the desktop OK?
-5. **Prose rewriting** default off. Is the injected root-map notice enough?
-6. **Transcript secrets.** Redaction breaks prompt-cache prefixes; warn + exclude only?
-7. **Move-mode source files.** Leave in place (v1) or relocate; write a marker file?
-8. **`command` vs `argv`.** Require `argv` to reduce shell-injection-shaped calls?
-9. **Worker-side per-client approval** at pairing, in addition to the client-side
-   enable flag?
+1. **Isolation.** Private temp dir + dedicated unprivileged worker user by default
+   (works on macOS too); containers are opt-in via `compute_exec.container.v1`.
+2. **Caches.** Partition by `(client runtime, project)`. Build caches (`target/`, …) are
+   off by default and never shared across clients; third-party dependency caches are
+   opt-in per worker config.
+3. **Worker process form.** `vibex-server worker` subcommand, reusing packaging and
+   `vibex-remote-client`'s existing `DeviceRpcHandler`.
+4. **#46 transfer path.** Stream chunks through the desktop in v1 with bounded in-flight
+   data (never buffering whole parts in memory); direct runtime-to-runtime and
+   rsync-over-SSH stay in Phase 4.
+5. **Prose rewriting.** Default `false`; inject a hidden `SystemNotice` carrying the root
+   map instead.
+6. **Transcript secrets.** Warn and let the user exclude; never mutate native transcripts
+   in place (keeps prompt-cache prefixes and resume fidelity).
+7. **Move-mode source files.** Left untouched on disk in v1; sessions are archived via
+   CAS and the project is marked as moved.
+8. **`command` vs `argv`.** Keep both. Safety comes from human approval, worker
+   isolation and `envAllowlist`, not from forbidding compound shell commands.
+9. **Worker-side approval.** Intentional pairing on the worker CLI plus
+   `compute-worker.json` allow/deny lists and per-client quotas; no extra interactive
+   prompt.
+10. **Permissions.** No new `RemoteActionClass` in v1 (§C.2); export is gated on
+    `FullControl` + `MutateFile` + `MutateGit`.
+11. **Temporary git refs.** Created only in a private alternates-backed staging repo,
+    namespaced by `snapshotId` (§A.3); the source repository's refs are never written.
