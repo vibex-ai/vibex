@@ -1501,7 +1501,7 @@ fn apply_shared_provider_to_legacy(
     sync_protocol_pins(legacy, provider);
     legacy.configured_models = match configured_models {
         Some(models) => models.to_vec(),
-        None => legacy_configured_models_from_model_provider(provider, &before),
+        None => legacy_configured_models_from_model_provider(provider, &before, legacy),
     };
     finish_legacy_row(legacy, &before)
 }
@@ -1619,11 +1619,13 @@ fn is_model_gateway_row(legacy: &ProviderProfile) -> bool {
 /// The record's Model list as one Agent can actually call it.
 ///
 /// A shared Provider is one catalogue for every Agent that binds it, and the
-/// Agents do not all speak the same protocols: which wire a Model is called with
-/// is a property of the Agent's binding, not of the record. So a Model keeps the
-/// protocol it already had on this row, a new one inherits the row's own pin,
-/// and anything that resolves to a protocol this Agent does not declare is left
-/// out — one unreachable Model must not make the whole binding unsupported.
+/// Agents do not all speak the same protocols. When a shared Model declares its
+/// own `wireApi` and this Agent speaks it, that declaration wins so protocol
+/// edits on the shared Provider reach bound multi-protocol Agents instead of
+/// staying pinned to an earlier value. Otherwise the Model keeps the protocol
+/// it already had on this row while the Provider still publishes it, falls back
+/// to an unsupported declaration so the interface filter below can omit it, and
+/// finally inherits the row's current pin (after [`sync_protocol_pins`]).
 ///
 /// `interfaces` is empty for an Agent with no registered descriptor. That reads
 /// as "unknown, do not narrow": the record's whole list is offered.
@@ -1633,16 +1635,32 @@ fn configured_models_for_agent(
     current: &ProviderProfile,
     interfaces: &[vibex_core::AgentModelInterfaceDescriptor],
 ) -> Vec<ProviderConfiguredModel> {
-    let pinned = provider_option(previous, LEGACY_WIRE_API_OPTION_KEY)
+    let pinned = provider_option(current, LEGACY_WIRE_API_OPTION_KEY)
         .and_then(|value| ProviderModelWireApi::from_wire_protocol_id(&value));
+    let published = published_provider_wire_apis(provider);
+    let provider_publishes =
+        |wire_api: ProviderModelWireApi| published.is_empty() || published.contains(&wire_api);
+    let agent_accepts = |wire_api: ProviderModelWireApi| {
+        interfaces.is_empty()
+            || interfaces
+                .iter()
+                .any(|interface| interface.wire_protocol_id == wire_api.wire_protocol_id())
+    };
     let mut models: Vec<ProviderConfiguredModel> = Vec::new();
     for model in &provider.configured_models {
-        let wire_api = previous
+        let declared = model.metadata.iter().find_map(shared_model_wire_api);
+        let previous_wire = previous
             .configured_models
             .iter()
             .find(|known| known.id == model.id)
-            .and_then(|known| known.wire_api)
-            .or_else(|| model.metadata.iter().find_map(shared_model_wire_api))
+            .and_then(|known| known.wire_api);
+        let wire_api = declared
+            .filter(|wire_api| agent_accepts(*wire_api))
+            .or_else(|| {
+                previous_wire
+                    .filter(|wire_api| provider_publishes(*wire_api) && agent_accepts(*wire_api))
+            })
+            .or(declared)
             .or(pinned);
         if !interfaces.is_empty() {
             let protocol = legacy_wire_protocol(current, wire_api, interfaces);
@@ -1662,6 +1680,24 @@ fn configured_models_for_agent(
         });
     }
     models
+}
+
+/// The protocols explicitly published by a shared Provider's endpoints.
+fn published_provider_wire_apis(provider: &ModelProviderProfile) -> Vec<ProviderModelWireApi> {
+    let mut protocols = Vec::new();
+    for endpoint in &provider.endpoints {
+        let Some(wire_api) = endpoint
+            .wire_protocol_id
+            .as_deref()
+            .and_then(ProviderModelWireApi::from_wire_protocol_id)
+        else {
+            continue;
+        };
+        if !protocols.contains(&wire_api) {
+            protocols.push(wire_api);
+        }
+    }
+    protocols
 }
 
 /// The protocol a shared Model declares for itself, if it declares one.
@@ -1888,33 +1924,49 @@ fn primary_legacy_base_url(provider: &ModelProviderProfile) -> Option<String> {
         .filter(|url| !url.is_empty())
 }
 
-/// Rebuilds the legacy Model list, keeping each Model's declared protocol.
+/// Rebuilds the legacy Model list, keeping each Model's declared protocol in
+/// step with the shared Provider.
 ///
-/// A v2 catalogue entry does not carry a wire protocol: the protocol belongs to
-/// the Agent binding that selects the Model, not to the shared Provider. The
-/// legacy Profile is where the declaration lives, so a Model the two shapes
-/// share keeps the protocol it already had, and one v2 newly offers inherits
-/// the Provider's pinned protocol.
+/// When a shared Model declares a `wireApi` this Agent speaks, that declaration
+/// takes precedence over a stale value on the previous row. Otherwise the Model
+/// keeps its previous protocol while the Provider still publishes it, or
+/// inherits the row's current pin (after [`sync_protocol_pins`]).
 fn legacy_configured_models_from_model_provider(
     provider: &ModelProviderProfile,
     previous: &ProviderProfile,
+    current: &ProviderProfile,
 ) -> Vec<ProviderConfiguredModel> {
-    let pinned = provider_option(previous, LEGACY_WIRE_API_OPTION_KEY)
+    let pinned = provider_option(current, LEGACY_WIRE_API_OPTION_KEY)
         .and_then(|value| ProviderModelWireApi::from_wire_protocol_id(&value));
+    let published = published_provider_wire_apis(provider);
+    let provider_publishes =
+        |wire_api: ProviderModelWireApi| published.is_empty() || published.contains(&wire_api);
     provider
         .configured_models
         .iter()
-        .map(|model| ProviderConfiguredModel {
-            id: model.id.clone(),
-            display_name: model.display_name.clone(),
-            enabled: model.enabled,
-            wire_api: previous
+        .map(|model| {
+            let declared = shared_model_wire_api_of(model);
+            let previous_wire = previous
                 .configured_models
                 .iter()
                 .find(|known| known.id == model.id)
-                .and_then(|known| known.wire_api)
-                .or(pinned),
-            capabilities: model.capabilities.clone(),
+                .and_then(|known| known.wire_api);
+            let wire_api = declared
+                .filter(|wire_api| agent_speaks(current, *wire_api))
+                .or_else(|| {
+                    previous_wire.filter(|wire_api| {
+                        provider_publishes(*wire_api) && agent_speaks(current, *wire_api)
+                    })
+                })
+                .or(declared)
+                .or(pinned);
+            ProviderConfiguredModel {
+                id: model.id.clone(),
+                display_name: model.display_name.clone(),
+                enabled: model.enabled,
+                wire_api,
+                capabilities: model.capabilities.clone(),
+            }
         })
         .collect()
 }
@@ -3272,6 +3324,9 @@ fn legacy_wire_protocol_for(
 
 fn legacy_opencode_default_wire_protocol(profile: &ProviderProfile) -> &'static str {
     if let Some(value) = provider_option(profile, "wireApi") {
+        if let Some(wire_api) = ProviderModelWireApi::from_wire_protocol_id(&value) {
+            return wire_api.wire_protocol_id();
+        }
         let value = value.to_ascii_lowercase().replace(['-', ' '], "_");
         return if value.contains("anthropic") || value == "messages" {
             WIRE_PROTOCOL_ANTHROPIC_MESSAGES
@@ -3303,6 +3358,11 @@ fn legacy_sdk_adapter(agent_id: &AgentId, wire_protocol_id: &str) -> Option<Stri
         WIRE_PROTOCOL_OPENAI_RESPONSES => Some("@ai-sdk/openai".to_string()),
         WIRE_PROTOCOL_OPENAI_CHAT_COMPLETIONS => Some("@ai-sdk/openai-compatible".to_string()),
         WIRE_PROTOCOL_ANTHROPIC_MESSAGES => Some("@ai-sdk/anthropic".to_string()),
+        vibex_core::WIRE_PROTOCOL_GOOGLE_GENERATIVE_AI => Some("@ai-sdk/google".to_string()),
+        vibex_core::WIRE_PROTOCOL_GOOGLE_VERTEX => Some("@ai-sdk/google-vertex".to_string()),
+        vibex_core::WIRE_PROTOCOL_AWS_BEDROCK_CONVERSE => {
+            Some("@ai-sdk/amazon-bedrock".to_string())
+        }
         _ => None,
     }
 }
@@ -4428,6 +4488,347 @@ mod tests {
                 .filter(|header| header.name == OPENCODE_SESSION_HEADER)
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn legacy_opencode_default_wire_protocol_recognizes_google_vertex_and_bedrock() {
+        for wire_api in [
+            ProviderModelWireApi::GoogleGenerativeAi,
+            ProviderModelWireApi::GoogleVertex,
+            ProviderModelWireApi::AwsBedrockConverse,
+            ProviderModelWireApi::AnthropicMessages,
+            ProviderModelWireApi::OpenaiResponses,
+            ProviderModelWireApi::OpenaiChatCompletions,
+        ] {
+            let mut profile = ProviderProfile::local_default(ProviderKind::Acp);
+            profile.provider_options.entries.push(ProviderBindingMetadata {
+                key: "wireApi".to_string(),
+                value: wire_api.wire_protocol_id().to_string(),
+            });
+            assert_eq!(
+                legacy_opencode_default_wire_protocol(&profile),
+                wire_api.wire_protocol_id()
+            );
+        }
+    }
+
+    #[test]
+    fn sync_shared_provider_updates_opencode_model_wire_api_when_declared_changes() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        apply_migrations(&mut conn).unwrap();
+
+        let now = 200;
+        let shared = ModelProviderProfile {
+            id: ModelProviderProfileId::new(),
+            legacy_provider_profile_id: None,
+            display_name: "Magpie".to_string(),
+            vendor_hint: None,
+            endpoints: vec![
+                ModelProviderEndpoint {
+                    id: "openai-responses".to_string(),
+                    kind: ModelProviderEndpointKind::Api,
+                    url: "http://127.0.0.1:3425/v1".to_string(),
+                    wire_protocol_id: Some(WIRE_PROTOCOL_OPENAI_RESPONSES.to_string()),
+                },
+                ModelProviderEndpoint {
+                    id: "google".to_string(),
+                    kind: ModelProviderEndpointKind::Api,
+                    url: "http://127.0.0.1:3425/v1beta".to_string(),
+                    wire_protocol_id: Some(
+                        vibex_core::WIRE_PROTOCOL_GOOGLE_GENERATIVE_AI.to_string(),
+                    ),
+                },
+            ],
+            proxy_policy: ModelProviderProxyPolicy::InheritSystem,
+            credentials: Vec::new(),
+            configured_models: vec![ModelProviderCatalogEntry {
+                id: "remote-magpie/agentrouter-gemini/gemini-4-neon".to_string(),
+                display_name: None,
+                enabled: true,
+                metadata: vec![ProviderBindingMetadata {
+                    key: "wireApi".to_string(),
+                    value: WIRE_PROTOCOL_OPENAI_RESPONSES.to_string(),
+                }],
+                capabilities: Default::default(),
+            }],
+            default_model_id: Some("remote-magpie/agentrouter-gemini/gemini-4-neon".to_string()),
+            headers: Vec::new(),
+            metadata: Default::default(),
+            status: ModelProviderProfileStatus::Enabled,
+            revision: 1,
+            created_at_ms: now,
+            updated_at_ms: now,
+            deleted_at_ms: None,
+        };
+        ModelProviderProfileRepository::insert(&conn, &shared).unwrap();
+
+        let mut legacy = ProviderProfile::local_default(ProviderKind::Acp);
+        legacy.id = ProviderProfileId::new();
+        legacy.agent_id = AgentId::parse("opencode").unwrap();
+        legacy.status = ProviderProfileStatus::Enabled;
+        legacy.base_url = Some("http://127.0.0.1:3425/v1".to_string());
+        legacy.default_model = Some("remote-magpie/agentrouter-gemini/gemini-4-neon".to_string());
+        legacy.configured_models = vec![ProviderConfiguredModel {
+            id: "remote-magpie/agentrouter-gemini/gemini-4-neon".to_string(),
+            display_name: None,
+            enabled: true,
+            wire_api: Some(ProviderModelWireApi::OpenaiResponses),
+            capabilities: Default::default(),
+        }];
+        legacy.provider_options.entries.push(ProviderBindingMetadata {
+            key: "wireApi".to_string(),
+            value: WIRE_PROTOCOL_OPENAI_RESPONSES.to_string(),
+        });
+        ProviderProfileRepository::insert(&conn, &legacy).unwrap();
+
+        let mut records = map_legacy_projection_records(&conn, &legacy).unwrap();
+        records.binding.model_provider_profile_id = Some(shared.id.clone());
+        AgentRuntimeProfileRepository::insert(&conn, &records.agent_runtime).unwrap();
+        AgentModelProviderBindingRepository::insert(&conn, &records.binding).unwrap();
+
+        // Update the shared Provider model's declared wireApi from openai_responses to google_generative_ai.
+        let mut updated = shared.clone();
+        updated.configured_models[0].metadata = vec![ProviderBindingMetadata {
+            key: "wireApi".to_string(),
+            value: vibex_core::WIRE_PROTOCOL_GOOGLE_GENERATIVE_AI.to_string(),
+        }];
+        updated.revision = 2;
+        updated.updated_at_ms = now + 1;
+        ModelProviderProfileRepository::update(&conn, &updated, 1).unwrap();
+
+        let descriptor = AgentModelProviderBindingRepository::get(&conn, &records.binding.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            descriptor.configured_models[0].wire_protocol_id,
+            WIRE_PROTOCOL_OPENAI_RESPONSES
+        );
+
+        ProviderProjectionCompatibilityRepository::sync_shared_provider_to_bindings(
+            &conn, &updated,
+        )
+        .unwrap();
+
+        let synced_legacy = ProviderProfileRepository::get(&conn, &legacy.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            synced_legacy.configured_models[0].wire_api,
+            Some(ProviderModelWireApi::GoogleGenerativeAi)
+        );
+
+        let synced_binding = AgentModelProviderBindingRepository::get(&conn, &records.binding.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            synced_binding.configured_models[0].wire_protocol_id,
+            vibex_core::WIRE_PROTOCOL_GOOGLE_GENERATIVE_AI
+        );
+        assert_eq!(
+            synced_binding.configured_models[0].sdk_adapter_id.as_deref(),
+            Some("@ai-sdk/google")
+        );
+    }
+
+    #[test]
+    fn sync_shared_provider_moves_unpinned_model_wire_api_when_endpoint_protocol_replaces_old() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        apply_migrations(&mut conn).unwrap();
+
+        let now = 300;
+        let shared = ModelProviderProfile {
+            id: ModelProviderProfileId::new(),
+            legacy_provider_profile_id: None,
+            display_name: "Single Endpoint Gateway".to_string(),
+            vendor_hint: None,
+            endpoints: vec![ModelProviderEndpoint {
+                id: "api".to_string(),
+                kind: ModelProviderEndpointKind::Api,
+                url: "https://gateway.example.invalid/v1".to_string(),
+                wire_protocol_id: Some(WIRE_PROTOCOL_OPENAI_RESPONSES.to_string()),
+            }],
+            proxy_policy: ModelProviderProxyPolicy::InheritSystem,
+            credentials: Vec::new(),
+            configured_models: vec![ModelProviderCatalogEntry {
+                id: "gemini-4-neon".to_string(),
+                display_name: None,
+                enabled: true,
+                metadata: Vec::new(),
+                capabilities: Default::default(),
+            }],
+            default_model_id: Some("gemini-4-neon".to_string()),
+            headers: Vec::new(),
+            metadata: Default::default(),
+            status: ModelProviderProfileStatus::Enabled,
+            revision: 1,
+            created_at_ms: now,
+            updated_at_ms: now,
+            deleted_at_ms: None,
+        };
+        ModelProviderProfileRepository::insert(&conn, &shared).unwrap();
+
+        let mut legacy = ProviderProfile::local_default(ProviderKind::Acp);
+        legacy.id = ProviderProfileId::new();
+        legacy.agent_id = AgentId::parse("opencode").unwrap();
+        legacy.status = ProviderProfileStatus::Enabled;
+        legacy.base_url = Some("https://gateway.example.invalid/v1".to_string());
+        legacy.default_model = Some("gemini-4-neon".to_string());
+        legacy.configured_models = vec![ProviderConfiguredModel {
+            id: "gemini-4-neon".to_string(),
+            display_name: None,
+            enabled: true,
+            wire_api: Some(ProviderModelWireApi::OpenaiResponses),
+            capabilities: Default::default(),
+        }];
+        legacy.provider_options.entries.push(ProviderBindingMetadata {
+            key: "wireApi".to_string(),
+            value: WIRE_PROTOCOL_OPENAI_RESPONSES.to_string(),
+        });
+        ProviderProfileRepository::insert(&conn, &legacy).unwrap();
+
+        let mut records = map_legacy_projection_records(&conn, &legacy).unwrap();
+        records.binding.model_provider_profile_id = Some(shared.id.clone());
+        AgentRuntimeProfileRepository::insert(&conn, &records.agent_runtime).unwrap();
+        AgentModelProviderBindingRepository::insert(&conn, &records.binding).unwrap();
+
+        // Replace the Provider's sole endpoint protocol with google_generative_ai.
+        let mut updated = shared.clone();
+        updated.endpoints = vec![ModelProviderEndpoint {
+            id: "api".to_string(),
+            kind: ModelProviderEndpointKind::Api,
+            url: "https://gateway.example.invalid/v1beta".to_string(),
+            wire_protocol_id: Some(vibex_core::WIRE_PROTOCOL_GOOGLE_GENERATIVE_AI.to_string()),
+        }];
+        updated.revision = 2;
+        updated.updated_at_ms = now + 1;
+        ModelProviderProfileRepository::update(&conn, &updated, 1).unwrap();
+
+        ProviderProjectionCompatibilityRepository::sync_shared_provider_to_bindings(
+            &conn, &updated,
+        )
+        .unwrap();
+
+        let synced_legacy = ProviderProfileRepository::get(&conn, &legacy.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            provider_option(&synced_legacy, "wireApi").as_deref(),
+            Some(vibex_core::WIRE_PROTOCOL_GOOGLE_GENERATIVE_AI)
+        );
+        assert_eq!(
+            synced_legacy.configured_models[0].wire_api,
+            Some(ProviderModelWireApi::GoogleGenerativeAi)
+        );
+
+        let synced_binding = AgentModelProviderBindingRepository::get(&conn, &records.binding.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            synced_binding.configured_models[0].wire_protocol_id,
+            vibex_core::WIRE_PROTOCOL_GOOGLE_GENERATIVE_AI
+        );
+        assert_eq!(
+            synced_binding.configured_models[0].sdk_adapter_id.as_deref(),
+            Some("@ai-sdk/google")
+        );
+    }
+
+    #[test]
+    fn sync_shared_provider_filters_unreachable_declared_protocol_for_single_protocol_agent() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        apply_migrations(&mut conn).unwrap();
+
+        let now = 400;
+        let shared = ModelProviderProfile {
+            id: ModelProviderProfileId::new(),
+            legacy_provider_profile_id: None,
+            display_name: "Multi-protocol Relay".to_string(),
+            vendor_hint: None,
+            endpoints: vec![
+                ModelProviderEndpoint {
+                    id: "openai".to_string(),
+                    kind: ModelProviderEndpointKind::Api,
+                    url: "https://relay.example.invalid/v1".to_string(),
+                    wire_protocol_id: Some(WIRE_PROTOCOL_OPENAI_RESPONSES.to_string()),
+                },
+                ModelProviderEndpoint {
+                    id: "google".to_string(),
+                    kind: ModelProviderEndpointKind::Api,
+                    url: "https://relay.example.invalid/v1beta".to_string(),
+                    wire_protocol_id: Some(
+                        vibex_core::WIRE_PROTOCOL_GOOGLE_GENERATIVE_AI.to_string(),
+                    ),
+                },
+            ],
+            proxy_policy: ModelProviderProxyPolicy::InheritSystem,
+            credentials: Vec::new(),
+            configured_models: vec![
+                ModelProviderCatalogEntry {
+                    id: "gpt-5".to_string(),
+                    display_name: None,
+                    enabled: true,
+                    metadata: vec![ProviderBindingMetadata {
+                        key: "wireApi".to_string(),
+                        value: WIRE_PROTOCOL_OPENAI_RESPONSES.to_string(),
+                    }],
+                    capabilities: Default::default(),
+                },
+                ModelProviderCatalogEntry {
+                    id: "gemini-4-neon".to_string(),
+                    display_name: None,
+                    enabled: true,
+                    metadata: vec![ProviderBindingMetadata {
+                        key: "wireApi".to_string(),
+                        value: vibex_core::WIRE_PROTOCOL_GOOGLE_GENERATIVE_AI.to_string(),
+                    }],
+                    capabilities: Default::default(),
+                },
+            ],
+            default_model_id: Some("gpt-5".to_string()),
+            headers: Vec::new(),
+            metadata: Default::default(),
+            status: ModelProviderProfileStatus::Enabled,
+            revision: 1,
+            created_at_ms: now,
+            updated_at_ms: now,
+            deleted_at_ms: None,
+        };
+        ModelProviderProfileRepository::insert(&conn, &shared).unwrap();
+
+        let mut codex = ProviderProfile::local_default(ProviderKind::Codex);
+        codex.id = ProviderProfileId::new();
+        codex.status = ProviderProfileStatus::Enabled;
+        codex.base_url = Some("https://relay.example.invalid/v1".to_string());
+        codex.default_model = Some("gpt-5".to_string());
+        codex.configured_models = vec![ProviderConfiguredModel {
+            id: "gpt-5".to_string(),
+            display_name: None,
+            enabled: true,
+            wire_api: Some(ProviderModelWireApi::OpenaiResponses),
+            capabilities: Default::default(),
+        }];
+        ProviderProfileRepository::insert(&conn, &codex).unwrap();
+
+        let mut records = map_legacy_projection_records(&conn, &codex).unwrap();
+        records.binding.model_provider_profile_id = Some(shared.id.clone());
+        AgentRuntimeProfileRepository::insert(&conn, &records.agent_runtime).unwrap();
+        AgentModelProviderBindingRepository::insert(&conn, &records.binding).unwrap();
+
+        ProviderProjectionCompatibilityRepository::sync_shared_provider_to_bindings(&conn, &shared)
+            .unwrap();
+
+        let synced_codex = ProviderProfileRepository::get(&conn, &codex.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(synced_codex.configured_models.len(), 1);
+        assert_eq!(synced_codex.configured_models[0].id, "gpt-5");
+        assert_eq!(
+            synced_codex.configured_models[0].wire_api,
+            Some(ProviderModelWireApi::OpenaiResponses)
         );
     }
 }
