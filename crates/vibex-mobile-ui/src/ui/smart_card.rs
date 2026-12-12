@@ -396,12 +396,16 @@ pub fn timeline_smart_card(
     let interactive = model.is_waiting_interactive();
     let card_for_sheet = model.clone();
     let open_sheet = on_open_sheet.clone();
+    let on_expand: Rc<dyn Fn()> = Rc::new(move || open_sheet(card_for_sheet.clone()));
     view()
         .w_full()
+        .min_w(px(0.0))
         .pt(px(theme::SPACING_SM))
         .child(
             view()
                 .w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
                 .flex_col()
                 .gap(px(theme::SPACING_SM))
                 .p(px(theme::SPACING_MD))
@@ -409,13 +413,11 @@ pub fn timeline_smart_card(
                 .bg(theme::background_card)
                 .border(px(1.0))
                 .border_color(if interactive {
-                    theme::primary
+                    theme::accent_blue
                 } else {
                     theme::border_default
                 })
-                .child(card_header(&model, on_action.clone(), move || {
-                    open_sheet(card_for_sheet.clone())
-                }))
+                .child(card_header(&model, on_action.clone(), on_expand))
                 .child(smart_card_body(
                     model,
                     interactive,
@@ -495,9 +497,9 @@ pub fn pinned_smart_cards_strip(
                                         .text_size(px(theme::font_micro()))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(if is_mcp_app {
-                                            theme::primary
+                                            theme::accent_purple
                                         } else {
-                                            theme::text_secondary
+                                            theme::accent_blue
                                         }),
                                 )
                                 .child(
@@ -562,13 +564,15 @@ pub fn pending_smart_card(
             .child(
                 view()
                     .w_full()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
                     .flex_col()
                     .gap(px(theme::SPACING_SM))
                     .p(px(theme::SPACING_MD))
                     .rounded(px(theme::RADIUS_CARD))
                     .bg(theme::background_card)
                     .border(px(1.0))
-                    .border_color(theme::primary)
+                    .border_color(theme::accent_blue)
                     .child(header_title_row(&model))
                     .child(
                         text(copy::text(
@@ -576,7 +580,10 @@ pub fn pending_smart_card(
                             "此交互卡片包含较多字段或宽表格，点击打开完整表单视图。",
                             "此互動卡片包含較多欄位或寬表格，點擊開啟完整表單檢視。",
                         ))
+                        .w_full()
+                        .min_w(px(0.0))
                         .text_size(px(theme::font_caption()))
+                        .line_height(theme::line_height_for(theme::font_caption()))
                         .text_color(theme::text_secondary),
                     )
                     .child(
@@ -613,6 +620,7 @@ pub fn pending_smart_card(
     }
 
     let model_for_sheet = model.clone();
+    let on_expand: Rc<dyn Fn()> = Rc::new(move || on_open_sheet(model_for_sheet.clone()));
     view()
         .w_full()
         .flex_shrink_0()
@@ -621,16 +629,16 @@ pub fn pending_smart_card(
         .child(
             view()
                 .w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
                 .flex_col()
                 .gap(px(theme::SPACING_SM))
                 .p(px(theme::SPACING_MD))
                 .rounded(px(theme::RADIUS_CARD))
                 .bg(theme::background_card)
                 .border(px(1.0))
-                .border_color(theme::primary)
-                .child(card_header(&model, on_action.clone(), move || {
-                    on_open_sheet(model_for_sheet.clone());
-                }))
+                .border_color(theme::accent_blue)
+                .child(card_header(&model, on_action.clone(), on_expand))
                 .child(scroll().max_h(px(280.0)).child(smart_card_body(
                     model,
                     true,
@@ -642,7 +650,14 @@ pub fn pending_smart_card(
         .into_element()
 }
 
-/// Full bottom sheet for complex/wide or expanded declarative UI surfaces.
+fn should_close_sheet_on_action(event: &SmartCardActionEvent) -> bool {
+    !matches!(
+        event,
+        SmartCardActionEvent::TogglePin { .. } | SmartCardActionEvent::HtmlBridgeMessage { .. }
+    )
+}
+
+/// Full modal sheet for inspecting or completing declarative Agent UI surfaces.
 pub fn smart_card_sheet(
     active_sheet: Signal<Option<SmartCardModel>>,
     resolving: Signal<bool>,
@@ -660,31 +675,184 @@ pub fn smart_card_sheet(
                     return view().into_element();
                 };
                 let interactive = model.is_waiting_interactive();
-                let title = model.title.clone();
+                let sheet_pinned = signal(model.pinned);
                 let on_action_wrapped: SmartCardAction = {
                     let on_action = on_action.clone();
                     Rc::new(move |event| {
-                        active_sheet.set(None);
+                        if let SmartCardActionEvent::TogglePin {
+                            ref surface_id,
+                            pinned,
+                        } = event
+                        {
+                            sheet_pinned.set(pinned);
+                            active_sheet.update(|slot| {
+                                if let Some(card) = slot.as_mut()
+                                    && card.surface_id == *surface_id
+                                {
+                                    card.pinned = pinned;
+                                }
+                            });
+                        } else if should_close_sheet_on_action(&event) {
+                            active_sheet.set(None);
+                        }
                         on_action(event);
                     })
                 };
                 view()
+                    .test_id("smart-card-sheet")
                     .w_full()
+                    .max_h(move || px((window().height.0 * 0.86).max(420.0)))
+                    .min_h(px(0.0))
                     .flex_col()
-                    .child(sheet::sheet_header(title, close))
-                    .child(scroll().max_h(px(460.0)).child(sheet::sheet_body().child(
-                        smart_card_body(
+                    .child(smart_card_sheet_header(
+                        &model,
+                        sheet_pinned,
+                        on_action_wrapped.clone(),
+                        close,
+                    ))
+                    .child(scroll().flex_shrink(1.0).min_h(px(0.0)).child(
+                        sheet::sheet_body().child(smart_card_body(
                             model,
                             interactive,
                             resolving,
                             on_action_wrapped,
                             on_open_file.clone(),
-                        ),
-                    )))
+                        )),
+                    ))
                     .into_element()
             },
         ),
     )
+}
+
+fn smart_card_sheet_header(
+    model: &SmartCardModel,
+    sheet_pinned: Signal<bool>,
+    on_action: SmartCardAction,
+    on_close: impl Fn() + 'static,
+) -> View {
+    let pin_id = model.surface_id.clone();
+    let pin_action = on_action.clone();
+    let quote_event = model.quote_event();
+    let quote_action = on_action;
+    let status = model.status;
+
+    let mut header = view()
+        .w_full()
+        .flex_shrink_0()
+        .flex_col()
+        .gap(px(theme::SPACING_XS))
+        .px(px(theme::SPACING_MD))
+        .pt(px(theme::SPACING_XS))
+        .pb(px(theme::SPACING_SM))
+        .border_b(px(1.0))
+        .border_color(theme::hairline)
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(theme::SPACING_SM))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(theme::SPACING_XS))
+                        .child(origin_badge(model))
+                        .when(status != SmartCardStatus::Active, |row| {
+                            row.child(status_pill(status))
+                        }),
+                )
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(theme::SPACING_XS))
+                        .child(
+                            button()
+                                .min_h(px(30.0))
+                                .px(px(10.0))
+                                .rounded(px(999.0))
+                                .bg(move || {
+                                    if sheet_pinned.get() {
+                                        theme::tint(theme::accent_blue())
+                                    } else {
+                                        theme::fill()
+                                    }
+                                })
+                                .items_center()
+                                .justify_center()
+                                .active(|style| style.opacity(0.65))
+                                .on_press(move || {
+                                    let next_pinned = !sheet_pinned.get_untracked();
+                                    pin_action(SmartCardActionEvent::TogglePin {
+                                        surface_id: pin_id.clone(),
+                                        pinned: next_pinned,
+                                    });
+                                })
+                                .child(
+                                    text(move || {
+                                        if sheet_pinned.get() {
+                                            copy::text("Pinned", "已置顶", "已釘選")
+                                        } else {
+                                            copy::text("Pin", "置顶", "釘選")
+                                        }
+                                    })
+                                    .text_size(px(theme::font_hint()))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || {
+                                        if sheet_pinned.get() {
+                                            theme::accent_blue()
+                                        } else {
+                                            theme::text_secondary()
+                                        }
+                                    }),
+                                ),
+                        )
+                        .child(header_chip_button(
+                            copy::text("Quote", "引用", "引用"),
+                            false,
+                            move || quote_action(quote_event.clone()),
+                        ))
+                        .child(
+                            button()
+                                .size(px(32.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(theme::fill)
+                                .items_center()
+                                .justify_center()
+                                .hit_slop(px(6.0))
+                                .active(|style| style.opacity(0.6))
+                                .accessibility_label(copy::text("Close", "关闭", "關閉"))
+                                .on_press(on_close)
+                                .child(
+                                    svg(icon!("x"))
+                                        .size(px(14.0))
+                                        .text_color(theme::text_secondary),
+                                ),
+                        ),
+                ),
+        );
+
+    if !model.title.trim().is_empty() {
+        header = header.child(
+            text(model.title.clone())
+                .w_full()
+                .min_w(px(0.0))
+                .text_size(px(theme::font_heading()))
+                .line_height(theme::line_height_for(theme::font_heading()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::foreground),
+        );
+    }
+
+    header
 }
 
 const MOBILE_INLINE_HTML_MIN_HEIGHT_PX: f32 = 220.0;
@@ -1004,32 +1172,93 @@ fn compact_summary_card(
     let title = model.title.clone();
     let is_waiting = model.is_waiting_interactive();
     let is_pinned = model.pinned;
+    let status = model.status;
     let pin_id = model.surface_id.clone();
     let pin_action = on_action.clone();
     let quote_event = model.quote_event();
     let quote_action = on_action;
     let open_model = model.clone();
+    let open_model_for_chip = model.clone();
+    let open_sheet_for_chip = on_open_sheet.clone();
 
     view()
         .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .mt(px(theme::SPACING_SM))
         .flex_col()
-        .gap(px(theme::SPACING_XS))
+        .gap(px(theme::SPACING_SM))
         .px(px(theme::SPACING_MD))
         .py(px(theme::SPACING_SM))
         .rounded(px(theme::RADIUS_CARD))
         .bg(theme::background_card)
         .border(px(1.0))
         .border_color(if is_waiting {
-            theme::primary
+            theme::accent_blue
         } else {
             theme::border_default
         })
         .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(theme::SPACING_XS))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(theme::SPACING_XS))
+                        .child(origin_badge(&model))
+                        .when(status != SmartCardStatus::Active, |row| {
+                            row.child(status_pill(status))
+                        }),
+                )
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(theme::SPACING_XS))
+                        .child(header_chip_button(
+                            if is_pinned {
+                                copy::text("Pinned", "已置顶", "已釘選")
+                            } else {
+                                copy::text("Pin", "置顶", "釘選")
+                            },
+                            is_pinned,
+                            move || {
+                                pin_action(SmartCardActionEvent::TogglePin {
+                                    surface_id: pin_id.clone(),
+                                    pinned: !is_pinned,
+                                });
+                            },
+                        ))
+                        .child(header_chip_button(
+                            copy::text("Quote", "引用", "引用"),
+                            false,
+                            move || quote_action(quote_event.clone()),
+                        ))
+                        .child(header_chip_button(
+                            if is_waiting {
+                                copy::text("Open", "打开", "開啟")
+                            } else {
+                                copy::text("Popup", "弹窗", "彈窗")
+                            },
+                            is_waiting,
+                            move || open_sheet_for_chip(open_model_for_chip.clone()),
+                        )),
+                ),
+        )
+        .child(
             button()
                 .w_full()
                 .min_h(px(36.0))
-                .active(|style| style.opacity(0.8))
+                .active(|style| style.opacity(0.75))
                 .on_press(move || on_open_sheet(open_model.clone()))
                 .child(
                     view()
@@ -1043,105 +1272,106 @@ fn compact_summary_card(
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .flex_col()
-                                .gap(px(2.0))
+                                .gap(px(3.0))
                                 .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(theme::SPACING_XS))
-                                        .child(origin_badge(&model))
-                                        .child(
-                                            text(title)
-                                                .flex_1()
-                                                .min_w(px(0.0))
-                                                .truncate()
-                                                .text_size(px(theme::font_detail()))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme::foreground),
-                                        ),
+                                    text(title)
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .text_size(px(theme::font_detail()))
+                                        .line_height(theme::line_height_for(theme::font_detail()))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::foreground),
                                 )
                                 .child(
                                     text(summary_text)
-                                        .truncate()
+                                        .w_full()
+                                        .min_w(px(0.0))
                                         .text_size(px(theme::font_caption()))
+                                        .line_height(theme::line_height_for(theme::font_caption()))
                                         .text_color(theme::text_muted),
                                 ),
                         )
                         .child(
-                            text(if is_waiting {
-                                copy::text("Open", "打开", "開啟")
-                            } else {
-                                copy::text("View", "查看", "檢視")
-                            })
-                            .text_size(px(theme::font_caption()))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::primary),
-                        ),
-                ),
-        )
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap(px(theme::SPACING_XS))
-                .child(
-                    button()
-                        .min_h(px(28.0))
-                        .px(px(8.0))
-                        .rounded(px(6.0))
-                        .bg(theme::fill)
-                        .items_center()
-                        .justify_center()
-                        .active(|style| style.opacity(0.65))
-                        .on_press(move || quote_action(quote_event.clone()))
-                        .child(
-                            text(copy::text("Quote", "引用", "引用"))
-                                .text_size(px(theme::font_hint()))
-                                .text_color(theme::text_secondary),
-                        ),
-                )
-                .child(
-                    button()
-                        .min_h(px(28.0))
-                        .px(px(8.0))
-                        .rounded(px(6.0))
-                        .bg(theme::fill)
-                        .items_center()
-                        .justify_center()
-                        .active(|style| style.opacity(0.65))
-                        .on_press(move || {
-                            pin_action(SmartCardActionEvent::TogglePin {
-                                surface_id: pin_id.clone(),
-                                pinned: !is_pinned,
-                            });
-                        })
-                        .child(
-                            text(if is_pinned {
-                                copy::text("Unpin", "取消置顶", "取消釘選")
-                            } else {
-                                copy::text("Pin", "置顶", "釘選")
-                            })
-                            .text_size(px(theme::font_hint()))
-                            .text_color(theme::text_secondary),
+                            svg(icon!("chevron-right"))
+                                .size(px(theme::ICON_SM))
+                                .flex_shrink_0()
+                                .text_color(theme::text_muted),
                         ),
                 ),
         )
 }
 
 fn origin_badge(model: &SmartCardModel) -> View {
+    let accent: fn() -> Hsla = if model.is_mcp_app {
+        theme::accent_purple
+    } else {
+        theme::accent_blue
+    };
     view()
-        .px(px(6.0))
+        .flex_shrink_0()
+        .px(px(8.0))
         .py(px(2.0))
-        .rounded(px(4.0))
-        .bg(theme::fill)
+        .rounded(px(999.0))
+        .bg(move || theme::tint(accent()))
+        .border(px(1.0))
+        .border_color(move || accent().opacity(0.28))
         .child(
             text(model.effective_origin_label())
                 .text_size(px(theme::font_hint()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(accent),
+        )
+}
+
+fn status_pill(status: SmartCardStatus) -> View {
+    let tone = match status {
+        SmartCardStatus::Streaming | SmartCardStatus::Waiting => SmartCardTone::Accent,
+        SmartCardStatus::Settled => SmartCardTone::Success,
+        SmartCardStatus::Error => SmartCardTone::Danger,
+        SmartCardStatus::Active | SmartCardStatus::Dismissed => SmartCardTone::Neutral,
+    };
+    view()
+        .flex_shrink_0()
+        .px(px(7.0))
+        .py(px(2.0))
+        .rounded(px(999.0))
+        .bg(tone_bg_tint(tone))
+        .border(px(1.0))
+        .border_color(tone_border_tint(tone))
+        .child(
+            text(status_label(status))
+                .text_size(px(theme::font_hint()))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(if model.is_mcp_app {
-                    theme::primary
+                .text_color(tone_color(tone)),
+        )
+}
+
+fn header_chip_button(
+    label: &'static str,
+    highlighted: bool,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .min_h(px(28.0))
+        .px(px(9.0))
+        .rounded(px(999.0))
+        .bg(move || {
+            if highlighted {
+                theme::tint(theme::accent_blue())
+            } else {
+                theme::fill()
+            }
+        })
+        .items_center()
+        .justify_center()
+        .active(|style| style.opacity(0.65))
+        .on_press(on_press)
+        .child(
+            text(label)
+                .text_size(px(theme::font_hint()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if highlighted {
+                    theme::accent_blue
                 } else {
                     theme::text_secondary
                 }),
@@ -1151,102 +1381,142 @@ fn origin_badge(model: &SmartCardModel) -> View {
 fn header_title_row(model: &SmartCardModel) -> View {
     view()
         .w_full()
-        .flex_row()
-        .items_center()
+        .min_w(px(0.0))
+        .flex_col()
         .gap(px(theme::SPACING_XS))
-        .child(origin_badge(model))
         .child(
-            text(model.title.clone())
-                .flex_1()
-                .min_w(px(0.0))
-                .truncate()
-                .text_size(px(theme::font_detail()))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::foreground),
+            view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(theme::SPACING_XS))
+                .child(origin_badge(model))
+                .when(model.status != SmartCardStatus::Active, |row| {
+                    row.child(status_pill(model.status))
+                }),
         )
+        .when(!model.title.trim().is_empty(), |col| {
+            col.child(
+                text(model.title.clone())
+                    .w_full()
+                    .min_w(px(0.0))
+                    .text_size(px(theme::font_detail()))
+                    .line_height(theme::line_height_for(theme::font_detail()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::foreground),
+            )
+        })
 }
 
 fn card_header(
     model: &SmartCardModel,
     on_action: SmartCardAction,
-    on_expand: impl Fn() + 'static,
+    on_expand: Rc<dyn Fn()>,
 ) -> View {
     let is_pinned = model.pinned;
+    let status = model.status;
     let pin_id = model.surface_id.clone();
     let pin_action = on_action.clone();
     let quote_event = model.quote_event();
     let quote_action = on_action;
+    let expand_from_button = on_expand.clone();
+    let expand_from_title = on_expand;
 
-    view()
+    let mut col = view()
         .w_full()
+        .min_w(px(0.0))
         .flex_col()
         .gap(px(theme::SPACING_XS))
-        .child(header_title_row(model))
+        .pb(px(theme::SPACING_XS))
+        .border_b(px(1.0))
+        .border_color(theme::hairline)
         .child(
             view()
                 .w_full()
                 .flex_row()
                 .items_center()
-                .justify_end()
+                .justify_between()
                 .gap(px(theme::SPACING_XS))
                 .child(
-                    button()
-                        .min_h(px(28.0))
-                        .px(px(8.0))
-                        .rounded(px(6.0))
-                        .bg(theme::fill)
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .flex_wrap()
                         .items_center()
-                        .justify_center()
-                        .active(|style| style.opacity(0.65))
-                        .on_press(move || {
-                            pin_action(SmartCardActionEvent::TogglePin {
-                                surface_id: pin_id.clone(),
-                                pinned: !is_pinned,
-                            });
-                        })
-                        .child(
-                            text(if is_pinned {
-                                copy::text("Unpin", "取消置顶", "取消釘選")
+                        .gap(px(theme::SPACING_XS))
+                        .child(origin_badge(model))
+                        .when(status != SmartCardStatus::Active, |row| {
+                            row.child(status_pill(status))
+                        }),
+                )
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(header_chip_button(
+                            if is_pinned {
+                                copy::text("Pinned", "已置顶", "已釘選")
                             } else {
                                 copy::text("Pin", "置顶", "釘選")
-                            })
-                            .text_size(px(theme::font_hint()))
-                            .text_color(theme::text_secondary),
-                        ),
-                )
+                            },
+                            is_pinned,
+                            move || {
+                                pin_action(SmartCardActionEvent::TogglePin {
+                                    surface_id: pin_id.clone(),
+                                    pinned: !is_pinned,
+                                });
+                            },
+                        ))
+                        .child(header_chip_button(
+                            copy::text("Quote", "引用", "引用"),
+                            false,
+                            move || quote_action(quote_event.clone()),
+                        ))
+                        .child(header_chip_button(
+                            copy::text("Popup", "弹窗", "彈窗"),
+                            false,
+                            move || expand_from_button(),
+                        )),
+                ),
+        );
+
+    if !model.title.trim().is_empty() {
+        col = col.child(
+            button()
+                .w_full()
+                .active(|style| style.opacity(0.75))
+                .on_press(move || expand_from_title())
                 .child(
-                    button()
-                        .min_h(px(28.0))
-                        .px(px(8.0))
-                        .rounded(px(6.0))
-                        .bg(theme::fill)
+                    view()
+                        .w_full()
+                        .flex_row()
                         .items_center()
-                        .justify_center()
-                        .active(|style| style.opacity(0.65))
-                        .on_press(move || quote_action(quote_event.clone()))
+                        .justify_between()
+                        .gap(px(theme::SPACING_XS))
                         .child(
-                            text(copy::text("Quote", "引用", "引用"))
-                                .text_size(px(theme::font_hint()))
-                                .text_color(theme::text_secondary),
-                        ),
-                )
-                .child(
-                    button()
-                        .min_h(px(28.0))
-                        .px(px(8.0))
-                        .rounded(px(6.0))
-                        .bg(theme::fill)
-                        .items_center()
-                        .justify_center()
-                        .active(|style| style.opacity(0.65))
-                        .on_press(on_expand)
+                            text(model.title.clone())
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(theme::font_detail()))
+                                .line_height(theme::line_height_for(theme::font_detail()))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::foreground),
+                        )
                         .child(
-                            text(copy::text("Expand", "展开", "展開"))
-                                .text_size(px(theme::font_hint()))
-                                .text_color(theme::text_secondary),
+                            svg(icon!("chevron-right"))
+                                .size(px(14.0))
+                                .flex_shrink_0()
+                                .text_color(theme::text_muted),
                         ),
                 ),
-        )
+        );
+    }
+
+    col
 }
 
 type NumberFieldEntry = (Signal<String>, Option<f64>, Option<f64>, bool);
@@ -1581,11 +1851,17 @@ fn render_node(
             let mut box_view = if *horizontal {
                 view()
                     .w_full()
+                    .min_w(px(0.0))
                     .flex_row()
                     .flex_wrap()
+                    .items_center()
                     .gap(px(theme::SPACING_SM))
             } else {
-                view().w_full().flex_col().gap(px(theme::SPACING_SM))
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .gap(px(theme::SPACING_SM))
             };
             for child in children {
                 box_view = box_view.child(render_node(
@@ -1601,20 +1877,56 @@ fn render_node(
             }
             box_view.into_element()
         }
-        SmartCardNode::Grid { children, .. } => {
-            // Mobile adapts grids into a clean vertical flow with breathing room.
-            let mut box_view = view().w_full().flex_col().gap(px(theme::SPACING_SM));
-            for child in children {
-                box_view = box_view.child(render_node(
-                    child,
-                    model,
-                    interactive,
-                    resolving,
-                    error,
-                    collector.clone(),
-                    on_action.clone(),
-                    on_open_file.clone(),
-                ));
+        SmartCardNode::Grid { columns, children } => {
+            let effective_cols = mobile_grid_columns(*columns, children);
+            let mut box_view = view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(theme::SPACING_SM));
+            if effective_cols == 2 {
+                for pair in children.chunks(2) {
+                    let mut row = view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_stretch()
+                        .gap(px(theme::SPACING_SM));
+                    for child in pair {
+                        row = row.child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_stretch()
+                                .overflow_hidden()
+                                .child(render_node(
+                                    child,
+                                    model,
+                                    interactive,
+                                    resolving,
+                                    error,
+                                    collector.clone(),
+                                    on_action.clone(),
+                                    on_open_file.clone(),
+                                )),
+                        );
+                    }
+                    box_view = box_view.child(row);
+                }
+            } else {
+                for child in children {
+                    box_view = box_view.child(render_node(
+                        child,
+                        model,
+                        interactive,
+                        resolving,
+                        error,
+                        collector.clone(),
+                        on_action.clone(),
+                        on_open_file.clone(),
+                    ));
+                }
             }
             box_view.into_element()
         }
@@ -1623,19 +1935,42 @@ fn render_node(
             subtitle,
             children,
         } => {
-            let mut col = view().w_full().flex_col().gap(px(theme::SPACING_XS)).child(
-                text(title.clone())
-                    .text_size(px(theme::font_detail()))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::foreground),
-            );
-            if let Some(sub) = subtitle {
-                col = col.child(
-                    text(sub.clone())
+            let mut header = view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    text(title.clone())
+                        .w_full()
+                        .min_w(px(0.0))
                         .text_size(px(theme::font_caption()))
+                        .line_height(theme::line_height_for(theme::font_caption()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::foreground),
+                );
+            if let Some(sub) = subtitle {
+                header = header.child(
+                    text(sub.clone())
+                        .w_full()
+                        .min_w(px(0.0))
+                        .text_size(px(theme::font_hint()))
+                        .line_height(theme::line_height_for(theme::font_hint()))
                         .text_color(theme::text_muted),
                 );
             }
+            let mut col = view()
+                .w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .flex_col()
+                .gap(px(theme::SPACING_SM))
+                .p(px(10.0))
+                .rounded(px(theme::RADIUS_CONTROL))
+                .bg(theme::background_card)
+                .border(px(1.0))
+                .border_color(theme::hairline)
+                .child(header);
             for child in children {
                 col = col.child(render_node(
                     child,
@@ -1665,6 +2000,7 @@ fn render_node(
 
             let mut tab_bar = view()
                 .w_full()
+                .min_w(px(0.0))
                 .flex_row()
                 .flex_wrap()
                 .gap(px(theme::SPACING_XS));
@@ -1704,6 +2040,7 @@ fn render_node(
 
             let mut col = view()
                 .w_full()
+                .min_w(px(0.0))
                 .flex_col()
                 .gap(px(theme::SPACING_SM))
                 .child(tab_bar);
@@ -1737,20 +2074,25 @@ fn render_node(
         SmartCardNode::Divider => view()
             .w_full()
             .h(px(1.0))
-            .bg(theme::border_default)
+            .bg(theme::hairline)
             .into_element(),
         SmartCardNode::Text {
             text: body,
             tone,
             emphasis,
-            ..
+            monospace,
         } => {
             let mut t = text(body.clone())
+                .w_full()
+                .min_w(px(0.0))
                 .text_size(px(theme::font_caption()))
                 .line_height(theme::line_height_for(theme::font_caption()))
                 .text_color(tone_color(*tone));
             if *emphasis {
                 t = t.font_weight(FontWeight::SEMIBOLD);
+            }
+            if *monospace {
+                t = t.font_family("monospace");
             }
             t.into_element()
         }
@@ -1762,25 +2104,38 @@ fn render_node(
         } => {
             let mut card = view()
                 .w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
                 .flex_col()
-                .gap(px(2.0))
-                .p(px(theme::SPACING_SM))
+                .justify_between()
+                .gap(px(4.0))
+                .p(px(10.0))
                 .rounded(px(theme::RADIUS_CONTROL))
                 .bg(theme::fill)
+                .border(px(1.0))
+                .border_color(theme::hairline)
                 .child(
                     text(label.clone())
+                        .w_full()
+                        .min_w(px(0.0))
                         .text_size(px(theme::font_hint()))
+                        .line_height(theme::line_height_for(theme::font_hint()))
                         .text_color(theme::text_muted),
                 )
                 .child(
                     text(value.clone())
-                        .text_size(px(theme::font_heading()))
+                        .w_full()
+                        .min_w(px(0.0))
+                        .text_size(px(theme::font_detail()))
+                        .line_height(theme::line_height_for(theme::font_detail()))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(tone_color(*tone)),
                 );
             if let Some(delta) = delta {
                 card = card.child(
                     text(delta.clone())
+                        .w_full()
+                        .min_w(px(0.0))
                         .text_size(px(theme::font_hint()))
                         .text_color(theme::text_secondary),
                 );
@@ -1789,70 +2144,78 @@ fn render_node(
         }
         SmartCardNode::Badge { label, tone } => view()
             .self_start()
+            .max_w(relative(1.0))
+            .overflow_hidden()
             .px(px(8.0))
             .py(px(3.0))
             .rounded(px(999.0))
-            .bg(theme::fill)
+            .bg(tone_bg_tint(*tone))
+            .border(px(1.0))
+            .border_color(tone_border_tint(*tone))
             .child(
                 text(label.clone())
+                    .min_w(px(0.0))
+                    .truncate()
                     .text_size(px(theme::font_hint()))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(tone_color(*tone)),
             )
             .into_element(),
         SmartCardNode::Kv { items } => {
-            let mut col = view().w_full().flex_col().gap(px(theme::SPACING_XS));
+            let mut col = view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(theme::SPACING_XS));
             for item in items {
-                col = col.child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .justify_between()
-                        .gap(px(theme::SPACING_SM))
-                        .child(
-                            text(item.key.clone())
-                                .text_size(px(theme::font_caption()))
-                                .text_color(theme::text_muted),
-                        )
-                        .child(
-                            text(item.value.clone())
-                                .text_size(px(theme::font_caption()))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::foreground),
-                        ),
-                );
+                col = col.child(render_key_value_entry(
+                    &item.key,
+                    &item.value,
+                    false,
+                    item.monospace,
+                ));
             }
             col.into_element()
         }
         SmartCardNode::Table { columns, rows } => {
-            let mut col = view().w_full().flex_col().gap(px(theme::SPACING_XS));
+            let mut col = view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(theme::SPACING_SM));
+            if rows.is_empty() {
+                col = col.child(
+                    view()
+                        .w_full()
+                        .p(px(theme::SPACING_SM))
+                        .rounded(px(theme::RADIUS_CONTROL))
+                        .bg(theme::fill)
+                        .border(px(1.0))
+                        .border_color(theme::hairline)
+                        .child(
+                            text(copy::text("No rows", "暂无数据", "暫無資料"))
+                                .text_size(px(theme::font_caption()))
+                                .text_color(theme::text_muted),
+                        ),
+                );
+                return col.into_element();
+            }
             for row in rows {
                 let mut row_card = view()
                     .w_full()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
                     .flex_col()
-                    .gap(px(2.0))
-                    .p(px(theme::SPACING_SM))
+                    .gap(px(6.0))
+                    .p(px(10.0))
                     .rounded(px(theme::RADIUS_CONTROL))
-                    .bg(theme::fill);
+                    .bg(theme::fill)
+                    .border(px(1.0))
+                    .border_color(theme::hairline);
                 for (i, col_def) in columns.iter().enumerate() {
-                    let cell = row.get(i).cloned().unwrap_or_default();
-                    row_card = row_card.child(
-                        view()
-                            .w_full()
-                            .flex_row()
-                            .justify_between()
-                            .gap(px(theme::SPACING_SM))
-                            .child(
-                                text(col_def.label.clone())
-                                    .text_size(px(theme::font_hint()))
-                                    .text_color(theme::text_muted),
-                            )
-                            .child(
-                                text(cell)
-                                    .text_size(px(theme::font_caption()))
-                                    .text_color(theme::foreground),
-                            ),
-                    );
+                    let cell = row.get(i).map(String::as_str).unwrap_or("");
+                    row_card =
+                        row_card.child(render_key_value_entry(&col_def.label, cell, i == 0, false));
                 }
                 col = col.child(row_card);
             }
@@ -1874,21 +2237,26 @@ fn render_node(
             let max_val = if max.get() > 0.0 { max.get() } else { 100.0 };
             let ratio = (value.get() / max_val).clamp(0.0, 1.0);
             let pct = (ratio * 100.0).round() as i64;
-            let bar_px = (ratio as f32 * 220.0).clamp(0.0, 220.0);
             let header_label = label
                 .clone()
                 .unwrap_or_else(|| copy::text("Progress", "进度", "進度").to_string());
             view()
                 .w_full()
+                .min_w(px(0.0))
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(6.0))
                 .child(
                     view()
                         .w_full()
                         .flex_row()
+                        .items_center()
                         .justify_between()
+                        .gap(px(theme::SPACING_SM))
                         .child(
                             text(header_label)
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
                                 .text_size(px(theme::font_caption()))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::foreground),
@@ -1899,19 +2267,21 @@ fn render_node(
                                 format_compact_number(value.get()),
                                 format_compact_number(max_val)
                             ))
+                            .flex_shrink_0()
                             .text_size(px(theme::font_hint()))
                             .text_color(theme::text_muted),
                         ),
                 )
                 .child(
                     view()
-                        .w(px(220.0))
+                        .w_full()
                         .h(px(8.0))
+                        .overflow_hidden()
                         .rounded(px(999.0))
                         .bg(theme::fill)
                         .child(
                             view()
-                                .w(px(bar_px))
+                                .w(relative(ratio as f32))
                                 .h(px(8.0))
                                 .rounded(px(999.0))
                                 .bg(tone_color(*tone)),
@@ -1932,13 +2302,15 @@ fn render_node(
             };
             let mut card = view()
                 .w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(px(4.0))
                 .p(px(theme::SPACING_SM))
                 .rounded(px(theme::RADIUS_CONTROL))
                 .bg(theme::fill)
                 .border(px(1.0))
-                .border_color(theme::border_default)
+                .border_color(theme::hairline)
                 .child(
                     button()
                         .w_full()
@@ -1946,49 +2318,63 @@ fn render_node(
                         .items_center()
                         .justify_between()
                         .flex_row()
+                        .active(|style| style.opacity(0.7))
                         .on_press(move || on_open_file(&path_to_open))
                         .child(
                             text(format!("↗ {header_text}"))
-                                .text_size(px(theme::font_caption()))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .font_family("monospace")
+                                .text_size(px(theme::font_hint()))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::primary),
+                                .text_color(theme::accent_blue),
                         ),
                 );
             if let Some(hunk) = hunk_header {
                 card = card.child(
                     view()
                         .w_full()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
                         .px(px(6.0))
                         .py(px(2.0))
                         .rounded(px(4.0))
                         .bg(theme::diff_hunk_bg)
                         .child(
                             text(hunk.clone())
+                                .w_full()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .font_family("monospace")
                                 .text_size(px(theme::font_hint()))
                                 .text_color(theme::text_secondary),
                         ),
                 );
             }
             type ColorFn = fn() -> Hsla;
+            let mut diff_lines = view().min_w(relative(1.0)).flex_col().gap(px(1.0));
             for line in lines {
                 let (row_bg, txt_color): (ColorFn, ColorFn) =
                     if line.starts_with('+') && !line.starts_with("+++") {
-                        (theme::diff_added_bg, success_color)
+                        (theme::diff_added_bg, theme::accent_success)
                     } else if line.starts_with('-') && !line.starts_with("---") {
                         (theme::diff_removed_bg, theme::accent_red)
                     } else if line.starts_with("@@") {
-                        (theme::diff_hunk_bg, theme::primary)
+                        (theme::diff_hunk_bg, theme::accent_blue)
                     } else {
                         (theme::fill, theme::foreground)
                     };
-                card = card.child(
+                diff_lines = diff_lines.child(
                     view().w_full().px(px(6.0)).py(px(1.0)).bg(row_bg).child(
                         text(line.clone())
+                            .font_family("monospace")
                             .text_size(px(theme::font_hint()))
                             .text_color(txt_color),
                     ),
                 );
             }
+            card = card.child(scroll().horizontal().w_full().child(diff_lines));
             card.into_element()
         }
         SmartCardNode::Callout {
@@ -1996,29 +2382,47 @@ fn render_node(
             text: body,
             tone,
         } => {
-            let mut card = view()
-                .w_full()
-                .flex_col()
-                .gap(px(2.0))
-                .p(px(theme::SPACING_SM))
-                .rounded(px(theme::RADIUS_CONTROL))
-                .bg(theme::fill)
-                .border(px(1.0))
-                .border_color(tone_color(*tone));
+            let mut content = view().flex_1().min_w(px(0.0)).flex_col().gap(px(4.0));
             if let Some(title) = title {
-                card = card.child(
+                content = content.child(
                     text(title.clone())
+                        .w_full()
+                        .min_w(px(0.0))
                         .text_size(px(theme::font_caption()))
+                        .line_height(theme::line_height_for(theme::font_caption()))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(tone_color(*tone)),
                 );
             }
-            card.child(
+            content = content.child(
                 text(body.clone())
+                    .w_full()
+                    .min_w(px(0.0))
                     .text_size(px(theme::font_caption()))
+                    .line_height(theme::line_height_for(theme::font_caption()))
                     .text_color(theme::foreground),
-            )
-            .into_element()
+            );
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .flex_row()
+                .items_stretch()
+                .gap(px(theme::SPACING_SM))
+                .p(px(10.0))
+                .rounded(px(theme::RADIUS_CONTROL))
+                .bg(tone_bg_tint(*tone))
+                .border(px(1.0))
+                .border_color(tone_border_tint(*tone))
+                .child(
+                    view()
+                        .w(px(3.0))
+                        .flex_shrink_0()
+                        .rounded(px(999.0))
+                        .bg(tone_color(*tone)),
+                )
+                .child(content)
+                .into_element()
         }
         SmartCardNode::Select {
             state_key,
@@ -2615,22 +3019,135 @@ fn render_node(
             });
             let path_to_open = path.clone();
             button()
+                .max_w(relative(1.0))
+                .overflow_hidden()
                 .min_h(px(theme::TOUCH_TARGET))
                 .px(px(theme::SPACING_SM))
                 .rounded(px(theme::RADIUS_CONTROL))
                 .bg(theme::fill)
+                .border(px(1.0))
+                .border_color(theme::hairline)
                 .items_center()
                 .justify_center()
                 .active(|style| style.opacity(0.65))
                 .on_press(move || on_open_file(&path_to_open))
                 .child(
                     text(format!("↗ {display}"))
+                        .min_w(px(0.0))
+                        .truncate()
                         .text_size(px(theme::font_caption()))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::primary),
+                        .text_color(theme::accent_blue),
                 )
                 .into_element()
         }
+    }
+}
+
+fn is_compact_grid_child(node: &SmartCardNode) -> bool {
+    match node {
+        SmartCardNode::Metric { .. }
+        | SmartCardNode::Badge { .. }
+        | SmartCardNode::Button { .. }
+        | SmartCardNode::FileLink { .. } => true,
+        SmartCardNode::Text { text, .. } => {
+            approx_display_width(text) <= 28 && !text.contains('\n')
+        }
+        _ => false,
+    }
+}
+
+fn mobile_grid_columns(requested: u8, children: &[SmartCardNode]) -> usize {
+    if requested <= 1 || children.len() <= 1 {
+        return 1;
+    }
+    if children.iter().all(is_compact_grid_child) {
+        2
+    } else {
+        1
+    }
+}
+
+fn approx_display_width(value: &str) -> usize {
+    value
+        .chars()
+        .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+        .sum()
+}
+
+fn should_stack_key_value(label: &str, value: &str) -> bool {
+    if value.contains('\n') {
+        return true;
+    }
+    let val_width = approx_display_width(value.trim());
+    let key_width = approx_display_width(label.trim());
+    val_width > 22 || key_width + val_width > 30
+}
+
+fn render_key_value_entry(
+    label: &str,
+    value: &str,
+    emphasize_value: bool,
+    monospace: bool,
+) -> View {
+    let display_value = if value.is_empty() { "—" } else { value };
+    if should_stack_key_value(label, display_value) {
+        let mut val_text = text(display_value.to_owned())
+            .w_full()
+            .min_w(px(0.0))
+            .text_size(px(theme::font_caption()))
+            .line_height(theme::line_height_for(theme::font_caption()))
+            .text_color(theme::foreground);
+        if emphasize_value {
+            val_text = val_text.font_weight(FontWeight::SEMIBOLD);
+        }
+        if monospace {
+            val_text = val_text.font_family("monospace");
+        }
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                text(label.to_owned())
+                    .w_full()
+                    .min_w(px(0.0))
+                    .text_size(px(theme::font_hint()))
+                    .text_color(theme::text_muted),
+            )
+            .child(val_text)
+    } else {
+        let mut val_text = text(display_value.to_owned())
+            .flex_1()
+            .min_w(px(0.0))
+            .text_right()
+            .text_size(px(theme::font_caption()))
+            .line_height(theme::line_height_for(theme::font_caption()))
+            .text_color(theme::foreground);
+        if emphasize_value {
+            val_text = val_text.font_weight(FontWeight::SEMIBOLD);
+        } else {
+            val_text = val_text.font_weight(FontWeight::MEDIUM);
+        }
+        if monospace {
+            val_text = val_text.font_family("monospace");
+        }
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_row()
+            .items_start()
+            .justify_between()
+            .gap(px(theme::SPACING_SM))
+            .child(
+                text(label.to_owned())
+                    .flex_shrink_0()
+                    .text_size(px(theme::font_hint()))
+                    .line_height(theme::line_height_for(theme::font_caption()))
+                    .text_color(theme::text_muted),
+            )
+            .child(val_text)
     }
 }
 
@@ -2643,16 +3160,22 @@ fn render_mobile_chart(
 ) -> AnyElement {
     let mut card = view()
         .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .flex_col()
         .gap(px(theme::SPACING_XS))
-        .p(px(theme::SPACING_SM))
+        .p(px(10.0))
         .rounded(px(theme::RADIUS_CONTROL))
-        .bg(theme::fill);
+        .bg(theme::fill)
+        .border(px(1.0))
+        .border_color(theme::hairline);
 
     if let Some(title) = title {
         card = card.child(
             text(title.to_owned())
-                .text_size(px(theme::font_detail()))
+                .w_full()
+                .min_w(px(0.0))
+                .text_size(px(theme::font_caption()))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::foreground),
         );
@@ -2681,7 +3204,11 @@ fn render_mobile_chart(
                 0.0
             };
             let pct = (ratio * 100.0).round() as i64;
-            let bar_px = (ratio as f32 * 200.0).clamp(2.0, 200.0);
+            let bar_ratio = if ratio > 0.0 {
+                (ratio as f32).clamp(0.02, 1.0)
+            } else {
+                0.0
+            };
             let lbl = labels
                 .get(idx)
                 .cloned()
@@ -2690,15 +3217,21 @@ fn render_mobile_chart(
             card = card.child(
                 view()
                     .w_full()
+                    .min_w(px(0.0))
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(3.0))
                     .child(
                         view()
                             .w_full()
                             .flex_row()
+                            .items_center()
                             .justify_between()
+                            .gap(px(theme::SPACING_SM))
                             .child(
                                 text(lbl)
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
                                     .text_size(px(theme::font_hint()))
                                     .text_color(theme::foreground),
                             )
@@ -2707,19 +3240,21 @@ fn render_mobile_chart(
                                     "{}{unit_suffix} ({pct}%)",
                                     format_compact_number(v)
                                 ))
+                                .flex_shrink_0()
                                 .text_size(px(theme::font_hint()))
                                 .text_color(theme::text_muted),
                             ),
                     )
                     .child(
                         view()
-                            .w(px(200.0))
+                            .w_full()
                             .h(px(6.0))
+                            .overflow_hidden()
                             .rounded(px(999.0))
                             .bg(theme::background_card)
                             .child(
                                 view()
-                                    .w(px(bar_px))
+                                    .w(relative(bar_ratio))
                                     .h(px(6.0))
                                     .rounded(px(999.0))
                                     .bg(color_fn),
@@ -2740,6 +3275,8 @@ fn render_mobile_chart(
         if series.len() > 1 {
             card = card.child(
                 text(s.name.clone())
+                    .w_full()
+                    .min_w(px(0.0))
                     .text_size(px(theme::font_hint()))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(color_fn),
@@ -2752,7 +3289,11 @@ fn render_mobile_chart(
             } else {
                 0.0
             };
-            let bar_px = (ratio as f32 * 200.0).clamp(2.0, 200.0);
+            let bar_ratio = if ratio > 0.0 {
+                (ratio as f32).clamp(0.02, 1.0)
+            } else {
+                0.0
+            };
             let lbl = labels
                 .get(idx)
                 .cloned()
@@ -2761,33 +3302,41 @@ fn render_mobile_chart(
             card = card.child(
                 view()
                     .w_full()
+                    .min_w(px(0.0))
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(3.0))
                     .child(
                         view()
                             .w_full()
                             .flex_row()
+                            .items_center()
                             .justify_between()
+                            .gap(px(theme::SPACING_SM))
                             .child(
                                 text(lbl)
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
                                     .text_size(px(theme::font_hint()))
                                     .text_color(theme::foreground),
                             )
                             .child(
                                 text(format!("{}{unit_suffix}", format_compact_number(v)))
+                                    .flex_shrink_0()
                                     .text_size(px(theme::font_hint()))
                                     .text_color(theme::text_muted),
                             ),
                     )
                     .child(
                         view()
-                            .w(px(200.0))
+                            .w_full()
                             .h(px(6.0))
+                            .overflow_hidden()
                             .rounded(px(999.0))
                             .bg(theme::background_card)
                             .child(
                                 view()
-                                    .w(px(bar_px))
+                                    .w(relative(bar_ratio))
                                     .h(px(6.0))
                                     .rounded(px(999.0))
                                     .bg(bar_color),
@@ -2802,11 +3351,11 @@ fn render_mobile_chart(
 
 fn chart_slot_color(slot: u8) -> fn() -> Hsla {
     match ((slot.saturating_sub(1)) % 6) + 1 {
-        1 => theme::primary,
-        2 => theme::accent_green,
+        1 => theme::accent_blue,
+        2 => theme::accent_success,
         3 => theme::accent_yellow,
         4 => theme::accent_purple,
-        5 => theme::accent_blue,
+        5 => theme::accent_green,
         _ => theme::accent_red,
     }
 }
@@ -2841,16 +3390,26 @@ fn field_header(label: &str, description: Option<&str>, required: bool) -> View 
     } else {
         label.to_string()
     };
-    let mut col = view().w_full().flex_col().gap(px(theme::SPACING_XS)).child(
-        text(title)
-            .text_size(px(theme::font_detail()))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme::foreground),
-    );
+    let mut col = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(theme::SPACING_XS))
+        .child(
+            text(title)
+                .w_full()
+                .min_w(px(0.0))
+                .text_size(px(theme::font_detail()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::foreground),
+        );
     if let Some(desc) = description {
         col = col.child(
             text(desc.to_owned())
+                .w_full()
+                .min_w(px(0.0))
                 .text_size(px(theme::font_caption()))
+                .line_height(theme::line_height_for(theme::font_caption()))
                 .text_color(theme::text_muted),
         );
     }
@@ -2860,19 +3419,63 @@ fn field_header(label: &str, description: Option<&str>, required: bool) -> View 
 fn tone_color(tone: SmartCardTone) -> fn() -> Hsla {
     match tone {
         SmartCardTone::Neutral => theme::foreground,
-        SmartCardTone::Accent => theme::primary,
-        SmartCardTone::Success => success_color,
-        SmartCardTone::Warning => warning_color,
+        SmartCardTone::Accent => theme::accent_blue,
+        SmartCardTone::Success => theme::accent_success,
+        SmartCardTone::Warning => theme::accent_yellow,
         SmartCardTone::Danger => theme::accent_red,
     }
 }
 
-fn success_color() -> Hsla {
-    theme::color_token("success")
+fn tone_bg_tint(tone: SmartCardTone) -> fn() -> Hsla {
+    match tone {
+        SmartCardTone::Neutral => theme::fill,
+        SmartCardTone::Accent => accent_tint_bg,
+        SmartCardTone::Success => success_tint_bg,
+        SmartCardTone::Warning => warning_tint_bg,
+        SmartCardTone::Danger => danger_tint_bg,
+    }
 }
 
-fn warning_color() -> Hsla {
-    theme::color_token("warning")
+fn tone_border_tint(tone: SmartCardTone) -> fn() -> Hsla {
+    match tone {
+        SmartCardTone::Neutral => theme::hairline,
+        SmartCardTone::Accent => accent_tint_border,
+        SmartCardTone::Success => success_tint_border,
+        SmartCardTone::Warning => warning_tint_border,
+        SmartCardTone::Danger => danger_tint_border,
+    }
+}
+
+fn accent_tint_bg() -> Hsla {
+    theme::tint(theme::accent_blue())
+}
+
+fn success_tint_bg() -> Hsla {
+    theme::tint(theme::accent_success())
+}
+
+fn warning_tint_bg() -> Hsla {
+    theme::tint(theme::accent_yellow())
+}
+
+fn danger_tint_bg() -> Hsla {
+    theme::tint(theme::accent_red())
+}
+
+fn accent_tint_border() -> Hsla {
+    theme::accent_blue().opacity(0.32)
+}
+
+fn success_tint_border() -> Hsla {
+    theme::accent_success().opacity(0.32)
+}
+
+fn warning_tint_border() -> Hsla {
+    theme::accent_yellow().opacity(0.35)
+}
+
+fn danger_tint_border() -> Hsla {
+    theme::accent_red().opacity(0.32)
 }
 
 fn status_label(status: SmartCardStatus) -> &'static str {
@@ -2933,5 +3536,124 @@ mod tests {
             ),
             Some(MobileInlineBridgeMessage::McpRequest)
         );
+    }
+
+    #[test]
+    fn smart_card_grid_uses_two_columns_for_compact_metrics_and_one_for_wide_nodes() {
+        let metrics = vec![
+            SmartCardNode::Metric {
+                label: "Committed".to_owned(),
+                value: "2 commits".to_owned(),
+                delta: None,
+                tone: SmartCardTone::Neutral,
+            },
+            SmartCardNode::Metric {
+                label: "Clippy".to_owned(),
+                value: "Pass".to_owned(),
+                delta: None,
+                tone: SmartCardTone::Success,
+            },
+            SmartCardNode::Metric {
+                label: "Crates".to_owned(),
+                value: "39 / 42".to_owned(),
+                delta: None,
+                tone: SmartCardTone::Success,
+            },
+            SmartCardNode::Metric {
+                label: "Failures".to_owned(),
+                value: "15 cases".to_owned(),
+                delta: None,
+                tone: SmartCardTone::Danger,
+            },
+        ];
+        assert_eq!(mobile_grid_columns(4, &metrics), 2);
+        assert_eq!(mobile_grid_columns(2, &metrics), 2);
+        assert_eq!(mobile_grid_columns(1, &metrics), 1);
+        assert_eq!(mobile_grid_columns(4, &metrics[..1]), 1);
+
+        let mixed = vec![
+            metrics[0].clone(),
+            SmartCardNode::Callout {
+                title: Some("Note".to_owned()),
+                text: "Wide callout".to_owned(),
+                tone: SmartCardTone::Warning,
+            },
+        ];
+        assert_eq!(mobile_grid_columns(2, &mixed), 1);
+    }
+
+    #[test]
+    fn key_value_stacking_keeps_short_cells_inline_and_stacks_long_cells() {
+        assert!(!should_stack_key_value("提交", "026df6d1"));
+        assert!(!should_stack_key_value("Crate", "vibex-desktop"));
+        assert!(!should_stack_key_value("失败数", "7 / 2322"));
+        assert!(should_stack_key_value(
+            "修复内容",
+            "补齐 DELEGATION_TASK_COLUMNS 缺失的 wake_mode / collaboration_kind"
+        ));
+        assert!(should_stack_key_value(
+            "失败用例与原因摘要",
+            "6 个 app.rs 源码字面量契约断言过时 + 1 个 team_tests.rs 测试失败"
+        ));
+        assert!(should_stack_key_value("Notes", "line 1\nline 2"));
+    }
+
+    #[test]
+    fn sheet_stays_open_on_toggle_pin_and_closes_on_quote_submit_dismiss() {
+        assert!(!should_close_sheet_on_action(
+            &SmartCardActionEvent::TogglePin {
+                surface_id: "s1".to_owned(),
+                pinned: true,
+            }
+        ));
+        assert!(should_close_sheet_on_action(&SmartCardActionEvent::Quote {
+            surface_id: "s1".to_owned(),
+            revision: 1,
+            title: "Report".to_owned(),
+            origin_label: "Agent UI".to_owned(),
+            summary: None,
+            selected_values: BTreeMap::new(),
+        }));
+        assert!(should_close_sheet_on_action(
+            &SmartCardActionEvent::Dismiss {
+                surface_id: "s1".to_owned(),
+                revision: 1,
+            }
+        ));
+        assert!(should_close_sheet_on_action(
+            &SmartCardActionEvent::Submit {
+                surface_id: "s1".to_owned(),
+                revision: 1,
+                action_id: Some("submit".to_owned()),
+                label: None,
+                values: BTreeMap::new(),
+            }
+        ));
+    }
+
+    #[test]
+    fn all_semantic_tones_resolve_to_distinct_theme_functions() {
+        // Guard against falling back to an undefined token like "success" which
+        // previously resolved to TRANSPARENT when the theme is loaded.
+        assert!(std::ptr::fn_addr_eq(
+            tone_color(SmartCardTone::Success),
+            theme::accent_success as fn() -> Hsla,
+        ));
+        assert!(std::ptr::fn_addr_eq(
+            tone_color(SmartCardTone::Warning),
+            theme::accent_yellow as fn() -> Hsla,
+        ));
+        assert!(std::ptr::fn_addr_eq(
+            tone_color(SmartCardTone::Accent),
+            theme::accent_blue as fn() -> Hsla,
+        ));
+        assert!(std::ptr::fn_addr_eq(
+            tone_color(SmartCardTone::Danger),
+            theme::accent_red as fn() -> Hsla,
+        ));
+        assert!(std::ptr::fn_addr_eq(
+            tone_color(SmartCardTone::Neutral),
+            theme::foreground as fn() -> Hsla,
+        ));
     }
 }

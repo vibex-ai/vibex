@@ -5719,3 +5719,232 @@ fn terminal_text_lives_inside_a_selectable_view() {
         "terminal output must sit inside a selectable View container"
     );
 }
+
+#[component]
+fn SmartCardShell() -> impl IntoElement {
+    use std::collections::BTreeMap;
+    use vibex_mobile_ui::ui::smart_card::{
+        SmartCardAction, SmartCardModel, SmartCardNode, SmartCardOpenFile, SmartCardStatus,
+        SmartCardTableColumn, SmartCardTone, smart_card_sheet, timeline_smart_card,
+    };
+
+    let active_sheet = signal(None::<SmartCardModel>);
+    let resolving = signal(false);
+    let card = SmartCardModel {
+        surface_id: "surf_report_1".to_owned(),
+        revision: 1,
+        title: "DB/CI Fixes Pushed + Workspace Test Report".to_owned(),
+        status: SmartCardStatus::Active,
+        blocking: false,
+        is_html: false,
+        is_mcp_app: false,
+        pinned: false,
+        origin_label: "Agent UI".to_owned(),
+        summary: "2 commits pushed, 39 / 42 crates green".to_owned(),
+        fallback_markdown: String::new(),
+        root: Some(SmartCardNode::Stack {
+            horizontal: false,
+            children: vec![
+                SmartCardNode::Grid {
+                    columns: 4,
+                    children: vec![
+                        SmartCardNode::Metric {
+                            label: "Pushed commits".to_owned(),
+                            value: "2 commits".to_owned(),
+                            delta: None,
+                            tone: SmartCardTone::Neutral,
+                        },
+                        SmartCardNode::Metric {
+                            label: "Clippy & License".to_owned(),
+                            value: "All passed".to_owned(),
+                            delta: None,
+                            tone: SmartCardTone::Success,
+                        },
+                        SmartCardNode::Metric {
+                            label: "Passing crates".to_owned(),
+                            value: "39 / 42".to_owned(),
+                            delta: None,
+                            tone: SmartCardTone::Success,
+                        },
+                        SmartCardNode::Metric {
+                            label: "Remaining failures".to_owned(),
+                            value: "15 cases (3 crates)".to_owned(),
+                            delta: None,
+                            tone: SmartCardTone::Danger,
+                        },
+                    ],
+                },
+                SmartCardNode::Section {
+                    title: "Pushed to origin/main".to_owned(),
+                    subtitle: None,
+                    children: vec![SmartCardNode::Table {
+                        columns: vec![
+                            SmartCardTableColumn {
+                                key: "commit".to_owned(),
+                                label: "Commit".to_owned(),
+                            },
+                            SmartCardTableColumn {
+                                key: "summary".to_owned(),
+                                label: "Fix summary".to_owned(),
+                            },
+                        ],
+                        rows: vec![vec![
+                            "026df6d1".to_owned(),
+                            "Add missing wake_mode and collaboration_kind columns to DELEGATION_TASK_COLUMNS and fix operator migration test UNIQUE constraint across crates".to_owned(),
+                        ]],
+                    }],
+                },
+                SmartCardNode::Callout {
+                    title: Some("Next step".to_owned()),
+                    text: "All clippy, license, and db blockers are resolved.".to_owned(),
+                    tone: SmartCardTone::Warning,
+                },
+            ],
+        }),
+        submitted_values: BTreeMap::new(),
+        has_wide_table: false,
+        input_field_count: 0,
+        preferred_height_px: None,
+        inline_html: None,
+    };
+
+    let on_action: SmartCardAction = Rc::new(|_| {});
+    let on_open_file: SmartCardOpenFile = Rc::new(|_| {});
+    let on_open_sheet: Rc<dyn Fn(SmartCardModel)> =
+        Rc::new(move |model| active_sheet.set(Some(model)));
+
+    view()
+        .w_full()
+        .h_full()
+        .bg(theme::page_adaptive)
+        .child(
+            scroll()
+                .w_full()
+                .h_full()
+                .child(
+                    view()
+                        .w_full()
+                        .px(px(12.0))
+                        .pb(px(24.0))
+                        .child(timeline_smart_card(
+                            card,
+                            resolving,
+                            on_action.clone(),
+                            on_open_file.clone(),
+                            on_open_sheet,
+                        )),
+                ),
+        )
+        .child(smart_card_sheet(
+            active_sheet,
+            resolving,
+            on_action,
+            on_open_file,
+        ))
+}
+
+#[test]
+fn smart_card_adapts_metric_grid_prevents_table_overflow_and_opens_popup_viewer() {
+    let mut config = EngineConfig::new(
+        Root::of::<SmartCardShell>().tokens(
+            nsh_base::Theme::from_json(include_str!("../theme.json"))
+                .expect("theme.json is generated by gen-theme")
+                .into_tokens(),
+        ),
+    );
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(844.0));
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("All passed").unwrap();
+
+    // 1. Success tone values must render with visible opaque color in both light and dark modes.
+    for (what, color_scheme) in [
+        ("light", nsh_core::platform::ColorScheme::Light),
+        ("dark", nsh_core::platform::ColorScheme::Dark),
+    ] {
+        app.set_environment(what, |env| env.color_scheme = color_scheme)
+            .unwrap();
+        let success_node = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|node| {
+                node.text
+                    .as_ref()
+                    .is_some_and(|text| text.text.text == "All passed")
+            })
+            .expect("Success metric text must exist in layout tree");
+        let packed_rgba = success_node
+            .text
+            .as_ref()
+            .and_then(|payload| payload.text.spans.first())
+            .map(|span| span.style.color.0)
+            .expect("text span color");
+        let alpha = packed_rgba & 0xff;
+        assert!(
+            alpha >= 0xf0,
+            "Success tone text must be opaque in {what} mode, got rgba={packed_rgba:#010x}"
+        );
+    }
+
+    // 2. Four metrics adapt into a 2x2 grid on narrow phone widths.
+    let find_text_bounds = |app: &Headless, needle: &str| {
+        app.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|node| {
+                node.text
+                    .as_ref()
+                    .is_some_and(|text| text.text.text.contains(needle))
+            })
+            .map(|node| node.bounds)
+            .unwrap_or_else(|| panic!("expected text containing `{needle}`"))
+    };
+
+    let m0 = find_text_bounds(&app, "2 commits");
+    let m1 = find_text_bounds(&app, "All passed");
+    let m2 = find_text_bounds(&app, "39 / 42");
+    let m3 = find_text_bounds(&app, "15 cases (3 crates)");
+    assert!(
+        (m0.origin.y.0 - m1.origin.y.0).abs() < 6.0 && m0.origin.x.0 < m1.origin.x.0,
+        "first two metrics should share row 1 side-by-side: m0={m0:?}, m1={m1:?}"
+    );
+    assert!(
+        m2.origin.y.0 > m0.origin.y.0 + 20.0 && m2.origin.x.0 < m3.origin.x.0,
+        "next two metrics should share row 2 side-by-side: m2={m2:?}, m3={m3:?}"
+    );
+
+    // 3. Long table description wraps cleanly within the 390px viewport with zero right overflow.
+    let long_cell = find_text_bounds(&app, "DELEGATION_TASK_COLUMNS");
+    assert!(
+        long_cell.origin.x.0 >= 0.0 && long_cell.origin.x.0 + long_cell.size.width.0 <= 390.0,
+        "table cell must never overflow the 390px phone width, got {long_cell:?}"
+    );
+
+    // 4. Popup viewer opens via the Popup button, stays open on Pin toggle, and closes cleanly.
+    app.press("role:button[Popup]").unwrap();
+    app.wait_for("id:smart-card-sheet >> role:button[Close]")
+        .unwrap();
+
+    // Toggling Pin inside the popup updates state to Pinned without closing the modal.
+    app.press("id:smart-card-sheet >> role:button[Pin]")
+        .unwrap();
+    app.wait_for("id:smart-card-sheet >> role:button[Pinned]")
+        .unwrap();
+    assert!(
+        app.screen()
+            .matches("id:smart-card-sheet >> role:button[Close]")
+            .unwrap(),
+        "popup viewer must remain open after toggling Pin"
+    );
+
+    app.press("id:smart-card-sheet >> role:button[Close]")
+        .unwrap();
+    app.wait_for_gone("id:smart-card-sheet", std::time::Duration::from_secs(3))
+        .unwrap();
+
+    // Tapping the card title also opens the popup viewer.
+    app.press("DB/CI Fixes Pushed + Workspace Test Report")
+        .unwrap();
+    app.wait_for("id:smart-card-sheet >> role:button[Close]")
+        .unwrap();
+}
