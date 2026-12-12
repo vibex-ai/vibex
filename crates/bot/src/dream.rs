@@ -42,10 +42,10 @@ pub struct DreamSessionSample {
 
 /// Filters sessions strictly to direct human `Owner` conversations bounded to
 /// `max_sessions` (clamped to `DREAM_MAX_SESSIONS`).
-pub fn filter_human_dream_sessions<'a>(
-    sessions: &'a [DreamSessionSample],
+pub fn filter_human_dream_sessions(
+    sessions: &[DreamSessionSample],
     max_sessions: usize,
-) -> (Vec<(&'a VibexSessionId, Vec<&'a DreamSourceTurn>)>, usize) {
+) -> (Vec<(&VibexSessionId, Vec<&DreamSourceTurn>)>, usize) {
     let limit = max_sessions.clamp(DREAM_MIN_SESSIONS, DREAM_MAX_SESSIONS);
     let mut kept = Vec::new();
     let mut excluded_non_human = 0usize;

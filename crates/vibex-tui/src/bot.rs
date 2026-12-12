@@ -467,10 +467,7 @@ mod tests {
             bot_name: bot.name.clone(),
             item_id: None,
             item_number: None,
-            session_id: bot
-                .home_session_id
-                .clone()
-                .unwrap_or_else(VibexSessionId::new),
+            session_id: bot.home_session_id.clone().unwrap_or_default(),
             worker_session_id: None,
             title: title.to_string(),
             detail: "Waiting on owner decision.".to_string(),
@@ -604,7 +601,7 @@ mod tests {
             quota_resume_at_ms: None,
             pending_offers: Vec::new(),
         };
-        let proj = BotSidebarProjection::build(&[lead.clone()], &[status], None);
+        let proj = BotSidebarProjection::build(std::slice::from_ref(&lead), &[status], None);
         let room = vibex_core::BotRoomRecord {
             id: "room-1".to_string(),
             title: "Release Room".to_string(),

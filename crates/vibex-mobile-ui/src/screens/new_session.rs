@@ -329,7 +329,7 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
                                                                 && text
                                                                     .is_char_boundary(range.start)
                                                                 && text.is_char_boundary(range.end)
-                                                                && &text[range.clone()] == raw
+                                                                && text[range.clone()] == raw
                                                             {
                                                                 Some(range)
                                                             } else {

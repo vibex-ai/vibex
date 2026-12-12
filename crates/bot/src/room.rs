@@ -236,7 +236,7 @@ pub fn extract_room_mentions(text: &str, members: &[BotRoomMember]) -> (Vec<BotI
             }
         }
     }
-    candidate_handles.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
+    candidate_handles.sort_by_key(|a| std::cmp::Reverse(a.0.chars().count()));
 
     const EVERYONE_HANDLES: &[&str] =
         &["everyone", "all", "here", "所有人", "全员", "大家", "全体"];
@@ -391,18 +391,15 @@ fn extract_leading_bare_name_targets(text: &str, members: &[BotRoomMember]) -> V
             }
         }
     }
-    candidate_handles.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
+    candidate_handles.sort_by_key(|a| std::cmp::Reverse(a.0.chars().count()));
 
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
     let mut cursor = strip_leading_address_prefix(text);
 
-    loop {
-        let Some((bot_id, rest)) = candidate_handles.iter().find_map(|(handle, bot_id)| {
-            match_leading_bare_handle(cursor, handle).map(|rest| (*bot_id, rest))
-        }) else {
-            break;
-        };
+    while let Some((bot_id, rest)) = candidate_handles.iter().find_map(|(handle, bot_id)| {
+        match_leading_bare_handle(cursor, handle).map(|rest| (*bot_id, rest))
+    }) {
         if seen.insert(bot_id.clone()) {
             targets.push(bot_id.clone());
         }

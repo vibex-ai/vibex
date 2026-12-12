@@ -64,6 +64,7 @@ pub struct BackendRefetch {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum BackendEvent {
     Timeline(TimelineLiveEvent),
     SessionUpdated(AgentSession),

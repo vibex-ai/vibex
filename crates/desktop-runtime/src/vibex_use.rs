@@ -6058,7 +6058,7 @@ impl VibexUseService {
             Some("status") => vibex_core::BotPeerMessageKind::Status,
             _ => vibex_core::BotPeerMessageKind::Handoff,
         };
-        let target_bot = Self::resolve_bot_by_ref(&bots, &target_ref)?;
+        let target_bot = Self::resolve_bot_by_ref(bots, &target_ref)?;
         let outcome = bots
             .collaborate_between_bots(vibex_core::BotPeerCollaborationRequest {
                 from_bot_id: caller_bot.id.clone(),
@@ -6118,7 +6118,7 @@ impl VibexUseService {
         let title = required_string(arguments, "title", 160)?;
         let prompt = required_string(arguments, "prompt", 8192)?;
         let target_bot = match optional_string(arguments, "targetBot", 128) {
-            Some(target_ref) => Self::resolve_bot_by_ref(&bots, &target_ref)?,
+            Some(target_ref) => Self::resolve_bot_by_ref(bots, &target_ref)?,
             None => caller_bot.clone(),
         };
         let now_ms = unix_timestamp_ms();
@@ -6438,7 +6438,7 @@ impl VibexUseService {
         let (bots, caller_bot) = self.require_bot_context(actor)?;
         let caller_bot_id = caller_bot.id.clone();
         let target_bot = match optional_string(arguments, "targetBot", 128) {
-            Some(target_ref) => Self::resolve_bot_by_ref(&bots, &target_ref)?,
+            Some(target_ref) => Self::resolve_bot_by_ref(bots, &target_ref)?,
             None => caller_bot,
         };
         let is_self_update = target_bot.id == caller_bot_id;

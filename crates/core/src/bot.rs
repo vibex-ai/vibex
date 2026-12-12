@@ -575,11 +575,7 @@ fn split_bot_bubbles_raw(text: &str) -> (Vec<&str>, bool) {
         }
 
         if fence.is_some() {
-            if bytes[i] == b'\n' {
-                at_line_start = true;
-            } else {
-                at_line_start = false;
-            }
+            at_line_start = bytes[i] == b'\n';
             i += 1;
             continue;
         }

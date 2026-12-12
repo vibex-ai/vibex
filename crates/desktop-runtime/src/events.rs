@@ -65,6 +65,7 @@ impl AuthoritativeRefetch {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum DesktopEvent {
     Timeline(TimelineLiveEvent),
     SessionUpdated(AgentSession),

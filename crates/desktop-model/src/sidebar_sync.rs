@@ -3901,8 +3901,10 @@ mod tests {
 
     #[test]
     fn seed_missing_placements_allows_project_move_items_and_syncs_project_order() {
-        let mut view = SidebarOrganizationView::default();
-        view.project_order = vec!["proj-b".to_string(), "proj-a".to_string()];
+        let mut view = SidebarOrganizationView {
+            project_order: vec!["proj-b".to_string(), "proj-a".to_string()],
+            ..Default::default()
+        };
         view.seed_missing_placements(
             &[
                 "proj-a".to_string(),

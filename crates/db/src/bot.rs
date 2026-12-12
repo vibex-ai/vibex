@@ -1444,10 +1444,10 @@ impl BotRoomRepository {
                 current.last_addressed_bot_id = None;
             }
         }
-        if let Some(next_lead) = lead_bot_id {
-            if current.member_bot_ids.contains(next_lead) {
-                current.lead_bot_id = next_lead.clone();
-            }
+        if let Some(next_lead) = lead_bot_id
+            && current.member_bot_ids.contains(next_lead)
+        {
+            current.lead_bot_id = next_lead.clone();
         }
         if let Some(next_mode) = reply_mode {
             current.reply_mode = next_mode;

@@ -196,8 +196,8 @@ pub fn build_bot_today_digest(
         }
     }
 
-    delivered.sort_by(|a, b| b.timestamp_ms.cmp(&a.timestamp_ms));
-    blockers.sort_by(|a, b| b.timestamp_ms.cmp(&a.timestamp_ms));
+    delivered.sort_by_key(|a| std::cmp::Reverse(a.timestamp_ms));
+    blockers.sort_by_key(|a| std::cmp::Reverse(a.timestamp_ms));
 
     BotTodayDigest {
         bot_id: filter_bot_id.cloned(),

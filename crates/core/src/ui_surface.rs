@@ -628,18 +628,18 @@ impl UiSpecDocument {
                     }
                 }
                 UiNodeKind::Select {
-                    state_key, default, ..
+                    state_key,
+                    default: Some(value),
+                    ..
                 } => {
-                    if let Some(value) = default {
-                        out.insert(state_key.clone(), Value::String(value.clone()));
-                    }
+                    out.insert(state_key.clone(), Value::String(value.clone()));
                 }
                 UiNodeKind::TextInput {
-                    state_key, default, ..
+                    state_key,
+                    default: Some(value),
+                    ..
                 } => {
-                    if let Some(value) = default {
-                        out.insert(state_key.clone(), Value::String(value.clone()));
-                    }
+                    out.insert(state_key.clone(), Value::String(value.clone()));
                 }
                 UiNodeKind::CheckboxGroup {
                     state_key, default, ..
@@ -660,11 +660,11 @@ impl UiSpecDocument {
                     out.insert(state_key.clone(), Value::Bool(*default));
                 }
                 UiNodeKind::NumberInput {
-                    state_key, default, ..
+                    state_key,
+                    default: Some(value),
+                    ..
                 } => {
-                    if let Some(value) = default {
-                        out.insert(state_key.clone(), value.to_json_value());
-                    }
+                    out.insert(state_key.clone(), value.to_json_value());
                 }
                 _ => {}
             }
@@ -1489,12 +1489,11 @@ impl CanonicalizeContext {
                     .get("input_type")
                     .or_else(|| obj.get("inputType"))
                     .and_then(Value::as_str)
+                    && input_type.eq_ignore_ascii_case("password")
                 {
-                    if input_type.eq_ignore_ascii_case("password") {
-                        return Err(validation_err(format!(
-                            "{path}: password inputs are not permitted in ui_surface"
-                        )));
-                    }
+                    return Err(validation_err(format!(
+                        "{path}: password inputs are not permitted in ui_surface"
+                    )));
                 }
                 let state_key = self.register_state_key(
                     required_key_str(obj, "state_key", "stateKey", path)?,

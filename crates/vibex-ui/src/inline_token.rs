@@ -510,48 +510,45 @@ pub fn scan_inline_tokens(
         // 1. Bracketed placeholders: `[Image #1]`, `[Pasted: 40 lines]`
         if ch == '['
             && let Some((end, token)) = match_bracket_placeholder(text, offset)
+            && !(options.streaming && end == bytes.len())
         {
-            if !(options.streaming && end == bytes.len()) {
-                spans.push(InlineTokenSpan {
-                    start: offset,
-                    end,
-                    token,
-                });
-                offset = end;
-                continue;
-            }
+            spans.push(InlineTokenSpan {
+                start: offset,
+                end,
+                token,
+            });
+            offset = end;
+            continue;
         }
 
         // 2. Bare `vibex://...` URIs
         if at_boundary
             && text[offset..].starts_with("vibex://")
             && let Some((end, token)) = match_vibex_uri(text, offset, known)
+            && !(options.streaming && end == bytes.len())
         {
-            if !(options.streaming && end == bytes.len()) {
-                spans.push(InlineTokenSpan {
-                    start: offset,
-                    end,
-                    token,
-                });
-                offset = end;
-                continue;
-            }
+            spans.push(InlineTokenSpan {
+                start: offset,
+                end,
+                token,
+            });
+            offset = end;
+            continue;
         }
 
         // 3. `@` mentions: explicit `mentions`, known agents/bots/sessions, or `@file`
         if ch == '@'
             && at_boundary
             && let Some((end, token)) = match_at_mention(text, offset, mentions, known)
+            && !(options.streaming && end == bytes.len())
         {
-            if !(options.streaming && end == bytes.len()) {
-                spans.push(InlineTokenSpan {
-                    start: offset,
-                    end,
-                    token,
-                });
-                offset = end;
-                continue;
-            }
+            spans.push(InlineTokenSpan {
+                start: offset,
+                end,
+                token,
+            });
+            offset = end;
+            continue;
         }
 
         // 4. Leading `/command` on a line (user messages and composer only)
@@ -559,47 +556,44 @@ pub fn scan_inline_tokens(
             && ch == '/'
             && is_line_start_after_whitespace(text, offset)
             && let Some((end, token)) = match_slash_command(text, offset)
+            && !(options.streaming && end == bytes.len())
         {
-            if !(options.streaming && end == bytes.len()) {
-                spans.push(InlineTokenSpan {
-                    start: offset,
-                    end,
-                    token,
-                });
-                offset = end;
-                continue;
-            }
+            spans.push(InlineTokenSpan {
+                start: offset,
+                end,
+                token,
+            });
+            offset = end;
+            continue;
         }
 
         // 5. `$skill` references
         if ch == '$'
             && at_boundary
             && let Some((end, token)) = match_skill_token(text, offset)
+            && !(options.streaming && end == bytes.len())
         {
-            if !(options.streaming && end == bytes.len()) {
-                spans.push(InlineTokenSpan {
-                    start: offset,
-                    end,
-                    token,
-                });
-                offset = end;
-                continue;
-            }
+            spans.push(InlineTokenSpan {
+                start: offset,
+                end,
+                token,
+            });
+            offset = end;
+            continue;
         }
 
         // 6. Bare known Bot names (e.g. `叫 记忆管理员。`) on safe boundaries
         if !known.is_empty()
             && let Some((end, token)) = match_bare_known_bot(text, offset, known)
+            && !(options.streaming && end == bytes.len())
         {
-            if !(options.streaming && end == bytes.len()) {
-                spans.push(InlineTokenSpan {
-                    start: offset,
-                    end,
-                    token,
-                });
-                offset = end;
-                continue;
-            }
+            spans.push(InlineTokenSpan {
+                start: offset,
+                end,
+                token,
+            });
+            offset = end;
+            continue;
         }
 
         offset += ch.len_utf8();

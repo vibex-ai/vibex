@@ -214,6 +214,7 @@ impl BotHandle {
         self.service.list_bot_sessions(bot_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_bot_message(
         &self,
         bot_id: &BotId,
@@ -438,26 +439,26 @@ impl BotHandle {
         grant_project_id: Option<ProjectId>,
     ) -> VibexResult<BotRecord> {
         let mut bot = self.service.accept_offer(bot_id, offer_key)?;
-        if let Some(project_id) = grant_project_id {
-            if !bot.allowed_project_ids.contains(&project_id) {
-                let mut next = bot.allowed_project_ids.clone();
-                next.push(project_id);
-                bot = self.service.update_bot(UpdateBotRequest {
-                    bot_id: bot.id.clone(),
-                    name: None,
-                    description: None,
-                    avatar: None,
-                    reply_style: None,
-                    soul: None,
-                    default_runtime: None,
-                    autonomy_preset: None,
-                    execution_policy: None,
-                    allowed_project_ids: Some(next),
-                    skill_project_ids: None,
-                    memory_config: None,
-                    look_around: None,
-                })?;
-            }
+        if let Some(project_id) = grant_project_id
+            && !bot.allowed_project_ids.contains(&project_id)
+        {
+            let mut next = bot.allowed_project_ids.clone();
+            next.push(project_id);
+            bot = self.service.update_bot(UpdateBotRequest {
+                bot_id: bot.id.clone(),
+                name: None,
+                description: None,
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Some(next),
+                skill_project_ids: None,
+                memory_config: None,
+                look_around: None,
+            })?;
         }
         Ok(bot)
     }
@@ -2191,14 +2192,13 @@ impl BotService {
         if let Ok(restored) =
             self.memory
                 .reconcile_turn_baseline(&bot.slug, &baseline, explicit_forget)
+            && restored
         {
-            if restored {
-                tracing::warn!(
-                    target: "vibex_bot",
-                    bot_id = %bot.id.as_str(),
-                    "restored MEMORY.md after unexpected bulk deletion during turn"
-                );
-            }
+            tracing::warn!(
+                target: "vibex_bot",
+                bot_id = %bot.id.as_str(),
+                "restored MEMORY.md after unexpected bulk deletion during turn"
+            );
         }
 
         match &result {
@@ -2247,16 +2247,16 @@ impl BotService {
             if let Ok(conn) = self.open() {
                 let _ = BotRepository::mark_first_look_completed(&conn, &bot.id);
             }
-            if let Ok(mut map) = self.first_look.lock() {
-                if let Some(tracker) = map.get_mut(&bot.id) {
-                    tracker.record_outcome(VerifiedCheckOutcome {
-                        key: "first_reply".to_string(),
-                        succeeded: true,
-                        detail: Some("Completed first orientation turn".to_string()),
-                    });
-                    let snapshot = tracker.snapshot();
-                    self.emit(BotEvent::FirstLookUpdated { snapshot });
-                }
+            if let Ok(mut map) = self.first_look.lock()
+                && let Some(tracker) = map.get_mut(&bot.id)
+            {
+                tracker.record_outcome(VerifiedCheckOutcome {
+                    key: "first_reply".to_string(),
+                    succeeded: true,
+                    detail: Some("Completed first orientation turn".to_string()),
+                });
+                let snapshot = tracker.snapshot();
+                self.emit(BotEvent::FirstLookUpdated { snapshot });
             }
         }
 
@@ -2358,13 +2358,13 @@ impl BotService {
         let conn = self.open()?;
         let links = BotSessionRepository::list_by_bot(&conn, &bot.id)?;
         for link in &links {
-            if let Some(session) = SessionRepository::get(&conn, &link.session_id)? {
-                if matches!(
+            if let Some(session) = SessionRepository::get(&conn, &link.session_id)?
+                && matches!(
                     session.state,
                     AgentSessionState::Running | AgentSessionState::Initializing
-                ) {
-                    return Ok(BotExpressionState::Working);
-                }
+                )
+            {
+                return Ok(BotExpressionState::Working);
             }
         }
         let workers = self.collect_active_workers(&conn, bot)?;
@@ -2403,11 +2403,11 @@ impl BotService {
         } else {
             let mut running = false;
             for link in BotSessionRepository::list_by_bot(&conn, &bot.id)? {
-                if let Some(session) = SessionRepository::get(&conn, &link.session_id)? {
-                    if matches!(session.state, AgentSessionState::Running) {
-                        running = true;
-                        break;
-                    }
+                if let Some(session) = SessionRepository::get(&conn, &link.session_id)?
+                    && matches!(session.state, AgentSessionState::Running)
+                {
+                    running = true;
+                    break;
                 }
             }
             if running {
@@ -2577,7 +2577,7 @@ impl BotService {
             }
         }
 
-        entries.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+        entries.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
         Ok(entries)
     }
 
@@ -2632,10 +2632,10 @@ impl BotService {
         query: &str,
     ) -> VibexResult<Option<BotMemoryJournalEntry>> {
         let bot = self.get_bot(bot_id)?;
-        if let Some(sid) = session_id {
-            if let Ok(mut set) = self.explicit_forget_sessions.lock() {
-                set.insert(sid.clone());
-            }
+        if let Some(sid) = session_id
+            && let Ok(mut set) = self.explicit_forget_sessions.lock()
+        {
+            set.insert(sid.clone());
         }
         let entry = self
             .memory
@@ -2878,10 +2878,8 @@ impl BotService {
     fn cancel_wait(&self, wait_id: &BotWaitId) -> VibexResult<bool> {
         let conn = self.open()?;
         let changed = BotWaitRepository::set_status(&conn, wait_id, BotWaitStatus::Canceled)?;
-        if changed {
-            if let Some(wait) = BotWaitRepository::get(&conn, wait_id)? {
-                self.emit(BotEvent::WaitUpdated { wait });
-            }
+        if changed && let Some(wait) = BotWaitRepository::get(&conn, wait_id)? {
+            self.emit(BotEvent::WaitUpdated { wait });
         }
         Ok(changed)
     }
@@ -3198,10 +3196,10 @@ impl BotService {
     fn inspect_worker_session_update(&self, session: &AgentSession) -> Option<QueuedWorkerWake> {
         let conn = self.open().ok()?;
         // Skip if a human currently owns the worker session directly.
-        if let Ok(Some(controller)) = SessionControllerRepository::get(&conn, &session.id) {
-            if controller.human_controlled {
-                return None;
-            }
+        if let Ok(Some(controller)) = SessionControllerRepository::get(&conn, &session.id)
+            && controller.human_controlled
+        {
+            return None;
         }
         // Locate active delegation targeting this child session.
         let active = AgentDelegationRepository::list_active(&conn).ok()?;
@@ -4598,25 +4596,19 @@ impl BotService {
         from_bot_id: &BotId,
         from_session_id: Option<&VibexSessionId>,
     ) -> VibexResult<BotPeerCallerRole> {
-        if let Some(session_id) = from_session_id {
-            if BotSessionRepository::get_by_session(conn, session_id)?.is_none() {
-                if let Ok(active) = AgentDelegationRepository::list_active(conn) {
-                    if let Some(delegation) = active
-                        .into_iter()
-                        .find(|d| d.child_session_id.as_ref() == Some(session_id))
-                    {
-                        if let Some(parent_link) = BotSessionRepository::get_by_session(
-                            conn,
-                            &delegation.parent_session_id,
-                        )? {
-                            return Ok(BotPeerCallerRole::WorkerSession {
-                                owner_bot_id: parent_link.bot_id,
-                                parent_session_id: delegation.parent_session_id,
-                            });
-                        }
-                    }
-                }
-            }
+        if let Some(session_id) = from_session_id
+            && BotSessionRepository::get_by_session(conn, session_id)?.is_none()
+            && let Ok(active) = AgentDelegationRepository::list_active(conn)
+            && let Some(delegation) = active
+                .into_iter()
+                .find(|d| d.child_session_id.as_ref() == Some(session_id))
+            && let Some(parent_link) =
+                BotSessionRepository::get_by_session(conn, &delegation.parent_session_id)?
+        {
+            return Ok(BotPeerCallerRole::WorkerSession {
+                owner_bot_id: parent_link.bot_id,
+                parent_session_id: delegation.parent_session_id,
+            });
         }
         Ok(BotPeerCallerRole::ManagerBot {
             bot_id: from_bot_id.clone(),
@@ -4678,13 +4670,12 @@ impl BotService {
             return;
         };
         let summary = format_stalled_summary(reason, detail);
-        if let Ok(items) = BotItemRepository::list_by_bot(&conn, &link.bot_id, false) {
-            if let Some(active) = items
+        if let Ok(items) = BotItemRepository::list_by_bot(&conn, &link.bot_id, false)
+            && let Some(active) = items
                 .into_iter()
                 .find(|item| item.status == BotItemStatus::Working)
-            {
-                let _ = self.update_item_status(&active.id, BotItemStatus::NeedsYou, Some(summary));
-            }
+        {
+            let _ = self.update_item_status(&active.id, BotItemStatus::NeedsYou, Some(summary));
         }
     }
 
@@ -5644,8 +5635,8 @@ fn collect_objective_worker_evidence(
     if let Some(summary) = delegation.result_summary.as_deref() {
         lines.push(format!("  Summary: {}", truncate_chars(summary, 320)));
     }
-    if let Ok(page) = TimelineRepository::fetch_before(conn, &session.id, None, 4) {
-        if let Some(last_assistant) = page
+    if let Ok(page) = TimelineRepository::fetch_before(conn, &session.id, None, 4)
+        && let Some(last_assistant) = page
             .items
             .iter()
             .rev()
@@ -5654,12 +5645,11 @@ fn collect_objective_worker_evidence(
                 TimelinePayload::Error(err) => Some(err.message.as_str()),
                 _ => None,
             })
-        {
-            lines.push(format!(
-                "  Latest output: {}",
-                truncate_chars(last_assistant, 320)
-            ));
-        }
+    {
+        lines.push(format!(
+            "  Latest output: {}",
+            truncate_chars(last_assistant, 320)
+        ));
     }
     lines.join("\n")
 }
@@ -5915,10 +5905,10 @@ mod tests {
     fn test_tempdir() -> tempfile::TempDir {
         if let Some(home) = std::env::var_os("HOME") {
             let dir = PathBuf::from(home).join("tmp");
-            if std::fs::create_dir_all(&dir).is_ok() {
-                if let Ok(td) = tempfile::tempdir_in(&dir) {
-                    return td;
-                }
+            if std::fs::create_dir_all(&dir).is_ok()
+                && let Ok(td) = tempfile::tempdir_in(&dir)
+            {
+                return td;
             }
         }
         tempfile::tempdir().expect("tempdir")

@@ -270,6 +270,7 @@ fn validate_safe_svg_bytes(bytes: &[u8], name: &str) -> VibexResult<()> {
 /// - Lightweight `window.vibex` bridge is injected to block `window.open` /
 ///   top-level navigation and forward explicit `sendAction` / `notifyResize`
 ///   events.
+///
 /// Builds the effective Content-Security-Policy header for an HTML or MCP App
 /// surface.
 ///

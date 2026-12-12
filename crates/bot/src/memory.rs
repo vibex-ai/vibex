@@ -270,7 +270,7 @@ impl BotMemoryService {
                 append_to_archive(
                     &paths.memory_archive_path,
                     "readd_guard_diverted",
-                    &[line.clone()],
+                    std::slice::from_ref(&line),
                 )?;
                 let previous_content = read_optional_file(&paths.memory_md_path)?;
                 let entry = BotMemoryJournalEntry {

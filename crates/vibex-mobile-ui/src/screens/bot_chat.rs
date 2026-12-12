@@ -54,16 +54,19 @@ pub struct BotChatBannerView {
     pub offers: Vec<BotOfferCardView>,
 }
 
+pub type BotPauseCallback = Rc<dyn Fn(&str, bool)>;
+pub type BotOfferAcceptCallback = Rc<dyn Fn(&str, &str)>;
+
 /// Host callbacks and reactive state for the mobile Bot chat banner.
 #[derive(Clone)]
 pub struct BotChatBannerHost {
     pub banner: Signal<Option<BotChatBannerView>>,
     pub busy: Signal<bool>,
     pub on_start_fresh: Rc<dyn Fn(&str)>,
-    pub on_toggle_pause: Rc<dyn Fn(&str, bool)>,
+    pub on_toggle_pause: BotPauseCallback,
     pub on_open_activity: Rc<dyn Fn(&str)>,
     pub on_open_needs_you: Rc<dyn Fn()>,
-    pub on_accept_offer: Rc<dyn Fn(&str, &str)>,
+    pub on_accept_offer: BotOfferAcceptCallback,
 }
 
 pub fn bot_chat_banner(host: BotChatBannerHost) -> impl IntoElement {

@@ -210,7 +210,7 @@ pub struct NeedsYouInboxProjection {
 
 impl NeedsYouInboxProjection {
     pub fn build(mut entries: Vec<BotNeedsYouEntry>) -> Self {
-        entries.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+        entries.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
         let mut bots = HashSet::new();
         for entry in &entries {
             bots.insert(entry.bot_id.clone());
@@ -310,8 +310,8 @@ impl BotItemsPanelProjection {
                 active_items.push(item.clone());
             }
         }
-        active_items.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
-        stale_items.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+        active_items.sort_by_key(|a| std::cmp::Reverse(a.updated_at_ms));
+        stale_items.sort_by_key(|a| std::cmp::Reverse(a.updated_at_ms));
         let total_matching = active_items.len() + stale_items.len();
         let selected_item =
             selected_item_id.and_then(|id| items.iter().find(|item| &item.id == id).cloned());
@@ -370,7 +370,7 @@ impl BotUpNextProjection {
                 vibex_core::BotSuggestionStatus::Dismissed => dismissed_count += 1,
             }
         }
-        listed.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+        listed.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
         Self {
             listed,
             started_count,

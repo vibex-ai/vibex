@@ -268,8 +268,7 @@ fn extract_until_date(line: &str) -> Option<&str> {
 
 fn clip_to_budget(text: &str, max_lines: usize, max_bytes: usize) -> String {
     let mut out = String::new();
-    let mut line_count = 0usize;
-    for line in text.lines() {
+    for (line_count, line) in text.lines().enumerate() {
         if line_count >= max_lines {
             break;
         }
@@ -281,7 +280,6 @@ fn clip_to_budget(text: &str, max_lines: usize, max_bytes: usize) -> String {
             out.push('\n');
         }
         out.push_str(line);
-        line_count += 1;
     }
     out
 }
@@ -296,13 +294,12 @@ fn list_topic_names(paths: &BotHomePaths) -> Vec<String> {
         if !path.is_file() {
             continue;
         }
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            if name.ends_with(".md")
-                && !name.eq_ignore_ascii_case("MEMORY.md")
-                && !name.eq_ignore_ascii_case("archive.md")
-            {
-                names.push(name.to_string());
-            }
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && name.ends_with(".md")
+            && !name.eq_ignore_ascii_case("MEMORY.md")
+            && !name.eq_ignore_ascii_case("archive.md")
+        {
+            names.push(name.to_string());
         }
     }
     names.sort();

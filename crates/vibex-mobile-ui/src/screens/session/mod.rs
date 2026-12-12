@@ -1032,8 +1032,8 @@ impl BotSessionHost {
         let noop: Action = Rc::new(|| {});
         let noop_str: Rc<dyn Fn(&str)> = Rc::new(|_| {});
         let noop_bool: Rc<dyn Fn(bool)> = Rc::new(|_| {});
-        let noop_str_bool: Rc<dyn Fn(&str, bool)> = Rc::new(|_, _| {});
-        let noop_str_str: Rc<dyn Fn(&str, &str)> = Rc::new(|_, _| {});
+        let noop_str_bool: crate::screens::bot_chat::BotPauseCallback = Rc::new(|_, _| {});
+        let noop_str_str: crate::screens::bot_chat::BotOfferAcceptCallback = Rc::new(|_, _| {});
         Self {
             sidebar_bots: signal(Vec::new()),
             needs_you_count: signal(0),
@@ -6410,7 +6410,7 @@ fn composer(
                                                     let remove_range = if range.end <= text.len()
                                                         && text.is_char_boundary(range.start)
                                                         && text.is_char_boundary(range.end)
-                                                        && &text[range.clone()] == raw
+                                                        && text[range.clone()] == raw
                                                     {
                                                         Some(range)
                                                     } else {

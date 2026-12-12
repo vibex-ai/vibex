@@ -1423,8 +1423,10 @@ fn decode_utf8_prefix(bytes: &[u8], truncated: bool) -> Option<(String, FileEnco
         };
         if len % 2 == 0 {
             let units: Vec<u16> = rest[..len]
-                .chunks_exact(2)
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&pair| u16::from_le_bytes(pair))
                 .collect();
             if let Ok(text) = String::from_utf16(&units) {
                 return Some((text, FileEncoding::Utf16Le));
@@ -1439,8 +1441,10 @@ fn decode_utf8_prefix(bytes: &[u8], truncated: bool) -> Option<(String, FileEnco
         };
         if len % 2 == 0 {
             let units: Vec<u16> = rest[..len]
-                .chunks_exact(2)
-                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&pair| u16::from_be_bytes(pair))
                 .collect();
             if let Ok(text) = String::from_utf16(&units) {
                 return Some((text, FileEncoding::Utf16Be));

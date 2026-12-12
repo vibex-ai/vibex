@@ -42,6 +42,8 @@ pub struct NeedsYouCardView {
 }
 
 /// Callbacks and reactive state for the mobile `Needs you` inbox sheet.
+pub type SnoozeUntilCallback = Rc<dyn Fn(&str, i64)>;
+
 #[derive(Clone)]
 pub struct NeedsYouInboxHost {
     pub open: Signal<bool>,
@@ -52,7 +54,7 @@ pub struct NeedsYouInboxHost {
     pub on_open: Rc<dyn Fn(&str)>,
     pub on_approve: Rc<dyn Fn(&str)>,
     pub on_snooze: Rc<dyn Fn(&str)>,
-    pub on_snooze_until: Option<Rc<dyn Fn(&str, i64)>>,
+    pub on_snooze_until: Option<SnoozeUntilCallback>,
     pub on_dismiss: Rc<dyn Fn(&str)>,
     pub on_close: Rc<dyn Fn()>,
 }
@@ -172,7 +174,7 @@ fn needs_you_row(
     on_open: Rc<dyn Fn(&str)>,
     on_approve: Rc<dyn Fn(&str)>,
     on_snooze: Rc<dyn Fn(&str)>,
-    on_snooze_until: Option<Rc<dyn Fn(&str, i64)>>,
+    on_snooze_until: Option<SnoozeUntilCallback>,
     on_dismiss: Rc<dyn Fn(&str)>,
 ) -> impl IntoElement {
     let card_id = item.with(|i| i.id.clone());

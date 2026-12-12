@@ -1249,13 +1249,15 @@ fn card_header(
         )
 }
 
+type NumberFieldEntry = (Signal<String>, Option<f64>, Option<f64>, bool);
+
 struct FormCollector {
     texts: BTreeMap<String, (Signal<String>, bool)>,
     selects: BTreeMap<String, (Signal<Option<String>>, bool)>,
     checkboxes: BTreeMap<String, (Signal<Vec<String>>, bool)>,
     sliders: BTreeMap<String, Signal<f64>>,
     switches: BTreeMap<String, Signal<bool>>,
-    numbers: BTreeMap<String, (Signal<String>, Option<f64>, Option<f64>, bool)>,
+    numbers: BTreeMap<String, NumberFieldEntry>,
     has_submit_button: bool,
 }
 
@@ -1388,10 +1390,8 @@ impl FormCollector {
                     )
                 });
             }
-            SmartCardNode::Button { submit, .. } => {
-                if *submit {
-                    self.has_submit_button = true;
-                }
+            SmartCardNode::Button { submit: true, .. } => {
+                self.has_submit_button = true;
             }
             _ => {}
         }
@@ -1969,8 +1969,9 @@ fn render_node(
                         ),
                 );
             }
+            type ColorFn = fn() -> Hsla;
             for line in lines {
-                let (row_bg, txt_color): (fn() -> Hsla, fn() -> Hsla) =
+                let (row_bg, txt_color): (ColorFn, ColorFn) =
                     if line.starts_with('+') && !line.starts_with("+++") {
                         (theme::diff_added_bg, success_color)
                     } else if line.starts_with('-') && !line.starts_with("---") {
