@@ -18,8 +18,9 @@ use std::rc::Rc;
 
 use nsh_base::text_view::{
     Block, Document, Inline, ListItem, MarkdownOptions, MarkdownStream, Parser, Table, TableCell,
+    TextViewSelectionEvent,
 };
-use nsh_core::prelude::*;
+use nsh_core::{element::TextSelectionEvent, prelude::*};
 
 use crate::theme;
 
@@ -289,6 +290,7 @@ pub fn marked_markdown_view(
     + 'static,
 ) -> impl IntoElement {
     let stream_cache = Rc::new(RefCell::new(None));
+    let selection = super::pager::track_text_selection();
     style(
         nsh_base::text_view::text_view()
             .document(move || {
@@ -302,6 +304,9 @@ pub fn marked_markdown_view(
             .options(move || MarkdownOptions {
                 streaming: streaming.get(),
                 ..MarkdownOptions::default()
+            })
+            .on_selection_change(move |event: &TextViewSelectionEvent| {
+                selection.set_active(!event.text.is_empty());
             }),
     )
 }
@@ -320,6 +325,7 @@ pub fn marked_markdown_view_with_tokens(
     + 'static,
 ) -> impl IntoElement {
     let stream_cache = Rc::new(RefCell::new(None));
+    let selection = super::pager::track_text_selection();
     style(
         nsh_base::text_view::text_view()
             .document(move || {
@@ -342,6 +348,9 @@ pub fn marked_markdown_view_with_tokens(
             })
             .render_custom(move |node| {
                 crate::ui::inline_token::render_custom_inline_token(node, Some(on_activate.clone()))
+            })
+            .on_selection_change(move |event: &TextViewSelectionEvent| {
+                selection.set_active(!event.text.is_empty());
             }),
     )
 }
@@ -358,6 +367,7 @@ pub fn marked_user_message_view(
         let query = query.get();
         let value = body.get();
         let entities = known.get();
+        let selection = super::pager::track_text_selection();
         let has_tokens =
             !crate::ui::inline_token::scan_inline_tokens(&value, &entities, true, false).is_empty();
         if !has_tokens {
@@ -365,11 +375,18 @@ pub fn marked_user_message_view(
                 .then(|| spans(&value, &query))
                 .flatten();
             let Some(marked) = marked else {
-                return text(value)
+                return view()
                     .selectable(true)
-                    .text_size(px(theme::font_body()))
-                    .line_height(theme::line_height_for(theme::font_body()))
-                    .text_color(theme::foreground)
+                    .on_text_selection_change(move |event: &TextSelectionEvent| {
+                        selection.set_active(!event.text.is_empty());
+                    })
+                    .child(
+                        text(value)
+                            .select_text()
+                            .text_size(px(theme::font_body()))
+                            .line_height(theme::line_height_for(theme::font_body()))
+                            .text_color(theme::foreground),
+                    )
                     .into_element();
             };
             let color = highlight_tint(active.get());
@@ -389,12 +406,18 @@ pub fn marked_user_message_view(
                     }
                 })
                 .collect::<Vec<_>>();
-            return line
-                .children(rest)
+            return view()
                 .selectable(true)
-                .text_size(px(theme::font_body()))
-                .line_height(theme::line_height_for(theme::font_body()))
-                .text_color(theme::foreground)
+                .on_text_selection_change(move |event: &TextSelectionEvent| {
+                    selection.set_active(!event.text.is_empty());
+                })
+                .child(
+                    line.children(rest)
+                        .select_text()
+                        .text_size(px(theme::font_body()))
+                        .line_height(theme::line_height_for(theme::font_body()))
+                        .text_color(theme::foreground),
+                )
                 .into_element();
         }
         let color = highlight_color(active.get());
@@ -404,6 +427,9 @@ pub fn marked_user_message_view(
         nsh_base::text_view::text_view()
             .document(Some(document))
             .selectable(true)
+            .on_selection_change(move |event: &TextViewSelectionEvent| {
+                selection.set_active(!event.text.is_empty());
+            })
             .render_custom(move |node| {
                 crate::ui::inline_token::render_custom_inline_token(node, Some(activate.clone()))
             })

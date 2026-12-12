@@ -4,9 +4,9 @@
 use std::collections::BTreeSet;
 
 use nsh_base::button;
-use nsh_core::prelude::*;
+use nsh_core::{element::TextSelectionEvent, prelude::*};
 
-use crate::{copy, theme, ui::surface};
+use crate::{copy, screens::session, theme, ui::surface};
 
 /// Maximum diff lines drawn inline before showing an expand button.
 const MAX_INLINE_FILE_DIFF_LINES: usize = 300;
@@ -487,12 +487,23 @@ pub fn commit_detail_content(detail: super::git::CommitDetailPreview) -> impl In
                         when(
                             move || message_expanded.get(),
                             move || {
-                                text(body.clone())
-                                    .test_id("commit-message-body")
+                                let selection = session::track_text_selection();
+                                view()
+                                    .w_full()
                                     .selectable(true)
-                                    .text_size(px(theme::font_caption()))
-                                    .line_height(theme::line_height_for(theme::font_caption()))
-                                    .text_color(theme::text_secondary)
+                                    .on_text_selection_change(move |event: &TextSelectionEvent| {
+                                        selection.set_active(!event.text.is_empty());
+                                    })
+                                    .child(
+                                        text(body.clone())
+                                            .test_id("commit-message-body")
+                                            .select_text()
+                                            .text_size(px(theme::font_caption()))
+                                            .line_height(theme::line_height_for(
+                                                theme::font_caption(),
+                                            ))
+                                            .text_color(theme::text_secondary),
+                                    )
                             },
                         )
                     }))

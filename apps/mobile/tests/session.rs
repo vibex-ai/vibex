@@ -1997,6 +1997,143 @@ fn older_history_loads_itself_as_the_reader_scrolls_to_the_top() {
     );
 }
 
+#[component]
+fn OlderAnchorShell() -> impl IntoElement {
+    let mut host = host_with(None, None);
+    let has_older = signal(true);
+    let loading = signal(false);
+    let delivered = signal(0u32);
+    let mut entries = Vec::new();
+    for index in 0..24 {
+        let mut answer = entry(
+            &format!("s1:cur:{index}"),
+            EntryKind::Agent,
+            "Claude",
+            &format!(
+                "Current history row {index}, long enough to take a couple of lines in the transcript."
+            ),
+        );
+        answer.conclusion = true;
+        entries.push(answer);
+    }
+    let timeline = signal(entries);
+    host.has_older = has_older;
+    host.loading_older = loading;
+    host.timeline = timeline;
+    host.on_load_older = Rc::new(move || loading.set(true));
+
+    view()
+        .relative()
+        .size_full()
+        .child(session::session(host))
+        .child(
+            view()
+                .test_id("deliver-older-page")
+                .absolute()
+                .bottom(px(8.0))
+                .right(px(8.0))
+                .z_index(10)
+                .on_press(move || {
+                    let page = delivered.get_untracked() + 1;
+                    delivered.set(page);
+                    let mut older = Vec::new();
+                    for index in 0..12 {
+                        let mut answer = entry(
+                            &format!("s1:older:{page}:{index}"),
+                            EntryKind::Agent,
+                            "Claude",
+                            &format!(
+                                "Older page {page} row {index}, prepended above what the reader was viewing."
+                            ),
+                        );
+                        answer.conclusion = true;
+                        older.push(answer);
+                    }
+                    timeline.update(|rows| {
+                        older.append(rows);
+                        *rows = older;
+                    });
+                    if page >= 2 {
+                        has_older.set(false);
+                    }
+                    loading.set(false);
+                })
+                .child(text(move || format!("older-delivered={}", delivered.get()))),
+        )
+}
+
+#[test]
+fn loading_older_history_keeps_reading_position_anchored() {
+    let mut config = EngineConfig::new(Root::of::<OlderAnchorShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(900.0));
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Good morning").unwrap();
+
+    // Scroll all the way to the top so row 0 is at the top of the viewport and
+    // older-history loading is triggered.
+    app.scroll("id:transcript", px(-3000.0)).unwrap();
+    app.wait_for("Loading earlier...").unwrap();
+    let anchor_selector = "id:transcript >> text:Current history row 0, long enough to take a couple of lines in the transcript.";
+    let before = app
+        .screen()
+        .layout(anchor_selector)
+        .unwrap()
+        .expect("anchor row before older page lands")
+        .bounds;
+
+    // Page 1 arrives while `has_older` stays true: the reader's anchor row must
+    // remain in place instead of jumping to `Older page 1 row 0`.
+    app.press("id:deliver-older-page").unwrap();
+    app.wait_for("older-delivered=1").unwrap();
+    let after_page_1 = app
+        .screen()
+        .layout(anchor_selector)
+        .unwrap()
+        .expect("anchor row must stay visible after older page 1 lands")
+        .bounds;
+    assert!(
+        (after_page_1.origin.y.0 - before.origin.y.0).abs() <= 4.0,
+        "reading position jumped after prepending older page 1: before={before:?}, after={after_page_1:?}"
+    );
+    assert!(
+        !app.screen()
+            .shows("Older page 1 row 0, prepended above what the reader was viewing."),
+        "viewport should not jump to the earliest newly loaded message"
+    );
+
+    // Scroll to the top of page 1, trigger page 2 where `has_older` flips to
+    // false (collapsing the header), and verify page 1's first row stays
+    // anchored too.
+    app.scroll("id:transcript", px(-3000.0)).unwrap();
+    app.wait_for("Loading earlier...").unwrap();
+    let page1_anchor =
+        "id:transcript >> text:Older page 1 row 0, prepended above what the reader was viewing.";
+    let before_page_2 = app
+        .screen()
+        .layout(page1_anchor)
+        .unwrap()
+        .expect("page 1 first row before page 2 lands")
+        .bounds;
+
+    app.press("id:deliver-older-page").unwrap();
+    app.wait_for("older-delivered=2").unwrap();
+    let after_page_2 = app
+        .screen()
+        .layout(page1_anchor)
+        .unwrap()
+        .expect("page 1 first row must stay visible after older page 2 lands")
+        .bounds;
+    assert!(
+        (after_page_2.origin.y.0 - before_page_2.origin.y.0).abs() <= 4.0,
+        "reading position jumped after prepending final older page: before={before_page_2:?}, after={after_page_2:?}"
+    );
+    assert!(
+        !app.screen()
+            .shows("Older page 2 row 0, prepended above what the reader was viewing."),
+        "viewport should not jump to the earliest message on the final older page"
+    );
+}
+
 #[test]
 fn short_non_scrollable_transcript_auto_loads_older_history() {
     let mut config = EngineConfig::new(Root::of::<ShortOlderShell>());
@@ -5393,4 +5530,188 @@ fn composer_palette_renders_loading_state_in_normal_and_new_session() {
     app.wait_for("Start something new with").unwrap();
     app.type_text(COMPOSER, "帮我看看/").unwrap();
     app.wait_for("Loading commands…").unwrap();
+}
+
+fn start_for_selection() -> Headless {
+    let mut config = EngineConfig::new(Root::of::<Shell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1600.0));
+    // `nsh_testing::Headless` drives pointer-drag area selection (`selection_down` /
+    // `selection_drag`) when `environment.desktop()` is true; `Os::Web` + `Idiom::Desktop`
+    // enables it without requiring a desktop `<Window>` root.
+    config.environment.os = nsh_core::platform::Os::Web;
+    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Good morning").unwrap();
+    app
+}
+
+#[test]
+fn selecting_message_text_pauses_pager_horizontal_swipe_until_cleared() {
+    let mut app = start_for_selection();
+    app.wait_for("Morning. The build is green.").unwrap();
+
+    // Both plain user messages and Markdown agent messages sit inside genuine
+    // selectable views so cross-character selection and `on_text_selection_change`
+    // work uniformly on iOS and Android.
+    assert!(
+        app.screen()
+            .in_selectable_view("id:transcript >> text:Good morning")
+            .unwrap()
+    );
+    assert!(
+        app.screen()
+            .in_selectable_view("Morning. The build is green.")
+            .unwrap()
+    );
+
+    let travel = |distance| nsh_core::geometry::Point::new(px(distance), px(0.0));
+
+    // Drag horizontally across characters inside the agent message to select a
+    // partial substring: pager panning must pause while the selection is active
+    // so horizontal handle drags adjust characters instead of swiping pages.
+    app.drag(
+        "Morning. The build is green.",
+        travel(40.0),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.drag(
+        "role:button[Sessions]",
+        travel(130.0),
+        DragOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        !app.screen()
+            .matches("role:button[Back to session]")
+            .unwrap(),
+        "pager must not swipe open Sessions while text is selected on Home"
+    );
+
+    // Re-select and verify swiping left toward Workbench is also paused.
+    app.drag(
+        "Morning. The build is green.",
+        travel(40.0),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.drag(
+        "role:button[Files, Git, and terminal]",
+        travel(-130.0),
+        DragOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        !app.screen().matches("role:button[Changes]").unwrap(),
+        "pager must not swipe open Workbench while text is selected on Home"
+    );
+
+    // Selecting inside a plain user message also pauses pager horizontal swipes,
+    // and clearing the selection immediately restores horizontal page swipes.
+    app.drag(
+        "id:transcript >> text:Good morning",
+        travel(30.0),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.drag(
+        "role:button[Sessions]",
+        travel(130.0),
+        DragOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        !app.screen()
+            .matches("role:button[Back to session]")
+            .unwrap(),
+        "pager must pause horizontal swipe while a plain user message is selected"
+    );
+
+    // The outside pointer-down above cleared the selection, restoring pager pan.
+    app.drag(
+        "role:button[Sessions]",
+        travel(130.0),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("role:button[Back to session]").unwrap();
+}
+
+#[test]
+fn selecting_commit_message_and_collapsing_releases_pager_pan() {
+    let mut app = start_for_selection();
+    app.wait_for("role:button[Files, Git, and terminal]")
+        .unwrap();
+    app.press("role:button[Files, Git, and terminal]").unwrap();
+    app.wait_for("role:button[Changes]").unwrap();
+    app.press("role:button[Changes]").unwrap();
+    app.wait_for("role:button[Commits]").unwrap();
+    app.press("role:button[Commits]").unwrap();
+    app.wait_for("Initial commit").unwrap();
+    app.press("Initial commit").unwrap();
+
+    app.wait_for("id:commit-message-toggle").unwrap();
+    app.press("id:commit-message-toggle").unwrap();
+    app.wait_for("id:commit-message-body").unwrap();
+    assert!(
+        app.screen()
+            .in_selectable_view("id:commit-message-body")
+            .unwrap()
+    );
+
+    let travel = |distance| nsh_core::geometry::Point::new(px(distance), px(0.0));
+
+    // Selecting characters in the commit message body pauses pager panning on
+    // the Workbench page.
+    app.drag(
+        "id:commit-message-body",
+        travel(40.0),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.drag(
+        "role:button[Changes]",
+        travel(130.0),
+        DragOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        app.screen().matches("id:commit-message-body").unwrap(),
+        "Workbench must stay open while commit message text is selected"
+    );
+
+    // Re-select, then collapse the commit message so the selectable view unmounts
+    // while selected: reactive cleanup must release the pager pan lock so swiping
+    // back works on the very first drag.
+    app.drag(
+        "id:commit-message-body",
+        travel(40.0),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.press("id:commit-message-toggle").unwrap();
+    app.wait_for_gone("id:commit-message-body", std::time::Duration::from_secs(3))
+        .unwrap();
+    app.drag(
+        "role:button[Changes]",
+        travel(130.0),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for_gone("role:button[Changes]", std::time::Duration::from_secs(3))
+        .unwrap();
+}
+
+#[test]
+fn terminal_text_lives_inside_a_selectable_view() {
+    let mut config = EngineConfig::new(Root::of::<TerminalShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(640.0));
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("hello from the pty").unwrap();
+    assert!(
+        app.screen()
+            .in_selectable_view("hello from the pty")
+            .unwrap(),
+        "terminal output must sit inside a selectable View container"
+    );
 }

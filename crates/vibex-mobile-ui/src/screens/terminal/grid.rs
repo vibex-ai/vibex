@@ -23,7 +23,7 @@ use std::{
 use alacritty_terminal::vte::ansi::Rgb;
 use nsh_core::{
     color::Rgba,
-    element::Style,
+    element::{Style, TextSelectionEvent},
     prelude::*,
     time::{Instant, now},
 };
@@ -32,7 +32,7 @@ use super::emulator::{
     BgSpan, CellColor, CellStyle, DEFAULT_SCROLLBACK, Emulator, EmulatorEvent, EmulatorModes,
     RowCell,
 };
-use crate::theme;
+use crate::{screens::session, theme};
 
 /// How long a subsequent resize (e.g. animated keyboard height change) settles
 /// before resizing the emulator and notifying the PTY.
@@ -304,13 +304,17 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
     .alignment(ListAlignment::Bottom)
     .follow_end(px(lh_init.0 * 2.0))
     .estimated_item_size(lh_init)
-    .selectable(true)
     .keyboard_taps(KeyboardTaps::Always);
 
     let layout_state = state.clone();
     let outer_tap = on_tap.clone();
+    let selection = session::track_text_selection();
     view()
         .overflow_hidden()
+        .selectable(true)
+        .on_text_selection_change(move |event: &TextSelectionEvent| {
+            selection.set_active(!event.text.is_empty());
+        })
         .font_family(family)
         .text_size(move || Length::from(props.font_size.get()))
         .text_color(theme::foreground)

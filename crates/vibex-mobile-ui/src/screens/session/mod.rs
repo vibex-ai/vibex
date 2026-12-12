@@ -23,7 +23,7 @@ use std::{
 
 use nsh_base::{ButtonElement, button};
 use nsh_core::{
-    element::{ImageSrc, Painter, Position, canvas},
+    element::{ImageSrc, Painter, Position, TextSelectionEvent, canvas},
     prelude::*,
 };
 
@@ -44,6 +44,7 @@ mod pager;
 mod tree;
 mod workbench;
 
+pub(crate) use pager::track_text_selection;
 use pager::{Pager, ShellPage};
 pub use tree::{
     SidebarCardSlice, SidebarRowKind, SidebarRowView, SidebarSessionFilter, SidebarSessionFilters,
@@ -2647,8 +2648,6 @@ fn timeline_view(
         jump: jump_to_message,
         entries: source,
         visible,
-        show_older_row,
-        loading_older,
         tick: seconds_tick,
         reveal: reveal_row.clone(),
         clock: crate::ui::activity::ActivityClock::start(),
@@ -2696,9 +2695,8 @@ fn timeline_view(
                     let row_height = 72.0;
                     let view = window().height.0;
                     let offset = -(aim * row_height - view * 0.25).max(0.0);
-                    let list_index = index + usize::from(show_older_row.get_untracked());
                     list_ref.scroll_to_index(
-                        list_index as u32,
+                        index as u32,
                         Percentage(0.5),
                         px(offset),
                         !crate::motion::reduce_motion(),
@@ -2712,9 +2710,8 @@ fn timeline_view(
             if let Some(index) = position_for(&|entry| {
                 entry.kind == EntryKind::User && entry.last_sequence == sequence
             }) {
-                let list_index = index + usize::from(show_older_row.get_untracked());
                 list_ref.scroll_to_index(
-                    list_index as u32,
+                    index as u32,
                     Percentage(0.0),
                     px(0.0),
                     !crate::motion::reduce_motion(),
@@ -2999,11 +2996,13 @@ fn timeline_view(
                         }
                     }))
                     // The older messages come by themselves: scrolling near the
-                    // top of what is loaded asks for the next page, and row 0
-                    // inside the transcript list holds the loading animation
-                    // directly below `content_padding_top` so it stays clear of
-                    // the status bar and floating header without shifting the
-                    // scroll viewport.
+                    // top of what is loaded asks for the next page, and the
+                    // list's dedicated header slot holds the loading animation
+                    // directly below `content_padding_top`. Keeping the loader
+                    // in the header (outside the keyed item array) and opting
+                    // into `on_load_more_at_start` lets `nsh-core` anchor the
+                    // first message row even at `offset == 0` when older pages
+                    // are prepended above it.
                     .child({
                         let actions = row_actions.clone();
                         view()
@@ -3012,21 +3011,17 @@ fn timeline_view(
                             .min_h(px(0.0))
                             .child(
                                 list(
-                                    move || {
-                                        visible.with(Vec::len) + usize::from(show_older_row.get())
-                                    },
+                                    move || visible.with(Vec::len),
                                     move |at: Position| entry_row(at, actions.clone()),
                                 )
+                                .header(when(
+                                    move || show_older_row.get(),
+                                    move || older_history_row(loading_older),
+                                ))
                                 .keys(move || {
-                                    let has_loader = show_older_row.get();
                                     visible.with(|indices| {
                                         source.with(|entries| {
-                                            let mut keys = Vec::with_capacity(
-                                                indices.len() + usize::from(has_loader),
-                                            );
-                                            if has_loader {
-                                                keys.push(OLDER_LOADER_ROW_KEY.to_owned());
-                                            }
+                                            let mut keys = Vec::with_capacity(indices.len());
                                             keys.extend(indices.iter().filter_map(|&index| {
                                                 entries.get(index).map(|entry| {
                                                     entry
@@ -3045,6 +3040,17 @@ fn timeline_view(
                                 .test_id("transcript")
                                 .alignment(ListAlignment::Bottom)
                                 .follow_end(px(120.0))
+                                .load_more_at_start_threshold(0.35)
+                                .on_load_more_at_start({
+                                    let on_load_older = on_load_older.clone();
+                                    move || {
+                                        if has_older.get_untracked()
+                                            && !loading_older.get_untracked()
+                                        {
+                                            on_load_older();
+                                        }
+                                    }
+                                })
                                 // The bar floats over the list rather than
                                 // sitting above it, so its height is the
                                 // list's own leading space: the first row
@@ -3580,8 +3586,6 @@ struct TranscriptActions {
     jump: Signal<Option<i64>>,
     entries: Signal<Vec<TimelineEntry>>,
     visible: Memo<Vec<usize>>,
-    show_older_row: Memo<bool>,
-    loading_older: Signal<bool>,
     reveal: RevealRow,
     open_file: Rc<dyn Fn(&str)>,
     /// The clock every working mark in the transcript turns by.
@@ -3614,9 +3618,6 @@ struct FindMarking {
 /// messages are asked for. A few rows of lead, so the page is already there by
 /// the time the finger reaches the first one.
 const OLDER_TRIGGER: f32 = 240.0;
-/// Key for the leading virtual-list row that hosts the older-history loading
-/// indicator at the top of the transcript.
-const OLDER_LOADER_ROW_KEY: &str = "__transcript_older_loader__";
 
 const STEP_HEIGHT: f32 = 38.0;
 /// The column a turn's rail and its nodes take.
@@ -3929,14 +3930,10 @@ fn older_history_row(loading_older: Signal<bool>) -> impl IntoElement {
 }
 
 fn entry_row(at: Position, actions: TranscriptActions) -> impl IntoElement {
-    let show_older_row = actions.show_older_row;
-    let loading_older = actions.loading_older;
-    let is_older_row = computed(move || show_older_row.get() && at.index() == 0);
-    let visible_index = computed(move || at.index().checked_sub(usize::from(show_older_row.get())));
     let entries = actions.entries;
     let visible = actions.visible;
     let entry = computed(move || {
-        let row = visible_index.get()?;
+        let row = at.index();
         visible.with(|indices| {
             indices
                 .get(row)
@@ -3960,30 +3957,22 @@ fn entry_row(at: Position, actions: TranscriptActions) -> impl IntoElement {
     };
     let rail = Rail {
         above: computed(move || {
-            visible_index
-                .get()
-                .is_some_and(|row| row > 0 && step_row(row - 1) && step_row(row))
+            let row = at.index();
+            row > 0 && step_row(row - 1) && step_row(row)
         }),
         below: computed(move || {
-            visible_index
-                .get()
-                .is_some_and(|row| step_row(row) && step_row(row + 1))
+            let row = at.index();
+            step_row(row) && step_row(row + 1)
         }),
     };
-    when(
-        move || is_older_row.get(),
-        move || older_history_row(loading_older),
-    )
-    .otherwise(move || {
-        view()
-            .w_full()
-            .px(px(theme::SPACING_LG))
-            // No row-level tint: what a find marks is the word, not the message
-            // around it. A whole row painted made the reader hunt for their own
-            // query inside a highlighted paragraph, which is the opposite of what
-            // a find is for. `entry_element` marks the matched text instead.
-            .child(entry_element(entry, rail, actions.clone()))
-    })
+    view()
+        .w_full()
+        .px(px(theme::SPACING_LG))
+        // No row-level tint: what a find marks is the word, not the message
+        // around it. A whole row painted made the reader hunt for their own
+        // query inside a highlighted paragraph, which is the opposite of what
+        // a find is for. `entry_element` marks the matched text instead.
+        .child(entry_element(entry, rail, actions))
 }
 
 fn entry_element(
@@ -5130,21 +5119,26 @@ fn activity_details_view(
                                 .accessibility_label(label),
                             ),
                     )
-                    .child(
+                    .child({
+                        let selection = pager::track_text_selection();
                         scroll().max_h(px(192.0)).w_full().child(
                             view()
                                 .w_full()
                                 .pr(px(theme::SPACING_SM))
+                                .selectable(true)
+                                .on_text_selection_change(move |event: &TextSelectionEvent| {
+                                    selection.set_active(!event.text.is_empty());
+                                })
                                 .child(find::marked_line(text_of_detail, query, active, |line| {
                                     line.w_full()
                                         .font_family("monospace")
-                                        .selectable(true)
+                                        .select_text()
                                         .text_size(px(theme::font_micro()))
                                         .line_height(theme::line_height_for(theme::font_micro()))
                                         .text_color(theme::text_secondary)
                                 })),
-                        ),
-                    )
+                        )
+                    })
             }))
     })
 }
@@ -5345,6 +5339,7 @@ fn decision_card(
 
 /// A failure: what went wrong, on the tint failures are told by.
 fn error_card(body: Memo<String>, query: Signal<String>, active: Memo<bool>) -> impl IntoElement {
+    let selection = pager::track_text_selection();
     view().w_full().py(px(6.0)).child(
         view()
             .w_full()
@@ -5356,17 +5351,21 @@ fn error_card(body: Memo<String>, query: Signal<String>, active: Memo<bool>) -> 
             .px(px(surface::ROW_INSET))
             .py(px(theme::SPACING_MD))
             .child(surface::status_dot(theme::accent_red).mt(px(6.0)))
-            .child(view().flex_1().min_w(px(0.0)).child(find::marked_line(
-                body,
-                query,
-                active,
-                |line| {
-                    line.selectable(true)
-                        .text_size(px(theme::font_detail()))
-                        .line_height(theme::line_height_for(theme::font_detail()))
-                        .text_color(theme::accent_red)
-                },
-            ))),
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .selectable(true)
+                    .on_text_selection_change(move |event: &TextSelectionEvent| {
+                        selection.set_active(!event.text.is_empty());
+                    })
+                    .child(find::marked_line(body, query, active, |line| {
+                        line.select_text()
+                            .text_size(px(theme::font_detail()))
+                            .line_height(theme::line_height_for(theme::font_detail()))
+                            .text_color(theme::accent_red)
+                    })),
+            ),
     )
 }
 

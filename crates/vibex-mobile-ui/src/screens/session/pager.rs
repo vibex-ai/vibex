@@ -13,7 +13,7 @@
 //! nothing per frame. The app only hears where the drag started and where it
 //! was let go, and decides which page the release settles on.
 
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use nsh_core::{element::Timing, prelude::*};
 
@@ -38,6 +38,25 @@ impl ShellPage {
             ShellPage::Home => 0.0,
             ShellPage::Sessions => 1.0,
             ShellPage::Workbench => -1.0,
+        }
+    }
+}
+
+/// Tracks an active text selection inside a selectable surface, pausing the
+/// workspace pager's horizontal swipe while text is selected so native
+/// selection handles can move freely left and right across characters.
+#[derive(Clone, Copy)]
+pub struct TextSelectionGuard {
+    pager: Option<Pager>,
+    id: u64,
+}
+
+impl TextSelectionGuard {
+    /// Reports whether the tracked selectable surface currently holds a
+    /// non-empty text selection.
+    pub fn set_active(self, active: bool) {
+        if let Some(pager) = self.pager {
+            pager.set_selection_active(self.id, active);
         }
     }
 }
@@ -67,6 +86,13 @@ pub struct Pager {
     /// Counts settles, so a finished animation only tidies up after itself.
     run: Stored<u64>,
     drag_page: Stored<Option<ShellPage>>,
+    /// Active text-selection surfaces mapped to the page where the selection
+    /// was started. While the current page has any active selection, horizontal
+    /// pager panning is disabled so dragging selection handles left or right
+    /// adjusts characters instead of swiping between workspace pages.
+    active_selections: Stored<HashMap<u64, ShellPage>>,
+    next_selection_id: Stored<u64>,
+    text_selecting: Signal<bool>,
     on_pre_back: Stored<Option<Rc<dyn Fn() -> bool>>>,
     on_back: Stored<Option<Rc<dyn Fn() -> bool>>>,
     on_sessions_back: Stored<Option<Rc<dyn Fn() -> bool>>>,
@@ -80,6 +106,16 @@ thread_local! {
 /// The pager of the workspace on screen, if one is mounted.
 pub fn current() -> Option<Pager> {
     CURRENT.with(Cell::get)
+}
+
+/// Allocates a [`TextSelectionGuard`] bound to the mounted workspace [`Pager`],
+/// if any, and automatically clears its lock when the current reactive owner
+/// disposes.
+pub fn track_text_selection() -> TextSelectionGuard {
+    match current() {
+        Some(pager) => pager.track_selection(),
+        None => TextSelectionGuard { pager: None, id: 0 },
+    }
 }
 
 impl Pager {
@@ -98,6 +134,9 @@ impl Pager {
             workbench_made: signal(false),
             run: stored(0),
             drag_page: stored(None),
+            active_selections: stored(HashMap::new()),
+            next_selection_id: stored(1),
+            text_selecting: signal(false),
             on_pre_back: stored(None),
             on_back: stored(None),
             on_sessions_back: stored(None),
@@ -127,9 +166,66 @@ impl Pager {
         self.page.get_untracked()
     }
 
+    /// Whether the current page has an active text selection that should pause
+    /// horizontal pager panning (reactive).
+    pub fn text_selecting(self) -> bool {
+        self.text_selecting.get()
+    }
+
+    /// Allocates a selection-tracking guard scoped to the current reactive
+    /// owner. Disposing the owner clears its active entry so pager panning can
+    /// never get stuck disabled when a selected row or preview unmounts.
+    pub fn track_selection(self) -> TextSelectionGuard {
+        let id = self.next_selection_id.with(|next| {
+            let id = *next;
+            *next = next.wrapping_add(1);
+            id
+        });
+        cleanup(move || self.set_selection_active(id, false));
+        TextSelectionGuard {
+            pager: Some(self),
+            id,
+        }
+    }
+
+    fn set_selection_active(self, id: u64, active: bool) {
+        let Some(page) = untracked(|| self.page.try_get()) else {
+            return;
+        };
+        let Some(any) = self.active_selections.try_with(|map| {
+            if active {
+                map.insert(id, page);
+            } else {
+                map.remove(&id);
+            }
+            map.values().any(|&owner_page| owner_page == page)
+        }) else {
+            return;
+        };
+        if untracked(|| self.text_selecting.try_get()) != Some(any) {
+            self.text_selecting.try_set(any);
+        }
+    }
+
+    fn sync_text_selecting(self) {
+        let Some(page) = untracked(|| self.page.try_get()) else {
+            return;
+        };
+        let Some(any) = self
+            .active_selections
+            .try_with(|map| map.values().any(|&owner_page| owner_page == page))
+        else {
+            return;
+        };
+        if untracked(|| self.text_selecting.try_get()) != Some(any) {
+            self.text_selecting.try_set(any);
+        }
+    }
+
     pub(super) fn show_initial(self, page: ShellPage) {
         self.arm(page);
         self.page.set(page);
+        self.sync_text_selecting();
         self.drag.set(self.rest(page));
     }
 
@@ -212,6 +308,7 @@ impl Pager {
         }
         if self.page.get_untracked() != target {
             self.page.set(target);
+            self.sync_text_selecting();
         }
         let to = self.rest(target);
         let opening = target != ShellPage::Home;
@@ -389,7 +486,7 @@ pub fn pager(
         .overflow_hidden()
         .bg(theme::block_page_adaptive())
         .pan_values(Some(&pager.drag), None)
-        .pan_enabled(true)
+        .pan_enabled(move || !pager.text_selecting())
         .on_pan_start(move |event: &PanEvent| pager.pan_started(event))
         .on_pan_end(move |event: &PanEvent| pager.pan_ended(event))
         .child(

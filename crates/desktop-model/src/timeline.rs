@@ -112,13 +112,13 @@ impl TimelineModel {
                 page.insert(item.sequence, item.clone());
             }
         }
-        let Some(page_start) = page.values().next().map(|item| item.sequence) else {
+        let Some(&page_end) = page.keys().next_back() else {
             return false;
         };
         if self
             .items
             .first()
-            .is_some_and(|oldest_held| page_start >= oldest_held.sequence)
+            .is_some_and(|oldest_held| page_end >= oldest_held.sequence)
         {
             // The page runs into rows the window already holds — two in-flight
             // older pages can share the cursor they were asked for, so the
@@ -746,6 +746,14 @@ mod tests {
         assert!(!model.prepend_authoritative_page(
             &session,
             &[item(&session, 39, payload("overlap"))],
+            None,
+        ));
+        assert!(!model.prepend_authoritative_page(
+            &session,
+            &[
+                item(&session, 37, payload("older")),
+                item(&session, 38, payload("overlap")),
+            ],
             None,
         ));
         assert_eq!(

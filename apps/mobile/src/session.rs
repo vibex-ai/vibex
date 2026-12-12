@@ -760,6 +760,15 @@ pub struct SessionService {
     /// reads from a previous session are discarded even when staying in the
     /// same workspace.
     row_detail_generation: Rc<Cell<u64>>,
+    /// Bumped on active-session reset or explicit full reload so stale
+    /// in-flight `load_older` responses cannot clobber a newly opened or reset
+    /// transcript.
+    timeline_generation: Rc<Cell<u64>>,
+    /// Live WS timeline events that arrived for the active session while its
+    /// initial cold-open page was still in flight (`model.session_id` was
+    /// `None`), replayed after the first page lands so running turns are never
+    /// dropped during the open race window.
+    pending_live_events: Rc<RefCell<Vec<vibex_core::TimelineLiveEvent>>>,
     /// Whether the runtime-wide options catalogue must be re-read before use.
     runtime_catalog_stale: Rc<Cell<bool>>,
     /// Coalesces concurrent `list_runtime_options` reads.
@@ -1133,6 +1142,8 @@ impl SessionService {
             file_preview_cache: Rc::new(RefCell::new(BTreeMap::new())),
             commit_detail_cache: Rc::new(RefCell::new(BTreeMap::new())),
             row_detail_generation: Rc::new(Cell::new(0)),
+            timeline_generation: Rc::new(Cell::new(0)),
+            pending_live_events: Rc::new(RefCell::new(Vec::new())),
             runtime_catalog_stale: Rc::new(Cell::new(true)),
             runtime_catalog_in_flight: Rc::new(Cell::new(false)),
             workspaces_stale: Rc::new(Cell::new(true)),
@@ -3037,14 +3048,23 @@ impl SessionService {
                 self.note_online();
                 if self.active.get_untracked().as_deref() == Some(live.session_id.as_str()) {
                     let mut model = self.model.borrow_mut();
-                    let was_flagged = model.needs_authoritative_refetch;
-                    let changed = model.apply_live(live);
-                    if !was_flagged && model.needs_authoritative_refetch {
-                        self.active_has_live_gap.set(true);
-                    }
-                    drop(model);
-                    if changed {
-                        self.publish();
+                    if model.session_id.as_ref() != Some(&live.session_id) {
+                        drop(model);
+                        let mut queue = self.pending_live_events.borrow_mut();
+                        if queue.len() >= 512 {
+                            queue.remove(0);
+                        }
+                        queue.push(live);
+                    } else {
+                        let was_flagged = model.needs_authoritative_refetch;
+                        let changed = model.apply_live(live);
+                        if !was_flagged && model.needs_authoritative_refetch {
+                            self.active_has_live_gap.set(true);
+                        }
+                        drop(model);
+                        if changed {
+                            self.publish();
+                        }
                     }
                 } else {
                     self.apply_live_to_cached_session(live);
@@ -3404,6 +3424,9 @@ impl SessionService {
     fn clear_active_session_chrome(&self) {
         self.row_detail_generation
             .set(self.row_detail_generation.get().wrapping_add(1));
+        self.timeline_generation
+            .set(self.timeline_generation.get().wrapping_add(1));
+        self.pending_live_events.borrow_mut().clear();
         self.active_has_live_gap.set(false);
         *self.model.borrow_mut() = TimelineModel::default();
         self.adopted_turn_keys.borrow_mut().clear();
@@ -5702,10 +5725,26 @@ impl SessionService {
         });
     }
 
-    /// Applies either a full page or an incremental tail delta for `session_id`.
+    /// Applies either a full page or an incremental tail delta for `session_id`,
+    /// preserving concurrent live events and already-loaded older history when
+    /// an incremental reload fell back to a newest-window page.
     fn apply_timeline_outcome(&self, session_id: &VibexSessionId, outcome: TimelineFetchOutcome) {
+        self.apply_timeline_outcome_with_mode(session_id, outcome, TimelineReloadMode::Incremental);
+    }
+
+    /// Applies either a full page or an incremental tail delta for `session_id`
+    /// under `mode`. Explicit `Full` reloads (such as edit/fork/rollback)
+    /// replace the window verbatim; `Incremental` fallbacks preserve concurrent
+    /// live items strictly newer than the fetched page and contiguous older
+    /// history already loaded above it.
+    fn apply_timeline_outcome_with_mode(
+        &self,
+        session_id: &VibexSessionId,
+        outcome: TimelineFetchOutcome,
+        mode: TimelineReloadMode,
+    ) {
         match outcome {
-            TimelineFetchOutcome::Full(page) => self.apply_page(session_id, page),
+            TimelineFetchOutcome::Full(page) => self.apply_page_with_mode(session_id, page, mode),
             TimelineFetchOutcome::Delta {
                 after_sequence,
                 items,
@@ -5713,26 +5752,139 @@ impl SessionService {
         }
     }
 
-    /// Projects a fetched page into the shell's rows.
+    /// Projects a fetched page into the shell's rows, replacing any existing
+    /// items for `session_id`.
+    #[cfg(test)]
     fn apply_page(&self, session_id: &VibexSessionId, page: TimelinePage) {
+        self.apply_page_with_mode(session_id, page, TimelineReloadMode::Full);
+    }
+
+    /// Projects a fetched page into the shell's rows under `mode`.
+    fn apply_page_with_mode(
+        &self,
+        session_id: &VibexSessionId,
+        page: TimelinePage,
+        mode: TimelineReloadMode,
+    ) {
         if self.active.get_untracked().as_deref() != Some(session_id.as_str()) {
             return;
         }
         self.conversation.set(ConversationState::Ready);
-        self.active_has_live_gap.set(false);
-        self.has_older.set(page.has_older);
-        let has_older = page.has_older;
         let cacheable = page.omitted.is_none();
-        self.model
-            .borrow_mut()
-            .replace_authoritative_with_leading_turn_start(
+        let preserve_concurrent = mode == TimelineReloadMode::Incremental;
+        let mut effective_has_older = page.has_older;
+        let mut live_tail_has_gap = false;
+        let buffered_live = std::mem::take(&mut *self.pending_live_events.borrow_mut());
+        {
+            let mut model = self.model.borrow_mut();
+            let same_session = model.session_id.as_ref() == Some(session_id);
+            let mut effective_leading_turn_start = page.leading_turn_start;
+            let mut next_items = page.items;
+            let page_start = next_items
+                .iter()
+                .filter(|item| item.session_id == *session_id && item.sequence >= 0)
+                .map(|item| item.sequence)
+                .min();
+            let page_end = next_items
+                .iter()
+                .filter(|item| item.session_id == *session_id && item.sequence >= 0)
+                .map(|item| item.sequence)
+                .max();
+
+            if preserve_concurrent && same_session && !model.items.is_empty() {
+                if next_items.is_empty() {
+                    // An incremental fallback that returned an empty page while
+                    // live items are already held must not wipe out an active
+                    // running turn.
+                    next_items = model.items.clone();
+                    effective_has_older = self.has_older.get_untracked();
+                    effective_leading_turn_start = model.leading_turn_start;
+                    live_tail_has_gap =
+                        model.needs_authoritative_refetch || self.active_has_live_gap.get();
+                } else {
+                    // Preserve already-loaded older history when the held window
+                    // connects to or overlaps the fresh page without leaving a
+                    // hole in the middle.
+                    let mut older_prefix = Vec::new();
+                    if let Some(ps) = page_start
+                        && model.items.first().is_some_and(|first| first.sequence < ps)
+                        && model.items.iter().any(|item| {
+                            item.session_id == *session_id && item.sequence >= ps.saturating_sub(1)
+                        })
+                    {
+                        older_prefix.extend(
+                            model
+                                .items
+                                .iter()
+                                .filter(|item| item.session_id == *session_id && item.sequence < ps)
+                                .cloned(),
+                        );
+                        if !older_prefix.is_empty() {
+                            effective_has_older = self.has_older.get_untracked();
+                            effective_leading_turn_start = model.leading_turn_start;
+                        }
+                    }
+                    // Preserve live items strictly above `page_end` so a running
+                    // turn streaming over WebSocket while `fetch_page` was in
+                    // flight never disappears.
+                    let mut live_tail = Vec::new();
+                    if let Some(pe) = page_end {
+                        live_tail.extend(
+                            model
+                                .items
+                                .iter()
+                                .filter(|item| item.session_id == *session_id && item.sequence > pe)
+                                .cloned(),
+                        );
+                        if live_tail
+                            .first()
+                            .is_some_and(|first| first.sequence > pe.saturating_add(1))
+                        {
+                            live_tail_has_gap = true;
+                        }
+                    }
+                    if !older_prefix.is_empty() || !live_tail.is_empty() {
+                        let mut merged = Vec::with_capacity(
+                            older_prefix.len() + next_items.len() + live_tail.len(),
+                        );
+                        merged.extend(older_prefix);
+                        merged.extend(next_items);
+                        merged.extend(live_tail);
+                        next_items = merged;
+                    }
+                }
+            }
+
+            model.replace_authoritative_with_leading_turn_start(
                 session_id.clone(),
-                page.items,
-                page.leading_turn_start,
+                next_items,
+                effective_leading_turn_start,
             );
+            if live_tail_has_gap {
+                model.mark_lagged();
+            }
+            if preserve_concurrent && !buffered_live.is_empty() {
+                let newer_live: Vec<_> = buffered_live
+                    .into_iter()
+                    .filter(|event| {
+                        event.session_id == *session_id
+                            && page_end.is_none_or(|pe| event.sequence > pe)
+                    })
+                    .collect();
+                if !newer_live.is_empty() {
+                    let was_flagged = model.needs_authoritative_refetch;
+                    let _ = model.apply_live_batch(newer_live);
+                    if !was_flagged && model.needs_authoritative_refetch {
+                        live_tail_has_gap = true;
+                    }
+                }
+            }
+        }
+        self.active_has_live_gap.set(live_tail_has_gap);
+        self.has_older.set(effective_has_older);
         self.publish();
-        if cacheable {
-            self.save_cached_timeline(session_id, has_older);
+        if cacheable && !live_tail_has_gap {
+            self.save_cached_timeline(session_id, effective_has_older);
         }
         self.refresh_token_usage(session_id);
     }
@@ -6271,6 +6423,7 @@ impl SessionService {
             self.has_older.set(false);
             return;
         };
+        let generation = self.timeline_generation.get();
         self.loading_older.set(true);
         let service = self.clone();
         let backend = self.backend.clone();
@@ -6282,6 +6435,7 @@ impl SessionService {
                 })
                 .await;
             if !service.alive.get()
+                || service.timeline_generation.get() != generation
                 || service.active.get_untracked().as_deref() != Some(session_id.as_str())
             {
                 return;
@@ -6319,6 +6473,9 @@ impl SessionService {
         let cacheable = page.omitted.is_none();
         let added = {
             let mut model = self.model.borrow_mut();
+            if model.session_id.as_ref() != Some(session_id) || model.items.is_empty() {
+                return;
+            }
             let current_oldest = model.items.first().map(|item| item.sequence);
             let strictly_below_held = current_oldest.is_none_or(|oldest| {
                 page.items
@@ -6339,6 +6496,7 @@ impl SessionService {
                     item.session_id == *session_id && item.sequence >= 0 && item.sequence < cutoff
                 });
                 if has_strictly_older {
+                    let had_refetch = model.needs_authoritative_refetch;
                     let mut merged = page.items;
                     merged.extend(model.items.iter().cloned());
                     model.replace_authoritative_with_leading_turn_start(
@@ -6346,6 +6504,9 @@ impl SessionService {
                         merged,
                         page.leading_turn_start,
                     );
+                    if had_refetch {
+                        model.mark_lagged();
+                    }
                     true
                 } else {
                     false
@@ -6356,7 +6517,7 @@ impl SessionService {
         self.has_older.set(has_older);
         if added {
             self.publish();
-            if cacheable {
+            if cacheable && !self.active_has_live_gap.get() {
                 self.save_cached_timeline(session_id, has_older);
             }
         }
@@ -14306,6 +14467,11 @@ impl SessionService {
         if self.active.get_untracked().as_deref() != Some(session_id.as_str()) {
             return;
         }
+        if mode == TimelineReloadMode::Full {
+            self.timeline_generation
+                .set(self.timeline_generation.get().wrapping_add(1));
+            self.loading_older.set(false);
+        }
         // Coalesce duplicate reloads for the same session (e.g. a burst of
         // `BackendEvent::Lagged` frames) into a single in-flight fetch plus at
         // most one trailing pass.
@@ -14392,7 +14558,7 @@ impl SessionService {
                             items,
                             has_older
                         );
-                        service.apply_timeline_outcome(&session_id, outcome)
+                        service.apply_timeline_outcome_with_mode(&session_id, outcome, pass_mode)
                     }
                     Ok(Ok(Err(error))) => {
                         log::warn!(
@@ -20123,6 +20289,245 @@ mod terminal_lifecycle_tests {
         let config = EngineConfig::new(Root::of::<ApplyPageAndOlderCheckView>());
         let mut app = Headless::start(config).unwrap();
         app.wait_for("apply-older-ok").unwrap();
+    }
+
+    #[component]
+    fn RunningTurnPreservedAcrossLoadsView() -> impl IntoElement {
+        let service = SessionService::build_unstarted(
+            &test_bundle(),
+            Rc::new(|| {}),
+            Rc::new(|| {}),
+            Rc::new(|| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+        )
+        .unwrap();
+        let session_id = vibex_core::VibexSessionId::new();
+        service.active.set(Some(session_id.as_str().to_owned()));
+        service
+            .session_states
+            .borrow_mut()
+            .insert(session_id.as_str().to_owned(), AgentSessionState::Running);
+
+        // 1. Initial window [10, 11], then user loads older [1, 2] (reaching start),
+        //    then live running turn [12, 13] streams in over WebSocket.
+        service.apply_page(
+            &session_id,
+            vibex_core::TimelinePage {
+                session_id: session_id.clone(),
+                items: vec![
+                    synthetic_timeline_item(
+                        &session_id,
+                        10,
+                        vibex_core::TimelineItemKind::UserMessage,
+                        "Turn 2 prompt",
+                    ),
+                    synthetic_timeline_item(
+                        &session_id,
+                        11,
+                        vibex_core::TimelineItemKind::AgentMessage,
+                        "Turn 2 reply",
+                    ),
+                ],
+                start_sequence: Some(10),
+                end_sequence: Some(11),
+                has_older: true,
+                has_newer: false,
+                starts_at_turn_start: true,
+                leading_turn_start: None,
+                omitted: None,
+            },
+        );
+        service.apply_older_page(
+            &session_id,
+            10,
+            vibex_core::TimelinePage {
+                session_id: session_id.clone(),
+                items: vec![
+                    synthetic_timeline_item(
+                        &session_id,
+                        1,
+                        vibex_core::TimelineItemKind::UserMessage,
+                        "Turn 1 prompt",
+                    ),
+                    synthetic_timeline_item(
+                        &session_id,
+                        2,
+                        vibex_core::TimelineItemKind::AgentMessage,
+                        "Turn 1 reply",
+                    ),
+                ],
+                start_sequence: Some(1),
+                end_sequence: Some(2),
+                has_older: false,
+                has_newer: true,
+                starts_at_turn_start: true,
+                leading_turn_start: None,
+                omitted: None,
+            },
+        );
+        let live_user = synthetic_timeline_item(
+            &session_id,
+            12,
+            vibex_core::TimelineItemKind::UserMessage,
+            "Running turn prompt",
+        );
+        let mut live_agent = synthetic_timeline_item(
+            &session_id,
+            13,
+            vibex_core::TimelineItemKind::AgentMessage,
+            "Streaming reply in progress",
+        );
+        if let vibex_core::TimelinePayload::AgentMessage(ref mut msg) = live_agent.payload {
+            msg.is_final = false;
+        }
+        service.apply_event(BackendEvent::Timeline(vibex_core::TimelineLiveEvent {
+            session_id: session_id.clone(),
+            sequence: 12,
+            item: live_user.clone(),
+        }));
+        service.apply_event(BackendEvent::Timeline(vibex_core::TimelineLiveEvent {
+            session_id: session_id.clone(),
+            sequence: 13,
+            item: live_agent.clone(),
+        }));
+
+        // 2. An incremental reload fallback returns a stale newest window [10, 11]:
+        //    it must preserve BOTH the live running turn [12, 13] AND the already-loaded
+        //    older history [1, 2] (with `has_older` staying false).
+        let stale_window = vibex_core::TimelinePage {
+            session_id: session_id.clone(),
+            items: vec![
+                synthetic_timeline_item(
+                    &session_id,
+                    10,
+                    vibex_core::TimelineItemKind::UserMessage,
+                    "Turn 2 prompt",
+                ),
+                synthetic_timeline_item(
+                    &session_id,
+                    11,
+                    vibex_core::TimelineItemKind::AgentMessage,
+                    "Turn 2 reply",
+                ),
+            ],
+            start_sequence: Some(10),
+            end_sequence: Some(11),
+            has_older: true,
+            has_newer: false,
+            starts_at_turn_start: true,
+            leading_turn_start: None,
+            omitted: None,
+        };
+        service.apply_timeline_outcome(
+            &session_id,
+            super::TimelineFetchOutcome::Full(stale_window.clone()),
+        );
+        assert_eq!(
+            service
+                .model
+                .borrow()
+                .items
+                .iter()
+                .map(|item| item.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 10, 11, 12, 13]
+        );
+        assert!(!service.has_older.get_untracked());
+        assert!(service.timeline.with_untracked(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry.body.contains("Running turn prompt"))
+                && entries
+                    .iter()
+                    .any(|entry| entry.body.contains("Streaming reply in progress"))
+        }));
+
+        // 3. Explicit `Full` reload (e.g. edit/rollback) replaces the window verbatim.
+        service.apply_timeline_outcome_with_mode(
+            &session_id,
+            super::TimelineFetchOutcome::Full(stale_window.clone()),
+            super::TimelineReloadMode::Full,
+        );
+        assert_eq!(
+            service
+                .model
+                .borrow()
+                .items
+                .iter()
+                .map(|item| item.sequence)
+                .collect::<Vec<_>>(),
+            vec![10, 11]
+        );
+        assert!(service.has_older.get_untracked());
+
+        // 4. Cold open (`model.session_id == None`): a stale `apply_older_page`
+        //    must be ignored, while live WS events arriving before the first page
+        //    must be buffered and replayed once the initial page lands.
+        service.clear_active_session_chrome();
+        service.apply_older_page(
+            &session_id,
+            10,
+            vibex_core::TimelinePage {
+                session_id: session_id.clone(),
+                items: vec![synthetic_timeline_item(
+                    &session_id,
+                    1,
+                    vibex_core::TimelineItemKind::UserMessage,
+                    "Stale older page",
+                )],
+                start_sequence: Some(1),
+                end_sequence: Some(1),
+                has_older: false,
+                has_newer: true,
+                starts_at_turn_start: true,
+                leading_turn_start: None,
+                omitted: None,
+            },
+        );
+        assert!(service.model.borrow().items.is_empty());
+
+        service.apply_event(BackendEvent::Timeline(vibex_core::TimelineLiveEvent {
+            session_id: session_id.clone(),
+            sequence: 12,
+            item: live_user,
+        }));
+        service.apply_event(BackendEvent::Timeline(vibex_core::TimelineLiveEvent {
+            session_id: session_id.clone(),
+            sequence: 13,
+            item: live_agent,
+        }));
+        service
+            .apply_timeline_outcome(&session_id, super::TimelineFetchOutcome::Full(stale_window));
+        assert_eq!(
+            service
+                .model
+                .borrow()
+                .items
+                .iter()
+                .map(|item| item.sequence)
+                .collect::<Vec<_>>(),
+            vec![10, 11, 12, 13]
+        );
+        assert!(service.timeline.with_untracked(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry.body.contains("Running turn prompt"))
+                && entries
+                    .iter()
+                    .any(|entry| entry.body.contains("Streaming reply in progress"))
+        }));
+
+        service.shutdown();
+        view().child(text("running-turn-preserved-ok"))
+    }
+
+    #[test]
+    fn running_turn_survives_incremental_reload_cold_open_and_stale_older_page() {
+        let config = EngineConfig::new(Root::of::<RunningTurnPreservedAcrossLoadsView>());
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("running-turn-preserved-ok").unwrap();
     }
 
     fn test_runtime_option(

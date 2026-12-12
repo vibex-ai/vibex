@@ -4,16 +4,18 @@ use std::{rc::Rc, time::Duration};
 
 use nsh_base::{
     button,
-    text_view::{MarkdownOptions, text_view},
+    text_view::{MarkdownOptions, TextViewSelectionEvent, text_view},
 };
 use nsh_core::{
-    element::{ImageSrc, Position},
+    element::{ImageSrc, Position, TextSelectionEvent},
     prelude::*,
 };
 use unicode_width::UnicodeWidthChar as _;
 
 use crate::{
-    copy, theme,
+    copy,
+    screens::session,
+    theme,
     ui::{field, surface},
 };
 
@@ -1098,20 +1100,28 @@ fn file_viewer(
             };
             let force_source = find.get() || jump.get() || preview.line.is_some();
             let body = match preview.kind {
-                FilePreviewKindView::Markdown if !force_source => scroll()
-                    .flex_1()
-                    .child(
-                        view()
-                            .px(px(theme::SPACING_LG))
-                            .py(px(theme::SPACING_SM))
-                            .child(
-                                text_view()
-                                    .markdown(Some(SharedString::from(preview.body)))
-                                    .options(MarkdownOptions::default)
-                                    .selectable(true),
-                            ),
-                    )
-                    .into_element(),
+                FilePreviewKindView::Markdown if !force_source => {
+                    let selection = session::track_text_selection();
+                    scroll()
+                        .flex_1()
+                        .child(
+                            view()
+                                .px(px(theme::SPACING_LG))
+                                .py(px(theme::SPACING_SM))
+                                .child(
+                                    text_view()
+                                        .markdown(Some(SharedString::from(preview.body)))
+                                        .options(MarkdownOptions::default)
+                                        .selectable(true)
+                                        .on_selection_change(
+                                            move |event: &TextViewSelectionEvent| {
+                                                selection.set_active(!event.text.is_empty());
+                                            },
+                                        ),
+                                ),
+                        )
+                        .into_element()
+                }
                 FilePreviewKindView::Image => view()
                     .flex_1()
                     .min_h(px(0.0))
@@ -1310,11 +1320,15 @@ fn read_only_code_viewer(
                             },
                         )),
                 )
-                .child(
+                .child({
+                    let selection = session::track_text_selection();
                     scroll().horizontal().flex_1().min_w(px(0.0)).child(
                         view()
                             .test_id("file-content")
                             .selectable(true)
+                            .on_text_selection_change(move |event: &TextSelectionEvent| {
+                                selection.set_active(!event.text.is_empty());
+                            })
                             .relative()
                             .min_w(relative(1.0))
                             .w(px(content_width))
@@ -1337,8 +1351,8 @@ fn read_only_code_viewer(
                                     )
                                 },
                             )),
-                    ),
-                ),
+                    )
+                }),
         )
 }
 
