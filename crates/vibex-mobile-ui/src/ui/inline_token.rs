@@ -109,6 +109,296 @@ pub fn token_color(kind: InlineTokenKind) -> Hsla {
     }
 }
 
+/// Resolved foreground color for an inline token, matching a Bot token's text
+/// to its mascot avatar's primary body color when available.
+pub fn resolved_token_color(kind: InlineTokenKind, bot_primary_rgb: Option<(u8, u8, u8)>) -> Hsla {
+    if kind == InlineTokenKind::Bot
+        && let Some(rgb) = bot_primary_rgb
+    {
+        return adapt_bot_color_for_surface(rgb, dark());
+    }
+    token_color(kind)
+}
+
+/// Extracts the primary body RGB color from a rendered Bot avatar SVG.
+///
+/// Volumetric silhouette avatars emit body slices as `<path ... fill="#RRGGBB" ... fill-rule="..."/>`
+/// (or a `url(#id)` slice gradient) ahead of eye paths; emoji badge avatars carry
+/// their semantic color on `<circle ... stroke="#RRGGBB" .../>`.
+pub fn extract_bot_avatar_primary_rgb(svg_markup: &str) -> Option<(u8, u8, u8)> {
+    let trimmed = svg_markup.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Primary volumetric body slice (`<path ... fill-rule="..."/>`).
+    for tag in svg_tags(trimmed) {
+        if tag_name(tag) == Some("path")
+            && extract_svg_attr(tag, "fill-rule").is_some()
+            && let Some(fill) = extract_svg_attr(tag, "fill")
+        {
+            if let Some(rgb) = parse_hex_rgb(fill) {
+                return Some(rgb);
+            }
+            if let Some(grad_id) = parse_url_ref_id(fill)
+                && let Some(rgb) = extract_gradient_stop_rgb(trimmed, grad_id)
+            {
+                return Some(rgb);
+            }
+        }
+    }
+
+    // 2. Emoji avatar badge (`<circle ... stroke="#RRGGBB" .../>`).
+    for tag in svg_tags(trimmed) {
+        if tag_name(tag) == Some("circle")
+            && let Some(stroke) = extract_svg_attr(tag, "stroke")
+            && let Some(rgb) = parse_hex_rgb(stroke)
+        {
+            return Some(rgb);
+        }
+    }
+
+    // 3. Generic fallback: first filled shape tag with an explicit hex fill.
+    for tag in svg_tags(trimmed) {
+        if matches!(
+            tag_name(tag),
+            Some("path" | "circle" | "rect" | "ellipse" | "polygon")
+        ) && let Some(fill) = extract_svg_attr(tag, "fill")
+            && let Some(rgb) = parse_hex_rgb(fill)
+        {
+            return Some(rgb);
+        }
+    }
+
+    None
+}
+
+/// Adapts a Bot mascot's primary body RGB color so inline text keeps the bot's
+/// signature hue and tone while staying legible on light and dark surfaces.
+pub fn adapt_bot_color_for_surface(rgb: (u8, u8, u8), is_dark: bool) -> Hsla {
+    let base = rgb_to_hsla(rgb.0, rgb.1, rgb.2);
+    let lum = hsla_relative_luminance(base);
+
+    if is_dark {
+        // Dark surface (~#141417, Y≈0.01): require >= 4.5:1 contrast (Y >= 0.22).
+        const MIN_DARK_LUMINANCE: f32 = 0.22;
+        if lum >= MIN_DARK_LUMINANCE {
+            return base;
+        }
+        // Achromatic dark mascots (e.g. Monochrome black cat) invert to crisp
+        // light neutral on dark surfaces, matching Monochrome's dark palette.
+        if base.s < 0.08 {
+            return hsla(base.h, base.s, 0.80, 1.0);
+        }
+        let mut lo = base.l;
+        let mut hi = 0.88_f32;
+        for _ in 0..12 {
+            let mid = (lo + hi) * 0.5;
+            if hsla_relative_luminance(hsla(base.h, base.s, mid, 1.0)) >= MIN_DARK_LUMINANCE {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        hsla(base.h, base.s, hi, 1.0)
+    } else {
+        // Light surface (~#F5F5F7, Y≈0.92): require >= 3.2:1 contrast (Y <= 0.253).
+        const MAX_LIGHT_LUMINANCE: f32 = 0.253;
+        if lum <= MAX_LIGHT_LUMINANCE {
+            return base;
+        }
+        let mut lo = 0.0_f32;
+        let mut hi = base.l;
+        for _ in 0..12 {
+            let mid = (lo + hi) * 0.5;
+            if hsla_relative_luminance(hsla(base.h, base.s, mid, 1.0)) <= MAX_LIGHT_LUMINANCE {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        hsla(base.h, base.s, lo, 1.0)
+    }
+}
+
+fn svg_tags(svg: &str) -> impl Iterator<Item = &str> {
+    let mut rest = svg;
+    std::iter::from_fn(move || {
+        let start = rest.find('<')?;
+        let after = &rest[start..];
+        let end = after.find('>')?;
+        let tag = &after[..=end];
+        rest = &after[end + 1..];
+        Some(tag)
+    })
+}
+
+fn tag_name(tag: &str) -> Option<&str> {
+    let inner = tag.strip_prefix('<')?.trim_start();
+    if inner.starts_with(['/', '!', '?']) {
+        return None;
+    }
+    let end = inner
+        .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+        .unwrap_or(inner.len());
+    let name = &inner[..end];
+    (!name.is_empty()).then_some(name)
+}
+
+fn extract_svg_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let bytes = tag.as_bytes();
+    let name_bytes = name.as_bytes();
+    let mut idx = 0;
+    while idx + name_bytes.len() < bytes.len() {
+        if let Some(rel) = tag[idx..].find(name) {
+            let pos = idx + rel;
+            let preceded_by_ws = pos > 0 && bytes[pos - 1].is_ascii_whitespace();
+            let after_name = pos + name_bytes.len();
+            if preceded_by_ws {
+                let mut cursor = after_name;
+                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+                if cursor < bytes.len() && bytes[cursor] == b'=' {
+                    cursor += 1;
+                    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                        cursor += 1;
+                    }
+                    if cursor < bytes.len() && (bytes[cursor] == b'"' || bytes[cursor] == b'\'') {
+                        let quote = bytes[cursor];
+                        let val_start = cursor + 1;
+                        if let Some(val_rel_end) = tag[val_start..].find(quote as char) {
+                            return Some(tag[val_start..val_start + val_rel_end].trim());
+                        }
+                    }
+                }
+            }
+            idx = after_name;
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+fn parse_url_ref_id(value: &str) -> Option<&str> {
+    let inner = value
+        .trim()
+        .strip_prefix("url(")?
+        .strip_suffix(')')?
+        .trim()
+        .trim_matches(['"', '\'']);
+    let id = inner.strip_prefix('#')?.trim();
+    (!id.is_empty()).then_some(id)
+}
+
+fn extract_gradient_stop_rgb(svg: &str, grad_id: &str) -> Option<(u8, u8, u8)> {
+    let mut in_target = false;
+    let mut first_rgb = None;
+    for tag in svg_tags(svg) {
+        if tag.starts_with("</radialGradient") || tag.starts_with("</linearGradient") {
+            if in_target {
+                break;
+            }
+            continue;
+        }
+        if matches!(tag_name(tag), Some("radialGradient" | "linearGradient")) {
+            in_target = extract_svg_attr(tag, "id") == Some(grad_id);
+            continue;
+        }
+        if in_target
+            && tag_name(tag) == Some("stop")
+            && let Some(stop_color) = extract_svg_attr(tag, "stop-color")
+            && let Some(rgb) = parse_hex_rgb(stop_color)
+        {
+            if first_rgb.is_none() {
+                first_rgb = Some(rgb);
+            }
+            if extract_svg_attr(tag, "offset").is_some_and(|off| off != "0%" && off != "100%") {
+                return Some(rgb);
+            }
+        }
+    }
+    first_rgb
+}
+
+fn parse_hex_rgb(raw: &str) -> Option<(u8, u8, u8)> {
+    let hex = raw.trim().strip_prefix('#')?;
+    match hex.len() {
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some((r, g, b))
+        }
+        3 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            Some((r, g, b))
+        }
+        _ => None,
+    }
+}
+
+fn rgb_to_hsla(r: u8, g: u8, b: u8) -> Hsla {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let delta = max - min;
+    let l = (max + min) * 0.5;
+    if delta <= 1e-6 {
+        return hsla(0.0, 0.0, l, 1.0);
+    }
+    let s = delta / (1.0 - (2.0 * l - 1.0).abs()).max(1e-6);
+    let mut h = if (max - rf).abs() <= 1e-6 {
+        ((gf - bf) / delta) % 6.0
+    } else if (max - gf).abs() <= 1e-6 {
+        (bf - rf) / delta + 2.0
+    } else {
+        (rf - gf) / delta + 4.0
+    };
+    if h < 0.0 {
+        h += 6.0;
+    }
+    hsla(h / 6.0, s, l, 1.0)
+}
+
+fn hsla_to_rgb_f32(color: Hsla) -> (f32, f32, f32) {
+    let c = (1.0 - (2.0 * color.l - 1.0).abs()) * color.s;
+    let h_prime = (color.h.rem_euclid(1.0)) * 6.0;
+    let x = c * (1.0 - (h_prime % 2.0 - 1.0).abs());
+    let (r1, g1, b1) = match h_prime as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = color.l - c * 0.5;
+    (
+        (r1 + m).clamp(0.0, 1.0),
+        (g1 + m).clamp(0.0, 1.0),
+        (b1 + m).clamp(0.0, 1.0),
+    )
+}
+
+fn linearize_srgb(channel: f32) -> f32 {
+    if channel <= 0.03928 {
+        channel / 12.92
+    } else {
+        ((channel + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn hsla_relative_luminance(color: Hsla) -> f32 {
+    let (r, g, b) = hsla_to_rgb_f32(color);
+    0.2126 * linearize_srgb(r) + 0.7152 * linearize_srgb(g) + 0.0722 * linearize_srgb(b)
+}
+
 /// Icon asset for an inline token, resolving Agent brand marks when known.
 pub fn token_icon_src(kind: InlineTokenKind, agent_identity: Option<&str>) -> ImageSrc {
     match kind {
@@ -265,19 +555,20 @@ pub fn render_custom_inline_token(
     let kind = token.kind;
     let label = token.label.clone();
     let bot_avatar_svg = resolve_bot_avatar_svg(&token, known);
+    let bot_primary_rgb = bot_avatar_svg.and_then(extract_bot_avatar_primary_rgb);
     let icon_src = token_icon_src(kind, token.agent_identity.as_deref());
     let activate_token = token.clone();
 
     let leading_icon = if let Some(svg_markup) = bot_avatar_svg {
         image(ImageSrc::svg_markup(svg_markup))
-            .size(px(16.0))
+            .size(px(20.0))
             .flex_shrink_0()
             .into_element()
     } else {
         svg(icon_src)
             .size(px(14.0))
             .flex_shrink_0()
-            .text_color(move || token_color(kind))
+            .text_color(move || resolved_token_color(kind, bot_primary_rgb))
             .into_element()
     };
 
@@ -288,13 +579,12 @@ pub fn render_custom_inline_token(
         .px(px(3.0))
         .rounded(px(4.0))
         .accessibility_label(label.clone())
-        .active(move |style| style.bg(token_color(kind).opacity(0.16)))
+        .active(move |style| style.bg(resolved_token_color(kind, bot_primary_rgb).opacity(0.16)))
         .child(leading_icon)
         .child(
             text(label)
-                .text_size(px(theme::font_body()))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(move || token_color(kind)),
+                .text_color(move || resolved_token_color(kind, bot_primary_rgb)),
         );
 
     if let Some(on_activate) = on_activate {
@@ -1197,5 +1487,92 @@ mod tests {
         assert_eq!(uri_spans.len(), 1);
         assert_eq!(uri_spans[0].token.kind, InlineTokenKind::Session);
         assert_eq!(uri_spans[0].token.label, message);
+    }
+
+    #[test]
+    fn extracts_primary_body_rgb_from_bot_avatar_svgs() {
+        let amber_mascot = concat!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 100 100" fill="none">"##,
+            r##"<path d="M10 10L90 10L90 90Z" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="6"/>"##,
+            r##"<path d="M20 20L80 80Z" fill="#F59E0B" fill-opacity="1.00" fill-rule="nonzero"/>"##,
+            r##"<path d="M40 40L45 45Z" fill="#0F172A" fill-opacity="1.00"/>"##,
+            r##"</svg>"##,
+        );
+        assert_eq!(
+            extract_bot_avatar_primary_rgb(amber_mascot),
+            Some((0xF5, 0x9E, 0x0B))
+        );
+
+        let black_cat = concat!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 100 100" fill="none">"##,
+            r##"<path d="M10 10L90 90Z" fill="#18181B" fill-opacity="1.00" fill-rule="evenodd"/>"##,
+            r##"<path d="M40 40L45 45Z" fill="#FAFAFC" fill-opacity="1.00"/>"##,
+            r##"</svg>"##,
+        );
+        assert_eq!(
+            extract_bot_avatar_primary_rgb(black_cat),
+            Some((0x18, 0x18, 0x1B))
+        );
+
+        let gradient_bot = concat!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" fill="none">"##,
+            r##"<defs><radialGradient id="sg0" cx="50" cy="50" r="40">"##,
+            r##"<stop offset="0%" stop-color="#FDE68A" stop-opacity="1.00"/>"##,
+            r##"<stop offset="56%" stop-color="#F59E0B" stop-opacity="1.00"/>"##,
+            r##"<stop offset="100%" stop-color="#B45309" stop-opacity="1.00"/>"##,
+            r##"</radialGradient></defs>"##,
+            r##"<path d="M10 10L90 90Z" fill="url(#sg0)" fill-rule="nonzero"/>"##,
+            r##"</svg>"##,
+        );
+        assert_eq!(
+            extract_bot_avatar_primary_rgb(gradient_bot),
+            Some((0xF5, 0x9E, 0x0B))
+        );
+
+        let emoji_bot = concat!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 100 100" fill="none">"##,
+            r##"<circle cx="50" cy="50" r="48" fill="#FDF5E8" stroke="#D97706" stroke-opacity="0.22" stroke-width="1.8"/>"##,
+            r##"<text x="50" y="52">🤖</text>"##,
+            r##"</svg>"##,
+        );
+        assert_eq!(
+            extract_bot_avatar_primary_rgb(emoji_bot),
+            Some((0xD9, 0x77, 0x06))
+        );
+
+        assert_eq!(extract_bot_avatar_primary_rgb("<svg/>"), None);
+        assert_eq!(extract_bot_avatar_primary_rgb(""), None);
+    }
+
+    #[test]
+    fn adapts_bot_primary_color_for_light_and_dark_readability() {
+        let amber = (0xF5, 0x9E, 0x0B);
+        let amber_base = rgb_to_hsla(amber.0, amber.1, amber.2);
+        let amber_light = adapt_bot_color_for_surface(amber, false);
+        let amber_dark = adapt_bot_color_for_surface(amber, true);
+        assert!((amber_light.h - amber_base.h).abs() < 1e-4);
+        assert!(hsla_relative_luminance(amber_light) <= 0.255);
+        assert_eq!(amber_dark, amber_base);
+
+        let monochrome_black = (0x18, 0x18, 0x1B);
+        let mono_base = rgb_to_hsla(monochrome_black.0, monochrome_black.1, monochrome_black.2);
+        let mono_light = adapt_bot_color_for_surface(monochrome_black, false);
+        let mono_dark = adapt_bot_color_for_surface(monochrome_black, true);
+        assert_eq!(mono_light, mono_base);
+        assert!(mono_dark.l >= 0.75);
+
+        let indigo = (0x59, 0x57, 0xE5);
+        let indigo_base = rgb_to_hsla(indigo.0, indigo.1, indigo.2);
+        let indigo_light = adapt_bot_color_for_surface(indigo, false);
+        let indigo_dark = adapt_bot_color_for_surface(indigo, true);
+        assert_eq!(indigo_light, indigo_base);
+        assert!((indigo_dark.h - indigo_base.h).abs() < 1e-4);
+        assert!(hsla_relative_luminance(indigo_dark) >= 0.22);
+
+        let pure_white = (0xFF, 0xFF, 0xFF);
+        let white_light = adapt_bot_color_for_surface(pure_white, false);
+        let white_dark = adapt_bot_color_for_surface(pure_white, true);
+        assert!(hsla_relative_luminance(white_light) <= 0.255);
+        assert!(white_dark.l > 0.99);
     }
 }

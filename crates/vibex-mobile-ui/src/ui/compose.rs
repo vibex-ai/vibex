@@ -305,21 +305,26 @@ pub fn typed_chip(
     on_remove: impl Fn() + 'static,
 ) -> View {
     let icon_src = super::inline_token::token_icon_src(kind, agent_identity.as_deref());
-    let leading_icon = if kind == super::inline_token::InlineTokenKind::Bot
-        && let Some(markup) = bot_avatar_svg
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
+    let bot_avatar_markup = (kind == super::inline_token::InlineTokenKind::Bot)
+        .then(|| {
+            bot_avatar_svg
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .flatten();
+    let bot_primary_rgb =
+        bot_avatar_markup.and_then(super::inline_token::extract_bot_avatar_primary_rgb);
+    let leading_icon = if let Some(markup) = bot_avatar_markup {
         image(ImageSrc::svg_markup(markup))
-            .size(px(15.0))
+            .size(px(18.0))
             .flex_shrink_0()
             .into_element()
     } else {
         svg(icon_src)
             .size(px(13.0))
             .flex_shrink_0()
-            .text_color(move || super::inline_token::token_color(kind))
+            .text_color(move || super::inline_token::resolved_token_color(kind, bot_primary_rgb))
             .into_element()
     };
     let body = button()
@@ -345,7 +350,9 @@ pub fn typed_chip(
                 .truncate()
                 .text_size(px(theme::font_micro()))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(move || super::inline_token::token_color(kind)),
+                .text_color(move || {
+                    super::inline_token::resolved_token_color(kind, bot_primary_rgb)
+                }),
         );
     view()
         .h(px(30.0))
@@ -353,7 +360,7 @@ pub fn typed_chip(
         .flex_row()
         .items_center()
         .rounded_full()
-        .bg(move || super::inline_token::token_color(kind).opacity(0.12))
+        .bg(move || super::inline_token::resolved_token_color(kind, bot_primary_rgb).opacity(0.12))
         .child(body)
         .child(
             button()
@@ -369,7 +376,10 @@ pub fn typed_chip(
                     svg(icon!("x"))
                         .size(px(12.0))
                         .flex_shrink_0()
-                        .text_color(move || super::inline_token::token_color(kind).opacity(0.75)),
+                        .text_color(move || {
+                            super::inline_token::resolved_token_color(kind, bot_primary_rgb)
+                                .opacity(0.75)
+                        }),
                 ),
         )
 }
