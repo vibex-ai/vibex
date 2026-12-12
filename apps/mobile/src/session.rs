@@ -84,14 +84,15 @@ use vibex_mobile_ui::{
     screens::session::{
         ActivityDetail, ActivityGlyph, ActivityView, AttachmentItem, CommandEntry,
         ComposerHistoryEntry, ConversationState, EntryKind, GoalControl, GoalPhaseView, GoalView,
-        MessageDelivery, PendingPermission, PendingQuestion, PermissionChoice, PermissionOption,
-        PlanStepState, PlanStepView, PlanView, PredictedInputView, QuestionAnswer, QuestionField,
-        QuestionFieldKind, QuestionOption, QuestionResponse, QueuedMessageView, RuntimeChoiceView,
-        RuntimeFeatureView, RuntimeOptionView, RuntimePickerHost, RuntimeSummaryView,
-        ScheduledSendView, SessionHost, SessionState, SessionSummary, SessionTerminalHost,
-        SidebarRowKind, SidebarRowView, SidebarSectionKind, SidebarSectionView,
-        SidebarSessionFilter, SidebarSessionFilters, SidebarSessionSortMode, SidebarTree,
-        TimelineEntry, TokenUsageView, TurnFileChange, VoiceComposerHost,
+        MessageDelivery, PaletteStatus, PendingPermission, PendingQuestion, PermissionChoice,
+        PermissionOption, PlanStepState, PlanStepView, PlanView, PredictedInputView,
+        QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption, QuestionResponse,
+        QueuedMessageView, RuntimeChoiceView, RuntimeFeatureView, RuntimeOptionView,
+        RuntimePickerHost, RuntimeSummaryView, ScheduledSendView, SessionHost, SessionState,
+        SessionSummary, SessionTerminalHost, SidebarRowKind, SidebarRowView, SidebarSectionKind,
+        SidebarSectionView, SidebarSessionFilter, SidebarSessionFilters, SidebarSessionSortMode,
+        SidebarTree, TimelineEntry, TokenUsageView, TurnFileChange, VoiceComposerHost,
+        mention_query, skill_query, slash_query,
     },
     screens::team::TeamTaskView,
     screens::terminal::TerminalChoice,
@@ -544,17 +545,23 @@ pub struct SessionService {
     /// Surface keys currently being prefetched for inline HTML rendering.
     ui_surface_html_loading: Rc<RefCell<BTreeSet<String>>>,
     commands: Signal<Vec<CommandEntry>>,
+    commands_status: Signal<PaletteStatus>,
     commands_scope: Rc<RefCell<Option<PaletteScope>>>,
+    commands_in_flight: Rc<RefCell<Option<PaletteScope>>>,
     commands_generation: Rc<Cell<u64>>,
     /// What the `/` read answered, kept so a prefix the reader left and came
     /// back to fills the palette again without a second request.
     commands_catalog: Rc<RefCell<Vec<CommandEntry>>>,
     mentions: Signal<Vec<CommandEntry>>,
+    mentions_status: Signal<PaletteStatus>,
     mentions_scope: Rc<RefCell<Option<(PaletteScope, String)>>>,
+    mentions_in_flight: Rc<RefCell<Option<(PaletteScope, String)>>>,
     mentions_generation: Rc<Cell<u64>>,
     mentions_catalog: Rc<RefCell<Vec<CommandEntry>>>,
     skills: Signal<Vec<CommandEntry>>,
+    skills_status: Signal<PaletteStatus>,
     skills_scope: Rc<RefCell<Option<PaletteScope>>>,
+    skills_in_flight: Rc<RefCell<Option<PaletteScope>>>,
     skills_generation: Rc<Cell<u64>>,
     skills_catalog: Rc<RefCell<Vec<CommandEntry>>>,
     /// The raw entries behind the palettes, for arming a command or reference.
@@ -969,15 +976,21 @@ impl SessionService {
             ui_surface_html_cache: Rc::new(RefCell::new(BTreeMap::new())),
             ui_surface_html_loading: Rc::new(RefCell::new(BTreeSet::new())),
             commands: signal(Vec::new()),
+            commands_status: signal(PaletteStatus::Idle),
             commands_scope: Rc::new(RefCell::new(None)),
+            commands_in_flight: Rc::new(RefCell::new(None)),
             commands_generation: Rc::new(Cell::new(0)),
             commands_catalog: Rc::new(RefCell::new(Vec::new())),
             mentions: signal(Vec::new()),
+            mentions_status: signal(PaletteStatus::Idle),
             mentions_scope: Rc::new(RefCell::new(None)),
+            mentions_in_flight: Rc::new(RefCell::new(None)),
             mentions_generation: Rc::new(Cell::new(0)),
             mentions_catalog: Rc::new(RefCell::new(Vec::new())),
             skills: signal(Vec::new()),
+            skills_status: signal(PaletteStatus::Idle),
             skills_scope: Rc::new(RefCell::new(None)),
+            skills_in_flight: Rc::new(RefCell::new(None)),
             skills_generation: Rc::new(Cell::new(0)),
             skills_catalog: Rc::new(RefCell::new(Vec::new())),
             entry_catalog: Rc::new(RefCell::new(BTreeMap::new())),
@@ -1384,8 +1397,11 @@ impl SessionService {
             question: self.question,
             ui_surface: self.ui_surface,
             commands: self.commands,
+            commands_status: self.commands_status,
             mentions: self.mentions,
+            mentions_status: self.mentions_status,
             skills: self.skills,
+            skills_status: self.skills_status,
             on_skill_query: {
                 let service = self.clone();
                 Rc::new(move |query: &str| service.query_skills(query))
@@ -2072,6 +2088,7 @@ impl SessionService {
                     service.new_runtime_open.set(false);
                     service.new_session_open.set(false);
                     service.clear_visible_palettes();
+                    service.refresh_active_palettes();
                 })
             },
             on_create_worktree_session: {
@@ -2849,6 +2866,7 @@ impl SessionService {
                     // outcome became unknown before the connection came back.
                     self.reconcile_unknown_mutations();
                 }
+                self.refresh_active_palettes();
                 true
             }
             Ok(Err(error)) => {
@@ -3787,6 +3805,7 @@ impl SessionService {
         } else {
             self.rebuild_runtime_summary(&state.desired, &[]);
         }
+        self.refresh_active_palettes();
     }
 
     /// Takes the runtime's catalogue: the picker's lists, and the labels and
@@ -3906,6 +3925,7 @@ impl SessionService {
         *self.new_runtime_selection.borrow_mut() = Some(next.clone());
         self.remember_runtime_selection(&next, &options);
         self.rebuild_new_runtime_views();
+        self.refresh_active_palettes();
     }
 
     fn choose_new_runtime(&self, id: &str) {
@@ -3932,6 +3952,7 @@ impl SessionService {
         *self.new_runtime_selection.borrow_mut() = Some(next.clone());
         self.remember_runtime_selection(&next, &options);
         self.rebuild_new_runtime_views();
+        self.refresh_active_palettes();
     }
 
     fn choose_new_reasoning(&self, value: &str) {
@@ -4811,6 +4832,7 @@ impl SessionService {
                     if state.desired.agent_id != previous_agent_id {
                         service.refresh_sidebar_sessions();
                     }
+                    service.refresh_active_palettes();
                 }
                 Ok(Err(error)) => service.fail(&error),
                 Err(error) => service.fail(&BackendError::failed(
@@ -7672,35 +7694,55 @@ impl SessionService {
 
     fn clear_visible_palettes(&self) {
         self.commands.set(Vec::new());
+        self.commands_status.set(PaletteStatus::Idle);
+        *self.commands_in_flight.borrow_mut() = None;
+        self.commands_generation
+            .set(self.commands_generation.get().wrapping_add(1));
         self.mentions.set(Vec::new());
+        self.mentions_status.set(PaletteStatus::Idle);
+        *self.mentions_in_flight.borrow_mut() = None;
+        self.mentions_generation
+            .set(self.mentions_generation.get().wrapping_add(1));
         self.skills.set(Vec::new());
+        self.skills_status.set(PaletteStatus::Idle);
+        *self.skills_in_flight.borrow_mut() = None;
+        self.skills_generation
+            .set(self.skills_generation.get().wrapping_add(1));
     }
 
     fn reset_palettes(&self) {
         self.clear_visible_palettes();
         *self.commands_scope.borrow_mut() = None;
-        self.commands_generation
-            .set(self.commands_generation.get().wrapping_add(1));
         self.commands_catalog.borrow_mut().clear();
         *self.mentions_scope.borrow_mut() = None;
-        self.mentions_generation
-            .set(self.mentions_generation.get().wrapping_add(1));
         self.mentions_catalog.borrow_mut().clear();
         *self.skills_scope.borrow_mut() = None;
-        self.skills_generation
-            .set(self.skills_generation.get().wrapping_add(1));
         self.skills_catalog.borrow_mut().clear();
     }
 
-    fn active_palette_scope(&self) -> Option<PaletteScope> {
+    fn active_palette_text(&self) -> String {
+        if self.new_session_open.get_untracked() {
+            self.new_prompt.get_untracked()
+        } else {
+            self.draft.get_untracked()
+        }
+    }
+
+    fn palette_scope_pending(&self) -> bool {
+        if self.new_session_open.get_untracked() {
+            self.new_choices_busy.get()
+        } else {
+            self.active.get_untracked().is_none()
+                && self.conversation.get_untracked() == ConversationState::Loading
+        }
+    }
+
+    fn active_palette_scope(&self, trigger: AgentCommandTrigger) -> Option<PaletteScope> {
         if self.new_session_open.get_untracked() {
             let selection = self.new_runtime_selection.borrow().clone();
             let agent_id = selection
                 .as_ref()
                 .map(|selection| selection.agent_id.clone());
-            // Without an open session, the authority requires an Agent id to
-            // route command and skill discovery.
-            agent_id.as_ref()?;
             let provider_profile_id = selection
                 .as_ref()
                 .and_then(|selection| selection.provider_profile_id().cloned());
@@ -7708,6 +7750,26 @@ impl SessionService {
                 .new_workspace
                 .get_untracked()
                 .and_then(|id| WorkspaceId::parse(id).ok());
+            // While initial new-session workspaces and runtime options are
+            // still loading, wait for them to arrive (showing a loading state
+            // in the palette) rather than firing a half-scoped discovery.
+            if self.new_choices_busy.get()
+                && (workspace_id.is_none()
+                    || (trigger != AgentCommandTrigger::Mention && agent_id.is_none()))
+            {
+                return None;
+            }
+            if trigger == AgentCommandTrigger::Mention {
+                // `@` discovery resolves workspace files and collaborator/session
+                // references without requiring an Agent selection first.
+                if workspace_id.is_none() && agent_id.is_none() {
+                    return None;
+                }
+            } else {
+                // Without an open session, the authority requires an Agent id to
+                // route command and skill discovery.
+                agent_id.as_ref()?;
+            }
             return Some(PaletteScope {
                 new_session: true,
                 session_id: None,
@@ -7748,6 +7810,22 @@ impl SessionService {
             agent_id: runtime_agent_id.or(session_agent_id),
             provider_profile_id,
         })
+    }
+
+    /// Re-runs palette discovery for any active `/`, `@`, or `$` trigger in the
+    /// currently visible composer after workspace, session, or runtime scope
+    /// finishes loading or changes.
+    fn refresh_active_palettes(&self) {
+        let text = self.active_palette_text();
+        if let Some(query) = slash_query(&text) {
+            self.query_commands(query);
+        }
+        if let Some(query) = mention_query(&text) {
+            self.query_mentions(&query);
+        }
+        if let Some(query) = skill_query(&text) {
+            self.query_skills(&query);
+        }
     }
 
     fn arm_entry(&self, id: &str) {
@@ -7795,22 +7873,41 @@ impl SessionService {
     /// filters locally as the reader keeps typing, and re-fetches automatically
     /// if the workspace or runtime changes.
     fn query_commands(&self, _query: &str) {
-        let Some(scope) = self.active_palette_scope() else {
+        let Some(scope) = self.active_palette_scope(AgentCommandTrigger::Slash) else {
+            self.commands.set(Vec::new());
+            self.commands_status.set(if self.palette_scope_pending() {
+                PaletteStatus::Loading
+            } else {
+                PaletteStatus::Idle
+            });
             return;
         };
         if self.commands_scope.borrow().as_ref() == Some(&scope) {
-            let refill = refill_palette(
-                &self.commands_catalog.borrow(),
-                &self.commands.get_untracked(),
-            );
-            if let Some(entries) = refill {
-                self.commands.set(entries);
+            let catalog = self.commands_catalog.borrow();
+            let current_status = self.commands_status.get_untracked();
+            // Trust a cached empty catalog only while the reader is continuing
+            // the same active query; a fresh `/` from Idle re-checks so a
+            // transient empty response never permanently hides commands.
+            if !catalog.is_empty() || current_status == PaletteStatus::Ready {
+                let refill = refill_palette(&catalog, &self.commands.get_untracked());
+                drop(catalog);
+                if let Some(entries) = refill {
+                    self.commands.set(entries);
+                }
+                self.commands_status.set(PaletteStatus::Ready);
+                return;
             }
+        } else {
+            self.commands.set(Vec::new());
+        }
+        if self.commands_in_flight.borrow().as_ref() == Some(&scope) {
+            self.commands_status.set(PaletteStatus::Loading);
             return;
         }
-        *self.commands_scope.borrow_mut() = Some(scope.clone());
+        *self.commands_in_flight.borrow_mut() = Some(scope.clone());
         let generation = self.commands_generation.get().wrapping_add(1);
         self.commands_generation.set(generation);
+        self.commands_status.set(PaletteStatus::Loading);
         let request = scope.discover_request(AgentCommandTrigger::Slash, None, 50);
         let service = self.clone();
         let backend = self.backend.clone();
@@ -7818,21 +7915,51 @@ impl SessionService {
             let result = crate::runtime::handle()
                 .spawn(async move { backend.discover_agent_commands(request).await })
                 .await;
-            if !service.alive.get()
-                || service.commands_generation.get() != generation
-                || service.new_session_open.get_untracked() != scope.new_session
-            {
+            if !service.alive.get() {
                 return;
             }
+            if service.commands_generation.get() == generation {
+                *service.commands_in_flight.borrow_mut() = None;
+            } else {
+                return;
+            }
+            if service.new_session_open.get_untracked() != scope.new_session {
+                return;
+            }
+            let still_active = slash_query(&service.active_palette_text()).is_some();
             match result {
                 Ok(Ok(discovery)) => {
                     service.remember_entries(&discovery);
                     let entries = command_entries(discovery);
+                    *service.commands_scope.borrow_mut() = Some(scope);
                     *service.commands_catalog.borrow_mut() = entries.clone();
-                    service.commands.set(entries);
+                    if still_active {
+                        service.commands.set(entries);
+                        service.commands_status.set(PaletteStatus::Ready);
+                    } else {
+                        service.commands.set(Vec::new());
+                        service.commands_status.set(PaletteStatus::Idle);
+                    }
                 }
-                _ => {
+                Ok(Err(error)) => {
                     *service.commands_scope.borrow_mut() = None;
+                    if still_active {
+                        service
+                            .commands_status
+                            .set(PaletteStatus::Error(error_text(&error)));
+                    } else {
+                        service.commands_status.set(PaletteStatus::Idle);
+                    }
+                }
+                Err(error) => {
+                    *service.commands_scope.borrow_mut() = None;
+                    if still_active {
+                        service
+                            .commands_status
+                            .set(PaletteStatus::Error(format!("{error}").into()));
+                    } else {
+                        service.commands_status.set(PaletteStatus::Idle);
+                    }
                 }
             }
         });
@@ -8026,34 +8153,52 @@ impl SessionService {
     /// composer, forwarding the workspace and typed fragment so the authority
     /// searches the workspace tree and descends into subdirectories.
     fn query_mentions(&self, query: &str) {
-        let Some(scope) = self.active_palette_scope() else {
+        let Some(scope) = self.active_palette_scope(AgentCommandTrigger::Mention) else {
+            self.mentions.set(Vec::new());
+            self.mentions_status.set(if self.palette_scope_pending() {
+                PaletteStatus::Loading
+            } else {
+                PaletteStatus::Idle
+            });
             return;
         };
         let trimmed = query.trim().to_owned();
+        let key = (scope.clone(), trimmed.clone());
         let same_scope = self
             .mentions_scope
             .borrow()
             .as_ref()
             .is_some_and(|(cached_scope, _)| cached_scope == &scope);
         if same_scope {
-            let refill = refill_palette(
-                &self.mentions_catalog.borrow(),
-                &self.mentions.get_untracked(),
-            );
+            let catalog = self.mentions_catalog.borrow();
+            let current_status = self.mentions_status.get_untracked();
+            let refill = refill_palette(&catalog, &self.mentions.get_untracked());
+            let exact_match = self.mentions_scope.borrow().as_ref() == Some(&key);
+            let can_reuse =
+                exact_match && (!catalog.is_empty() || current_status == PaletteStatus::Ready);
+            drop(catalog);
             if let Some(entries) = refill {
                 self.mentions.set(entries);
             }
-            if self.mentions_scope.borrow().as_ref() == Some(&(scope.clone(), trimmed.clone())) {
+            if can_reuse {
+                self.mentions_status.set(PaletteStatus::Ready);
                 return;
             }
+        } else {
+            self.mentions.set(Vec::new());
         }
-        *self.mentions_scope.borrow_mut() = Some((scope.clone(), trimmed.clone()));
+        if self.mentions_in_flight.borrow().as_ref() == Some(&key) {
+            self.mentions_status.set(PaletteStatus::Loading);
+            return;
+        }
+        *self.mentions_in_flight.borrow_mut() = Some(key);
         let generation = self.mentions_generation.get().wrapping_add(1);
         self.mentions_generation.set(generation);
+        self.mentions_status.set(PaletteStatus::Loading);
         let limit = if trimmed.is_empty() { 30 } else { 50 };
         let request = scope.discover_request(
             AgentCommandTrigger::Mention,
-            (!trimmed.is_empty()).then_some(trimmed),
+            (!trimmed.is_empty()).then_some(trimmed.clone()),
             limit,
         );
         let service = self.clone();
@@ -8062,21 +8207,51 @@ impl SessionService {
             let result = crate::runtime::handle()
                 .spawn(async move { backend.discover_agent_commands(request).await })
                 .await;
-            if !service.alive.get()
-                || service.mentions_generation.get() != generation
-                || service.new_session_open.get_untracked() != scope.new_session
-            {
+            if !service.alive.get() {
                 return;
             }
+            if service.mentions_generation.get() == generation {
+                *service.mentions_in_flight.borrow_mut() = None;
+            } else {
+                return;
+            }
+            if service.new_session_open.get_untracked() != scope.new_session {
+                return;
+            }
+            let still_active = mention_query(&service.active_palette_text()).is_some();
             match result {
                 Ok(Ok(discovery)) => {
                     service.remember_entries(&discovery);
                     let entries = command_entries(discovery);
+                    *service.mentions_scope.borrow_mut() = Some((scope, trimmed));
                     *service.mentions_catalog.borrow_mut() = entries.clone();
-                    service.mentions.set(entries);
+                    if still_active {
+                        service.mentions.set(entries);
+                        service.mentions_status.set(PaletteStatus::Ready);
+                    } else {
+                        service.mentions.set(Vec::new());
+                        service.mentions_status.set(PaletteStatus::Idle);
+                    }
                 }
-                _ => {
+                Ok(Err(error)) => {
                     *service.mentions_scope.borrow_mut() = None;
+                    if still_active {
+                        service
+                            .mentions_status
+                            .set(PaletteStatus::Error(error_text(&error)));
+                    } else {
+                        service.mentions_status.set(PaletteStatus::Idle);
+                    }
+                }
+                Err(error) => {
+                    *service.mentions_scope.borrow_mut() = None;
+                    if still_active {
+                        service
+                            .mentions_status
+                            .set(PaletteStatus::Error(format!("{error}").into()));
+                    } else {
+                        service.mentions_status.set(PaletteStatus::Idle);
+                    }
                 }
             }
         });
@@ -8084,20 +8259,38 @@ impl SessionService {
 
     /// Loads the `$` skills offered for the active session or new-session draft.
     fn query_skills(&self, _query: &str) {
-        let Some(scope) = self.active_palette_scope() else {
+        let Some(scope) = self.active_palette_scope(AgentCommandTrigger::Dollar) else {
+            self.skills.set(Vec::new());
+            self.skills_status.set(if self.palette_scope_pending() {
+                PaletteStatus::Loading
+            } else {
+                PaletteStatus::Idle
+            });
             return;
         };
         if self.skills_scope.borrow().as_ref() == Some(&scope) {
-            let refill =
-                refill_palette(&self.skills_catalog.borrow(), &self.skills.get_untracked());
-            if let Some(entries) = refill {
-                self.skills.set(entries);
+            let catalog = self.skills_catalog.borrow();
+            let current_status = self.skills_status.get_untracked();
+            if !catalog.is_empty() || current_status == PaletteStatus::Ready {
+                let refill = refill_palette(&catalog, &self.skills.get_untracked());
+                drop(catalog);
+                if let Some(entries) = refill {
+                    self.skills.set(entries);
+                }
+                self.skills_status.set(PaletteStatus::Ready);
+                return;
             }
+        } else {
+            self.skills.set(Vec::new());
+        }
+        if self.skills_in_flight.borrow().as_ref() == Some(&scope) {
+            self.skills_status.set(PaletteStatus::Loading);
             return;
         }
-        *self.skills_scope.borrow_mut() = Some(scope.clone());
+        *self.skills_in_flight.borrow_mut() = Some(scope.clone());
         let generation = self.skills_generation.get().wrapping_add(1);
         self.skills_generation.set(generation);
+        self.skills_status.set(PaletteStatus::Loading);
         let request = scope.discover_request(AgentCommandTrigger::Dollar, None, 50);
         let service = self.clone();
         let backend = self.backend.clone();
@@ -8105,21 +8298,51 @@ impl SessionService {
             let result = crate::runtime::handle()
                 .spawn(async move { backend.discover_agent_commands(request).await })
                 .await;
-            if !service.alive.get()
-                || service.skills_generation.get() != generation
-                || service.new_session_open.get_untracked() != scope.new_session
-            {
+            if !service.alive.get() {
                 return;
             }
+            if service.skills_generation.get() == generation {
+                *service.skills_in_flight.borrow_mut() = None;
+            } else {
+                return;
+            }
+            if service.new_session_open.get_untracked() != scope.new_session {
+                return;
+            }
+            let still_active = skill_query(&service.active_palette_text()).is_some();
             match result {
                 Ok(Ok(discovery)) => {
                     service.remember_entries(&discovery);
                     let entries = command_entries(discovery);
+                    *service.skills_scope.borrow_mut() = Some(scope);
                     *service.skills_catalog.borrow_mut() = entries.clone();
-                    service.skills.set(entries);
+                    if still_active {
+                        service.skills.set(entries);
+                        service.skills_status.set(PaletteStatus::Ready);
+                    } else {
+                        service.skills.set(Vec::new());
+                        service.skills_status.set(PaletteStatus::Idle);
+                    }
                 }
-                _ => {
+                Ok(Err(error)) => {
                     *service.skills_scope.borrow_mut() = None;
+                    if still_active {
+                        service
+                            .skills_status
+                            .set(PaletteStatus::Error(error_text(&error)));
+                    } else {
+                        service.skills_status.set(PaletteStatus::Idle);
+                    }
+                }
+                Err(error) => {
+                    *service.skills_scope.borrow_mut() = None;
+                    if still_active {
+                        service
+                            .skills_status
+                            .set(PaletteStatus::Error(format!("{error}").into()));
+                    } else {
+                        service.skills_status.set(PaletteStatus::Idle);
+                    }
                 }
             }
         });
@@ -9722,10 +9945,16 @@ impl SessionService {
                         spaces, catalog, workspace, project, writing, edit_gen,
                     );
                 }
-                Ok(Err(error)) => service.new_error.set(Some(error_text(&error))),
-                Err(error) => service.new_error.set(Some(
-                    format!("loading the new-session choices did not finish: {error}").into(),
-                )),
+                Ok(Err(error)) => {
+                    service.new_error.set(Some(error_text(&error)));
+                    service.refresh_active_palettes();
+                }
+                Err(error) => {
+                    service.new_error.set(Some(
+                        format!("loading the new-session choices did not finish: {error}").into(),
+                    ));
+                    service.refresh_active_palettes();
+                }
             }
         });
     }
@@ -9794,6 +10023,7 @@ impl SessionService {
         *self.new_runtime_options.borrow_mut() = options;
         *self.new_runtime_selection.borrow_mut() = preferred;
         self.rebuild_new_runtime_views();
+        self.refresh_active_palettes();
     }
 
     /// Creates the session the sheet describes.
@@ -20130,6 +20360,152 @@ mod terminal_lifecycle_tests {
         let config = EngineConfig::new(Root::of::<RuntimeSelectionFlowCheckView>());
         let mut app = Headless::start(config).unwrap();
         app.wait_for("runtime-flow-ok").unwrap();
+    }
+
+    #[component]
+    fn PaletteLifecycleCheckView() -> impl IntoElement {
+        use super::PaletteStatus;
+
+        let service = SessionService::build_unstarted(
+            &test_bundle(),
+            Rc::new(|| {}),
+            Rc::new(|| {}),
+            Rc::new(|| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+        )
+        .unwrap();
+
+        let ws_id = WorkspaceId::new();
+        let proj_id = vibex_core::ProjectId::new();
+        let options = vec![test_runtime_option(
+            "claude",
+            "provider_anthropic",
+            "Anthropic",
+            "claude-sonnet",
+        )];
+
+        // 1. Typing `/` or `@` in New Session while choices are still loading
+        //    immediately enters `Loading` instead of silently dropping the trigger.
+        service.new_session_open.set(true);
+        service.new_choices_busy.set(true);
+        service.new_prompt.set("/".to_owned());
+        service.query_commands("");
+        assert_eq!(
+            service.commands_status.get_untracked(),
+            PaletteStatus::Loading
+        );
+        assert!(service.commands_scope.borrow().is_none());
+
+        service.new_prompt.set("帮我看看@".to_owned());
+        service.query_mentions("");
+        assert_eq!(
+            service.mentions_status.get_untracked(),
+            PaletteStatus::Loading
+        );
+        assert!(service.mentions_scope.borrow().is_none());
+
+        // 2. `@` mention discovery in New Session resolves as soon as a
+        //    workspace is available even without an Agent selection yet.
+        service.new_choices_busy.set(false);
+        service.new_workspace.set(Some(ws_id.as_str().to_owned()));
+        let mention_scope = service
+            .active_palette_scope(vibex_core::AgentCommandTrigger::Mention)
+            .expect("mention scope only needs workspace_id");
+        assert_eq!(mention_scope.workspace_id.as_ref(), Some(&ws_id));
+        assert!(mention_scope.agent_id.is_none());
+        assert!(
+            service
+                .active_palette_scope(vibex_core::AgentCommandTrigger::Slash)
+                .is_none(),
+            "slash discovery still waits for an Agent id"
+        );
+
+        // 3. Once new-session choices arrive, `apply_new_session_choices`
+        //    automatically triggers discovery for any active trigger in `new_prompt`.
+        service.new_prompt.set("帮我检查 /rev".to_owned());
+        let workspace = test_workspace_summary(&proj_id, &ws_id);
+        service.apply_new_session_choices(
+            vec![workspace],
+            vibex_core::SessionRuntimeOptionCatalog {
+                revision: 1,
+                agents: Vec::new(),
+                auth_sources: Vec::new(),
+                options,
+            },
+            Some(ws_id.as_str().to_owned()),
+            None,
+            true,
+            service.new_runtime_edit_gen.get(),
+        );
+        let slash_scope = service
+            .active_palette_scope(vibex_core::AgentCommandTrigger::Slash)
+            .expect("slash scope ready once choices arrive");
+        assert_eq!(
+            service.commands_status.get_untracked(),
+            PaletteStatus::Loading
+        );
+        assert_eq!(
+            service.commands_in_flight.borrow().as_ref(),
+            Some(&slash_scope)
+        );
+        assert!(
+            service.commands_scope.borrow().is_none(),
+            "in-flight query must not pre-populate loaded scope"
+        );
+
+        // 4. Closing New Session mid-fetch must clear in-flight state and status
+        //    without poisoning `commands_scope`, so reopening retries cleanly.
+        let gen_before_close = service.commands_generation.get();
+        service.clear_visible_palettes();
+        assert_eq!(service.commands_status.get_untracked(), PaletteStatus::Idle);
+        assert!(service.commands_in_flight.borrow().is_none());
+        assert!(service.commands_scope.borrow().is_none());
+        assert_ne!(service.commands_generation.get(), gen_before_close);
+
+        service.query_commands("rev");
+        assert_eq!(
+            service.commands_status.get_untracked(),
+            PaletteStatus::Loading
+        );
+        assert_eq!(
+            service.commands_in_flight.borrow().as_ref(),
+            Some(&slash_scope)
+        );
+
+        // 5. An empty cached result does not lock out a fresh `/` trigger after
+        //    returning to `Idle`, while avoiding redundant fetches while `Ready`.
+        *service.commands_in_flight.borrow_mut() = None;
+        *service.commands_scope.borrow_mut() = Some(slash_scope);
+        service.commands_catalog.borrow_mut().clear();
+        service.commands_status.set(PaletteStatus::Ready);
+        let gen_while_ready = service.commands_generation.get();
+        service.query_commands("rev");
+        assert_eq!(
+            service.commands_generation.get(),
+            gen_while_ready,
+            "continuing an active query while Ready reuses empty result"
+        );
+
+        service.commands_status.set(PaletteStatus::Idle);
+        service.query_commands("");
+        assert_eq!(
+            service.commands_status.get_untracked(),
+            PaletteStatus::Loading,
+            "a fresh `/` from Idle retries instead of staying stuck on an empty cache"
+        );
+        assert_ne!(service.commands_generation.get(), gen_while_ready);
+
+        service.shutdown();
+        view().child(text("palette-lifecycle-ok"))
+    }
+
+    #[test]
+    fn palette_loading_recovery_and_new_session_scope_readiness() {
+        let config = EngineConfig::new(Root::of::<PaletteLifecycleCheckView>());
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("palette-lifecycle-ok").unwrap();
     }
 
     #[test]

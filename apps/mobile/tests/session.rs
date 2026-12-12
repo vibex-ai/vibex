@@ -22,12 +22,12 @@ use vibex_mobile_ui::screens::new_session::{
 };
 use vibex_mobile_ui::screens::session::{
     self, ActivityDetail, ActivityGlyph, ActivityView, AttachmentItem, CommandEntry,
-    ComposerHistoryEntry, ConversationState, EntryKind, GoalPhaseView, GoalView, PendingPermission,
-    PendingQuestion, PermissionChoice, PermissionOption, PlanStepState, PlanStepView, PlanView,
-    QuestionField, QuestionFieldKind, QueuedMessageView, RuntimeChoiceView, RuntimeOptionView,
-    RuntimePickerHost, RuntimeSummaryView, SessionHost, SessionState, SessionSummary,
-    SessionTerminalHost, SidebarRowKind, SidebarRowView, SidebarSectionKind, SidebarSectionView,
-    SidebarTree, TimelineEntry, TokenUsageView, TurnFileChange,
+    ComposerHistoryEntry, ConversationState, EntryKind, GoalPhaseView, GoalView, PaletteStatus,
+    PendingPermission, PendingQuestion, PermissionChoice, PermissionOption, PlanStepState,
+    PlanStepView, PlanView, QuestionField, QuestionFieldKind, QueuedMessageView, RuntimeChoiceView,
+    RuntimeOptionView, RuntimePickerHost, RuntimeSummaryView, SessionHost, SessionState,
+    SessionSummary, SessionTerminalHost, SidebarRowKind, SidebarRowView, SidebarSectionKind,
+    SidebarSectionView, SidebarTree, TimelineEntry, TokenUsageView, TurnFileChange,
 };
 use vibex_mobile_ui::screens::team::TeamTaskView;
 use vibex_mobile_ui::screens::terminal::{
@@ -1536,8 +1536,11 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
         question,
         ui_surface: signal(None),
         commands,
+        commands_status: signal(PaletteStatus::Idle),
         mentions,
+        mentions_status: signal(PaletteStatus::Idle),
         skills,
+        skills_status: signal(PaletteStatus::Idle),
         on_skill_query,
         on_arm_entry: Rc::new(|_| {}),
         attachments,
@@ -5273,4 +5276,121 @@ fn queued_message_supports_editing_and_scheduling() {
     )
     .unwrap();
     assert!(app.screen().shows("Hold this updated"));
+}
+
+#[component]
+fn PaletteLoadingShell() -> impl IntoElement {
+    let mut host = host_with(None, None);
+    let commands = host.commands;
+    let commands_status = host.commands_status;
+    let mentions = host.mentions;
+    let mentions_status = host.mentions_status;
+    let command_attempts = Rc::new(std::cell::Cell::new(0u32));
+    host.on_command_query = {
+        let attempts = Rc::clone(&command_attempts);
+        Rc::new(move |_query: &str| {
+            let attempt = attempts.get() + 1;
+            attempts.set(attempt);
+            if attempt == 1 {
+                commands.set(Vec::new());
+                commands_status.set(PaletteStatus::Error("Network timed out".into()));
+            } else {
+                commands.set(vec![CommandEntry {
+                    id: "slash:review".to_owned(),
+                    label: "/review".to_owned(),
+                    description: "Review changes".to_owned(),
+                    insertion: "/review ".to_owned(),
+                }]);
+                commands_status.set(PaletteStatus::Ready);
+            }
+        })
+    };
+    host.on_mention_query = Rc::new(move |_query: &str| {
+        mentions.set(vec![CommandEntry {
+            id: "reference:file:src/main.rs".to_owned(),
+            label: "@main.rs".to_owned(),
+            description: "src/main.rs".to_owned(),
+            insertion: "@src/main.rs ".to_owned(),
+        }]);
+        mentions_status.set(PaletteStatus::Ready);
+    });
+    on_back_press(session::handle_back);
+    session::session(host)
+}
+
+#[test]
+fn composer_palette_shows_loading_error_retry_and_cjk_triggers() {
+    let mut app = Headless::start(EngineConfig::new(Root::of::<PaletteLoadingShell>())).unwrap();
+    app.wait_for("Good morning").unwrap();
+
+    // 1. First `/` query fails -> error row + Retry button appear; tapping
+    //    Retry re-queries and recovers cleanly.
+    app.type_text(COMPOSER, "/").unwrap();
+    app.wait_for("Couldn't load commands").unwrap();
+    app.wait_for("Network timed out").unwrap();
+    app.press("role:button[Retry]").unwrap();
+    app.wait_for("Review changes").unwrap();
+    app.press("Review changes").unwrap();
+    app.wait_for("text:/review ").unwrap();
+
+    // 2. Typing Chinese without a space before `@` still triggers the `@`
+    //    palette and inserts the selected file reference cleanly.
+    app.type_text("text:/review ", "帮我看看@").unwrap();
+    app.wait_for("src/main.rs").unwrap();
+    app.press("src/main.rs").unwrap();
+    app.wait_for("/review 帮我看看@src/main.rs ").unwrap();
+
+    // 3. Typing `/` after existing text also opens the command palette and
+    //    replaces only the `/…` token while keeping the earlier text.
+    app.type_text(r"text:/帮我看看@src\/main\.rs /", "再检查/")
+        .unwrap();
+    app.wait_for("Review changes").unwrap();
+    app.press("Review changes").unwrap();
+    app.wait_for("/review 帮我看看@src/main.rs 再检查/review ")
+        .unwrap();
+
+    // 4. New Session composer also renders the palette cleanly after existing text.
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for(NEW_SESSION).unwrap();
+    app.press(NEW_SESSION).unwrap();
+    app.wait_for("Start something new with").unwrap();
+    app.type_text(COMPOSER, "先看这个/").unwrap();
+    app.wait_for("Review changes").unwrap();
+    app.press("Review changes").unwrap();
+    app.wait_for("text:先看这个/review ").unwrap();
+}
+
+#[component]
+fn PaletteSpinnerShell() -> impl IntoElement {
+    let mut host = host_with(None, None);
+    let commands_status = host.commands_status;
+    let mentions_status = host.mentions_status;
+    host.on_command_query = Rc::new(move |_query: &str| {
+        commands_status.set(PaletteStatus::Loading);
+    });
+    host.on_mention_query = Rc::new(move |_query: &str| {
+        mentions_status.set(PaletteStatus::Loading);
+    });
+    on_back_press(session::handle_back);
+    session::session(host)
+}
+
+#[test]
+fn composer_palette_renders_loading_state_in_normal_and_new_session() {
+    let mut app = Headless::start(EngineConfig::new(Root::of::<PaletteSpinnerShell>())).unwrap();
+    app.wait_for("Good morning").unwrap();
+
+    // Normal session loading states for `/` and `@`.
+    app.type_text(COMPOSER, "/").unwrap();
+    app.wait_for("Loading commands…").unwrap();
+    app.type_text("text:/", " @").unwrap();
+    app.wait_for("Searching files & refs…").unwrap();
+
+    // New session loading states for `/` and `@`.
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for(NEW_SESSION).unwrap();
+    app.press(NEW_SESSION).unwrap();
+    app.wait_for("Start something new with").unwrap();
+    app.type_text(COMPOSER, "帮我看看/").unwrap();
+    app.wait_for("Loading commands…").unwrap();
 }

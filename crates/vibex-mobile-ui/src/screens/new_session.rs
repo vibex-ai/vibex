@@ -18,8 +18,8 @@ use nsh_base::button;
 use nsh_core::{element::ImageSrc, prelude::*};
 
 use crate::screens::session::{
-    self, AttachmentItem, BrowseDirs, CommandEntry, CommandQuery, MentionQuery, RuntimePanel,
-    RuntimePickerHost, RuntimeSummaryView,
+    self, AttachmentItem, BrowseDirs, CommandEntry, CommandQuery, MentionQuery, PaletteStatus,
+    RuntimePanel, RuntimePickerHost, RuntimeSummaryView,
 };
 
 type Action = Rc<dyn Fn()>;
@@ -101,8 +101,11 @@ pub struct NewSessionHost {
     pub on_remove_attachment: Rc<dyn Fn(&str)>,
     /// The `/`, `@`, and `$` palettes shared with open sessions.
     pub commands: Signal<Vec<CommandEntry>>,
+    pub commands_status: Signal<PaletteStatus>,
     pub mentions: Signal<Vec<CommandEntry>>,
+    pub mentions_status: Signal<PaletteStatus>,
     pub skills: Signal<Vec<CommandEntry>>,
+    pub skills_status: Signal<PaletteStatus>,
     pub on_command_query: CommandQuery,
     pub on_mention_query: MentionQuery,
     pub on_skill_query: MentionQuery,
@@ -147,8 +150,11 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
     let on_open_runtime = runtime.on_open.clone();
     let on_open_runtime_hero = runtime.on_open.clone();
     let commands = host.commands;
+    let commands_status = host.commands_status;
     let mentions = host.mentions;
+    let mentions_status = host.mentions_status;
     let skills = host.skills;
+    let skills_status = host.skills_status;
     let on_command_query = host.on_command_query.clone();
     let on_mention_query = host.on_mention_query.clone();
     let on_skill_query = host.on_skill_query.clone();
@@ -331,8 +337,14 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
         .child(session::composer_palettes(
             prompt,
             commands,
+            commands_status,
             mentions,
+            mentions_status,
             skills,
+            skills_status,
+            on_command_query.clone(),
+            on_mention_query.clone(),
+            on_skill_query.clone(),
             on_arm_entry,
         ))
         .child(
@@ -497,21 +509,25 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
                                 },
                             )
                         })
-                        .child(compose::field(
-                            prompt,
-                            compose::placeholder(),
-                            move |text: &str| {
+                        .child({
+                            let on_command_query = on_command_query.clone();
+                            let on_mention_query = on_mention_query.clone();
+                            let on_skill_query = on_skill_query.clone();
+                            compose::field(prompt, compose::placeholder(), move |text: &str| {
                                 session::trigger_composer_palettes(
                                     text,
                                     commands,
+                                    commands_status,
                                     mentions,
+                                    mentions_status,
                                     skills,
+                                    skills_status,
                                     &on_command_query,
                                     &on_mention_query,
                                     &on_skill_query,
                                 );
-                            },
-                        ))
+                            })
+                        })
                         .child(
                             compose::controls()
                                 .child(compose::add_button(
@@ -561,6 +577,9 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
                 .child(when(
                     move || !workspaces.with(Vec::is_empty),
                     move || {
+                        let on_command_query = on_command_query.clone();
+                        let on_mention_query = on_mention_query.clone();
+                        let on_skill_query = on_skill_query.clone();
                         chrome::sheet_card().child(choice_list(
                             workspaces,
                             icon!("folder"),
@@ -599,6 +618,19 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
                                     filing_target.set(None);
                                 }
                                 picker.set(None);
+                                let text = prompt.get_untracked();
+                                session::trigger_composer_palettes(
+                                    &text,
+                                    commands,
+                                    commands_status,
+                                    mentions,
+                                    mentions_status,
+                                    skills,
+                                    skills_status,
+                                    &on_command_query,
+                                    &on_mention_query,
+                                    &on_skill_query,
+                                );
                             },
                         ))
                     },

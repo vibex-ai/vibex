@@ -625,6 +625,20 @@ pub(crate) type CommandQuery = Rc<dyn Fn(&str)>;
 /// Asks for the references matching what follows `@`.
 pub(crate) type MentionQuery = Rc<dyn Fn(&str)>;
 
+/// Discovery state for one composer palette (`/`, `@`, or `$`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PaletteStatus {
+    /// No active query or palette is dismissed.
+    #[default]
+    Idle,
+    /// Waiting on the runtime (or new-session choices) to answer the query.
+    Loading,
+    /// The latest query completed.
+    Ready,
+    /// The latest query failed; carries a short user-facing reason.
+    Error(SharedString),
+}
+
 /// Which prefix opened the palette.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PaletteKind {
@@ -716,12 +730,15 @@ pub struct SessionHost {
     pub on_ui_surface: crate::ui::smart_card::SmartCardAction,
     /// The `/` commands the session offers, filtered by what is typed.
     pub commands: Signal<Vec<CommandEntry>>,
+    pub commands_status: Signal<PaletteStatus>,
     pub on_command_query: CommandQuery,
     /// The `@` references the session offers.
     pub mentions: Signal<Vec<CommandEntry>>,
+    pub mentions_status: Signal<PaletteStatus>,
     pub on_mention_query: MentionQuery,
     /// The `$` skills the session offers.
     pub skills: Signal<Vec<CommandEntry>>,
+    pub skills_status: Signal<PaletteStatus>,
     pub on_skill_query: MentionQuery,
     /// Remembers the suggestion the reader picked, for its command or reference.
     pub on_arm_entry: Rc<dyn Fn(&str)>,
@@ -1520,8 +1537,11 @@ fn shell(
         on_attach_file: host.on_attach_new_file.clone(),
         on_remove_attachment: host.on_remove_new_attachment.clone(),
         commands: host.commands,
+        commands_status: host.commands_status,
         mentions: host.mentions,
+        mentions_status: host.mentions_status,
         skills: host.skills,
+        skills_status: host.skills_status,
         on_command_query: host.on_command_query.clone(),
         on_mention_query: host.on_mention_query.clone(),
         on_skill_query: host.on_skill_query.clone(),
@@ -1692,8 +1712,14 @@ fn shell(
                         composer_palettes(
                             host.draft,
                             host.commands,
+                            host.commands_status,
                             host.mentions,
+                            host.mentions_status,
                             host.skills,
+                            host.skills_status,
+                            host.on_command_query.clone(),
+                            host.on_mention_query.clone(),
+                            host.on_skill_query.clone(),
                             host.on_arm_entry.clone(),
                         )
                     }
@@ -5345,35 +5371,55 @@ fn error_card(body: Memo<String>, query: Signal<String>, active: Memo<bool>) -> 
 }
 
 /// Dispatches `/`, `@`, and `$` composer trigger queries for the current draft.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn trigger_composer_palettes(
     text: &str,
     commands: Signal<Vec<CommandEntry>>,
+    commands_status: Signal<PaletteStatus>,
     mentions: Signal<Vec<CommandEntry>>,
+    mentions_status: Signal<PaletteStatus>,
     skills: Signal<Vec<CommandEntry>>,
+    skills_status: Signal<PaletteStatus>,
     on_command: &CommandQuery,
     on_mention: &MentionQuery,
     on_skill: &MentionQuery,
 ) {
     match slash_query(text) {
         Some(query) => on_command(query),
-        None => commands.set(Vec::new()),
+        None => {
+            commands.set(Vec::new());
+            commands_status.set(PaletteStatus::Idle);
+        }
     }
     match mention_query(text) {
         Some(query) => on_mention(&query),
-        None => mentions.set(Vec::new()),
+        None => {
+            mentions.set(Vec::new());
+            mentions_status.set(PaletteStatus::Idle);
+        }
     }
     match skill_query(text) {
         Some(query) => on_skill(&query),
-        None => skills.set(Vec::new()),
+        None => {
+            skills.set(Vec::new());
+            skills_status.set(PaletteStatus::Idle);
+        }
     }
 }
 
 /// The `/`, `@`, and `$` palettes stacked above a composer.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn composer_palettes(
     draft: Signal<String>,
     commands: Signal<Vec<CommandEntry>>,
+    commands_status: Signal<PaletteStatus>,
     mentions: Signal<Vec<CommandEntry>>,
+    mentions_status: Signal<PaletteStatus>,
     skills: Signal<Vec<CommandEntry>>,
+    skills_status: Signal<PaletteStatus>,
+    on_command: CommandQuery,
+    on_mention: MentionQuery,
+    on_skill: MentionQuery,
     on_arm: Rc<dyn Fn(&str)>,
 ) -> impl IntoElement {
     view()
@@ -5381,22 +5427,51 @@ pub(crate) fn composer_palettes(
         .flex_shrink_0()
         .flex_col()
         .child(when(
-            move || palette_has_matches(draft, commands, PaletteKind::Slash),
+            move || palette_should_show(draft, commands, commands_status, PaletteKind::Slash),
             {
+                let on_command = on_command.clone();
                 let on_arm = on_arm.clone();
-                move || command_palette(commands, draft, PaletteKind::Slash, on_arm.clone())
+                move || {
+                    command_palette(
+                        commands,
+                        commands_status,
+                        draft,
+                        PaletteKind::Slash,
+                        on_command.clone(),
+                        on_arm.clone(),
+                    )
+                }
             },
         ))
         .child(when(
-            move || palette_has_matches(draft, mentions, PaletteKind::Mention),
+            move || palette_should_show(draft, mentions, mentions_status, PaletteKind::Mention),
             {
+                let on_mention = on_mention.clone();
                 let on_arm = on_arm.clone();
-                move || command_palette(mentions, draft, PaletteKind::Mention, on_arm.clone())
+                move || {
+                    command_palette(
+                        mentions,
+                        mentions_status,
+                        draft,
+                        PaletteKind::Mention,
+                        on_mention.clone(),
+                        on_arm.clone(),
+                    )
+                }
             },
         ))
         .child(when(
-            move || palette_has_matches(draft, skills, PaletteKind::Skill),
-            move || command_palette(skills, draft, PaletteKind::Skill, on_arm.clone()),
+            move || palette_should_show(draft, skills, skills_status, PaletteKind::Skill),
+            move || {
+                command_palette(
+                    skills,
+                    skills_status,
+                    draft,
+                    PaletteKind::Skill,
+                    on_skill.clone(),
+                    on_arm.clone(),
+                )
+            },
         ))
 }
 
@@ -5415,19 +5490,50 @@ fn palette_entry_matches(entry: &CommandEntry, query: &str) -> bool {
         || entry.description.to_lowercase().contains(query)
 }
 
-fn palette_has_matches(
+fn palette_should_show(
     draft: Signal<String>,
     entries: Signal<Vec<CommandEntry>>,
+    status: Signal<PaletteStatus>,
     kind: PaletteKind,
 ) -> bool {
     let Some(query) = draft.with(|draft| palette_query(draft, kind)) else {
         return false;
     };
+    if matches!(
+        status.get(),
+        PaletteStatus::Loading | PaletteStatus::Error(_)
+    ) {
+        return true;
+    }
     entries.with(|entries| {
         entries
             .iter()
             .any(|entry| palette_entry_matches(entry, &query))
     })
+}
+
+fn palette_loading_label(kind: PaletteKind) -> &'static str {
+    match kind {
+        PaletteKind::Slash => copy::text("Loading commands…", "正在加载命令…", "正在載入命令…"),
+        PaletteKind::Mention => copy::text(
+            "Searching files & refs…",
+            "正在搜索文件与引用…",
+            "正在搜尋檔案與參照…",
+        ),
+        PaletteKind::Skill => copy::text("Loading skills…", "正在加载技能…", "正在載入技能…"),
+    }
+}
+
+fn palette_error_label(kind: PaletteKind) -> &'static str {
+    match kind {
+        PaletteKind::Slash => copy::text("Couldn't load commands", "命令加载失败", "命令載入失敗"),
+        PaletteKind::Mention => copy::text(
+            "Couldn't search files & refs",
+            "文件与引用加载失败",
+            "檔案與參照載入失敗",
+        ),
+        PaletteKind::Skill => copy::text("Couldn't load skills", "技能加载失败", "技能載入失敗"),
+    }
 }
 
 /// The `/`, `@`, or `$` command palette, above the composer.
@@ -5436,23 +5542,145 @@ fn palette_has_matches(
 /// fragment; pressing a row writes its insertion into the composer.
 fn command_palette(
     commands: Signal<Vec<CommandEntry>>,
+    status: Signal<PaletteStatus>,
     draft: Signal<String>,
     kind: PaletteKind,
+    on_query: Rc<dyn Fn(&str)>,
     on_arm: Rc<dyn Fn(&str)>,
 ) -> impl IntoElement {
+    let has_matches = computed(move || {
+        let query = draft
+            .with(|draft| palette_query(draft, kind))
+            .unwrap_or_default();
+        commands.with(|commands| {
+            commands
+                .iter()
+                .any(|command| palette_entry_matches(command, &query))
+        })
+    });
     view()
         .w_full()
         .flex_shrink_0()
         .px(px(theme::SPACING_MD))
         .pb(px(theme::SPACING_XS))
         .child(
-            surface::card()
-                .max_h(px(240.0))
-                .shadow_md()
-                .child(
-                    scroll()
-                        .max_h(px(240.0))
-                        .child(view().flex_col().child(each(
+            surface::card().max_h(px(240.0)).shadow_md().child(
+                scroll().max_h(px(240.0)).child(
+                    view()
+                        .flex_col()
+                        .child(when(
+                            move || status.get() == PaletteStatus::Loading,
+                            move || {
+                                view()
+                                    .w_full()
+                                    .min_h(px(theme::TOUCH_TARGET))
+                                    .px(px(surface::ROW_INSET))
+                                    .py(px(theme::SPACING_SM))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(theme::SPACING_SM))
+                                    .style_when(
+                                        move || has_matches.get(),
+                                        |style| style.border_b_1().border_b_color(theme::hairline),
+                                    )
+                                    .child(crate::ui::activity::spinner(14.0, theme::text_muted))
+                                    .child(
+                                        text(palette_loading_label(kind))
+                                            .text_size(px(theme::font_detail()))
+                                            .text_color(theme::text_muted),
+                                    )
+                            },
+                        ))
+                        .child(when(
+                            move || matches!(status.get(), PaletteStatus::Error(_)),
+                            {
+                                let on_query = on_query.clone();
+                                move || {
+                                    let on_query = on_query.clone();
+                                    view()
+                                        .w_full()
+                                        .min_h(px(theme::TOUCH_TARGET))
+                                        .px(px(surface::ROW_INSET))
+                                        .py(px(theme::SPACING_SM))
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(theme::SPACING_SM))
+                                        .style_when(
+                                            move || has_matches.get(),
+                                            |style| {
+                                                style.border_b_1().border_b_color(theme::hairline)
+                                            },
+                                        )
+                                        .child(
+                                            view()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .flex_col()
+                                                .gap(px(1.0))
+                                                .child(
+                                                    text(palette_error_label(kind))
+                                                        .truncate()
+                                                        .text_size(px(theme::font_detail()))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme::foreground),
+                                                )
+                                                .child(when(
+                                                    move || {
+                                                        matches!(
+                                                            status.get(),
+                                                            PaletteStatus::Error(ref message)
+                                                                if !message.is_empty()
+                                                        )
+                                                    },
+                                                    move || {
+                                                        text(move || match status.get() {
+                                                            PaletteStatus::Error(message) => {
+                                                                message
+                                                            }
+                                                            _ => SharedString::default(),
+                                                        })
+                                                        .truncate()
+                                                        .text_size(px(theme::font_micro()))
+                                                        .text_color(theme::text_muted)
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            button()
+                                                .on_press(move || {
+                                                    let text = draft.get_untracked();
+                                                    let raw = match kind {
+                                                        PaletteKind::Slash => {
+                                                            slash_query(&text).map(str::to_owned)
+                                                        }
+                                                        PaletteKind::Mention => {
+                                                            mention_query(&text)
+                                                        }
+                                                        PaletteKind::Skill => skill_query(&text),
+                                                    };
+                                                    if let Some(query) = raw {
+                                                        on_query(&query);
+                                                    }
+                                                })
+                                                .min_h(px(32.0))
+                                                .px(px(theme::SPACING_SM))
+                                                .rounded(px(theme::RADIUS_CONTROL))
+                                                .bg(theme::fill)
+                                                .items_center()
+                                                .justify_center()
+                                                .active(|style| style.opacity(0.6))
+                                                .child(
+                                                    text(copy::text("Retry", "重试", "重試"))
+                                                        .text_size(px(theme::font_caption()))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme::primary),
+                                                ),
+                                        )
+                                }
+                            },
+                        ))
+                        .child(each(
                             move || {
                                 let query = draft
                                     .with(|draft| palette_query(draft, kind))
@@ -5468,16 +5696,20 @@ fn command_palette(
                             |command| command.id.clone(),
                             {
                                 let on_arm = on_arm.clone();
-                                move |command, _| command_row(command, draft, kind, on_arm.clone())
+                                move |command, _| {
+                                    command_row(command, draft, status, kind, on_arm.clone())
+                                }
                             },
-                        ))),
+                        )),
                 ),
+            ),
         )
 }
 
 fn command_row(
     command: ReadSignal<CommandEntry>,
     draft: Signal<String>,
+    status: Signal<PaletteStatus>,
     kind: PaletteKind,
     on_arm: Rc<dyn Fn(&str)>,
 ) -> impl IntoElement {
@@ -5487,10 +5719,11 @@ fn command_row(
             on_arm(&command.id);
             let insertion = command.insertion;
             draft.set(match kind {
-                PaletteKind::Slash => insertion,
+                PaletteKind::Slash => insert_slash(&draft.get_untracked(), &insertion),
                 PaletteKind::Mention => insert_mention(&draft.get_untracked(), &insertion),
                 PaletteKind::Skill => insert_skill(&draft.get_untracked(), &insertion),
             });
+            status.set(PaletteStatus::Idle);
         })
         .w_full()
         .min_h(px(theme::TOUCH_TARGET))
@@ -6347,8 +6580,11 @@ fn composer(
     let sending = host.sending;
     let send = host.on_send.clone();
     let commands = host.commands;
+    let commands_status = host.commands_status;
     let mentions = host.mentions;
+    let mentions_status = host.mentions_status;
     let skills = host.skills;
+    let skills_status = host.skills_status;
     let on_query = host.on_command_query.clone();
     let on_mention = host.on_mention_query.clone();
     let on_skill = host.on_skill_query.clone();
@@ -6706,8 +6942,11 @@ fn composer(
                         trigger_composer_palettes(
                             text,
                             commands,
+                            commands_status,
                             mentions,
+                            mentions_status,
                             skills,
+                            skills_status,
                             &on_query,
                             &on_mention,
                             &on_skill,
@@ -11301,27 +11540,64 @@ fn folder_archive_label(days: Option<u8>) -> String {
     }
 }
 
-/// What was typed after a leading `/` while it is still one command token.
-pub(crate) fn slash_query(text: &str) -> Option<&str> {
-    let after = text.strip_prefix('/')?;
+fn is_slash_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '_' | '.' | '-' | ':' | '~' | '/' | '／' | '@' | '＠' | '$' | '＄'
+        )
+}
+
+/// What was typed after `/` (or full-width `／`) when it is still one command
+/// or quick-phrase token, if any.
+pub fn slash_query(text: &str) -> Option<&str> {
+    let at = text.rfind(['/', '／'])?;
+    let trigger_len = text[at..].chars().next()?.len_utf8();
+    let after = &text[at + trigger_len..];
     if after.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if at > 0
+        && text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(is_slash_word_char)
+    {
         return None;
     }
     Some(after)
 }
 
-/// What was typed after `@` when it is still one reference, if any.
-pub(crate) fn mention_query(text: &str) -> Option<String> {
-    let at = text.rfind('@')?;
-    let after = &text[at + 1..];
+/// Replaces the `/…` token with the command or phrase the person picked.
+fn insert_slash(text: &str, insertion: &str) -> String {
+    match text.rfind(['/', '／']) {
+        Some(at) if !text[..at].trim().is_empty() => format!("{}{insertion}", &text[..at]),
+        _ => insertion.to_owned(),
+    }
+}
+
+fn is_mention_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '_' | '.' | '-' | '+' | '@' | '＠' | '/' | '／' | '$' | '＄'
+        )
+}
+
+/// What was typed after `@` (or full-width `＠`) when it is still one
+/// reference, if any.
+pub fn mention_query(text: &str) -> Option<String> {
+    let at = text.rfind(['@', '＠'])?;
+    let trigger_len = text[at..].chars().next()?.len_utf8();
+    let after = &text[at + trigger_len..];
     if after.chars().any(char::is_whitespace) {
         return None;
     }
     if at > 0
-        && !text[..at]
+        && text[..at]
             .chars()
             .next_back()
-            .is_some_and(|previous| previous.is_whitespace() || previous == '(')
+            .is_some_and(is_mention_word_char)
     {
         return None;
     }
@@ -11330,24 +11606,30 @@ pub(crate) fn mention_query(text: &str) -> Option<String> {
 
 /// Replaces the `@…` token with the reference the person picked.
 fn insert_mention(text: &str, insertion: &str) -> String {
-    match text.rfind('@') {
+    match text.rfind(['@', '＠']) {
         Some(at) => format!("{}{insertion}", &text[..at]),
         None => insertion.to_owned(),
     }
 }
 
-/// What was typed after `$` when it is still one skill name, if any.
-pub(crate) fn skill_query(text: &str) -> Option<String> {
-    let at = text.rfind('$')?;
-    let after = &text[at + 1..];
+fn is_skill_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '＄' | '/' | '／' | '@' | '＠')
+}
+
+/// What was typed after `$` (or full-width `＄`) when it is still one skill
+/// name, if any.
+pub fn skill_query(text: &str) -> Option<String> {
+    let at = text.rfind(['$', '＄'])?;
+    let trigger_len = text[at..].chars().next()?.len_utf8();
+    let after = &text[at + trigger_len..];
     if after.chars().any(char::is_whitespace) {
         return None;
     }
     if at > 0
-        && !text[..at]
+        && text[..at]
             .chars()
             .next_back()
-            .is_some_and(|previous| previous.is_whitespace() || previous == '(')
+            .is_some_and(is_skill_word_char)
     {
         return None;
     }
@@ -11356,7 +11638,7 @@ pub(crate) fn skill_query(text: &str) -> Option<String> {
 
 /// Replaces the `$…` token with the skill the person picked.
 fn insert_skill(text: &str, insertion: &str) -> String {
-    match text.rfind('$') {
+    match text.rfind(['$', '＄']) {
         Some(at) => format!("{}{insertion}", &text[..at]),
         None => insertion.to_owned(),
     }
@@ -11433,18 +11715,75 @@ mod tests {
     #[test]
     fn palette_queries_match_slash_mention_and_skill_independently() {
         assert_eq!(super::slash_query("/"), Some(""));
+        assert_eq!(super::slash_query("／"), Some(""));
+        assert_eq!(super::slash_query(" /rev"), Some("rev"));
+        assert_eq!(super::slash_query("\n/rev"), Some("rev"));
         assert_eq!(super::slash_query("/rev"), Some("rev"));
+        assert_eq!(super::slash_query("hello /review"), Some("review"));
+        assert_eq!(super::slash_query("帮我检查/rev"), Some("rev"));
+        assert_eq!(super::slash_query("帮我检查 /"), Some(""));
         assert_eq!(super::slash_query("/review src/lib.rs"), None);
-        assert_eq!(super::slash_query("hello /review"), None);
+        assert_eq!(super::slash_query("/review @src/main.rs"), None);
+        assert_eq!(super::slash_query("https://example.com/foo"), None);
+        assert_eq!(super::slash_query("./local"), None);
+        assert_eq!(super::slash_query("@/etc"), None);
+        assert_eq!(super::slash_query("/review/"), None);
+        assert_eq!(super::insert_slash(" /rev", "/review "), "/review ");
+        assert_eq!(
+            super::insert_slash("帮我检查 /rev", "/review "),
+            "帮我检查 /review "
+        );
+        assert_eq!(
+            super::insert_slash("帮我检查／rev", "/review "),
+            "帮我检查/review "
+        );
 
         assert_eq!(
             super::palette_query("check @crates/ui", super::PaletteKind::Mention),
             Some("crates/ui".to_owned())
         );
         assert_eq!(
+            super::palette_query("帮我看看@", super::PaletteKind::Mention),
+            Some(String::new())
+        );
+        assert_eq!(
+            super::palette_query("帮我看看＠src/app.rs", super::PaletteKind::Mention),
+            Some("src/app.rs".to_owned())
+        );
+        assert_eq!(
+            super::palette_query("（@main", super::PaletteKind::Mention),
+            Some("main".to_owned())
+        );
+        assert_eq!(
+            super::palette_query("user@example.com", super::PaletteKind::Mention),
+            None
+        );
+        assert_eq!(
+            super::palette_query("@@", super::PaletteKind::Mention),
+            None
+        );
+        assert_eq!(
+            super::insert_mention("帮我看看＠src", "@src/main.rs "),
+            "帮我看看@src/main.rs "
+        );
+
+        assert_eq!(
             super::palette_query("use $trel", super::PaletteKind::Skill),
             Some("trel".to_owned())
         );
+        assert_eq!(
+            super::palette_query("使用$audit", super::PaletteKind::Skill),
+            Some("audit".to_owned())
+        );
+        assert_eq!(
+            super::palette_query("使用＄audit", super::PaletteKind::Skill),
+            Some("audit".to_owned())
+        );
+        assert_eq!(
+            super::palette_query("foo$bar", super::PaletteKind::Skill),
+            None
+        );
+        assert_eq!(super::insert_skill("使用＄aud", "$audit "), "使用$audit ");
         assert_eq!(
             super::palette_query("/review @src/main.rs", super::PaletteKind::Mention),
             Some("src/main.rs".to_owned())
