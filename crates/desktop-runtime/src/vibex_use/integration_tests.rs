@@ -1712,3 +1712,57 @@ async fn a_parent_cannot_read_another_tasks_card() {
         "another session's cards must not be readable"
     );
 }
+
+/// `vibex_search_session` is admitted by the same read grant as
+/// `vibex_read_session`: an ungranted session is indistinguishable from a
+/// missing one, and a `referenced` grant makes its content searchable.
+#[tokio::test]
+async fn searching_a_session_needs_the_same_read_grant_as_reading_it() {
+    let fixture = Fixture::new();
+    let caller = fixture.session("Caller");
+    let target = fixture.session("Earlier investigation");
+    let mut conn = fixture.service.open().unwrap();
+    TimelineRepository::append(
+        &mut conn,
+        &target.id,
+        TimelineSource::Agent,
+        TimelinePayload::AgentMessage(AgentMessagePayload {
+            text: "The flaky test was a race in the relay reconnect".to_string(),
+            is_final: true,
+        }),
+        None,
+        None,
+        TimelineRedactionState::None,
+    )
+    .unwrap();
+    drop(conn);
+    let actor = fixture.actor(&caller);
+    let arguments = json!({
+        "sessionRef": VibexUseRef::session(&target.id),
+        "query": "relay race",
+    });
+
+    let error = fixture
+        .call_result(&actor, VibexUseTool::SearchSession, arguments.clone())
+        .await
+        .expect_err("an ungranted session cannot be searched");
+    assert_eq!(error.code, use_codes::NOT_FOUND_OR_NOT_AUTHORIZED);
+
+    SessionGrantRepository::grant(
+        &fixture.service.open().unwrap(),
+        &caller.id,
+        &target.id,
+        "referenced",
+        "human:local",
+    )
+    .unwrap();
+    let page: vibex_core::SessionSearchPage = serde_json::from_value(
+        fixture
+            .call(&actor, VibexUseTool::SearchSession, arguments)
+            .await,
+    )
+    .unwrap();
+    assert_eq!(page.hits.len(), 1);
+    assert_eq!(page.hits[0].sequence, 1);
+    assert!(page.hits[0].snippet.contains("race in the relay"));
+}

@@ -534,12 +534,26 @@ impl MessageSubmissionCoordinator {
 
     pub async fn replace_user_message_with_mentions(
         self: &Arc<Self>,
-        mut request: ReplaceUserMessageRequest,
+        request: ReplaceUserMessageRequest,
         granted_by: &str,
     ) -> VibexResult<Vec<TimelineItem>> {
+        let prompt_context = vibex_core::vibex_use_route_note(&request.message.mentions);
+        self.replace_user_message_with_prompt_context(request, granted_by, prompt_context)
+            .await
+    }
+
+    /// Replaces a human message with provider-only context the runtime built
+    /// from its typed mentions (the route note plus any referenced-session
+    /// digests). Whatever context the client sent is discarded: only the
+    /// runtime's own construction reaches the provider.
+    pub async fn replace_user_message_with_prompt_context(
+        self: &Arc<Self>,
+        mut request: ReplaceUserMessageRequest,
+        granted_by: &str,
+        prompt_context: Option<String>,
+    ) -> VibexResult<Vec<TimelineItem>> {
         request.message.provenance = vibex_core::MessageProvenance::HumanInput;
-        request.message.prompt_context =
-            vibex_core::vibex_use_route_note(&request.message.mentions);
+        request.message.prompt_context = prompt_context;
         self.replace_user_message_inner(request, Some(granted_by))
             .await
     }

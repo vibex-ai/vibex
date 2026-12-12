@@ -136,15 +136,19 @@ losslessly. `resourceRef` reads its timeline payload/source sequence, never arbi
 `vibex_search_session` is admitted by the same read grant as `vibex_read_session` and matches only the text a read
 returns (the `item_text` projection), so a hit never exposes more than a read would. Queries are 1-256 characters,
 case-insensitive; every word must occur, and a double-quoted run must occur as a phrase. The scan walks the requested
-range newest-first, stops after 20,000 items with `partial` and a notice naming the unsearched range, and returns at
+range newest-first (an explicit `fromSequence > throughSequence` is `vibex_use_request_invalid`, as for reads), stops after 20,000 items with `partial` and a notice naming the unsearched range, and returns at
 most 50 hits (default 10) ranked by match count with character-safe snippets and their sequences. There is no
 persistent index yet: streamed rows are rewritten in place while a turn streams, so an index maintained on write
 would sit on the hottest timeline path.
 
-A human prompt that `@`-mentions a conversation carries, after the route note, a bounded digest of up to three
-referenced conversations (title, Agent, item count, state, the opening user turn and the latest summary-view turns,
-2,400 characters in total). It is built from the same projection, is provider-only `prompt_context`, and tells the
-Agent to search and read before relying on details. A digest that cannot be built is skipped; the route note stays.
+A human prompt that `@`-mentions a conversation carries, after the route note, one fenced block of digests for up
+to three referenced conversations (title, Agent, item count, state, the opening user turn and the latest summary-view
+turns, each with its sequence). Each digest is capped at 2,000 characters including its framing, and all digests plus
+the fence share 4,800 characters. The fence (`BEGIN/END QUOTED CONVERSATION DIGESTS` with a notice) marks the quoted
+turns as historical data, not instructions. Digests are built from the same projection, are provider-only
+`prompt_context`, and tell the Agent to search and read before relying on details. Send, background enqueue and
+edit-and-resend (local and paired-device `ReplaceUserMessage`) all build the same context; a digest that cannot be built
+is skipped and the route note stays.
 
 ### Cancellation and maintenance
 

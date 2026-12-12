@@ -1495,3 +1495,58 @@ async fn human_handback_preserves_an_active_task_owner_and_rolls_back_foreign_gr
     assert_eq!(after.owner_parent_session_id, Some(owner.id));
     assert!(after.revision > before.revision);
 }
+
+/// The context a human prompt carries for `@`-mentioned conversations: the
+/// route note, then one fenced block of digests that together stay within the
+/// shared budget however many conversations were named.
+#[test]
+fn mention_context_appends_fenced_digests_within_one_shared_budget() {
+    let fixture = Fixture::new();
+    let mut conn = fixture.service.open().unwrap();
+    let mut mentions = Vec::new();
+    for index in 0..4 {
+        let session = fixture.session(&format!("Referenced {index}"));
+        for turn in 0..30 {
+            TimelineRepository::append(
+                &mut conn,
+                &session.id,
+                vibex_core::TimelineSource::Agent,
+                TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                    text: format!("turn {turn} {}", "detail ".repeat(80)),
+                    is_final: true,
+                }),
+                None,
+                None,
+                vibex_core::TimelineRedactionState::None,
+            )
+            .unwrap();
+        }
+        mentions.push(VibexUseMention::session(&session.id, Some("Referenced")));
+    }
+    let context = mention_prompt_context(&conn, &mentions).unwrap();
+    let note = vibex_core::vibex_use_route_note(&mentions).unwrap();
+    assert!(context.starts_with(&note), "the route note comes first");
+    let quoted = &context[note.len()..];
+    assert!(quoted.contains(read::DIGEST_FENCE_NOTICE));
+    assert_eq!(quoted.matches(read::DIGEST_FENCE_BEGIN).count(), 1);
+    assert!(quoted.trim_end().ends_with(read::DIGEST_FENCE_END));
+    assert!(
+        quoted.trim().chars().count() <= read::DIGEST_TOTAL_CHARS,
+        "all digests share one budget: {}",
+        quoted.trim().chars().count()
+    );
+    let digests = quoted.matches("Digest of conversation").count();
+    assert!(
+        (1..=MAX_REFERENCE_DIGESTS).contains(&digests),
+        "at most three conversations are digested, got {digests}"
+    );
+
+    // An agent mention alone carries the route note and no digest block.
+    let agent_only = vec![VibexUseMention::agent(
+        &AgentId::parse("codex").unwrap(),
+        &VibexUseRef::runtime_option("option_a"),
+        Some("Codex"),
+    )];
+    let context = mention_prompt_context(&conn, &agent_only).unwrap();
+    assert!(!context.contains(read::DIGEST_FENCE_BEGIN));
+}
