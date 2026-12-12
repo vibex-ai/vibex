@@ -5129,3 +5129,60 @@ fn new_session_home_offers_root_folder_and_group_filing_dropdown() {
     )
     .unwrap();
 }
+
+const LONG_PREDICTED_PROMPT: &str = "Inspect the mobile predicted input bar on narrow viewports, verify long suggestions expand cleanly, and fill the draft on confirm";
+
+#[component]
+fn LongPredictedInputShell() -> impl IntoElement {
+    let host = host_with(None, None);
+    host.predicted_input.set(Some(
+        vibex_mobile_ui::screens::session::PredictedInputView {
+            item_id: SharedString::from("item_pred_long"),
+            text: SharedString::from(LONG_PREDICTED_PROMPT),
+        },
+    ));
+    on_back_press(session::handle_back);
+    session::session(host)
+}
+
+#[test]
+fn long_predicted_input_expands_and_accepts_via_checkmark_button() {
+    let mut app =
+        Headless::start(EngineConfig::new(Root::of::<LongPredictedInputShell>())).unwrap();
+    app.wait_for("id:composer-predicted-input-toggle").unwrap();
+    // Collapsed long suggestion opens for review instead of immediately accepting.
+    assert!(
+        !app.screen()
+            .matches("id:composer-predicted-input-accept")
+            .unwrap()
+    );
+
+    // Tap to expand and verify the checkmark accept button appears.
+    app.press("id:composer-predicted-input-toggle").unwrap();
+    app.wait_for("id:composer-predicted-input-accept").unwrap();
+    assert!(app.screen().shows(LONG_PREDICTED_PROMPT));
+
+    // Collapse back hides the checkmark button again.
+    app.press("id:composer-predicted-input-toggle").unwrap();
+    app.wait_for_gone(
+        "id:composer-predicted-input-accept",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+
+    // Expand and tap the checkmark button to fill the composer input box.
+    app.press("id:composer-predicted-input-toggle").unwrap();
+    app.wait_for("id:composer-predicted-input-accept").unwrap();
+    app.press("id:composer-predicted-input-accept").unwrap();
+    app.wait_for_gone(
+        "id:composer-predicted-input",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    assert_eq!(
+        app.screen()
+            .input_text(&format!("text:{LONG_PREDICTED_PROMPT}"))
+            .unwrap(),
+        Some(LONG_PREDICTED_PROMPT)
+    );
+}

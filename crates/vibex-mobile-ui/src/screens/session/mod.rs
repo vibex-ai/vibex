@@ -5922,79 +5922,307 @@ fn composer_notice(
         .child(action::link(action_label, on_press))
 }
 
-/// A compact one-tap suggestion bar above the empty composer for the Agent's
-/// predicted next prompt. Tapping the suggestion fills the draft; tapping the
-/// trailing close button dismisses it for the current turn.
+fn is_wide_glyph(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x3FFFF
+    )
+}
+
+/// Estimates whether a predicted prompt would truncate on a single line in the
+/// suggestion bar (or contains an explicit line break).
+fn predicted_input_is_long(text: &str, available_width: f32, font_size: f32) -> bool {
+    if text.contains('\n') {
+        return true;
+    }
+    let narrow = font_size * 0.54;
+    let wide = font_size;
+    let estimated: f32 = text
+        .chars()
+        .map(|ch| if is_wide_glyph(ch) { wide } else { narrow })
+        .sum();
+    estimated > available_width
+}
+
+/// A compact suggestion bar above the empty composer for the Agent's predicted
+/// next prompt. Short suggestions fill the draft on one tap; long suggestions
+/// expand on tap so the full prompt can be read and accepted via a checkmark
+/// button.
 fn composer_predicted_input(
     prediction: Signal<Option<PredictedInputView>>,
     on_accept: impl Fn(SharedString) + 'static,
     on_dismiss: impl Fn(SharedString) + 'static,
 ) -> impl IntoElement {
-    let accept_prediction = prediction;
-    let dismiss_prediction = prediction;
+    let on_accept: Rc<dyn Fn(SharedString)> = Rc::new(on_accept);
+    let on_dismiss: Rc<dyn Fn(SharedString)> = Rc::new(on_dismiss);
+    let expanded_item = signal(None::<SharedString>);
+    let is_long = computed(move || {
+        let available = (window().width.0 - 104.0).max(160.0);
+        let font_size = theme::font_caption();
+        prediction.with(|current| {
+            current
+                .as_ref()
+                .is_some_and(|item| predicted_input_is_long(&item.text, available, font_size))
+        })
+    });
+    let is_expanded = computed(move || {
+        is_long.get()
+            && prediction.with(|current| {
+                current.as_ref().is_some_and(|item| {
+                    expanded_item.with(|expanded| expanded.as_ref() == Some(&item.item_id))
+                })
+            })
+    });
+
     view()
         .test_id("composer-predicted-input")
         .w_full()
-        .min_h(px(theme::ROUND_CONTROL))
-        .pl(px(surface::ROW_INSET))
-        .pr(px(theme::SPACING_XS))
-        .flex_row()
-        .items_center()
-        .gap(px(theme::SPACING_XS))
         .rounded(px(theme::RADIUS_BUTTON))
         .bg(theme::fill)
-        .child(
-            button()
-                .test_id("composer-predicted-input-accept")
-                .accessibility_label(copy::text(
-                    "Use suggested prompt",
-                    "填入建议提示词",
-                    "填入建議提示詞",
-                ))
-                .on_press(move || {
-                    if let Some(current) = accept_prediction.get_untracked() {
-                        on_accept(current.text);
-                    }
-                })
-                .flex_1()
-                .min_w(px(0.0))
-                .py(px(theme::SPACING_XS))
-                .flex_row()
-                .items_center()
-                .active(|style| style.opacity(0.6))
-                .child(
-                    text(move || {
-                        prediction.with(|current| {
-                            current
-                                .as_ref()
-                                .map(|item| item.text.clone())
-                                .unwrap_or_default()
-                        })
-                    })
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .text_size(px(theme::font_caption()))
-                    .text_color(theme::text_secondary),
-                ),
-        )
-        .child(
-            button()
-                .test_id("composer-predicted-input-dismiss")
-                .accessibility_label(copy::text("Dismiss suggestion", "忽略建议", "忽略建議"))
-                .on_press(move || {
-                    if let Some(current) = dismiss_prediction.get_untracked() {
-                        on_dismiss(current.item_id);
-                    }
-                })
-                .size(px(theme::ROUND_CONTROL - 6.0))
-                .flex_shrink_0()
-                .rounded_full()
-                .items_center()
-                .justify_center()
-                .active(|style| style.opacity(0.6))
-                .child(svg(icon!("x")).size(px(14.0)).text_color(theme::text_muted)),
-        )
+        .child(when(move || !is_expanded.get(), {
+            let on_accept = on_accept.clone();
+            let on_dismiss = on_dismiss.clone();
+            move || {
+                let on_accept = on_accept.clone();
+                let on_dismiss = on_dismiss.clone();
+                view()
+                    .w_full()
+                    .min_h(px(theme::ROUND_CONTROL))
+                    .pl(px(surface::ROW_INSET))
+                    .pr(px(theme::SPACING_XS))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(theme::SPACING_XS))
+                    .child(when(move || !is_long.get(), {
+                        let on_accept = on_accept.clone();
+                        move || {
+                            let on_accept = on_accept.clone();
+                            button()
+                                .test_id("composer-predicted-input-accept")
+                                .accessibility_label(copy::text(
+                                    "Use suggested prompt",
+                                    "填入建议提示词",
+                                    "填入建議提示詞",
+                                ))
+                                .on_press(move || {
+                                    if let Some(current) = prediction.get_untracked() {
+                                        on_accept(current.text);
+                                    }
+                                })
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .py(px(theme::SPACING_XS))
+                                .flex_row()
+                                .items_center()
+                                .active(|style| style.opacity(0.6))
+                                .child(
+                                    text(move || {
+                                        prediction.with(|current| {
+                                            current
+                                                .as_ref()
+                                                .map(|item| item.text.clone())
+                                                .unwrap_or_default()
+                                        })
+                                    })
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(theme::font_caption()))
+                                    .text_color(theme::text_secondary),
+                                )
+                        }
+                    }))
+                    .child(when(
+                        move || is_long.get(),
+                        move || {
+                            button()
+                                .test_id("composer-predicted-input-toggle")
+                                .accessibility_label(copy::text(
+                                    "Expand suggested prompt",
+                                    "展开查看建议提示词",
+                                    "展開檢視建議提示詞",
+                                ))
+                                .on_press(move || {
+                                    if let Some(current) = prediction.get_untracked() {
+                                        expanded_item.set(Some(current.item_id));
+                                    }
+                                })
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .py(px(theme::SPACING_XS))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(theme::SPACING_XS))
+                                .active(|style| style.opacity(0.6))
+                                .child(
+                                    text(move || {
+                                        prediction.with(|current| {
+                                            current
+                                                .as_ref()
+                                                .map(|item| item.text.clone())
+                                                .unwrap_or_default()
+                                        })
+                                    })
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(theme::font_caption()))
+                                    .text_color(theme::text_secondary),
+                                )
+                                .child(
+                                    svg(icon!("chevron-down"))
+                                        .size(px(13.0))
+                                        .flex_shrink_0()
+                                        .text_color(theme::text_muted),
+                                )
+                        },
+                    ))
+                    .child(
+                        button()
+                            .test_id("composer-predicted-input-dismiss")
+                            .accessibility_label(copy::text(
+                                "Dismiss suggestion",
+                                "忽略建议",
+                                "忽略建議",
+                            ))
+                            .on_press(move || {
+                                expanded_item.set(None);
+                                if let Some(current) = prediction.get_untracked() {
+                                    on_dismiss(current.item_id);
+                                }
+                            })
+                            .size(px(theme::ROUND_CONTROL - 6.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .items_center()
+                            .justify_center()
+                            .active(|style| style.opacity(0.6))
+                            .child(svg(icon!("x")).size(px(14.0)).text_color(theme::text_muted)),
+                    )
+            }
+        }))
+        .child(when(move || is_expanded.get(), {
+            let on_accept = on_accept.clone();
+            let on_dismiss = on_dismiss.clone();
+            move || {
+                let on_accept = on_accept.clone();
+                let on_dismiss = on_dismiss.clone();
+                view()
+                    .w_full()
+                    .flex_col()
+                    .px(px(surface::ROW_INSET))
+                    .pt(px(theme::SPACING_SM))
+                    .pb(px(theme::SPACING_XS))
+                    .gap(px(theme::SPACING_XS))
+                    .child(
+                        scroll().w_full().max_h(px(160.0)).child(
+                            text(move || {
+                                prediction.with(|current| {
+                                    current
+                                        .as_ref()
+                                        .map(|item| item.text.clone())
+                                        .unwrap_or_default()
+                                })
+                            })
+                            .w_full()
+                            .text_size(px(theme::font_caption()))
+                            .text_color(theme::foreground),
+                        ),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(theme::SPACING_XS))
+                            .child(
+                                button()
+                                    .test_id("composer-predicted-input-toggle")
+                                    .accessibility_label(copy::text(
+                                        "Collapse suggested prompt",
+                                        "收起建议提示词",
+                                        "收合建議提示詞",
+                                    ))
+                                    .on_press(move || expanded_item.set(None))
+                                    .size(px(theme::ROUND_CONTROL - 8.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .active(|style| style.opacity(0.6))
+                                    .child(
+                                        svg(icon!("chevron-up"))
+                                            .size(px(14.0))
+                                            .text_color(theme::text_muted),
+                                    ),
+                            )
+                            .child(view().flex_1())
+                            .child(
+                                button()
+                                    .test_id("composer-predicted-input-dismiss")
+                                    .accessibility_label(copy::text(
+                                        "Dismiss suggestion",
+                                        "忽略建议",
+                                        "忽略建議",
+                                    ))
+                                    .on_press(move || {
+                                        expanded_item.set(None);
+                                        if let Some(current) = prediction.get_untracked() {
+                                            on_dismiss(current.item_id);
+                                        }
+                                    })
+                                    .size(px(theme::ROUND_CONTROL - 6.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .active(|style| style.opacity(0.6))
+                                    .child(
+                                        svg(icon!("x"))
+                                            .size(px(14.0))
+                                            .text_color(theme::text_muted),
+                                    ),
+                            )
+                            .child(
+                                button()
+                                    .test_id("composer-predicted-input-accept")
+                                    .accessibility_label(copy::text(
+                                        "Use suggested prompt",
+                                        "填入建议提示词",
+                                        "填入建議提示詞",
+                                    ))
+                                    .on_press(move || {
+                                        expanded_item.set(None);
+                                        if let Some(current) = prediction.get_untracked() {
+                                            on_accept(current.text);
+                                        }
+                                    })
+                                    .size(px(theme::ROUND_CONTROL - 8.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(theme::action_primary)
+                                    .items_center()
+                                    .justify_center()
+                                    .active(|style| style.opacity(0.75))
+                                    .child(
+                                        svg(icon!("check"))
+                                            .size(px(15.0))
+                                            .text_color(theme::action_primary_label),
+                                    ),
+                            ),
+                    )
+            }
+        }))
 }
 
 /// What can be added to the message being written: something attached to it,
@@ -10842,5 +11070,38 @@ mod tests {
         assert_eq!(classify_voice_gesture(131.9), VoiceGestureZone::Send);
         assert_eq!(classify_voice_gesture(132.0), VoiceGestureZone::Cancel);
         assert_eq!(classify_voice_gesture(240.0), VoiceGestureZone::Cancel);
+    }
+
+    #[test]
+    fn predicted_input_is_long_detects_truncating_and_multiline_prompts() {
+        use super::predicted_input_is_long;
+
+        let available = 286.0;
+        let font_size = 14.0;
+        assert!(!predicted_input_is_long(
+            "Run cargo test -p vibex-mobile-ui",
+            available,
+            font_size
+        ));
+        assert!(!predicted_input_is_long(
+            "帮我跑一下测试",
+            available,
+            font_size
+        ));
+        assert!(predicted_input_is_long(
+            "First line\nSecond line",
+            available,
+            font_size
+        ));
+        assert!(predicted_input_is_long(
+            "Please inspect the mobile new-session screen spacing in dark mode and fix any overflow",
+            available,
+            font_size
+        ));
+        assert!(predicted_input_is_long(
+            "帮我检查一下移动端新建会话页的边距问题，顺便看看深色模式下有没有对齐异常",
+            available,
+            font_size
+        ));
     }
 }
