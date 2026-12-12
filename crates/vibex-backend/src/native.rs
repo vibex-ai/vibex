@@ -571,6 +571,14 @@ impl AgentBackend for NativeBackend {
         })
     }
 
+    fn get_composer_draft(&self, session_id: VibexSessionId) -> BackendFuture<'_, Option<String>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime.session_composer_draft(session_id.as_str()))
+        })
+    }
+
     fn fork_session(
         &self,
         request: MutationRequest<ForkAgentSessionRequest>,

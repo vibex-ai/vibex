@@ -25371,6 +25371,7 @@ impl VibexWorkbench {
             .manager()
             .set_intelligent_ui_mode(self.ui_state.session.intelligent_ui_mode);
         self.sync_timeline_display_settings_to_runtime();
+        self.sync_all_composer_drafts_to_runtime();
         self.start_sidebar_organization_bridge(&runtime, cx);
         self.start_session_group_presentation_bridge(&runtime, cx);
         let facade = Arc::new(NativeBackend::new(runtime.clone())).facade();
@@ -37124,6 +37125,9 @@ impl VibexWorkbench {
             schedule: self.composer_message_schedule(),
         };
         self.composer_drafts.save(session_id.as_str(), draft);
+        if self.composer_queue_edit_in_composer.is_none() {
+            self.sync_composer_draft_to_runtime(session_id.as_str());
+        }
     }
 
     /// Fills a freshly built textarea with the session's stored draft.
@@ -45579,6 +45583,7 @@ impl VibexWorkbench {
         // The message consumed the draft; the store must not hand it back when
         // the session is shown again.
         self.composer_drafts.consume(message.session_id.as_str());
+        self.sync_composer_draft_to_runtime(message.session_id.as_str());
         // The sent message becomes the newest history entry; a walk that was
         // still pointing at the previous timeline is stale from here on.
         self.reset_composer_history();
@@ -45660,6 +45665,7 @@ impl VibexWorkbench {
         self.clear_suggestions();
         self.composer_queue_edit_in_composer = None;
         self.composer_drafts.consume(session_id.as_str());
+        self.sync_composer_draft_to_runtime(session_id.as_str());
         self.reset_composer_history();
         self.mark_composer_queue_for_recheck(&session_id);
         self.composer_queue_changed();
@@ -45744,6 +45750,7 @@ impl VibexWorkbench {
         // The message consumed the draft; the store must not hand it back when
         // the session is shown again.
         self.composer_drafts.consume(message.session_id.as_str());
+        self.sync_composer_draft_to_runtime(message.session_id.as_str());
         // The sent message becomes the newest history entry; a walk that was
         // still pointing at the previous timeline is stale from here on.
         self.reset_composer_history();
@@ -45904,6 +45911,7 @@ impl VibexWorkbench {
                                 this.composer_attachments.clear();
                                 this.composer_command_entry = None;
                                 this.composer_drafts.consume(session_id.as_str());
+                                this.sync_composer_draft_to_runtime(session_id.as_str());
                                 this.clear_suggestions();
                             }
                             this.agent_error = None;
@@ -48089,6 +48097,7 @@ impl VibexWorkbench {
                     schedule: None,
                 },
             );
+            self.sync_composer_draft_to_runtime(session_id.as_str());
             cx.notify();
             return;
         }
@@ -53175,6 +53184,7 @@ impl VibexWorkbench {
         self.set_session_turn_pending(session_id, false);
         self.forget_session_view(session_id.as_str());
         self.composer_drafts.forget(session_id.as_str());
+        self.sync_composer_draft_to_runtime(session_id.as_str());
         self.reconcile_sidebar_state();
 
         if active && !self.new_session_open {
@@ -57819,6 +57829,9 @@ impl VibexWorkbench {
             .retain(|session_id, _| !session_ids.contains(session_id));
         self.composer_drafts
             .retain(|session_id| !session_ids.contains(session_id));
+        if let Some(runtime) = self.local_authority() {
+            runtime.retain_session_composer_drafts(|session_id| !session_ids.contains(session_id));
+        }
         // A half-filled elicitation belongs to the session that asked for it, so
         // the teardown takes the form with the row.
         self.forget_elicitation_forms(&session_ids);
@@ -63033,6 +63046,34 @@ impl VibexWorkbench {
             enhanced_file_operation_display: self.ui_state.session.enhanced_file_operation_display,
             auto_collapse_tool_calls: self.ui_state.session.auto_collapse_tool_calls,
         });
+    }
+
+    fn sync_composer_draft_to_runtime(&self, session_id: &str) {
+        let Some(runtime) = self.local_authority() else {
+            return;
+        };
+        let text = self.composer_drafts.get(session_id).and_then(|draft| {
+            let (text, _) = composer_submission_payload(draft.content.text(), &draft.attachments);
+            (!text.trim().is_empty()).then_some(text)
+        });
+        runtime.set_session_composer_draft(session_id, text);
+    }
+
+    fn sync_all_composer_drafts_to_runtime(&self) {
+        let Some(runtime) = self.local_authority() else {
+            return;
+        };
+        let drafts = self
+            .composer_drafts
+            .drafts
+            .iter()
+            .filter_map(|(session_id, draft)| {
+                let (text, _) =
+                    composer_submission_payload(draft.content.text(), &draft.attachments);
+                (!text.trim().is_empty()).then_some((session_id.clone(), text))
+            })
+            .collect();
+        runtime.replace_session_composer_drafts(drafts);
     }
 
     fn set_close_behavior(&mut self, behavior: CloseBehavior, cx: &mut Context<Self>) {

@@ -6365,17 +6365,31 @@ fn composer_predicted_input(
                     .gap(px(theme::SPACING_XS))
                     .child(
                         scroll().w_full().max_h(px(160.0)).child(
-                            text(move || {
-                                prediction.with(|current| {
-                                    current
-                                        .as_ref()
-                                        .map(|item| item.text.clone())
-                                        .unwrap_or_default()
-                                })
-                            })
-                            .w_full()
-                            .text_size(px(theme::font_caption()))
-                            .text_color(theme::foreground),
+                            button()
+                                .test_id("composer-predicted-input-expanded-body")
+                                .accessibility_label(copy::text(
+                                    "Collapse suggested prompt",
+                                    "收起建议提示词",
+                                    "收合建議提示詞",
+                                ))
+                                .on_press(move || expanded_item.set(None))
+                                .w_full()
+                                .items_start()
+                                .justify_start()
+                                .active(|style| style.opacity(0.75))
+                                .child(
+                                    text(move || {
+                                        prediction.with(|current| {
+                                            current
+                                                .as_ref()
+                                                .map(|item| item.text.clone())
+                                                .unwrap_or_default()
+                                        })
+                                    })
+                                    .w_full()
+                                    .text_size(px(theme::font_caption()))
+                                    .text_color(theme::foreground),
+                                ),
                         ),
                     )
                     .child(
@@ -6393,19 +6407,27 @@ fn composer_predicted_input(
                                         "收合建議提示詞",
                                     ))
                                     .on_press(move || expanded_item.set(None))
-                                    .size(px(theme::ROUND_CONTROL - 8.0))
-                                    .flex_shrink_0()
-                                    .rounded_full()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .min_h(px(theme::ROUND_CONTROL - 6.0))
+                                    .flex_row()
                                     .items_center()
-                                    .justify_center()
+                                    .justify_start()
+                                    .rounded_full()
                                     .active(|style| style.opacity(0.6))
                                     .child(
-                                        svg(icon!("chevron-up"))
-                                            .size(px(14.0))
-                                            .text_color(theme::text_muted),
+                                        view()
+                                            .size(px(theme::ROUND_CONTROL - 8.0))
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                svg(icon!("chevron-up"))
+                                                    .size(px(14.0))
+                                                    .text_color(theme::text_muted),
+                                            ),
                                     ),
                             )
-                            .child(view().flex_1())
                             .child(
                                 button()
                                     .test_id("composer-predicted-input-dismiss")
@@ -6615,6 +6637,7 @@ fn composer(
     let on_schedule_queued = host.on_schedule_queued.clone();
     let editing_queued = signal(None::<QueuedMessageView>);
     let editing_queued_text = signal(String::new());
+    let editing_queued_in_composer = signal(None::<QueuedMessageView>);
     let scheduling_queued = signal(None::<QueuedMessageView>);
     let scheduling_custom_minutes = signal(String::new());
     effect(move || {
@@ -6623,6 +6646,11 @@ fn composer(
             && !current_ids.contains(&target.id)
         {
             editing_queued.set(None);
+        }
+        if let Some(target) = editing_queued_in_composer.get_untracked()
+            && !current_ids.contains(&target.id)
+        {
+            editing_queued_in_composer.set(None);
         }
         if let Some(target) = scheduling_queued.get_untracked()
             && !current_ids.contains(&target.id)
@@ -6672,12 +6700,23 @@ fn composer(
     let composer_busy_untracked = move || sending.get_untracked() && !running.get_untracked();
     let submit: Rc<dyn Fn()> = {
         let send = send.clone();
+        let on_edit_queued = on_edit_queued.clone();
         Rc::new(move || {
             if composer_busy_untracked() {
                 return;
             }
             let text = draft.get_untracked();
             let text = text.trim();
+            if let Some(target) = editing_queued_in_composer.get_untracked() {
+                if text.is_empty() && target.attachment_count == 0 {
+                    return;
+                }
+                dismiss_keyboard();
+                on_edit_queued(target.id, text.to_owned());
+                editing_queued_in_composer.set(None);
+                draft.set(String::new());
+                return;
+            }
             // A picture or a file on its own is a prompt, the same way it is
             // on the GPUI client; the send action is enabled for it.
             if text.is_empty() && attachments.with(|items| items.is_empty()) {
@@ -6700,9 +6739,21 @@ fn composer(
         active.get();
         plan_open.set(false);
         add_open.set(false);
+        editing_queued_in_composer.set(None);
+    });
+    effect(move || {
+        if editing.get() {
+            editing_queued_in_composer.set(None);
+        }
     });
     let has_content = computed(move || {
-        !draft.with(|draft| draft.trim().is_empty()) || !attachments.with(Vec::is_empty)
+        !draft.with(|draft| draft.trim().is_empty())
+            || !attachments.with(Vec::is_empty)
+            || editing_queued_in_composer.with(|target| {
+                target
+                    .as_ref()
+                    .is_some_and(|item| item.attachment_count > 0)
+            })
     });
     let can_send = move || !composer_busy() && active.with(Option::is_some) && has_content.get();
     let voice_for_overlay = voice.clone();
@@ -6754,6 +6805,23 @@ fn composer(
                 )
             }
         }))
+        .child(when(
+            move || !editing.get() && editing_queued_in_composer.with(Option::is_some),
+            move || {
+                composer_notice(
+                    copy::text(
+                        "Editing queued message",
+                        "正在编辑队列消息",
+                        "正在編輯佇列訊息",
+                    ),
+                    copy::text("Cancel", "取消", "取消"),
+                    move || {
+                        editing_queued_in_composer.set(None);
+                        draft.set(String::new());
+                    },
+                )
+            },
+        ))
         .child(when(move || scheduled.get(), {
             let on_cancel_schedule = on_cancel_schedule.clone();
             move || {
@@ -6767,8 +6835,27 @@ fn composer(
         }))
         .child(when(move || !queued.with(|queued| queued.is_empty()), {
             let on_open_edit: Rc<dyn Fn(QueuedMessageView)> = Rc::new(move |message| {
-                editing_queued_text.set(message.text.clone());
-                editing_queued.set(Some(message));
+                if editing_queued_in_composer.with_untracked(|current| {
+                    current.as_ref().is_some_and(|item| item.id == message.id)
+                }) {
+                    if draft.with_untracked(|text| text.trim().is_empty()) {
+                        draft.set(message.text.clone());
+                    }
+                    composer_input.focus();
+                    return;
+                }
+                let composer_empty = draft.with_untracked(|text| text.trim().is_empty())
+                    && attachments.with_untracked(Vec::is_empty)
+                    && !editing.get_untracked()
+                    && editing_queued_in_composer.with_untracked(Option::is_none);
+                if composer_empty {
+                    draft.set(message.text.clone());
+                    editing_queued_in_composer.set(Some(message));
+                    composer_input.focus();
+                } else {
+                    editing_queued_text.set(message.text.clone());
+                    editing_queued.set(Some(message));
+                }
             });
             let on_open_schedule: Rc<dyn Fn(QueuedMessageView)> = Rc::new(move |message| {
                 scheduling_custom_minutes.set(String::new());
@@ -6806,6 +6893,7 @@ fn composer(
                 !running.get()
                     && !sending.get()
                     && !editing.get()
+                    && editing_queued_in_composer.with(Option::is_none)
                     && !needs_continue.get()
                     && draft.with(String::is_empty)
                     && attachments.with(Vec::is_empty)
@@ -7016,7 +7104,10 @@ fn composer(
                             },
                         ))
                         .child(dynamic(move || {
-                            if running.get() && !has_content.get() {
+                            if running.get()
+                                && !has_content.get()
+                                && editing_queued_in_composer.with(Option::is_none)
+                            {
                                 let stop = on_interrupt.clone();
                                 compose::send_button(
                                     icon!("stop"),
@@ -7030,6 +7121,12 @@ fn composer(
                                     icon!("send"),
                                     if editing.get() {
                                         copy::text("Replace message", "替换消息", "取代訊息")
+                                    } else if editing_queued_in_composer.with(Option::is_some) {
+                                        copy::text(
+                                            "Save queued message",
+                                            "保存队列消息",
+                                            "儲存佇列訊息",
+                                        )
                                     } else if running.get() {
                                         copy::text(
                                             "Queue for the turn",
@@ -7059,7 +7156,9 @@ fn composer(
             host.on_attach_image,
             host.on_attach_camera,
             host.on_attach_file,
-            move || can_send() && !editing.get(),
+            move || {
+                can_send() && !editing.get() && editing_queued_in_composer.with(Option::is_none)
+            },
             on_open_schedule,
         ))
         .child(delay_sheet(

@@ -7284,6 +7284,9 @@ fn gateway_features(state: &GatewayState) -> Vec<String> {
     if state.dispatcher.supports_timeline_display_settings() {
         features.push("agent_timeline_display_settings".to_string());
     }
+    if state.dispatcher.supports_composer_drafts() {
+        features.push("agent_composer_draft".to_string());
+    }
     if state
         .dispatcher
         .info()

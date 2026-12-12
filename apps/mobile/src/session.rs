@@ -790,6 +790,11 @@ pub struct SessionService {
     attachment_drafts: Rc<RefCell<BTreeMap<String, Vec<AttachmentItem>>>>,
     /// The serialized drafts last written, so an unchanged map is not rewritten.
     drafts_snapshot: Rc<RefCell<String>>,
+    /// The last desktop composer draft adopted per session so unmodified synced
+    /// drafts can refresh without clobbering local mobile edits.
+    synced_desktop_drafts: Rc<RefCell<BTreeMap<String, String>>>,
+    /// Bumped on session switches so stale desktop draft reads are ignored.
+    composer_draft_generation: Rc<Cell<u64>>,
     /// The state the runtime last reported for each session, for turn folds.
     session_states: Rc<RefCell<BTreeMap<String, AgentSessionState>>>,
     /// The turns whose working rows the reader opened.
@@ -1156,6 +1161,8 @@ impl SessionService {
             drafts: Rc::new(RefCell::new(load_drafts())),
             attachment_drafts: Rc::new(RefCell::new(BTreeMap::new())),
             drafts_snapshot: Rc::new(RefCell::new(String::new())),
+            synced_desktop_drafts: Rc::new(RefCell::new(BTreeMap::new())),
+            composer_draft_generation: Rc::new(Cell::new(0)),
             session_states: Rc::new(RefCell::new(BTreeMap::new())),
             turn_disclosures: Rc::new(RefCell::new(BTreeMap::new())),
             expanded_rows: Rc::new(RefCell::new(std::collections::BTreeSet::new())),
@@ -3165,6 +3172,9 @@ impl SessionService {
                     .borrow_mut()
                     .retain(|id, _| !ids.contains(id));
                 self.drafts.borrow_mut().retain(|id, _| !ids.contains(id));
+                self.synced_desktop_drafts
+                    .borrow_mut()
+                    .retain(|id, _| !ids.contains(id));
                 self.attachment_drafts
                     .borrow_mut()
                     .retain(|id, _| !ids.contains(id));
@@ -3402,6 +3412,7 @@ impl SessionService {
         // RPCs on the single Relay WebSocket stream.
         self.reload(&session_id);
         self.refresh_runtime(&session_id);
+        self.refresh_composer_draft(&session_id);
         if !restored && self.token_usage.get_untracked().is_none() {
             self.refresh_token_usage(&session_id);
         }
@@ -3690,6 +3701,48 @@ impl SessionService {
         {
             self.refresh_runtime(&session_id);
         }
+    }
+
+    /// Pulls the desktop shell's unsent composer draft for `session_id` and
+    /// applies it when mobile does not hold a conflicting local draft.
+    fn refresh_composer_draft(&self, session_id: &VibexSessionId) {
+        let generation = self.composer_draft_generation.get().wrapping_add(1);
+        self.composer_draft_generation.set(generation);
+        let session_id = session_id.clone();
+        let service = self.clone();
+        let backend = self.backend.clone();
+        detach(async move {
+            let request_id = session_id.clone();
+            let fetched = crate::runtime::handle()
+                .spawn(async move { backend.get_composer_draft(request_id).await })
+                .await;
+            let Ok(Ok(remote_draft)) = fetched else {
+                return;
+            };
+            if !service.alive.get()
+                || service.composer_draft_generation.get() != generation
+                || service.active.get_untracked().as_deref() != Some(session_id.as_str())
+                || service.editing.get_untracked()
+            {
+                return;
+            }
+            let current = service.draft.get_untracked();
+            let next = {
+                let mut drafts = service.drafts.borrow_mut();
+                let mut synced = service.synced_desktop_drafts.borrow_mut();
+                reconcile_synced_desktop_draft(
+                    &current,
+                    session_id.as_str(),
+                    remote_draft.as_deref(),
+                    &mut drafts,
+                    &mut synced,
+                )
+            };
+            if let Some(next_draft) = next {
+                service.draft.set(next_draft);
+                service.persist_drafts();
+            }
+        });
     }
 
     /// Reads the open session's selection and/or the runtime's catalogue only
@@ -9946,6 +9999,7 @@ impl SessionService {
         self.session_records
             .update(|sessions| sessions.retain(|session| session.id.as_str() != id));
         self.drafts.borrow_mut().remove(id);
+        self.synced_desktop_drafts.borrow_mut().remove(id);
         self.attachment_drafts.borrow_mut().remove(id);
         self.persist_drafts();
         self.pinned
@@ -10357,6 +10411,9 @@ impl SessionService {
         self.reset_palettes();
         self.armed_command.borrow_mut().take();
         self.armed_mentions.borrow_mut().clear();
+        if let Some(active) = self.active.get_untracked() {
+            self.synced_desktop_drafts.borrow_mut().remove(&active);
+        }
         self.stash_draft();
         self.persist_drafts();
         (raw_draft, raw_attachments)
@@ -16001,6 +16058,49 @@ fn load_drafts() -> BTreeMap<String, String> {
     Storage::get_item(DRAFTS_KEY)
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
+}
+
+/// Reconciles the desktop's unsent composer draft into the mobile composer for
+/// `session_id` without clobbering a draft the user edited locally on mobile.
+fn reconcile_synced_desktop_draft(
+    current_mobile_draft: &str,
+    session_id: &str,
+    remote_desktop_draft: Option<&str>,
+    drafts: &mut BTreeMap<String, String>,
+    synced_desktop_drafts: &mut BTreeMap<String, String>,
+) -> Option<String> {
+    let remote = remote_desktop_draft.filter(|text| !text.trim().is_empty());
+    let local_unmodified = current_mobile_draft.trim().is_empty()
+        || synced_desktop_drafts
+            .get(session_id)
+            .is_some_and(|synced| current_mobile_draft == synced);
+    if !local_unmodified {
+        synced_desktop_drafts.remove(session_id);
+        return None;
+    }
+    match remote {
+        Some(text) => {
+            synced_desktop_drafts.insert(session_id.to_owned(), text.to_owned());
+            drafts.insert(session_id.to_owned(), text.to_owned());
+            if current_mobile_draft == text {
+                None
+            } else {
+                Some(text.to_owned())
+            }
+        }
+        None => {
+            if synced_desktop_drafts.remove(session_id).is_some() {
+                drafts.remove(session_id);
+                if current_mobile_draft.is_empty() {
+                    None
+                } else {
+                    Some(String::new())
+                }
+            } else {
+                None
+            }
+        }
+    }
 }
 
 fn plan_view(items: &[vibex_core::TimelineItem]) -> Option<PlanView> {
@@ -24469,5 +24569,92 @@ mod background_send_reconciliation_tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn reconcile_synced_desktop_draft_adopts_updates_clears_and_preserves_local_edits() {
+        use crate::session::reconcile_synced_desktop_draft;
+        use std::collections::BTreeMap;
+
+        let mut drafts = BTreeMap::new();
+        let mut synced = BTreeMap::new();
+
+        // Empty mobile composer adopts the unsent desktop draft.
+        assert_eq!(
+            reconcile_synced_desktop_draft(
+                "",
+                "s1",
+                Some("Draft from desktop"),
+                &mut drafts,
+                &mut synced,
+            ),
+            Some("Draft from desktop".to_owned())
+        );
+        assert_eq!(
+            drafts.get("s1").map(String::as_str),
+            Some("Draft from desktop")
+        );
+
+        // Unmodified synced draft tracks subsequent desktop edits.
+        assert_eq!(
+            reconcile_synced_desktop_draft(
+                "Draft from desktop",
+                "s1",
+                Some("Updated on desktop"),
+                &mut drafts,
+                &mut synced,
+            ),
+            Some("Updated on desktop".to_owned())
+        );
+
+        // Once the user edits locally on mobile, remote desktop changes do not clobber it.
+        assert_eq!(
+            reconcile_synced_desktop_draft(
+                "Updated on desktop + mobile",
+                "s1",
+                Some("Another desktop edit"),
+                &mut drafts,
+                &mut synced,
+            ),
+            None
+        );
+        assert!(!synced.contains_key("s1"));
+
+        // A session with an existing local-only mobile draft is never overwritten.
+        drafts.insert("s2".to_owned(), "Local mobile draft".to_owned());
+        assert_eq!(
+            reconcile_synced_desktop_draft(
+                "Local mobile draft",
+                "s2",
+                Some("Desktop draft"),
+                &mut drafts,
+                &mut synced,
+            ),
+            None
+        );
+
+        // Clearing the draft on desktop clears an unmodified synced mobile draft.
+        assert_eq!(
+            reconcile_synced_desktop_draft(
+                "",
+                "s3",
+                Some("Temp desktop draft"),
+                &mut drafts,
+                &mut synced,
+            ),
+            Some("Temp desktop draft".to_owned())
+        );
+        assert_eq!(
+            reconcile_synced_desktop_draft(
+                "Temp desktop draft",
+                "s3",
+                None,
+                &mut drafts,
+                &mut synced,
+            ),
+            Some(String::new())
+        );
+        assert!(!drafts.contains_key("s3"));
+        assert!(!synced.contains_key("s3"));
     }
 }

@@ -560,6 +560,7 @@ pub enum RemoteAgentOperationKind {
     FetchTimelineItem,
     FetchTurnIndex,
     GetTimelineDisplaySettings,
+    GetComposerDraft,
     ResolveOpaqueLocator,
     ListRuntimeOptions,
     ListAuthContexts,
@@ -722,6 +723,20 @@ pub struct RemoteAgentTimelineDisplaySettingsRequest {
 #[serde(rename_all = "camelCase")]
 pub struct RemoteAgentTimelineDisplaySettingsResponse {
     pub settings: AgentTimelineDisplaySettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentComposerDraftRequest {
+    pub auth: RemoteAuthProof,
+    pub session_id: VibexSessionId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentComposerDraftResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1683,6 +1698,7 @@ pub enum RemoteAgentRequest {
     FetchTimelineItem(RemoteAgentTimelineItemFetchRequest),
     FetchTurnIndex(RemoteAgentTurnIndexFetchRequest),
     GetTimelineDisplaySettings(RemoteAgentTimelineDisplaySettingsRequest),
+    GetComposerDraft(RemoteAgentComposerDraftRequest),
     ResolveOpaqueLocator(RemoteAgentDeepLinkResolveRequest),
     ListRuntimeOptions(RemoteAgentRuntimeOptionsRequest),
     ListAuthContexts(RemoteAgentAuthContextListRequest),
@@ -1768,6 +1784,7 @@ impl RemoteAgentRequest {
             Self::GetTimelineDisplaySettings(_) => {
                 RemoteAgentOperationKind::GetTimelineDisplaySettings
             }
+            Self::GetComposerDraft(_) => RemoteAgentOperationKind::GetComposerDraft,
             Self::ResolveOpaqueLocator(_) => RemoteAgentOperationKind::ResolveOpaqueLocator,
             Self::ListRuntimeOptions(_) => RemoteAgentOperationKind::ListRuntimeOptions,
             Self::ListAuthContexts(_) => RemoteAgentOperationKind::ListAuthContexts,
@@ -6441,8 +6458,13 @@ mod tests {
             },
         });
         let settings = RemoteAgentRequest::GetTimelineDisplaySettings(
-            RemoteAgentTimelineDisplaySettingsRequest { auth },
+            RemoteAgentTimelineDisplaySettingsRequest { auth: auth.clone() },
         );
+        let composer_draft =
+            RemoteAgentRequest::GetComposerDraft(RemoteAgentComposerDraftRequest {
+                auth,
+                session_id: VibexSessionId::new(),
+            });
 
         let fork_json = serde_json::to_value(&fork).unwrap();
         assert_eq!(fork.operation_kind(), RemoteAgentOperationKind::ForkSession);
@@ -6457,6 +6479,14 @@ mod tests {
         );
         assert_eq!(settings_json["type"], "get_timeline_display_settings");
         assert!(!format!("{settings:?}").contains("timeline-settings-token"));
+
+        let draft_json = serde_json::to_value(&composer_draft).unwrap();
+        assert_eq!(
+            composer_draft.operation_kind(),
+            RemoteAgentOperationKind::GetComposerDraft
+        );
+        assert_eq!(draft_json["type"], "get_composer_draft");
+        assert!(!format!("{composer_draft:?}").contains("timeline-settings-token"));
     }
 
     #[test]

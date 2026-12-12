@@ -11,6 +11,7 @@ mod bot;
 mod browser;
 mod catalog;
 pub mod composer;
+mod composer_drafts;
 mod computer;
 mod events;
 mod fixture;
@@ -110,6 +111,7 @@ pub use composer::{
     COMPOSER_AGENT_REFERENCE_KEY, COMPOSER_DELEGATE_NOW_KEY, COMPOSER_SELECTION_REFERENCE_KEY,
     COMPOSER_SESSION_REFERENCE_KEY, ComposerCommandSource, discover_composer_commands,
 };
+pub use composer_drafts::ComposerDraftsBridge;
 pub use events::{
     AuthoritativeRefetch, DesktopEvent, DesktopEventReceiver, DesktopEventReceiverClosed,
     DesktopEventStream, ProviderConfigChangePhase, ProviderConfigChangedEvent,
@@ -3237,6 +3239,7 @@ pub struct DesktopRuntime {
     session_group_presentation: Arc<SessionGroupPresentationBridge>,
     vibex_use: Arc<VibexUseService>,
     timeline_display_settings: Arc<TimelineDisplaySettingsBridge>,
+    composer_drafts: Arc<ComposerDraftsBridge>,
     mcp_app_bridge: Arc<McpAppBridgeService>,
     polling: DesktopPollingPolicy,
     events: broadcast::Sender<DesktopEvent>,
@@ -3539,6 +3542,7 @@ impl DesktopRuntime {
         let pairing_route_cell;
         let sidebar_organization = SidebarOrganizationBridge::new();
         let timeline_display_settings = TimelineDisplaySettingsBridge::new();
+        let composer_drafts = ComposerDraftsBridge::new();
         // The presentation bridge is separate from the sidebar organization
         // bridge: one answers "what does the tree look like", the other "may I
         // show this team split across panes, and what did the client actually
@@ -3645,7 +3649,8 @@ impl DesktopRuntime {
             .with_sidebar_organization_source(sidebar_organization.clone())
             .with_team_service(vibex_use.clone())
             .with_bot_service(Arc::new(bots.clone()))
-            .with_timeline_display_settings_source(timeline_display_settings.clone());
+            .with_timeline_display_settings_source(timeline_display_settings.clone())
+            .with_composer_draft_source(composer_drafts.clone());
         // The broker is started here, after the service it forwards to. A
         // session that is offered the tools is therefore always a session the
         // service can already answer for.
@@ -3848,6 +3853,7 @@ impl DesktopRuntime {
             session_group_presentation,
             vibex_use,
             timeline_display_settings,
+            composer_drafts,
             mcp_app_bridge,
             polling: DesktopPollingPolicy::default(),
             browser: browser.clone(),
@@ -5133,6 +5139,27 @@ impl DesktopRuntime {
 
     pub fn set_timeline_display_settings(&self, settings: AgentTimelineDisplaySettings) {
         self.timeline_display_settings.set(settings);
+    }
+
+    /// Returns the live mirror of unsent desktop composer drafts consumed by the RemoteGateway.
+    pub fn composer_drafts_bridge(&self) -> Arc<ComposerDraftsBridge> {
+        self.composer_drafts.clone()
+    }
+
+    pub fn session_composer_draft(&self, session_id: &str) -> Option<String> {
+        self.composer_drafts.get(session_id)
+    }
+
+    pub fn set_session_composer_draft(&self, session_id: impl Into<String>, text: Option<String>) {
+        self.composer_drafts.set(session_id, text);
+    }
+
+    pub fn replace_session_composer_drafts(&self, drafts: BTreeMap<String, String>) {
+        self.composer_drafts.replace_all(drafts);
+    }
+
+    pub fn retain_session_composer_drafts(&self, keep: impl FnMut(&str) -> bool) {
+        self.composer_drafts.retain(keep);
     }
 
     pub fn app_update(&self) -> AppUpdateService {

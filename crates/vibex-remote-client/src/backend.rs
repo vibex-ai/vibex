@@ -76,7 +76,8 @@ use vibex_core::{
     RemoteAgentAuthenticateContextRequest, RemoteAgentAuthenticateContextResponse,
     RemoteAgentAuthenticationOperationRequest, RemoteAgentAuthenticationOperationResponse,
     RemoteAgentCancelContextAuthenticationRequest, RemoteAgentCancelRuntimeSwitchRequest,
-    RemoteAgentCancelRuntimeSwitchResponse, RemoteAgentCreateSessionRequest,
+    RemoteAgentCancelRuntimeSwitchResponse, RemoteAgentComposerDraftRequest,
+    RemoteAgentComposerDraftResponse, RemoteAgentCreateSessionRequest,
     RemoteAgentCreateSessionResponse, RemoteAgentCreateTerminalSessionRequest,
     RemoteAgentCreateTerminalSessionResponse, RemoteAgentDeepLinkResolveRequest,
     RemoteAgentDeepLinkResolveResponse, RemoteAgentDismissUiSurfaceRequest,
@@ -1665,6 +1666,26 @@ impl AgentBackend for WebRemoteBackend {
                 )
                 .await?;
             Ok(decode::<RemoteAgentTimelineDisplaySettingsResponse>(value)?.settings)
+        })
+    }
+
+    fn get_composer_draft(&self, session_id: VibexSessionId) -> BackendFuture<'_, Option<String>> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteAgentRequest::GetComposerDraft(RemoteAgentComposerDraftRequest {
+                auth: this.auth(),
+                session_id,
+            });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<RemoteAgentComposerDraftResponse>(value)?.draft)
         })
     }
 
@@ -8972,6 +8993,7 @@ fn remote_capabilities_for_grant(
     let has_team = features.contains("agent_team");
     let has_agent_account_auth = features.contains("agent_account_auth");
     let has_timeline_display_settings = features.contains("agent_timeline_display_settings");
+    let has_composer_draft = features.contains("agent_composer_draft");
     let has_workbench = features.is_empty() || features.contains("workspace_file");
     let has_git = features.is_empty() || features.contains("git");
     let has_worktree_read = features.contains("git_worktree_read");
@@ -9062,6 +9084,10 @@ fn remote_capabilities_for_grant(
                 (
                     AgentGetTimelineDisplaySettings,
                     has_timeline_display_settings && permits(RemoteActionClass::ReadAgentSession),
+                ),
+                (
+                    AgentGetComposerDraft,
+                    has_composer_draft && permits(RemoteActionClass::ReadAgentSession),
                 ),
                 (
                     AgentSendMessage,
@@ -11190,6 +11216,32 @@ mod tests {
             !disconnected
                 .agent
                 .supports(BackendOperation::AgentGetTimelineDisplaySettings)
+        );
+    }
+
+    #[test]
+    fn composer_draft_is_advertised_only_when_negotiated() {
+        let without_feature = full_control_server_info(&["agent"]);
+        let snapshot = remote_capabilities(Some(&without_feature));
+        assert!(
+            !snapshot
+                .agent
+                .supports(BackendOperation::AgentGetComposerDraft)
+        );
+
+        let with_feature = full_control_server_info(&["agent", "agent_composer_draft"]);
+        let snapshot = remote_capabilities(Some(&with_feature));
+        assert!(
+            snapshot
+                .agent
+                .supports(BackendOperation::AgentGetComposerDraft)
+        );
+
+        let disconnected = remote_capabilities(None);
+        assert!(
+            !disconnected
+                .agent
+                .supports(BackendOperation::AgentGetComposerDraft)
         );
     }
 

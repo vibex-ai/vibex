@@ -330,6 +330,16 @@ pub trait AgentBackend: BackendBound {
         })
     }
 
+    /// Reads the unsent desktop composer draft currently held for `session_id`.
+    fn get_composer_draft(&self, _session_id: VibexSessionId) -> BackendFuture<'_, Option<String>> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "agent_composer_draft_unavailable",
+                "Agent composer drafts are unavailable on this backend",
+            ))
+        })
+    }
+
     fn fork_session(
         &self,
         _request: MutationRequest<ForkAgentSessionRequest>,

@@ -18,17 +18,17 @@ use vibex_core::{
     AgentSessionState, DeviceId, ErrorCategory, EventId, FetchTimelineRequest, McpAppBridgeRequest,
     McpAppBridgeResponse, OpenWorkspaceRequest, ProjectWorkspaceSummary, RemoteActionClass,
     RemoteAgentAttachRuntimeResponse, RemoteAgentCancelRuntimeSwitchResponse,
-    RemoteAgentCatchUpRequest, RemoteAgentCatchUpResponse, RemoteAgentContinueTurnResponse,
-    RemoteAgentCreateSessionResponse, RemoteAgentCreateTerminalSessionResponse,
-    RemoteAgentDeepLinkResolveResponse, RemoteAgentDetachRuntimeResponse,
-    RemoteAgentDismissUiSurfaceResponse, RemoteAgentDownloadSessionCloneArtifactChunkResponse,
-    RemoteAgentExecuteCommandResponse, RemoteAgentExportSessionCloneBundleResponse,
-    RemoteAgentForkSessionResponse, RemoteAgentImportSessionCloneBundleResponse,
-    RemoteAgentInterruptResponse, RemoteAgentMessageSubmissionResponse,
-    RemoteAgentProjectionCapabilityResponse, RemoteAgentProjectionPreviewResponse,
-    RemoteAgentProxyMcpAppBridgeResponse, RemoteAgentReadUiSurfaceHtmlResponse,
-    RemoteAgentReadUiSurfaceSnapshotResponse, RemoteAgentRenameSessionResponse,
-    RemoteAgentReplaceUserMessageResponse, RemoteAgentRequest,
+    RemoteAgentCatchUpRequest, RemoteAgentCatchUpResponse, RemoteAgentComposerDraftResponse,
+    RemoteAgentContinueTurnResponse, RemoteAgentCreateSessionResponse,
+    RemoteAgentCreateTerminalSessionResponse, RemoteAgentDeepLinkResolveResponse,
+    RemoteAgentDetachRuntimeResponse, RemoteAgentDismissUiSurfaceResponse,
+    RemoteAgentDownloadSessionCloneArtifactChunkResponse, RemoteAgentExecuteCommandResponse,
+    RemoteAgentExportSessionCloneBundleResponse, RemoteAgentForkSessionResponse,
+    RemoteAgentImportSessionCloneBundleResponse, RemoteAgentInterruptResponse,
+    RemoteAgentMessageSubmissionResponse, RemoteAgentProjectionCapabilityResponse,
+    RemoteAgentProjectionPreviewResponse, RemoteAgentProxyMcpAppBridgeResponse,
+    RemoteAgentReadUiSurfaceHtmlResponse, RemoteAgentReadUiSurfaceSnapshotResponse,
+    RemoteAgentRenameSessionResponse, RemoteAgentReplaceUserMessageResponse, RemoteAgentRequest,
     RemoteAgentResolveElicitationResponse, RemoteAgentResolvePermissionResponse,
     RemoteAgentRestartTerminalSessionResponse, RemoteAgentRuntimeEventsResponse,
     RemoteAgentRuntimeOptionsResponse, RemoteAgentRuntimeProbeCancelResponse,
@@ -75,8 +75,8 @@ use vibex_core::{
     RemoteWorkbenchRenameProjectResponse, RemoteWorkbenchRequest,
     RemoteWorkbenchTemporarySessionRootResponse, RequestId, ResolveElicitationRequest,
     ResolvePermissionRequest, RuntimeLeaseRole, SessionRuntimeOptionCatalog, TerminalSession,
-    TerminalStatus, TimelineLiveEvent, VibexError, VibexResult, WorkspaceAggregateStatus,
-    WorkspaceId, WorkspaceMode, unix_timestamp_ms,
+    TerminalStatus, TimelineLiveEvent, VibexError, VibexResult, VibexSessionId,
+    WorkspaceAggregateStatus, WorkspaceId, WorkspaceMode, unix_timestamp_ms,
 };
 use vibex_db::{
     DbConnection, GitSnapshotRepository, RecentFileRepository, RemoteAuditRepository,
@@ -147,6 +147,7 @@ struct RemoteRouterState {
     capabilities: RemoteCapabilitySummary,
     agent_manager: Option<Arc<AgentManager>>,
     timeline_display_settings: Option<Arc<dyn RemoteAgentTimelineDisplaySettingsSource>>,
+    composer_drafts: Option<Arc<dyn RemoteAgentComposerDraftSource>>,
     runtime_selection: Option<Arc<RuntimeSelectionService>>,
     runtime_lifecycle: Option<Arc<RuntimeLifecycleService>>,
     message_submission: Option<Arc<MessageSubmissionCoordinator>>,
@@ -196,6 +197,12 @@ pub trait RemoteAgentTimelineDisplaySettingsSource: Send + Sync {
     async fn timeline_display_settings(
         &self,
     ) -> VibexResult<vibex_core::AgentTimelineDisplaySettings>;
+}
+
+/// Live mirror of unsent Desktop composer drafts, keyed by session id.
+#[async_trait]
+pub trait RemoteAgentComposerDraftSource: Send + Sync {
+    async fn composer_draft(&self, session_id: &VibexSessionId) -> VibexResult<Option<String>>;
 }
 
 /// The Desktop shell owns the sidebar tree, so the service does not read it
@@ -1012,6 +1019,7 @@ impl RemoteRouterState {
             capabilities: RemoteCapabilitySummary::foundation(),
             agent_manager: None,
             timeline_display_settings: None,
+            composer_drafts: None,
             runtime_selection: None,
             runtime_lifecycle: None,
             message_submission: None,
@@ -1042,6 +1050,7 @@ impl RemoteRouterState {
             capabilities: RemoteCapabilitySummary::with_agent_sessions(),
             agent_manager: Some(agent_manager),
             timeline_display_settings: None,
+            composer_drafts: None,
             runtime_selection: None,
             runtime_lifecycle: None,
             message_submission: None,
@@ -1077,6 +1086,7 @@ impl RemoteRouterState {
             capabilities: RemoteCapabilitySummary::with_agent_workbench_and_provider(),
             agent_manager: Some(agent_manager),
             timeline_display_settings: None,
+            composer_drafts: None,
             runtime_selection: None,
             runtime_lifecycle: None,
             message_submission: None,
@@ -1114,6 +1124,7 @@ impl RemoteRouterState {
             capabilities: RemoteCapabilitySummary::with_agent_workbench_and_provider(),
             agent_manager: Some(agent_manager),
             timeline_display_settings: None,
+            composer_drafts: None,
             runtime_selection: Some(runtime_selection),
             runtime_lifecycle: None,
             message_submission: Some(message_submission),
@@ -1276,6 +1287,14 @@ impl RemoteDispatcher {
         self
     }
 
+    pub fn with_composer_draft_source(
+        mut self,
+        source: Arc<dyn RemoteAgentComposerDraftSource>,
+    ) -> Self {
+        self.state.composer_drafts = Some(source);
+        self
+    }
+
     pub fn with_team_service(mut self, service: Arc<dyn RemoteTeamService>) -> Self {
         self.state.team_service = Some(service);
         self
@@ -1296,6 +1315,10 @@ impl RemoteDispatcher {
 
     pub fn supports_timeline_display_settings(&self) -> bool {
         self.state.timeline_display_settings.is_some()
+    }
+
+    pub fn supports_composer_drafts(&self) -> bool {
+        self.state.composer_drafts.is_some()
     }
 
     pub fn has_scheduled_task_source(&self) -> bool {
@@ -6056,6 +6079,20 @@ async fn dispatch_agent_request(
             serde_json::to_value(RemoteAgentTimelineDisplaySettingsResponse { settings })
                 .map_err(remote_payload_encode_error)
         }
+        RemoteAgentRequest::GetComposerDraft(request) => {
+            authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::ReadAgentSession,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let draft = remote_composer_drafts(state)?
+                .composer_draft(&request.session_id)
+                .await?;
+            serde_json::to_value(RemoteAgentComposerDraftResponse { draft })
+                .map_err(remote_payload_encode_error)
+        }
         RemoteAgentRequest::ResolveOpaqueLocator(request) => {
             authorize_agent_action(
                 &manager,
@@ -7411,6 +7448,17 @@ fn remote_timeline_display_settings(
         VibexError::capability(
             "remote_agent_timeline_display_settings_unavailable",
             "desktop timeline display settings are not available on this service",
+        )
+    })
+}
+
+fn remote_composer_drafts(
+    state: &RemoteRouterState,
+) -> VibexResult<&Arc<dyn RemoteAgentComposerDraftSource>> {
+    state.composer_drafts.as_ref().ok_or_else(|| {
+        VibexError::capability(
+            "remote_agent_composer_draft_unavailable",
+            "desktop composer drafts are not available on this service",
         )
     })
 }
@@ -11983,6 +12031,7 @@ mod tests {
                 capabilities,
                 agent_manager: Some(manager),
                 timeline_display_settings: None,
+                composer_drafts: None,
                 runtime_selection: None,
                 runtime_lifecycle: Some(lifecycle.clone()),
                 message_submission: None,

@@ -5315,7 +5315,18 @@ fn long_predicted_input_expands_and_accepts_via_checkmark_button() {
     app.wait_for("id:composer-predicted-input-accept").unwrap();
     assert!(app.screen().shows(LONG_PREDICTED_PROMPT));
 
-    // Collapse back hides the checkmark button again.
+    // Tapping the expanded suggestion body collapses it without moving to the corner toggle.
+    app.press("id:composer-predicted-input-expanded-body")
+        .unwrap();
+    app.wait_for_gone(
+        "id:composer-predicted-input-accept",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+
+    // Expand again and verify the expanded bottom bar also collapses it.
+    app.press("id:composer-predicted-input-toggle").unwrap();
+    app.wait_for("id:composer-predicted-input-accept").unwrap();
     app.press("id:composer-predicted-input-toggle").unwrap();
     app.wait_for_gone(
         "id:composer-predicted-input-accept",
@@ -5349,7 +5360,11 @@ fn QueuedEditScheduleShell() -> impl IntoElement {
         attachment_count: 0,
         scheduled_at_ms: None,
     }]);
+    let sent = signal(Vec::<String>::new());
     host.queued = queued;
+    host.on_send = Rc::new(move |text| {
+        sent.update(|items| items.push(text.to_owned()));
+    });
     host.on_edit_queued = Rc::new(move |id, text| {
         queued.update(|items| {
             if let Some(item) = items.iter_mut().find(|item| item.id == id) {
@@ -5380,14 +5395,35 @@ fn queued_message_supports_editing_and_scheduling() {
         Headless::start(EngineConfig::new(Root::of::<QueuedEditScheduleShell>())).unwrap();
     app.wait_for("Hold this").unwrap();
 
-    // Edit queued message text via the edit button and save.
+    // When the composer is empty, editing lifts the queued message into the composer
+    // and sending writes the updated text back into the queue in place.
+    app.press("id:queued-edit-1").unwrap();
+    app.wait_for("Editing queued message").unwrap();
+    assert!(!app.screen().shows("Edit queued message"));
+    assert_eq!(
+        app.screen().input_text("text:Hold this").unwrap(),
+        Some("Hold this")
+    );
+    app.type_text("text:Hold this", " updated").unwrap();
+    app.press("Save queued message").unwrap();
+    app.wait_for_gone("Editing queued message", std::time::Duration::from_secs(3))
+        .unwrap();
+    app.wait_for("Hold this updated").unwrap();
+
+    // When the composer already holds a draft, editing opens the dedicated sheet
+    // so the unsent draft is preserved untouched.
+    app.type_text(COMPOSER, "Keep my draft").unwrap();
     app.press("id:queued-edit-1").unwrap();
     app.wait_for("Edit queued message").unwrap();
-    app.type_text("id:queued-edit-input", " updated").unwrap();
+    app.type_text("id:queued-edit-input", " twice").unwrap();
     app.press("id:queued-edit-save").unwrap();
     app.wait_for_gone("Edit queued message", std::time::Duration::from_secs(3))
         .unwrap();
-    app.wait_for("Hold this updated").unwrap();
+    app.wait_for("Hold this updated twice").unwrap();
+    assert_eq!(
+        app.screen().input_text("text:Keep my draft").unwrap(),
+        Some("Keep my draft")
+    );
 
     // Schedule queued message using a quick preset.
     app.press("id:queued-schedule-1").unwrap();
@@ -5416,7 +5452,7 @@ fn queued_message_supports_editing_and_scheduling() {
         std::time::Duration::from_secs(3),
     )
     .unwrap();
-    assert!(app.screen().shows("Hold this updated"));
+    assert!(app.screen().shows("Hold this updated twice"));
 }
 
 #[component]
