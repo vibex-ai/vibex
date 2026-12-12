@@ -54,6 +54,33 @@ pub fn is_builtin_mcp_server_id(id: &str) -> bool {
     BUILTIN_MCP_SERVER_IDS.contains(&id)
 }
 
+/// Normalizes the `params.arguments` field of an MCP `tools/call` request.
+///
+/// MCP defines `arguments` as an optional JSON object, so omitted or `null`
+/// values default to `{}`. Some upstream ACP adapters (such as
+/// `antigravity-acp` v1.5.2, whose `call_mcp_tool` exposes `Arguments` as a
+/// string schema backed by raw JSON bytes) forward the object as a JSON
+/// string (`"{\"key\":\"value\"}"`). When `arguments` is an empty/whitespace
+/// string or a JSON string encoding an object, unpack it into that object.
+/// Non-object values and non-object JSON strings are returned unchanged so
+/// downstream validators still reject them.
+pub fn normalize_mcp_tool_arguments(arguments: Option<&serde_json::Value>) -> serde_json::Value {
+    match arguments {
+        None | Some(serde_json::Value::Null) => serde_json::json!({}),
+        Some(serde_json::Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return serde_json::json!({});
+            }
+            match serde_json::from_str::<serde_json::Value>(trimmed) {
+                Ok(parsed @ serde_json::Value::Object(_)) => parsed,
+                _ => serde_json::Value::String(raw.clone()),
+            }
+        }
+        Some(other) => other.clone(),
+    }
+}
+
 /// Mints the phone MCP bearer token for one Agent session.
 pub fn phone_mcp_session_token(global_secret: &str, session_id: &str) -> String {
     format!(
@@ -1174,5 +1201,58 @@ mod tests {
         };
         assert!(diff.identical);
         assert_eq!(diff.changed_ratio, 0.0);
+    }
+
+    #[test]
+    fn normalize_mcp_tool_arguments_unpacks_stringified_objects_and_preserves_invalid_types() {
+        assert_eq!(normalize_mcp_tool_arguments(None), serde_json::json!({}));
+        assert_eq!(
+            normalize_mcp_tool_arguments(Some(&serde_json::Value::Null)),
+            serde_json::json!({})
+        );
+        assert_eq!(
+            normalize_mcp_tool_arguments(Some(&serde_json::json!({ "maxItems": 5 }))),
+            serde_json::json!({ "maxItems": 5 })
+        );
+        assert_eq!(
+            normalize_mcp_tool_arguments(Some(&serde_json::json!(""))),
+            serde_json::json!({})
+        );
+        assert_eq!(
+            normalize_mcp_tool_arguments(Some(&serde_json::json!("   "))),
+            serde_json::json!({})
+        );
+        assert_eq!(
+            normalize_mcp_tool_arguments(Some(&serde_json::json!("{}"))),
+            serde_json::json!({})
+        );
+        assert_eq!(
+            normalize_mcp_tool_arguments(Some(&serde_json::json!(
+                r#"{"maxItems":5,"tab_id":"t1"}"#
+            ))),
+            serde_json::json!({ "maxItems": 5, "tab_id": "t1" })
+        );
+        // Non-object JSON strings and non-object values stay untouched so downstream
+        // validators still report validation errors instead of silently defaulting to `{}`.
+        assert_eq!(
+            normalize_mcp_tool_arguments(Some(&serde_json::json!("not-json"))),
+            serde_json::json!("not-json")
+        );
+        assert_eq!(
+            normalize_mcp_tool_arguments(Some(&serde_json::json!("[1, 2]"))),
+            serde_json::json!("[1, 2]")
+        );
+        assert_eq!(
+            normalize_mcp_tool_arguments(Some(&serde_json::json!("42"))),
+            serde_json::json!("42")
+        );
+        assert_eq!(
+            normalize_mcp_tool_arguments(Some(&serde_json::json!("null"))),
+            serde_json::json!("null")
+        );
+        assert_eq!(
+            normalize_mcp_tool_arguments(Some(&serde_json::json!([1, 2]))),
+            serde_json::json!([1, 2])
+        );
     }
 }
