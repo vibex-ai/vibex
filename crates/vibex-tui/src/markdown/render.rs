@@ -1862,7 +1862,7 @@ mod tests {
         let rendered = render("![diagram](https://example.test/a.png)", 60);
         let text = rendered.text();
         assert!(text.contains("diagram"), "{text}");
-        assert!(text.contains("Image") || text.contains("image"), "{text}");
+        assert!(text.contains('▣'), "{text}");
     }
 
     #[test]

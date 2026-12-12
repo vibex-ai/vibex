@@ -6886,7 +6886,8 @@ fn a_sent_image_is_drawn_where_it_sat() {
         wire_text, "before  after",
         "the label stays out of the wire text"
     );
-    let expected = format!("before {label} after");
+    let rendered_label = format!("▣ {}", label.trim_matches(&['[', ']'][..]));
+    let expected = format!("before {rendered_label} after");
 
     // The row projected from Enter, until the runtime echoes the message.
     let screen = text(&render(&mut app, 100, 30));

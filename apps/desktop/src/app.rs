@@ -136092,7 +136092,7 @@ mod tests {
             .expect("project renderer should remain inspectable");
 
         assert!(project.contains("workspace.agent_summary.running"));
-        assert!(project.contains("(project_running_session_count > 0).then("));
+        assert!(project.contains("(!renaming && project_running_session_count > 0).then("));
         assert!(project.contains("sidebar-project-running-"));
         assert!(project.contains("locale::text(\"running\", \"运行中\", \"執行中\")"));
         assert!(project.contains(".when_some(project_running_session_mark,"));
@@ -142414,7 +142414,11 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("\n    fn set_sidebar_organization_drop_target("))
             .map(|(body, _)| body)
             .expect("workspace toggle should remain inspectable");
-        assert!(workspace_toggle.contains("let was_collapsed = self"));
+        assert!(
+            workspace_toggle
+                .contains("let previous = self.ui_state.sidebar.collapsed_workspace_ids.clone();")
+        );
+        assert!(workspace_toggle.contains("let was_collapsed = previous.contains(&workspace_id);"));
         assert!(workspace_toggle.contains("if was_collapsed {"));
         assert!(workspace_toggle.contains("for (_, candidate) in &self.workspaces"));
         assert!(workspace_toggle.contains("candidate.project_id == project_id"));
@@ -144341,7 +144345,8 @@ mod tests {
             .find(".continue_turn(")
             .expect("the interrupted turn has to be continued");
         assert!(interrupt < continue_turn);
-        assert!(action.contains("AgentSessionState::Running => break"));
+        assert!(action.contains("session.state != AgentSessionState::Running =>"));
+        assert!(action.contains("break;"));
         assert!(action.contains("ContinueAgentTurnRequest"));
     }
 
@@ -146928,7 +146933,7 @@ mod tests {
         // oscillates at the wrap boundary.
         assert!(composer.contains("let composer_density_rows = composer_draft_wrapped_rows("));
         assert!(composer.contains("let composer_slim_width = composer_slim_input_width("));
-        assert!(composer.contains("            composer_density_rows,"));
+        assert!(composer.contains("composer_density_rows.max(predicted_placeholder_slim_rows),"));
         assert!(composer.contains("COMPOSER_SLIM_SURFACE_HEIGHT"));
         assert!(composer.contains("COMPOSER_SLIM_TEXT_AREA_MIN_HEIGHT"));
         assert!(composer.contains("let composer_surface_target = composer_surface_height("));
@@ -152251,9 +152256,11 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("\n    fn render_attachment_image_preview("))
             .map(|(body, _)| body)
             .expect("inline attachment overlay should remain inspectable");
-        assert!(attachment_overlay.contains(".bg(cx.theme().muted)"));
+        assert!(attachment_overlay.contains("inline_tokens::inline_token_opaque_chip_bg("));
+        assert!(attachment_overlay.contains(".bg(chip_bg)"));
         assert!(!attachment_overlay.contains(".bg(cx.theme().muted.opacity"));
-        assert!(attachment_overlay.contains(".left(bounds.origin.x)"));
+        assert!(attachment_overlay.contains(".left(bounds.origin.x - px(1.0))"));
+        assert!(attachment_overlay.contains(".w(px(token_width + 2.0))"));
         assert!(attachment_overlay.contains("f32::from(bounds.size.width).max(24.0)"));
         assert!(!attachment_overlay.contains("bounds.origin.x + px(2.0)"));
         assert!(!attachment_overlay.contains("f32::from(bounds.size.width) - 4.0"));
@@ -165736,7 +165743,7 @@ mod tests {
 
         let surface = source
             .split_once("    fn render_timeline_surface(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_timeline_viewport("))
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_agent_workbench_for("))
             .map(|(body, _)| body)
             .expect("timeline surface renderer should remain inspectable");
         assert!(
@@ -165745,7 +165752,7 @@ mod tests {
             "the timeline context container must anchor the absolute top fade veil"
         );
         let list_pos = surface
-            .find("gpui::list(self.timeline_list.clone()")
+            .find("gpui::list(")
             .expect("scrolling transcript list should remain inspectable");
         let veil_pos = surface
             .find("render_timeline_top_fade_veil(cx.theme().background)")
@@ -165759,8 +165766,8 @@ mod tests {
         );
 
         let group_panel = source
-            .split_once("    fn render_group_session_panel(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_new_session_panel("))
+            .split_once("    fn render_session_group_workspace(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn ensure_session_group_views("))
             .map(|(body, _)| body)
             .expect("group session panel should remain inspectable");
         assert!(

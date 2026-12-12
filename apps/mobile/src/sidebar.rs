@@ -2018,8 +2018,8 @@ mod tests {
         let mut view = SidebarOrganizationView {
             session_order: vec![
                 "session_c".to_string(),
-                "session_b".to_string(),
                 "session_a".to_string(),
+                "session_b".to_string(),
             ],
             ..SidebarOrganizationView::default()
         };
@@ -2051,15 +2051,17 @@ mod tests {
             query: "",
         });
 
+        // Unplaced sessions land above placed items, while placed sessions
+        // follow explicit placement order over the global session order.
         assert_eq!(
             rows.iter()
                 .filter(|row| row.kind == SidebarRowKind::Session)
                 .map(|row| row.id().to_string())
                 .collect::<Vec<_>>(),
             vec![
+                "session_c".to_string(),
                 "session_b".to_string(),
                 "session_a".to_string(),
-                "session_c".to_string(),
             ]
         );
     }
@@ -2280,8 +2282,8 @@ mod tests {
             vec![
                 (SidebarRowKind::Project, "vibex"),
                 (SidebarRowKind::Workspace, "main"),
-                (SidebarRowKind::Folder, "Auto archive"),
                 (SidebarRowKind::Session, "Hello"),
+                (SidebarRowKind::Folder, "Auto archive"),
             ]
         );
     }

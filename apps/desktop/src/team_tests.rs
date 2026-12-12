@@ -1703,11 +1703,9 @@ fn team_tree_collapse_and_keyboard_order_follow_grouped_and_compact_rows(cx: &mu
     }
 }
 
-/// The branch a session row owns answers to a double click on the row itself.
-///
-/// The pair is a toggle rather than a fold-only verb: the same gesture opens the
-/// branch again, and the single click inside the pair still selects the row, so
-/// the gesture never costs the navigation the first click performs.
+/// Double-clicking a root session row opens inline rename without folding its
+/// branch, while double-clicking a delegated child row toggles its own branch
+/// closed and open again.
 #[gpui::test]
 fn double_clicking_a_session_row_toggles_its_branch(cx: &mut TestAppContext) {
     let (workbench, cx, _) = fixture(cx, 4);
@@ -1750,18 +1748,18 @@ fn double_clicking_a_session_row_toggles_its_branch(cx: &mut TestAppContext) {
     double_click(cx, root_row.center());
     draw(cx);
     assert_eq!(
-        workbench.read_with(cx, |workbench, _| workbench.delegated_visible_order()),
-        [session(0).id.to_string()],
-        "a double click folds the branch under the row"
+        workbench.read_with(cx, |workbench, _| workbench.sidebar_rename_target.clone()),
+        Some(SidebarRenameTarget::Session(session(0).id)),
+        "double-clicking a root session row enters inline rename"
     );
-    double_click(cx, root_row.center());
-    draw(cx);
     assert_eq!(
         workbench.read_with(cx, |workbench, _| workbench.delegated_visible_order()),
         expected,
-        "the same gesture opens the branch again"
+        "entering inline rename on a root session row leaves its branch expanded"
     );
-    // A child row owns a branch of its own, so the gesture reads the same there.
+    workbench.update(cx, |workbench, cx| workbench.cancel_sidebar_rename(cx));
+    draw(cx);
+    // A delegated child row owns a branch of its own and toggles it on double click.
     let child_row = cx
         .debug_bounds("sidebar-delegated-row-session_team_1")
         .expect("the delegated row is rendered");
@@ -1771,6 +1769,13 @@ fn double_clicking_a_session_row_toggles_its_branch(cx: &mut TestAppContext) {
         workbench.read_with(cx, |workbench, _| workbench.delegated_visible_order()),
         [0, 1, 2].map(|index| session(index).id.to_string()),
         "a double click on a child row folds its own children"
+    );
+    double_click(cx, child_row.center());
+    draw(cx);
+    assert_eq!(
+        workbench.read_with(cx, |workbench, _| workbench.delegated_visible_order()),
+        expected,
+        "the same gesture opens the child branch again"
     );
 }
 

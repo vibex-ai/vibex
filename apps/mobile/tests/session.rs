@@ -2336,6 +2336,8 @@ fn a_photo_alone_can_be_sent() {
     let mut app = start();
     app.press("role:button[Add to message]").unwrap();
     app.press("role:button[Photo]").unwrap();
+    app.wait_for_gone("Photo", std::time::Duration::from_secs(3))
+        .unwrap();
     app.press("role:button[Send]").unwrap();
     app.wait_for("sent an attachment").unwrap();
 }
@@ -3351,8 +3353,10 @@ fn a_photo_can_be_attached_and_removed() {
     let mut app = start();
     app.press("role:button[Add to message]").unwrap();
     app.press("role:button[Photo]").unwrap();
+    app.wait_for_gone("Photo", std::time::Duration::from_secs(3))
+        .unwrap();
     app.wait_for("photo.jpg").unwrap();
-    app.press("photo.jpg").unwrap();
+    app.press("role:button[Remove]").unwrap();
     app.wait_until(
         "the chip leaves",
         std::time::Duration::from_secs(5),

@@ -1365,16 +1365,17 @@ mod tests {
         let view = arranged_view();
         let rows = rows_for(&view, "");
         // The project order is the reader's; the pinned session leads its
-        // project's band; the collapsed folder keeps its place and hides what
-        // it holds.
+        // project's band; unplaced sessions land below pinned items and above
+        // placed rows and folders; the collapsed folder keeps its place and
+        // hides what it holds.
         assert_eq!(
             labels(&rows),
             vec![
                 "vibex",
                 "kept",
+                "older",
                 "recent",
                 "archive",
-                "older",
                 "vibex-site",
                 "the site",
             ],
@@ -1383,13 +1384,13 @@ mod tests {
         assert_eq!(rows[0].kind, AgentSidebarRowKind::Project);
         assert!(rows[1].pinned, "the pinned session lost its pin");
         assert_eq!(rows[1].depth, 1);
-        assert_eq!(rows[3].kind, AgentSidebarRowKind::Folder);
-        assert!(rows[3].collapsed, "the archive folder lost its collapse");
-        assert_eq!(rows[3].depth, 1);
+        assert_eq!(rows[2].label, "older");
+        assert_eq!(rows[4].kind, AgentSidebarRowKind::Folder);
+        assert!(rows[4].collapsed, "the archive folder lost its collapse");
+        assert_eq!(rows[4].depth, 1);
         // The folder's own child is not drawn while it is closed; the session
-        // the reader never dragged follows the placed ones.
+        // the reader never dragged sits below pinned rows and above placed ones.
         assert!(!rows.iter().any(|row| row.label == "archived away"));
-        assert_eq!(rows[4].label, "older");
     }
 
     #[test]
@@ -1618,11 +1619,11 @@ mod tests {
             vec![
                 "vibex",
                 "kept",
+                "older",
                 "recent",
                 "the worker",
                 "the helper",
                 "archive",
-                "older",
                 "vibex-site",
                 "the site",
             ],
@@ -1652,9 +1653,9 @@ mod tests {
             vec![
                 "vibex",
                 "kept",
+                "older",
                 "recent",
                 "archive",
-                "older",
                 "vibex-site",
                 "the site"
             ],

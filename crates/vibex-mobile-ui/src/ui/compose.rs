@@ -344,6 +344,7 @@ pub fn typed_chip(
         .child(body)
         .child(
             button()
+                .accessibility_label(copy::text("Remove", "移除", "移除"))
                 .on_press(on_remove)
                 .h(px(30.0))
                 .pl(px(2.0))
