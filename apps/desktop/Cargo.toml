@@ -134,6 +134,7 @@ tempfile = "3"
 vibex-db = { path = "../../crates/db" }
 vibex-remote-client = { path = "../../crates/vibex-remote-client" }
 vibex-remote = { path = "../../crates/remote" }
+vibex-relay-server = { path = "../relay-server" }
 
 [build-dependencies]
 embed-resource = "3.0"

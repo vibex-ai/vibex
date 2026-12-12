@@ -11174,6 +11174,7 @@ dependencies = [
  "vibex-desktop-model",
  "vibex-desktop-runtime",
  "vibex-phone",
+ "vibex-relay-server",
  "vibex-remote",
  "vibex-remote-client",
  "vibex-terminal",

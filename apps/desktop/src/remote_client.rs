@@ -16,7 +16,7 @@ use vibex_backend::{BackendError, BackendResult};
 use vibex_core::RemoteClientType;
 use vibex_remote_client::{
     AutoRemoteTransport, AutoRemoteTransportConfig, ClientDeviceIdentity, DirectCandidate,
-    RemoteClientConfig, RemoteCredentialRecord, WebRemoteBackend,
+    RelayClientConfig, RemoteClientConfig, RemoteCredentialRecord, WebRemoteBackend,
 };
 
 pub const DESKTOP_CREDENTIAL_SCHEMA_VERSION: &str = "vibex-native-desktop-credentials.v1";
@@ -50,6 +50,56 @@ pub struct DesktopRemoteCredential {
     /// operator's pairing link, never from the server itself.
     #[serde(default)]
     pub pinned_tls_certificate_der: Option<String>,
+    /// The host's self-hosted Relay route, learned from a pairing offer.
+    ///
+    /// Absent from every credential that was not paired through an offer that
+    /// advertised a Relay candidate, and never written when absent, so a
+    /// registry without Relay runtimes reads back unchanged in older builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<DesktopRemoteRelay>,
+}
+
+/// A paired runtime's Relay route: the pinned room, the host's Relay peer and
+/// its end-to-end key, plus the peer id this desktop presents in that room.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DesktopRemoteRelay {
+    pub url: String,
+    pub room_id: vibex_core::RelayRoomId,
+    pub local_peer_id: vibex_core::RelayPeerId,
+    pub pc_peer_id: vibex_core::RelayPeerId,
+    pub pc_public_key: String,
+}
+
+impl std::fmt::Debug for DesktopRemoteRelay {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DesktopRemoteRelay")
+            .field("official", &vibex_core::is_official_relay_origin(&self.url))
+            .field("has_pc_public_key", &!self.pc_public_key.is_empty())
+            .finish()
+    }
+}
+
+impl DesktopRemoteRelay {
+    /// The Relay route an offer advertised, or `None` when it carried no
+    /// complete Relay candidate.
+    fn from_offer(offer: &vibex_core::RemotePairingOffer) -> Option<Self> {
+        let candidate = offer.summary.relay_candidate.as_ref()?;
+        if candidate.transport != vibex_core::RemotePairingTransport::SelfHostedRelay {
+            return None;
+        }
+        Some(Self {
+            url: candidate.url.clone(),
+            room_id: candidate.relay_room_id.clone()?,
+            local_peer_id: vibex_core::RelayPeerId::new(),
+            pc_peer_id: candidate.relay_pc_peer_id.clone()?,
+            pc_public_key: candidate
+                .relay_pc_public_key
+                .clone()
+                .filter(|key| !key.trim().is_empty())?,
+        })
+    }
 }
 
 impl std::fmt::Debug for DesktopRemoteCredential {
@@ -74,6 +124,7 @@ impl std::fmt::Debug for DesktopRemoteCredential {
                 "has_pinned_tls_certificate",
                 &self.pinned_tls_certificate_der.is_some(),
             )
+            .field("relay", &self.relay)
             .finish()
     }
 }
@@ -96,6 +147,7 @@ impl DesktopRemoteCredential {
             display_name: vibex_core::normalize_remote_display_name(&bundle.server_display_name),
             server_kind: bundle.server_kind,
             pinned_tls_certificate_der,
+            relay: None,
         };
         credential.validate()?;
         Ok(credential)
@@ -124,8 +176,24 @@ impl DesktopRemoteCredential {
                 "stored client identity does not match the remote device grant",
             ));
         }
-        self.client_config()?;
+        self.transport_config()?;
         Ok(())
+    }
+
+    /// True when the runtime is reachable only through its Relay: the saved
+    /// server URL is the Relay origin itself, not an address of the host.
+    pub fn is_relay_only(&self) -> bool {
+        self.relay
+            .as_ref()
+            .is_some_and(|relay| relay.url == self.record.server_url)
+    }
+
+    /// The address a reader is shown for this runtime, or `None` when the
+    /// only address is the built-in Relay. That origin is the same for every
+    /// user, so it identifies nothing and must not read as the peer's host.
+    pub fn address_label(&self) -> Option<&str> {
+        let address = self.record.server_url.as_str();
+        (!vibex_core::is_official_relay_origin(address)).then_some(address)
     }
 
     /// Builds the transport configuration the same way the phone does: the
@@ -158,18 +226,54 @@ impl DesktopRemoteCredential {
         Ok(config)
     }
 
-    pub fn backend(&self) -> BackendResult<Arc<WebRemoteBackend>> {
+    /// The routes the transport may use. A relay-only runtime has no Direct
+    /// candidate: its saved URL is the Relay origin, which is not a Remote v2
+    /// endpoint. A runtime paired over Direct or Tailnet keeps that address
+    /// first and its Relay, when the offer advertised one, as the fallback.
+    pub fn transport_config(&self) -> BackendResult<AutoRemoteTransportConfig> {
         let config = self.client_config()?;
-        let transport = AutoRemoteTransport::new(AutoRemoteTransportConfig {
-            remote: config,
-            direct_candidates: vec![DirectCandidate {
+        let direct_candidates = if self.is_relay_only() {
+            Vec::new()
+        } else {
+            vec![DirectCandidate {
                 url: self.record.server_url.clone(),
                 label: "remote-runtime".to_string(),
                 priority: 0,
                 tls_certificate_der: self.pinned_tls_certificate_der.clone(),
-            }],
-            relay: None,
-        })?;
+            }]
+        };
+        let relay = self
+            .relay
+            .as_ref()
+            .map(|relay| {
+                if relay.pc_public_key.trim().is_empty() {
+                    return Err(BackendError::failed(
+                        "desktop_remote_relay_invalid",
+                        "the saved Relay route has no host key",
+                    ));
+                }
+                let mut relay_config = config.clone();
+                relay_config.base_url = relay.url.clone();
+                relay_config.validate()?;
+                Ok(RelayClientConfig {
+                    relay_url: relay.url.clone(),
+                    room_id: relay.room_id.clone(),
+                    local_peer_id: relay.local_peer_id.clone(),
+                    pc_peer_id: relay.pc_peer_id.clone(),
+                    pc_public_key: Some(relay.pc_public_key.clone()),
+                    remote: config.clone(),
+                })
+            })
+            .transpose()?;
+        Ok(AutoRemoteTransportConfig {
+            remote: config,
+            direct_candidates,
+            relay,
+        })
+    }
+
+    pub fn backend(&self) -> BackendResult<Arc<WebRemoteBackend>> {
+        let transport = AutoRemoteTransport::new(self.transport_config()?)?;
         Ok(Arc::new(WebRemoteBackend::from_auto(transport)))
     }
 }
@@ -301,27 +405,28 @@ impl PairingEntryKind {
 /// the host's own candidates (the link can never inject a URL), and the
 /// returned grant pins the server identity the offer advertised.
 ///
-/// Only Direct and Tailnet candidates are claimed here. A Relay-only offer is
-/// reported as unsupported until the registry can store a Relay route.
+/// A Direct or Tailnet claim is sent to that address over HTTPS. A Relay claim
+/// travels end to end encrypted through the host's Relay room. Either way the
+/// credential keeps the offer's Relay route, so a runtime paired over Tailnet
+/// can still fall back to its Relay and a relay-only runtime has no Direct
+/// candidate at all.
 pub async fn claim_desktop_pairing_offer(
     link: String,
     allow_insecure_local_dev: bool,
 ) -> BackendResult<DesktopRemoteCredential> {
-    use vibex_core::{RemotePairingTransport, RequestId};
+    use vibex_core::{RelayPeerId, RequestId};
     use vibex_remote_client::{
         PAIRING_ENTRY_HINT_SCHEMA_VERSION, PairingClaimRoute, PairingEntryHint,
-        PairingEntryHintKind, claim_pairing_offer, pairing_claim_request,
-        pairing_offer_link_transport, parse_pairing_offer_fragment, select_pairing_claim_route,
+        PairingEntryHintKind, claim_pairing_offer, claim_pairing_offer_via_relay,
+        pairing_claim_request, pairing_offer_link_transport, parse_pairing_offer_fragment,
+        select_pairing_claim_route,
     };
 
     let offer = parse_pairing_offer_fragment(&link, vibex_core::unix_timestamp_ms())?;
     let transport = match pairing_offer_link_transport(&link)? {
         Some(transport) => transport,
-        None => preferred_direct_transport(&offer)?,
+        None => preferred_offer_transport(&offer)?,
     };
-    if transport == RemotePairingTransport::SelfHostedRelay {
-        return Err(relay_offer_unsupported());
-    }
     // `MobileApp` is the native-client hint: it selects by transport class
     // and carries no origin, which is exactly the desktop's situation too.
     let hint = PairingEntryHint {
@@ -330,10 +435,8 @@ pub async fn claim_desktop_pairing_offer(
         origin: None,
         transport: Some(transport),
     };
-    let claim_base_url = match select_pairing_claim_route(&offer, &hint)? {
-        PairingClaimRoute::Direct { claim_base_url, .. } => claim_base_url,
-        PairingClaimRoute::Relay(_) => return Err(relay_offer_unsupported()),
-    };
+    let route = select_pairing_claim_route(&offer, &hint)?;
+    let relay = DesktopRemoteRelay::from_offer(&offer);
     // One credential per registered runtime, as with a pairing code.
     let identity = ClientDeviceIdentity::generate(vibex_core::DeviceId::new())?;
     let request = pairing_claim_request(
@@ -342,12 +445,32 @@ pub async fn claim_desktop_pairing_offer(
         identity.public_key_base64(),
         RequestId::new().into_string(),
     )?;
-    let response = claim_pairing_offer(
-        claim_base_url.clone(),
-        request.clone(),
-        allow_insecure_local_dev,
-    )
-    .await?;
+    let (server_url, response) = match route {
+        PairingClaimRoute::Direct { claim_base_url, .. } => {
+            let response = claim_pairing_offer(
+                claim_base_url.clone(),
+                request.clone(),
+                allow_insecure_local_dev,
+            )
+            .await?;
+            (claim_base_url, response)
+        }
+        PairingClaimRoute::Relay(_) => {
+            let relay = relay.as_ref().ok_or_else(invalid_relay_offer)?;
+            let response = claim_pairing_offer_via_relay(
+                relay.url.clone(),
+                relay.room_id.clone(),
+                RelayPeerId::new(),
+                relay.pc_peer_id.clone(),
+                relay.pc_public_key.clone(),
+                request.clone(),
+                identity.clone(),
+                allow_insecure_local_dev,
+            )
+            .await?;
+            (relay.url.clone(), response)
+        }
+    };
     if response.device.status != vibex_core::RemoteDeviceStatus::Active
         || response.device.public_key.as_deref()
             != Some(request.device_identity_public_key.as_str())
@@ -365,7 +488,7 @@ pub async fn claim_desktop_pairing_offer(
     let credential = DesktopRemoteCredential {
         schema_version: DESKTOP_CREDENTIAL_SCHEMA_VERSION.to_string(),
         record: RemoteCredentialRecord {
-            server_url: claim_base_url,
+            server_url,
             auth: vibex_core::RemoteAuthProof {
                 device_id: response.device.device_id,
                 auth_token: response.device_grant_token,
@@ -381,14 +504,15 @@ pub async fn claim_desktop_pairing_offer(
         display_name: None,
         server_kind: vibex_core::RemoteServerKind::Unknown,
         pinned_tls_certificate_der: None,
+        relay,
     };
     credential.validate()?;
     Ok(credential)
 }
 
-/// The route a bare `#/pair/` fragment is claimed through: Direct first, then
-/// Tailnet, matching the phone's preference.
-fn preferred_direct_transport(
+/// The route a bare `#/pair/` fragment is claimed through: Direct, then
+/// Tailnet, then the Relay, matching the phone's preference.
+fn preferred_offer_transport(
     offer: &vibex_core::RemotePairingOffer,
 ) -> BackendResult<vibex_core::RemotePairingTransport> {
     use vibex_core::RemotePairingTransport;
@@ -403,13 +527,21 @@ fn preferred_direct_transport(
             .iter()
             .any(|candidate| candidate.transport == *transport)
     })
-    .ok_or_else(relay_offer_unsupported)
+    .or_else(|| {
+        DesktopRemoteRelay::from_offer(offer).map(|_| RemotePairingTransport::SelfHostedRelay)
+    })
+    .ok_or_else(|| {
+        BackendError::failed(
+            "remote_pairing_offer_no_route",
+            "the pairing offer does not advertise any route this desktop can use",
+        )
+    })
 }
 
-fn relay_offer_unsupported() -> BackendError {
-    BackendError::unsupported(
-        "remote_pairing_relay_unsupported",
-        "desktop pairing does not support Relay-only offers yet",
+fn invalid_relay_offer() -> BackendError {
+    BackendError::failed(
+        "remote_pairing_relay_routing_invalid",
+        "the pairing offer's Relay route is incomplete",
     )
 }
 
@@ -480,7 +612,7 @@ impl RegisteredRuntime {
         vibex_remote_client::runtime_display_name(
             self.display_name.as_deref(),
             self.credential.display_name.as_deref(),
-            &self.credential.record.server_url,
+            self.credential.address_label().unwrap_or_default(),
             &self.id,
         )
     }
@@ -843,6 +975,7 @@ mod tests {
             display_name: None,
             server_kind: vibex_core::RemoteServerKind::Desktop,
             pinned_tls_certificate_der: None,
+            relay: None,
         };
         (credential, identity)
     }
@@ -1311,28 +1444,142 @@ mod tests {
             .block_on(future)
     }
 
-    /// Relay pairing needs a registry field this change does not add, so a
-    /// Relay link must fail before any network request rather than fall back
-    /// to a route the host did not choose.
+    /// A Relay link selects the host's Relay candidate; an offer without one
+    /// is refused before any request rather than falling back to a route the
+    /// host did not choose.
     #[test]
-    fn a_relay_offer_is_reported_as_unsupported_before_any_request() {
+    fn a_relay_link_needs_the_host_to_offer_a_relay_route() {
         use vibex_core::RemotePairingTransport::Tailnet;
-        let offer = pairing_offer(&[(Tailnet, "https://desk.tailnet.test")], true);
+        let offer = pairing_offer(&[(Tailnet, "https://desk.tailnet.test")], false);
         let error = block_on(claim_desktop_pairing_offer(
             offer_link("self_hosted_relay", &offer),
             false,
         ))
-        .expect_err("relay links are not claimed yet");
-        assert_eq!(error.code, "remote_pairing_relay_unsupported");
+        .expect_err("no Relay candidate was offered");
+        assert_eq!(error.code, "remote_pairing_entry_route_mismatch");
+    }
 
-        let relay_only = pairing_offer(&[], true);
-        let bare = format!(
-            "#/pair/{}",
-            base64_url(&serde_json::to_vec(&relay_only).expect("offer json"))
+    #[test]
+    fn a_relay_route_is_kept_only_when_the_offer_pins_all_of_it() {
+        use vibex_core::RemotePairingTransport::Tailnet;
+        let offer = pairing_offer(&[(Tailnet, "https://desk.tailnet.test")], true);
+        let relay = DesktopRemoteRelay::from_offer(&offer).expect("complete relay candidate");
+        assert_eq!(relay.url, "https://relay.example.test");
+        assert_eq!(relay.pc_public_key, "relay-public-key");
+
+        let mut partial = offer.clone();
+        if let Some(candidate) = partial.summary.relay_candidate.as_mut() {
+            candidate.relay_pc_public_key = Some("  ".into());
+        }
+        assert!(DesktopRemoteRelay::from_offer(&partial).is_none());
+        assert!(DesktopRemoteRelay::from_offer(&pairing_offer(&[], false)).is_none());
+    }
+
+    fn with_relay(mut credential: DesktopRemoteCredential, url: &str) -> DesktopRemoteCredential {
+        credential.relay = Some(DesktopRemoteRelay {
+            url: url.to_string(),
+            room_id: vibex_core::RelayRoomId::new(),
+            local_peer_id: vibex_core::RelayPeerId::new(),
+            pc_peer_id: vibex_core::RelayPeerId::new(),
+            pc_public_key: "relay-public-key".to_string(),
+        });
+        credential
+    }
+
+    /// A relay-only runtime's saved URL is the Relay origin, which is not a
+    /// Remote v2 endpoint, so it must never be dialed as a Direct candidate.
+    #[test]
+    fn a_relay_only_credential_has_no_direct_candidate() {
+        let (mut credential, _) = sample_record();
+        credential.record.server_url = "https://relay.example.test".to_string();
+        let credential = with_relay(credential, "https://relay.example.test");
+        credential.validate().expect("relay-only credential");
+        assert!(credential.is_relay_only());
+        let config = credential.transport_config().expect("transport config");
+        assert!(config.direct_candidates.is_empty());
+        let relay = config.relay.expect("relay route");
+        assert_eq!(relay.relay_url, "https://relay.example.test");
+        assert_eq!(relay.pc_public_key.as_deref(), Some("relay-public-key"));
+    }
+
+    /// A runtime paired over Direct or Tailnet keeps that address first and
+    /// its Relay as the fallback route.
+    #[test]
+    fn a_direct_credential_keeps_its_relay_as_a_fallback() {
+        let (credential, _) = sample_record();
+        let credential = with_relay(credential, "https://relay.example.test");
+        assert!(!credential.is_relay_only());
+        let config = credential.transport_config().expect("transport config");
+        assert_eq!(config.direct_candidates.len(), 1);
+        assert_eq!(config.direct_candidates[0].url, "https://vibex.example.com");
+        assert!(config.relay.is_some());
+
+        let (plain, _) = sample_record();
+        let config = plain.transport_config().expect("transport config");
+        assert_eq!(config.direct_candidates.len(), 1);
+        assert!(config.relay.is_none());
+    }
+
+    #[test]
+    fn a_relay_route_without_a_host_key_is_rejected() {
+        let (credential, _) = sample_record();
+        let mut credential = with_relay(credential, "https://relay.example.test");
+        if let Some(relay) = credential.relay.as_mut() {
+            relay.pc_public_key = " ".to_string();
+        }
+        assert_eq!(
+            credential.validate().unwrap_err().code,
+            "desktop_remote_relay_invalid"
         );
-        let error = block_on(claim_desktop_pairing_offer(bare, false))
-            .expect_err("a bare relay-only fragment has no direct route");
-        assert_eq!(error.code, "remote_pairing_relay_unsupported");
+    }
+
+    /// The Relay field is additive: a record written before it existed reads
+    /// back unchanged, and a record without a Relay never writes the key, so
+    /// an older build can still read it.
+    #[test]
+    fn the_relay_field_is_optional_on_disk() {
+        let (credential, _) = sample_record();
+        let json = serde_json::to_value(&credential).expect("encode");
+        assert!(
+            json.get("relay").is_none(),
+            "an absent Relay must not be serialized"
+        );
+        let decoded: DesktopRemoteCredential = serde_json::from_value(json).expect("decode");
+        assert_eq!(decoded, credential);
+
+        let relayed = with_relay(credential, "https://relay.example.test");
+        let json = serde_json::to_value(&relayed).expect("encode");
+        assert!(json.get("relay").is_some());
+        let decoded: DesktopRemoteCredential = serde_json::from_value(json).expect("decode");
+        assert_eq!(decoded, relayed);
+    }
+
+    /// The built-in Relay is the same origin for every user, so it is never
+    /// shown as the peer's address or used as its name.
+    #[test]
+    fn the_official_relay_origin_is_never_a_host_label() {
+        let official = vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN;
+        let (mut credential, _) = sample_record();
+        credential.record.server_url = official.to_string();
+        let credential = with_relay(credential, official);
+        assert_eq!(credential.address_label(), None);
+        let runtime = RegisteredRuntime {
+            id: credential.expected_server_id.clone(),
+            display_name: None,
+            credential,
+            added_at_ms: 0,
+            last_connected_at_ms: None,
+        };
+        assert_eq!(runtime.display_label(), "server-test");
+
+        let (mut credential, _) = sample_record();
+        credential.record.server_url = "https://relay.example.test".to_string();
+        let credential = with_relay(credential, "https://relay.example.test");
+        assert_eq!(
+            credential.address_label(),
+            Some("https://relay.example.test"),
+            "a self-hosted Relay is the user's own server and stays visible"
+        );
     }
 
     /// The link's transport has to name a candidate the host actually offered;
