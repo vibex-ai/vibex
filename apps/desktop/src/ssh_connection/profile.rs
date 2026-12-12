@@ -632,9 +632,21 @@ mod tests {
             host: "build.example.com".to_string(),
             user: Some("dev".to_string()),
             port: 22,
-            ssh_client_path: Some(PathBuf::from("/usr/bin/ssh")),
-            ssh_config_path: Some(PathBuf::from("/home/dev/.ssh/config")),
-            identity_file: Some(PathBuf::from("/home/dev/.ssh/id_ed25519")),
+            ssh_client_path: Some(PathBuf::from(if cfg!(windows) {
+                r"C:\Windows\System32\OpenSSH\ssh.exe"
+            } else {
+                "/usr/bin/ssh"
+            })),
+            ssh_config_path: Some(PathBuf::from(if cfg!(windows) {
+                r"C:\Users\dev\.ssh\config"
+            } else {
+                "/home/dev/.ssh/config"
+            })),
+            identity_file: Some(PathBuf::from(if cfg!(windows) {
+                r"C:\Users\dev\.ssh\id_ed25519"
+            } else {
+                "/home/dev/.ssh/id_ed25519"
+            })),
             proxy_jump: Some("bastion.example.com".to_string()),
             remote_install_root: "~/.local/share/vibex".to_string(),
             remote_home: "~/.local/share/vibex/server/home".to_string(),

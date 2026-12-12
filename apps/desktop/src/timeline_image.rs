@@ -161,14 +161,14 @@ fn read_image_path(raw: &str, workspace_root: Option<&str>) -> Option<PathBuf> {
         return None;
     }
     let path = match url::Url::parse(raw) {
-        Ok(url) if url.scheme() == "file" => url.to_file_path().ok()?,
+        Ok(url) if url.scheme() == "file" => super::file_url_to_path(&url)?,
         // A Windows path parses as a one-letter scheme; it is a path, not a URL.
         Ok(_) if Path::new(raw).is_absolute() => PathBuf::from(raw),
         // A non-file scheme (`https:`, `asset:`, ...) names no local file.
         Ok(_) => return None,
         Err(_) => PathBuf::from(local_file_path(raw)),
     };
-    let path = if path.is_absolute() {
+    let path = if path.is_absolute() || path.has_root() {
         path
     } else {
         let root = workspace_root?.trim();

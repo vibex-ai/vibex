@@ -1560,6 +1560,8 @@ mod tests {
             file.write_all(&self.artifact_bytes[existing as usize..])
                 .await
                 .unwrap();
+            file.flush().await.unwrap();
+            file.sync_all().await.unwrap();
             progress(artifact.size, artifact.size);
             Ok(())
         }

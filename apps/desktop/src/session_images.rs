@@ -138,12 +138,14 @@ impl SessionImagePlugin {
         // A destination may carry a query or fragment the file never has; the
         // Markdown link resolver drops them too. Percent-encoded `?`/`#` stay
         // part of the name and are decoded below.
-        let url = url
-            .trim()
-            .split(['?', '#'])
-            .next()
-            .unwrap_or_default()
-            .trim();
+        let trimmed = url.trim();
+        let url = if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+            let end = rest.find(['?', '#']).unwrap_or(rest.len());
+            &trimmed[..4 + end]
+        } else {
+            trimmed.split(['?', '#']).next().unwrap_or_default()
+        }
+        .trim();
         if url.is_empty() {
             return None;
         }

@@ -75,16 +75,20 @@ fn choose_menu_item(position: usize, cx: &mut VisualTestContext) {
 #[gpui::test]
 fn file_panel_first_right_click_copies_the_current_target(cx: &mut TestAppContext) {
     let (panel, cx) = files_panel(cx);
+    let expected_absolute = Path::new(".")
+        .join("docs/architecture.md")
+        .to_string_lossy()
+        .into_owned();
     for (path, menu_position, expected) in [
-        ("src/lib.rs", 5, "src/lib.rs"),
-        ("docs/architecture.md", 6, "./docs/architecture.md"),
-        ("Cargo.toml", 7, "Cargo.toml"),
+        ("src/lib.rs", 5, "src/lib.rs".to_string()),
+        ("docs/architecture.md", 6, expected_absolute),
+        ("Cargo.toml", 7, "Cargo.toml".to_string()),
     ] {
         right_click(&panel, path, cx);
         choose_menu_item(menu_position, cx);
         assert_eq!(
             cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
-            Some(expected.to_string())
+            Some(expected)
         );
         assert!(panel.read_with(cx, |panel, _| panel.file_context_target.is_none()));
     }

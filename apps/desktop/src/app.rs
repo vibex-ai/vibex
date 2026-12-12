@@ -127462,13 +127462,31 @@ fn session_markdown_text_view(
 /// A `file:` URL is decoded, an absolute path is taken as-is, and a relative
 /// path is returned unchanged. `None` when the destination names no local file
 /// at all (a non-file URL scheme).
+pub(super) fn file_url_to_path(url: &url::Url) -> Option<std::path::PathBuf> {
+    if let Ok(path) = url.to_file_path() {
+        return Some(path);
+    }
+    // On Windows, `url::Url::to_file_path` rejects POSIX `file:///work/...`
+    // URIs that omit a drive letter (such as remote/SSH Linux workspaces).
+    let local_host = url
+        .host_str()
+        .is_none_or(|host| host.is_empty() || host.eq_ignore_ascii_case("localhost"));
+    if local_host && url.path().starts_with('/') {
+        let decoded = percent_encoding::percent_decode_str(url.path())
+            .decode_utf8()
+            .ok()?;
+        return Some(std::path::PathBuf::from(decoded.as_ref()));
+    }
+    None
+}
+
 fn agent_file_operation_platform_path(path: &str) -> Option<std::path::PathBuf> {
     let path = path.trim();
     if path.is_empty() {
         return None;
     }
     match url::Url::parse(path) {
-        Ok(url) if url.scheme() == "file" => url.to_file_path().ok(),
+        Ok(url) if url.scheme() == "file" => file_url_to_path(&url),
         Ok(_) if std::path::Path::new(path).is_absolute() => Some(std::path::PathBuf::from(path)),
         Ok(_) => None,
         Err(_) => Some(std::path::PathBuf::from(path)),
@@ -127477,7 +127495,7 @@ fn agent_file_operation_platform_path(path: &str) -> Option<std::path::PathBuf> 
 
 fn agent_file_operation_preview_path(path: &str, workspace_root: Option<&str>) -> Option<String> {
     let path = agent_file_operation_platform_path(path)?;
-    let path = if path.is_absolute() {
+    let path = if path.is_absolute() || path.has_root() {
         // The root may itself have been written from a POSIX shell with a
         // leading `/` before the drive; normalizing both sides keeps the
         // prefix comparison working for either spelling.
