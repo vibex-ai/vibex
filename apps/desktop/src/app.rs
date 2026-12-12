@@ -108487,6 +108487,16 @@ fn pairing_entry_error_copy(code: &str) -> Option<&'static str> {
             "暂不支持中继链接。请在另一台桌面端开启 Tailscale 或直连后重新生成链接。",
             "暫不支援中繼連結。請在另一台桌面端開啟 Tailscale 或直連後重新產生連結。",
         )),
+        "remote_pairing_offer_already_claimed" => Some(locale::text(
+            "That pairing link has already been used. Create a new one on the other desktop.",
+            "该配对链接已被使用，请在另一台桌面端重新生成。",
+            "該配對連結已被使用，請在另一台桌面端重新產生。",
+        )),
+        "remote_pairing_offer_canceled" => Some(locale::text(
+            "That pairing link was canceled on the other desktop. Create a new one there.",
+            "该配对链接已在另一台桌面端取消，请在那里重新生成。",
+            "該配對連結已在另一台桌面端取消，請在那裡重新產生。",
+        )),
         "remote_pairing_entry_route_mismatch" => Some(locale::text(
             "The other desktop doesn't offer that route any more. Create a new link there.",
             "另一台桌面端已不再提供该连接方式，请在那里重新生成链接。",
@@ -155180,6 +155190,8 @@ mod tests {
         );
         for code in [
             "remote_pairing_offer_expired",
+            "remote_pairing_offer_already_claimed",
+            "remote_pairing_offer_canceled",
             "remote_pairing_relay_unsupported",
             "remote_pairing_entry_route_mismatch",
         ] {
