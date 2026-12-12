@@ -303,7 +303,10 @@ fn collect_markdown_link_tokens(
     use crate::markdown::Block;
     for node in blocks {
         match &node.kind {
-            Block::Paragraph(inlines) | Block::Heading { content: inlines, .. } => {
+            Block::Paragraph(inlines)
+            | Block::Heading {
+                content: inlines, ..
+            } => {
                 collect_inline_link_tokens(inlines, known, push);
             }
             Block::Quote(children)

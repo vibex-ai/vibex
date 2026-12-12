@@ -277,10 +277,7 @@ pub fn transform_document_inline_tokens(
 /// Build a [`Document`] for a user message bubble so inline placeholders,
 /// mentions, file references, slash commands, and skills render with colored
 /// icons and tap interaction.
-pub fn build_user_message_document(
-    body: &str,
-    known: &[KnownInlineEntity],
-) -> Document {
+pub fn build_user_message_document(body: &str, known: &[KnownInlineEntity]) -> Document {
     let mut blocks = Vec::new();
     for line in body.split('\n') {
         let mut content = Vec::new();
@@ -1004,10 +1001,26 @@ mod tests {
         ];
         let text = "叫 记忆管理员，看 [Image #1] 和 @src/app.rs 以及 @Claude";
         let spans = scan_inline_tokens(text, &known, true, false);
-        assert!(spans.iter().any(|s| s.token.kind == InlineTokenKind::Bot && s.token.label == "记忆管理员"));
-        assert!(spans.iter().any(|s| s.token.kind == InlineTokenKind::Image && s.token.label == "Image #1"));
-        assert!(spans.iter().any(|s| s.token.kind == InlineTokenKind::File && s.token.target == "src/app.rs"));
-        assert!(spans.iter().any(|s| s.token.kind == InlineTokenKind::Agent && s.token.label == "Claude"));
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.token.kind == InlineTokenKind::Bot && s.token.label == "记忆管理员")
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.token.kind == InlineTokenKind::Image && s.token.label == "Image #1")
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.token.kind == InlineTokenKind::File && s.token.target == "src/app.rs")
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.token.kind == InlineTokenKind::Agent && s.token.label == "Claude")
+        );
     }
 
     #[test]
@@ -1070,4 +1083,3 @@ mod tests {
         assert_eq!(uri_spans[0].token.label, message);
     }
 }
-

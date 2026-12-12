@@ -1416,7 +1416,11 @@ fn decode_utf8_prefix(bytes: &[u8], truncated: bool) -> Option<(String, FileEnco
         return decode_utf8_slice(rest, truncated).map(|text| (text, FileEncoding::Utf8Bom));
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        let len = if truncated { rest.len() & !1 } else { rest.len() };
+        let len = if truncated {
+            rest.len() & !1
+        } else {
+            rest.len()
+        };
         if len % 2 == 0 {
             let units: Vec<u16> = rest[..len]
                 .chunks_exact(2)
@@ -1428,7 +1432,11 @@ fn decode_utf8_prefix(bytes: &[u8], truncated: bool) -> Option<(String, FileEnco
         }
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        let len = if truncated { rest.len() & !1 } else { rest.len() };
+        let len = if truncated {
+            rest.len() & !1
+        } else {
+            rest.len()
+        };
         if len % 2 == 0 {
             let units: Vec<u16> = rest[..len]
                 .chunks_exact(2)

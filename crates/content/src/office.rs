@@ -727,7 +727,9 @@ fn parse_xlsx<R: Read + std::io::Seek>(
         let sheet_xml = read_archive_text(archive, &path, stats, guard)?;
         let rows = parse_xlsx_sheet(&sheet_xml, &shared_strings, guard)?;
         let truncated_rows = rows.len() >= OFFICE_SHEET_ROW_LIMIT;
-        let truncated_columns = rows.iter().any(|row| row.len() >= OFFICE_SHEET_COLUMN_LIMIT);
+        let truncated_columns = rows
+            .iter()
+            .any(|row| row.len() >= OFFICE_SHEET_COLUMN_LIMIT);
         let name = workbook_names
             .get(idx)
             .cloned()

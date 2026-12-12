@@ -10668,7 +10668,10 @@ fn render_overlay(
                             Style::default().fg(theme.roles.accent_user),
                         ),
                         Span::styled(
-                            format!("{glyph} {}", truncate_to_width(&token.label, max_label, "…")),
+                            format!(
+                                "{glyph} {}",
+                                truncate_to_width(&token.label, max_label, "…")
+                            ),
                             token_style,
                         ),
                         Span::styled(format!("  [{kind_label}]"), theme.muted()),

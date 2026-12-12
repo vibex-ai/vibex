@@ -2633,12 +2633,7 @@ fn timeline_view(
         on_ui_surface: host.on_ui_surface.clone(),
         open_smart_card_sheet: Rc::new(move |card| smart_card_sheet_model.set(Some(card))),
         known_entities: known_inline_entities(&host),
-        on_activate_inline_token: inline_token_activator(
-            &host,
-            pager,
-            tab,
-            smart_card_sheet_model,
-        ),
+        on_activate_inline_token: inline_token_activator(&host, pager, tab, smart_card_sheet_model),
     };
     let list_ref = element_ref();
     effect(move || {
@@ -3380,36 +3375,40 @@ fn inline_token_activator(
                             .strip_prefix("Image #")
                             .and_then(|s| s.parse::<usize>().ok())
                     });
-                let found = attachments.with_untracked(|items| {
-                    items
-                        .iter()
-                        .find(|item| {
-                            (!target.is_empty() && item.uri == target)
-                                || (!label.is_empty() && item.label == label)
-                        })
-                        .or_else(|| image_index.and_then(|idx| idx.checked_sub(1).and_then(|i| items.get(i))))
-                        .cloned()
-                })
-                .or_else(|| {
-                    timeline.with_untracked(|entries| {
-                        entries
+                let found = attachments
+                    .with_untracked(|items| {
+                        items
                             .iter()
-                            .rev()
-                            .flat_map(|entry| entry.attachments.iter())
                             .find(|item| {
                                 (!target.is_empty() && item.uri == target)
                                     || (!label.is_empty() && item.label == label)
                             })
-                            .cloned()
                             .or_else(|| {
-                                let idx = image_index?.checked_sub(1)?;
-                                entries
-                                    .iter()
-                                    .rev()
-                                    .find_map(|entry| entry.attachments.get(idx).cloned())
+                                image_index
+                                    .and_then(|idx| idx.checked_sub(1).and_then(|i| items.get(i)))
                             })
+                            .cloned()
                     })
-                });
+                    .or_else(|| {
+                        timeline.with_untracked(|entries| {
+                            entries
+                                .iter()
+                                .rev()
+                                .flat_map(|entry| entry.attachments.iter())
+                                .find(|item| {
+                                    (!target.is_empty() && item.uri == target)
+                                        || (!label.is_empty() && item.label == label)
+                                })
+                                .cloned()
+                                .or_else(|| {
+                                    let idx = image_index?.checked_sub(1)?;
+                                    entries
+                                        .iter()
+                                        .rev()
+                                        .find_map(|entry| entry.attachments.get(idx).cloned())
+                                })
+                        })
+                    });
                 if let Some(item) = found {
                     on_open_attachment(&item);
                 } else if !target.is_empty()
@@ -6330,9 +6329,7 @@ fn composer(
         .child(
             compose::card()
                 .child(when(
-                    move || {
-                        !attachments.with(Vec::is_empty) || !draft_tokens.with(Vec::is_empty)
-                    },
+                    move || !attachments.with(Vec::is_empty) || !draft_tokens.with(Vec::is_empty),
                     {
                         let on_remove_attachment = on_remove_attachment.clone();
                         let on_open_attachment = on_open_attachment.clone();
@@ -6381,19 +6378,18 @@ fn composer(
                                     |(idx, span)| {
                                         format!(
                                             "{}:{}:{}:{}",
-                                            idx,
-                                            span.range.start,
-                                            span.range.end,
-                                            span.token.raw
+                                            idx, span.range.start, span.range.end, span.token.raw
                                         )
                                     },
                                     move |entry, _| {
                                         let on_activate = on_activate.clone();
-                                        let (kind, agent_identity) = entry.with_untracked(|(_, s)| {
-                                            (s.token.kind, s.token.agent_identity.clone())
-                                        });
+                                        let (kind, agent_identity) =
+                                            entry.with_untracked(|(_, s)| {
+                                                (s.token.kind, s.token.agent_identity.clone())
+                                            });
                                         let on_press: Rc<dyn Fn()> = Rc::new(move || {
-                                            let token = entry.with_untracked(|(_, s)| s.token.clone());
+                                            let token =
+                                                entry.with_untracked(|(_, s)| s.token.clone());
                                             on_activate(token);
                                         });
                                         compose::typed_chip(
@@ -6406,9 +6402,10 @@ fn composer(
                                             },
                                             Some(on_press),
                                             move || {
-                                                let (range, raw) = entry.with_untracked(|(_, s)| {
-                                                    (s.range.clone(), s.token.raw.clone())
-                                                });
+                                                let (range, raw) =
+                                                    entry.with_untracked(|(_, s)| {
+                                                        (s.range.clone(), s.token.raw.clone())
+                                                    });
                                                 draft.update(|text| {
                                                     let remove_range = if range.end <= text.len()
                                                         && text.is_char_boundary(range.start)

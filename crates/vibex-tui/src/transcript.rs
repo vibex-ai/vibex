@@ -540,10 +540,7 @@ impl Transcript {
 
     /// Update the known Agents, Bots, and sessions used to highlight inline
     /// references in user bubbles and AI replies.
-    pub fn set_known_entities(
-        &mut self,
-        entities: Vec<vibex_ui::inline_token::KnownInlineEntity>,
-    ) {
+    pub fn set_known_entities(&mut self, entities: Vec<vibex_ui::inline_token::KnownInlineEntity>) {
         if self.known_entities == entities {
             return;
         }
