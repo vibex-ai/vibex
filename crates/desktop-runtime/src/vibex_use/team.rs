@@ -20,6 +20,37 @@ fn visible_session(conn: &Connection, id: &VibexSessionId) -> VibexResult<AgentS
         .ok_or_else(|| VibexError::validation("session_not_found", "session was not found"))
 }
 
+/// Most referenced conversations one prompt carries a digest for.
+const MAX_REFERENCE_DIGESTS: usize = 3;
+
+/// The provider-only context for a prompt's mentions: the route note, then a
+/// bounded digest of each referenced conversation so the Agent starts with an
+/// overview instead of an opaque link.
+///
+/// A digest is best effort. A conversation that cannot be summarized still
+/// keeps its route note, and the Agent can read it through the session tools.
+fn mention_prompt_context(conn: &Connection, mentions: &[VibexUseMention]) -> Option<String> {
+    let mut context = vibex_core::vibex_use_route_note(mentions)?;
+    let mut seen = std::collections::BTreeSet::new();
+    for session_id in mentions
+        .iter()
+        .filter(|mention| mention.kind == VibexUseMentionKind::Session)
+        .filter_map(|mention| mention.reference.session_id())
+    {
+        if seen.len() == MAX_REFERENCE_DIGESTS {
+            break;
+        }
+        if !seen.insert(session_id.clone()) {
+            continue;
+        }
+        if let Ok(Some(digest)) = read::reference_digest(conn, &session_id) {
+            context.push_str("\n\n");
+            context.push_str(&digest);
+        }
+    }
+    Some(context)
+}
+
 fn human_identity(identity: &str) -> VibexResult<()> {
     if !(identity.starts_with("human:") || identity.starts_with("operator:"))
         || identity.len() > 256
@@ -426,7 +457,7 @@ impl VibexUseService {
         // The runtime constructs routing instructions from the typed selection.
         // Text, history and arbitrary client-supplied prompt context do not
         // become an authorization credential.
-        request.message.prompt_context = vibex_core::vibex_use_route_note(&request.mentions);
+        request.message.prompt_context = mention_prompt_context(&self.open()?, &request.mentions);
         let coordinator = self.require_coordinator()?;
         let submission_id = coordinator.prepare_submission_with_mentions(
             request.message,
@@ -451,7 +482,7 @@ impl VibexUseService {
         {
             request.message.provenance = MessageProvenance::HumanInput;
         }
-        request.message.prompt_context = vibex_core::vibex_use_route_note(&request.mentions);
+        request.message.prompt_context = mention_prompt_context(&self.open()?, &request.mentions);
         let coordinator = self.require_coordinator()?;
         coordinator.submit_in_background_with_mentions(
             request.message,
