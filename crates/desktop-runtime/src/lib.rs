@@ -6463,27 +6463,36 @@ mod tests {
 
     #[test]
     fn workspace_browse_roots_default_to_the_runtime_home_and_reject_unsafe_entries() {
-        let home = Path::new("/data");
+        let home = if cfg!(windows) {
+            Path::new(r"C:\data")
+        } else {
+            Path::new("/data")
+        };
+        let repos = home.join("repos");
+        let home_str = home.to_string_lossy().into_owned();
+        let repos_str = repos.to_string_lossy().into_owned();
         assert_eq!(
             configured_browse_roots(None, home).unwrap(),
-            vec![PathBuf::from("/data")]
+            vec![home.to_path_buf()]
         );
         assert_eq!(
             configured_browse_roots(
-                Some(vec![
-                    "/data".to_string(),
-                    "/data/repos".to_string(),
-                    "/data".to_string(),
-                ]),
+                Some(vec![home_str.clone(), repos_str.clone(), home_str.clone(),]),
                 home,
             )
             .unwrap(),
-            vec![PathBuf::from("/data"), PathBuf::from("/data/repos")],
+            vec![home.to_path_buf(), repos.clone()],
             "entries keep declaration order and collapse duplicates"
         );
 
-        for entry in ["repos", "./repos", "/data/../etc", "/data/repos/.."] {
-            let error = configured_browse_roots(Some(vec![entry.to_string()]), home)
+        let invalid_entries = [
+            "repos".to_string(),
+            "./repos".to_string(),
+            format!("{home_str}/../etc"),
+            format!("{repos_str}/.."),
+        ];
+        for entry in invalid_entries {
+            let error = configured_browse_roots(Some(vec![entry.clone()]), home)
                 .expect_err("an unusable browse root must fail the runtime config");
             assert_eq!(error.code, "workspace_browse_root_invalid");
             assert!(

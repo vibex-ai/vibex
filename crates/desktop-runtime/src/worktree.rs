@@ -6975,6 +6975,7 @@ mod tests {
             let repo = temp.path().join("repo");
             fs::create_dir_all(&repo).unwrap();
             git(&repo, &["init", "-b", "main"]);
+            git(&repo, &["config", "core.autocrlf", "false"]);
             git(&repo, &["config", "user.email", "test@example.invalid"]);
             git(&repo, &["config", "user.name", "Vibex Test"]);
             fs::write(repo.join("README.md"), "foundation\n").unwrap();

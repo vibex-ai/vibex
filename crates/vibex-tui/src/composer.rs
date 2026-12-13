@@ -2022,14 +2022,19 @@ fn data_uri(mime_type: &str, bytes: &[u8]) -> String {
 
 /// A path as a `file://` URI, absolute so any client can resolve it.
 fn file_uri(path: &str) -> String {
-    let path = std::path::Path::new(path);
-    let absolute = path
+    let raw = std::path::Path::new(path);
+    if !raw.is_absolute() && path.starts_with('/') {
+        return format!("file://{path}");
+    }
+    let absolute = raw
         .is_absolute()
-        .then(|| path.to_path_buf())
-        .or_else(|| std::env::current_dir().ok().map(|cwd| cwd.join(path)));
+        .then(|| raw.to_path_buf())
+        .or_else(|| std::env::current_dir().ok().map(|cwd| cwd.join(raw)));
     match absolute {
-        Some(path) => format!("file://{}", path.display()),
-        None => format!("file://{path}", path = path.display()),
+        Some(path) => url::Url::from_file_path(&path)
+            .map(|url| url.to_string())
+            .unwrap_or_else(|()| format!("file://{}", path.display())),
+        None => format!("file://{path}"),
     }
 }
 
@@ -3506,12 +3511,15 @@ mod tests {
             true,
         );
         let uri = local.uri.expect("a uri");
-        let path = uri.strip_prefix("file://").expect("a file uri");
+        let path = url::Url::parse(&uri)
+            .ok()
+            .and_then(|url| url.to_file_path().ok())
+            .expect("a file uri");
         assert_eq!(
-            std::fs::read(path).expect("the bytes were written"),
+            std::fs::read(&path).expect("the bytes were written"),
             png_bytes()
         );
-        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

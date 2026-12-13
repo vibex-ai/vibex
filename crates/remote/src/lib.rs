@@ -7194,7 +7194,11 @@ fn browse_authority_directories(
     // filesystem's own root is its boundary, and "up" stops there. Everything
     // else stays inside the configured roots.
     let root = if whole_filesystem {
-        Path::new("/").to_path_buf()
+        canonical
+            .ancestors()
+            .last()
+            .unwrap_or_else(|| Path::new("/"))
+            .to_path_buf()
     } else {
         roots
             .iter()
@@ -13796,14 +13800,30 @@ mod tests {
 
         // The filesystem root is the top: the climb stops there instead of at
         // the configured root.
-        let top = browse_authority_directories(&runtime, Some("/"), true).unwrap();
-        assert_eq!(top.path, "/");
+        let canonical_outside = outside.path().canonicalize().unwrap();
+        let fs_root = canonical_outside
+            .ancestors()
+            .last()
+            .expect("canonical path has a filesystem root")
+            .to_path_buf();
+        let expected_top_entry = canonical_outside
+            .components()
+            .find_map(|component| match component {
+                std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .expect("canonical temp dir sits under a top-level directory");
+        let top =
+            browse_authority_directories(&runtime, Some(&fs_root.to_string_lossy()), true).unwrap();
+        assert_eq!(top.path, fs_root.to_string_lossy());
         assert!(
             top.parent.is_none(),
             "the filesystem root is the top of a full-control browse"
         );
         assert!(
-            top.entries.iter().any(|entry| entry.name == "tmp"),
+            top.entries
+                .iter()
+                .any(|entry| entry.name.eq_ignore_ascii_case(&expected_top_entry)),
             "the whole filesystem is listed, not the configured roots"
         );
     }

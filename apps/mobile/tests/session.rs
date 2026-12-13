@@ -3701,6 +3701,11 @@ fn terminal_tabs_switch_and_can_close_a_terminal() {
     app.wait_for("Close this terminal and stop its running process?")
         .unwrap();
     app.press("Cancel").unwrap();
+    app.wait_for_gone(
+        "Close this terminal and stop its running process?",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
     app.wait_for("role:button[Close terminal: Build]").unwrap();
     app.press("role:button[Close terminal: Build]").unwrap();
     app.press("Close terminal").unwrap();
@@ -3774,6 +3779,11 @@ fn a_long_title_does_not_push_header_controls_out_of_reach() {
     app.press("role:button[Sessions]").unwrap();
     app.wait_for("role:button[Back to session]").unwrap();
     app.press("role:button[Back to session]").unwrap();
+    app.wait_for_gone(
+        "role:button[Back to session]",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
     find_in_conversation(&mut app);
     app.press("role:button[Files, Git, and terminal]").unwrap();
     app.wait_for("role:button[Terminal]").unwrap();
@@ -4249,6 +4259,11 @@ fn new_session_places_workspace_above_composer_and_uses_unified_agent_settings()
     app.press("role:button[Sessions]").unwrap();
     app.press(NEW_SESSION).unwrap();
     app.wait_for("role:button[Choose workspace]").unwrap();
+    app.wait_for_gone(
+        "role:button[Back to session]",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
     app.wait_for(COMPOSER).unwrap();
 
     let workspace_id = app.screen().id("role:button[Choose workspace]").unwrap();
