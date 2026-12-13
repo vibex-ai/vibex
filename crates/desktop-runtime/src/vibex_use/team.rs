@@ -20,6 +20,51 @@ fn visible_session(conn: &Connection, id: &VibexSessionId) -> VibexResult<AgentS
         .ok_or_else(|| VibexError::validation("session_not_found", "session was not found"))
 }
 
+/// Most referenced conversations one prompt carries a digest for.
+const MAX_REFERENCE_DIGESTS: usize = 3;
+
+/// The provider-only context for a prompt's mentions: the route note, then
+/// fenced, bounded digests of the referenced conversations so the Agent
+/// starts with an overview instead of an opaque link.
+///
+/// All digests share one budget ([`read::DIGEST_TOTAL_CHARS`], fence
+/// included) and each is capped at [`read::DIGEST_SESSION_CHARS`]. A digest is
+/// best effort: a conversation that cannot be summarized still keeps its route
+/// note, and the Agent can read it through the session tools.
+fn mention_prompt_context(conn: &Connection, mentions: &[VibexUseMention]) -> Option<String> {
+    let mut context = vibex_core::vibex_use_route_note(mentions)?;
+    let mut remaining = read::DIGEST_TOTAL_CHARS.saturating_sub(read::digest_fence_overhead());
+    let mut seen = std::collections::BTreeSet::new();
+    let mut digests = Vec::new();
+    for session_id in mentions
+        .iter()
+        .filter(|mention| mention.kind == VibexUseMentionKind::Session)
+        .filter_map(|mention| mention.reference.session_id())
+    {
+        if seen.len() == MAX_REFERENCE_DIGESTS {
+            break;
+        }
+        if !seen.insert(session_id.clone()) {
+            continue;
+        }
+        // Joining digests costs a blank line between each pair.
+        let separator = if digests.is_empty() { 0 } else { 2 };
+        let budget = read::DIGEST_SESSION_CHARS.min(remaining.saturating_sub(separator));
+        if budget < read::DIGEST_MIN_CHARS {
+            break;
+        }
+        if let Ok(Some(digest)) = read::reference_digest(conn, &session_id, budget) {
+            remaining = remaining.saturating_sub(digest.chars().count() + separator);
+            digests.push(digest);
+        }
+    }
+    if !digests.is_empty() {
+        context.push_str("\n\n");
+        context.push_str(&read::fence_reference_digests(&digests));
+    }
+    Some(context)
+}
+
 fn human_identity(identity: &str) -> VibexResult<()> {
     if !(identity.starts_with("human:") || identity.starts_with("operator:"))
         || identity.len() > 256
@@ -426,7 +471,7 @@ impl VibexUseService {
         // The runtime constructs routing instructions from the typed selection.
         // Text, history and arbitrary client-supplied prompt context do not
         // become an authorization credential.
-        request.message.prompt_context = vibex_core::vibex_use_route_note(&request.mentions);
+        request.message.prompt_context = mention_prompt_context(&self.open()?, &request.mentions);
         let coordinator = self.require_coordinator()?;
         let submission_id = coordinator.prepare_submission_with_mentions(
             request.message,
@@ -451,7 +496,7 @@ impl VibexUseService {
         {
             request.message.provenance = MessageProvenance::HumanInput;
         }
-        request.message.prompt_context = vibex_core::vibex_use_route_note(&request.mentions);
+        request.message.prompt_context = mention_prompt_context(&self.open()?, &request.mentions);
         let coordinator = self.require_coordinator()?;
         coordinator.submit_in_background_with_mentions(
             request.message,
@@ -466,14 +511,16 @@ impl VibexUseService {
         granted_by: String,
     ) -> VibexResult<Vec<TimelineItem>> {
         human_identity(&granted_by)?;
+        let prompt_context = mention_prompt_context(&self.open()?, &request.message.mentions);
         self.require_coordinator()?
-            .replace_user_message_with_mentions(
+            .replace_user_message_with_prompt_context(
                 vibex_agent::ReplaceUserMessageRequest {
                     user_sequence: request.user_sequence,
                     expected_end_sequence: request.expected_end_sequence,
                     message: request.message,
                 },
                 &granted_by,
+                prompt_context,
             )
             .await
     }
@@ -1075,6 +1122,13 @@ impl vibex_remote::RemoteTeamService for VibexUseService {
     ) -> VibexResult<Vec<TimelineItem>> {
         self.human_send_message_with_mentions(request, granted_by)
             .await
+    }
+    async fn replace_user_message_with_mentions(
+        &self,
+        request: vibex_core::ReplaceUserMessagePayload,
+        granted_by: String,
+    ) -> Option<VibexResult<Vec<TimelineItem>>> {
+        Some(self.human_replace_user_message(request, granted_by).await)
     }
     async fn set_session_access(
         &self,
