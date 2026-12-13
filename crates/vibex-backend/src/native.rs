@@ -1518,7 +1518,10 @@ impl SidebarBackend for NativeBackend {
             // behind our back.
             let store = UiStateStore::new(runtime.ui_state_path());
             let state = store.load_read_only().map_err(sidebar_state_error)?;
-            Ok(SidebarOrganizationView::from_desktop_ui_state(&state.state).to_remote())
+            let mut snapshot =
+                SidebarOrganizationView::from_desktop_ui_state(&state.state).to_remote();
+            snapshot.vibex_bot_enabled = state.state.developer.vibex_bot_beta;
+            Ok(snapshot)
         })
     }
 
@@ -1779,7 +1782,10 @@ impl SidebarBackend for NativeBackend {
             // by the very next change — a reader would have to press twice for
             // every collapse.
             let saved = store.load_read_only().map_err(sidebar_state_error)?;
-            Ok(SidebarOrganizationView::from_desktop_ui_state(&saved.state).to_remote())
+            let mut snapshot =
+                SidebarOrganizationView::from_desktop_ui_state(&saved.state).to_remote();
+            snapshot.vibex_bot_enabled = saved.state.developer.vibex_bot_beta;
+            Ok(snapshot)
         })
     }
 }

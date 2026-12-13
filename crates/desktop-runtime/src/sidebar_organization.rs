@@ -69,6 +69,7 @@ impl SidebarOrganizationRequest {
 #[derive(Default)]
 pub struct SidebarOrganizationBridge {
     sender: Mutex<Option<mpsc::UnboundedSender<SidebarOrganizationRequest>>>,
+    ui_state_path: Option<PathBuf>,
 }
 
 fn shell_unavailable() -> VibexError {
@@ -1098,6 +1099,13 @@ impl SidebarOrganizationBridge {
         Arc::new(Self::default())
     }
 
+    pub fn with_ui_state_path(ui_state_path: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            sender: Mutex::new(None),
+            ui_state_path: Some(ui_state_path),
+        })
+    }
+
     /// Claims the bridge for a Desktop shell. A later attach replaces the
     /// earlier one so a restarted shell takes over cleanly.
     pub fn attach(&self) -> mpsc::UnboundedReceiver<SidebarOrganizationRequest> {
@@ -1121,10 +1129,16 @@ impl SidebarOrganizationBridge {
             .clone()
             .ok_or_else(shell_unavailable)?;
         sender.send(build(reply)).map_err(|_| shell_unavailable())?;
-        match tokio::time::timeout(SHELL_RESPONSE_TIMEOUT, response).await {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(_)) | Err(_) => Err(shell_unavailable()),
+        let mut snapshot = match tokio::time::timeout(SHELL_RESPONSE_TIMEOUT, response).await {
+            Ok(Ok(outcome)) => outcome?,
+            Ok(Err(_)) | Err(_) => return Err(shell_unavailable()),
+        };
+        if let Some(ui_state_path) = &self.ui_state_path
+            && let Ok(loaded) = UiStateStore::new(ui_state_path).load_read_only()
+        {
+            snapshot.vibex_bot_enabled = loaded.state.developer.vibex_bot_beta;
         }
+        Ok(snapshot)
     }
 }
 

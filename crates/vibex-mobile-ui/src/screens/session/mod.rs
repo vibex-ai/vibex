@@ -40,7 +40,7 @@ use crate::{
 };
 
 mod find;
-mod pager;
+pub(crate) mod pager;
 mod tree;
 mod workbench;
 
@@ -1087,10 +1087,14 @@ impl BotSessionHost {
                 is_paused: signal(false),
                 authority_host_label: signal(SharedString::from("")),
                 is_headless_server: signal(false),
+                runtime_summary: signal(SharedString::from("")),
                 autonomy_label: signal(SharedString::from("")),
                 reply_style_label: signal(SharedString::from("")),
                 execution_policy_label: signal(SharedString::from("")),
+                routines: signal(Vec::new()),
+                waits: signal(Vec::new()),
                 authorized_projects: signal(Vec::new()),
+                managed_sessions: signal(Vec::new()),
                 needs_you: signal(Vec::new()),
                 today: signal(Default::default()),
                 today_collapsed: signal(false),
@@ -1104,14 +1108,20 @@ impl BotSessionHost {
                 error: signal(None),
                 render_avatar: None,
                 on_refresh: noop.clone(),
-                on_toggle_pause: noop_str_bool,
+                on_toggle_pause: noop_str_bool.clone(),
                 on_start_fresh: noop_str.clone(),
+                on_new_thread: noop_str.clone(),
                 on_open_worker_session: noop_str.clone(),
                 on_open_worker_diff: noop_str.clone(),
                 on_dismiss_item: noop_str.clone(),
+                on_cancel_wait: noop_str.clone(),
                 on_start_suggestion: noop_str.clone(),
                 on_dismiss_suggestion: noop_str.clone(),
                 on_toggle_look_around: noop_bool,
+                on_forget_memory: noop_str.clone(),
+                on_toggle_project_auth: noop_str_bool,
+                on_resume_managed_session: noop_str.clone(),
+                on_release_managed_session: noop_str.clone(),
                 on_open_needs_you_session: noop_str.clone(),
                 on_approve_needs_you: noop_str.clone(),
                 on_snooze_needs_you: noop_str.clone(),
@@ -2094,6 +2104,7 @@ fn standard_header(
                 top: header_top,
                 height: theme::HEADER_HEIGHT,
                 mark: Some(icon(agent_icon(&current.agent))),
+                custom_mark: None,
                 title: current.title.clone().into(),
                 title_size: theme::font_detail(),
                 trailing: String::new().into(),
@@ -10436,6 +10447,7 @@ fn menu_row(row: &SidebarRowView, top: f32) -> menu::MenuRow {
         top,
         height: theme::sidebar_row_height(),
         mark,
+        custom_mark: None,
         title: row.title.clone().into(),
         title_size: if matches!(
             row.kind,
@@ -10938,6 +10950,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             });
             let on_long_press_bot: crate::screens::bot_chat::BotSidebarLongPressCallback = {
                 let bots_sig = host.bot.sidebar_bots;
+                let render_avatar = host.bot.chat.render_avatar.clone();
                 let on_select = select_and_close.clone();
                 let on_open_activity = host.bot.chat.on_open_activity.clone();
                 let on_toggle_pause = host.bot.chat.on_toggle_pause.clone();
@@ -10960,6 +10973,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         let fresh_id = bot_id.clone();
                         let left_id = bot_id.clone();
                         let right_id = bot_id.clone();
+                        let avatar_bot_id = bot_id.clone();
+                        let avatar_svg = row.avatar_svg.clone();
+                        let render_avatar = render_avatar.clone();
                         let next_paused = !row.is_paused;
 
                         let on_select = on_select.clone();
@@ -10973,7 +10989,16 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                             key: format!("bot:{bot_id}"),
                             top: (anchor_y - 28.0).max(safe_area().top.0),
                             height: theme::HEADER_HEIGHT,
-                            mark: Some(icon!("bot")),
+                            mark: None,
+                            custom_mark: Some(Rc::new(move || {
+                                crate::screens::bot_chat::render_bot_avatar(
+                                    &render_avatar,
+                                    &avatar_bot_id,
+                                    avatar_svg.as_deref(),
+                                    30.0,
+                                    false,
+                                )
+                            })),
                             title: row.name.clone().into(),
                             title_size: theme::font_detail(),
                             trailing: row.expression_label.clone().into(),
@@ -11457,6 +11482,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                     top: dragged.top,
                     height: theme::sidebar_row_height(),
                     mark: dragged.mark.clone(),
+                    custom_mark: None,
                     title: dragged.title.clone(),
                     title_size: dragged.title_size,
                     trailing: dragged.trailing.clone(),

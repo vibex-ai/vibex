@@ -118,6 +118,13 @@ pub fn track_text_selection() -> TextSelectionGuard {
     }
 }
 
+/// Allocates a pan-lock guard for nested horizontal scroll strips (such as the
+/// sidebar Bot carousel) so horizontal swiping inside the strip pauses outer
+/// pager panning and never triggers a page switch.
+pub fn track_horizontal_scroll() -> TextSelectionGuard {
+    track_text_selection()
+}
+
 impl Pager {
     /// Makes the pager under the current owner and registers it as the one on
     /// screen.

@@ -84,6 +84,9 @@ pub struct MenuRow {
     pub height: f32,
     /// The mark the row leads with.
     pub mark: Option<ImageSrc>,
+    /// Optional custom leading element (e.g., live Bot avatar) rendered instead
+    /// of the monochrome `mark` glyph when present.
+    pub custom_mark: Option<Rc<dyn Fn() -> AnyElement>>,
     /// Its title, at the step the list gives it.
     pub title: SharedString,
     /// The title's type size.
@@ -367,7 +370,9 @@ fn row_card(row: &MenuRow, top: f32, growth: f32) -> View {
         // The card is the row's picture, not a control: a press on it
         // dismisses the menu like a press beside it.
         .pointer_events(PointerEvents::None);
-    if let Some(mark) = row.mark.clone() {
+    if let Some(custom_mark) = row.custom_mark.as_ref() {
+        card = card.child(view().flex_shrink_0().child(custom_mark()));
+    } else if let Some(mark) = row.mark.clone() {
         card = card.child(
             svg(mark)
                 .size(px(theme::ICON_MD))

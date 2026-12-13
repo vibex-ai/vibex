@@ -3540,7 +3540,9 @@ impl DesktopRuntime {
         let recovery_cell;
         let lan_pairing_cell;
         let pairing_route_cell;
-        let sidebar_organization = SidebarOrganizationBridge::new();
+        let sidebar_organization = SidebarOrganizationBridge::with_ui_state_path(
+            config.home_dir.join(DESKTOP_UI_STATE_FILE),
+        );
         let timeline_display_settings = TimelineDisplaySettingsBridge::new();
         let composer_drafts = ComposerDraftsBridge::new();
         // The presentation bridge is separate from the sidebar organization

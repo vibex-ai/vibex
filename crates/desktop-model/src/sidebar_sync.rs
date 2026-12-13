@@ -476,6 +476,7 @@ impl SidebarOrganizationView {
                     scheduled_at_ms: send.scheduled_at_ms,
                 })
                 .collect(),
+            vibex_bot_enabled: false,
         }
     }
 

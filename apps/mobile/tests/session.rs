@@ -5032,7 +5032,10 @@ fn a_folded_thought_has_no_connector() {
 #[component]
 fn BotShell() -> impl IntoElement {
     use vibex_mobile_ui::screens::{
-        bot_activity::{BotItemRowView, BotMemorySummaryView, BotWorkerRowView},
+        bot_activity::{
+            BotAuthorizedProjectRowView, BotItemRowView, BotManagedSessionRowView,
+            BotMemorySummaryView, BotRoutineRowView, BotWorkerRowView,
+        },
         bot_chat::{BotChatBannerView, BotOfferCardView, BotSidebarRowView},
         needs_you_inbox::{NeedsYouCardView, SnoozePresetView},
         session::BotSessionHost,
@@ -5048,6 +5051,8 @@ fn BotShell() -> impl IntoElement {
             expression_label: "Working".to_owned(),
             active_workers: 1,
             needs_you_count: 1,
+            unread_count: 0,
+            is_running: true,
             is_paused: false,
             active: true,
         },
@@ -5058,6 +5063,8 @@ fn BotShell() -> impl IntoElement {
             expression_label: "Idle".to_owned(),
             active_workers: 0,
             needs_you_count: 0,
+            unread_count: 3,
+            is_running: false,
             is_paused: false,
             active: false,
         },
@@ -5104,9 +5111,13 @@ fn BotShell() -> impl IntoElement {
     let activity_expression = bot.activity.expression_label;
     let activity_description = bot.activity.description;
     let activity_host = bot.activity.authority_host_label;
+    let activity_runtime = bot.activity.runtime_summary;
     let activity_autonomy = bot.activity.autonomy_label;
     let activity_reply_style = bot.activity.reply_style_label;
     let activity_execution = bot.activity.execution_policy_label;
+    let activity_routines = bot.activity.routines;
+    let activity_authorized_projects = bot.activity.authorized_projects;
+    let activity_managed_sessions = bot.activity.managed_sessions;
     let activity_memory = bot.activity.memory;
     let activity_workers = bot.activity.workers;
     let activity_items = bot.activity.items;
@@ -5116,16 +5127,40 @@ fn BotShell() -> impl IntoElement {
         activity_expression.set(SharedString::from("Working"));
         activity_description.set(SharedString::from("Release coordinator"));
         activity_host.set(SharedString::from("mac-mini"));
+        activity_runtime.set(SharedString::from("claude · sonnet"));
         activity_autonomy.set(SharedString::from("Standard engineering"));
         activity_reply_style.set(SharedString::from("Concise"));
         activity_execution.set(SharedString::from("Delegate code work to workers"));
+        activity_routines.set(vec![BotRoutineRowView {
+            id: "routine-1".to_owned(),
+            title: "Morning release check".to_owned(),
+            schedule: "Daily 09:00".to_owned(),
+            enabled: true,
+        }]);
+        activity_authorized_projects.set(vec![BotAuthorizedProjectRowView {
+            project_id: "proj_1".to_owned(),
+            name: "vibex".to_owned(),
+            root_path: "/repo/vibex".to_owned(),
+            authorized: true,
+        }]);
+        activity_managed_sessions.set(vec![BotManagedSessionRowView {
+            session_id: "one".to_owned(),
+            title: "Release branch triage".to_owned(),
+            project_name: "vibex".to_owned(),
+            custody_label: "Bot controlled".to_owned(),
+            is_paused_by_human: false,
+        }]);
         activity_memory.set(BotMemorySummaryView {
+            home_dir: "/home/dev/.vibex/bots/nova/home".to_owned(),
             global_lines: 12,
             global_max_lines: 200,
             global_kib: 2,
             global_max_kib: 64,
             has_soul_drift: false,
             excerpt: "Remember mobile conventions".to_owned(),
+            soul_excerpt: "Stay concise and verify tests.".to_owned(),
+            topics: Vec::new(),
+            recent_journal: Vec::new(),
             look_around_enabled: true,
             look_around_interval_minutes: 30,
         });
@@ -5203,22 +5238,23 @@ fn bot_sidebar_chat_banner_activity_and_needs_you_wire_end_to_end() {
     app.press("role:button[Authorize project]").unwrap();
     app.wait_for("Authorized").unwrap();
 
-    // 2. Tapping the centered Bot avatar/name opens the full-screen Bot Detail page.
+    // 2. Tapping the centered Bot avatar/name opens the full-screen Desktop-aligned Bot Detail page.
     app.press("id:mobile-bot-chat-header-avatar").unwrap();
     app.wait_for("id:bot-detail-page").unwrap();
-    app.wait_for("Fix mobile Bot banner").unwrap();
+    app.wait_for("claude · sonnet").unwrap();
+    app.wait_for("Morning release check").unwrap();
+    app.wait_for("Every 30 min").unwrap();
+    app.wait_for("Standard engineering").unwrap();
     app.wait_for("#7 Ship mobile Bot integration").unwrap();
 
-    // Switch through NeedsYou, Runtime, Memory, and Controls tabs inside the segmented pill bar.
-    app.press("id:bot-detail-tab-needs-you").unwrap();
-    app.wait_for("Standard engineering").unwrap();
-    app.press("id:bot-detail-tab-runtime").unwrap();
-    app.wait_for("Authority host").unwrap();
-    app.wait_for("Look around: every 30m").unwrap();
-    app.press("id:bot-detail-tab-memory").unwrap();
+    // Switch through Library and Computer tabs aligned with Desktop's Bot Inspector.
+    app.press("id:bot-detail-tab-library").unwrap();
     app.wait_for("Remember mobile conventions").unwrap();
-    app.press("id:bot-detail-tab-controls").unwrap();
-    app.wait_for("Start fresh").unwrap();
+    app.wait_for("Stay concise and verify tests.").unwrap();
+    app.press("id:bot-detail-tab-computer").unwrap();
+    app.wait_for("Host & home workspace").unwrap();
+    app.wait_for("Release branch triage").unwrap();
+    app.wait_for("Fix mobile Bot banner").unwrap();
 
     // System back dismisses the full-screen Bot Detail page.
     app.back().unwrap();
@@ -5233,12 +5269,14 @@ fn bot_sidebar_chat_banner_activity_and_needs_you_wire_end_to_end() {
     app.wait_for_gone("Approve release push", std::time::Duration::from_secs(3))
         .unwrap();
 
-    // 4. Opening the sessions drawer reveals the horizontal Bots strip above Projects.
+    // 4. Opening the sessions drawer reveals the horizontal Bots strip with unread badge above Projects.
     app.press("role:button[Sessions]").unwrap();
     app.wait_for("Bots").unwrap();
     app.wait_for("Needs you · 1").unwrap();
     app.wait_for("id:mobile-sidebar-bot-bot-nova").unwrap();
     app.wait_for("id:mobile-sidebar-bot-bot-echo").unwrap();
+    app.wait_for("id:mobile-sidebar-bot-unread-bot-echo")
+        .unwrap();
 
     // 5. Long-pressing a Bot tile lifts its context menu with reorder actions.
     app.long_press("id:mobile-sidebar-bot-bot-nova").unwrap();

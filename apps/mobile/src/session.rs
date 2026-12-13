@@ -939,12 +939,16 @@ impl SessionService {
         let sidebar_collapsed = sidebar::LocalSidebarCollapseState::load_for_host(&host_id);
         let sidebar_session_sort = sidebar::load_sidebar_session_sort_for_host(&host_id);
         let workspace_records = signal(Vec::new());
+        let session_records = signal(Vec::new());
+        let unread = signal(Vec::new());
         let alive = Rc::new(Cell::new(true));
         let bots = crate::bot::BotController::new(
             bot_backend,
             backend.clone(),
             alive.clone(),
             workspace_records,
+            session_records,
+            unread,
         );
         let service = Self {
             bundle_host_id: Rc::new(host_id),
@@ -972,10 +976,10 @@ impl SessionService {
             folder_scope: signal((None, None)),
             move_open: signal(None),
             sessions: signal(Vec::new()),
-            session_records: signal(Vec::new()),
+            session_records,
             active: signal(None),
             pinned: signal(load_pins()),
-            unread: signal(Vec::new()),
+            unread,
             auto_continue_sessions: signal(Vec::new()),
             timeline: signal(Vec::new()),
             conversation: signal(ConversationState::Ready),
@@ -2846,13 +2850,23 @@ impl SessionService {
                         .collect();
                 }
                 self.session_records.set(sessions.clone());
+                self.bots.sync_sessions_and_unread();
                 // The transcript is projected from these records (the Agent
                 // that ran a turn is one of them), and it was projected before
                 // the first listing arrived: project it again so a turn's
                 // header draws its Agent's logo rather than the default one.
                 self.publish();
                 if !active_exists {
-                    if let Some(first) = sessions.first() {
+                    let excluded = self.bots.excluded_ids().get_untracked();
+                    let first_non_bot = sessions
+                        .iter()
+                        .find(|session| !excluded.is_bot_session(session));
+                    let initial = if self.bots.is_feature_enabled() {
+                        first_non_bot.or_else(|| sessions.first())
+                    } else {
+                        first_non_bot
+                    };
+                    if let Some(first) = initial {
                         self.open(first.id.as_str());
                     } else {
                         self.clear_active_session();
@@ -9050,6 +9064,8 @@ impl SessionService {
         self.new_filing_choices.set(filing_choices);
         self.pinned.set(snapshot.pinned_session_ids.clone());
         self.unread.set(snapshot.unread_session_ids.clone());
+        self.bots.set_feature_enabled(snapshot.vibex_bot_enabled);
+        self.bots.sync_sessions_and_unread();
         let mut auto = snapshot
             .auto_continue_session_ids
             .iter()
@@ -9374,12 +9390,23 @@ impl SessionService {
             .and_then(|id| VibexSessionId::parse(id).ok());
         let filters = self.sidebar_session_filters.get();
         let sort = sidebar::to_desktop_session_sort(self.sidebar_session_sort.get());
+        let excluded = self.bots.excluded_ids().get();
         self.workspace_records.with(|workspaces| {
             self.session_records.with(|sessions| {
+                let visible_workspaces: Vec<WorkspaceSummary> = workspaces
+                    .iter()
+                    .filter(|space| !excluded.is_bot_workspace(space))
+                    .cloned()
+                    .collect();
+                let visible_sessions: Vec<AgentSession> = sessions
+                    .iter()
+                    .filter(|session| !excluded.is_bot_session(session))
+                    .cloned()
+                    .collect();
                 sidebar::project_rows(
                     view,
-                    workspaces,
-                    sessions,
+                    &visible_workspaces,
+                    &visible_sessions,
                     active.as_ref(),
                     query,
                     filters,
@@ -9562,9 +9589,20 @@ impl SessionService {
     }
 
     fn collapse_sidebar_projects(&self) {
+        let excluded = self.bots.excluded_ids().get_untracked();
         let project_ids = self.workspace_records.with(|workspaces| {
             self.session_records.with(|sessions| {
-                sidebar::projects(workspaces, sessions)
+                let visible_workspaces: Vec<WorkspaceSummary> = workspaces
+                    .iter()
+                    .filter(|space| !excluded.is_bot_workspace(space))
+                    .cloned()
+                    .collect();
+                let visible_sessions: Vec<AgentSession> = sessions
+                    .iter()
+                    .filter(|session| !excluded.is_bot_session(session))
+                    .cloned()
+                    .collect();
+                sidebar::projects(&visible_workspaces, &visible_sessions)
                     .into_iter()
                     .map(|project| project.id)
                     .collect::<Vec<_>>()
@@ -10186,6 +10224,11 @@ impl SessionService {
         if !self.new_session_open.get_untracked() {
             return;
         }
+        let excluded = self.bots.excluded_ids().get_untracked();
+        let spaces: Vec<WorkspaceSummary> = spaces
+            .into_iter()
+            .filter(|space| !excluded.is_bot_workspace(space))
+            .collect();
         let workspace_choices = spaces
             .iter()
             .map(|space| WorkspaceChoice {

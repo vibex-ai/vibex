@@ -5,13 +5,15 @@ use std::rc::Rc;
 
 use nsh_base::button;
 use nsh_core::{
-    AccessibilityRole,
+    AccessibilityRole, TouchEvent, TouchPhase,
     element::{ClaimRequest, ImageSrc, PointerEvents, PressEvent, ResponderEvent, TouchClaim},
     prelude::*,
 };
 
 use crate::{
-    copy, theme,
+    copy,
+    screens::session::pager,
+    theme,
     ui::{action, surface},
 };
 
@@ -47,6 +49,8 @@ pub struct BotSidebarRowView {
     pub expression_label: String,
     pub active_workers: usize,
     pub needs_you_count: usize,
+    pub unread_count: usize,
+    pub is_running: bool,
     pub is_paused: bool,
     pub active: bool,
 }
@@ -121,8 +125,6 @@ pub(crate) fn render_bot_avatar(
         .items_center()
         .justify_center()
         .bg(theme::block_surface)
-        .border_1()
-        .border_color(theme::border_subtle)
         .child(
             svg(icon!("bot"))
                 .size(px(icon_size))
@@ -251,8 +253,6 @@ pub fn bot_chat_header(
                                         .gap(px(5.0))
                                         .rounded_full()
                                         .bg(theme::header_pane)
-                                        .border_1()
-                                        .border_color(theme::border_subtle)
                                         .shadow(theme::floating_pane_shadow())
                                         .child(when(
                                             move || {
@@ -384,8 +384,6 @@ pub fn bot_chat_notices(host: BotChatBannerHost) -> impl IntoElement {
                             .py(px(theme::SPACING_SM))
                             .rounded(px(14.0))
                             .bg(theme::block_surface)
-                            .border_1()
-                            .border_color(theme::border_subtle)
                             .child(
                                 text(move || {
                                     banner.with(|b| {
@@ -445,8 +443,6 @@ pub fn bot_chat_notices(host: BotChatBannerHost) -> impl IntoElement {
                             .py(px(theme::SPACING_SM))
                             .rounded(px(14.0))
                             .bg(theme::block_surface)
-                            .border_1()
-                            .border_color(theme::border_subtle)
                             .child(
                                 svg(icon!("sparkles"))
                                     .size(px(14.0))
@@ -493,8 +489,6 @@ pub fn bot_chat_notices(host: BotChatBannerHost) -> impl IntoElement {
                                     .py(px(theme::SPACING_SM))
                                     .rounded(px(14.0))
                                     .bg(theme::block_surface)
-                                    .border_1()
-                                    .border_color(theme::border_subtle)
                                     .child(
                                         view()
                                             .flex_1()
@@ -642,8 +636,6 @@ pub fn bot_sidebar_section(
                                     .px(px(10.0))
                                     .rounded_full()
                                     .bg(theme::accent_yellow().opacity(0.16))
-                                    .border_1()
-                                    .border_color(theme::accent_yellow().opacity(0.35))
                                     .items_center()
                                     .justify_center()
                                     .active(|style| style.opacity(0.65))
@@ -669,261 +661,325 @@ pub fn bot_sidebar_section(
                             }
                         })),
                 )
-                .child(
-                    scroll().horizontal().scrollbar(false).w_full().child(
-                        view()
-                            .flex_row()
-                            .items_start()
-                            .gap(px(BOT_TILE_GAP))
-                            .px(px(theme::SPACING_XL))
-                            .py(px(theme::SPACING_XS))
-                            .child(each(
-                                move || bots.get(),
-                                |row| row.bot_id.clone(),
-                                move |row, _| {
-                                    let bot_id = row.with_untracked(|r| r.bot_id.clone());
-                                    let menu_key = format!("bot:{bot_id}");
-                                    let render_avatar = render_avatar.clone();
-                                    let armed_menu_key = armed_menu_key.clone();
-                                    let on_dismiss_menu = on_dismiss_menu.clone();
-                                    let on_select = on_select_bot.clone();
-                                    let on_long_press = on_long_press_bot.clone();
-                                    let on_reorder = on_reorder_bot.clone();
+                .child({
+                    let touch_lock = pager::track_horizontal_scroll();
+                    let scroll_lock = pager::track_horizontal_scroll();
+                    let drag_lock = pager::track_horizontal_scroll();
+                    scroll()
+                        .horizontal()
+                        .scrollbar(false)
+                        .w_full()
+                        .on_touch(move |event: &TouchEvent| match event.phase {
+                            TouchPhase::Start => touch_lock.set_active(true),
+                            TouchPhase::End | TouchPhase::Cancel => touch_lock.set_active(false),
+                            TouchPhase::Move => {}
+                        })
+                        .on_scroll_drag_start(move |_: &Point<Points>| scroll_lock.set_active(true))
+                        .on_scroll_drag_end(move |_: &Point<Points>| scroll_lock.set_active(false))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_start()
+                                .gap(px(BOT_TILE_GAP))
+                                .px(px(theme::SPACING_XL))
+                                .py(px(theme::SPACING_XS))
+                                .child(each(
+                                    move || bots.get(),
+                                    |row| row.bot_id.clone(),
+                                    move |row, _| {
+                                        let bot_id = row.with_untracked(|r| r.bot_id.clone());
+                                        let menu_key = format!("bot:{bot_id}");
+                                        let render_avatar = render_avatar.clone();
+                                        let armed_menu_key = armed_menu_key.clone();
+                                        let on_dismiss_menu = on_dismiss_menu.clone();
+                                        let on_select = on_select_bot.clone();
+                                        let on_long_press = on_long_press_bot.clone();
+                                        let on_reorder = on_reorder_bot.clone();
 
-                                    let claim_key = menu_key.clone();
-                                    let claim_id = bot_id.clone();
-                                    let grant_id = bot_id.clone();
-                                    let move_id = bot_id.clone();
-                                    let release_id = bot_id.clone();
-                                    let cancel_id = bot_id.clone();
-                                    let press_id = bot_id.clone();
-                                    let shift_id = bot_id.clone();
-                                    let z_id = bot_id.clone();
-                                    let dragged_id = bot_id.clone();
-                                    let avatar_id = bot_id.clone();
+                                        let claim_key = menu_key.clone();
+                                        let claim_id = bot_id.clone();
+                                        let grant_id = bot_id.clone();
+                                        let move_id = bot_id.clone();
+                                        let release_id = bot_id.clone();
+                                        let cancel_id = bot_id.clone();
+                                        let press_id = bot_id.clone();
+                                        let shift_id = bot_id.clone();
+                                        let z_id = bot_id.clone();
+                                        let dragged_id = bot_id.clone();
+                                        let avatar_id = bot_id.clone();
+                                        let unread_test_id =
+                                            format!("mobile-sidebar-bot-unread-{bot_id}");
 
-                                    let is_dragged = computed(move || {
-                                        drag.with(|d| {
-                                            d.as_ref().is_some_and(|s| s.bot_id == dragged_id)
-                                        })
-                                    });
+                                        let is_dragged = computed(move || {
+                                            drag.with(|d| {
+                                                d.as_ref().is_some_and(|s| s.bot_id == dragged_id)
+                                            })
+                                        });
 
-                                    let tile_name = row.with_untracked(|r| r.name.clone());
-                                    view()
-                                        .test_id(&format!("mobile-sidebar-bot-{bot_id}"))
-                                        .role(AccessibilityRole::Button)
-                                        .label(tile_name)
-                                        .focusable(true)
-                                        .w(px(BOT_TILE_WIDTH))
-                                        .flex_shrink_0()
-                                        .flex_col()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .py(px(2.0))
-                                        .rounded(px(16.0))
-                                        .active(|style| style.opacity(0.7))
-                                        .relative()
-                                        .z_index(move || {
-                                            if drag.with(|d| {
-                                                d.as_ref().is_some_and(|s| s.bot_id == z_id)
-                                            }) {
-                                                10
-                                            } else {
-                                                1
-                                            }
-                                        })
-                                        .translate_x(move || {
-                                            px(drag.with(|state| {
-                                                let Some(active_drag) = state.as_ref() else {
-                                                    return 0.0;
-                                                };
-                                                if active_drag.bot_id == shift_id {
-                                                    return active_drag.delta_x;
+                                        let tile_name = row.with_untracked(|r| r.name.clone());
+                                        view()
+                                            .test_id(&format!("mobile-sidebar-bot-{bot_id}"))
+                                            .role(AccessibilityRole::Button)
+                                            .label(tile_name)
+                                            .focusable(true)
+                                            .w(px(BOT_TILE_WIDTH))
+                                            .flex_shrink_0()
+                                            .flex_col()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .py(px(2.0))
+                                            .rounded(px(16.0))
+                                            .active(|style| style.opacity(0.7))
+                                            .relative()
+                                            .z_index(move || {
+                                                if drag.with(|d| {
+                                                    d.as_ref().is_some_and(|s| s.bot_id == z_id)
+                                                }) {
+                                                    10
+                                                } else {
+                                                    1
                                                 }
-                                                bots.with(|list| {
-                                                    let Some(idx) = list
-                                                        .iter()
-                                                        .position(|r| r.bot_id == shift_id)
-                                                    else {
+                                            })
+                                            .translate_x(move || {
+                                                px(drag.with(|state| {
+                                                    let Some(active_drag) = state.as_ref() else {
                                                         return 0.0;
                                                     };
-                                                    sibling_shift_x(idx, list.len(), active_drag)
-                                                })
-                                            }))
-                                        })
-                                        .on_press(move || {
-                                            if drag.with_untracked(Option::is_some) {
-                                                return;
-                                            }
-                                            on_select(&press_id);
-                                        })
-                                        .on_long_press(move |event: &PressEvent| {
-                                            crate::motion::tick();
-                                            let snapshot = row.get_untracked();
-                                            on_long_press(&snapshot, event.page_position.y.0);
-                                        })
-                                        .claim_touches(TouchClaim::on_move().ask(
-                                            move |request: &ClaimRequest| {
-                                                let armed = armed_menu_key().as_deref()
-                                                    == Some(claim_key.as_str())
-                                                    || drag.with_untracked(|d| {
-                                                        d.as_ref()
-                                                            .is_some_and(|s| s.bot_id == claim_id)
-                                                    });
-                                                if armed
-                                                    && request.event.gesture.delta.x.0.abs()
-                                                        > BOT_DRAG_SLOP
-                                                {
-                                                    request.claim();
-                                                }
-                                            },
-                                        ))
-                                        .keep_touches(true)
-                                        .on_responder_grant(move |ev: &ResponderEvent| {
-                                            on_dismiss_menu();
-                                            let start_index = bots.with_untracked(|list| {
-                                                list.iter()
-                                                    .position(|r| r.bot_id == grant_id)
-                                                    .unwrap_or(0)
-                                            });
-                                            drag.set(Some(BotStripDrag {
-                                                bot_id: grant_id.clone(),
-                                                start_index,
-                                                delta_x: ev.gesture.delta.x.0,
-                                            }));
-                                        })
-                                        .on_responder_move(move |ev: &ResponderEvent| {
-                                            drag.update(|state| {
-                                                if let Some(active) = state.as_mut()
-                                                    && active.bot_id == move_id
-                                                {
-                                                    active.delta_x = ev.gesture.delta.x.0;
-                                                }
-                                            });
-                                        })
-                                        .on_responder_release(move |_: &ResponderEvent| {
-                                            let finished = drag.with_untracked(|state| {
-                                                state
-                                                    .as_ref()
-                                                    .filter(|s| s.bot_id == release_id)
-                                                    .cloned()
-                                            });
-                                            if let Some(active) = finished {
-                                                drag.set(None);
-                                                let steps = drag_steps_for_delta(active.delta_x);
-                                                if steps != 0 {
-                                                    on_reorder(&active.bot_id, steps);
-                                                }
-                                            }
-                                        })
-                                        .on_responder_terminate(move |_: &ResponderEvent| {
-                                            let ours = drag.with_untracked(|state| {
-                                                state
-                                                    .as_ref()
-                                                    .is_some_and(|s| s.bot_id == cancel_id)
-                                            });
-                                            if ours {
-                                                drag.set(None);
-                                            }
-                                        })
-                                        .child(
-                                            // Larger animated Bot avatar stage with subtle active ring
-                                            view()
-                                                .relative()
-                                                .size(px(58.0))
-                                                .rounded(px(20.0))
-                                                .items_center()
-                                                .justify_center()
-                                                .bg(move || {
-                                                    if is_dragged.get() || row.with(|r| r.active) {
-                                                        theme::sidebar_selected_bg()
-                                                    } else {
-                                                        theme::block_surface().opacity(0.55)
+                                                    if active_drag.bot_id == shift_id {
+                                                        return active_drag.delta_x;
                                                     }
-                                                })
-                                                .border_1()
-                                                .border_color(move || {
-                                                    if is_dragged.get() {
-                                                        theme::primary().opacity(0.65)
-                                                    } else if row.with(|r| r.active) {
-                                                        theme::primary().opacity(0.42)
-                                                    } else {
-                                                        theme::border_subtle().opacity(0.5)
-                                                    }
-                                                })
-                                                .style_when(
-                                                    move || is_dragged.get(),
-                                                    |style| {
-                                                        style.shadow(theme::floating_pane_shadow())
-                                                    },
-                                                )
-                                                .child(dynamic(move || {
-                                                    let fallback_svg =
-                                                        row.with(|r| r.avatar_svg.clone());
-                                                    render_bot_avatar(
-                                                        &render_avatar,
-                                                        &avatar_id,
-                                                        fallback_svg.as_deref(),
-                                                        48.0,
-                                                        false,
-                                                    )
+                                                    bots.with(|list| {
+                                                        let Some(idx) = list
+                                                            .iter()
+                                                            .position(|r| r.bot_id == shift_id)
+                                                        else {
+                                                            return 0.0;
+                                                        };
+                                                        sibling_shift_x(
+                                                            idx,
+                                                            list.len(),
+                                                            active_drag,
+                                                        )
+                                                    })
                                                 }))
-                                                // Compact status badge dot at bottom-right
-                                                .child(when(
-                                                    move || {
-                                                        row.with(|r| {
-                                                            r.needs_you_count > 0
-                                                                || r.is_paused
-                                                                || r.active_workers > 0
-                                                        })
-                                                    },
-                                                    move || {
-                                                        view()
-                                                            .absolute()
-                                                            .right(px(2.0))
-                                                            .bottom(px(2.0))
-                                                            .size(px(10.0))
-                                                            .rounded_full()
-                                                            .border_2()
-                                                            .border_color(theme::sidebar_bg)
-                                                            .bg(move || {
-                                                                row.with(|r| {
-                                                                    if r.needs_you_count > 0 {
-                                                                        theme::accent_yellow()
-                                                                    } else if r.is_paused {
-                                                                        theme::text_muted()
-                                                                    } else {
-                                                                        theme::accent_green()
-                                                                    }
-                                                                })
+                                            })
+                                            .on_press(move || {
+                                                if drag.with_untracked(Option::is_some) {
+                                                    return;
+                                                }
+                                                on_select(&press_id);
+                                            })
+                                            .on_long_press(move |event: &PressEvent| {
+                                                crate::motion::tick();
+                                                let snapshot = row.get_untracked();
+                                                on_long_press(&snapshot, event.page_position.y.0);
+                                            })
+                                            .claim_touches(TouchClaim::on_move().ask(
+                                                move |request: &ClaimRequest| {
+                                                    let armed = armed_menu_key().as_deref()
+                                                        == Some(claim_key.as_str())
+                                                        || drag.with_untracked(|d| {
+                                                            d.as_ref().is_some_and(|s| {
+                                                                s.bot_id == claim_id
                                                             })
-                                                            .pointer_events(PointerEvents::None)
-                                                    },
-                                                )),
-                                        )
-                                        .child(
-                                            text(move || row.with(|r| r.name.clone()))
-                                                .truncate()
-                                                .w_full()
-                                                .text_center()
-                                                .text_size(px(theme::font_caption()))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .style_when(
-                                                    move || row.with(|r| r.active),
-                                                    |style| style.font_weight(FontWeight::SEMIBOLD),
-                                                )
-                                                .text_color(move || {
-                                                    if row.with(|r| r.active) {
-                                                        theme::foreground()
-                                                    } else {
-                                                        theme::sidebar_text_secondary()
+                                                        });
+                                                    if armed
+                                                        && request.event.gesture.delta.x.0.abs()
+                                                            > BOT_DRAG_SLOP
+                                                    {
+                                                        request.claim();
                                                     }
-                                                }),
-                                        )
-                                },
-                            )),
-                    ),
-                )
+                                                },
+                                            ))
+                                            .keep_touches(true)
+                                            .on_responder_grant(move |ev: &ResponderEvent| {
+                                                drag_lock.set_active(true);
+                                                on_dismiss_menu();
+                                                let start_index = bots.with_untracked(|list| {
+                                                    list.iter()
+                                                        .position(|r| r.bot_id == grant_id)
+                                                        .unwrap_or(0)
+                                                });
+                                                drag.set(Some(BotStripDrag {
+                                                    bot_id: grant_id.clone(),
+                                                    start_index,
+                                                    delta_x: ev.gesture.delta.x.0,
+                                                }));
+                                            })
+                                            .on_responder_move(move |ev: &ResponderEvent| {
+                                                drag.update(|state| {
+                                                    if let Some(active) = state.as_mut()
+                                                        && active.bot_id == move_id
+                                                    {
+                                                        active.delta_x = ev.gesture.delta.x.0;
+                                                    }
+                                                });
+                                            })
+                                            .on_responder_release(move |_: &ResponderEvent| {
+                                                drag_lock.set_active(false);
+                                                let finished = drag.with_untracked(|state| {
+                                                    state
+                                                        .as_ref()
+                                                        .filter(|s| s.bot_id == release_id)
+                                                        .cloned()
+                                                });
+                                                if let Some(active) = finished {
+                                                    drag.set(None);
+                                                    let steps =
+                                                        drag_steps_for_delta(active.delta_x);
+                                                    if steps != 0 {
+                                                        on_reorder(&active.bot_id, steps);
+                                                    }
+                                                }
+                                            })
+                                            .on_responder_terminate(move |_: &ResponderEvent| {
+                                                drag_lock.set_active(false);
+                                                let ours = drag.with_untracked(|state| {
+                                                    state
+                                                        .as_ref()
+                                                        .is_some_and(|s| s.bot_id == cancel_id)
+                                                });
+                                                if ours {
+                                                    drag.set(None);
+                                                }
+                                            })
+                                            .child(
+                                                // Borderless tinted avatar stage
+                                                view()
+                                                    .relative()
+                                                    .size(px(58.0))
+                                                    .rounded(px(20.0))
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .bg(move || {
+                                                        if is_dragged.get()
+                                                            || row.with(|r| r.active)
+                                                        {
+                                                            theme::sidebar_selected_bg()
+                                                        } else {
+                                                            theme::block_surface()
+                                                        }
+                                                    })
+                                                    .style_when(
+                                                        move || is_dragged.get(),
+                                                        |style| {
+                                                            style.shadow(
+                                                                theme::floating_pane_shadow(),
+                                                            )
+                                                        },
+                                                    )
+                                                    .child(dynamic(move || {
+                                                        let fallback_svg =
+                                                            row.with(|r| r.avatar_svg.clone());
+                                                        render_bot_avatar(
+                                                            &render_avatar,
+                                                            &avatar_id,
+                                                            fallback_svg.as_deref(),
+                                                            48.0,
+                                                            false,
+                                                        )
+                                                    }))
+                                                    // Top-right borderless unread count badge
+                                                    .child(when(
+                                                        move || row.with(|r| r.unread_count > 0),
+                                                        {
+                                                            let unread_test_id =
+                                                                unread_test_id.clone();
+                                                            move || {
+                                                                view()
+                                                                    .test_id(&unread_test_id)
+                                                                    .absolute()
+                                                                    .top(px(-3.0))
+                                                                    .right(px(-3.0))
+                                                                    .h(px(18.0))
+                                                                    .min_w(px(18.0))
+                                                                    .px(px(5.0))
+                                                                    .rounded_full()
+                                                                    .bg(theme::accent_green)
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .pointer_events(
+                                                                        PointerEvents::None,
+                                                                    )
+                                                                    .child(
+                                                                        text(move || {
+                                                                            let count = row.with(
+                                                                                |r| r.unread_count,
+                                                                            );
+                                                                            if count > 99 {
+                                                                                "99+".to_owned()
+                                                                            } else {
+                                                                                count.to_string()
+                                                                            }
+                                                                        })
+                                                                        .text_size(px(10.0))
+                                                                        .font_weight(
+                                                                            FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(
+                                                                            theme::primary_foreground,
+                                                                        ),
+                                                                    )
+                                                            }
+                                                        },
+                                                    ))
+                                                    // Bottom-right borderless status dot
+                                                    .child(when(
+                                                        move || {
+                                                            row.with(|r| {
+                                                                r.needs_you_count > 0
+                                                                    || r.is_paused
+                                                                    || r.is_running
+                                                                    || r.active_workers > 0
+                                                            })
+                                                        },
+                                                        move || {
+                                                            view()
+                                                                .absolute()
+                                                                .right(px(3.0))
+                                                                .bottom(px(3.0))
+                                                                .size(px(9.0))
+                                                                .rounded_full()
+                                                                .bg(move || {
+                                                                    row.with(|r| {
+                                                                        if r.needs_you_count > 0 {
+                                                                            theme::accent_yellow()
+                                                                        } else if r.is_paused {
+                                                                            theme::text_muted()
+                                                                        } else {
+                                                                            theme::accent_green()
+                                                                        }
+                                                                    })
+                                                                })
+                                                                .pointer_events(PointerEvents::None)
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                text(move || row.with(|r| r.name.clone()))
+                                                    .truncate()
+                                                    .w_full()
+                                                    .text_center()
+                                                    .text_size(px(theme::font_caption()))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .style_when(
+                                                        move || row.with(|r| r.active),
+                                                        |style| {
+                                                            style.font_weight(FontWeight::SEMIBOLD)
+                                                        },
+                                                    )
+                                                    .text_color(move || {
+                                                        if row.with(|r| r.active) {
+                                                            theme::foreground()
+                                                        } else {
+                                                            theme::sidebar_text_secondary()
+                                                        }
+                                                    }),
+                                            )
+                                    },
+                                )),
+                        )
+                })
         },
     )
 }

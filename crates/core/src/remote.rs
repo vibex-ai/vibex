@@ -5695,6 +5695,11 @@ pub struct RemoteSidebarOrganizationSnapshot {
     /// sets it; the holder is what acts on it.
     #[serde(default)]
     pub manual_queue_session_ids: Vec<String>,
+    /// Whether the Desktop host currently has the Vibex Bot feature enabled
+    /// (`developer.vibex_bot_beta`). Compact clients mirror this gate and hide
+    /// Bot surfaces when false.
+    #[serde(default)]
+    pub vibex_bot_enabled: bool,
 }
 
 /// One message in the holder's pre-send queue, as the holder publishes it.

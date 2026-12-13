@@ -315,6 +315,9 @@ pub fn projects(workspaces: &[WorkspaceSummary], sessions: &[AgentSession]) -> V
     let mut projects = Vec::new();
     let temporary = || copy::text("Temporary sessions", "临时会话", "暫時工作階段").to_owned();
     for space in workspaces {
+        if vibex_core::is_bot_home_root_path(&space.workspace.root_path, None) {
+            continue;
+        }
         let id = space.project.id.as_str().to_owned();
         if seen.insert(id.clone()) {
             let label = if space.project.is_temporary() {
@@ -326,6 +329,9 @@ pub fn projects(workspaces: &[WorkspaceSummary], sessions: &[AgentSession]) -> V
         }
     }
     for session in sessions {
+        if vibex_core::is_bot_home_root_path(&session.workspace_root, None) {
+            continue;
+        }
         let id = session.project_id.as_str().to_owned();
         if seen.insert(id.clone()) {
             let label = if vibex_core::workspace::is_temporary_session_root(std::path::Path::new(
@@ -358,8 +364,18 @@ pub fn project_rows(
     filters: SidebarSessionFilters,
     sort: SidebarSessionSort,
 ) -> Vec<SidebarRow> {
-    let projects = projects(spaces, sessions);
-    let workspaces = spaces
+    let visible_spaces: Vec<WorkspaceSummary> = spaces
+        .iter()
+        .filter(|space| !vibex_core::is_bot_home_root_path(&space.workspace.root_path, None))
+        .cloned()
+        .collect();
+    let visible_sessions: Vec<AgentSession> = sessions
+        .iter()
+        .filter(|session| !vibex_core::is_bot_home_root_path(&session.workspace_root, None))
+        .cloned()
+        .collect();
+    let projects = projects(&visible_spaces, &visible_sessions);
+    let workspaces = visible_spaces
         .iter()
         .map(|space| {
             let id = space.workspace.id.as_str().to_owned();
@@ -380,7 +396,7 @@ pub fn project_rows(
             view,
             projects: &projects,
             workspaces: &workspaces,
-            sessions,
+            sessions: &visible_sessions,
             selected_session_id: active,
             query,
         },
@@ -3312,5 +3328,78 @@ mod tests {
         config.data_dir = Some(dir.path().to_path_buf());
         let mut app = nsh_testing::Headless::start(config).unwrap();
         app.wait_for("sidebar-sort-storage-ok").unwrap();
+    }
+
+    #[test]
+    fn bot_home_workspaces_and_sessions_are_excluded_from_projects_and_rows() {
+        let bot_project_id = vibex_core::ProjectId::new();
+        let bot_ws_id = vibex_core::WorkspaceId::new();
+        let bot_space = WorkspaceSummary {
+            project: vibex_core::ProjectRecord {
+                id: bot_project_id.clone(),
+                name: "Nova".to_owned(),
+                root_path: "/home/user/.vibex/bots/nova/home".to_owned(),
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            },
+            workspace: vibex_core::WorkspaceRecord {
+                id: bot_ws_id,
+                project_id: bot_project_id.clone(),
+                root_path: "/home/user/.vibex/bots/nova/home".to_owned(),
+                mode: WorkspaceMode::CurrentCheckout,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            },
+            git_branch: None,
+        };
+        let human_project_id = vibex_core::ProjectId::new();
+        let human_ws_id = vibex_core::WorkspaceId::new();
+        let human_space = WorkspaceSummary {
+            project: vibex_core::ProjectRecord {
+                id: human_project_id.clone(),
+                name: "vibex".to_owned(),
+                root_path: "/repo/vibex".to_owned(),
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            },
+            workspace: vibex_core::WorkspaceRecord {
+                id: human_ws_id,
+                project_id: human_project_id.clone(),
+                root_path: "/repo/vibex".to_owned(),
+                mode: WorkspaceMode::CurrentCheckout,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            },
+            git_branch: Some("main".to_owned()),
+        };
+
+        let mut bot_session = session("bot", "bot", "Nova home");
+        bot_session.project_id = bot_project_id.clone();
+        bot_session.workspace_id = bot_space.workspace.id.clone();
+        bot_session.workspace_root = "/home/user/.vibex/bots/nova/home".to_owned();
+        let mut human_session = session("human", "human", "Fix bug");
+        human_session.project_id = human_project_id.clone();
+        human_session.workspace_id = human_space.workspace.id.clone();
+        human_session.workspace_root = "/repo/vibex".to_owned();
+
+        let spaces = vec![bot_space, human_space];
+        let sessions = vec![bot_session, human_session];
+
+        let projs = projects(&spaces, &sessions);
+        assert_eq!(projs.len(), 1);
+        assert_eq!(projs[0].id, human_project_id.as_str());
+
+        let rows = project_rows(
+            &SidebarOrganizationView::default(),
+            &spaces,
+            &sessions,
+            None,
+            "",
+            SidebarSessionFilters::default(),
+            SidebarSessionSort::Created,
+        );
+        assert!(rows.iter().all(|row| row.id() != "session_bot"));
+        assert!(rows.iter().all(|row| row.id() != bot_project_id.as_str()));
+        assert!(rows.iter().any(|row| row.id() == "session_human"));
     }
 }
