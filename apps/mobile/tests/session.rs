@@ -5032,7 +5032,7 @@ fn a_folded_thought_has_no_connector() {
 #[component]
 fn BotShell() -> impl IntoElement {
     use vibex_mobile_ui::screens::{
-        bot_activity::{BotItemRowView, BotWorkerRowView},
+        bot_activity::{BotItemRowView, BotMemorySummaryView, BotWorkerRowView},
         bot_chat::{BotChatBannerView, BotOfferCardView, BotSidebarRowView},
         needs_you_inbox::{NeedsYouCardView, SnoozePresetView},
         session::BotSessionHost,
@@ -5040,16 +5040,28 @@ fn BotShell() -> impl IntoElement {
 
     let mut host = host_with(None, None);
     let mut bot = BotSessionHost::inert();
-    bot.sidebar_bots.set(vec![BotSidebarRowView {
-        bot_id: "bot-nova".to_owned(),
-        name: "Nova".to_owned(),
-        avatar_svg: None,
-        expression_label: "Working".to_owned(),
-        active_workers: 1,
-        needs_you_count: 1,
-        is_paused: false,
-        active: true,
-    }]);
+    bot.sidebar_bots.set(vec![
+        BotSidebarRowView {
+            bot_id: "bot-nova".to_owned(),
+            name: "Nova".to_owned(),
+            avatar_svg: None,
+            expression_label: "Working".to_owned(),
+            active_workers: 1,
+            needs_you_count: 1,
+            is_paused: false,
+            active: true,
+        },
+        BotSidebarRowView {
+            bot_id: "bot-echo".to_owned(),
+            name: "Echo".to_owned(),
+            avatar_svg: None,
+            expression_label: "Idle".to_owned(),
+            active_workers: 0,
+            needs_you_count: 0,
+            is_paused: false,
+            active: false,
+        },
+    ]);
     bot.needs_you_count.set(1);
     bot.chat.banner.set(Some(BotChatBannerView {
         bot_id: "bot-nova".to_owned(),
@@ -5072,12 +5084,51 @@ fn BotShell() -> impl IntoElement {
         }],
     }));
 
+    let sidebar_bots = bot.sidebar_bots;
+    bot.on_reorder_bot = Rc::new(move |bot_id: &str, delta: isize| {
+        sidebar_bots.update(|rows| {
+            if let Some(from) = rows.iter().position(|r| r.bot_id == bot_id) {
+                let max_idx = rows.len().saturating_sub(1) as isize;
+                let to = (from as isize + delta).clamp(0, max_idx) as usize;
+                if to != from {
+                    let moved = rows.remove(from);
+                    rows.insert(to, moved);
+                }
+            }
+        });
+    });
+
     let activity_open = bot.activity.open;
+    let activity_bot_id = bot.activity.bot_id;
     let activity_name = bot.activity.bot_name;
+    let activity_expression = bot.activity.expression_label;
+    let activity_description = bot.activity.description;
+    let activity_host = bot.activity.authority_host_label;
+    let activity_autonomy = bot.activity.autonomy_label;
+    let activity_reply_style = bot.activity.reply_style_label;
+    let activity_execution = bot.activity.execution_policy_label;
+    let activity_memory = bot.activity.memory;
     let activity_workers = bot.activity.workers;
     let activity_items = bot.activity.items;
-    let open_activity: Rc<dyn Fn(&str)> = Rc::new(move |_| {
+    let open_activity: Rc<dyn Fn(&str)> = Rc::new(move |bot_id| {
+        activity_bot_id.set(SharedString::from(bot_id.to_owned()));
         activity_name.set(SharedString::from("Nova"));
+        activity_expression.set(SharedString::from("Working"));
+        activity_description.set(SharedString::from("Release coordinator"));
+        activity_host.set(SharedString::from("mac-mini"));
+        activity_autonomy.set(SharedString::from("Standard engineering"));
+        activity_reply_style.set(SharedString::from("Concise"));
+        activity_execution.set(SharedString::from("Delegate code work to workers"));
+        activity_memory.set(BotMemorySummaryView {
+            global_lines: 12,
+            global_max_lines: 200,
+            global_kib: 2,
+            global_max_kib: 64,
+            has_soul_drift: false,
+            excerpt: "Remember mobile conventions".to_owned(),
+            look_around_enabled: true,
+            look_around_interval_minutes: 30,
+        });
         activity_workers.set(vec![BotWorkerRowView {
             delegation_id: "del-1".to_owned(),
             title: "Fix mobile Bot banner".to_owned(),
@@ -5145,19 +5196,33 @@ fn bot_sidebar_chat_banner_activity_and_needs_you_wire_end_to_end() {
     config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1600.0));
     let mut app = Headless::start(config).unwrap();
 
-    // 1. Active Bot chat banner + inline offer card render above the conversation.
+    // 1. Dedicated floating Bot chat header + inline offer card render above the conversation.
+    app.wait_for("id:mobile-bot-chat-header-avatar").unwrap();
     app.wait_for("Nova").unwrap();
     app.wait_for("Authorize access to vibex").unwrap();
     app.press("role:button[Authorize project]").unwrap();
     app.wait_for("Authorized").unwrap();
 
-    // 2. Tapping Activity opens the Bot activity bottom sheet with worker + item rows.
-    app.press("role:button[Activity]").unwrap();
-    app.wait_for("Bot activity").unwrap();
+    // 2. Tapping the centered Bot avatar/name opens the full-screen Bot Detail page.
+    app.press("id:mobile-bot-chat-header-avatar").unwrap();
+    app.wait_for("id:bot-detail-page").unwrap();
     app.wait_for("Fix mobile Bot banner").unwrap();
     app.wait_for("#7 Ship mobile Bot integration").unwrap();
+
+    // Switch through NeedsYou, Runtime, Memory, and Controls tabs inside the segmented pill bar.
+    app.press("id:bot-detail-tab-needs-you").unwrap();
+    app.wait_for("Standard engineering").unwrap();
+    app.press("id:bot-detail-tab-runtime").unwrap();
+    app.wait_for("Authority host").unwrap();
+    app.wait_for("Look around: every 30m").unwrap();
+    app.press("id:bot-detail-tab-memory").unwrap();
+    app.wait_for("Remember mobile conventions").unwrap();
+    app.press("id:bot-detail-tab-controls").unwrap();
+    app.wait_for("Start fresh").unwrap();
+
+    // System back dismisses the full-screen Bot Detail page.
     app.back().unwrap();
-    app.wait_for_gone("Bot activity", std::time::Duration::from_secs(3))
+    app.wait_for_gone("id:bot-detail-page", std::time::Duration::from_secs(3))
         .unwrap();
 
     // 3. Tapping Needs you opens the global Needs you inbox with smart snooze preset.
@@ -5168,10 +5233,25 @@ fn bot_sidebar_chat_banner_activity_and_needs_you_wire_end_to_end() {
     app.wait_for_gone("Approve release push", std::time::Duration::from_secs(3))
         .unwrap();
 
-    // 4. Opening the sessions drawer reveals the compact Bots section above Projects.
+    // 4. Opening the sessions drawer reveals the horizontal Bots strip above Projects.
     app.press("role:button[Sessions]").unwrap();
     app.wait_for("Bots").unwrap();
     app.wait_for("Needs you · 1").unwrap();
+    app.wait_for("id:mobile-sidebar-bot-bot-nova").unwrap();
+    app.wait_for("id:mobile-sidebar-bot-bot-echo").unwrap();
+
+    // 5. Long-pressing a Bot tile lifts its context menu with reorder actions.
+    app.long_press("id:mobile-sidebar-bot-bot-nova").unwrap();
+    app.wait_for("Move right").unwrap();
+    app.press("Move right").unwrap();
+    app.wait_for_gone("Move right", std::time::Duration::from_secs(3))
+        .unwrap();
+
+    // After moving Nova right, Echo is first and Nova can now move left.
+    app.long_press("id:mobile-sidebar-bot-bot-nova").unwrap();
+    app.wait_for("Move left").unwrap();
+    app.press("Bot details").unwrap();
+    app.wait_for("id:bot-detail-page").unwrap();
 }
 
 #[component]

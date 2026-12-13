@@ -1,0 +1,620 @@
+//! Live volumetric Bot avatar renderer for the native mobile client.
+//!
+//! Draws the same procedural 3D volumetric silhouette, radial shading, eyes,
+//! catchlights, ribbons, expression cross-fades, and interactive 3D touch-orbit
+//! physics as the desktop Bot workspace directly onto Native Shell (`nsh`)
+//! `canvas`, adapting dynamically to light and dark appearance.
+
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    rc::Rc,
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use nsh_core::{
+    canvas::{CanvasGradient, FillRule, LineCap, LineJoin},
+    element::{ClaimRequest, ImageSrc, PointerEvents, ResponderEvent, TouchClaim},
+    prelude::*,
+};
+use vibex_core::{BotAvatar, BotAvatarKind, BotExpressionState};
+use vibex_ui::bot_avatar::{
+    AvatarFrame, AvatarMood, AvatarMotionState, AvatarPose, AvatarRenderPalette, AvatarRgba,
+    BotIdlePersonality, DEFAULT_AVATAR_DEPTH, ProjectedEye, ProjectedRibbon, SliceFillRule,
+    blend_poses, compute_pose_with_personality, gallery_presets, get_or_build_volume, hash_seed,
+    project_frame, render_bot_avatar_svg, resolve_bot_silhouette,
+};
+
+static NEXT_MOBILE_AVATAR_CLOCK_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Minimum touch drag distance (points) before a press upgrades into 3D orbit.
+const AVATAR_DRAG_SLOP_PX: f32 = 4.5;
+
+/// Shared lightweight 30fps animation clock for mobile volumetric Bot avatars.
+///
+/// Lazily spawns its background timer when the first live avatar renders, and
+/// idles at low frequency when no Bots are present or reduced motion is active.
+#[derive(Clone)]
+pub(crate) struct MobileAvatarClock {
+    clock_id: u64,
+    time_secs: Signal<f32>,
+    happy_until: Signal<f32>,
+    orbit_bump: Signal<u64>,
+    active: Signal<bool>,
+    alive: Rc<Cell<bool>>,
+    started: Rc<Cell<bool>>,
+}
+
+impl MobileAvatarClock {
+    pub(crate) fn new(alive: Rc<Cell<bool>>) -> Self {
+        Self {
+            clock_id: NEXT_MOBILE_AVATAR_CLOCK_ID.fetch_add(1, Ordering::Relaxed),
+            time_secs: signal(0.0_f32),
+            happy_until: signal(0.0_f32),
+            orbit_bump: signal(0_u64),
+            active: signal(false),
+            alive,
+            started: Rc::new(Cell::new(false)),
+        }
+    }
+
+    pub(crate) fn set_active(&self, active: bool) {
+        if self.active.get_untracked() != active {
+            self.active.set(active);
+        }
+    }
+
+    pub(crate) fn ensure_started(&self) {
+        if self.started.replace(true) {
+            return;
+        }
+        let time_secs = self.time_secs;
+        let active = self.active;
+        let alive = self.alive.clone();
+        crate::session::detach(async move {
+            let mut elapsed = 0.0_f32;
+            loop {
+                if !alive.get() {
+                    break;
+                }
+                if !active.get_untracked() || reduce_motion() {
+                    timer(Duration::from_millis(300)).await;
+                    continue;
+                }
+                timer(Duration::from_millis(33)).await;
+                if !alive.get() {
+                    break;
+                }
+                if active.get_untracked() && !reduce_motion() {
+                    elapsed += 0.033;
+                    time_secs.set(elapsed);
+                }
+            }
+        });
+    }
+
+    fn peek_time_secs(&self) -> f32 {
+        self.time_secs.with_untracked(|v| *v)
+    }
+
+    fn trigger_repaint(&self) {
+        let next = self.orbit_bump.with_untracked(|v| v.wrapping_add(1));
+        self.orbit_bump.set(next);
+    }
+
+    fn observe_repaint(&self) {
+        let _ = self.orbit_bump.get();
+    }
+
+    fn trigger_happy(&self) {
+        let now = self.peek_time_secs();
+        self.happy_until.set(now + 1.15);
+        self.trigger_repaint();
+    }
+}
+
+/// Interactive 3D touch-and-drag perspective controller with spring-back inertia.
+#[derive(Debug, Clone, Copy)]
+struct AvatarOrbitDrag {
+    dragging: bool,
+    yaw: f32,
+    pitch: f32,
+    start_yaw: f32,
+    start_pitch: f32,
+    grab_dx: f32,
+    grab_dy: f32,
+    vel_yaw: f32,
+    vel_pitch: f32,
+    last_step_time: f32,
+    last_drag_end: f32,
+}
+
+impl Default for AvatarOrbitDrag {
+    fn default() -> Self {
+        Self {
+            dragging: false,
+            yaw: 0.0,
+            pitch: 0.0,
+            start_yaw: 0.0,
+            start_pitch: 0.0,
+            grab_dx: 0.0,
+            grab_dy: 0.0,
+            vel_yaw: 0.0,
+            vel_pitch: 0.0,
+            last_step_time: -1.0,
+            last_drag_end: -10.0,
+        }
+    }
+}
+
+impl AvatarOrbitDrag {
+    const YAW_PER_PX: f32 = 0.0155;
+    const PITCH_PER_PX: f32 = 0.0145;
+    const MAX_PITCH: f32 = 1.48;
+
+    #[inline]
+    fn is_active(&self) -> bool {
+        self.dragging
+            || self.yaw.abs() > 0.0015
+            || self.pitch.abs() > 0.0015
+            || self.vel_yaw.abs() > 0.005
+            || self.vel_pitch.abs() > 0.005
+    }
+
+    #[inline]
+    fn recently_dragged(&self, now_secs: f32) -> bool {
+        self.dragging || (now_secs - self.last_drag_end) < 0.22
+    }
+
+    fn begin_drag(&mut self, initial_dx: f32, initial_dy: f32, now_secs: f32) {
+        self.dragging = true;
+        self.start_yaw = self.yaw;
+        self.start_pitch = self.pitch;
+        self.grab_dx = initial_dx;
+        self.grab_dy = initial_dy;
+        self.vel_yaw = 0.0;
+        self.vel_pitch = 0.0;
+        self.last_step_time = now_secs;
+    }
+
+    fn update_drag(&mut self, dx: f32, dy: f32) {
+        if !self.dragging {
+            return;
+        }
+        let rel_x = dx - self.grab_dx;
+        let rel_y = dy - self.grab_dy;
+        self.yaw = self.start_yaw + rel_x * Self::YAW_PER_PX;
+        self.pitch = (self.start_pitch - rel_y * Self::PITCH_PER_PX)
+            .clamp(-Self::MAX_PITCH, Self::MAX_PITCH);
+    }
+
+    fn end_drag(&mut self, vx: f32, vy: f32, now_secs: f32) {
+        if !self.dragging {
+            return;
+        }
+        self.dragging = false;
+        self.last_drag_end = now_secs;
+        self.last_step_time = now_secs;
+        let pi = std::f32::consts::PI;
+        self.yaw = (self.yaw + pi).rem_euclid(std::f32::consts::TAU) - pi;
+        self.vel_yaw = (vx * 0.0045).clamp(-6.5, 6.5);
+        self.vel_pitch = (-vy * 0.0038).clamp(-4.5, 4.5);
+    }
+
+    fn step(&mut self, now_secs: f32, reduced_motion: bool) {
+        let dt = if self.last_step_time < 0.0 {
+            0.0
+        } else {
+            (now_secs - self.last_step_time).clamp(0.0, 0.08)
+        };
+        self.last_step_time = now_secs;
+
+        if self.dragging {
+            return;
+        }
+        if !self.is_active() || reduced_motion {
+            self.yaw = 0.0;
+            self.pitch = 0.0;
+            self.vel_yaw = 0.0;
+            self.vel_pitch = 0.0;
+            return;
+        }
+        if dt <= 0.0 {
+            return;
+        }
+
+        const STIFFNESS: f32 = 44.0;
+        const DAMPING: f32 = 9.2;
+        let ay = -self.yaw * STIFFNESS - self.vel_yaw * DAMPING;
+        let ap = -self.pitch * STIFFNESS - self.vel_pitch * DAMPING;
+        self.vel_yaw += ay * dt;
+        self.vel_pitch += ap * dt;
+        self.yaw += self.vel_yaw * dt;
+        self.pitch = (self.pitch + self.vel_pitch * dt).clamp(-1.52, 1.52);
+
+        if !self.is_active() {
+            self.yaw = 0.0;
+            self.pitch = 0.0;
+            self.vel_yaw = 0.0;
+            self.vel_pitch = 0.0;
+        }
+    }
+
+    fn apply_to_pose(&self, pose: &mut AvatarPose) {
+        if !self.is_active() {
+            return;
+        }
+        pose.yaw += self.yaw;
+        pose.pitch = (pose.pitch + self.pitch).clamp(-1.52, 1.52);
+        if self.dragging {
+            pose.roll *= 0.25;
+            pose.scale_x *= 1.04;
+            pose.scale_y *= 1.04;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LiveTransition {
+    prev: AvatarMotionState,
+    curr: AvatarMotionState,
+    changed_at: f32,
+}
+
+fn transition_store() -> &'static Mutex<HashMap<String, LiveTransition>> {
+    static STORE: OnceLock<Mutex<HashMap<String, LiveTransition>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn orbit_store() -> &'static Mutex<HashMap<String, AvatarOrbitDrag>> {
+    static STORE: OnceLock<Mutex<HashMap<String, AvatarOrbitDrag>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn with_orbit_state<R>(key: &str, f: impl FnOnce(&mut AvatarOrbitDrag) -> R) -> R {
+    let Ok(mut map) = orbit_store().lock() else {
+        let mut fallback = AvatarOrbitDrag::default();
+        return f(&mut fallback);
+    };
+    if map.len() > 64 {
+        map.retain(|_, v| v.is_active());
+    }
+    let entry = map.entry(key.to_string()).or_default();
+    f(entry)
+}
+
+fn evaluate_blended_transition(
+    key: &str,
+    target: AvatarMotionState,
+    now_secs: f32,
+) -> (Option<AvatarMotionState>, f32) {
+    const BLEND_DURATION: f32 = 0.34;
+    let Ok(mut map) = transition_store().lock() else {
+        return (None, 1.0);
+    };
+    if map.len() > 64 {
+        map.clear();
+    }
+    let entry = map.entry(key.to_string()).or_insert(LiveTransition {
+        prev: target,
+        curr: target,
+        changed_at: now_secs - BLEND_DURATION,
+    });
+    if entry.curr != target {
+        entry.prev = entry.curr;
+        entry.curr = target;
+        entry.changed_at = now_secs;
+    } else if now_secs < entry.changed_at {
+        entry.prev = target;
+        entry.changed_at = now_secs - BLEND_DURATION;
+    }
+    let dt = (now_secs - entry.changed_at).max(0.0);
+    if entry.prev != entry.curr && dt < BLEND_DURATION {
+        (Some(entry.prev), (dt / BLEND_DURATION).clamp(0.0, 1.0))
+    } else {
+        (None, 1.0)
+    }
+}
+
+fn claim_avatar_orbit_drag(req: &ClaimRequest) {
+    let dist = req
+        .event
+        .gesture
+        .delta
+        .x
+        .0
+        .hypot(req.event.gesture.delta.y.0);
+    if dist > AVATAR_DRAG_SLOP_PX {
+        req.claim();
+    }
+}
+
+fn resolve_idle_personality(silhouette_id: &str) -> BotIdlePersonality {
+    gallery_presets()
+        .into_iter()
+        .find(|p| p.spec.id == silhouette_id)
+        .map(|p| p.personality)
+        .unwrap_or_default()
+}
+
+#[inline]
+fn avatar_rgba_to_hsla(c: AvatarRgba) -> Hsla {
+    let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let packed = ((c.r as u32) << 24) | ((c.g as u32) << 16) | ((c.b as u32) << 8) | a;
+    rgba(packed).into()
+}
+
+fn paint_avatar_frame(frame: &AvatarFrame, size_px: f32) -> Painter {
+    let scale = (size_px / 100.0).max(0.1);
+    let mut p = Painter::new().save().scale(scale, scale);
+
+    for ribbon in &frame.back_ribbons {
+        p = paint_ribbon(p, ribbon);
+    }
+
+    for slice in &frame.slices {
+        if slice.loops.is_empty() {
+            continue;
+        }
+        p = p.begin_path();
+        for poly in &slice.loops {
+            if poly.len() < 3 {
+                continue;
+            }
+            p = p.move_to(poly[0][0], poly[0][1]);
+            for pt in &poly[1..] {
+                p = p.line_to(pt[0], pt[1]);
+            }
+            p = p.close_path();
+        }
+        let rule = match slice.fill_rule {
+            SliceFillRule::NonZero => FillRule::NonZero,
+            SliceFillRule::EvenOdd => FillRule::EvenOdd,
+        };
+        if let Some(grad) = slice.gradient {
+            let center = point(px(grad.center[0]), px(grad.center[1]));
+            let radial = CanvasGradient::radial(center, px(0.0), center, px(grad.radius.max(1.0)))
+                .add_color_stop(percentage(0.0), avatar_rgba_to_hsla(grad.inner_color))
+                .add_color_stop(percentage(0.56), avatar_rgba_to_hsla(grad.mid_color))
+                .add_color_stop(percentage(1.0), avatar_rgba_to_hsla(grad.outer_color));
+            p = p.fill_style(radial).fill_with(rule);
+        } else {
+            p = p
+                .fill_color(avatar_rgba_to_hsla(slice.fill))
+                .fill_with(rule);
+        }
+    }
+
+    for eye in &frame.eyes {
+        match eye {
+            ProjectedEye::Filled {
+                polygon,
+                fill,
+                catchlight,
+            } => {
+                if polygon.len() >= 3 {
+                    p = p.begin_path().move_to(polygon[0][0], polygon[0][1]);
+                    for pt in &polygon[1..] {
+                        p = p.line_to(pt[0], pt[1]);
+                    }
+                    p = p.close_path().fill_color(avatar_rgba_to_hsla(*fill)).fill();
+                }
+                if let Some((cp, cr, col)) = catchlight {
+                    p = p
+                        .begin_path()
+                        .arc(cp[0], cp[1], *cr, 0.0, std::f32::consts::TAU)
+                        .close_path()
+                        .fill_color(avatar_rgba_to_hsla(*col))
+                        .fill();
+                }
+            }
+            ProjectedEye::Stroked {
+                points,
+                stroke_width,
+                stroke,
+            } => {
+                if points.len() >= 2 {
+                    p = p.begin_path().move_to(points[0][0], points[0][1]);
+                    for pt in &points[1..] {
+                        p = p.line_to(pt[0], pt[1]);
+                    }
+                    p = p
+                        .stroke_color(avatar_rgba_to_hsla(*stroke))
+                        .line_width(*stroke_width)
+                        .line_cap(LineCap::Round)
+                        .line_join(LineJoin::Round)
+                        .stroke();
+                }
+            }
+        }
+    }
+
+    for ribbon in &frame.front_ribbons {
+        p = paint_ribbon(p, ribbon);
+    }
+
+    p.restore()
+}
+
+fn paint_ribbon(mut p: Painter, ribbon: &ProjectedRibbon) -> Painter {
+    if ribbon.points.len() < 2 {
+        return p;
+    }
+    let p0 = ribbon.points[0];
+    let p1 = ribbon.points[ribbon.points.len() - 1];
+    let grad = CanvasGradient::linear(point(px(p0[0]), px(p0[1])), point(px(p1[0]), px(p1[1])))
+        .add_color_stop(
+            percentage(0.0),
+            avatar_rgba_to_hsla(ribbon.start_color.with_alpha(ribbon.opacity)),
+        )
+        .add_color_stop(
+            percentage(1.0),
+            avatar_rgba_to_hsla(ribbon.end_color.with_alpha(ribbon.opacity)),
+        );
+
+    p = p.begin_path().move_to(p0[0], p0[1]);
+    for pt in &ribbon.points[1..] {
+        p = p.line_to(pt[0], pt[1]);
+    }
+    p.stroke_style(grad)
+        .line_width(ribbon.stroke_width)
+        .line_cap(LineCap::Round)
+        .line_join(LineJoin::Round)
+        .stroke()
+}
+
+/// Renders a live 30fps animated volumetric Bot avatar on Native Shell `canvas`.
+///
+/// When `interactive` is `true`, dragging spins the avatar in 3D with tactile
+/// spring-back inertia and tapping triggers a joyful jump reaction. When
+/// `interactive` is `false`, pointer events pass through to enclosing buttons.
+pub(crate) fn render_mobile_bot_avatar(
+    seed_key: &str,
+    avatar: &BotAvatar,
+    expression: BotExpressionState,
+    size_px: f32,
+    interactive: bool,
+    clock: MobileAvatarClock,
+) -> AnyElement {
+    clock.ensure_started();
+
+    let mut root = view()
+        .relative()
+        .size(px(size_px))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center();
+
+    if !interactive {
+        root = root.pointer_events(PointerEvents::None);
+    }
+
+    if matches!(avatar.kind, BotAvatarKind::Emoji { .. }) {
+        let avatar_clone = avatar.clone();
+        return root
+            .child(dynamic(move || {
+                let svg_markup = render_bot_avatar_svg(&avatar_clone, expression, dark(), 96);
+                image(ImageSrc::svg_markup(&svg_markup))
+                    .size(px(size_px))
+                    .into_element()
+            }))
+            .into_element();
+    }
+
+    let spec = resolve_bot_silhouette(avatar);
+    let personality = resolve_idle_personality(&spec.id);
+    let volume = get_or_build_volume(&spec, DEFAULT_AVATAR_DEPTH);
+    let tile_color = avatar.tile_color;
+    let target_state = AvatarMotionState::from(expression);
+    let seed = hash_seed(seed_key);
+    let transition_key = format!(
+        "m{}:{}:{}:{seed_key}:{}",
+        clock.clock_id,
+        interactive as u8,
+        size_px.to_bits(),
+        spec.id
+    );
+    let orbit_key = format!("mlive:c{}:{seed_key}:{}", clock.clock_id, spec.id);
+
+    if interactive {
+        let press_key = orbit_key.clone();
+        let grant_key = orbit_key.clone();
+        let move_key = orbit_key.clone();
+        let release_key = orbit_key.clone();
+        let terminate_key = orbit_key.clone();
+        let grant_clock = clock.clone();
+        let move_clock = clock.clone();
+        let release_clock = clock.clone();
+        let terminate_clock = clock.clone();
+        let press_clock = clock.clone();
+
+        root = root
+            .claim_touches(TouchClaim::on_move().ask(claim_avatar_orbit_drag))
+            .keep_touches(true)
+            .on_responder_grant(move |ev: &ResponderEvent| {
+                let now = grant_clock.peek_time_secs();
+                with_orbit_state(&grant_key, |o| {
+                    o.begin_drag(ev.gesture.delta.x.0, ev.gesture.delta.y.0, now);
+                });
+                grant_clock.trigger_repaint();
+            })
+            .on_responder_move(move |ev: &ResponderEvent| {
+                with_orbit_state(&move_key, |o| {
+                    o.update_drag(ev.gesture.delta.x.0, ev.gesture.delta.y.0);
+                });
+                move_clock.trigger_repaint();
+            })
+            .on_responder_release(move |ev: &ResponderEvent| {
+                let now = release_clock.peek_time_secs();
+                with_orbit_state(&release_key, |o| {
+                    o.end_drag(ev.gesture.vx, ev.gesture.vy, now);
+                });
+                release_clock.trigger_repaint();
+            })
+            .on_responder_terminate(move |ev: &ResponderEvent| {
+                let now = terminate_clock.peek_time_secs();
+                with_orbit_state(&terminate_key, |o| {
+                    o.end_drag(ev.gesture.vx, ev.gesture.vy, now);
+                });
+                terminate_clock.trigger_repaint();
+            })
+            .on_press(move || {
+                let now = press_clock.peek_time_secs();
+                let dragged = with_orbit_state(&press_key, |o| o.recently_dragged(now));
+                if !dragged {
+                    press_clock.trigger_happy();
+                }
+            });
+    }
+
+    let paint_orbit_key = orbit_key;
+    root.child(
+        canvas(move || {
+            let reduced = reduce_motion();
+            let t = clock.time_secs.get();
+            clock.observe_repaint();
+            let is_dark = dark();
+            let palette = AvatarRenderPalette::from_bot_color(tile_color, is_dark);
+            let mood = if !reduced && t < clock.happy_until.get() {
+                AvatarMood::Happy
+            } else {
+                AvatarMood::Neutral
+            };
+            let (prev_state, progress) = if reduced {
+                (None, 1.0)
+            } else {
+                evaluate_blended_transition(&transition_key, target_state, t)
+            };
+            let curr_pose = compute_pose_with_personality(
+                target_state,
+                t,
+                seed,
+                mood,
+                None,
+                personality,
+                reduced,
+            );
+            let mut pose = if let Some(prev) = prev_state {
+                let prev_pose =
+                    compute_pose_with_personality(prev, t, seed, mood, None, personality, reduced);
+                blend_poses(&prev_pose, &curr_pose, progress)
+            } else {
+                curr_pose
+            };
+            if interactive {
+                with_orbit_state(&paint_orbit_key, |o| {
+                    o.step(t, reduced);
+                    o.apply_to_pose(&mut pose);
+                });
+            }
+            let frame = project_frame(&volume, &pose, palette);
+            paint_avatar_frame(&frame, size_px)
+        })
+        .size(px(size_px)),
+    )
+    .into_element()
+}

@@ -1042,7 +1042,9 @@ pub struct VoiceComposerHost {
 pub struct BotSessionHost {
     pub sidebar_bots: Signal<Vec<crate::screens::bot_chat::BotSidebarRowView>>,
     pub needs_you_count: Signal<usize>,
+    pub render_avatar: Option<crate::screens::bot_chat::BotAvatarRenderer>,
     pub on_select_bot: Rc<dyn Fn(&str)>,
+    pub on_reorder_bot: crate::screens::bot_chat::BotReorderCallback,
     pub on_open_needs_you: Action,
     pub chat: crate::screens::bot_chat::BotChatBannerHost,
     pub activity: crate::screens::bot_activity::BotActivityHost,
@@ -1057,23 +1059,39 @@ impl BotSessionHost {
         let noop_bool: Rc<dyn Fn(bool)> = Rc::new(|_| {});
         let noop_str_bool: crate::screens::bot_chat::BotPauseCallback = Rc::new(|_, _| {});
         let noop_str_str: crate::screens::bot_chat::BotOfferAcceptCallback = Rc::new(|_, _| {});
+        let noop_reorder: crate::screens::bot_chat::BotReorderCallback = Rc::new(|_, _| {});
         Self {
             sidebar_bots: signal(Vec::new()),
             needs_you_count: signal(0),
+            render_avatar: None,
             on_select_bot: noop_str.clone(),
+            on_reorder_bot: noop_reorder,
             on_open_needs_you: noop.clone(),
             chat: crate::screens::bot_chat::BotChatBannerHost {
                 banner: signal(None),
                 busy: signal(false),
+                render_avatar: None,
                 on_start_fresh: noop_str.clone(),
-                on_toggle_pause: noop_str_bool,
+                on_toggle_pause: noop_str_bool.clone(),
                 on_open_activity: noop_str.clone(),
                 on_open_needs_you: noop.clone(),
                 on_accept_offer: noop_str_str,
             },
             activity: crate::screens::bot_activity::BotActivityHost {
                 open: signal(false),
+                bot_id: signal(SharedString::from("")),
                 bot_name: signal(SharedString::from("")),
+                avatar_svg: signal(None),
+                expression_label: signal(SharedString::from("")),
+                description: signal(SharedString::from("")),
+                is_paused: signal(false),
+                authority_host_label: signal(SharedString::from("")),
+                is_headless_server: signal(false),
+                autonomy_label: signal(SharedString::from("")),
+                reply_style_label: signal(SharedString::from("")),
+                execution_policy_label: signal(SharedString::from("")),
+                authorized_projects: signal(Vec::new()),
+                needs_you: signal(Vec::new()),
                 today: signal(Default::default()),
                 today_collapsed: signal(false),
                 workers: signal(Vec::new()),
@@ -1084,13 +1102,21 @@ impl BotSessionHost {
                 memory: signal(Default::default()),
                 busy: signal(false),
                 error: signal(None),
+                render_avatar: None,
                 on_refresh: noop.clone(),
+                on_toggle_pause: noop_str_bool,
+                on_start_fresh: noop_str.clone(),
                 on_open_worker_session: noop_str.clone(),
                 on_open_worker_diff: noop_str.clone(),
                 on_dismiss_item: noop_str.clone(),
                 on_start_suggestion: noop_str.clone(),
                 on_dismiss_suggestion: noop_str.clone(),
                 on_toggle_look_around: noop_bool,
+                on_open_needs_you_session: noop_str.clone(),
+                on_approve_needs_you: noop_str.clone(),
+                on_snooze_needs_you: noop_str.clone(),
+                on_snooze_needs_you_until: None,
+                on_dismiss_needs_you: noop_str.clone(),
                 on_close: noop.clone(),
             },
             needs_you_inbox: crate::screens::needs_you_inbox::NeedsYouInboxHost {
@@ -1526,8 +1552,12 @@ fn shell(
         computed(move || sibling_strip_above.get() || phone_control_above.get());
     let bot_chat_host = host.bot.chat.clone();
     let bot_banner_signal = bot_chat_host.banner;
+    let bot_chat_active =
+        computed(move || !creating.get() && bot_banner_signal.with(Option::is_some));
+    let bot_notices_visible =
+        computed(move || bot_banner_signal.with(crate::screens::bot_chat::has_bot_chat_notices));
     let terminal_strip_above =
-        computed(move || strip_above_bot_banner.get() || bot_banner_signal.with(Option::is_some));
+        computed(move || strip_above_bot_banner.get() || bot_notices_visible.get());
     let create_host = NewSessionHost {
         workspaces: host.new_workspaces,
         workspace: host.new_workspace,
@@ -1587,7 +1617,10 @@ fn shell(
                 // siblings, and the band must not blur the controls on it.
                 // Native terminal sessions sit below the floating bar instead
                 // of scrolling behind it, so they omit the glass band.
-                .child(when(move || !is_terminal(), top_glass))
+                .child(when(
+                    move || !is_terminal(),
+                    move || top_glass(bot_chat_active),
+                ))
                 // The bar floats over the page and the transcript runs beneath
                 // it: the list starts at the page's top edge, and the space the
                 // bar takes is the list's own content padding (see
@@ -1609,7 +1642,7 @@ fn shell(
                                 if tabs_above.get() {
                                     px(0.0)
                                 } else {
-                                    px(top_bar_inset())
+                                    px(top_bar_inset_for(bot_chat_active.get()))
                                 }
                             })
                             .child(connection_banner(
@@ -1626,7 +1659,7 @@ fn shell(
                 sibling_strip_above,
             ));
             let column = column.child(when(
-                move || bot_banner_signal.with(Option::is_some),
+                move || bot_notices_visible.get(),
                 move || {
                     view()
                         .z_index(2)
@@ -1636,10 +1669,10 @@ fn shell(
                             if strip_above_bot_banner.get() {
                                 px(0.0)
                             } else {
-                                px(top_bar_inset())
+                                px(top_bar_inset_for(bot_chat_active.get()))
                             }
                         })
-                        .child(crate::screens::bot_chat::bot_chat_banner(
+                        .child(crate::screens::bot_chat::bot_chat_notices(
                             bot_chat_host.clone(),
                         ))
                 },
@@ -1682,7 +1715,7 @@ fn shell(
                                             if terminal_strip_above.get() {
                                                 px(0.0)
                                             } else {
-                                                px(top_bar_inset())
+                                                px(top_bar_inset_for(bot_chat_active.get()))
                                             }
                                         })
                                         .child(crate::screens::terminal::terminal(term_host))
@@ -1711,7 +1744,8 @@ fn shell(
                             let error = host.error;
                             crate::ui::toast::toast(
                                 error,
-                                top_bar_inset() + theme::SPACING_SM,
+                                top_bar_inset_for(bot_chat_active.get_untracked())
+                                    + theme::SPACING_SM,
                                 move || error.set(None),
                             )
                         }),
@@ -1852,6 +1886,102 @@ fn shell(
 /// across it. The way to the sessions, the session's own title and menu, and
 /// the two ways out of it: a new session, and the workbench.
 fn header(
+    host: SessionHost,
+    pager: Pager,
+    overlays: Overlays,
+    session_terminal_find: Signal<bool>,
+) -> impl IntoElement {
+    let creating = host.new_session_open;
+    let bot_banner = host.bot.chat.banner;
+    let is_bot_chat = move || !creating.get() && bot_banner.with(Option::is_some);
+
+    when(is_bot_chat, {
+        let host = host.clone();
+        move || {
+            let bot_host = host.bot.chat.clone();
+            let global_needs_you = host.bot.needs_you_count;
+            let on_open_sessions: Rc<dyn Fn()> = Rc::new(move || pager.open(ShellPage::Sessions));
+            let on_open_menu: Rc<dyn Fn()> = {
+                let host = host.clone();
+                Rc::new(move || {
+                    let Some(banner) = host.bot.chat.banner.get_untracked() else {
+                        return;
+                    };
+                    crate::motion::tick();
+                    dismiss_keyboard();
+                    let mut entries = Vec::new();
+                    let detail_id = banner.bot_id.clone();
+                    let open_activity = host.bot.chat.on_open_activity.clone();
+                    entries.push(MenuEntry::new(
+                        icon!("activity"),
+                        copy::text("Bot details", "Bot 详情", "Bot 詳情"),
+                        move || open_activity(&detail_id),
+                    ));
+                    let pause_id = banner.bot_id.clone();
+                    let next_paused = !banner.is_paused;
+                    let on_pause = host.bot.chat.on_toggle_pause.clone();
+                    entries.push(MenuEntry::new(
+                        icon!("pause"),
+                        if banner.is_paused {
+                            copy::text("Resume Bot", "恢复 Bot", "恢復 Bot")
+                        } else {
+                            copy::text("Pause Bot", "暂停 Bot", "暫停 Bot")
+                        },
+                        move || on_pause(&pause_id, next_paused),
+                    ));
+                    let fresh_id = banner.bot_id.clone();
+                    let on_fresh = host.bot.chat.on_start_fresh.clone();
+                    entries.push(MenuEntry::new(
+                        icon!("rotate-ccw"),
+                        copy::text("Start fresh", "新开对话", "新開對話"),
+                        move || on_fresh(&fresh_id),
+                    ));
+                    if !host.find_open.get_untracked() {
+                        let find = host.on_toggle_find.clone();
+                        entries.push(MenuEntry::new(
+                            icon!("search"),
+                            copy::text("Find in conversation", "在会话中查找", "在工作階段中尋找"),
+                            move || find(),
+                        ));
+                    }
+                    let recallable = !host.sending.get_untracked()
+                        && host.timeline.with_untracked(|entries| {
+                            entries.iter().any(|entry| entry.kind == EntryKind::User)
+                        });
+                    if recallable {
+                        let history = host.on_open_history.clone();
+                        entries.push(MenuEntry::new(
+                            icon!("history"),
+                            copy::text("Earlier messages", "历史消息", "歷史訊息"),
+                            move || history(),
+                        ));
+                    }
+                    entries.push(MenuEntry::new(
+                        icon!("panel-right"),
+                        copy::text("Workbench", "工作台", "工作台"),
+                        move || pager.open(ShellPage::Workbench),
+                    ));
+                    let anchor = safe_area().top.0 + crate::screens::bot_chat::BOT_HEADER_HEIGHT;
+                    let menu = entries
+                        .into_iter()
+                        .fold(Menu::at(anchor).side(MenuSide::Trailing), |menu, entry| {
+                            menu.entry(entry)
+                        });
+                    overlays.menu.set(Some(menu));
+                })
+            };
+            crate::screens::bot_chat::bot_chat_header(
+                bot_host,
+                global_needs_you,
+                on_open_sessions,
+                on_open_menu,
+            )
+        }
+    })
+    .otherwise(move || standard_header(host.clone(), pager, overlays, session_terminal_find))
+}
+
+fn standard_header(
     host: SessionHost,
     pager: Pager,
     overlays: Overlays,
@@ -2546,9 +2676,10 @@ fn timeline_view(
     let connection = host.connection;
     let find_open = host.find_open;
     let bot_banner = host.bot.chat.banner;
+    let bot_chat_active = computed(move || bot_banner.with(Option::is_some));
     let banner_above = computed(move || {
         connection.get() != ConnectionState::Online
-            || bot_banner.with(Option::is_some)
+            || bot_banner.with(crate::screens::bot_chat::has_bot_chat_notices)
             || phone_control_above.get()
     });
     // The tabs and the connection/phone/bot strips are siblings of the list, so when
@@ -2993,7 +3124,9 @@ fn timeline_view(
                                 .flex_shrink_0()
                                 .style_when(
                                     move || !sibling_strip_above.get(),
-                                    |style| style.pt(px(top_bar_inset())),
+                                    move |style| {
+                                        style.pt(px(top_bar_inset_for(bot_chat_active.get())))
+                                    },
                                 )
                                 .child(find_bar(
                                     find_query,
@@ -3016,7 +3149,9 @@ fn timeline_view(
                                 .z_index(2)
                                 .w_full()
                                 .flex_shrink_0()
-                                .style_when(clear_bar, |style| style.pt(px(top_bar_inset())))
+                                .style_when(clear_bar, move |style| {
+                                    style.pt(px(top_bar_inset_for(bot_chat_active.get())))
+                                })
                                 .child(dynamic(move || {
                                     crate::ui::smart_card::pinned_smart_cards_strip(
                                         pinned_cards.get(),
@@ -3095,7 +3230,7 @@ fn timeline_view(
                                     if strip_above.get() {
                                         px(0.0)
                                     } else {
-                                        px(top_bar_inset())
+                                        px(top_bar_inset_for(bot_chat_active.get()))
                                     }
                                 })
                                 .on_scroll({
@@ -3706,11 +3841,11 @@ fn edge_fade() -> impl IntoElement {
 ///
 /// The tone and the blur are one view, so the mask that fades the band fades
 /// both together and there is no seam where one stops and the other goes on.
-fn top_glass() -> impl IntoElement {
+fn top_glass(bot_chat_active: Memo<bool>) -> impl IntoElement {
     // From the top of the page (the status bar included) past the bar's lower
     // edge, with room under it for the fade to run out: the band is taller than
     // the bar so the transition is a long one rather than a short edge.
-    let height = move || px(safe_area().top.0 + theme::HEADER_HEIGHT + theme::SPACING_LG * 3.0);
+    let height = move || px(top_bar_inset_for(bot_chat_active.get()) + theme::SPACING_LG * 3.0);
     view()
         .absolute()
         .top(px(0.0))
@@ -3742,7 +3877,16 @@ const TOP_GLASS_BLUR: f32 = 18.0;
 /// The space the bar takes at the top of the conversation: the status bar and
 /// the floating controls over it.
 fn top_bar_inset() -> f32 {
-    safe_area().top.0 + theme::HEADER_HEIGHT
+    top_bar_inset_for(false)
+}
+
+fn top_bar_inset_for(is_bot_chat: bool) -> f32 {
+    safe_area().top.0
+        + if is_bot_chat {
+            crate::screens::bot_chat::BOT_HEADER_HEIGHT
+        } else {
+            theme::HEADER_HEIGHT
+        }
 }
 
 /// A strip that fades `opaque` into `clear` at one edge of the surface it
@@ -10782,11 +10926,119 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                 on_select_bot(bot_id);
                 pager.close();
             });
+            let armed_menu_key: Rc<dyn Fn() -> Option<String>> = Rc::new(move || {
+                overlays.menu.with_untracked(|menu| {
+                    menu.as_ref()
+                        .and_then(|menu| menu.row.as_ref())
+                        .map(|row| row.key.clone())
+                })
+            });
+            let on_dismiss_menu: Rc<dyn Fn()> = Rc::new(move || {
+                overlays.menu.set(None);
+            });
+            let on_long_press_bot: crate::screens::bot_chat::BotSidebarLongPressCallback = {
+                let bots_sig = host.bot.sidebar_bots;
+                let on_select = select_and_close.clone();
+                let on_open_activity = host.bot.chat.on_open_activity.clone();
+                let on_toggle_pause = host.bot.chat.on_toggle_pause.clone();
+                let on_start_fresh = host.bot.chat.on_start_fresh.clone();
+                let on_reorder = host.bot.on_reorder_bot.clone();
+                Rc::new(
+                    move |row: &crate::screens::bot_chat::BotSidebarRowView, anchor_y: f32| {
+                        dismiss_keyboard();
+                        let (index, total) = bots_sig.with_untracked(|list| {
+                            let idx = list
+                                .iter()
+                                .position(|item| item.bot_id == row.bot_id)
+                                .unwrap_or(0);
+                            (idx, list.len())
+                        });
+                        let bot_id = row.bot_id.clone();
+                        let open_id = bot_id.clone();
+                        let detail_id = bot_id.clone();
+                        let pause_id = bot_id.clone();
+                        let fresh_id = bot_id.clone();
+                        let left_id = bot_id.clone();
+                        let right_id = bot_id.clone();
+                        let next_paused = !row.is_paused;
+
+                        let on_select = on_select.clone();
+                        let on_open_activity = on_open_activity.clone();
+                        let on_toggle_pause = on_toggle_pause.clone();
+                        let on_start_fresh = on_start_fresh.clone();
+                        let on_reorder_left = on_reorder.clone();
+                        let on_reorder_right = on_reorder.clone();
+
+                        let raised = menu::MenuRow {
+                            key: format!("bot:{bot_id}"),
+                            top: (anchor_y - 28.0).max(safe_area().top.0),
+                            height: theme::HEADER_HEIGHT,
+                            mark: Some(icon!("bot")),
+                            title: row.name.clone().into(),
+                            title_size: theme::font_detail(),
+                            trailing: row.expression_label.clone().into(),
+                        };
+
+                        let menu = Menu::at(anchor_y)
+                            .side(MenuSide::Leading)
+                            .from_row(raised)
+                            .entry(MenuEntry::new(
+                                icon!("message-square"),
+                                copy::text("Open chat", "打开对话", "開啟對話"),
+                                move || on_select(&open_id),
+                            ))
+                            .entry(MenuEntry::new(
+                                icon!("activity"),
+                                copy::text("Bot details", "Bot 详情", "Bot 詳情"),
+                                move || {
+                                    pager.close();
+                                    on_open_activity(&detail_id);
+                                },
+                            ))
+                            .entry(MenuEntry::new(
+                                icon!("pause"),
+                                if row.is_paused {
+                                    copy::text("Resume Bot", "恢复 Bot", "恢復 Bot")
+                                } else {
+                                    copy::text("Pause Bot", "暂停 Bot", "暫停 Bot")
+                                },
+                                move || on_toggle_pause(&pause_id, next_paused),
+                            ))
+                            .entry(MenuEntry::new(
+                                icon!("rotate-ccw"),
+                                copy::text("Start fresh", "新开对话", "新開對話"),
+                                move || {
+                                    pager.close();
+                                    on_start_fresh(&fresh_id);
+                                },
+                            ))
+                            .entry_if(index > 0, move || {
+                                MenuEntry::new(
+                                    icon!("chevron-left"),
+                                    copy::text("Move left", "向左移", "向左移"),
+                                    move || on_reorder_left(&left_id, -1),
+                                )
+                            })
+                            .entry_if(index + 1 < total, move || {
+                                MenuEntry::new(
+                                    icon!("chevron-right"),
+                                    copy::text("Move right", "向右移", "向右移"),
+                                    move || on_reorder_right(&right_id, 1),
+                                )
+                            });
+                        overlays.menu.set(Some(menu));
+                    },
+                )
+            };
             crate::screens::bot_chat::bot_sidebar_section(
                 host.bot.sidebar_bots,
                 host.bot.needs_you_count,
+                host.bot.render_avatar.clone(),
+                armed_menu_key,
+                on_dismiss_menu,
                 select_and_close,
-                host.bot.chat.on_open_activity.clone(),
+                on_long_press_bot,
+                host.bot.on_reorder_bot.clone(),
                 host.bot.on_open_needs_you.clone(),
             )
         })
