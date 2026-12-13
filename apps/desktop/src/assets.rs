@@ -876,6 +876,15 @@ const VIBEX_ASSETS: &[(&str, &[u8])] = &[
             "/assets/icons/bot-circle-fill.svg"
         )),
     ),
+    // Iconify `octicon:device-desktop-24` mark shown on the title bar's runtime
+    // manager trigger button.
+    (
+        "icons/vibex/device-desktop.svg",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/icons/device-desktop.svg"
+        )),
+    ),
 ];
 
 macro_rules! bundled_icon_asset {
@@ -2874,6 +2883,7 @@ mod tests {
         for path in [
             "icons/vibex/message-lines-fill.svg",
             "icons/vibex/bot-circle-fill.svg",
+            "icons/vibex/device-desktop.svg",
         ] {
             let bytes = assets
                 .load(path)

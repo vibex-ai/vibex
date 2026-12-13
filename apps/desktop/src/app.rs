@@ -979,10 +979,9 @@ const RUNTIME_MANAGER_CHECK_LANE_WIDTH: f32 = 16.0;
 /// the embedded runtime's check floating a lane short of the row's edge.
 const RUNTIME_MANAGER_DETAIL_LANE_WIDTH: f32 = 28.0;
 const RUNTIME_DETAIL_LABEL_WIDTH: f32 = 76.0;
-/// The runtime stack glyph. `Boxes` is not part of gpui-component's
-/// compatibility enum, so the panel resolves it from the app asset bundle,
-/// which registers every vibex icon under `icons/vibex/`.
-const RUNTIME_MANAGER_ICON: &str = "icons/vibex/boxes.svg";
+/// The runtime manager glyph (`octicon:device-desktop-24`), resolved from the
+/// app asset bundle under `icons/vibex/`.
+const RUNTIME_MANAGER_ICON: &str = "icons/vibex/device-desktop.svg";
 const TITLE_BAR_SESSION_MENU_TITLE_MAX_CHARS: usize = 16;
 const SIDEBAR_FLOATING_MAX_WIDTH: f32 = 320.0;
 const SIDEBAR_FLOATING_VIEWPORT_RATIO: f32 = 0.88;
@@ -51457,15 +51456,19 @@ impl VibexWorkbench {
                             .workspaces
                             .iter()
                             .all(|(project, _)| project.id != project_id);
-                        // A new project is given an accent so neighbouring rows
-                        // differ at a glance. The temporary session project is
-                        // left alone: its own default is already meaningful, and
-                        // a stored pick would outrank it forever.
+                        // A new project gets a name-matched or random logo and an
+                        // accent colour so neighbouring rows differ at a glance.
+                        // The temporary session project is left alone: its own
+                        // default is already meaningful, and a stored pick would
+                        // outrank it forever.
                         if is_new_project && !summary.project.is_temporary() {
                             this.store_sidebar_project_appearance(
                                 project_id.as_str().to_string(),
                                 SidebarProjectAppearance {
-                                    logo: SidebarProjectLogo::default(),
+                                    logo: sidebar_project_logo_for_new_project(
+                                        &project_id,
+                                        &summary.project.name,
+                                    ),
                                     color: sidebar_project_logo_color_for_new_project(&project_id),
                                     custom_logo_file: None,
                                 },
@@ -61319,6 +61322,33 @@ impl VibexWorkbench {
         self.store_sidebar_project_appearance(project_id, appearance, cx);
     }
 
+    fn auto_select_sidebar_project_logo(&mut self, project_id: String, cx: &mut Context<Self>) {
+        let Some(project) = self
+            .workspaces
+            .iter()
+            .find(|(project, _)| project.id.as_str() == project_id)
+            .map(|(project, _)| project)
+        else {
+            return;
+        };
+        let logo = if project.is_temporary() {
+            SidebarProjectLogo::Sparkles
+        } else {
+            sidebar_project_logo_for_new_project(&project.id, &project.name)
+        };
+        self.set_sidebar_project_logo(project_id, logo, cx);
+    }
+
+    fn randomize_sidebar_project_logo(&mut self, project_id: String, cx: &mut Context<Self>) {
+        let appearance = self.sidebar_project_appearance(&project_id);
+        let exclude = appearance
+            .custom_logo_file
+            .is_none()
+            .then_some(appearance.logo);
+        let logo = sidebar_project_logo_random_distinct(exclude);
+        self.set_sidebar_project_logo(project_id, logo, cx);
+    }
+
     fn set_sidebar_project_logo_color(
         &mut self,
         project_id: String,
@@ -70872,6 +70902,43 @@ impl VibexWorkbench {
             );
         }
 
+        let auto_entity = entity.clone();
+        let auto_project_id = project_id.clone();
+        let auto_button = Button::new(format!("sidebar-project-logo-auto-{project_id}"))
+            .xsmall()
+            .ghost()
+            .compact()
+            .px_1p5()
+            .label(locale::text("Auto", "自动", "自動"))
+            .tooltip(locale::text(
+                "Pick an icon from the project name",
+                "根据项目名自动选择图标",
+                "依專案名稱自動選擇圖示",
+            ))
+            .on_click(move |_, _, cx| {
+                let _ = auto_entity.update(cx, |this, cx| {
+                    this.auto_select_sidebar_project_logo(auto_project_id.clone(), cx)
+                });
+            });
+        let random_entity = entity.clone();
+        let random_project_id = project_id.clone();
+        let random_button = Button::new(format!("sidebar-project-logo-random-{project_id}"))
+            .xsmall()
+            .ghost()
+            .compact()
+            .px_1p5()
+            .label(locale::text("Random", "随机", "隨機"))
+            .tooltip(locale::text(
+                "Pick a random icon",
+                "随机选择一个图标",
+                "隨機選擇一個圖示",
+            ))
+            .on_click(move |_, _, cx| {
+                let _ = random_entity.update(cx, |this, cx| {
+                    this.randomize_sidebar_project_logo(random_project_id.clone(), cx)
+                });
+            });
+
         let panel = v_flex()
             .w(px(260.0))
             .gap_3()
@@ -70904,11 +70971,25 @@ impl VibexWorkbench {
                 v_flex()
                     .gap_1()
                     .child(
-                        div()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(locale::text("Logo", "图标", "圖示")),
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(locale::text("Logo", "图标", "圖示")),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .child(auto_button)
+                                    .child(random_button),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -104425,6 +104506,892 @@ fn sidebar_project_logo_color_for_new_project(project_id: &ProjectId) -> Sidebar
     accent_colors[usize::from(digest[0]) % accent_colors.len()]
 }
 
+fn split_project_name_tokens(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if !ch.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if ch.is_ascii_uppercase() && !current.is_empty() {
+            let prev = chars[idx - 1];
+            let next_is_lower = chars.get(idx + 1).is_some_and(|c| c.is_ascii_lowercase());
+            if prev.is_ascii_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_ascii_uppercase() && next_is_lower)
+            {
+                tokens.push(std::mem::take(&mut current));
+            }
+        }
+        current.push(ch.to_ascii_lowercase());
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// Picks a fitting built-in project logo when the project name clearly signals
+/// a domain (English tokens or CJK terms), returning `None` for generic names.
+fn sidebar_project_logo_for_name(name: &str) -> Option<SidebarProjectLogo> {
+    const RULES: &[(SidebarProjectLogo, &[&str], &[&str])] = &[
+        (
+            SidebarProjectLogo::Database,
+            &[
+                "db",
+                "database",
+                "sql",
+                "sqlite",
+                "postgres",
+                "postgresql",
+                "mysql",
+                "mariadb",
+                "mongo",
+                "mongodb",
+                "redis",
+                "clickhouse",
+                "duckdb",
+                "supabase",
+                "prisma",
+                "drizzle",
+                "orm",
+                "warehouse",
+                "storage",
+                "kv",
+                "cache",
+                "migration",
+                "migrations",
+                "schema",
+            ],
+            &["数据库", "資料庫", "存储", "儲存", "缓存", "快取"],
+        ),
+        (
+            SidebarProjectLogo::GitBranch,
+            &[
+                "git", "github", "gitlab", "gitea", "branch", "worktree", "merge", "vcs", "repo",
+                "repos", "gitops",
+            ],
+            &["分支", "仓库", "倉庫"],
+        ),
+        (
+            SidebarProjectLogo::Terminal,
+            &[
+                "cli", "tui", "term", "terminal", "shell", "bash", "zsh", "fish", "pty", "tty",
+                "console", "repl", "cmd", "command", "dotfiles", "tmux", "vim", "nvim", "neovim",
+            ],
+            &["终端", "終端", "命令行"],
+        ),
+        (
+            SidebarProjectLogo::Sparkles,
+            &[
+                "ai",
+                "llm",
+                "gpt",
+                "claude",
+                "codex",
+                "gemini",
+                "openai",
+                "anthropic",
+                "agent",
+                "agents",
+                "copilot",
+                "assistant",
+                "bot",
+                "chatbot",
+                "ml",
+                "rag",
+                "mcp",
+                "magic",
+                "spark",
+                "sparkles",
+                "genai",
+                "prompt",
+                "neural",
+                "model",
+                "models",
+            ],
+            &["智能", "助手", "模型", "人工智能"],
+        ),
+        (
+            SidebarProjectLogo::Book,
+            &[
+                "doc",
+                "docs",
+                "documentation",
+                "wiki",
+                "book",
+                "guide",
+                "guides",
+                "manual",
+                "handbook",
+                "note",
+                "notes",
+                "notebook",
+                "blog",
+                "journal",
+                "knowledge",
+                "kb",
+                "readme",
+                "spec",
+                "specs",
+                "rfc",
+                "rfcs",
+                "paper",
+                "papers",
+                "learn",
+                "tutorial",
+                "course",
+            ],
+            &[
+                "文档",
+                "說明文件",
+                "笔记",
+                "筆記",
+                "手册",
+                "手冊",
+                "博客",
+                "部落格",
+                "知识",
+                "知識",
+                "教程",
+                "指南",
+            ],
+        ),
+        (
+            SidebarProjectLogo::Palette,
+            &[
+                "design", "ui", "ux", "theme", "themes", "style", "styles", "css", "tailwind",
+                "figma", "icon", "icons", "brand", "art", "canvas", "draw", "paint", "palette",
+                "color", "colors", "font", "fonts", "svg", "media", "photo", "video", "studio",
+                "creative",
+            ],
+            &[
+                "设计", "設計", "主题", "主題", "样式", "樣式", "图标", "圖示", "画板", "畫板",
+                "美术", "美術", "视觉", "視覺",
+            ],
+        ),
+        (
+            SidebarProjectLogo::Chart,
+            &[
+                "chart",
+                "charts",
+                "analytics",
+                "metric",
+                "metrics",
+                "stat",
+                "stats",
+                "telemetry",
+                "bi",
+                "report",
+                "reports",
+                "reporting",
+                "insight",
+                "insights",
+                "data",
+                "dataset",
+                "finance",
+                "billing",
+                "ledger",
+                "accounting",
+                "trade",
+                "trading",
+                "stock",
+                "stocks",
+                "quant",
+                "graph",
+                "viz",
+                "plot",
+            ],
+            &[
+                "图表", "圖表", "分析", "统计", "統計", "报表", "報表", "数据", "數據", "财务",
+                "財務", "交易",
+            ],
+        ),
+        (
+            SidebarProjectLogo::Gauge,
+            &[
+                "bench",
+                "benchmark",
+                "benchmarks",
+                "perf",
+                "performance",
+                "speed",
+                "monitor",
+                "monitoring",
+                "observability",
+                "dashboard",
+                "health",
+                "status",
+                "probe",
+                "profile",
+                "profiler",
+                "trace",
+                "tracing",
+                "latency",
+                "meter",
+                "gauge",
+                "uptime",
+                "alert",
+                "alerts",
+            ],
+            &[
+                "监控",
+                "監控",
+                "性能",
+                "效能",
+                "仪表盘",
+                "儀表板",
+                "压测",
+                "壓測",
+                "基准",
+                "基準",
+            ],
+        ),
+        (
+            SidebarProjectLogo::Workflow,
+            &[
+                "workflow",
+                "workflows",
+                "pipeline",
+                "pipelines",
+                "flow",
+                "flows",
+                "ci",
+                "cd",
+                "cicd",
+                "action",
+                "actions",
+                "dag",
+                "queue",
+                "scheduler",
+                "cron",
+                "job",
+                "jobs",
+                "automation",
+                "automate",
+                "orchestrator",
+                "orchestration",
+                "sync",
+                "etl",
+                "n8n",
+                "temporal",
+                "airflow",
+            ],
+            &[
+                "工作流",
+                "流程",
+                "流水线",
+                "流水線",
+                "自动化",
+                "自動化",
+                "调度",
+                "排程",
+                "编排",
+                "編排",
+            ],
+        ),
+        (
+            SidebarProjectLogo::Package,
+            &[
+                "pkg",
+                "package",
+                "packages",
+                "sdk",
+                "lib",
+                "libs",
+                "library",
+                "crate",
+                "crates",
+                "module",
+                "modules",
+                "npm",
+                "cargo",
+                "brew",
+                "wheel",
+                "plugin",
+                "plugins",
+                "extension",
+                "extensions",
+                "addon",
+                "bundle",
+                "registry",
+                "artifact",
+                "release",
+                "dist",
+                "installer",
+            ],
+            &[
+                "插件",
+                "扩展",
+                "擴展",
+                "组件库",
+                "元件庫",
+                "软件包",
+                "套件",
+                "安装包",
+                "安裝包",
+            ],
+        ),
+        (
+            SidebarProjectLogo::Cpu,
+            &[
+                "cpu",
+                "gpu",
+                "cuda",
+                "kernel",
+                "os",
+                "driver",
+                "firmware",
+                "embedded",
+                "iot",
+                "hardware",
+                "chip",
+                "wasm",
+                "llvm",
+                "compiler",
+                "vm",
+                "runtime",
+                "engine",
+                "core",
+                "sys",
+                "system",
+                "systems",
+                "rust",
+                "zig",
+                "asm",
+                "compute",
+                "hpc",
+                "sim",
+                "simulator",
+            ],
+            &[
+                "内核",
+                "核心",
+                "引擎",
+                "编译",
+                "編譯",
+                "硬件",
+                "硬體",
+                "驱动",
+                "驅動",
+                "嵌入式",
+            ],
+        ),
+        (
+            SidebarProjectLogo::Server,
+            &[
+                "server",
+                "servers",
+                "backend",
+                "api",
+                "apis",
+                "gateway",
+                "proxy",
+                "relay",
+                "grpc",
+                "graphql",
+                "rest",
+                "rpc",
+                "service",
+                "services",
+                "microservice",
+                "infra",
+                "infrastructure",
+                "cloud",
+                "k8s",
+                "kubernetes",
+                "docker",
+                "terraform",
+                "ansible",
+                "devops",
+                "ops",
+                "deploy",
+                "host",
+                "cluster",
+                "node",
+                "daemon",
+                "worker",
+                "auth",
+                "iam",
+                "sso",
+            ],
+            &[
+                "服务", "服務", "后端", "後端", "网关", "閘道", "代理", "接口", "介面", "运维",
+                "維運", "集群", "叢集", "部署",
+            ],
+        ),
+        (
+            SidebarProjectLogo::Globe,
+            &[
+                "web", "webapp", "website", "site", "www", "http", "https", "html", "frontend",
+                "browser", "portal", "landing", "homepage", "domain", "dns", "cdn", "net",
+                "network", "edge", "nextjs", "nuxt", "astro", "svelte", "react", "vue", "i18n",
+                "locale", "map", "maps", "geo", "world", "global", "web3",
+            ],
+            &[
+                "官网",
+                "官網",
+                "网站",
+                "網站",
+                "网页",
+                "網頁",
+                "前端",
+                "门户",
+                "入口網站",
+                "网络",
+                "網路",
+                "浏览器",
+                "瀏覽器",
+                "地图",
+                "地圖",
+            ],
+        ),
+        (
+            SidebarProjectLogo::Rocket,
+            &[
+                "rocket",
+                "launch",
+                "starter",
+                "boilerplate",
+                "template",
+                "scaffold",
+                "init",
+                "bootstrap",
+                "mvp",
+                "demo",
+                "proto",
+                "prototype",
+                "experiment",
+                "lab",
+                "labs",
+                "playground",
+                "hack",
+                "hackathon",
+                "ship",
+                "fast",
+                "turbo",
+                "nitro",
+                "fly",
+                "space",
+                "mission",
+                "startup",
+            ],
+            &[
+                "启动",
+                "啟動",
+                "模板",
+                "脚手架",
+                "鷹架",
+                "原型",
+                "实验",
+                "實驗",
+                "演示",
+                "示例",
+                "範例",
+                "发布",
+                "發布",
+            ],
+        ),
+        (
+            SidebarProjectLogo::Wrench,
+            &[
+                "tool",
+                "tools",
+                "toolkit",
+                "devtools",
+                "util",
+                "utils",
+                "utility",
+                "helper",
+                "helpers",
+                "script",
+                "scripts",
+                "fix",
+                "lint",
+                "linter",
+                "format",
+                "formatter",
+                "debug",
+                "debugger",
+                "test",
+                "tests",
+                "testing",
+                "qa",
+                "e2e",
+                "setup",
+                "config",
+                "configs",
+                "settings",
+                "build",
+                "make",
+                "repair",
+                "maintenance",
+            ],
+            &[
+                "工具", "脚本", "腳本", "测试", "測試", "调试", "除錯", "配置", "設定", "构建",
+                "建置",
+            ],
+        ),
+        (
+            SidebarProjectLogo::Layers,
+            &[
+                "layer",
+                "layers",
+                "stack",
+                "fullstack",
+                "arch",
+                "architecture",
+                "platform",
+                "desktop",
+                "mobile",
+                "ios",
+                "android",
+                "flutter",
+                "native",
+                "app",
+                "apps",
+                "client",
+                "clients",
+                "surface",
+                "surfaces",
+                "layout",
+                "grid",
+                "component",
+                "components",
+                "kit",
+            ],
+            &[
+                "平台",
+                "架构",
+                "架構",
+                "客户端",
+                "用戶端",
+                "桌面",
+                "移动",
+                "行動",
+                "应用",
+                "應用",
+                "组件",
+                "元件",
+                "图层",
+                "圖層",
+            ],
+        ),
+        (
+            SidebarProjectLogo::Braces,
+            &[
+                "json", "yaml", "toml", "xml", "protobuf", "openapi", "swagger", "ast", "parser",
+                "lexer", "dsl", "syntax", "grammar", "codec", "serde", "types", "typing",
+                "protocol",
+            ],
+            &["协议", "協議", "语法", "語法", "解析", "格式"],
+        ),
+        (
+            SidebarProjectLogo::Gift,
+            &[
+                "gift",
+                "reward",
+                "rewards",
+                "bonus",
+                "coupon",
+                "promo",
+                "promotion",
+                "loyalty",
+                "campaign",
+                "event",
+                "events",
+                "party",
+                "holiday",
+                "perk",
+                "perks",
+                "prize",
+                "giveaway",
+                "shop",
+                "store",
+                "storefront",
+                "cart",
+                "checkout",
+                "commerce",
+                "ecommerce",
+                "mall",
+                "market",
+                "marketplace",
+                "order",
+                "orders",
+            ],
+            &[
+                "礼物", "禮物", "活动", "活動", "优惠", "優惠", "商城", "电商", "電商", "订单",
+                "訂單", "奖励", "獎勵",
+            ],
+        ),
+        (
+            SidebarProjectLogo::Hash,
+            &[
+                "hash",
+                "tag",
+                "tags",
+                "label",
+                "labels",
+                "channel",
+                "channels",
+                "chat",
+                "im",
+                "slack",
+                "discord",
+                "telegram",
+                "matrix",
+                "forum",
+                "community",
+                "social",
+                "feed",
+                "post",
+                "posts",
+                "comment",
+                "comments",
+                "index",
+                "search",
+                "crypto",
+                "cipher",
+                "token",
+                "tokens",
+            ],
+            &[
+                "标签", "標籤", "频道", "頻道", "聊天", "社区", "社群", "搜索", "搜尋", "索引",
+                "加密",
+            ],
+        ),
+        (
+            SidebarProjectLogo::Box,
+            &[
+                "box",
+                "sandbox",
+                "container",
+                "containers",
+                "pod",
+                "pods",
+                "image",
+                "images",
+                "vault",
+                "archive",
+                "backup",
+                "backups",
+                "snapshot",
+                "snapshots",
+                "pack",
+                "freight",
+                "inventory",
+            ],
+            &[
+                "沙箱", "容器", "备份", "備份", "归档", "歸檔", "镜像", "映像", "快照",
+            ],
+        ),
+        (
+            SidebarProjectLogo::Boxes,
+            &[
+                "mono",
+                "monorepo",
+                "workspace",
+                "workspaces",
+                "multi",
+                "suite",
+                "hub",
+                "umbrella",
+                "ecosystem",
+                "collection",
+                "catalog",
+                "catalogue",
+                "blocks",
+                "bricks",
+                "micro",
+            ],
+            &["工作区", "工作區", "集合", "生态", "生態", "模块", "模組"],
+        ),
+        (
+            SidebarProjectLogo::Briefcase,
+            &[
+                "work",
+                "workplace",
+                "business",
+                "biz",
+                "corp",
+                "enterprise",
+                "company",
+                "org",
+                "team",
+                "hr",
+                "crm",
+                "erp",
+                "saas",
+                "office",
+                "admin",
+                "backoffice",
+                "project",
+                "projects",
+                "pm",
+                "product",
+                "sales",
+                "marketing",
+                "customer",
+                "support",
+                "helpdesk",
+                "invoice",
+                "contract",
+                "legal",
+            ],
+            &[
+                "企业", "企業", "商业", "商業", "办公", "辦公", "管理", "后台", "後台", "客户",
+                "客戶", "运营", "營運", "合同", "合約", "项目", "專案",
+            ],
+        ),
+        (
+            SidebarProjectLogo::Folder,
+            &[
+                "folder",
+                "folders",
+                "dir",
+                "files",
+                "file",
+                "fs",
+                "drive",
+                "dropbox",
+                "assets",
+                "asset",
+                "static",
+                "public",
+                "downloads",
+                "uploads",
+                "documents",
+                "inbox",
+                "home",
+                "local",
+                "tmp",
+                "temp",
+                "scratch",
+            ],
+            &[
+                "文件夹",
+                "資料夾",
+                "文件管理",
+                "档案",
+                "檔案",
+                "目录",
+                "目錄",
+                "资源",
+                "資源",
+                "网盘",
+                "雲端硬碟",
+                "本地",
+            ],
+        ),
+        (
+            SidebarProjectLogo::Code,
+            &[
+                "code",
+                "coder",
+                "coding",
+                "dev",
+                "develop",
+                "developer",
+                "src",
+                "source",
+                "ide",
+                "editor",
+                "lang",
+                "language",
+                "ts",
+                "typescript",
+                "js",
+                "javascript",
+                "py",
+                "python",
+                "go",
+                "golang",
+                "java",
+                "kotlin",
+                "swift",
+                "ruby",
+                "php",
+                "elixir",
+                "scala",
+                "haskell",
+                "ocaml",
+                "lua",
+                "cpp",
+                "csharp",
+                "dotnet",
+            ],
+            &[
+                "代码",
+                "程式碼",
+                "开发",
+                "開發",
+                "编程",
+                "程式",
+                "源码",
+                "原始碼",
+            ],
+        ),
+    ];
+
+    let tokens = split_project_name_tokens(name);
+    for &(logo, ascii_keywords, cjk_keywords) in RULES {
+        if tokens
+            .iter()
+            .any(|token| ascii_keywords.contains(&token.as_str()))
+            || cjk_keywords.iter().any(|keyword| name.contains(keyword))
+        {
+            return Some(logo);
+        }
+    }
+    None
+}
+
+fn sidebar_project_logo_for_new_project(
+    project_id: &ProjectId,
+    project_name: &str,
+) -> SidebarProjectLogo {
+    if let Some(logo) = sidebar_project_logo_for_name(project_name) {
+        return logo;
+    }
+    let digest = Sha256::digest(project_id.as_str().as_bytes());
+    // Uses digest[1] so the fallback logo is independent of the accent colour
+    // derived from digest[0].
+    SidebarProjectLogo::ALL[usize::from(digest[1]) % SidebarProjectLogo::ALL.len()]
+}
+
+fn sidebar_project_logo_random_distinct(exclude: Option<SidebarProjectLogo>) -> SidebarProjectLogo {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    let candidates: Vec<SidebarProjectLogo> = SidebarProjectLogo::ALL
+        .into_iter()
+        .filter(|logo| Some(*logo) != exclude)
+        .collect();
+    let pool = if candidates.is_empty() {
+        SidebarProjectLogo::ALL.as_slice()
+    } else {
+        candidates.as_slice()
+    };
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut seed = [0u8; 24];
+    seed[..16].copy_from_slice(&nanos.to_le_bytes());
+    seed[16..].copy_from_slice(&seq.to_le_bytes());
+    let digest = Sha256::digest(seed);
+    let index = u64::from_le_bytes(digest[..8].try_into().unwrap_or([0; 8])) as usize;
+    pool[index % pool.len()]
+}
+
 fn sidebar_project_logo_label(logo: SidebarProjectLogo) -> &'static str {
     match logo {
         SidebarProjectLogo::Boxes => locale::text("Boxes", "模块", "模組"),
@@ -136501,6 +137468,8 @@ mod tests {
         assert!(picker.contains(".flex_wrap()"));
         assert!(picker.contains("for color in SidebarProjectLogoColor::ALL"));
         assert!(picker.contains("this.set_sidebar_project_logo("));
+        assert!(picker.contains("this.auto_select_sidebar_project_logo("));
+        assert!(picker.contains("this.randomize_sidebar_project_logo("));
         assert!(picker.contains("this.set_sidebar_project_logo_color("));
         assert!(picker.contains("this.choose_sidebar_project_custom_logo("));
         assert!(picker.contains("this.clear_sidebar_project_custom_logo("));
@@ -136532,7 +137501,7 @@ mod tests {
     }
 
     #[test]
-    fn new_projects_receive_an_accent_color_and_keep_the_default_logo() {
+    fn new_projects_receive_an_accent_color_and_auto_or_random_logo() {
         let source = include_str!("app.rs");
         let chooser = source
             .split_once("    fn choose_project_for_new_session(")
@@ -136545,15 +137514,91 @@ mod tests {
         // given a random accent: its own default mark and colour would be
         // outranked by the stored pick.
         assert!(chooser.contains("if is_new_project && !summary.project.is_temporary() {"));
-        assert!(chooser.contains("logo: SidebarProjectLogo::default()"));
+        assert!(chooser.contains("sidebar_project_logo_for_new_project("));
         assert!(chooser.contains("sidebar_project_logo_color_for_new_project(&project_id)"));
 
+        let mut distinct_logos = std::collections::BTreeSet::new();
         for index in 0..64 {
             let project_id = ProjectId::parse(format!("project_random_color_{index}"))
                 .expect("test project id should be valid");
             let color = sidebar_project_logo_color_for_new_project(&project_id);
             assert_ne!(color, SidebarProjectLogoColor::Neutral);
             assert!(SidebarProjectLogoColor::ALL.contains(&color));
+
+            let fallback_logo = sidebar_project_logo_for_new_project(&project_id, "acme");
+            assert!(SidebarProjectLogo::ALL.contains(&fallback_logo));
+            distinct_logos.insert(format!("{fallback_logo:?}"));
+
+            // A descriptive name always picks its matched icon regardless of id.
+            assert_eq!(
+                sidebar_project_logo_for_new_project(&project_id, "postgres-db"),
+                SidebarProjectLogo::Database
+            );
+        }
+        assert!(
+            distinct_logos.len() > 8,
+            "unmatched project names should distribute across built-in logos"
+        );
+    }
+
+    #[test]
+    fn sidebar_project_logo_matches_project_names_and_randomizes_distinctly() {
+        assert_eq!(
+            split_project_name_tokens("myDBService-v2_HTTPServer"),
+            vec!["my", "db", "service", "v2", "http", "server"]
+        );
+
+        let cases = [
+            ("user-postgres-db", SidebarProjectLogo::Database),
+            ("UserDatabase", SidebarProjectLogo::Database),
+            ("用户数据库", SidebarProjectLogo::Database),
+            ("rustCLI", SidebarProjectLogo::Terminal),
+            ("ai-copilot", SidebarProjectLogo::Sparkles),
+            ("docs-site", SidebarProjectLogo::Book),
+            ("产品文档", SidebarProjectLogo::Book),
+            ("design-system", SidebarProjectLogo::Palette),
+            ("analytics-reports", SidebarProjectLogo::Chart),
+            ("perf-benchmark", SidebarProjectLogo::Gauge),
+            ("ci-pipeline", SidebarProjectLogo::Workflow),
+            ("rust-sdk", SidebarProjectLogo::Package),
+            ("wasm-engine", SidebarProjectLogo::Cpu),
+            ("api-gateway", SidebarProjectLogo::Server),
+            ("company-website", SidebarProjectLogo::Globe),
+            ("官网门户", SidebarProjectLogo::Globe),
+            ("starter-template", SidebarProjectLogo::Rocket),
+            ("dev-scripts", SidebarProjectLogo::Wrench),
+            ("mobile-app", SidebarProjectLogo::Layers),
+            ("crm-admin", SidebarProjectLogo::Briefcase),
+            ("json-parser", SidebarProjectLogo::Braces),
+            ("online-store", SidebarProjectLogo::Gift),
+            ("chat-channels", SidebarProjectLogo::Hash),
+            ("sandbox-backup", SidebarProjectLogo::Box),
+            ("git-worktree", SidebarProjectLogo::GitBranch),
+            ("team-monorepo", SidebarProjectLogo::Boxes),
+            ("local-files", SidebarProjectLogo::Folder),
+            ("typescript-editor", SidebarProjectLogo::Code),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(
+                sidebar_project_logo_for_name(name),
+                Some(expected),
+                "unexpected logo match for project name `{name}`"
+            );
+        }
+
+        // Generic names and partial substrings inside unrelated words should not false-match.
+        for generic in ["vibex", "acme", "foobar", "train", "mail", "brain"] {
+            assert_eq!(
+                sidebar_project_logo_for_name(generic),
+                None,
+                "generic name `{generic}` should fall back to random selection"
+            );
+        }
+
+        for current in SidebarProjectLogo::ALL {
+            let next = sidebar_project_logo_random_distinct(Some(current));
+            assert!(SidebarProjectLogo::ALL.contains(&next));
+            assert_ne!(next, current);
         }
     }
 

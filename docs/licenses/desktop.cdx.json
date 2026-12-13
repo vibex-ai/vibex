@@ -41854,7 +41854,7 @@
     },
     {
       "type": "file",
-      "bom-ref": "asset:vibex-desktop-reviewed-icons:31c6ad17e78e7c45",
+      "bom-ref": "asset:vibex-desktop-reviewed-icons:56a40e7d91a43b49",
       "name": "Vibex Desktop GPUI reviewed icon bundle",
       "version": "0.1.1",
       "licenses": [
@@ -41865,7 +41865,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "31c6ad17e78e7c4555ac916f361afca6daaf2911573631b8ff96720e2b237b18"
+          "content": "56a40e7d91a43b492604e44348c444cf012c435cc82dd3d6ed9b5eb9dfe343aa"
         }
       ],
       "externalReferences": [
@@ -41885,7 +41885,7 @@
         },
         {
           "name": "vibex:file-count",
-          "value": "243"
+          "value": "244"
         },
         {
           "name": "vibex:selected-license",
@@ -42363,7 +42363,7 @@
       "dependsOn": []
     },
     {
-      "ref": "asset:vibex-desktop-reviewed-icons:31c6ad17e78e7c45",
+      "ref": "asset:vibex-desktop-reviewed-icons:56a40e7d91a43b49",
       "dependsOn": []
     },
     {
@@ -50534,7 +50534,7 @@
       "ref": "cargo:vibex-desktop@0.1.14:8be20e5fa4f9b6f0",
       "dependsOn": [
         "asset:vibex-desktop-application-icons:6d723c8f201e9676",
-        "asset:vibex-desktop-reviewed-icons:31c6ad17e78e7c45",
+        "asset:vibex-desktop-reviewed-icons:56a40e7d91a43b49",
         "cargo:anyhow@1.0.102:c19b7c6f923b580a",
         "cargo:axum@0.8.9:c19b7c6f923b580a",
         "cargo:base64@0.22.1:c19b7c6f923b580a",
