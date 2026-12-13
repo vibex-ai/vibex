@@ -98,6 +98,7 @@ pub struct PhoneControlUiState {
     pub ready: bool,
     pub control_state: String,
     pub display_active: bool,
+    pub active_session_id: Option<String>,
     pub foreground_app: Option<String>,
     pub self_test_active: bool,
     pub blocked_app_count: u32,
@@ -2623,57 +2624,62 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
                 .text_color(subtle_icon),
         );
 
-    let active_controls = when(move || state.with(|s| s.display_active), {
-        let open_overlay = pc.on_open_overlay.clone();
-        let stop_ai = pc.on_stop_ai.clone();
+    let active_controls = when(
         move || {
-            view()
-                .w_full()
-                .flex_col()
-                .gap(px(CARD_GAP))
-                .child(section_label(copy::text(
-                    "Active session",
-                    "当前会话",
-                    "目前工作階段",
-                )))
-                .child(plain_card(vec![
-                    action_row(
-                        icon(include_str!("../../assets/icons/monitor.svg")),
-                        copy::text("Show floating preview", "显示副屏悬浮窗", "顯示副屏懸浮窗"),
-                        copy::text(
-                            "Bring back the live virtual-screen preview window",
-                            "重新唤起实时虚拟副屏预览浮窗",
-                            "重新喚起即時虛擬副屏預覽浮窗",
-                        ),
-                        false,
-                        true,
-                        {
-                            let open_overlay = open_overlay.clone();
-                            move || open_overlay()
-                        },
-                    )
-                    .into_element(),
-                    divider().into_element(),
-                    action_row(
-                        icon(include_str!("../../assets/icons/square.svg")),
-                        copy::text("Emergency stop AI", "紧急停止 AI 控制", "緊急停止 AI 控制"),
-                        copy::text(
-                            "Immediately cancels in-flight touches and locks AI out",
-                            "立即中断正在执行的触控并锁定 AI 控制权",
-                            "立即中斷正在執行的觸控並鎖定 AI 控制權",
-                        ),
-                        true,
-                        false,
-                        {
-                            let stop_ai = stop_ai.clone();
-                            move || stop_ai()
-                        },
-                    )
-                    .into_element(),
-                ]))
-                .into_element()
-        }
-    });
+            state.with(|s| s.display_active && (s.control_state != "idle" || s.self_test_active))
+        },
+        {
+            let open_overlay = pc.on_open_overlay.clone();
+            let stop_ai = pc.on_stop_ai.clone();
+            move || {
+                view()
+                    .w_full()
+                    .flex_col()
+                    .gap(px(CARD_GAP))
+                    .child(section_label(copy::text(
+                        "Active session",
+                        "当前会话",
+                        "目前工作階段",
+                    )))
+                    .child(plain_card(vec![
+                        action_row(
+                            icon(include_str!("../../assets/icons/monitor.svg")),
+                            copy::text("Show floating preview", "显示副屏悬浮窗", "顯示副屏懸浮窗"),
+                            copy::text(
+                                "Bring back the live virtual-screen preview window",
+                                "重新唤起实时虚拟副屏预览浮窗",
+                                "重新喚起即時虛擬副屏預覽浮窗",
+                            ),
+                            false,
+                            true,
+                            {
+                                let open_overlay = open_overlay.clone();
+                                move || open_overlay()
+                            },
+                        )
+                        .into_element(),
+                        divider().into_element(),
+                        action_row(
+                            icon(include_str!("../../assets/icons/square.svg")),
+                            copy::text("Emergency stop AI", "紧急停止 AI 控制", "緊急停止 AI 控制"),
+                            copy::text(
+                                "Immediately cancels in-flight touches and locks AI out",
+                                "立即中断正在执行的触控并锁定 AI 控制权",
+                                "立即中斷正在執行的觸控並鎖定 AI 控制權",
+                            ),
+                            true,
+                            false,
+                            {
+                                let stop_ai = stop_ai.clone();
+                                move || stop_ai()
+                            },
+                        )
+                        .into_element(),
+                    ]))
+                    .into_element()
+            }
+        },
+    );
 
     view()
         .w_full()

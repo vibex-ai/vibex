@@ -77,14 +77,22 @@ object PhoneRpcDispatcher {
             foregroundApp: String?,
             displayId: Int,
         ) {
+            val displayActive = VScreenEngine.isDisplayActiveForUi(
+                displayId = displayId,
+                state = state,
+                selfTestActive = VScreenEngine.isSelfTestActive(),
+            )
             val payload = JSONObject().apply {
                 put("control_state", state.wireValue)
+                put("display_active", displayActive)
                 put("epoch", VScreenEngine.getEpoch())
-                if (!foregroundApp.isNullOrBlank()) {
+                if (displayActive && !foregroundApp.isNullOrBlank()) {
                     put("foreground_app", foregroundApp)
                     put("foreground_app_label", foregroundApp)
                 }
-                VScreenEngine.getForegroundPackage()?.let { put("foreground_package", it) }
+                if (displayActive) {
+                    VScreenEngine.getForegroundPackage()?.let { put("foreground_package", it) }
+                }
                 if (displayId > 0) put("display_id", displayId)
             }
             safeEmitEvent("phone.control_state_changed", payload)
@@ -95,6 +103,7 @@ object PhoneRpcDispatcher {
             val payload = JSONObject().apply {
                 put("reason", reason)
                 put("control_state", VScreenEngine.ControlState.IDLE.wireValue)
+                put("display_active", false)
             }
             safeEmitEvent("phone.display_closed", payload)
             syncCapabilityToRust()
@@ -401,6 +410,13 @@ object PhoneRpcDispatcher {
                 VScreenEngine.userStop("mobile_ui_emergency_stop")
             }
 
+            "end_remote_session" -> {
+                VScreenHandoffNotifier.cancel(ctx)
+                if (!VScreenEngine.isSelfTestActive()) {
+                    VScreenEngine.destroySession("transport_detached")
+                }
+            }
+
             "stop_stream" -> {
                 VScreenEngine.streamStop()
             }
@@ -421,13 +437,13 @@ object PhoneRpcDispatcher {
             }
 
             "open_overlay" -> {
-                if (VScreenEngine.getDisplayId() > 0) {
+                if (VScreenEngine.isDisplayActiveForUi()) {
                     VScreenOverlay.show(ctx)
                 }
             }
 
             "open_fullscreen" -> {
-                if (VScreenEngine.getDisplayId() > 0) {
+                if (VScreenEngine.isDisplayActiveForUi()) {
                     VScreenOverlay.openFullscreen(ctx)
                 }
             }
@@ -746,6 +762,7 @@ object PhoneRpcDispatcher {
                 } else {
                     org.json.JSONArray()
                 }
+                VScreenHandoffNotifier.cancel(ctx)
                 if (closeDisplay) {
                     VScreenEngine.destroySession(reason)
                 } else {
@@ -756,7 +773,8 @@ object PhoneRpcDispatcher {
                     payloadJson = JSONObject()
                         .put("parked", !closeDisplay)
                         .put("restored_audio_packages", restoredPackages)
-                        .put("control_state", VScreenEngine.getControlState().wireValue),
+                        .put("control_state", VScreenEngine.getControlState().wireValue)
+                        .put("display_active", false),
                 )
             }
 

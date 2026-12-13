@@ -291,4 +291,53 @@ class VScreenEngineContractTest {
             ),
         )
     }
+
+    @Test
+    fun parkedIdleVirtualDisplayReportsInactiveForUiWhileActiveControlReportsActive() {
+        // No virtual display at all -> inactive even if self-test flag is set.
+        assertFalse(
+            VScreenEngine.isDisplayActiveForUi(
+                displayId = -1,
+                state = ControlState.AI_ACTIVE,
+                selfTestActive = false,
+            ),
+        )
+        assertFalse(
+            VScreenEngine.isDisplayActiveForUi(
+                displayId = 0,
+                state = ControlState.IDLE,
+                selfTestActive = true,
+            ),
+        )
+        // Parked display (displayId > 0, IDLE, not self-test) must not keep UI banners/overlays alive.
+        assertFalse(
+            VScreenEngine.isDisplayActiveForUi(
+                displayId = 14,
+                state = ControlState.IDLE,
+                selfTestActive = false,
+            ),
+        )
+        // Active AI control, manual takeover, or local self-test keeps UI active.
+        assertTrue(
+            VScreenEngine.isDisplayActiveForUi(
+                displayId = 14,
+                state = ControlState.AI_ACTIVE,
+                selfTestActive = false,
+            ),
+        )
+        assertTrue(
+            VScreenEngine.isDisplayActiveForUi(
+                displayId = 14,
+                state = ControlState.USER_TAKEOVER,
+                selfTestActive = false,
+            ),
+        )
+        assertTrue(
+            VScreenEngine.isDisplayActiveForUi(
+                displayId = 14,
+                state = ControlState.IDLE,
+                selfTestActive = true,
+            ),
+        )
+    }
 }

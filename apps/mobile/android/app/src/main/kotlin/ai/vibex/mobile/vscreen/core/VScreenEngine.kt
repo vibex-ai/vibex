@@ -407,6 +407,15 @@ object VScreenEngine {
             isEnabledByUser(context) &&
             PrivilegeBridge.isReady()
 
+    fun isDisplayActiveForUi(): Boolean =
+        isDisplayActiveForUi(currentDisplayId.get(), stateRef.get(), selfTestActive.get())
+
+    internal fun isDisplayActiveForUi(
+        displayId: Int,
+        state: ControlState,
+        selfTestActive: Boolean,
+    ): Boolean = displayId > 0 && (state != ControlState.IDLE || selfTestActive)
+
     fun buildStatusJson(context: Context): JSONObject {
         val app = context.applicationContext
         val mode = PrivilegeBridge.activeMode()
@@ -425,6 +434,8 @@ object VScreenEngine {
         }
         val displayId = currentDisplayId.get()
         val state = stateRef.get()
+        val selfTest = selfTestActive.get()
+        val displayActive = isDisplayActiveForUi(displayId, state, selfTest)
         val epoch = try {
             svc?.epoch ?: 0L
         } catch (_: Throwable) {
@@ -469,11 +480,13 @@ object VScreenEngine {
             put("ready", apiSupported && enabledByUser && privReady)
             put("missing_requirements", missing)
             put("control_state", state.wireValue)
-            put("display_active", displayId > 0)
+            put("display_active", displayActive)
             if (displayId > 0) put("display_id", displayId)
-            foregroundPackage.get()?.let { put("foreground_package", it) }
-            foregroundLabel.get()?.let { put("foreground_app", it) }
-            put("self_test_active", selfTestActive.get())
+            if (displayActive) {
+                foregroundPackage.get()?.let { put("foreground_package", it) }
+                foregroundLabel.get()?.let { put("foreground_app", it) }
+            }
+            put("self_test_active", selfTest)
             val policyCounts = VScreenAppPolicy.cachedCounts()
             put("blocked_app_count", policyCounts.first)
             put("read_only_app_count", policyCounts.second)
@@ -938,15 +951,6 @@ object VScreenEngine {
         VScreenHandoffNotifier.cancel(context)
         if (parkDisplay) {
             parkSession()
-            foregroundPackage.set(null)
-            foregroundActivity.set(null)
-            foregroundLabel.set(null)
-            handedOffToMain.set(false)
-            manualTakeoverLocked.set(false)
-            agentRequestedHandoff.set(false)
-            latestFrame.set(null)
-            lastFrameAtMs.set(0L)
-            transitionState(ControlState.IDLE)
         } else {
             handedOffToMain.set(true)
             manualTakeoverLocked.set(false)
@@ -1727,6 +1731,7 @@ object VScreenEngine {
     }
 
     fun parkSession() {
+        selfTestActive.set(false)
         streamStop()
         synchronized(this) {
             stopImageDrainLocked()
@@ -1736,6 +1741,16 @@ object VScreenEngine {
         } catch (t: Throwable) {
             Log.w(TAG, "parkDisplay failed", t)
         }
+        foregroundPackage.set(null)
+        foregroundActivity.set(null)
+        foregroundLabel.set(null)
+        handedOffToMain.set(false)
+        manualTakeoverLocked.set(false)
+        agentRequestedHandoff.set(false)
+        lastMainTopPackage.set(null)
+        latestFrame.set(null)
+        lastFrameAtMs.set(0L)
+        transitionState(ControlState.IDLE, forceNotify = true)
     }
 
     fun destroySession(reason: String = "session_end") {
@@ -1762,7 +1777,7 @@ object VScreenEngine {
         lastMainTopPackage.set(null)
         latestFrame.set(null)
         lastFrameAtMs.set(0L)
-        transitionState(ControlState.IDLE)
+        transitionState(ControlState.IDLE, forceNotify = true)
         for (l in listeners) {
             try {
                 l.onDisplayClosed(reason)
@@ -1797,7 +1812,7 @@ object VScreenEngine {
         lastMainTopPackage.set(null)
         latestFrame.set(null)
         lastFrameAtMs.set(0L)
-        transitionState(ControlState.IDLE)
+        transitionState(ControlState.IDLE, forceNotify = hadActiveState)
         if (hadActiveState) {
             Log.w(TAG, "Resetting stale virtual-display state (prevDisplayId=$prevDisplayId, reason=$reason)")
             for (l in listeners) {
@@ -1849,9 +1864,9 @@ object VScreenEngine {
     // Internals
     // -------------------------------------------------------------------------
 
-    private fun transitionState(newState: ControlState) {
+    private fun transitionState(newState: ControlState, forceNotify: Boolean = false) {
         val prev = stateRef.getAndSet(newState)
-        if (prev != newState) {
+        if (prev != newState || forceNotify) {
             val fg = foregroundLabel.get() ?: foregroundPackage.get()
             val did = currentDisplayId.get()
             for (l in listeners) {

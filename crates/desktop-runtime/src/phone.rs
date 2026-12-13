@@ -336,6 +336,7 @@ impl PhoneDriver for RemotePhoneDriver {
         device_id: &str,
         request: PhonePresentToUserRequest,
     ) -> PhoneResult<PhonePresentToUserResult> {
+        let session_id = self.policy.active_owner(device_id);
         let params = serde_json::to_value(request).unwrap_or_else(|_| json!({}));
         let (result, _) = self
             .rpc(
@@ -343,7 +344,7 @@ impl PhoneDriver for RemotePhoneDriver {
                 "device.phone.present_to_user",
                 params,
                 20_000,
-                None,
+                session_id,
             )
             .await?;
         let presented: PhonePresentToUserResult =
@@ -369,9 +370,16 @@ impl PhoneDriver for RemotePhoneDriver {
         device_id: &str,
         request: PhoneObserveRequest,
     ) -> PhoneResult<PhoneObserveResult> {
+        let session_id = self.policy.active_owner(device_id);
         let params = serde_json::to_value(request).unwrap_or_else(|_| json!({}));
         let (result, frame) = self
-            .rpc(device_id, "device.phone.observe", params, 20_000, None)
+            .rpc(
+                device_id,
+                "device.phone.observe",
+                params,
+                20_000,
+                session_id,
+            )
             .await?;
         #[derive(Deserialize)]
         #[serde(rename_all = "snake_case")]
@@ -427,6 +435,7 @@ impl PhoneDriver for RemotePhoneDriver {
     }
 
     async fn act(&self, device_id: &str, request: PhoneActRequest) -> PhoneResult<PhoneActResult> {
+        let session_id = self.policy.active_owner(device_id);
         let timeout_ms = if request
             .params
             .get("require_strong_confirm")
@@ -439,7 +448,13 @@ impl PhoneDriver for RemotePhoneDriver {
         };
         let params = serde_json::to_value(request).unwrap_or_else(|_| json!({}));
         let (result, _) = self
-            .rpc(device_id, "device.phone.act", params, timeout_ms, None)
+            .rpc(
+                device_id,
+                "device.phone.act",
+                params,
+                timeout_ms,
+                session_id,
+            )
             .await?;
         let act_res: PhoneActResult = serde_json::from_value(result)
             .map_err(|err| PhoneError::internal(format!("invalid act response: {err}")))?;
@@ -457,9 +472,16 @@ impl PhoneDriver for RemotePhoneDriver {
         device_id: &str,
         request: PhoneHandoffRequest,
     ) -> PhoneResult<PhoneHandoffResult> {
+        let session_id = self.policy.active_owner(device_id);
         let params = serde_json::to_value(request).unwrap_or_else(|_| json!({}));
         let (result, _) = self
-            .rpc(device_id, "device.phone.handoff", params, 20_000, None)
+            .rpc(
+                device_id,
+                "device.phone.handoff",
+                params,
+                20_000,
+                session_id,
+            )
             .await?;
         let handoff: PhoneHandoffResult = serde_json::from_value(result)
             .map_err(|err| PhoneError::internal(format!("invalid handoff response: {err}")))?;
@@ -489,9 +511,16 @@ impl PhoneDriver for RemotePhoneDriver {
         device_id: &str,
         request: PhoneStreamStartRequest,
     ) -> PhoneResult<PhoneStreamResult> {
+        let session_id = self.policy.active_owner(device_id);
         let params = serde_json::to_value(request).unwrap_or_else(|_| json!({}));
         let (result, _) = self
-            .rpc(device_id, "device.phone.stream_start", params, 10_000, None)
+            .rpc(
+                device_id,
+                "device.phone.stream_start",
+                params,
+                10_000,
+                session_id,
+            )
             .await?;
         serde_json::from_value(result)
             .map_err(|err| PhoneError::internal(format!("invalid stream_start response: {err}")))
@@ -516,9 +545,16 @@ impl PhoneDriver for RemotePhoneDriver {
         device_id: &str,
         request: PhoneSessionEndRequest,
     ) -> PhoneResult<PhoneSessionEndResult> {
+        let session_id = self.policy.active_owner(device_id);
         let params = serde_json::to_value(request).unwrap_or_else(|_| json!({}));
         let (result, _) = self
-            .rpc(device_id, "device.phone.session_end", params, 15_000, None)
+            .rpc(
+                device_id,
+                "device.phone.session_end",
+                params,
+                15_000,
+                session_id,
+            )
             .await?;
         if let Ok(mut map) = self.readiness.lock()
             && let Some(entry) = map.get_mut(device_id)
@@ -667,15 +703,21 @@ impl PhoneRuntime {
                     if let Some(e) = epoch {
                         entry.epoch = entry.epoch.max(e);
                     }
-                    if let Some(pkg) = payload.get("foreground_package").and_then(Value::as_str) {
-                        entry.foreground_package = Some(pkg.to_string());
-                    }
-                    if let Some(label) = payload
-                        .get("foreground_app_label")
-                        .or_else(|| payload.get("foreground_app"))
-                        .and_then(Value::as_str)
-                    {
-                        entry.foreground_app_label = Some(label.to_string());
+                    if state == PhoneControlState::Idle {
+                        entry.foreground_package = None;
+                        entry.foreground_app_label = None;
+                    } else {
+                        if let Some(pkg) = payload.get("foreground_package").and_then(Value::as_str)
+                        {
+                            entry.foreground_package = Some(pkg.to_string());
+                        }
+                        if let Some(label) = payload
+                            .get("foreground_app_label")
+                            .or_else(|| payload.get("foreground_app"))
+                            .and_then(Value::as_str)
+                        {
+                            entry.foreground_app_label = Some(label.to_string());
+                        }
                     }
                 }
                 if state == PhoneControlState::Idle {
@@ -684,15 +726,19 @@ impl PhoneRuntime {
             }
             "phone.display_closed" | "phone.device_disconnected" => {
                 self.policy.release_lease(&device_id, None);
-                if let Ok(mut map) = self.readiness.lock()
-                    && let Some(entry) = map.get_mut(&device_id)
-                {
-                    entry.control_state = PhoneControlState::Idle;
-                    entry.foreground_package = None;
-                    entry.foreground_app_label = None;
-                }
+                self.clear_cached_control_state(&device_id);
             }
             _ => {}
+        }
+    }
+
+    fn clear_cached_control_state(&self, device_id: &str) {
+        if let Ok(mut map) = self.readiness.lock()
+            && let Some(entry) = map.get_mut(device_id)
+        {
+            entry.control_state = PhoneControlState::Idle;
+            entry.foreground_package = None;
+            entry.foreground_app_label = None;
         }
     }
 
@@ -722,7 +768,28 @@ impl PhoneRuntime {
             sorted
         };
         if !allowed {
+            let had_active_control = self.policy.active_owner(device_id).is_some()
+                || self.readiness.lock().ok().is_some_and(|map| {
+                    map.get(device_id)
+                        .is_some_and(|entry| entry.control_state != PhoneControlState::Idle)
+                });
             self.policy.release_lease(device_id, None);
+            self.clear_cached_control_state(device_id);
+            if had_active_control && let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let driver = Arc::clone(&self.driver);
+                let device_id = device_id.to_string();
+                handle.spawn(async move {
+                    let _ = driver
+                        .session_end(
+                            &device_id,
+                            PhoneSessionEndRequest {
+                                close_display: true,
+                                restore_audio: true,
+                            },
+                        )
+                        .await;
+                });
+            }
         }
         save_allowlist(&self.home_dir, &snapshot)
     }
@@ -856,6 +923,7 @@ impl PhoneRuntime {
     /// Releases an active phone lease from Desktop UI (parks or closes display).
     pub async fn release_device(&self, device_id: &str, close_display: bool) -> VibexResult<()> {
         self.policy.release_lease(device_id, None);
+        self.clear_cached_control_state(device_id);
         let _ = self
             .driver
             .session_end(
@@ -1024,12 +1092,13 @@ impl PhoneRuntime {
                 .session_end(
                     &lease.device_id,
                     PhoneSessionEndRequest {
-                        close_display: false,
+                        close_display: true,
                         restore_audio: true,
                     },
                 )
                 .await;
             self.policy.release_lease(&lease.device_id, None);
+            self.clear_cached_control_state(&lease.device_id);
         }
     }
 

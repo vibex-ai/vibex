@@ -1511,7 +1511,14 @@ fn shell(
     #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     let phone_control_above = {
         let state = host.phone_control.as_ref().map(|pc| pc.state);
-        computed(move || state.is_some_and(|s| s.with(|s| s.display_active)))
+        let active = host.active;
+        computed(move || {
+            state.is_some_and(|s| {
+                active.with(|current| {
+                    s.with(|state| phone_control_banner_visible(state, current.as_deref()))
+                })
+            })
+        })
     };
     #[cfg(not(all(feature = "phone-control", not(target_os = "ios"))))]
     let phone_control_above = computed(|| false);
@@ -1615,6 +1622,7 @@ fn shell(
             #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
             let column = column.child(phone_control_banner(
                 host.phone_control.clone(),
+                phone_control_above,
                 sibling_strip_above,
             ));
             let column = column.child(when(
@@ -1690,6 +1698,7 @@ fn shell(
                                         pager,
                                         tab,
                                         smart_card_sheet_model,
+                                        phone_control_above,
                                     )
                                 }
                             }),
@@ -2384,8 +2393,25 @@ fn connection_banner(
 }
 
 #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+fn phone_control_banner_visible(
+    state: &crate::screens::settings::PhoneControlUiState,
+    active_session: Option<&str>,
+) -> bool {
+    if !state.display_active || state.control_state == "idle" {
+        return false;
+    }
+    match (state.active_session_id.as_deref(), active_session) {
+        (Some(control_sid), Some(current_sid)) => {
+            !control_sid.is_empty() && control_sid == current_sid
+        }
+        _ => false,
+    }
+}
+
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 fn phone_control_banner(
     host: Option<PhoneControlBannerHost>,
+    visible: Memo<bool>,
     strip_above: Memo<bool>,
 ) -> AnyElement {
     let Some(pc) = host else {
@@ -2396,7 +2422,7 @@ fn phone_control_banner(
     let on_stop_ai = pc.on_stop_ai;
     let on_return_to_ai = pc.on_return_to_ai;
     when(
-        move || state.with(|s| s.display_active),
+        move || visible.get(),
         move || {
             let on_open = on_open_overlay.clone();
             let on_stop = on_stop_ai.clone();
@@ -2512,6 +2538,7 @@ fn timeline_view(
     pager: Pager,
     tab: Signal<WorkbenchTab>,
     smart_card_sheet_model: Signal<Option<crate::ui::smart_card::SmartCardModel>>,
+    phone_control_above: Memo<bool>,
 ) -> impl IntoElement {
     // The strips above take the bar's room when one of them is shown; the list
     // takes it only when none is (see its `content_padding_top`).
@@ -2520,10 +2547,12 @@ fn timeline_view(
     let find_open = host.find_open;
     let bot_banner = host.bot.chat.banner;
     let banner_above = computed(move || {
-        connection.get() != ConnectionState::Online || bot_banner.with(Option::is_some)
+        connection.get() != ConnectionState::Online
+            || bot_banner.with(Option::is_some)
+            || phone_control_above.get()
     });
-    // The tabs and the connection strip are siblings of the list, so when
-    // either is up it has already cleared the bar and the list starts under it.
+    // The tabs and the connection/phone/bot strips are siblings of the list, so when
+    // any is up it has already cleared the bar and the list starts under it.
     let sibling_strip_above = computed(move || tabs_above.get() || banner_above.get());
     let source = host.timeline;
     let pinned_cards = computed(move || {
@@ -2953,16 +2982,17 @@ fn timeline_view(
                         let close = find_open;
                         let find_reveal = find_reveal.clone();
                         // The bar floats over the page, so the find bar clears
-                        // it here unless the tabs or the connection strip have
-                        // already taken that room. It also sits above the
-                        // glass: the band blurs what passes under it, and a
-                        // field being typed into must not be under it.
-                        let clear_bar = !sibling_strip_above.get_untracked();
+                        // it here unless a sibling strip above has already taken
+                        // that room. It also sits above the glass: the band
+                        // blurs what passes under it, and a field being typed
+                        // into must not be under it.
                         move || {
                             view()
                                 .z_index(2)
+                                .w_full()
+                                .flex_shrink_0()
                                 .style_when(
-                                    move || clear_bar,
+                                    move || !sibling_strip_above.get(),
                                     |style| style.pt(px(top_bar_inset())),
                                 )
                                 .child(find_bar(
@@ -2983,7 +3013,9 @@ fn timeline_view(
                             let on_ui_surface = on_ui_surface.clone();
                             let on_open_sheet = on_open_sheet.clone();
                             view()
-                                .z_index(1)
+                                .z_index(2)
+                                .w_full()
+                                .flex_shrink_0()
                                 .style_when(clear_bar, |style| style.pt(px(top_bar_inset())))
                                 .child(dynamic(move || {
                                     crate::ui::smart_card::pinned_smart_cards_strip(
@@ -11978,5 +12010,55 @@ mod tests {
         assert_eq!(parse_custom_schedule_minutes("-5"), None);
         assert_eq!(parse_custom_schedule_minutes("abc"), None);
         assert_eq!(parse_custom_schedule_minutes("525601"), None);
+    }
+
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+    #[test]
+    fn phone_control_banner_only_shows_for_controlling_active_session() {
+        use super::phone_control_banner_visible;
+        use crate::screens::settings::PhoneControlUiState;
+
+        let active = PhoneControlUiState {
+            display_active: true,
+            control_state: "ai_active".to_owned(),
+            active_session_id: Some("session_phone".to_owned()),
+            ..Default::default()
+        };
+        assert!(phone_control_banner_visible(&active, Some("session_phone")));
+        assert!(!phone_control_banner_visible(
+            &active,
+            Some("session_other")
+        ));
+        assert!(!phone_control_banner_visible(&active, None));
+
+        let idle = PhoneControlUiState {
+            display_active: true,
+            control_state: "idle".to_owned(),
+            active_session_id: Some("session_phone".to_owned()),
+            ..Default::default()
+        };
+        assert!(!phone_control_banner_visible(&idle, Some("session_phone")));
+
+        let closed = PhoneControlUiState {
+            display_active: false,
+            control_state: "ai_active".to_owned(),
+            active_session_id: Some("session_phone".to_owned()),
+            ..Default::default()
+        };
+        assert!(!phone_control_banner_visible(
+            &closed,
+            Some("session_phone")
+        ));
+
+        let unbound = PhoneControlUiState {
+            display_active: true,
+            control_state: "ai_active".to_owned(),
+            active_session_id: None,
+            ..Default::default()
+        };
+        assert!(!phone_control_banner_visible(
+            &unbound,
+            Some("session_phone")
+        ));
     }
 }

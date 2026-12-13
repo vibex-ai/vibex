@@ -155,6 +155,31 @@ pub fn detach_transport() {
         existing.set_phone_frame_ack_handler(None);
     }
     stop_stream_locally();
+    let should_end_remote = state_slot()
+        .lock()
+        .ok()
+        .map(|mut guard| {
+            if guard.self_test_active {
+                return false;
+            }
+            let had_active = guard.display_active
+                || guard.active_session_id.is_some()
+                || guard.control_state != "idle"
+                || guard.foreground_app.is_some();
+            guard.display_active = false;
+            guard.control_state = "idle".to_owned();
+            guard.foreground_app = None;
+            guard.active_session_id = None;
+            had_active
+        })
+        .unwrap_or(false);
+    if should_end_remote {
+        bump_revision();
+        #[cfg(target_os = "android")]
+        {
+            let _ = android_jni::handle_local_action("end_remote_session", "");
+        }
+    }
 }
 
 /// Stops any active live-preview stream when the mobile transport drops or
@@ -183,7 +208,58 @@ fn on_frame_ack(ack: RemotePhoneFrameAckV2) {
     live_stream_sender().flow.on_ack(ack);
 }
 
+fn record_incoming_rpc_session(method: &str, session_id: Option<&str>, params: Option<&Value>) {
+    let resolved_session = session_id
+        .or_else(|| {
+            params
+                .and_then(|value| value.get("session_id"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let mut changed = false;
+    if let Ok(mut guard) = state_slot().lock() {
+        if method == "device.phone.session_end" {
+            if guard.display_active
+                || guard.active_session_id.is_some()
+                || guard.control_state != "idle"
+                || guard.foreground_app.is_some()
+                || guard.self_test_active
+            {
+                guard.display_active = false;
+                guard.control_state = "idle".to_owned();
+                guard.foreground_app = None;
+                guard.active_session_id = None;
+                guard.self_test_active = false;
+                changed = true;
+            }
+        } else if matches!(
+            method,
+            "device.phone.launch_app"
+                | "device.phone.take_user_app"
+                | "device.phone.observe"
+                | "device.phone.act"
+                | "device.phone.handoff"
+                | "device.phone.stream_start"
+        ) && let Some(sid) = resolved_session
+            && guard.active_session_id.as_deref() != Some(sid)
+        {
+            guard.active_session_id = Some(sid.to_owned());
+            changed = true;
+        }
+    }
+    if changed {
+        bump_revision();
+    }
+}
+
 fn handle_incoming_rpc(transport: Arc<dyn RemoteTransport>, request: RemoteDeviceRpcRequestV2) {
+    record_incoming_rpc_session(
+        &request.method,
+        request.session_id.as_ref().map(|id| id.as_str()),
+        request.params.as_ref(),
+    );
     #[cfg(target_os = "android")]
     {
         let req_id = request.request_id.as_str().to_owned();
@@ -774,9 +850,21 @@ pub fn on_device_event(kind: String, payload_json: String) {
             }
             if let Some(fg) = payload.get("foreground_app").and_then(Value::as_str) {
                 guard.foreground_app = Some(fg.to_owned());
+            } else if guard.control_state == "idle" {
+                guard.foreground_app = None;
             }
-            if let Some(did) = payload.get("display_id").and_then(Value::as_i64) {
+            if let Some(active) = payload.get("display_active").and_then(Value::as_bool) {
+                guard.display_active = active;
+            } else if guard.control_state == "idle" {
+                guard.display_active = false;
+            } else if let Some(did) = payload.get("display_id").and_then(Value::as_i64) {
                 guard.display_active = did > 0;
+            }
+            if !guard.display_active || guard.control_state == "idle" {
+                guard.display_active = false;
+                guard.foreground_app = None;
+                guard.active_session_id = None;
+                guard.self_test_active = false;
             }
         }
         bump_revision();
@@ -785,6 +873,7 @@ pub fn on_device_event(kind: String, payload_json: String) {
             guard.display_active = false;
             guard.control_state = "idle".to_owned();
             guard.foreground_app = None;
+            guard.active_session_id = None;
             guard.self_test_active = false;
         }
         bump_revision();
@@ -814,6 +903,37 @@ fn update_cached_from_json(json: &str) {
 
 fn update_cached_from_value(v: &Value) {
     if let Ok(mut guard) = state_slot().lock() {
+        let control_state = v
+            .get("control_state")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| guard.control_state.clone());
+        let self_test_active = v
+            .get("self_test_active")
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.self_test_active);
+        let raw_display_active = v
+            .get("display_active")
+            .and_then(Value::as_bool)
+            .unwrap_or(guard.display_active);
+        let display_active = raw_display_active && (control_state != "idle" || self_test_active);
+        let foreground_app = if display_active && control_state != "idle" {
+            v.get("foreground_app")
+                .or_else(|| v.get("foreground_package"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .or_else(|| guard.foreground_app.clone())
+        } else {
+            None
+        };
+        let became_inactive = (!display_active || control_state == "idle")
+            && (guard.display_active || guard.control_state != "idle");
+        let active_session_id = if became_inactive {
+            None
+        } else {
+            guard.active_session_id.clone()
+        };
+
         let next = PhoneControlUiState {
             api_level: v
                 .get("api_level")
@@ -914,24 +1034,11 @@ fn update_cached_from_value(v: &Value) {
                 .get("ready")
                 .and_then(Value::as_bool)
                 .unwrap_or(guard.ready),
-            control_state: v
-                .get("control_state")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| guard.control_state.clone()),
-            display_active: v
-                .get("display_active")
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.display_active),
-            foreground_app: v
-                .get("foreground_app")
-                .or_else(|| v.get("foreground_package"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            self_test_active: v
-                .get("self_test_active")
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.self_test_active),
+            control_state,
+            display_active,
+            foreground_app,
+            active_session_id,
+            self_test_active,
             blocked_app_count: v
                 .get("blocked_app_count")
                 .and_then(Value::as_u64)
@@ -1354,5 +1461,71 @@ mod tests {
         let recovered = state_slot().lock().unwrap().clone();
         assert!(recovered.accessibility_ready);
         assert!(!recovered.accessibility_malfunctioning);
+    }
+
+    #[test]
+    fn tracks_controlling_session_and_clears_state_on_session_end_and_idle() {
+        // Start from a clean idle state.
+        on_device_event(
+            "phone.display_closed".to_string(),
+            r#"{"reason":"test_reset"}"#.to_string(),
+        );
+
+        // Incoming launch_app records the controlling session even before the
+        // display finishes transitioning to ai_active.
+        record_incoming_rpc_session("device.phone.launch_app", Some("sess-phone-1"), None);
+        // A concurrent idle readiness refresh during launch must not drop the
+        // recorded session ID.
+        update_cached_from_json(r#"{"control_state":"idle","display_active":false}"#);
+        assert_eq!(
+            state_slot().lock().unwrap().active_session_id.as_deref(),
+            Some("sess-phone-1")
+        );
+
+        // Engine enters ai_active on display 7.
+        on_device_event(
+            "phone.control_state_changed".to_string(),
+            r#"{"control_state":"ai_active","foreground_app":"Muse","display_id":7,"display_active":true}"#
+                .to_string(),
+        );
+        let active = state_slot().lock().unwrap().clone();
+        assert!(active.display_active);
+        assert_eq!(active.control_state, "ai_active");
+        assert_eq!(active.foreground_app.as_deref(), Some("Muse"));
+        assert_eq!(active.active_session_id.as_deref(), Some("sess-phone-1"));
+
+        // A parked idle display (display_active=true, control_state=idle, self_test_active=false)
+        // must normalize to inactive and clear session/foreground metadata.
+        update_cached_from_json(
+            r#"{"control_state":"idle","display_active":true,"self_test_active":false,"foreground_app":"Muse"}"#,
+        );
+        let parked = state_slot().lock().unwrap().clone();
+        assert!(!parked.display_active);
+        assert_eq!(parked.control_state, "idle");
+        assert_eq!(parked.foreground_app, None);
+        assert_eq!(parked.active_session_id, None);
+
+        // Re-activate under a second session and verify device.phone.session_end clears it.
+        record_incoming_rpc_session(
+            "device.phone.take_user_app",
+            None,
+            Some(&serde_json::json!({"session_id": "sess-phone-2"})),
+        );
+        on_device_event(
+            "phone.control_state_changed".to_string(),
+            r#"{"control_state":"ai_active","foreground_app":"Notes","display_id":8,"display_active":true}"#
+                .to_string(),
+        );
+        assert_eq!(
+            state_slot().lock().unwrap().active_session_id.as_deref(),
+            Some("sess-phone-2")
+        );
+
+        record_incoming_rpc_session("device.phone.session_end", Some("sess-phone-2"), None);
+        let ended = state_slot().lock().unwrap().clone();
+        assert!(!ended.display_active);
+        assert_eq!(ended.control_state, "idle");
+        assert_eq!(ended.foreground_app, None);
+        assert_eq!(ended.active_session_id, None);
     }
 }

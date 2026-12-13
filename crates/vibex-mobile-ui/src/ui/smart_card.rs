@@ -436,7 +436,6 @@ pub fn pinned_smart_cards_strip(
     on_open_sheet: Rc<dyn Fn(SmartCardModel)>,
 ) -> impl IntoElement {
     let mut row = view()
-        .w_full()
         .flex_row()
         .items_center()
         .gap(px(theme::SPACING_XS))
@@ -444,6 +443,7 @@ pub fn pinned_smart_cards_strip(
         .py(px(6.0))
         .child(
             text(copy::text("Pinned", "已置顶", "已釘選"))
+                .flex_shrink_0()
                 .text_size(px(theme::font_micro()))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::text_muted),
@@ -460,6 +460,9 @@ pub fn pinned_smart_cards_strip(
         let is_mcp_app = card.is_mcp_app;
         row = row.child(
             view()
+                .flex_shrink_0()
+                .max_w(px(260.0))
+                .overflow_hidden()
                 .flex_row()
                 .items_center()
                 .gap(px(4.0))
@@ -472,6 +475,8 @@ pub fn pinned_smart_cards_strip(
                 .border_color(theme::border_default)
                 .child(
                     button()
+                        .min_w(px(0.0))
+                        .flex_shrink(1.0)
                         .items_center()
                         .justify_center()
                         .active(|style| style.opacity(0.65))
@@ -489,11 +494,13 @@ pub fn pinned_smart_cards_strip(
                         })
                         .child(
                             view()
+                                .min_w(px(0.0))
                                 .flex_row()
                                 .items_center()
                                 .gap(px(4.0))
                                 .child(
                                     text(origin)
+                                        .flex_shrink_0()
                                         .text_size(px(theme::font_micro()))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(if is_mcp_app {
@@ -505,6 +512,8 @@ pub fn pinned_smart_cards_strip(
                                 .child(
                                     text(title)
                                         .max_w(px(140.0))
+                                        .min_w(px(0.0))
+                                        .flex_shrink(1.0)
                                         .truncate()
                                         .text_size(px(theme::font_micro()))
                                         .font_weight(FontWeight::MEDIUM)
@@ -514,6 +523,7 @@ pub fn pinned_smart_cards_strip(
                 )
                 .child(
                     button()
+                        .flex_shrink_0()
                         .px(px(4.0))
                         .py(px(2.0))
                         .items_center()
@@ -536,10 +546,11 @@ pub fn pinned_smart_cards_strip(
 
     view()
         .w_full()
+        .flex_shrink_0()
         .bg(theme::background_card)
         .border_b(px(1.0))
         .border_color(theme::border_default)
-        .child(scroll().horizontal().child(row))
+        .child(scroll().horizontal().scrollbar(false).w_full().child(row))
 }
 
 /// Pending blocking declarative card shown above the composer.
