@@ -9582,14 +9582,6 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         self.bot_rpc(vibex_core::RemoteBotAction::StartFreshHomeChat { bot_id })
     }
 
-    fn create_bot_thread(
-        &self,
-        bot_id: vibex_core::BotId,
-        title: Option<String>,
-    ) -> BackendFuture<'_, AgentSession> {
-        self.bot_rpc(vibex_core::RemoteBotAction::CreateBotThread { bot_id, title })
-    }
-
     fn list_bot_sessions(
         &self,
         bot_id: vibex_core::BotId,
@@ -9823,13 +9815,6 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         request: vibex_core::BotBtwRequest,
     ) -> BackendFuture<'_, vibex_core::BotBtwResponse> {
         self.bot_rpc(vibex_core::RemoteBotAction::AskBtw(request))
-    }
-
-    fn fork_btw_to_thread(
-        &self,
-        request: vibex_core::BotBtwForkRequest,
-    ) -> BackendFuture<'_, vibex_core::AgentSession> {
-        self.bot_rpc(vibex_core::RemoteBotAction::ForkBtwToThread(request))
     }
 
     fn export_bundle(

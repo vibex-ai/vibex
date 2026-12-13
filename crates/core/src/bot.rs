@@ -1646,18 +1646,6 @@ pub struct BotBtwResponse {
     pub created_at_ms: i64,
 }
 
-/// Request to fork a `/btw` side exchange into a standalone Bot thread (`P2-T09`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BotBtwForkRequest {
-    pub bot_id: BotId,
-    pub source_session_id: VibexSessionId,
-    pub question: String,
-    pub answer: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-}
-
 /// Subtle ghost suggestion shown in an empty Bot composer (`P2-T09`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2009,11 +1997,6 @@ pub enum RemoteBotAction {
     StartFreshHomeChat {
         bot_id: BotId,
     },
-    CreateBotThread {
-        bot_id: BotId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        title: Option<String>,
-    },
     ListBotSessions {
         bot_id: BotId,
     },
@@ -2109,7 +2092,6 @@ pub enum RemoteBotAction {
         status: BotSuggestionStatus,
     },
     AskBtw(BotBtwRequest),
-    ForkBtwToThread(BotBtwForkRequest),
     ExportBundle {
         bot_id: BotId,
         #[serde(default = "default_true")]

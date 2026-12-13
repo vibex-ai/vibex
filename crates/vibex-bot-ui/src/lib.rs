@@ -8,10 +8,12 @@ pub mod bridge;
 pub mod carousel;
 pub mod chat;
 pub mod color_picker;
+pub mod composer_extras;
 pub mod controls;
 pub mod forms;
 pub mod i18n;
 pub mod icons;
+pub mod inline_token;
 pub mod inspector;
 pub mod runtime_picker;
 pub mod sidebar;
@@ -25,13 +27,13 @@ use nsh_core::prelude::*;
 use vibex_core::{BotId, BotRoomReplyMode};
 
 pub use crate::bridge::{
-    BotBrandIcon, BotCreatingSnapshot, BotDocEditorSnapshot, BotDocTarget, BotFavoriteRuntimeModel,
-    BotFilePreviewSnapshot, BotIdleCandidate, BotProjectChoice, BotRoomStreamingReply,
-    BotRoutinePreset, BotSidebarGroup, BotSpaceAppearance, BotSpaceBridge, BotSpaceCommand,
-    BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget, BotWorkspaceChoice,
-    BotWorkspaceFileItem, DEFAULT_BOT_INSPECTOR_WIDTH, MAX_BOT_INSPECTOR_WIDTH,
-    MIN_BOT_CHAT_PANE_WIDTH, MIN_BOT_INSPECTOR_WIDTH, OverlayDismissScope, ThemeRgba,
-    clamp_bot_inspector_width,
+    BotBrandIcon, BotComposerQueueItem, BotCreatingSnapshot, BotDocEditorSnapshot, BotDocTarget,
+    BotFavoriteRuntimeModel, BotFilePreviewSnapshot, BotIdleCandidate, BotMentionSessionChoice,
+    BotPredictedInput, BotProjectChoice, BotRoomStreamingReply, BotRoutinePreset, BotSidebarGroup,
+    BotSpaceAppearance, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
+    BotSpaceThemePalette, BotSpaceViewTarget, BotWorkspaceChoice, BotWorkspaceFileItem,
+    DEFAULT_BOT_INSPECTOR_WIDTH, MAX_BOT_INSPECTOR_WIDTH, MIN_BOT_CHAT_PANE_WIDTH,
+    MIN_BOT_INSPECTOR_WIDTH, OverlayDismissScope, ThemeRgba, clamp_bot_inspector_width,
 };
 
 use crate::{
@@ -43,7 +45,7 @@ use crate::{
     sidebar::BotSidebarSignals,
     studio::{
         BotCreateSignals, BotDocEditorSignals, render_create_bot_studio, render_creating_bot_stage,
-        render_doc_editor, render_file_preview_modal, render_idle_cleanup_modal,
+        render_doc_editor, render_idle_cleanup_modal, render_inspector_file_preview,
     },
     theme::{SpaceTheme, with_alpha},
 };
@@ -304,10 +306,29 @@ pub fn BotMainRoot() -> impl IntoElement {
         }
     });
 
+    let bridge_inspector_close = bridge.clone();
+    let had_inspector_subview = stored(false);
+    effect(move || {
+        let has_subview =
+            snapshot.with(|snap| snap.doc_editor.is_some() || snap.file_preview.is_some());
+        let prev = had_inspector_subview.with(|slot| std::mem::replace(slot, has_subview));
+        if has_subview && !prev {
+            inspector_open.set(true);
+        }
+    });
+
     effect(move || {
         if !inspector_open.get() {
             inspector_signals.runtime_edit_open.set(false);
             inspector_resizing.set(false);
+            let (has_doc, has_preview) = snapshot
+                .with_untracked(|snap| (snap.doc_editor.is_some(), snap.file_preview.is_some()));
+            if has_doc {
+                bridge_inspector_close.send(BotSpaceCommand::CloseDocEditor);
+            }
+            if has_preview {
+                bridge_inspector_close.send(BotSpaceCommand::CloseFilePreview);
+            }
         }
     });
 
@@ -320,14 +341,12 @@ pub fn BotMainRoot() -> impl IntoElement {
                 .or_else(|| snap.export_notice.clone().map(|m| (m, false)))
         })
     });
-    let has_file_preview = computed(move || snapshot.with(|snap| snap.file_preview.is_some()));
     let has_idle_modal =
         computed(move || snapshot.with(|snap| snap.idle_review_open && !snap.idle_bots.is_empty()));
 
     let bridge_stage = bridge.clone();
     let bridge_inspector_rt = bridge.clone();
     let bridge_toast = bridge.clone();
-    let bridge_preview = bridge.clone();
     let bridge_idle = bridge.clone();
     let bridge_bubble_menu = bridge.clone();
     let bridge_dismiss_press = bridge.clone();
@@ -397,6 +416,36 @@ pub fn BotMainRoot() -> impl IntoElement {
                                 dynamic(move || {
                                     let snap = snapshot.get();
                                     let theme = SpaceTheme::from_snapshot(&snap);
+                                    if let Some(doc) =
+                                        snap.doc_editor.as_ref().filter(|d| d.bot_id == bid)
+                                    {
+                                        return render_doc_editor(
+                                            doc,
+                                            snap.locale,
+                                            theme,
+                                            &snap.appearance,
+                                            b_i.clone(),
+                                            doc_signals,
+                                        )
+                                        .into_element();
+                                    }
+                                    if let Some(preview) = snap.file_preview.as_ref() {
+                                        let bot_name = snap
+                                            .statuses
+                                            .iter()
+                                            .find(|s| s.bot.id == bid)
+                                            .map(|s| s.bot.name.as_str())
+                                            .unwrap_or("Bot");
+                                        return render_inspector_file_preview(
+                                            bot_name,
+                                            preview,
+                                            snap.locale,
+                                            theme,
+                                            &snap.appearance,
+                                            b_i.clone(),
+                                        )
+                                        .into_element();
+                                    }
                                     if let Some(status) =
                                         snap.statuses.iter().find(|s| s.bot.id == bid)
                                     {
@@ -450,6 +499,23 @@ pub fn BotMainRoot() -> impl IntoElement {
                                 dynamic(move || {
                                     let snap = snapshot.get();
                                     let theme = SpaceTheme::from_snapshot(&snap);
+                                    if let Some(preview) = snap.file_preview.as_ref() {
+                                        let room_title = snap
+                                            .rooms
+                                            .iter()
+                                            .find(|r| r.id == rid)
+                                            .map(|r| r.title.as_str())
+                                            .unwrap_or("Room");
+                                        return render_inspector_file_preview(
+                                            room_title,
+                                            preview,
+                                            snap.locale,
+                                            theme,
+                                            &snap.appearance,
+                                            b_i.clone(),
+                                        )
+                                        .into_element();
+                                    }
                                     if let Some(room) = snap.rooms.iter().find(|r| r.id == rid) {
                                         render_room_inspector(
                                             &snap,
@@ -708,29 +774,6 @@ pub fn BotMainRoot() -> impl IntoElement {
                             move || b_btn.send(BotSpaceCommand::ClearNotice),
                         ))
                         .into_element()
-                })
-            },
-        ))
-        // Workspace file preview modal
-        .child(when(
-            move || has_file_preview.get(),
-            move || {
-                let b_prev = bridge_preview.clone();
-                dynamic(move || {
-                    let snap = snapshot.get();
-                    let theme = SpaceTheme::from_snapshot(&snap);
-                    if let Some(preview) = &snap.file_preview {
-                        render_file_preview_modal(
-                            preview,
-                            snap.locale,
-                            theme,
-                            &snap.appearance,
-                            b_prev.clone(),
-                        )
-                        .into_element()
-                    } else {
-                        view().into_element()
-                    }
                 })
             },
         ))

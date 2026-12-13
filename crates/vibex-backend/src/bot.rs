@@ -2,17 +2,17 @@
 //! clients.
 
 use vibex_core::{
-    AgentSession, BotBtwForkRequest, BotBtwRequest, BotBtwResponse, BotDreamReport, BotEvent,
-    BotExportBundleResult, BotId, BotInboxMark, BotInboxMarkState, BotItem, BotItemId,
-    BotItemStatus, BotManagedSessionRecord, BotManagedSessionSummary, BotMemoryJournalEntry,
-    BotMemorySnapshot, BotNeedsYouEntry, BotPeerCollaborationOutcome, BotPeerCollaborationRequest,
-    BotRecord, BotRoomMessage, BotRoomRecord, BotRoomRouteOutcome, BotSessionLink,
-    BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus, BotTidyUpOutcome,
-    BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion, BotWait, BotWaitId, CreateBotRequest,
-    CreateBotRoomRequest, CreateBotRoutineRequest, ForgetBotMemoryRequest, HandOverSessionRequest,
-    HandOverSessionResult, HandOverWorkspaceRequest, HandOverWorkspaceResult, ProjectId,
-    SaveBotMemoryRequest, ScheduledTask, ScheduledTaskId, SendBotMessageRequest, TimelineItem,
-    UpdateBotRequest, UpdateBotRoomRequest, VibexSessionId,
+    AgentSession, BotBtwRequest, BotBtwResponse, BotDreamReport, BotEvent, BotExportBundleResult,
+    BotId, BotInboxMark, BotInboxMarkState, BotItem, BotItemId, BotItemStatus,
+    BotManagedSessionRecord, BotManagedSessionSummary, BotMemoryJournalEntry, BotMemorySnapshot,
+    BotNeedsYouEntry, BotPeerCollaborationOutcome, BotPeerCollaborationRequest, BotRecord,
+    BotRoomMessage, BotRoomRecord, BotRoomRouteOutcome, BotSessionLink, BotSoulDriftResolution,
+    BotStatusSnapshot, BotSuggestionStatus, BotTidyUpOutcome, BotTidyUpProposal, BotTodayDigest,
+    BotUpNextSuggestion, BotWait, BotWaitId, CreateBotRequest, CreateBotRoomRequest,
+    CreateBotRoutineRequest, ForgetBotMemoryRequest, HandOverSessionRequest, HandOverSessionResult,
+    HandOverWorkspaceRequest, HandOverWorkspaceResult, ProjectId, SaveBotMemoryRequest,
+    ScheduledTask, ScheduledTaskId, SendBotMessageRequest, TimelineItem, UpdateBotRequest,
+    UpdateBotRoomRequest, VibexSessionId,
 };
 
 use crate::{BackendBound, BackendFuture, BackendResult};
@@ -45,12 +45,6 @@ pub trait BotBackend: BackendBound {
     fn resume_all_bots(&self) -> BackendFuture<'_, usize>;
 
     fn start_fresh_home_chat(&self, bot_id: BotId) -> BackendFuture<'_, AgentSession>;
-
-    fn create_bot_thread(
-        &self,
-        bot_id: BotId,
-        title: Option<String>,
-    ) -> BackendFuture<'_, AgentSession>;
 
     fn list_bot_sessions(&self, bot_id: BotId) -> BackendFuture<'_, Vec<BotSessionLink>>;
 
@@ -170,8 +164,6 @@ pub trait BotBackend: BackendBound {
     ) -> BackendFuture<'_, BotUpNextSuggestion>;
 
     fn ask_btw(&self, request: BotBtwRequest) -> BackendFuture<'_, BotBtwResponse>;
-
-    fn fork_btw_to_thread(&self, request: BotBtwForkRequest) -> BackendFuture<'_, AgentSession>;
 
     fn export_bundle(
         &self,

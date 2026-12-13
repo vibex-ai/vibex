@@ -20,7 +20,7 @@ use vibex_bot::{
     BtwContextMessage, DREAM_MAX_SESSIONS, DREAM_MIN_CONFIDENCE, DreamSessionSample,
     DreamSourceTurn, FirstLookTracker, MAX_ROOM_HANDOFF_DEPTH, MemorySaveRequest, PrWatchDecision,
     ProvenanceEnvelope, ProvenancePolicy, VerifiedCheckOutcome, bot_template_spec,
-    branch_to_bot_name, build_bot_today_digest, build_btw_fork_seed, build_btw_prompt,
+    branch_to_bot_name, build_bot_today_digest, build_btw_prompt,
     build_look_around_history_section, distill_dream_candidates, evaluate_peer_collaboration,
     evaluate_pr_watch_signal, export_bot_bundle, extract_btw_context,
     extract_room_reply_handoff_mentions, filter_new_look_around_suggestions,
@@ -34,31 +34,31 @@ use vibex_core::{
     AgentSession, AgentSessionSafety, AgentSessionState, BOT_CHECK_BACK_MAX_MS,
     BOT_CHECK_BACK_MAX_PER_BOT, BOT_CHECK_BACK_MAX_PER_SESSION, BOT_CHECK_BACK_MIN_MS,
     BOT_FIRST_LOOK_GREETING_POLICY_ID, BOT_NOOP_CORRELATION_PREFIX,
-    BOT_TIMELINE_EVENT_CORRELATION_PREFIX, BotAutonomyPreset, BotBtwForkRequest, BotBtwRequest,
-    BotBtwResponse, BotDreamReport, BotEvent, BotExecutionPolicy, BotExportBundleResult,
-    BotExpressionState, BotId, BotInboxMark, BotInboxMarkState, BotInputAuthority, BotItem,
-    BotItemId, BotItemQuestion, BotItemStatus, BotManagedSessionOrigin, BotManagedSessionRecord,
-    BotManagedSessionState, BotManagedSessionSummary, BotMemoryJournalEntry, BotMemoryScope,
-    BotMemorySnapshot, BotNeedsYouEntry, BotOfferCard, BotPeerCollaborationOutcome,
-    BotPeerCollaborationRequest, BotPeerMessageKind, BotPrRef, BotPrWatchSignal, BotPrWatchTrigger,
-    BotQuotaSuspension, BotRecord, BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode,
-    BotRoomRouteOutcome, BotRoomSenderKind, BotSessionKind, BotSessionLink, BotSoulDriftResolution,
-    BotStallReason, BotStatusSnapshot, BotSuggestionStatus, BotTemplateId, BotTidyUpOutcome,
-    BotTidyUpProposal, BotTimelineEventKind, BotTimelineEventPayload, BotTodayDigest,
-    BotUpNextSuggestion, BotWait, BotWaitId, BotWaitKind, BotWaitStatus, BotWorkerSummary,
-    CreateAgentSessionRequest, CreateBotRequest, CreateBotRoomRequest, CreateBotRoutineRequest,
-    DelegationWakeMode, HandOverSessionRequest, HandOverSessionResult, HandOverTarget,
-    HandOverWorkspaceRequest, HandOverWorkspaceResult, MessageAttachment, MessageProvenance,
-    PermissionMode, ProjectId, ProviderKind, RuntimeOptionAvailability,
-    RuntimeSelectionInteraction, ScheduledTask, ScheduledTaskBotRoutineMode,
-    ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskIntervalSchedule,
-    ScheduledTaskPrecheckKind, ScheduledTaskSchedule, ScheduledTaskStatus, ScheduledTaskTarget,
-    ScheduledTaskUpdateRequest, SendAgentMessageRequest, SendBotMessageRequest,
-    SessionRuntimeSelection, SessionToolSettings, SetDesiredAgentSessionRuntimeRequest,
-    SystemNoticeLevel, SystemNoticePayload, TimelineItem, TimelinePayload, TimelineRedactionState,
-    TimelineSource, UpdateBotRequest, UpdateBotRoomRequest, UserMessageDelivery, VibexError,
-    VibexResult, VibexSessionId, WorkspaceMode, is_bot_quiet_reply, is_potential_bot_quiet_prefix,
-    split_bot_message_bubbles, split_bot_message_bubbles_streaming, unix_timestamp_ms,
+    BOT_TIMELINE_EVENT_CORRELATION_PREFIX, BotAutonomyPreset, BotBtwRequest, BotBtwResponse,
+    BotDreamReport, BotEvent, BotExecutionPolicy, BotExportBundleResult, BotExpressionState, BotId,
+    BotInboxMark, BotInboxMarkState, BotInputAuthority, BotItem, BotItemId, BotItemQuestion,
+    BotItemStatus, BotManagedSessionOrigin, BotManagedSessionRecord, BotManagedSessionState,
+    BotManagedSessionSummary, BotMemoryJournalEntry, BotMemoryScope, BotMemorySnapshot,
+    BotNeedsYouEntry, BotOfferCard, BotPeerCollaborationOutcome, BotPeerCollaborationRequest,
+    BotPeerMessageKind, BotPrRef, BotPrWatchSignal, BotPrWatchTrigger, BotQuotaSuspension,
+    BotRecord, BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode, BotRoomRouteOutcome,
+    BotRoomSenderKind, BotSessionKind, BotSessionLink, BotSoulDriftResolution, BotStallReason,
+    BotStatusSnapshot, BotSuggestionStatus, BotTemplateId, BotTidyUpOutcome, BotTidyUpProposal,
+    BotTimelineEventKind, BotTimelineEventPayload, BotTodayDigest, BotUpNextSuggestion, BotWait,
+    BotWaitId, BotWaitKind, BotWaitStatus, BotWorkerSummary, CreateAgentSessionRequest,
+    CreateBotRequest, CreateBotRoomRequest, CreateBotRoutineRequest, DelegationWakeMode,
+    HandOverSessionRequest, HandOverSessionResult, HandOverTarget, HandOverWorkspaceRequest,
+    HandOverWorkspaceResult, MessageAttachment, MessageProvenance, PermissionMode, ProjectId,
+    ProviderKind, RuntimeOptionAvailability, RuntimeSelectionInteraction, ScheduledTask,
+    ScheduledTaskBotRoutineMode, ScheduledTaskCreateRequest, ScheduledTaskId,
+    ScheduledTaskIntervalSchedule, ScheduledTaskPrecheckKind, ScheduledTaskSchedule,
+    ScheduledTaskStatus, ScheduledTaskTarget, ScheduledTaskUpdateRequest, SendAgentMessageRequest,
+    SendBotMessageRequest, SessionRuntimeSelection, SessionToolSettings,
+    SetDesiredAgentSessionRuntimeRequest, SystemNoticeLevel, SystemNoticePayload, TimelineItem,
+    TimelinePayload, TimelineRedactionState, TimelineSource, UpdateBotRequest,
+    UpdateBotRoomRequest, UserMessageDelivery, VibexError, VibexResult, VibexSessionId,
+    WorkspaceMode, is_bot_quiet_reply, is_potential_bot_quiet_prefix, split_bot_message_bubbles,
+    split_bot_message_bubbles_streaming, unix_timestamp_ms,
 };
 use vibex_db::{
     AgentDelegationRepository, BotInboxMarkRepository, BotItemRepository,
@@ -200,18 +200,6 @@ impl BotHandle {
 
     pub async fn start_fresh_home_chat(&self, bot_id: &BotId) -> VibexResult<AgentSession> {
         self.service.start_fresh_home_chat(bot_id).await
-    }
-
-    pub async fn create_bot_thread(
-        &self,
-        bot_id: &BotId,
-        kind: BotSessionKind,
-        title: Option<String>,
-        external_ref: Option<String>,
-    ) -> VibexResult<AgentSession> {
-        self.service
-            .create_bot_thread(bot_id, kind, title, external_ref)
-            .await
     }
 
     pub fn list_bot_sessions(&self, bot_id: &BotId) -> VibexResult<Vec<BotSessionLink>> {
@@ -659,13 +647,6 @@ impl BotHandle {
         self.service.ask_btw(request).await
     }
 
-    pub async fn fork_btw_to_thread(
-        &self,
-        request: BotBtwForkRequest,
-    ) -> VibexResult<AgentSession> {
-        self.service.fork_btw_to_thread(request).await
-    }
-
     pub fn export_bundle(
         &self,
         bot_id: &BotId,
@@ -857,10 +838,6 @@ impl BotHandle {
             RemoteBotAction::StartFreshHomeChat { bot_id } => encode(serde_json::to_value(
                 self.start_fresh_home_chat(&bot_id).await?,
             )),
-            RemoteBotAction::CreateBotThread { bot_id, title } => encode(serde_json::to_value(
-                self.create_bot_thread(&bot_id, BotSessionKind::Thread, title, None)
-                    .await?,
-            )),
             RemoteBotAction::ListBotSessions { bot_id } => {
                 encode(serde_json::to_value(self.list_bot_sessions(&bot_id)?))
             }
@@ -988,9 +965,6 @@ impl BotHandle {
             RemoteBotAction::AskBtw(request) => {
                 encode(serde_json::to_value(self.ask_btw(request).await?))
             }
-            RemoteBotAction::ForkBtwToThread(request) => encode(serde_json::to_value(
-                self.fork_btw_to_thread(request).await?,
-            )),
             RemoteBotAction::ExportBundle {
                 bot_id,
                 include_memory,
@@ -5229,30 +5203,6 @@ impl BotService {
             context_message_count: context.len(),
             created_at_ms: unix_timestamp_ms(),
         })
-    }
-
-    async fn fork_btw_to_thread(&self, request: BotBtwForkRequest) -> VibexResult<AgentSession> {
-        let context = self.extract_session_btw_messages(&request.source_session_id, None)?;
-        let title = request
-            .title
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| format!("Side thread: {}", truncate_chars(&request.question, 42)));
-        let session = self
-            .create_bot_thread(&request.bot_id, BotSessionKind::Thread, Some(title), None)
-            .await?;
-        let seed = build_btw_fork_seed(&context, &request.question, &request.answer);
-        let _ = self
-            .send_bot_message(
-                &request.bot_id,
-                Some(session.id.clone()),
-                seed,
-                Vec::new(),
-                "Owner",
-                "btw_fork",
-                BotInputAuthority::Owner,
-            )
-            .await;
-        Ok(session)
     }
 
     fn export_bundle(

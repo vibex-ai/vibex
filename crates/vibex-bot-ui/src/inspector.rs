@@ -454,23 +454,6 @@ pub fn render_bot_inspector(
                     theme,
                     move || b_fresh.send(BotSpaceCommand::StartFreshChat(bid_fresh.clone())),
                 ))
-                .child({
-                    let b_thread = bridge.clone();
-                    let bid_thread = bot.id.clone();
-                    contact_action_tile(
-                        icons::message_circle(),
-                        locale.tr("Thread", "新话题", "新話題"),
-                        theme.fg_secondary,
-                        None,
-                        theme,
-                        move || {
-                            b_thread.send(BotSpaceCommand::CreateBotThread {
-                                bot_id: bid_thread.clone(),
-                                title: None,
-                            })
-                        },
-                    )
-                })
                 .child(contact_action_tile(
                     icons::sparkles(),
                     "SOUL",

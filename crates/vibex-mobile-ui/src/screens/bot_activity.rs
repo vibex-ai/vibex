@@ -186,7 +186,6 @@ pub struct BotActivityHost {
     pub on_refresh: Rc<dyn Fn()>,
     pub on_toggle_pause: BotPauseCallback,
     pub on_start_fresh: Rc<dyn Fn(&str)>,
-    pub on_new_thread: Rc<dyn Fn(&str)>,
     pub on_open_worker_session: Rc<dyn Fn(&str)>,
     pub on_open_worker_diff: Rc<dyn Fn(&str)>,
     pub on_dismiss_item: Rc<dyn Fn(&str)>,
@@ -229,7 +228,6 @@ pub fn bot_activity(host: BotActivityHost) -> impl IntoElement {
             let on_refresh = host.on_refresh.clone();
             let on_toggle_pause = host.on_toggle_pause.clone();
             let on_start_fresh = host.on_start_fresh.clone();
-            let on_new_thread = host.on_new_thread.clone();
 
             view()
                 .absolute()
@@ -427,25 +425,6 @@ pub fn bot_activity(host: BotActivityHost) -> impl IntoElement {
                                                         let id = bot_id.get_untracked().to_string();
                                                         if !id.is_empty() {
                                                             on_start_fresh(&id);
-                                                            open.set(false);
-                                                        }
-                                                    }
-                                                },
-                                            ))
-                                            .child(hero_action_tile(
-                                                "bot-detail-hero-thread",
-                                                icon!("message-square"),
-                                                move || {
-                                                    copy::text("Thread", "新主题", "新主題")
-                                                        .to_owned()
-                                                },
-                                                busy,
-                                                {
-                                                    let on_new_thread = on_new_thread.clone();
-                                                    move || {
-                                                        let id = bot_id.get_untracked().to_string();
-                                                        if !id.is_empty() {
-                                                            on_new_thread(&id);
                                                             open.set(false);
                                                         }
                                                     }

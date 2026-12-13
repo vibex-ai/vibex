@@ -1,9 +1,9 @@
 //! Full-canvas Bot Adoption Studio, MEMORY.md / SOUL.md / Topic Note Editor,
 //! Workspace File Preview modal, and Idle Bots Cleanup modal in NSH.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
-use nsh_base::{button, input};
+use nsh_base::{button, input, text_view};
 use nsh_core::{
     canvas::LineCap,
     element::{PointerEvents, ResponderEvent, TouchClaim},
@@ -145,6 +145,8 @@ pub struct BotDocEditorSignals {
     pub synced_key: Signal<Option<String>>,
     pub title: Signal<String>,
     pub content: Signal<String>,
+    pub edit_mode: Signal<bool>,
+    pub last_read_tap: Stored<Option<Instant>>,
 }
 
 impl BotDocEditorSignals {
@@ -153,6 +155,8 @@ impl BotDocEditorSignals {
             synced_key: signal(None),
             title: signal(String::new()),
             content: signal(String::new()),
+            edit_mode: signal(false),
+            last_read_tap: stored(None),
         }
     }
 
@@ -162,6 +166,9 @@ impl BotDocEditorSignals {
             self.synced_key.set(Some(key));
             self.title.set(doc.title.clone());
             self.content.set(doc.content.clone());
+            self.edit_mode
+                .set(matches!(doc.target, BotDocTarget::NewTopic));
+            self.last_read_tap.with(|slot| *slot = None);
         }
     }
 }
@@ -1291,7 +1298,74 @@ pub fn render_create_bot_studio(
     root
 }
 
-/// Renders the full-canvas NSH editor for `MEMORY.md`, `SOUL.md`, and Topic Notes.
+pub(crate) fn doc_line_and_word_counts(content: &str) -> (usize, usize) {
+    if content.is_empty() {
+        return (0, 0);
+    }
+    let lines = content.lines().count().max(1);
+    let mut words = 0usize;
+    let mut in_latin_word = false;
+    for ch in content.chars() {
+        let is_cjk = matches!(
+            ch as u32,
+            0x4E00..=0x9FFF
+                | 0x3400..=0x4DBF
+                | 0x3040..=0x30FF
+                | 0xAC00..=0xD7AF
+        );
+        if is_cjk {
+            if in_latin_word {
+                in_latin_word = false;
+            }
+            words += 1;
+        } else if ch.is_alphanumeric() {
+            if !in_latin_word {
+                words += 1;
+                in_latin_word = true;
+            }
+        } else {
+            in_latin_word = false;
+        }
+    }
+    (lines, words)
+}
+
+pub(crate) fn doc_breadcrumb_segments(
+    doc: &BotDocEditorSnapshot,
+    locale: BotSpaceLocale,
+) -> (&'static str, String, String) {
+    match &doc.target {
+        BotDocTarget::Soul => (
+            locale.tr("Settings", "设置", "設定"),
+            locale.tr("Soul", "灵魂", "靈魂").to_string(),
+            "SOUL.md".to_string(),
+        ),
+        BotDocTarget::GlobalMemory => (
+            locale.tr("Knowledge", "知识库", "知識庫"),
+            "MEMORY.md".to_string(),
+            "MEMORY.md".to_string(),
+        ),
+        BotDocTarget::Topic { slug } => (
+            locale.tr("Knowledge", "知识库", "知識庫"),
+            if doc.title.trim().is_empty() {
+                format!("{slug}.md")
+            } else {
+                doc.title.clone()
+            },
+            format!("{slug}.md"),
+        ),
+        BotDocTarget::NewTopic => (
+            locale.tr("Knowledge", "知识库", "知識庫"),
+            locale
+                .tr("New Topic Note", "新建主题笔记", "新建主題筆記")
+                .to_string(),
+            locale.tr("New note", "新建笔记", "新建筆記").to_string(),
+        ),
+    }
+}
+
+/// Renders the inspector-embedded Markdown reader/editor for `SOUL.md`,
+/// `MEMORY.md`, and Topic Notes.
 pub fn render_doc_editor(
     doc: &BotDocEditorSnapshot,
     locale: BotSpaceLocale,
@@ -1308,163 +1382,454 @@ pub fn render_doc_editor(
 
     let cur_title = sig.title.get();
     let cur_content = sig.content.get();
-    let line_count = cur_content
-        .lines()
-        .count()
-        .max(usize::from(!cur_content.is_empty()));
-    let byte_count = cur_content.len();
     let is_new_topic = matches!(doc.target, BotDocTarget::NewTopic);
+    let is_editing = is_new_topic || sig.edit_mode.get();
+    let dirty = cur_content != doc.content || (is_new_topic && !cur_title.trim().is_empty());
+
+    let (line_count, word_count) = doc_line_and_word_counts(&cur_content);
+    let byte_count = cur_content.len();
+    let can_save =
+        !doc.saving && (!is_new_topic || !cur_title.trim().is_empty()) && (is_new_topic || dirty);
+
+    let (section_label, leaf_label, file_name) = doc_breadcrumb_segments(doc, locale);
 
     let b_close = bridge.clone();
+    let b_close_crumb = bridge.clone();
     let b_save = bridge.clone();
-    let bot_id = doc.bot_id.clone();
-    let target = doc.target.clone();
+    let b_save_key = bridge.clone();
+    let b_open_ext = bridge.clone();
+    let b_open_link = bridge.clone();
+
+    let bot_id_save = doc.bot_id.clone();
+    let target_save = doc.target.clone();
     let title_save = cur_title.clone();
     let content_save = cur_content.clone();
-    let can_save = !doc.saving && (!is_new_topic || !cur_title.trim().is_empty());
 
-    let doc_label = match &doc.target {
-        BotDocTarget::GlobalMemory => "MEMORY.md".to_string(),
-        BotDocTarget::Soul => "SOUL.md".to_string(),
-        BotDocTarget::Topic { slug } => format!("memory/{slug}.md"),
-        BotDocTarget::NewTopic => locale
-            .tr("New Topic Note", "新建主题笔记", "新建主題筆記")
-            .to_string(),
+    let bot_id_key = doc.bot_id.clone();
+    let target_key = doc.target.clone();
+
+    let file_path_ext = doc.file_path.clone();
+    let err_banner = doc.error.clone();
+
+    let status_text = if doc.saving {
+        locale.tr("Saving…", "保存中…", "儲存中…")
+    } else if dirty {
+        locale.tr("• Unsaved", "• 未保存", "• 未儲存")
+    } else {
+        locale.tr("✓ Saved", "✓ 已保存", "✓ 已儲存")
+    };
+    let status_color = if doc.saving {
+        theme.primary
+    } else if dirty {
+        theme.warning
+    } else {
+        theme.fg_muted
     };
 
-    view()
+    let mut header_right = view().flex_row().items_center().gap(px(6.0));
+    if !is_new_topic {
+        let read_active = !is_editing;
+        header_right = header_right.child(
+            view()
+                .flex_row()
+                .items_center()
+                .p(px(2.0))
+                .rounded(px(8.0))
+                .bg(theme.pill_track)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .child(
+                    button()
+                        .on_press(move || sig.edit_mode.set(false))
+                        .px(px(9.0))
+                        .h(px(24.0))
+                        .rounded(px(6.0))
+                        .bg(if read_active {
+                            theme.surface_elevated
+                        } else {
+                            with_alpha(theme.surface_elevated, 0.0)
+                        })
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .child(
+                            text(locale.tr("Read", "阅读", "閱讀"))
+                                .text_size(px(11.5))
+                                .font_weight(if read_active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if read_active {
+                                    theme.fg
+                                } else {
+                                    theme.fg_muted
+                                }),
+                        ),
+                )
+                .child(
+                    button()
+                        .on_press(move || sig.edit_mode.set(true))
+                        .px(px(9.0))
+                        .h(px(24.0))
+                        .rounded(px(6.0))
+                        .bg(if !read_active {
+                            theme.surface_elevated
+                        } else {
+                            with_alpha(theme.surface_elevated, 0.0)
+                        })
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .child(
+                            text(locale.tr("Edit", "编辑", "編輯"))
+                                .text_size(px(11.5))
+                                .font_weight(if !read_active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if !read_active {
+                                    theme.fg
+                                } else {
+                                    theme.fg_muted
+                                }),
+                        ),
+                ),
+        );
+    }
+
+    if let Some(ext_path) = file_path_ext {
+        header_right = header_right.child(icon_btn(
+            icons::external_link(),
+            26.0,
+            13.5,
+            theme.fg_muted,
+            theme.surface_hover,
+            None,
+            move || b_open_ext.send(BotSpaceCommand::OpenPathExternal(ext_path.clone())),
+        ));
+    }
+
+    let read_body_text = cur_content.clone();
+    let body_content: AnyElement = if is_editing {
+        let mut edit_col = view()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .p(px(14.0))
+            .gap(px(10.0));
+        if is_new_topic {
+            edit_col = edit_col.child(styled_input(
+                cur_title.clone(),
+                locale.tr(
+                    "Topic title (e.g. Architecture Decisions)",
+                    "主题标题（如：架构决策）",
+                    "主題標題（如：架構決策）",
+                ),
+                theme.primary,
+                theme,
+                false,
+                move |v| sig.title.set(v),
+            ));
+        }
+        edit_col = edit_col.child(
+            view().flex_1().min_h(px(0.0)).w_full().child(
+                input()
+                    .w_full()
+                    .h_full()
+                    .multiline(true)
+                    .value(cur_content)
+                    .placeholder(locale.tr(
+                        "Write Markdown notes here…",
+                        "在此编写 Markdown 内容…",
+                        "在此編寫 Markdown 內容…",
+                    ))
+                    .placeholder_color(theme.fg_muted)
+                    .caret_color(theme.primary)
+                    .font_family(code_family)
+                    .text_size(px(code_px))
+                    .font_weight(code_weight)
+                    .text_color(theme.fg)
+                    .on_change(move |v: &str| sig.content.set(v.to_string()))
+                    .on_key_down(move |ev: &KeyEvent| {
+                        let cmd_or_ctrl = ev.modifiers.cmd || ev.modifiers.ctrl;
+                        if cmd_or_ctrl && ev.key.eq_ignore_ascii_case("s") {
+                            let cur_t = sig.title.get_untracked();
+                            let cur_c = sig.content.get_untracked();
+                            if !is_new_topic || !cur_t.trim().is_empty() {
+                                b_save_key.send(BotSpaceCommand::SaveDocEditor {
+                                    bot_id: bot_id_key.clone(),
+                                    target: target_key.clone(),
+                                    title: cur_t.trim().to_string(),
+                                    content: cur_c,
+                                });
+                            }
+                        }
+                    }),
+            ),
+        );
+        edit_col.into_element()
+    } else {
+        scroll()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .child(
+                view()
+                    .w_full()
+                    .min_h(px(220.0))
+                    .p(px(16.0))
+                    .on_press(move || {
+                        let now = Instant::now();
+                        let is_double = sig.last_read_tap.with(|slot| {
+                            let hit = slot.is_some_and(|prev| {
+                                now.saturating_duration_since(prev).as_millis() <= 400
+                            });
+                            *slot = if hit { None } else { Some(now) };
+                            hit
+                        });
+                        if is_double {
+                            sig.edit_mode.set(true);
+                        }
+                    })
+                    .child(if read_body_text.trim().is_empty() {
+                        text(locale.tr(
+                            "Empty document. Double-click to edit.",
+                            "暂无内容，双击以编辑。",
+                            "暫無內容，雙擊以編輯。",
+                        ))
+                        .text_size(px(13.0))
+                        .text_color(theme.fg_muted)
+                        .into_element()
+                    } else {
+                        text_view()
+                            .w_full()
+                            .markdown(read_body_text)
+                            .selectable(true)
+                            .text_size(px(13.5))
+                            .line_height(px(21.5))
+                            .text_color(theme.fg)
+                            .on_link_press(
+                                move |ev: &nsh_base::text_view::TextViewLinkPressEvent| {
+                                    b_open_link
+                                        .send(BotSpaceCommand::OpenExternalUrl(ev.url.to_string()));
+                                },
+                            )
+                            .into_element()
+                    }),
+            )
+            .into_element()
+    };
+
+    let footer: AnyElement = if is_editing {
+        view()
+            .w_full()
+            .px(px(14.0))
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(theme.border_subtle)
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                text(format!(
+                    "{line_count}/{} · {} / {}",
+                    doc.max_lines,
+                    format_bytes(byte_count as u64),
+                    format_bytes(doc.max_bytes as u64),
+                ))
+                .text_size(px(11.0))
+                .text_color(theme.fg_muted)
+                .truncate(),
+            )
+            .child(gradient_button(
+                if doc.saving {
+                    locale.tr("Saving…", "保存中…", "儲存中…")
+                } else {
+                    locale.tr("Save", "保存", "儲存")
+                },
+                Some(icons::check()),
+                theme.primary,
+                theme.primary_hover,
+                theme.primary_fg,
+                !can_save,
+                move || {
+                    b_save.send(BotSpaceCommand::SaveDocEditor {
+                        bot_id: bot_id_save.clone(),
+                        target: target_save.clone(),
+                        title: title_save.trim().to_string(),
+                        content: content_save.clone(),
+                    });
+                },
+            ))
+            .into_element()
+    } else {
+        let stats_label = locale.tr_fmt(
+            "{lines} lines · {words} words",
+            "{lines} 行 · {words} 个词",
+            "{lines} 行 · {words} 個詞",
+            &[
+                ("lines", line_count.to_string()),
+                ("words", word_count.to_string()),
+            ],
+        );
+        view()
+            .w_full()
+            .px(px(14.0))
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(theme.border_subtle)
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                text(stats_label)
+                    .text_size(px(11.5))
+                    .text_color(theme.fg_muted)
+                    .truncate(),
+            )
+            .child(
+                button()
+                    .on_press(move || sig.edit_mode.set(true))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .child(
+                        text(locale.tr("Double-click to edit", "双击以编辑", "雙擊以編輯"))
+                            .text_size(px(11.5))
+                            .text_color(theme.fg_muted),
+                    ),
+            )
+            .into_element()
+    };
+
+    let mut card = view()
         .flex_1()
-        .min_w(px(0.0))
-        .h_full()
-        .bg(theme.canvas_bg)
+        .min_h(px(0.0))
+        .w_full()
+        .rounded(px(14.0))
+        .bg(theme.surface_card)
+        .border_1()
+        .border_color(theme.border_subtle)
+        .overflow_hidden()
         .child(
             view()
                 .w_full()
-                .h(px(62.0))
-                .px(px(22.0))
-                .bg(theme.glass_header_bg)
-                .backdrop_blur(px(18.0))
+                .px(px(14.0))
+                .py(px(10.0))
                 .border_b_1()
                 .border_color(theme.border_subtle)
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap(px(8.0))
                 .child(
                     view()
+                        .flex_1()
+                        .min_w(px(0.0))
                         .flex_row()
                         .items_center()
-                        .gap(px(10.0))
-                        .child(icon_btn(
-                            icons::chevron_left(),
-                            30.0,
-                            16.0,
-                            theme.fg_secondary,
-                            theme.surface_hover,
-                            Some(theme.surface_subtle),
-                            move || b_close.send(BotSpaceCommand::CloseDocEditor),
-                        ))
+                        .gap(px(8.0))
                         .child(
-                            view()
-                                .gap(px(1.0))
-                                .child(
-                                    text(format!("{} · {doc_label}", doc.bot_name))
-                                        .text_size(px(14.5))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(theme.fg),
-                                )
-                                .child(
-                                    text(format!(
-                                        "{line_count}/{} lines · {} / {}",
-                                        doc.max_lines,
-                                        format_bytes(byte_count as u64),
-                                        format_bytes(doc.max_bytes as u64)
-                                    ))
-                                    .text_size(px(11.0))
-                                    .text_color(theme.fg_muted),
-                                ),
+                            text(file_name)
+                                .font_family(SharedString::from(
+                                    appearance.code_font_family_or_default().to_string(),
+                                ))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg)
+                                .truncate(),
+                        )
+                        .child(
+                            text(status_text)
+                                .text_size(px(11.5))
+                                .text_color(status_color)
+                                .flex_shrink_0(),
                         ),
                 )
-                .child(gradient_button(
-                    if doc.saving {
-                        locale.tr("Saving…", "保存中…", "儲存中…")
-                    } else {
-                        locale.tr("Save", "保存", "儲存")
-                    },
-                    Some(icons::check()),
-                    theme.primary,
-                    theme.primary_hover,
-                    theme.primary_fg,
-                    !can_save,
-                    move || {
-                        b_save.send(BotSpaceCommand::SaveDocEditor {
-                            bot_id: bot_id.clone(),
-                            target: target.clone(),
-                            title: title_save.trim().to_string(),
-                            content: content_save.clone(),
-                        })
-                    },
-                )),
+                .child(header_right),
+        );
+
+    if let Some(err) = err_banner {
+        card = card.child(
+            view()
+                .w_full()
+                .px(px(14.0))
+                .py(px(8.0))
+                .bg(with_alpha(theme.danger, 0.12))
+                .border_b_1()
+                .border_color(with_alpha(theme.danger, 0.25))
+                .child(text(err).text_size(px(11.5)).text_color(theme.danger)),
+        );
+    }
+
+    card = card.child(body_content).child(footer);
+
+    view()
+        .size_full()
+        .bg(theme.inspector_bg)
+        .border_l_1()
+        .border_color(theme.border_subtle)
+        .child(
+            view()
+                .w_full()
+                .h(px(46.0))
+                .px(px(12.0))
+                .border_b_1()
+                .border_color(theme.border_subtle)
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(icon_btn(
+                    icons::chevron_left(),
+                    26.0,
+                    15.0,
+                    theme.fg_secondary,
+                    theme.surface_hover,
+                    None,
+                    move || b_close.send(BotSpaceCommand::CloseDocEditor),
+                ))
+                .child(
+                    button()
+                        .on_press(move || b_close_crumb.send(BotSpaceCommand::CloseDocEditor))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .cursor_pointer()
+                        .child(
+                            text(format!("{} / {section_label} /", doc.bot_name))
+                                .text_size(px(12.5))
+                                .text_color(theme.fg_muted)
+                                .truncate(),
+                        )
+                        .child(
+                            text(leaf_label)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg)
+                                .truncate(),
+                        ),
+                ),
         )
         .child(
             view()
                 .flex_1()
                 .min_h(px(0.0))
                 .w_full()
-                .max_w(px(820.0))
-                .p(px(22.0))
-                .gap(px(12.0))
-                .child(when(
-                    move || is_new_topic,
-                    move || {
-                        styled_input(
-                            cur_title.clone(),
-                            locale.tr(
-                                "Topic title (e.g. Architecture Decisions)",
-                                "主题标题（如：架构决策）",
-                                "主題標題（如：架構決策）",
-                            ),
-                            theme.primary,
-                            theme,
-                            false,
-                            move |v| sig.title.set(v),
-                        )
-                    },
-                ))
-                .child(
-                    view()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .w_full()
-                        .p(px(14.0))
-                        .rounded(px(16.0))
-                        .bg(theme.input_bg)
-                        .border_1()
-                        .border_color(theme.border)
-                        .child(
-                            input()
-                                .w_full()
-                                .h_full()
-                                .multiline(true)
-                                .value(cur_content)
-                                .placeholder(locale.tr(
-                                    "Write Markdown notes here…",
-                                    "在此编写 Markdown 内容…",
-                                    "在此編寫 Markdown 內容…",
-                                ))
-                                .placeholder_color(theme.fg_muted)
-                                .caret_color(theme.primary)
-                                .font_family(code_family)
-                                .text_size(px(code_px))
-                                .font_weight(code_weight)
-                                .text_color(theme.fg)
-                                .on_change(move |v: &str| sig.content.set(v.to_string())),
-                        ),
-                ),
+                .p(px(12.0))
+                .child(card),
         )
 }
 
-/// Renders a floating modal preview for a file inside the Bot's workspace.
-pub fn render_file_preview_modal(
+/// Renders a workspace file preview embedded inside the right inspector drawer.
+pub fn render_inspector_file_preview(
+    bot_name: &str,
     preview: &BotFilePreviewSnapshot,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
@@ -1475,99 +1840,231 @@ pub fn render_file_preview_modal(
     let code_px = appearance.code_font_base_px();
     let code_weight = FontWeight(appearance.clamped_code_font_weight());
 
-    let b_close_bg = bridge.clone();
-    let b_close_btn = bridge.clone();
-    let b_copy = bridge.clone();
-    let copy_body = preview.content.clone();
+    let (line_count, _) = doc_line_and_word_counts(&preview.content);
+    let byte_count = preview.content.len();
+    let is_markdown =
+        preview.name.rsplit('.').next().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+        });
 
-    view()
-        .absolute()
-        .inset(px(0.0))
-        .bg(theme.scrim)
-        .items_center()
-        .justify_center()
-        .p(px(32.0))
-        .on_press(move || b_close_bg.send(BotSpaceCommand::CloseFilePreview))
+    let b_close = bridge.clone();
+    let b_close_crumb = bridge.clone();
+    let b_copy = bridge.clone();
+    let b_open_ext = bridge.clone();
+    let b_open_link = bridge.clone();
+    let copy_body = preview.content.clone();
+    let open_path = preview.path.clone();
+
+    let body: AnyElement = if is_markdown {
+        scroll()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .child(
+                view().w_full().p(px(16.0)).child(
+                    text_view()
+                        .w_full()
+                        .markdown(preview.content.clone())
+                        .selectable(true)
+                        .text_size(px(13.5))
+                        .line_height(px(21.5))
+                        .text_color(theme.fg)
+                        .on_link_press(move |ev: &nsh_base::text_view::TextViewLinkPressEvent| {
+                            b_open_link.send(BotSpaceCommand::OpenExternalUrl(ev.url.to_string()));
+                        }),
+                ),
+            )
+            .into_element()
+    } else {
+        scroll()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .child(
+                view().w_full().p(px(14.0)).child(
+                    text(preview.content.clone())
+                        .selectable(true)
+                        .font_family(code_family.clone())
+                        .text_size(px(code_px))
+                        .line_height(px(code_px * 1.5))
+                        .font_weight(code_weight)
+                        .text_color(theme.fg_secondary),
+                ),
+            )
+            .into_element()
+    };
+
+    let card = view()
+        .flex_1()
+        .min_h(px(0.0))
+        .w_full()
+        .rounded(px(14.0))
+        .bg(theme.surface_card)
+        .border_1()
+        .border_color(theme.border_subtle)
+        .overflow_hidden()
         .child(
             view()
                 .w_full()
-                .max_w(px(740.0))
-                .max_h(percentage(0.82))
-                .rounded(px(20.0))
-                .bg(theme.surface_elevated)
-                .shadow_xl()
-                .overflow_hidden()
-                .on_press(|| {})
+                .px(px(14.0))
+                .py(px(10.0))
+                .border_b_1()
+                .border_color(theme.border_subtle)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
                 .child(
                     view()
-                        .w_full()
-                        .px(px(18.0))
-                        .py(px(14.0))
-                        .border_b_1()
-                        .border_color(theme.border_subtle)
+                        .flex_1()
+                        .min_w(px(0.0))
                         .flex_row()
                         .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
+                        .gap(px(8.0))
                         .child(
-                            view()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .gap(px(2.0))
-                                .child(
-                                    text(preview.name.clone())
-                                        .text_size(px(14.5))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(theme.fg)
-                                        .truncate(),
-                                )
-                                .child(
-                                    text(preview.path.clone())
-                                        .font_family(code_family.clone())
-                                        .text_size(px(11.0))
-                                        .text_color(theme.fg_muted)
-                                        .truncate(),
-                                ),
+                            text(preview.name.clone())
+                                .font_family(code_family)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg)
+                                .truncate(),
                         )
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(pill_button(
-                                    locale.tr("Copy", "复制", "複製"),
-                                    Some(icons::copy()),
-                                    theme.surface_subtle,
-                                    theme.surface_hover,
-                                    theme.fg_secondary,
-                                    None,
-                                    move || {
-                                        b_copy.send(BotSpaceCommand::CopyText(copy_body.clone()))
-                                    },
-                                ))
-                                .child(icon_btn(
-                                    icons::x_mark(),
-                                    28.0,
-                                    14.0,
-                                    theme.fg_muted,
-                                    theme.surface_hover,
-                                    None,
-                                    move || b_close_btn.send(BotSpaceCommand::CloseFilePreview),
-                                )),
-                        ),
+                        .child(when(
+                            {
+                                let truncated = preview.truncated;
+                                move || truncated
+                            },
+                            move || {
+                                badge_pill(
+                                    locale.tr("Truncated", "已截断", "已截斷"),
+                                    with_alpha(theme.warning, 0.14),
+                                    theme.warning,
+                                )
+                            },
+                        )),
                 )
                 .child(
-                    scroll().flex_1().min_h(px(0.0)).child(
-                        view().w_full().p(px(18.0)).child(
-                            text(preview.content.clone())
-                                .font_family(code_family)
-                                .text_size(px(code_px))
-                                .line_height(px(code_px * 1.5))
-                                .font_weight(code_weight)
-                                .text_color(theme.fg_secondary),
-                        ),
-                    ),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(icon_btn(
+                            icons::copy(),
+                            26.0,
+                            13.5,
+                            theme.fg_muted,
+                            theme.surface_hover,
+                            None,
+                            move || b_copy.send(BotSpaceCommand::CopyText(copy_body.clone())),
+                        ))
+                        .child(icon_btn(
+                            icons::external_link(),
+                            26.0,
+                            13.5,
+                            theme.fg_muted,
+                            theme.surface_hover,
+                            None,
+                            move || {
+                                b_open_ext
+                                    .send(BotSpaceCommand::OpenPathExternal(open_path.clone()))
+                            },
+                        )),
                 ),
+        )
+        .child(body)
+        .child(
+            view()
+                .w_full()
+                .px(px(14.0))
+                .py(px(10.0))
+                .border_t_1()
+                .border_color(theme.border_subtle)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(format!(
+                        "{} · {}",
+                        locale.tr_fmt(
+                            "{lines} lines",
+                            "{lines} 行",
+                            "{lines} 行",
+                            &[("lines", line_count.to_string())],
+                        ),
+                        format_bytes(byte_count as u64),
+                    ))
+                    .text_size(px(11.5))
+                    .text_color(theme.fg_muted),
+                )
+                .child(
+                    text(preview.path.clone())
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(10.5))
+                        .text_color(theme.fg_muted)
+                        .truncate(),
+                ),
+        );
+
+    view()
+        .size_full()
+        .bg(theme.inspector_bg)
+        .border_l_1()
+        .border_color(theme.border_subtle)
+        .child(
+            view()
+                .w_full()
+                .h(px(46.0))
+                .px(px(12.0))
+                .border_b_1()
+                .border_color(theme.border_subtle)
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(icon_btn(
+                    icons::chevron_left(),
+                    26.0,
+                    15.0,
+                    theme.fg_secondary,
+                    theme.surface_hover,
+                    None,
+                    move || b_close.send(BotSpaceCommand::CloseFilePreview),
+                ))
+                .child(
+                    button()
+                        .on_press(move || b_close_crumb.send(BotSpaceCommand::CloseFilePreview))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .cursor_pointer()
+                        .child(
+                            text(format!(
+                                "{bot_name} / {} /",
+                                locale.tr("Computer", "电脑", "電腦")
+                            ))
+                            .text_size(px(12.5))
+                            .text_color(theme.fg_muted)
+                            .truncate(),
+                        )
+                        .child(
+                            text(preview.name.clone())
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg)
+                                .truncate(),
+                        ),
+                ),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .p(px(12.0))
+                .child(card),
         )
 }
 

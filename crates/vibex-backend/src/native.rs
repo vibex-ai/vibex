@@ -6414,22 +6414,6 @@ impl crate::BotBackend for NativeBackend {
         })
     }
 
-    fn create_bot_thread(
-        &self,
-        bot_id: vibex_core::BotId,
-        title: Option<String>,
-    ) -> BackendFuture<'_, AgentSession> {
-        let runtime = self.runtime.clone();
-        Box::pin(async move {
-            runtime.ensure_accepting_actions()?;
-            runtime
-                .bots()
-                .create_bot_thread(&bot_id, vibex_core::BotSessionKind::Thread, title, None)
-                .await
-                .map_err(Into::into)
-        })
-    }
-
     fn list_bot_sessions(
         &self,
         bot_id: vibex_core::BotId,
@@ -6819,21 +6803,6 @@ impl crate::BotBackend for NativeBackend {
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
             runtime.bots().ask_btw(request).await.map_err(Into::into)
-        })
-    }
-
-    fn fork_btw_to_thread(
-        &self,
-        request: vibex_core::BotBtwForkRequest,
-    ) -> BackendFuture<'_, vibex_core::AgentSession> {
-        let runtime = self.runtime.clone();
-        Box::pin(async move {
-            runtime.ensure_accepting_actions()?;
-            runtime
-                .bots()
-                .fork_btw_to_thread(request)
-                .await
-                .map_err(Into::into)
         })
     }
 

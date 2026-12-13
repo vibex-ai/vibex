@@ -11,16 +11,16 @@ use std::{
 
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use vibex_core::{
-    AgentId, AgentSessionRuntimeSelectionState, BotAutonomyPreset, BotAvatar, BotAvatarColor,
-    BotBtwResponse, BotDreamReport, BotExpressionState, BotId, BotInboxMarkState, BotItemId,
-    BotItemStatus, BotMemoryScope, BotMemorySnapshot, BotOfferCard, BotPeerMessageKind,
+    AgentId, AgentSessionRuntimeSelectionState, AgentSessionState, BotAutonomyPreset, BotAvatar,
+    BotAvatarColor, BotBtwResponse, BotDreamReport, BotExpressionState, BotId, BotInboxMarkState,
+    BotItemId, BotItemStatus, BotMemoryScope, BotMemorySnapshot, BotOfferCard, BotPeerMessageKind,
     BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode, BotSilhouetteSpec,
     BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest,
-    BotUpNextSuggestion, BotWaitId, DismissUiSurfaceRequest, PermissionResponseKind, ProjectId,
-    ResolveElicitationRequest, RuntimeAuthSource, ScheduledTask, ScheduledTaskDailySchedule,
-    ScheduledTaskId, ScheduledTaskIntervalSchedule, ScheduledTaskOneShotSchedule,
-    ScheduledTaskSchedule, SessionRuntimeOptionCatalog, SessionRuntimeSelection,
-    SubmitUiSurfaceRequest, TimelineItem, VibexSessionId, WorkspaceId,
+    BotUpNextSuggestion, BotWaitId, DismissUiSurfaceRequest, MessageAttachment,
+    PermissionResponseKind, ProjectId, ResolveElicitationRequest, RuntimeAuthSource, ScheduledTask,
+    ScheduledTaskDailySchedule, ScheduledTaskId, ScheduledTaskIntervalSchedule,
+    ScheduledTaskOneShotSchedule, ScheduledTaskSchedule, SessionRuntimeOptionCatalog,
+    SessionRuntimeSelection, SubmitUiSurfaceRequest, TimelineItem, VibexSessionId, WorkspaceId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -198,10 +198,38 @@ pub struct BotDocEditorSnapshot {
     pub target: BotDocTarget,
     pub title: String,
     pub content: String,
+    pub file_path: Option<String>,
     pub max_lines: usize,
     pub max_bytes: usize,
     pub saving: bool,
     pub error: Option<String>,
+}
+
+/// Non-Bot project session surfaced in the Bot composer `@` mention picker
+/// and inline reference token resolver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotMentionSessionChoice {
+    pub id: VibexSessionId,
+    pub title: String,
+    pub project_name: String,
+    pub state: AgentSessionState,
+    pub updated_at_ms: i64,
+}
+
+/// Predicted next user message emitted by `vibex_predict_input` for the active Bot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotPredictedInput {
+    pub item_id: String,
+    pub text: String,
+}
+
+/// Pre-send queued message waiting for the active Bot or Room turn to finish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotComposerQueueItem {
+    pub id: u64,
+    pub text: String,
+    pub attachments: Vec<MessageAttachment>,
+    pub created_at_ms: i64,
 }
 
 /// Real user project (excluding internal Bot home workspaces).
@@ -534,9 +562,29 @@ pub struct BotSpaceSnapshot {
     pub runtime_model_icons: HashMap<String, BotBrandIcon>,
     pub runtime_source_icons: HashMap<String, BotBrandIcon>,
     pub favorite_runtime_models: Vec<BotFavoriteRuntimeModel>,
+
+    /// Project sessions (excluding Bot home/thread sessions) available for `@`
+    /// mentions and inline token resolution.
+    pub mention_sessions: Vec<BotMentionSessionChoice>,
+    /// Predicted next user input for the active Direct Bot when idle.
+    pub direct_predicted_input: Option<BotPredictedInput>,
+    /// Staged composer attachments keyed by scope (`"bot:{id}"` / `"room:{id}"`).
+    pub composer_attachments: HashMap<String, Vec<MessageAttachment>>,
+    /// Pre-send queued messages keyed by scope (`"bot:{id}"` / `"room:{id}"`).
+    pub composer_queue: HashMap<String, Vec<BotComposerQueueItem>>,
+    /// Scope keys whose pre-send queue auto-drain is currently paused (after Stop).
+    pub composer_queue_paused: Vec<String>,
 }
 
 impl BotSpaceSnapshot {
+    pub fn bot_scope_key(bot_id: &BotId) -> String {
+        format!("bot:{}", bot_id.as_str())
+    }
+
+    pub fn room_scope_key(room_id: &str) -> String {
+        format!("room:{room_id}")
+    }
+
     /// Returns true if an outbound direct send is currently in flight for `bot_id`.
     pub fn is_sending_bot(&self, bot_id: &BotId) -> bool {
         self.sending_bot_ids.iter().any(|id| id == bot_id)
@@ -545,6 +593,16 @@ impl BotSpaceSnapshot {
     /// Returns true if an outbound room send is currently in flight for `room_id`.
     pub fn is_sending_room(&self, room_id: &str) -> bool {
         self.sending_room_ids.iter().any(|id| id == room_id)
+    }
+
+    /// Returns true when a multi-Bot group room has an active send or live
+    /// streaming reply in progress.
+    pub fn is_room_generating(&self, room_id: &str) -> bool {
+        self.is_sending_room(room_id)
+            || self
+                .room_streaming_replies
+                .iter()
+                .any(|reply| reply.room_id == room_id)
     }
 
     /// Returns true when the 1:1 direct chat with `bot_id` is actively generating
@@ -561,6 +619,24 @@ impl BotSpaceSnapshot {
             return running;
         }
         matches!(status.expression, BotExpressionState::Working) && status.active_workers.is_empty()
+    }
+
+    pub fn staged_attachments_for(&self, scope_key: &str) -> &[MessageAttachment] {
+        self.composer_attachments
+            .get(scope_key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn queued_messages_for(&self, scope_key: &str) -> &[BotComposerQueueItem] {
+        self.composer_queue
+            .get(scope_key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn is_queue_paused(&self, scope_key: &str) -> bool {
+        self.composer_queue_paused.iter().any(|k| k == scope_key)
     }
 }
 
@@ -615,17 +691,54 @@ pub enum BotSpaceCommand {
     SendDirectMessage {
         bot_id: BotId,
         text: String,
+        attachments: Vec<MessageAttachment>,
         desired_runtime: Option<SessionRuntimeSelection>,
     },
+    StopDirectBot(BotId),
     StartFreshChat(BotId),
-    CreateBotThread {
-        bot_id: BotId,
-        title: Option<String>,
-    },
     SendRoomMessage {
         room_id: String,
         text: String,
+        attachments: Vec<MessageAttachment>,
     },
+    StopRoom(String),
+
+    PickComposerAttachments {
+        scope_key: String,
+    },
+    RemoveComposerAttachment {
+        scope_key: String,
+        index: usize,
+    },
+    PreviewComposerAttachment {
+        scope_key: String,
+        index: usize,
+    },
+    RestoreComposerAttachments {
+        scope_key: String,
+        attachments: Vec<MessageAttachment>,
+    },
+    EnqueueComposerMessage {
+        scope_key: String,
+        text: String,
+        attachments: Vec<MessageAttachment>,
+    },
+    SendQueuedMessageNow {
+        scope_key: String,
+        queue_id: u64,
+    },
+    RemoveQueuedMessage {
+        scope_key: String,
+        queue_id: u64,
+    },
+    DismissPredictedInput(String),
+    ActivateInlineToken {
+        kind: String,
+        target: String,
+        raw: String,
+    },
+    OpenExternalUrl(String),
+    OpenPathExternal(String),
 
     CreateBot {
         name: String,
@@ -707,12 +820,6 @@ pub enum BotSpaceCommand {
     AskBtw {
         bot_id: BotId,
         question: String,
-    },
-    ForkBtwToThread {
-        bot_id: BotId,
-        source_session_id: VibexSessionId,
-        question: String,
-        answer: String,
     },
     ClearBtw,
     CollaborateWithBot {

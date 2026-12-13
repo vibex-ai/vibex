@@ -12,25 +12,28 @@ use std::sync::Arc;
 
 use futures_util::StreamExt as _;
 use gpui::{
-    AnyElement, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, Styled as _, Task, Window, div,
+    AnyElement, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths,
+    Image, InteractiveElement as _, IntoElement as _, KeyDownEvent, ParentElement as _,
+    Styled as _, Task, Window, div,
 };
 use gpui_component::ActiveTheme as _;
 use vibex_bot::redact_secrets;
 use vibex_bot_ui::{
-    BotBrandIcon, BotDocEditorSnapshot, BotDocTarget, BotFavoriteRuntimeModel,
-    BotFilePreviewSnapshot, BotIdleCandidate, BotMainRoot, BotProjectChoice, BotRoomStreamingReply,
+    BotBrandIcon, BotComposerQueueItem, BotDocEditorSnapshot, BotDocTarget,
+    BotFavoriteRuntimeModel, BotFilePreviewSnapshot, BotIdleCandidate, BotMainRoot,
+    BotMentionSessionChoice, BotPredictedInput, BotProjectChoice, BotRoomStreamingReply,
     BotRoutinePreset, BotSidebarGroup, BotSidebarRoot, BotSpaceAppearance, BotSpaceBridge,
     BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
     BotWorkspaceChoice, BotWorkspaceFileItem, ThemeRgba,
 };
 use vibex_core::{
-    AgentId, AgentSessionRuntimeSelectionState, BotAvatar, BotAvatarKind, BotExecutionPolicy,
-    BotExpressionState, BotId, BotMemoryScope, BotRecord, BotStatusSnapshot, CreateBotRequest,
-    CreateBotRoomRequest, CreateBotRoutineRequest, ProjectId, RuntimeAuthSourceKind,
-    RuntimeOptionAvailability, SaveBotMemoryRequest, ScheduledTaskBotRoutineMode,
-    ScheduledTaskPrecheckKind, SendBotMessageRequest, SessionRuntimeSelection, TimelinePayload,
-    UpdateBotRequest, UpdateBotRoomRequest,
+    AgentId, AgentSessionRuntimeSelectionState, AgentSessionState, BotAvatar, BotAvatarKind,
+    BotExecutionPolicy, BotExpressionState, BotId, BotMemoryScope, BotRecord, BotStatusSnapshot,
+    CreateBotRequest, CreateBotRoomRequest, CreateBotRoutineRequest, MessageAttachment, ProjectId,
+    RuntimeAuthSourceKind, RuntimeOptionAvailability, SaveBotMemoryRequest,
+    ScheduledTaskBotRoutineMode, ScheduledTaskPrecheckKind, SendBotMessageRequest,
+    SessionRuntimeSelection, TimelinePayload, UpdateBotRequest, UpdateBotRoomRequest,
+    VibexSessionId,
 };
 
 use super::bot_wiring::BotSpaceTarget;
@@ -83,6 +86,7 @@ impl VibexWorkbench {
     /// and `main_view`) against the latest workbench state, typography, scale,
     /// locale, and theme mode.
     fn ensure_bot_nsh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.maybe_drain_bot_composer_queue(cx);
         // Keep the active Direct Bot preview aligned with the loaded session timeline.
         if let Some(BotSpaceTarget::Bot(bot_id)) = self.bot_shell.space_target.clone() {
             let home_sid = self
@@ -367,6 +371,31 @@ impl VibexWorkbench {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                let mods = &event.keystroke.modifiers;
+                let primary_mod = mods.platform || mods.control;
+                if primary_mod
+                    && !mods.alt
+                    && !mods.shift
+                    && event.keystroke.key.eq_ignore_ascii_case("v")
+                    && let Some(scope_key) = this.active_bot_composer_scope_key()
+                    && this.paste_bot_composer_clipboard(&scope_key, cx)
+                {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                if let Some(scope_key) = this.active_bot_composer_scope_key() {
+                    let mut staged = false;
+                    for path in paths.paths() {
+                        staged |= this.stage_bot_composer_path(&scope_key, path, None);
+                    }
+                    if staged {
+                        cx.notify();
+                    }
+                }
+            }))
             .child(main_view)
             .into_any_element()
     }
@@ -482,20 +511,16 @@ impl VibexWorkbench {
             .filter_map(|(bid, tag)| BotId::parse(bid).ok().map(|id| (id, tag.clone())))
             .collect();
 
+        let base_target = match self.bot_shell.space_target.as_ref() {
+            Some(BotSpaceTarget::Bot(id)) => BotSpaceViewTarget::Bot(id.clone()),
+            Some(BotSpaceTarget::Room(id)) => BotSpaceViewTarget::Room(id.clone()),
+            Some(BotSpaceTarget::NewGroup) => BotSpaceViewTarget::NewGroup,
+            None => BotSpaceViewTarget::None,
+        };
         let (target, doc_editor) = match self.bot_shell.nsh_subview.as_ref() {
             Some(BotNshSubView::CreateBot) => (BotSpaceViewTarget::CreateBot, None),
-            Some(BotNshSubView::MemoryDoc(editor)) => {
-                (BotSpaceViewTarget::MemoryDoc, Some(editor.clone()))
-            }
-            None => {
-                let t = match self.bot_shell.space_target.as_ref() {
-                    Some(BotSpaceTarget::Bot(id)) => BotSpaceViewTarget::Bot(id.clone()),
-                    Some(BotSpaceTarget::Room(id)) => BotSpaceViewTarget::Room(id.clone()),
-                    Some(BotSpaceTarget::NewGroup) => BotSpaceViewTarget::NewGroup,
-                    None => BotSpaceViewTarget::None,
-                };
-                (t, None)
-            }
+            Some(BotNshSubView::MemoryDoc(editor)) => (base_target, Some(editor.clone())),
+            None => (base_target, None),
         };
 
         let active_bot_id = match &self.bot_shell.space_target {
@@ -569,7 +594,7 @@ impl VibexWorkbench {
             .filter(|b| active_bot_id.as_ref() == Some(&b.bot_id))
             .cloned();
 
-        let projects = self
+        let projects: Vec<BotProjectChoice> = self
             .projects_for_bot_ui()
             .into_iter()
             .map(|p| BotProjectChoice {
@@ -707,6 +732,67 @@ impl VibexWorkbench {
             bot_last_activity_ms.insert(status.bot.id.clone(), resolved_ts);
         }
 
+        let mut project_names: HashMap<ProjectId, String> = HashMap::new();
+        for p in &projects {
+            project_names.insert(p.id.clone(), p.name.clone());
+        }
+        for (p, _) in &self.workspaces {
+            project_names
+                .entry(p.id.clone())
+                .or_insert_with(|| p.name.clone());
+        }
+        let mut mention_sessions: Vec<BotMentionSessionChoice> = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.deleted_at_ms.is_none()
+                    && s.archived_at_ms.is_none()
+                    && !self.is_bot_session_record(s)
+            })
+            .map(|s| BotMentionSessionChoice {
+                id: s.id.clone(),
+                title: s.title.clone(),
+                project_name: project_names
+                    .get(&s.project_id)
+                    .cloned()
+                    .unwrap_or_default(),
+                state: s.state,
+                updated_at_ms: s.last_message_at_ms.max(s.updated_at_ms),
+            })
+            .collect();
+        mention_sessions.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.title.cmp(&b.title))
+        });
+        mention_sessions.truncate(40);
+
+        let direct_busy = active_bot.is_some_and(|bot| {
+            self.bot_shell.sending_bot_ids.contains(&bot.id)
+                || direct_session_running.unwrap_or(false)
+        });
+        let direct_predicted_input = if self.ui_state.session.predict_session_input
+            && active_bot.is_some()
+            && !direct_busy
+        {
+            super::predicted_session_input_from_items(&direct_timeline)
+                .filter(|pred| !self.dismissed_predicted_inputs.contains(&pred.item_id))
+                .map(|pred| BotPredictedInput {
+                    item_id: pred.item_id,
+                    text: pred.text,
+                })
+        } else {
+            None
+        };
+
+        let mut composer_queue_paused: Vec<String> = self
+            .bot_shell
+            .composer_queue_paused
+            .iter()
+            .cloned()
+            .collect();
+        composer_queue_paused.sort();
+
         BotSpaceSnapshot {
             revision: 0,
             locale,
@@ -762,6 +848,11 @@ impl VibexWorkbench {
             runtime_model_icons,
             runtime_source_icons,
             favorite_runtime_models,
+            mention_sessions,
+            direct_predicted_input,
+            composer_attachments: self.bot_shell.composer_attachments.clone(),
+            composer_queue: self.bot_shell.composer_queue.clone(),
+            composer_queue_paused,
         }
     }
 
@@ -988,18 +1079,97 @@ impl VibexWorkbench {
             BotSpaceCommand::SendDirectMessage {
                 bot_id,
                 text,
+                attachments,
                 desired_runtime,
             } => {
-                self.send_direct_bot_nsh_message(bot_id, text, desired_runtime, cx);
+                self.send_direct_bot_nsh_message(bot_id, text, attachments, desired_runtime, cx);
+            }
+            BotSpaceCommand::StopDirectBot(bot_id) => {
+                self.stop_direct_bot_nsh_generation(bot_id, true, cx);
             }
             BotSpaceCommand::StartFreshChat(bot_id) => {
                 self.start_fresh_bot_chat_from_ui(bot_id, cx);
             }
-            BotSpaceCommand::CreateBotThread { bot_id, title } => {
-                self.create_bot_thread_from_ui(bot_id, title, cx);
+            BotSpaceCommand::SendRoomMessage {
+                room_id,
+                text,
+                attachments,
+            } => {
+                self.send_room_bot_nsh_message(room_id, text, attachments, cx);
             }
-            BotSpaceCommand::SendRoomMessage { room_id, text } => {
-                self.send_room_bot_nsh_message(room_id, text, cx);
+            BotSpaceCommand::StopRoom(room_id) => {
+                self.stop_room_bot_nsh_generation(room_id, true, cx);
+            }
+            BotSpaceCommand::PickComposerAttachments { scope_key } => {
+                self.pick_bot_composer_attachments(scope_key, cx);
+            }
+            BotSpaceCommand::RemoveComposerAttachment { scope_key, index } => {
+                if let Some(list) = self.bot_shell.composer_attachments.get_mut(&scope_key)
+                    && index < list.len()
+                {
+                    list.remove(index);
+                    if list.is_empty() {
+                        self.bot_shell.composer_attachments.remove(&scope_key);
+                    }
+                    cx.notify();
+                }
+            }
+            BotSpaceCommand::PreviewComposerAttachment { scope_key, index } => {
+                self.preview_bot_composer_attachment(&scope_key, index, cx);
+            }
+            BotSpaceCommand::RestoreComposerAttachments {
+                scope_key,
+                attachments,
+            } => {
+                let entry = self
+                    .bot_shell
+                    .composer_attachments
+                    .entry(scope_key)
+                    .or_default();
+                for att in attachments {
+                    let exists = entry
+                        .iter()
+                        .any(|existing| existing.uri == att.uri && existing.label == att.label);
+                    if !exists {
+                        entry.push(att);
+                    }
+                }
+                cx.notify();
+            }
+            BotSpaceCommand::EnqueueComposerMessage {
+                scope_key,
+                text,
+                attachments,
+            } => {
+                self.enqueue_bot_composer_message(scope_key, text, attachments, cx);
+            }
+            BotSpaceCommand::SendQueuedMessageNow {
+                scope_key,
+                queue_id,
+            } => {
+                self.send_queued_bot_composer_message_now(scope_key, queue_id, cx);
+            }
+            BotSpaceCommand::RemoveQueuedMessage {
+                scope_key,
+                queue_id,
+            } => {
+                self.remove_queued_bot_composer_message(&scope_key, queue_id, cx);
+            }
+            BotSpaceCommand::DismissPredictedInput(item_id) => {
+                self.dismissed_predicted_inputs.insert(item_id);
+                cx.notify();
+            }
+            BotSpaceCommand::ActivateInlineToken { kind, target, raw } => {
+                self.activate_bot_inline_token(kind, target, raw, cx);
+            }
+            BotSpaceCommand::OpenExternalUrl(url) => {
+                let trimmed = url.trim();
+                if !trimmed.is_empty() {
+                    cx.open_url(trimmed);
+                }
+            }
+            BotSpaceCommand::OpenPathExternal(path) => {
+                self.open_bot_path_external(&path, cx);
             }
             BotSpaceCommand::CreateBot {
                 name,
@@ -1270,20 +1440,6 @@ impl VibexWorkbench {
             BotSpaceCommand::AskBtw { bot_id, question } => {
                 self.ask_bot_btw_from_ui(bot_id, question, cx);
             }
-            BotSpaceCommand::ForkBtwToThread {
-                bot_id,
-                source_session_id,
-                question,
-                answer,
-            } => {
-                self.fork_bot_btw_to_thread_from_ui(
-                    bot_id,
-                    source_session_id,
-                    question,
-                    answer,
-                    cx,
-                );
-            }
             BotSpaceCommand::ClearBtw => {
                 self.bot_shell.selected_btw = None;
                 cx.notify();
@@ -1309,20 +1465,37 @@ impl VibexWorkbench {
         &mut self,
         bot_id: BotId,
         text_msg: String,
+        attachments: Vec<MessageAttachment>,
         desired_runtime: Option<SessionRuntimeSelection>,
         cx: &mut Context<Self>,
     ) {
         let trimmed = text_msg.trim().to_string();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && attachments.is_empty() {
             return;
         }
-        if let Some(btw_question) = strip_btw_command(&trimmed) {
+        let scope_key = BotSpaceSnapshot::bot_scope_key(&bot_id);
+        self.bot_shell.composer_attachments.remove(&scope_key);
+        self.bot_shell.composer_queue_paused.remove(&scope_key);
+
+        if attachments.is_empty()
+            && let Some(btw_question) = strip_btw_command(&trimmed)
+        {
             self.ask_bot_btw_from_ui(bot_id, btw_question.to_string(), cx);
             return;
         }
-        self.bot_shell
-            .bot_previews
-            .insert(bot_id.clone(), trimmed.clone());
+        let preview_line = if !trimmed.is_empty() {
+            trimmed.clone()
+        } else {
+            attachments
+                .first()
+                .map(|att| format!("[{}]", att.label))
+                .unwrap_or_default()
+        };
+        if !preview_line.is_empty() {
+            self.bot_shell
+                .bot_previews
+                .insert(bot_id.clone(), preview_line);
+        }
         self.bot_shell
             .bot_last_activity_ms
             .insert(bot_id.clone(), unix_timestamp_ms());
@@ -1346,7 +1519,7 @@ impl VibexWorkbench {
             if self.try_dispatch_bot_composer_message(
                 sid,
                 &trimmed,
-                &[],
+                &attachments,
                 effective_runtime.clone(),
                 cx,
             ) {
@@ -1366,7 +1539,7 @@ impl VibexWorkbench {
             bot_id: bot_id.clone(),
             session_id: home_session_id,
             text: trimmed,
-            attachments: Vec::new(),
+            attachments,
             sender_label: Some("Owner (Desktop)".to_string()),
             desired_runtime: effective_runtime,
         };
@@ -1399,6 +1572,7 @@ impl VibexWorkbench {
                         this.bot_shell.action_error = Some(err.to_string());
                     }
                 }
+                this.maybe_drain_bot_composer_queue(cx);
                 cx.notify();
             });
         });
@@ -1409,10 +1583,19 @@ impl VibexWorkbench {
         &mut self,
         room_id: String,
         text_msg: String,
+        attachments: Vec<MessageAttachment>,
         cx: &mut Context<Self>,
     ) {
         let trimmed = text_msg.trim().to_string();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && attachments.is_empty() {
+            return;
+        }
+        let scope_key = BotSpaceSnapshot::room_scope_key(&room_id);
+        self.bot_shell.composer_attachments.remove(&scope_key);
+        self.bot_shell.composer_queue_paused.remove(&scope_key);
+
+        let outgoing = format_room_message_with_attachments(&trimmed, &attachments);
+        if outgoing.trim().is_empty() {
             return;
         }
         let Some(backend) = self.backend.clone() else {
@@ -1420,9 +1603,17 @@ impl VibexWorkbench {
         };
         self.bot_shell.sending_room_ids.insert(room_id.clone());
         self.bot_shell.action_error = None;
+        let preview_line = if !trimmed.is_empty() {
+            trimmed
+        } else {
+            attachments
+                .first()
+                .map(|att| format!("[{}]", att.label))
+                .unwrap_or_else(|| outgoing.clone())
+        };
         self.bot_shell
             .room_previews
-            .insert(room_id.clone(), trimmed.clone());
+            .insert(room_id.clone(), preview_line);
         cx.notify();
 
         let rid = room_id.clone();
@@ -1431,7 +1622,12 @@ impl VibexWorkbench {
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
                 .bot()
-                .route_bot_room_message(room_id, "Owner (Desktop)".to_string(), trimmed, Vec::new())
+                .route_bot_room_message(
+                    room_id,
+                    "Owner (Desktop)".to_string(),
+                    outgoing,
+                    Vec::new(),
+                )
                 .await
         });
         let task = cx.spawn(async move |this, cx| {
@@ -1451,10 +1647,582 @@ impl VibexWorkbench {
                         this.bot_shell.action_error = Some(err.to_string());
                     }
                 }
+                this.maybe_drain_bot_composer_queue(cx);
                 cx.notify();
             });
         });
         self.bot_shell.room_send_tasks.insert(map_rid, task);
+    }
+
+    fn active_bot_composer_scope_key(&self) -> Option<String> {
+        if matches!(self.bot_shell.nsh_subview, Some(BotNshSubView::CreateBot)) {
+            return None;
+        }
+        match self.bot_shell.space_target.as_ref() {
+            Some(BotSpaceTarget::Bot(bot_id)) => Some(BotSpaceSnapshot::bot_scope_key(bot_id)),
+            Some(BotSpaceTarget::Room(room_id)) => Some(BotSpaceSnapshot::room_scope_key(room_id)),
+            _ => None,
+        }
+    }
+
+    fn stage_bot_composer_path(
+        &mut self,
+        scope_key: &str,
+        path: &Path,
+        label_override: Option<String>,
+    ) -> bool {
+        let canonical = path.to_path_buf();
+        let label = label_override
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                canonical
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(ToString::to_string)
+            })
+            .unwrap_or_else(|| canonical.to_string_lossy().to_string());
+        let mime_type = super::attachment_mime_type(&canonical);
+        let uri = Some(format!("file://{}", canonical.display()));
+        let entry = self
+            .bot_shell
+            .composer_attachments
+            .entry(scope_key.to_string())
+            .or_default();
+        if entry.iter().any(|existing| existing.uri == uri) {
+            return false;
+        }
+        entry.push(MessageAttachment {
+            label,
+            mime_type,
+            uri,
+            inline_text_offset: None,
+        });
+        true
+    }
+
+    fn stage_bot_composer_image(&mut self, scope_key: &str, image: &Image) -> bool {
+        match self.persist_composer_image(image) {
+            Ok(path) => {
+                let label = format!(
+                    "{}.{}",
+                    text("Pasted image", "粘贴的图片", "貼上的圖片"),
+                    image.format().extension()
+                );
+                self.stage_bot_composer_path(scope_key, &path, Some(label))
+            }
+            Err(err) => {
+                self.bot_shell.action_error =
+                    Some(format!("clipboard image capture failed: {err}"));
+                false
+            }
+        }
+    }
+
+    fn paste_bot_composer_clipboard(&mut self, scope_key: &str, cx: &mut Context<Self>) -> bool {
+        let Some(clipboard) = cx.read_from_clipboard() else {
+            return false;
+        };
+        let mut captured = false;
+        for entry in clipboard.into_entries() {
+            match entry {
+                ClipboardEntry::Image(image) => {
+                    captured |= self.stage_bot_composer_image(scope_key, &image);
+                }
+                ClipboardEntry::ExternalPaths(paths) => {
+                    for path in paths.paths() {
+                        captured |= self.stage_bot_composer_path(scope_key, path, None);
+                    }
+                }
+                ClipboardEntry::String(string) => {
+                    if let Some((format, bytes)) = super::decode_html_data_image(&string.text) {
+                        captured |= self
+                            .stage_bot_composer_image(scope_key, &Image::from_bytes(format, bytes));
+                    }
+                    if let Some(meta) = string.metadata.as_deref()
+                        && let Some((format, bytes)) = super::decode_html_data_image(meta)
+                    {
+                        captured |= self
+                            .stage_bot_composer_image(scope_key, &Image::from_bytes(format, bytes));
+                    }
+                }
+            }
+        }
+        captured
+    }
+
+    fn pick_bot_composer_attachments(&mut self, scope_key: String, cx: &mut Context<Self>) {
+        if self.bot_shell.attachment_picker_task.is_some() {
+            return;
+        }
+        let dialog_title = text("Attach files", "添加附件", "新增附件").to_string();
+        let picker = gpui_tokio::Tokio::spawn(cx, async move {
+            rfd::AsyncFileDialog::new()
+                .set_title(&dialog_title)
+                .pick_files()
+                .await
+        });
+        self.bot_shell.attachment_picker_task = Some(cx.spawn(async move |this, cx| {
+            let picked = picker.await.ok().flatten();
+            let _ = this.update(cx, |this, cx| {
+                this.bot_shell.attachment_picker_task = None;
+                if let Some(files) = picked {
+                    for handle in files {
+                        this.stage_bot_composer_path(&scope_key, handle.path(), None);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn preview_bot_composer_attachment(
+        &mut self,
+        scope_key: &str,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(att) = self
+            .bot_shell
+            .composer_attachments
+            .get(scope_key)
+            .and_then(|list| list.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(uri) = att.uri.as_deref() else {
+            return;
+        };
+        let path_str = uri.strip_prefix("file://").unwrap_or(uri);
+        self.open_bot_path_external(path_str, cx);
+    }
+
+    fn stop_direct_bot_nsh_generation(
+        &mut self,
+        bot_id: BotId,
+        pause_queue: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.bot_shell.bot_send_tasks.remove(&bot_id);
+        self.bot_shell.sending_bot_ids.remove(&bot_id);
+        let scope_key = BotSpaceSnapshot::bot_scope_key(&bot_id);
+        if pause_queue
+            && self
+                .bot_shell
+                .composer_queue
+                .get(&scope_key)
+                .is_some_and(|q| !q.is_empty())
+        {
+            self.bot_shell.composer_queue_paused.insert(scope_key);
+        }
+
+        let home_sid = self
+            .bot_shell
+            .bots
+            .iter()
+            .find(|b| b.id == bot_id)
+            .and_then(|b| b.home_session_id.clone());
+
+        if let (Some(backend), Some(sid)) = (self.backend.clone(), home_sid) {
+            if self.view_session_id.as_ref() == Some(&sid) {
+                self.agent_turn_pending = false;
+            }
+            let bid = bot_id.clone();
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                backend
+                    .agent()
+                    .interrupt(vibex_backend::MutationRequest::new(sid))
+                    .await
+            });
+            self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
+                let result = runner.await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Ok(Err(err)) = result {
+                        this.bot_shell.action_error = Some(err.message);
+                    }
+                    this.refresh_bots_snapshot(cx);
+                    this.refresh_bot_detail(bid, cx);
+                    cx.notify();
+                });
+            }));
+        }
+        cx.notify();
+    }
+
+    fn stop_room_bot_nsh_generation(
+        &mut self,
+        room_id: String,
+        pause_queue: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.bot_shell.room_send_tasks.remove(&room_id);
+        self.bot_shell.sending_room_ids.remove(&room_id);
+        self.bot_shell
+            .room_streaming_replies
+            .retain(|(rid, _), _| rid != &room_id);
+        let scope_key = BotSpaceSnapshot::room_scope_key(&room_id);
+        if pause_queue
+            && self
+                .bot_shell
+                .composer_queue
+                .get(&scope_key)
+                .is_some_and(|q| !q.is_empty())
+        {
+            self.bot_shell.composer_queue_paused.insert(scope_key);
+        }
+
+        let room_ref = format!("bot_room:{room_id}");
+        let session_ids: Vec<VibexSessionId> = self
+            .bot_shell
+            .linked_sessions
+            .iter()
+            .filter(|link| link.external_ref.as_deref() == Some(room_ref.as_str()))
+            .map(|link| link.session_id.clone())
+            .collect();
+
+        if let Some(backend) = self.backend.clone()
+            && !session_ids.is_empty()
+        {
+            let rid = room_id.clone();
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                for sid in session_ids {
+                    let _ = backend
+                        .agent()
+                        .interrupt(vibex_backend::MutationRequest::new(sid))
+                        .await;
+                }
+            });
+            self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
+                let _ = runner.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.refresh_bots_snapshot(cx);
+                    this.refresh_bot_room_messages(rid, cx);
+                    cx.notify();
+                });
+            }));
+        }
+        cx.notify();
+    }
+
+    fn enqueue_bot_composer_message(
+        &mut self,
+        scope_key: String,
+        text_msg: String,
+        attachments: Vec<MessageAttachment>,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = text_msg.trim().to_string();
+        if trimmed.is_empty() && attachments.is_empty() {
+            return;
+        }
+        self.bot_shell.composer_attachments.remove(&scope_key);
+        self.bot_shell.composer_queue_serial =
+            self.bot_shell.composer_queue_serial.wrapping_add(1).max(1);
+        let id = self.bot_shell.composer_queue_serial;
+        self.bot_shell
+            .composer_queue
+            .entry(scope_key)
+            .or_default()
+            .push(BotComposerQueueItem {
+                id,
+                text: trimmed,
+                attachments,
+                created_at_ms: unix_timestamp_ms(),
+            });
+        cx.notify();
+    }
+
+    fn remove_queued_bot_composer_message(
+        &mut self,
+        scope_key: &str,
+        queue_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(list) = self.bot_shell.composer_queue.get_mut(scope_key) {
+            list.retain(|item| item.id != queue_id);
+            if list.is_empty() {
+                self.bot_shell.composer_queue.remove(scope_key);
+                self.bot_shell.composer_queue_paused.remove(scope_key);
+            }
+            cx.notify();
+        }
+    }
+
+    fn send_queued_bot_composer_message_now(
+        &mut self,
+        scope_key: String,
+        queue_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let item = self
+            .bot_shell
+            .composer_queue
+            .get_mut(&scope_key)
+            .and_then(|list| {
+                let idx = list.iter().position(|entry| entry.id == queue_id)?;
+                Some(list.remove(idx))
+            });
+        if self
+            .bot_shell
+            .composer_queue
+            .get(&scope_key)
+            .is_some_and(Vec::is_empty)
+        {
+            self.bot_shell.composer_queue.remove(&scope_key);
+        }
+        self.bot_shell.composer_queue_paused.remove(&scope_key);
+        let Some(item) = item else {
+            cx.notify();
+            return;
+        };
+
+        if let Some(bot_id_raw) = scope_key.strip_prefix("bot:")
+            && let Ok(bot_id) = BotId::parse(bot_id_raw)
+        {
+            if self.is_direct_bot_busy_for_queue(&bot_id) {
+                self.stop_direct_bot_nsh_generation(bot_id.clone(), false, cx);
+            }
+            self.send_direct_bot_nsh_message(bot_id, item.text, item.attachments, None, cx);
+        } else if let Some(room_id) = scope_key.strip_prefix("room:") {
+            if self.is_room_busy_for_queue(room_id) {
+                self.stop_room_bot_nsh_generation(room_id.to_string(), false, cx);
+            }
+            self.send_room_bot_nsh_message(room_id.to_string(), item.text, item.attachments, cx);
+        }
+    }
+
+    fn is_direct_bot_busy_for_queue(&self, bot_id: &BotId) -> bool {
+        if self.bot_shell.sending_bot_ids.contains(bot_id) {
+            return true;
+        }
+        if let Some(home_sid) = self
+            .bot_shell
+            .bots
+            .iter()
+            .find(|b| &b.id == bot_id)
+            .and_then(|b| b.home_session_id.as_ref())
+            && let Some(session) = self.registered_session(home_sid.as_str())
+        {
+            return matches!(
+                session.state,
+                AgentSessionState::Running | AgentSessionState::Initializing
+            );
+        }
+        self.bot_shell
+            .statuses
+            .iter()
+            .find(|s| &s.bot.id == bot_id)
+            .is_some_and(|s| {
+                matches!(s.expression, BotExpressionState::Working) && s.active_workers.is_empty()
+            })
+    }
+
+    fn is_room_busy_for_queue(&self, room_id: &str) -> bool {
+        self.bot_shell.sending_room_ids.contains(room_id)
+            || self
+                .bot_shell
+                .room_streaming_replies
+                .keys()
+                .any(|(rid, _)| rid == room_id)
+    }
+
+    pub(super) fn maybe_drain_bot_composer_queue(&mut self, cx: &mut Context<Self>) {
+        if self.bot_shell.composer_queue.is_empty() {
+            return;
+        }
+        let candidate_keys: Vec<String> = self
+            .bot_shell
+            .composer_queue
+            .iter()
+            .filter(|(scope_key, queue)| {
+                !queue.is_empty() && !self.bot_shell.composer_queue_paused.contains(*scope_key)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+
+        for scope_key in candidate_keys {
+            if let Some(bot_id_raw) = scope_key.strip_prefix("bot:") {
+                if let Ok(bot_id) = BotId::parse(bot_id_raw)
+                    && !self.is_direct_bot_busy_for_queue(&bot_id)
+                {
+                    let next_item =
+                        self.bot_shell
+                            .composer_queue
+                            .get_mut(&scope_key)
+                            .and_then(|list| {
+                                if list.is_empty() {
+                                    None
+                                } else {
+                                    Some(list.remove(0))
+                                }
+                            });
+                    if self
+                        .bot_shell
+                        .composer_queue
+                        .get(&scope_key)
+                        .is_some_and(Vec::is_empty)
+                    {
+                        self.bot_shell.composer_queue.remove(&scope_key);
+                    }
+                    if let Some(item) = next_item {
+                        self.send_direct_bot_nsh_message(
+                            bot_id,
+                            item.text,
+                            item.attachments,
+                            None,
+                            cx,
+                        );
+                    }
+                }
+            } else if let Some(room_id) = scope_key.strip_prefix("room:")
+                && !self.is_room_busy_for_queue(room_id)
+            {
+                let next_item =
+                    self.bot_shell
+                        .composer_queue
+                        .get_mut(&scope_key)
+                        .and_then(|list| {
+                            if list.is_empty() {
+                                None
+                            } else {
+                                Some(list.remove(0))
+                            }
+                        });
+                if self
+                    .bot_shell
+                    .composer_queue
+                    .get(&scope_key)
+                    .is_some_and(Vec::is_empty)
+                {
+                    self.bot_shell.composer_queue.remove(&scope_key);
+                }
+                if let Some(item) = next_item {
+                    self.send_room_bot_nsh_message(
+                        room_id.to_string(),
+                        item.text,
+                        item.attachments,
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+
+    fn activate_bot_inline_token(
+        &mut self,
+        kind: String,
+        target: String,
+        raw: String,
+        cx: &mut Context<Self>,
+    ) {
+        let target_trimmed = target.trim();
+        if let Some(bot_id_raw) = target_trimmed.strip_prefix("vibex://bot/") {
+            if let Ok(bot_id) = BotId::parse(bot_id_raw) {
+                self.bot_shell.nsh_subview = None;
+                self.bot_shell.nsh_file_preview = None;
+                self.select_bot_space_bot(bot_id, cx);
+                return;
+            }
+        } else if kind == "bot" {
+            let needle = raw.trim().trim_start_matches('@');
+            if let Some(bot_id) = self
+                .bot_shell
+                .bots
+                .iter()
+                .find(|b| b.name.eq_ignore_ascii_case(needle))
+                .map(|b| b.id.clone())
+            {
+                self.bot_shell.nsh_subview = None;
+                self.bot_shell.nsh_file_preview = None;
+                self.select_bot_space_bot(bot_id, cx);
+                return;
+            }
+        }
+
+        if let Some(session_id_raw) = target_trimmed.strip_prefix("vibex://session/") {
+            if let Ok(session_id) = VibexSessionId::parse(session_id_raw) {
+                self.bot_shell.nsh_subview = None;
+                self.exit_bot_mode(cx);
+                if self.ui_state.workbench.active_tab != "agent" {
+                    self.ui_state.workbench.active_tab = "agent".to_string();
+                }
+                self.select_session(session_id, cx);
+                return;
+            }
+        } else if kind == "session"
+            && let Ok(session_id) = VibexSessionId::parse(target_trimmed)
+        {
+            self.bot_shell.nsh_subview = None;
+            self.exit_bot_mode(cx);
+            if self.ui_state.workbench.active_tab != "agent" {
+                self.ui_state.workbench.active_tab = "agent".to_string();
+            }
+            self.select_session(session_id, cx);
+            return;
+        }
+
+        if target_trimmed.starts_with("http://") || target_trimmed.starts_with("https://") {
+            cx.open_url(target_trimmed);
+            return;
+        }
+
+        if matches!(kind.as_str(), "file" | "image") || target_trimmed.starts_with("file://") {
+            let raw_path =
+                target_trimmed
+                    .strip_prefix("file://")
+                    .unwrap_or(if target_trimmed.is_empty() {
+                        raw.trim()
+                    } else {
+                        target_trimmed
+                    });
+            let decoded_path = raw_path.replace("%20", " ");
+            let active_bot_id = match &self.bot_shell.space_target {
+                Some(BotSpaceTarget::Bot(id)) => Some(id.clone()),
+                _ => self.bot_shell.selected_bot_id.clone(),
+            };
+            if kind == "file"
+                && let Some(bot_id) = active_bot_id
+                && let Some(home_dir) = self
+                    .bot_shell
+                    .selected_memory
+                    .as_ref()
+                    .filter(|m| m.bot_id == bot_id)
+                    .map(|m| m.home_dir.clone())
+                && let Some(confined) = confine_path_to_home(&home_dir, &decoded_path)
+                && confined.is_file()
+            {
+                self.preview_nsh_workspace_file(bot_id, confined.to_string_lossy().to_string(), cx);
+                return;
+            }
+            self.open_bot_path_external(&decoded_path, cx);
+        }
+    }
+
+    fn open_bot_path_external(&mut self, raw_path: &str, cx: &mut Context<Self>) {
+        let trimmed = raw_path
+            .trim()
+            .strip_prefix("file://")
+            .unwrap_or(raw_path.trim());
+        if trimmed.is_empty() {
+            return;
+        }
+        let candidate = PathBuf::from(trimmed);
+        let resolved = if candidate.is_absolute() {
+            candidate
+        } else if let Some(home_dir) = self
+            .bot_shell
+            .selected_memory
+            .as_ref()
+            .map(|m| m.home_dir.as_str())
+        {
+            Path::new(home_dir).join(&candidate)
+        } else {
+            candidate
+        };
+        if let Err(err) = crate::platform::open_path_with_default_app(&resolved) {
+            self.bot_shell.action_error = Some(err.to_string());
+            cx.notify();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2017,12 +2785,27 @@ impl VibexWorkbench {
             BotDocTarget::NewTopic => (String::new(), String::new(), 200, 16 * 1024),
         };
 
+        let file_path = match &target {
+            BotDocTarget::GlobalMemory | BotDocTarget::Topic { .. } => mem
+                .and_then(|m| resolve_bot_doc_path(&m.home_dir, &target))
+                .map(|p| p.to_string_lossy().to_string()),
+            BotDocTarget::Soul => mem.filter(|m| !m.home_dir.trim().is_empty()).map(|m| {
+                Path::new(&m.home_dir)
+                    .join("SOUL.md")
+                    .to_string_lossy()
+                    .to_string()
+            }),
+            BotDocTarget::NewTopic => None,
+        };
+
+        self.bot_shell.nsh_file_preview = None;
         self.bot_shell.nsh_subview = Some(BotNshSubView::MemoryDoc(BotDocEditorSnapshot {
             bot_id,
             bot_name,
             target,
             title,
             content,
+            file_path,
             max_lines,
             max_bytes,
             saving: false,
@@ -2362,6 +3145,12 @@ impl VibexWorkbench {
                     &bytes[..]
                 };
                 let content = String::from_utf8_lossy(slice).to_string();
+                if matches!(
+                    self.bot_shell.nsh_subview,
+                    Some(BotNshSubView::MemoryDoc(_))
+                ) {
+                    self.bot_shell.nsh_subview = None;
+                }
                 self.bot_shell.nsh_file_preview = Some(BotFilePreviewSnapshot {
                     name,
                     path: resolved.to_string_lossy().to_string(),
@@ -2919,6 +3708,33 @@ fn build_bot_nsh_theme_overrides_json<T>(
         ring: hsla_to_css_hex(t.ring),
     };
     format_bot_nsh_theme_overrides_json(appearance, &colors)
+}
+
+fn format_room_message_with_attachments(
+    trimmed: &str,
+    attachments: &[MessageAttachment],
+) -> String {
+    if attachments.is_empty() {
+        return trimmed.to_string();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !trimmed.is_empty() {
+        parts.push(trimmed.to_string());
+    }
+    let mut refs = Vec::new();
+    for att in attachments {
+        let label = att.label.replace(['[', ']'], "");
+        if let Some(uri) = att.uri.as_deref() {
+            let encoded = uri.replace(' ', "%20");
+            refs.push(format!("[{label}]({encoded})"));
+        } else {
+            refs.push(label);
+        }
+    }
+    if !refs.is_empty() {
+        parts.push(refs.join(" "));
+    }
+    parts.join("\n")
 }
 
 #[cfg(test)]

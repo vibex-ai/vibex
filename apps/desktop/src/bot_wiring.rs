@@ -27,10 +27,10 @@ use gpui_component::{
 };
 use vibex_bot_ui::BotSpaceLocale;
 use vibex_core::{
-    AgentSession, BOT_MEMORY_MAX_BYTES, BOT_NOOP_CORRELATION_PREFIX, BotAvatar, BotBtwForkRequest,
-    BotBtwRequest, BotBtwResponse, BotDreamReport, BotEvent, BotId, BotInboxMarkState, BotItemId,
-    BotItemStatus, BotManagedSessionOrigin, BotManagedSessionState, BotManagedSessionSummary,
-    BotMemoryScope, BotMemorySnapshot, BotNeedsYouEntry, BotOfferCard, BotPeerCollaborationRequest,
+    AgentSession, BOT_MEMORY_MAX_BYTES, BOT_NOOP_CORRELATION_PREFIX, BotAvatar, BotBtwRequest,
+    BotBtwResponse, BotDreamReport, BotEvent, BotId, BotInboxMarkState, BotItemId, BotItemStatus,
+    BotManagedSessionOrigin, BotManagedSessionState, BotManagedSessionSummary, BotMemoryScope,
+    BotMemorySnapshot, BotNeedsYouEntry, BotOfferCard, BotPeerCollaborationRequest,
     BotPeerMessageKind, BotRecord, BotRoomMessage, BotRoomRecord, BotRoomSenderKind,
     BotSessionLink, BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus,
     BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion, BotWaitId, ForgetBotMemoryRequest,
@@ -146,6 +146,14 @@ pub(super) struct BotShellState {
     pub routine_task: Option<Task<()>>,
     pub bot_send_tasks: HashMap<BotId, Task<()>>,
     pub room_send_tasks: HashMap<String, Task<()>>,
+    /// Staged outgoing attachments keyed by `bot:{id}` or `room:{id}`.
+    pub composer_attachments: HashMap<String, Vec<MessageAttachment>>,
+    /// Pre-send queued messages keyed by `bot:{id}` or `room:{id}`.
+    pub composer_queue: HashMap<String, Vec<vibex_bot_ui::BotComposerQueueItem>>,
+    pub composer_queue_serial: u64,
+    /// Scope keys whose queue auto-drain is paused (e.g. after explicit Stop).
+    pub composer_queue_paused: HashSet<String>,
+    pub attachment_picker_task: Option<Task<()>>,
     pub mutation_task: Option<Task<()>>,
     pub action_task: Option<Task<()>>,
 }
@@ -796,6 +804,7 @@ impl VibexWorkbench {
                         cx.notify();
                     }
                 }
+                this.maybe_drain_bot_composer_queue(cx);
             });
         });
         self.bot_shell.bot_send_tasks.insert(bot_id, task);
@@ -2042,60 +2051,6 @@ impl VibexWorkbench {
         }));
     }
 
-    pub(super) fn create_bot_thread_from_ui(
-        &mut self,
-        bot_id: BotId,
-        title: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        self.bot_shell.action_error = None;
-        let bid = bot_id.clone();
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            backend.bot().create_bot_thread(bot_id, title).await
-        });
-        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
-            let result = runner.await;
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(Ok(session)) => {
-                        this.bot_shell
-                            .session_to_bot
-                            .insert(session.id.clone(), bid.clone());
-                        if !this.sessions.iter().any(|s| s.id == session.id) {
-                            this.sessions.insert(0, session.clone());
-                        }
-                        this.bot_shell.copy_notice = Some(
-                            bot_text(
-                                "Created bot thread.",
-                                "已创建 Bot 话题线程。",
-                                "已建立 Bot 話題執行緒。",
-                            )
-                            .to_string(),
-                        );
-                        this.bot_shell.nsh_subview = None;
-                        this.exit_bot_mode(cx);
-                        if this.ui_state.workbench.active_tab != "agent" {
-                            this.ui_state.workbench.active_tab = "agent".to_string();
-                        }
-                        this.select_session(session.id, cx);
-                        this.refresh_bots_snapshot(cx);
-                        this.load_agent_overview(cx);
-                    }
-                    Ok(Err(err)) => {
-                        this.bot_shell.action_error = Some(err.message);
-                    }
-                    Err(err) => {
-                        this.bot_shell.action_error = Some(err.to_string());
-                    }
-                }
-                cx.notify();
-            });
-        }));
-    }
-
     pub(super) fn cancel_bot_wait_from_ui(
         &mut self,
         bot_id: BotId,
@@ -2377,70 +2332,6 @@ impl VibexWorkbench {
                 match result {
                     Ok(Ok(response)) => {
                         this.bot_shell.selected_btw = Some(response);
-                    }
-                    Ok(Err(err)) => {
-                        this.bot_shell.action_error = Some(err.message);
-                    }
-                    Err(err) => {
-                        this.bot_shell.action_error = Some(err.to_string());
-                    }
-                }
-                cx.notify();
-            });
-        }));
-    }
-
-    pub(super) fn fork_bot_btw_to_thread_from_ui(
-        &mut self,
-        bot_id: BotId,
-        source_session_id: VibexSessionId,
-        question: String,
-        answer: String,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        self.bot_shell.action_error = None;
-        let bid = bot_id.clone();
-        let request = BotBtwForkRequest {
-            bot_id,
-            source_session_id,
-            question,
-            answer,
-            title: None,
-        };
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            backend.bot().fork_btw_to_thread(request).await
-        });
-        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
-            let result = runner.await;
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(Ok(session)) => {
-                        this.bot_shell.selected_btw = None;
-                        this.bot_shell
-                            .session_to_bot
-                            .insert(session.id.clone(), bid.clone());
-                        if !this.sessions.iter().any(|s| s.id == session.id) {
-                            this.sessions.insert(0, session.clone());
-                        }
-                        this.bot_shell.copy_notice = Some(
-                            bot_text(
-                                "Forked /btw into a new bot thread.",
-                                "已将 /btw 分叉为新 Bot 话题线程。",
-                                "已將 /btw 分叉為新 Bot 話題執行緒。",
-                            )
-                            .to_string(),
-                        );
-                        this.bot_shell.nsh_subview = None;
-                        this.exit_bot_mode(cx);
-                        if this.ui_state.workbench.active_tab != "agent" {
-                            this.ui_state.workbench.active_tab = "agent".to_string();
-                        }
-                        this.select_session(session.id, cx);
-                        this.refresh_bots_snapshot(cx);
-                        this.load_agent_overview(cx);
                     }
                     Ok(Err(err)) => {
                         this.bot_shell.action_error = Some(err.message);

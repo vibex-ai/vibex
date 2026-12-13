@@ -906,39 +906,6 @@ impl BotController {
         });
     }
 
-    /// Creates an additional topic thread session for `bot_id` and opens it.
-    pub(crate) fn create_thread(&self, bot_id: &str, nav: BotNavigationCallbacks) {
-        if !self.feature_enabled.get_untracked() {
-            return;
-        }
-        let Ok(parsed) = BotId::parse(bot_id) else {
-            return;
-        };
-        self.activity_busy.set(true);
-        self.activity_error.set(None);
-        let controller = self.clone();
-        let backend = self.bot_backend.clone();
-        detach(async move {
-            let result = crate::runtime::handle()
-                .spawn(async move { backend.create_bot_thread(parsed, None).await })
-                .await;
-            if !controller.alive.get() {
-                return;
-            }
-            controller.activity_busy.set(false);
-            match result {
-                Ok(Ok(session)) => {
-                    let new_id = session.id.as_str().to_owned();
-                    controller.activity_open.set(false);
-                    (nav.on_reload_and_open_session)(new_id.clone());
-                    controller.refresh_overview(Some(new_id));
-                }
-                Ok(Err(err)) => controller.activity_error.set(Some(err.message.into())),
-                Err(err) => controller.activity_error.set(Some(err.to_string().into())),
-            }
-        });
-    }
-
     /// Pauses (`pause = true`) or resumes (`pause = false`) `bot_id`.
     pub(crate) fn set_paused(&self, bot_id: &str, pause: bool) {
         if !self.feature_enabled.get_untracked() {
@@ -1546,11 +1513,6 @@ impl BotController {
                         controller.activity_open.set(false);
                         controller.start_fresh(bot_id, nav.clone());
                     })
-                },
-                on_new_thread: {
-                    let controller = self.clone();
-                    let nav = nav.clone();
-                    Rc::new(move |bot_id: &str| controller.create_thread(bot_id, nav.clone()))
                 },
                 on_open_worker_session: {
                     let controller = self.clone();
