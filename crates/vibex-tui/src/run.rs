@@ -2317,6 +2317,13 @@ fn apply_message(app: &mut App, worker: &Worker, message: AppMessage) -> Backend
                 worker.dispatch(effect);
             }
         }
+        AppMessage::Bots(result) => {
+            if let Ok(bots) = result {
+                app.bots = bots;
+                app.transcript
+                    .set_known_entities(app.known_inline_entities());
+            }
+        }
         AppMessage::SessionTree {
             parent_session_id,
             append,

@@ -156,12 +156,73 @@ impl KnownInlineEntity {
         }
     }
 
+    pub fn bot_with_color(
+        name: impl Into<String>,
+        bot_id: &str,
+        color: vibex_core::BotAvatarColor,
+    ) -> Self {
+        Self {
+            kind: InlineTokenKind::Bot,
+            name: name.into(),
+            target: format!("vibex://bot/{bot_id}"),
+            agent_identity: Some(encode_bot_avatar_color_tag(color)),
+        }
+    }
+
     pub fn session(title: impl Into<String>, session_id: &str) -> Self {
         Self {
             kind: InlineTokenKind::Session,
             name: title.into(),
             target: format!("vibex://session/{session_id}"),
             agent_identity: None,
+        }
+    }
+}
+
+const BOT_AVATAR_COLOR_TAG_PREFIX: &str = "bot-color:";
+
+/// Encodes a [`vibex_core::BotAvatarColor`] into a compact tag carried on
+/// Bot [`KnownInlineEntity`] / [`InlineToken`] records so clients without a
+/// side-table lookup can still match Bot reference text colors to the avatar.
+pub fn encode_bot_avatar_color_tag(color: vibex_core::BotAvatarColor) -> String {
+    use vibex_core::BotAvatarColor;
+    match color {
+        BotAvatarColor::Slate => format!("{BOT_AVATAR_COLOR_TAG_PREFIX}slate"),
+        BotAvatarColor::Indigo => format!("{BOT_AVATAR_COLOR_TAG_PREFIX}indigo"),
+        BotAvatarColor::Sky => format!("{BOT_AVATAR_COLOR_TAG_PREFIX}sky"),
+        BotAvatarColor::Teal => format!("{BOT_AVATAR_COLOR_TAG_PREFIX}teal"),
+        BotAvatarColor::Emerald => format!("{BOT_AVATAR_COLOR_TAG_PREFIX}emerald"),
+        BotAvatarColor::Amber => format!("{BOT_AVATAR_COLOR_TAG_PREFIX}amber"),
+        BotAvatarColor::Coral => format!("{BOT_AVATAR_COLOR_TAG_PREFIX}coral"),
+        BotAvatarColor::Rose => format!("{BOT_AVATAR_COLOR_TAG_PREFIX}rose"),
+        BotAvatarColor::Plum => format!("{BOT_AVATAR_COLOR_TAG_PREFIX}plum"),
+        BotAvatarColor::Obsidian => format!("{BOT_AVATAR_COLOR_TAG_PREFIX}obsidian"),
+        BotAvatarColor::Monochrome => format!("{BOT_AVATAR_COLOR_TAG_PREFIX}monochrome"),
+        BotAvatarColor::Custom { r, g, b } => {
+            format!("{BOT_AVATAR_COLOR_TAG_PREFIX}#{r:02X}{g:02X}{b:02X}")
+        }
+    }
+}
+
+/// Decodes a tag produced by [`encode_bot_avatar_color_tag`].
+pub fn parse_bot_avatar_color_tag(tag: &str) -> Option<vibex_core::BotAvatarColor> {
+    use vibex_core::BotAvatarColor;
+    let body = tag.strip_prefix(BOT_AVATAR_COLOR_TAG_PREFIX)?;
+    match body {
+        "slate" => Some(BotAvatarColor::Slate),
+        "indigo" => Some(BotAvatarColor::Indigo),
+        "sky" => Some(BotAvatarColor::Sky),
+        "teal" => Some(BotAvatarColor::Teal),
+        "emerald" => Some(BotAvatarColor::Emerald),
+        "amber" => Some(BotAvatarColor::Amber),
+        "coral" => Some(BotAvatarColor::Coral),
+        "rose" => Some(BotAvatarColor::Rose),
+        "plum" => Some(BotAvatarColor::Plum),
+        "obsidian" => Some(BotAvatarColor::Obsidian),
+        "monochrome" => Some(BotAvatarColor::Monochrome),
+        hex => {
+            let (r, g, b) = BotAvatarColor::parse_rgb_code(hex)?;
+            Some(BotAvatarColor::Custom { r, g, b })
         }
     }
 }
@@ -399,7 +460,7 @@ pub fn classify_vibex_uri(
             label,
             raw: trimmed.to_string(),
             target: trimmed.to_string(),
-            agent_identity: None,
+            agent_identity: matched.and_then(|e| e.agent_identity.clone()),
         });
     }
     if let Some(agent_id) = trimmed.strip_prefix("vibex://agent/")

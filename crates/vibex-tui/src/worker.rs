@@ -82,6 +82,7 @@ pub enum AppMessage {
         result: BackendResult<()>,
     },
     Sessions(BackendResult<Vec<AgentSession>>),
+    Bots(BackendResult<Vec<vibex_core::BotRecord>>),
     /// One page of the session ownership tree: the children of one session, or
     /// the ownership roots themselves.
     ///
@@ -1280,6 +1281,10 @@ impl Dispatch {
             Effect::ListSessions { include_archived } => {
                 let result = self.facade.agent().list_sessions(include_archived).await;
                 self.send(AppMessage::Sessions(result));
+            }
+            Effect::ListBots => {
+                let result = self.facade.bot().list_bots(false).await;
+                self.send(AppMessage::Bots(result));
             }
             Effect::LoadSessionTree {
                 parent_session_id,

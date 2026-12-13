@@ -369,7 +369,7 @@ fn render_inline_token(
         return;
     }
     let glyph = crate::inline_tokens::token_glyph(token.kind, panel.tier);
-    let token_style = crate::inline_tokens::token_style(token.kind, theme, theme.base());
+    let token_style = crate::inline_tokens::token_style_for(token, theme, theme.base());
     let detail =
         (!token.target.is_empty() && token.target != token.label).then_some(token.target.as_str());
     let max_width = usize::from(content_area.width);

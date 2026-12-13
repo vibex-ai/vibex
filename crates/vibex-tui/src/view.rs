@@ -5050,7 +5050,8 @@ fn render_composer(
     } else {
         let draft_text = app.composer.text();
         let known = app.known_inline_entities();
-        let mut token_ranges: Vec<(usize, usize, vibex_ui::inline_token::InlineTokenKind)> = app
+        let composer_base = theme.base().bg(theme.roles.surface_raised);
+        let mut token_ranges: Vec<(usize, usize, Style)> = app
             .composer
             .chip_ranges()
             .into_iter()
@@ -5059,7 +5060,11 @@ fn render_composer(
                     .get(start..end)
                     .map(crate::inline_tokens::classify_composer_chip)
                     .unwrap_or(vibex_ui::inline_token::InlineTokenKind::Paste);
-                (start, end, kind)
+                (
+                    start,
+                    end,
+                    crate::inline_tokens::token_style(kind, theme, composer_base),
+                )
             })
             .collect();
         for (start, end, token) in crate::inline_tokens::scan_composer_tokens(draft_text, &known) {
@@ -5067,7 +5072,11 @@ fn render_composer(
                 .iter()
                 .any(|(cs, ce, _)| start < *ce && end > *cs);
             if !overlaps {
-                token_ranges.push((start, end, token.kind));
+                token_ranges.push((
+                    start,
+                    end,
+                    crate::inline_tokens::token_style_for(&token, theme, composer_base),
+                ));
             }
         }
         let selection = app.composer.selection();
@@ -8257,7 +8266,7 @@ fn composer_line_spans(
     style: Style,
     theme: &TuiTheme,
     source_start: usize,
-    tokens: &[(usize, usize, vibex_ui::inline_token::InlineTokenKind)],
+    tokens: &[(usize, usize, Style)],
     selection: Option<(usize, usize)>,
 ) -> Vec<Span<'static>> {
     let selection_style = selection_style(theme);
@@ -8265,11 +8274,11 @@ fn composer_line_spans(
         let absolute = source_start + offset;
         if selection.is_some_and(|(start, end)| absolute >= start && absolute < end) {
             selection_style
-        } else if let Some((_, _, kind)) = tokens
+        } else if let Some((_, _, token_style)) = tokens
             .iter()
             .find(|(start, end, _)| absolute >= *start && absolute < *end)
         {
-            crate::inline_tokens::token_style(*kind, theme, style)
+            *token_style
         } else {
             style
         }
@@ -10659,8 +10668,7 @@ fn render_overlay(
                         theme.base()
                     };
                     let glyph = crate::inline_tokens::token_glyph(token.kind, tier);
-                    let token_style =
-                        crate::inline_tokens::token_style(token.kind, theme, row_base);
+                    let token_style = crate::inline_tokens::token_style_for(token, theme, row_base);
                     let kind_label = crate::inline_tokens::token_kind_label(token.kind);
                     let mut spans = vec![
                         Span::styled(

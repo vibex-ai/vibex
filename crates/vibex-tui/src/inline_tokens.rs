@@ -8,9 +8,12 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
+use vibex_core::BotAvatarColor;
+use vibex_ui::GpuiThemeMode;
+use vibex_ui::bot_avatar::{AvatarRenderPalette, AvatarRgba};
 use vibex_ui::inline_token::{
     InlineScanOptions, InlineToken, InlineTokenKind, KnownInlineEntity, classify_markdown_link,
-    scan_inline_tokens,
+    parse_bot_avatar_color_tag, scan_inline_tokens,
 };
 
 use crate::glyphs::GlyphTier;
@@ -107,11 +110,175 @@ fn is_chromatic_tui_color(color: Color) -> bool {
     }
 }
 
-/// Styled foreground + bold emphasis for an inline token, inheriting any
-/// background color from `base`.
+fn linearize_srgb(channel: f32) -> f32 {
+    if channel <= 0.03928 {
+        channel / 12.92
+    } else {
+        ((channel + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn rgb_relative_luminance(r: f32, g: f32, b: f32) -> f32 {
+    0.2126 * linearize_srgb(r) + 0.7152 * linearize_srgb(g) + 0.0722 * linearize_srgb(b)
+}
+
+fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    let delta = max - min;
+    if delta < 1e-6 {
+        return (0.0, 0.0, l);
+    }
+    let s = delta / (1.0 - (2.0 * l - 1.0).abs()).max(1e-6);
+    let mut h = if (max - r).abs() < 1e-6 {
+        ((g - b) / delta) % 6.0
+    } else if (max - g).abs() < 1e-6 {
+        (b - r) / delta + 2.0
+    } else {
+        (r - g) / delta + 4.0
+    } / 6.0;
+    if h < 0.0 {
+        h += 1.0;
+    }
+    (h, s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
+}
+
+fn hue_to_rgb(p: f32, q: f32, mut t: f32) -> f32 {
+    if t < 0.0 {
+        t += 1.0;
+    }
+    if t > 1.0 {
+        t -= 1.0;
+    }
+    if t < 1.0 / 6.0 {
+        p + (q - p) * 6.0 * t
+    } else if t < 0.5 {
+        q
+    } else if t < 2.0 / 3.0 {
+        p + (q - p) * (2.0 / 3.0 - t) * 6.0
+    } else {
+        p
+    }
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
+    if s < 1e-6 {
+        return (l, l, l);
+    }
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
+    let p = 2.0 * l - q;
+    (
+        hue_to_rgb(p, q, h + 1.0 / 3.0),
+        hue_to_rgb(p, q, h),
+        hue_to_rgb(p, q, h - 1.0 / 3.0),
+    )
+}
+
+fn pack_rgb(r: f32, g: f32, b: f32) -> u32 {
+    let ru = (r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let gu = (g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let bu = (b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (ru << 16) | (gu << 8) | bu
+}
+
+fn adapt_bot_color_for_surface(body: AvatarRgba, dark: bool) -> u32 {
+    let (r, g, b) = (
+        f32::from(body.r) / 255.0,
+        f32::from(body.g) / 255.0,
+        f32::from(body.b) / 255.0,
+    );
+    let lum = rgb_relative_luminance(r, g, b);
+    let (h, s, l) = rgb_to_hsl(r, g, b);
+
+    if dark {
+        const MIN_DARK_LUMINANCE: f32 = 0.22;
+        if lum >= MIN_DARK_LUMINANCE {
+            return pack_rgb(r, g, b);
+        }
+        if s < 0.08 {
+            let (nr, ng, nb) = hsl_to_rgb(h, s, 0.80);
+            return pack_rgb(nr, ng, nb);
+        }
+        let mut lo = l;
+        let mut hi = 0.88_f32;
+        for _ in 0..12 {
+            let mid = (lo + hi) * 0.5;
+            let (mr, mg, mb) = hsl_to_rgb(h, s, mid);
+            if rgb_relative_luminance(mr, mg, mb) >= MIN_DARK_LUMINANCE {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        let (nr, ng, nb) = hsl_to_rgb(h, s, hi);
+        pack_rgb(nr, ng, nb)
+    } else {
+        const MAX_LIGHT_LUMINANCE: f32 = 0.253;
+        if lum <= MAX_LIGHT_LUMINANCE {
+            return pack_rgb(r, g, b);
+        }
+        let mut lo = 0.0_f32;
+        let mut hi = l;
+        for _ in 0..12 {
+            let mid = (lo + hi) * 0.5;
+            let (mr, mg, mb) = hsl_to_rgb(h, s, mid);
+            if rgb_relative_luminance(mr, mg, mb) <= MAX_LIGHT_LUMINANCE {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let (nr, ng, nb) = hsl_to_rgb(h, s, lo);
+        pack_rgb(nr, ng, nb)
+    }
+}
+
+/// Resolves the readable sRGB foreground color matching a Bot avatar's primary
+/// body color for dark or light terminal themes.
+pub fn bot_avatar_inline_rgb(color: BotAvatarColor, dark: bool) -> u32 {
+    let body = AvatarRenderPalette::from_bot_color(color, dark).body_front;
+    adapt_bot_color_for_surface(body, dark)
+}
+
+/// Foreground color for a specific [`InlineToken`], matching Bot references to
+/// their avatar's primary body color (degraded through the terminal's color
+/// capability) and falling back to [`token_color`] for other token kinds.
+pub fn token_color_for(token: &InlineToken, theme: &TuiTheme) -> Color {
+    if token.kind == InlineTokenKind::Bot
+        && let Some(bot_color) = token
+            .agent_identity
+            .as_deref()
+            .and_then(parse_bot_avatar_color_tag)
+    {
+        let dark = matches!(theme.mode, GpuiThemeMode::Dark);
+        let rgb = bot_avatar_inline_rgb(bot_color, dark);
+        return theme.capability.mode.color(rgb).unwrap_or(Color::Reset);
+    }
+    token_color(token.kind, theme)
+}
+
+/// Styled foreground + bold emphasis for an inline token category, inheriting
+/// any background color from `base`.
 pub fn token_style(kind: InlineTokenKind, theme: &TuiTheme, base: Style) -> Style {
     let mut style = Style::default()
         .fg(token_color(kind, theme))
+        .add_modifier(Modifier::BOLD);
+    if let Some(bg) = base.bg {
+        style = style.bg(bg);
+    }
+    style
+}
+
+/// Styled foreground + bold emphasis for a concrete [`InlineToken`], using the
+/// Bot avatar's primary color when available.
+pub fn token_style_for(token: &InlineToken, theme: &TuiTheme, base: Style) -> Style {
+    let mut style = Style::default()
+        .fg(token_color_for(token, theme))
         .add_modifier(Modifier::BOLD);
     if let Some(bg) = base.bg {
         style = style.bg(bg);
@@ -124,7 +291,7 @@ pub fn token_style(kind: InlineTokenKind, theme: &TuiTheme, base: Style) -> Styl
 pub fn token_spans(token: &InlineToken, theme: &TuiTheme, base: Style) -> Vec<Span<'static>> {
     let tier = GlyphTier::of(theme);
     let glyph = token_glyph(token.kind, tier);
-    let style = token_style(token.kind, theme, base);
+    let style = token_style_for(token, theme, base);
     vec![Span::styled(format!("{glyph} {}", token.label), style)]
 }
 
@@ -598,5 +765,127 @@ mod tests {
                 .iter()
                 .any(|t| t.kind == InlineTokenKind::File && t.target == "apps/desktop/src/app.rs")
         );
+    }
+
+    #[test]
+    fn bot_tokens_match_avatar_body_color_and_stay_legible() {
+        let dark = TuiTheme::resolve(
+            None,
+            GpuiThemeMode::Dark,
+            ColorCapability {
+                mode: ColorMode::TrueColor,
+                glyphs: GlyphMode::Unicode,
+            },
+        );
+        let light = TuiTheme::resolve(
+            None,
+            GpuiThemeMode::Light,
+            ColorCapability {
+                mode: ColorMode::TrueColor,
+                glyphs: GlyphMode::Unicode,
+            },
+        );
+        for color in BotAvatarColor::ALL {
+            let dark_rgb = bot_avatar_inline_rgb(color, true);
+            let light_rgb = bot_avatar_inline_rgb(color, false);
+            let lum = |rgb: u32| {
+                rgb_relative_luminance(
+                    ((rgb >> 16) & 0xff) as f32 / 255.0,
+                    ((rgb >> 8) & 0xff) as f32 / 255.0,
+                    (rgb & 0xff) as f32 / 255.0,
+                )
+            };
+            assert!(
+                lum(dark_rgb) >= 0.215,
+                "dark color for {color:?} should stay legible: #{dark_rgb:06x}"
+            );
+            assert!(
+                lum(light_rgb) <= 0.26,
+                "light color for {color:?} should stay legible: #{light_rgb:06x}"
+            );
+        }
+
+        let known = vec![
+            KnownInlineEntity::bot_with_color("小猫", "bot-cat", BotAvatarColor::Monochrome),
+            KnownInlineEntity::bot_with_color("大白", "bot-amber", BotAvatarColor::Amber),
+        ];
+        let rendered_dark = render_user_message("找 小猫 和 大白 看看", &known, &dark, 80);
+        let cat_dark = dark
+            .capability
+            .mode
+            .color(bot_avatar_inline_rgb(BotAvatarColor::Monochrome, true))
+            .unwrap();
+        let amber_dark = dark
+            .capability
+            .mode
+            .color(bot_avatar_inline_rgb(BotAvatarColor::Amber, true))
+            .unwrap();
+        assert_ne!(cat_dark, amber_dark);
+        let spans_dark: Vec<_> = rendered_dark
+            .lines
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .collect();
+        assert!(
+            spans_dark
+                .iter()
+                .any(|s| s.content.contains("小猫") && s.style.fg == Some(cat_dark))
+        );
+        assert!(
+            spans_dark
+                .iter()
+                .any(|s| s.content.contains("大白") && s.style.fg == Some(amber_dark))
+        );
+
+        let rendered_light = render_user_message("找 小猫 和 大白 看看", &known, &light, 80);
+        let cat_light = light
+            .capability
+            .mode
+            .color(bot_avatar_inline_rgb(BotAvatarColor::Monochrome, false))
+            .unwrap();
+        assert_ne!(cat_light, cat_dark);
+        assert!(
+            rendered_light
+                .lines
+                .iter()
+                .flat_map(|l| l.spans.iter())
+                .any(|s| s.content.contains("小猫") && s.style.fg == Some(cat_light))
+        );
+    }
+
+    #[test]
+    fn bot_avatar_color_degrades_across_terminal_color_modes() {
+        let known = vec![KnownInlineEntity::bot_with_color(
+            "大白",
+            "bot-amber",
+            BotAvatarColor::Amber,
+        )];
+        let token = scan_composer_tokens("@大白", &known)[0].2.clone();
+        for (mode, check) in [
+            (ColorMode::TrueColor, "rgb"),
+            (ColorMode::Ansi256, "indexed"),
+            (ColorMode::Ansi16, "ansi16"),
+            (ColorMode::None, "reset"),
+        ] {
+            let theme = TuiTheme::resolve(
+                None,
+                GpuiThemeMode::Dark,
+                ColorCapability {
+                    mode,
+                    glyphs: GlyphMode::Unicode,
+                },
+            );
+            let fg = token_color_for(&token, &theme);
+            match check {
+                "rgb" => assert!(matches!(fg, Color::Rgb(_, _, _))),
+                "indexed" => assert!(matches!(fg, Color::Indexed(_))),
+                "ansi16" => assert!(!matches!(
+                    fg,
+                    Color::Rgb(_, _, _) | Color::Indexed(_) | Color::Reset
+                )),
+                "reset" => assert_eq!(fg, Color::Reset),
+                _ => unreachable!(),
+            }
+        }
     }
 }

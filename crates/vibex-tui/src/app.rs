@@ -1118,6 +1118,7 @@ pub struct App {
     pub navigation: CompactNavigation,
 
     pub agent: AgentWorkflowController,
+    pub bots: Vec<vibex_core::BotRecord>,
     pub team: vibex_ui::TeamWorkflowController,
     pub team_detail: Option<vibex_core::AgentDelegationId>,
     pub team_confirm_cancel: Option<vibex_core::TeamTaskControlRequest>,
@@ -2106,6 +2107,7 @@ impl App {
             shell: ShellKind::Wide,
             navigation,
             agent,
+            bots: Vec::new(),
             team,
             team_detail: None,
             team_confirm_cancel: None,
@@ -2557,6 +2559,16 @@ impl App {
                         Some(agent_id.to_string()),
                     ));
                 }
+            }
+        }
+        for bot in &self.bots {
+            let name = bot.name.trim();
+            if !name.is_empty() {
+                out.push(KnownInlineEntity::bot_with_color(
+                    name,
+                    bot.id.as_str(),
+                    bot.avatar.tile_color,
+                ));
             }
         }
         if let Some(sessions) = self.agent.state.sessions.value.as_ref() {
@@ -3179,6 +3191,7 @@ impl App {
         // its own.
         effects.push(Effect::ListWorkspaces);
         effects.push(Effect::LoadSidebarOrganization);
+        effects.push(Effect::ListBots);
         // A session that just appeared may own children, and one that just
         // changed may have changed a worker's state: the tree is re-read with
         // the list it hangs under.
@@ -9783,6 +9796,7 @@ pub enum Effect {
     ListSessions {
         include_archived: bool,
     },
+    ListBots,
     /// Read one page of the session ownership tree.
     ///
     /// `parent_session_id` is `None` for the ownership roots and `Some` for one
@@ -10247,6 +10261,7 @@ impl Effect {
             Effect::ControlTeam { .. } => "team_control",
             Effect::AcknowledgeTeam { .. } => "team_acknowledge",
             Effect::ListSessions { .. } => "sessions",
+            Effect::ListBots => "bots",
             Effect::LoadSessionTree { .. } => "session_tree",
             Effect::LoadSidebarOrganization => "sidebar_organization",
             Effect::ProbeAutoContinue { .. } => "auto_continue_probe",

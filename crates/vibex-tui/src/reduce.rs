@@ -8801,6 +8801,7 @@ impl App {
             // spell the directory instead.
             Effect::ListWorkspaces,
             Effect::LoadSidebarOrganization,
+            Effect::ListBots,
         ]);
         effects
     }
