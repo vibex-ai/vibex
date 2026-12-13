@@ -111333,8 +111333,9 @@ struct FoundationSettings {
     /// when the page opens.
     helper_ai_catalog: HelperAiCatalog,
     helper_ai_catalog_task: Option<Task<()>>,
-    /// The last Test button result. A settings change clears it, because it
-    /// no longer describes the configuration on screen.
+    /// The last Test button result. A settings change clears it, and cancels
+    /// a Test still running, because neither describes the configuration on
+    /// screen any more.
     helper_ai_test: HelperAiTestState,
     helper_ai_test_task: Option<Task<()>>,
 }
@@ -111344,6 +111345,9 @@ struct FoundationSettings {
 #[derive(Debug, Clone, Default)]
 struct HelperAiCatalog {
     loaded: bool,
+    /// Whether the saved Providers were read; `providers` is only
+    /// authoritative when they were.
+    providers_loaded: bool,
     gateway_running: bool,
     gateway_models: Vec<HelperAiGatewayModel>,
     providers: Vec<HelperAiProviderChoice>,
@@ -112216,9 +112220,11 @@ impl FoundationSettings {
         let _ = self
             .workbench
             .update(cx, |this, cx| this.set_helper_ai(next, cx));
-        if self.helper_ai_test_task.is_none() {
-            self.helper_ai_test = HelperAiTestState::Idle;
-        }
+        // A Test still in flight was started for the previous settings:
+        // dropping its task cancels it, so its result can never land on top of
+        // the configuration now on screen.
+        self.helper_ai_test_task = None;
+        self.helper_ai_test = HelperAiTestState::Idle;
         cx.notify();
     }
 
@@ -125504,6 +125510,16 @@ impl FoundationSettings {
                     stacked,
                     cx,
                 ));
+                if helper_ai_saved_provider_missing(&helper, catalog) {
+                    source_rows.push(helper_ai_note(
+                        locale::text(
+                            "The Provider chosen for the Helper AI was deleted or disabled. Choose a Provider again, or enable it in the Config Center.",
+                            "为辅助 AI 选择的供应商已被删除或停用。请重新选择供应商，或在配置中心启用它。",
+                            "為輔助 AI 選擇的供應商已被刪除或停用。請重新選擇供應商，或在設定中心啟用它。",
+                        ),
+                        cx.theme().warning,
+                    ));
+                }
                 if catalog.loaded && catalog.providers.is_empty() {
                     source_rows.push(helper_ai_note(
                         locale::text(
@@ -128797,6 +128813,7 @@ fn helper_ai_catalog(
             (false, Vec::new())
         }
     };
+    let providers_loaded = providers.is_ok();
     let providers = match providers {
         Ok(profiles) => profiles
             .into_iter()
@@ -128828,11 +128845,23 @@ fn helper_ai_catalog(
     };
     HelperAiCatalog {
         loaded: true,
+        providers_loaded,
         gateway_running,
         gateway_models,
         providers,
         error: (!errors.is_empty()).then(|| errors.join("\n")),
     }
+}
+
+/// Whether the Provider the Helper AI is set to call is gone from the saved,
+/// enabled Providers — deleted or disabled since it was chosen.
+fn helper_ai_saved_provider_missing(state: &HelperAiUiState, catalog: &HelperAiCatalog) -> bool {
+    state.source == HelperAiSource::Provider
+        && catalog.providers_loaded
+        && state
+            .provider_profile_id
+            .as_ref()
+            .is_some_and(|id| !catalog.providers.iter().any(|provider| &provider.id == id))
 }
 
 /// The Test button's request, or `None` when the source is off or incomplete.
@@ -159198,6 +159227,122 @@ mod tests {
                 model: "deepseek-chat".to_string()
             }
         );
+    }
+
+    #[test]
+    fn a_saved_provider_that_is_gone_is_reported_missing() {
+        let profile = vibex_core::ModelProviderProfile {
+            display_name: "DeepSeek".to_string(),
+            status: vibex_core::ModelProviderProfileStatus::Enabled,
+            ..vibex_core::ModelProviderProfile::default()
+        };
+        let disabled = vibex_core::ModelProviderProfile {
+            display_name: "Off".to_string(),
+            ..vibex_core::ModelProviderProfile::default()
+        };
+        let catalog = helper_ai_catalog(
+            Ok(vibex_core::GatewaySnapshot::default()),
+            Ok(vec![profile.clone(), disabled.clone()]),
+        );
+        let mut state = HelperAiUiState {
+            source: HelperAiSource::Provider,
+            provider_profile_id: Some(profile.id.as_str().to_string()),
+            ..HelperAiUiState::default()
+        };
+        assert!(!helper_ai_saved_provider_missing(&state, &catalog));
+
+        // Disabled since it was chosen, or deleted outright.
+        state.provider_profile_id = Some(disabled.id.as_str().to_string());
+        assert!(helper_ai_saved_provider_missing(&state, &catalog));
+        state.provider_profile_id = Some(
+            vibex_core::ModelProviderProfileId::new()
+                .as_str()
+                .to_string(),
+        );
+        assert!(helper_ai_saved_provider_missing(&state, &catalog));
+
+        // Nothing chosen yet, another source, or a list that never loaded: no warning.
+        let mut unchosen = state.clone();
+        unchosen.provider_profile_id = None;
+        assert!(!helper_ai_saved_provider_missing(&unchosen, &catalog));
+        let mut gateway = state.clone();
+        gateway.source = HelperAiSource::Gateway;
+        assert!(!helper_ai_saved_provider_missing(&gateway, &catalog));
+        let failed = helper_ai_catalog(
+            Ok(vibex_core::GatewaySnapshot::default()),
+            Err(vibex_backend::BackendError::failed(
+                "unavailable",
+                "no runtime",
+            )),
+        );
+        assert!(!helper_ai_saved_provider_missing(&state, &failed));
+        assert!(!helper_ai_saved_provider_missing(
+            &state,
+            &HelperAiCatalog::default()
+        ));
+    }
+
+    /// A Test started for one configuration must not report on the next: a
+    /// settings change cancels it, so its late result never lands.
+    #[gpui::test]
+    fn changing_helper_ai_settings_cancels_a_running_test(cx: &mut TestAppContext) {
+        struct HelperProbe {
+            _workbench: Entity<VibexWorkbench>,
+            settings: Entity<FoundationSettings>,
+        }
+        impl Render for HelperProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let (probe, cx) = cx.add_window_view(|window, cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            let workbench =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            let settings = workbench.read(cx).settings_view.clone();
+            HelperProbe {
+                _workbench: workbench,
+                settings,
+            }
+        });
+        cx.run_until_parked();
+        let settings = probe.read_with(cx, |probe, _| probe.settings.clone());
+
+        // A Test in flight for the current settings, finishing on `release`.
+        let (release, released) = futures_channel::oneshot::channel::<()>();
+        settings.update(cx, |this, cx| {
+            this.helper_ai_test = HelperAiTestState::Running;
+            this.helper_ai_test_task = Some(cx.spawn(async move |entity, cx| {
+                let _ = released.await;
+                let _ = entity.update(cx, |this, cx| {
+                    this.helper_ai_test_task = None;
+                    this.helper_ai_test = HelperAiTestState::Passed("stale".to_string());
+                    cx.notify();
+                });
+            }));
+        });
+        cx.run_until_parked();
+
+        settings.update(cx, |this, cx| {
+            this.update_helper_ai(|state| state.source = HelperAiSource::Gateway, cx)
+        });
+        settings.read_with(cx, |this, _| {
+            assert!(
+                this.helper_ai_test_task.is_none(),
+                "the old Test is cancelled"
+            );
+            assert_eq!(this.helper_ai_test, HelperAiTestState::Idle);
+        });
+
+        // The old request answering now changes nothing.
+        let _ = release.send(());
+        cx.run_until_parked();
+        settings.read_with(cx, |this, _| {
+            assert_eq!(this.helper_ai_test, HelperAiTestState::Idle);
+        });
     }
 
     #[test]

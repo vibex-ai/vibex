@@ -23,9 +23,11 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use vibex_config_switch::{ProviderConfigService, secrets};
 use vibex_core::{
-    HELPER_EMPTY_REPLY, HELPER_GATEWAY_AGENT, HELPER_GATEWAY_UNAVAILABLE, HELPER_NOT_CONFIGURED,
-    HELPER_TIMEOUT, HELPER_UPSTREAM, ModelProviderEndpointKind, ModelProviderProfile,
-    ModelProviderProfileId, ModelProviderProfileStatus, VibexError, VibexResult,
+    AgentCredentialKind, AgentCredentialStatus, HELPER_EMPTY_REPLY, HELPER_GATEWAY_AGENT,
+    HELPER_GATEWAY_UNAVAILABLE, HELPER_NOT_CONFIGURED, HELPER_TIMEOUT, HELPER_UPSTREAM,
+    ModelProviderCredentialReference, ModelProviderEndpointKind, ModelProviderProfile,
+    ModelProviderProfileId, ModelProviderProfileStatus, ModelProviderProxyPolicy, VibexError,
+    VibexResult,
 };
 use vibex_model_gateway::{
     CanonicalMessage, CanonicalRequest, CanonicalResponse, ContentPart, ModelGatewayService, Role,
@@ -120,11 +122,8 @@ pub async fn complete_via_provider(
             format!("the Provider's address is unusable: {}", error.message()),
         )
     })?;
-    let credential = profile
-        .credentials
-        .iter()
-        .find(|credential| credential.status == vibex_core::AgentCredentialStatus::Ready)
-        .or_else(|| profile.credentials.first());
+    let credential = provider_credential(profile, request.target.model(), &model)?;
+    let proxy = explicit_proxy(profile, credential)?;
     let secret = match credential.and_then(|credential| credential.credential.secret_reference()) {
         Some(reference) => Some(
             secrets::resolve_provider_secret_reference(
@@ -156,15 +155,6 @@ pub async fn complete_via_provider(
     if let Some(connect) = profile.metadata.connect_timeout_ms {
         builder = builder.connect_timeout(Duration::from_millis(connect));
     }
-    let proxy = credential
-        .and_then(|credential| credential.proxy_url.as_deref())
-        .map(str::trim)
-        .filter(|proxy| !proxy.is_empty())
-        .map(str::to_string)
-        .or_else(|| match &profile.proxy_policy {
-            vibex_core::ModelProviderProxyPolicy::Endpoint(proxy) => Some(proxy.clone()),
-            _ => None,
-        });
     if matches!(
         profile.proxy_policy,
         vibex_core::ModelProviderProxyPolicy::Disabled
@@ -172,7 +162,7 @@ pub async fn complete_via_provider(
     {
         builder = builder.no_proxy();
     }
-    if let Some(proxy) = proxy.and_then(|proxy| reqwest::Proxy::all(proxy).ok()) {
+    if let Some(proxy) = proxy {
         builder = builder.proxy(proxy);
     }
     let client = builder.build().map_err(|error| transport_error(&error))?;
@@ -297,6 +287,86 @@ pub(crate) fn provider_endpoint(
                 "the Provider has no API endpoint a helper call can use",
             )
         })
+}
+
+/// The Key a direct helper call to `profile` uses for `requested_model`.
+///
+/// Mirrors the gateway's Key pool: a Key with a model scope serves only the
+/// ids it lists, matched against the requested name or its resolved upstream
+/// alias. Among the Keys that may serve the model a `Ready` one is preferred,
+/// then a `Referenced` one, then a keyless local runtime entry. A Provider
+/// with no Keys at all is keyless (`Ok(None)`); a Provider whose Keys exist
+/// but none may serve the model, or none is usable, is not configured — the
+/// call never falls back to an unrelated or unready Key.
+pub(crate) fn provider_credential<'a>(
+    profile: &'a ModelProviderProfile,
+    requested_model: &str,
+    upstream_model: &str,
+) -> VibexResult<Option<&'a ModelProviderCredentialReference>> {
+    if profile.credentials.is_empty() {
+        return Ok(None);
+    }
+    let requested_model = requested_model.trim();
+    let mut compatible = profile
+        .credentials
+        .iter()
+        .filter(|credential| {
+            credential.models.is_empty()
+                || credential
+                    .models
+                    .iter()
+                    .any(|model| model == requested_model || model == upstream_model)
+        })
+        .peekable();
+    if compatible.peek().is_none() {
+        return Err(VibexError::validation(
+            HELPER_NOT_CONFIGURED,
+            format!("no Key on the Provider may serve the model `{requested_model}`"),
+        ));
+    }
+    let rank = |credential: &ModelProviderCredentialReference| match credential.status {
+        AgentCredentialStatus::Ready => Some(0),
+        AgentCredentialStatus::Referenced => Some(1),
+        _ if credential.credential.kind() == AgentCredentialKind::Local => Some(2),
+        _ => None,
+    };
+    compatible
+        .filter_map(|credential| rank(credential).map(|rank| (rank, credential)))
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, credential)| Some(credential))
+        .ok_or_else(|| {
+            VibexError::validation(
+                HELPER_NOT_CONFIGURED,
+                format!("no Key on the Provider that may serve `{requested_model}` is ready"),
+            )
+        })
+}
+
+/// The proxy a direct helper call must go through, if one is configured.
+///
+/// A per-Key proxy wins over the Provider's `Endpoint` policy. A proxy the
+/// user configured explicitly is never skipped: an address `reqwest` cannot
+/// use fails the call instead of sending the draft over the open network. The
+/// error never repeats the address, which may carry proxy credentials.
+pub(crate) fn explicit_proxy(
+    profile: &ModelProviderProfile,
+    credential: Option<&ModelProviderCredentialReference>,
+) -> VibexResult<Option<reqwest::Proxy>> {
+    let per_key = credential
+        .and_then(|credential| credential.proxy_url.as_deref())
+        .map(str::trim)
+        .filter(|proxy| !proxy.is_empty());
+    let proxy = match (per_key, &profile.proxy_policy) {
+        (Some(proxy), _) => proxy,
+        (None, ModelProviderProxyPolicy::Endpoint(proxy)) => proxy.trim(),
+        (None, _) => return Ok(None),
+    };
+    reqwest::Proxy::all(proxy).map(Some).map_err(|_| {
+        VibexError::validation(
+            HELPER_NOT_CONFIGURED,
+            "the proxy configured for the Provider is not a usable address; fix it before using the Provider for the Helper AI",
+        )
+    })
 }
 
 /// The upstream model id for a configured name, resolving a local alias.

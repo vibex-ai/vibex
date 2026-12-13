@@ -5,8 +5,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 use vibex_core::{
-    ModelProviderEndpoint, ModelProviderEndpointKind, ModelProviderProfile, ModelProviderProfileId,
-    ModelProviderProfileStatus,
+    AgentCredential, ModelProviderEndpoint, ModelProviderEndpointKind, ModelProviderProfile,
+    ModelProviderProfileId, ModelProviderProfileStatus, ProjectionSecretReference,
+    ProviderModelAlias, ProviderSecretBackend, ProviderSecretSetupState, RequestId,
 };
 
 use super::*;
@@ -459,5 +460,138 @@ async fn a_direct_call_to_a_keyless_provider_uses_its_protocol() {
     let body: Value = serde_json::from_str(&seen.body).unwrap();
     assert_eq!(body["model"], "deepseek-chat");
     assert_eq!(body["max_tokens"], 256);
+    task.abort();
+}
+
+fn api_key(
+    name: &str,
+    status: AgentCredentialStatus,
+    models: &[&str],
+) -> ModelProviderCredentialReference {
+    ModelProviderCredentialReference {
+        display_name: name.to_string(),
+        status,
+        credential: AgentCredential::ApiKey {
+            secret: ProjectionSecretReference {
+                id: RequestId::new(),
+                backend: ProviderSecretBackend::Placeholder,
+                setup_state: ProviderSecretSetupState::Missing,
+                lookup_key: format!("secret-{name}"),
+                redacted_hint: String::new(),
+                revision: 1,
+                legacy_secret_reference_id: None,
+            },
+            target_hint: None,
+        },
+        models: models.iter().map(|model| model.to_string()).collect(),
+        ..ModelProviderCredentialReference::default()
+    }
+}
+
+fn chosen<'a>(profile: &'a ModelProviderProfile, requested: &str) -> VibexResult<Option<&'a str>> {
+    let upstream = upstream_model(profile, requested);
+    provider_credential(profile, requested, &upstream)
+        .map(|credential| credential.map(|credential| credential.display_name.as_str()))
+}
+
+#[test]
+fn a_provider_without_keys_is_keyless() {
+    assert_eq!(chosen(&profile(Vec::new()), "m").unwrap(), None);
+}
+
+#[test]
+fn a_model_scoped_key_serves_only_its_models() {
+    let mut provider = profile(Vec::new());
+    provider.metadata.model_aliases = vec![ProviderModelAlias {
+        alias: "fast".to_string(),
+        upstream: "deepseek-chat".to_string(),
+    }];
+    provider.credentials = vec![
+        api_key(
+            "reasoner",
+            AgentCredentialStatus::Ready,
+            &["deepseek-reasoner"],
+        ),
+        api_key("chat", AgentCredentialStatus::Ready, &["deepseek-chat"]),
+    ];
+    // The requested id, or the upstream id an alias resolves to, both match.
+    assert_eq!(chosen(&provider, "deepseek-chat").unwrap(), Some("chat"));
+    assert_eq!(chosen(&provider, "fast").unwrap(), Some("chat"));
+    assert_eq!(
+        chosen(&provider, "deepseek-reasoner").unwrap(),
+        Some("reasoner")
+    );
+
+    // No Key may serve the model: not configured, never an unrelated Key.
+    let error = chosen(&provider, "other-model").unwrap_err();
+    assert_eq!(error.code, HELPER_NOT_CONFIGURED);
+    assert!(error.message.contains("other-model"), "{}", error.message);
+
+    // An unscoped Key serves every model.
+    provider
+        .credentials
+        .push(api_key("any", AgentCredentialStatus::Ready, &[]));
+    assert_eq!(chosen(&provider, "other-model").unwrap(), Some("any"));
+}
+
+#[test]
+fn a_ready_key_is_preferred_and_an_unready_one_is_never_used() {
+    let mut provider = profile(Vec::new());
+    provider.credentials = vec![
+        api_key("missing", AgentCredentialStatus::Missing, &[]),
+        api_key("referenced", AgentCredentialStatus::Referenced, &[]),
+        api_key("ready", AgentCredentialStatus::Ready, &["m"]),
+        api_key("ready-other", AgentCredentialStatus::Ready, &["n"]),
+    ];
+    assert_eq!(chosen(&provider, "m").unwrap(), Some("ready"));
+    // Without a Ready Key for `x`, a Referenced one is still usable.
+    assert_eq!(chosen(&provider, "x").unwrap(), Some("referenced"));
+
+    // Keys exist and serve the model, but none is usable.
+    provider.credentials = vec![
+        api_key("missing", AgentCredentialStatus::Missing, &[]),
+        api_key("expired", AgentCredentialStatus::Expired, &["m"]),
+        api_key("ready-other", AgentCredentialStatus::Ready, &["n"]),
+    ];
+    let error = chosen(&provider, "m").unwrap_err();
+    assert_eq!(error.code, HELPER_NOT_CONFIGURED);
+}
+
+#[test]
+fn an_explicit_proxy_that_cannot_be_used_fails_closed() {
+    let secret_proxy = "http://user:hunter2@exa mple.invalid:8080";
+    let mut provider = profile(Vec::new());
+    assert!(explicit_proxy(&provider, None).unwrap().is_none());
+
+    provider.proxy_policy = ModelProviderProxyPolicy::Endpoint(secret_proxy.to_string());
+    let error = explicit_proxy(&provider, None).unwrap_err();
+    assert_eq!(error.code, HELPER_NOT_CONFIGURED);
+    assert!(!error.message.contains("hunter2"), "{}", error.message);
+
+    // A per-Key proxy wins over the Provider policy, and is checked too.
+    let mut key = api_key("k", AgentCredentialStatus::Ready, &[]);
+    key.proxy_url = Some("http://127.0.0.1:3128".to_string());
+    assert!(explicit_proxy(&provider, Some(&key)).unwrap().is_some());
+    provider.proxy_policy = ModelProviderProxyPolicy::InheritSystem;
+    key.proxy_url = Some(secret_proxy.to_string());
+    let error = explicit_proxy(&provider, Some(&key)).unwrap_err();
+    assert_eq!(error.code, HELPER_NOT_CONFIGURED);
+    assert!(!error.message.contains("hunter2"), "{}", error.message);
+}
+
+#[tokio::test]
+async fn a_direct_call_never_bypasses_a_broken_proxy() {
+    let (base_url, seen, task) = one_shot_server(200, Some(chat_reply("OK"))).await;
+    let mut provider = profile(vec![endpoint(
+        &base_url,
+        Some(WireProtocol::ChatCompletions),
+    )]);
+    provider.proxy_policy = ModelProviderProxyPolicy::Endpoint("http://exa mple:1".to_string());
+    let error = complete_via_provider(&provider, &provider_request())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, HELPER_NOT_CONFIGURED);
+    // Nothing reached the Provider over the open network.
+    assert!(seen.lock().await.head.is_empty());
     task.abort();
 }
