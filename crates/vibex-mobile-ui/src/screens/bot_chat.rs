@@ -6,7 +6,9 @@ use std::rc::Rc;
 use nsh_base::button;
 use nsh_core::{
     AccessibilityRole, TouchEvent, TouchPhase,
-    element::{ClaimRequest, ImageSrc, PointerEvents, PressEvent, ResponderEvent, TouchClaim},
+    element::{
+        ClaimRequest, ImageSrc, PointerEvents, PressEvent, ResponderEvent, Spring, TouchClaim,
+    },
     prelude::*,
 };
 
@@ -21,6 +23,16 @@ use crate::{
 /// Gives breathing room for the centered live animated Bot avatar and its tucked
 /// name pill while timeline messages scroll underneath.
 pub const BOT_HEADER_HEIGHT: f32 = 76.0;
+/// Full-size Bot avatar rendered in the centered empty-session hero.
+const BOT_HERO_AVATAR_SIZE: f32 = 72.0;
+/// Docked Bot avatar diameter once messages appear in the Bot chat.
+const BOT_DOCKED_AVATAR_SIZE: f32 = 52.0;
+/// Scale factor shrinking the 72px hero avatar smoothly into the 52px top header slot.
+const BOT_DOCKED_AVATAR_SCALE: f32 = BOT_DOCKED_AVATAR_SIZE / BOT_HERO_AVATAR_SIZE;
+/// Spring response (ms) for docking the empty-state Bot avatar into the top header.
+const BOT_DOCK_SPRING_RESPONSE_MS: f32 = 380.0;
+/// Gently damped spring ratio for a smooth, crisp settle without jitter.
+const BOT_DOCK_SPRING_DAMPING: f32 = 0.90;
 
 /// Width of one Bot tile inside the horizontal sidebar strip.
 const BOT_TILE_WIDTH: f32 = 74.0;
@@ -171,9 +183,62 @@ pub fn bot_composer_placeholder(banner: &Option<BotChatBannerView>) -> String {
     )
 }
 
+/// Whether the Bot avatar transition between centered empty hero and docked top
+/// header should animate smoothly or snap immediately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BotDockMotion {
+    Snap,
+    Animate,
+}
+
+/// Snapshot of the active Bot chat state used to decide docking transitions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BotDockState {
+    pub bot_id: String,
+    pub session_id: Option<String>,
+    pub empty_hero: bool,
+}
+
+/// Decides whether transitioning from `prev` to `next` should smoothly animate
+/// or snap immediately.
+///
+/// Only animates when staying in the same Bot chat and transitioning from the
+/// centered empty hero into the docked top header (first message sent or
+/// received), while reduced motion is off. Initial mount, Bot/session switches,
+/// and "Start fresh" always snap cleanly without flashing or flying downward.
+pub(crate) fn decide_bot_dock_motion(
+    prev: Option<&BotDockState>,
+    next: &BotDockState,
+    reduce_motion: bool,
+) -> BotDockMotion {
+    if reduce_motion {
+        return BotDockMotion::Snap;
+    }
+    let Some(prev) = prev else {
+        return BotDockMotion::Snap;
+    };
+    if prev.bot_id == next.bot_id && prev.empty_hero && !next.empty_hero {
+        BotDockMotion::Animate
+    } else {
+        BotDockMotion::Snap
+    }
+}
+
+/// Computes the vertical travel (points) from the docked top Bot header slot
+/// down to the centered empty-state hero position inside `transcript_box`.
+pub(crate) fn bot_hero_travel_y(safe_top: f32, transcript_top: f32, transcript_height: f32) -> f32 {
+    // Docked 52px avatar center inside the 76px header (6px top padding + 26px half-avatar).
+    let docked_avatar_center_y = safe_top + 32.0;
+    // Empty-state hero block (72px avatar + 8px gap + ~24px name + 8px gap + ~20px subtitle ≈ 132px)
+    // sits centered in the transcript viewport, placing the 72px avatar center 30px above midpoint.
+    let target_avatar_center_y = transcript_top + transcript_height * 0.5 - 30.0;
+    (target_avatar_center_y - docked_avatar_center_y).max(0.0)
+}
+
 /// Dedicated floating top bar rendered when the active conversation belongs to a Bot:
-/// left circular sessions trigger, dead-center live animated Bot avatar with its
-/// overlapping name pill (tapping opens the Bot Detail page), and right compact actions.
+/// left circular sessions trigger and right compact actions. The Bot avatar + name
+/// identity is rendered by [`bot_chat_identity_overlay`] so it smoothly docks from
+/// the empty-session center into this header without ever duplicating avatars.
 pub fn bot_chat_header(
     host: BotChatBannerHost,
     global_needs_you_count: Signal<usize>,
@@ -181,8 +246,6 @@ pub fn bot_chat_header(
     on_open_menu: Rc<dyn Fn()>,
 ) -> impl IntoElement {
     let banner = host.banner;
-    let render_avatar = host.render_avatar.clone();
-    let on_open_activity = host.on_open_activity.clone();
     let on_open_needs_you = host.on_open_needs_you.clone();
 
     view()
@@ -193,6 +256,7 @@ pub fn bot_chat_header(
         .right_0()
         .z_index(2)
         .pt_safe_area()
+        .pointer_events(PointerEvents::BoxNone)
         .child(
             view()
                 .w_full()
@@ -202,14 +266,16 @@ pub fn bot_chat_header(
                 .items_center()
                 .justify_between()
                 .px(px(theme::SPACING_MD))
+                .pointer_events(PointerEvents::BoxNone)
                 .child(
-                    // Left slot matched in width to the right slot so the Bot avatar stays centered.
+                    // Left slot matched in width to the right slot so top controls stay balanced.
                     view()
                         .w(px(84.0))
                         .flex_shrink_0()
                         .flex_row()
                         .items_center()
                         .justify_start()
+                        .pointer_events(PointerEvents::BoxNone)
                         .child(
                             surface::round_button(
                                 icon!("menu"),
@@ -221,116 +287,11 @@ pub fn bot_chat_header(
                         ),
                 )
                 .child(
-                    // Center focal Bot identity: live animated volumetric avatar + tucked name pill.
+                    // Open center channel reserved for `bot_chat_identity_overlay`.
                     view()
                         .flex_1()
                         .min_w(px(0.0))
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            button()
-                                .test_id("mobile-bot-chat-header-avatar")
-                                .flex_col()
-                                .items_center()
-                                .justify_center()
-                                .active(|style| style.opacity(0.72))
-                                .accessibility_label(move || {
-                                    SharedString::from(banner.with(|b| {
-                                        b.as_ref()
-                                            .map(|v| v.bot_name.clone())
-                                            .unwrap_or_else(|| "Bot".to_owned())
-                                    }))
-                                })
-                                .on_press({
-                                    let on_open_activity = on_open_activity.clone();
-                                    move || {
-                                        if let Some(id) = banner.with_untracked(|b| {
-                                            b.as_ref().map(|v| v.bot_id.clone())
-                                        }) {
-                                            crate::motion::tick();
-                                            on_open_activity(&id);
-                                        }
-                                    }
-                                })
-                                .child(dynamic({
-                                    let render_avatar = render_avatar.clone();
-                                    move || {
-                                        let (bot_id, fallback_svg) = banner.with(|b| {
-                                            b.as_ref()
-                                                .map(|v| (v.bot_id.clone(), v.avatar_svg.clone()))
-                                                .unwrap_or_default()
-                                        });
-                                        render_bot_avatar(
-                                            &render_avatar,
-                                            &bot_id,
-                                            fallback_svg.as_deref(),
-                                            52.0,
-                                            false,
-                                        )
-                                    }
-                                }))
-                                .child(
-                                    view()
-                                        .mt(px(-10.0))
-                                        .h(px(22.0))
-                                        .px(px(10.0))
-                                        .max_w(px(172.0))
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_center()
-                                        .gap(px(5.0))
-                                        .rounded_full()
-                                        .bg(theme::header_pane)
-                                        .shadow(theme::floating_pane_shadow())
-                                        .child(when(
-                                            move || {
-                                                banner.with(|b| {
-                                                    b.as_ref().is_some_and(|v| {
-                                                        v.needs_you_count > 0
-                                                            || v.is_paused
-                                                            || v.active_worker_count > 0
-                                                    })
-                                                })
-                                            },
-                                            move || {
-                                                view()
-                                                    .size(px(6.0))
-                                                    .rounded_full()
-                                                    .flex_shrink_0()
-                                                    .bg(move || {
-                                                        banner.with(|b| match b.as_ref() {
-                                                            Some(v) if v.needs_you_count > 0 => {
-                                                                theme::accent_yellow()
-                                                            }
-                                                            Some(v) if v.is_paused => {
-                                                                theme::text_muted()
-                                                            }
-                                                            Some(v)
-                                                                if v.active_worker_count > 0 =>
-                                                            {
-                                                                theme::accent_green()
-                                                            }
-                                                            _ => theme::text_muted(),
-                                                        })
-                                                    })
-                                            },
-                                        ))
-                                        .child(
-                                            text(move || {
-                                                banner.with(|b| {
-                                                    b.as_ref()
-                                                        .map(|v| v.bot_name.clone())
-                                                        .unwrap_or_default()
-                                                })
-                                            })
-                                            .truncate()
-                                            .min_w(px(0.0))
-                                            .text_size(px(12.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::foreground),
-                                        ),
-                                ),
-                        ),
+                        .pointer_events(PointerEvents::None),
                 )
                 .child(
                     // Right slot: conditional Needs-you button + Bot quick menu trigger.
@@ -341,6 +302,7 @@ pub fn bot_chat_header(
                         .items_center()
                         .justify_end()
                         .gap(px(theme::SPACING_XS))
+                        .pointer_events(PointerEvents::BoxNone)
                         .child(when(
                             move || {
                                 global_needs_you_count.get() > 0
@@ -371,6 +333,305 @@ pub fn bot_chat_header(
                             .shadow(theme::floating_pane_shadow()),
                         ),
                 ),
+        )
+}
+
+/// Unified Bot avatar + name overlay that centers as a tappable hero on empty
+/// Bot sessions and smoothly springs upward into the persistent top floating
+/// header pill as soon as messages appear.
+pub(crate) fn bot_chat_identity_overlay(
+    host: BotChatBannerHost,
+    active_session: Signal<Option<String>>,
+    empty_hero: Memo<bool>,
+    transcript_bounds: Signal<Option<(f32, f32)>>,
+) -> impl IntoElement {
+    let banner = host.banner;
+    let render_avatar = host.render_avatar.clone();
+    let on_open_activity = host.on_open_activity.clone();
+
+    let avatar_identity = computed(move || {
+        banner.with(|b| {
+            b.as_ref()
+                .map(|v| (v.bot_id.clone(), v.avatar_svg.clone()))
+                .unwrap_or_default()
+        })
+    });
+
+    let initial_travel = untracked(|| {
+        let safe_top = safe_area().top.0;
+        let (top, height) = transcript_bounds
+            .get_untracked()
+            .unwrap_or_else(|| (0.0, (window().height.0 - 120.0).max(240.0)));
+        bot_hero_travel_y(safe_top, top, height)
+    });
+    let travel = animated_value(initial_travel);
+    effect(move || {
+        let safe_top = safe_area().top.0;
+        let (top, height) = transcript_bounds
+            .get()
+            .unwrap_or_else(|| (0.0, (window().height.0 - 120.0).max(240.0)));
+        travel.set(bot_hero_travel_y(safe_top, top, height));
+    });
+
+    let initial_empty = empty_hero.get_untracked();
+    let dock = animated_value(if initial_empty { 0.0 } else { 1.0 });
+    let show_empty_copy = signal(initial_empty);
+    let show_docked_pill = signal(!initial_empty);
+    let run = stored(0u64);
+    let prev_state = stored(None::<BotDockState>);
+
+    effect(move || {
+        let is_empty = empty_hero.get();
+        let bot_id = banner.with(|b| b.as_ref().map(|v| v.bot_id.clone()).unwrap_or_default());
+        let session_id = active_session.get();
+        let next = BotDockState {
+            bot_id,
+            session_id,
+            empty_hero: is_empty,
+        };
+        let motion = prev_state.with(|prev| {
+            decide_bot_dock_motion(prev.as_ref(), &next, crate::motion::reduce_motion())
+        });
+        prev_state.replace(Some(next));
+
+        let ticket = run.get().wrapping_add(1);
+        run.replace(ticket);
+        let target = if is_empty { 0.0 } else { 1.0 };
+
+        match motion {
+            BotDockMotion::Snap => {
+                dock.set(target);
+                show_empty_copy.set(is_empty);
+                show_docked_pill.set(!is_empty);
+            }
+            BotDockMotion::Animate => {
+                // Keep both label layers mounted across the cross-fade, then unmount
+                // the hero heading & greeting subtitle once settled into the top bar.
+                show_empty_copy.set(true);
+                show_docked_pill.set(true);
+                let end = dock.spring(
+                    target,
+                    Spring::new(BOT_DOCK_SPRING_RESPONSE_MS).damping_ratio(BOT_DOCK_SPRING_DAMPING),
+                );
+                spawn(async move {
+                    if end.await && run.get() == ticket {
+                        show_empty_copy.set(is_empty);
+                        show_docked_pill.set(!is_empty);
+                    }
+                });
+            }
+        }
+    });
+
+    let undocked = dock.interpolate(&[0.0, 1.0], &[1.0, 0.0]);
+    let group_y = travel.mul(&undocked);
+    let avatar_scale = dock.interpolate(&[0.0, 1.0], &[1.0, BOT_DOCKED_AVATAR_SCALE]);
+    let label_y = dock.interpolate(&[0.0, 1.0], &[28.0, 0.0]);
+    let pill_opacity = dock.interpolate(&[0.45, 1.0], &[0.0, 1.0]);
+    let hero_name_opacity = dock.interpolate(&[0.0, 0.45], &[1.0, 0.0]);
+    let subtitle_opacity = dock.interpolate(&[0.0, 0.30], &[1.0, 0.0]);
+    let subtitle_lift = dock.interpolate(&[0.0, 0.35], &[0.0, -10.0]);
+    let subtitle_y = group_y.add(&subtitle_lift);
+
+    view()
+        .absolute()
+        .inset(px(0.0))
+        .z_index(2)
+        .pt_safe_area()
+        .pointer_events(PointerEvents::BoxNone)
+        .child(
+            view()
+                .relative()
+                .w_full()
+                .flex_col()
+                .items_center()
+                .pointer_events(PointerEvents::BoxNone)
+                .child(
+                    button()
+                        .test_id("mobile-bot-chat-header-avatar")
+                        .mt(px(-4.0))
+                        // Expand hit area down over the hero Bot name when centered,
+                        // and keep it strictly inside the 76px header band when docked.
+                        .pb(move || if empty_hero.get() { px(32.0) } else { px(0.0) })
+                        .flex_col()
+                        .items_center()
+                        .justify_start()
+                        .active(|style| style.opacity(0.72))
+                        .bind_translate_y(&group_y)
+                        .accessibility_label(move || {
+                            SharedString::from(banner.with(|b| {
+                                b.as_ref()
+                                    .map(|v| v.bot_name.clone())
+                                    .unwrap_or_else(|| "Bot".to_owned())
+                            }))
+                        })
+                        .on_press({
+                            let on_open_activity = on_open_activity.clone();
+                            move || {
+                                if let Some(id) =
+                                    banner.with_untracked(|b| b.as_ref().map(|v| v.bot_id.clone()))
+                                {
+                                    crate::motion::tick();
+                                    on_open_activity(&id);
+                                }
+                            }
+                        })
+                        .child(
+                            view()
+                                .size(px(BOT_HERO_AVATAR_SIZE))
+                                .items_center()
+                                .justify_center()
+                                .bind_scale(&avatar_scale)
+                                .child(dynamic({
+                                    let render_avatar = render_avatar.clone();
+                                    move || {
+                                        let (bot_id, fallback_svg) = avatar_identity.get();
+                                        render_bot_avatar(
+                                            &render_avatar,
+                                            &bot_id,
+                                            fallback_svg.as_deref(),
+                                            BOT_HERO_AVATAR_SIZE,
+                                            false,
+                                        )
+                                    }
+                                })),
+                        )
+                        .child(
+                            view()
+                                .mt(px(-20.0))
+                                .h(px(26.0))
+                                .w(move || {
+                                    if show_docked_pill.get() {
+                                        px(164.0)
+                                    } else {
+                                        px(260.0)
+                                    }
+                                })
+                                .relative()
+                                .items_center()
+                                .justify_center()
+                                .bind_translate_y(&label_y)
+                                .child(when(
+                                    move || show_docked_pill.get(),
+                                    move || {
+                                        view()
+                                            .test_id("mobile-bot-chat-header-pill")
+                                            .h(px(22.0))
+                                            .px(px(10.0))
+                                            .max_w(px(164.0))
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(5.0))
+                                            .rounded_full()
+                                            .bg(theme::header_pane)
+                                            .shadow(theme::floating_pane_shadow())
+                                            .bind_opacity(&pill_opacity)
+                                            .child(when(
+                                                move || {
+                                                    banner.with(|b| {
+                                                        b.as_ref().is_some_and(|v| {
+                                                            v.needs_you_count > 0
+                                                                || v.is_paused
+                                                                || v.active_worker_count > 0
+                                                        })
+                                                    })
+                                                },
+                                                move || {
+                                                    view()
+                                                        .size(px(6.0))
+                                                        .rounded_full()
+                                                        .flex_shrink_0()
+                                                        .bg(move || {
+                                                            banner.with(|b| match b.as_ref() {
+                                                                Some(v)
+                                                                    if v.needs_you_count > 0 =>
+                                                                {
+                                                                    theme::accent_yellow()
+                                                                }
+                                                                Some(v) if v.is_paused => {
+                                                                    theme::text_muted()
+                                                                }
+                                                                Some(v)
+                                                                    if v.active_worker_count
+                                                                        > 0 =>
+                                                                {
+                                                                    theme::accent_green()
+                                                                }
+                                                                _ => theme::text_muted(),
+                                                            })
+                                                        })
+                                                },
+                                            ))
+                                            .child(
+                                                text(move || {
+                                                    banner.with(|b| {
+                                                        b.as_ref()
+                                                            .map(|v| v.bot_name.clone())
+                                                            .unwrap_or_default()
+                                                    })
+                                                })
+                                                .truncate()
+                                                .min_w(px(0.0))
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::foreground),
+                                            )
+                                    },
+                                ))
+                                .child(when(
+                                    move || show_empty_copy.get(),
+                                    move || {
+                                        view()
+                                            .absolute()
+                                            .inset(px(0.0))
+                                            .items_center()
+                                            .justify_center()
+                                            .pointer_events(PointerEvents::None)
+                                            .bind_opacity(&hero_name_opacity)
+                                            .child(
+                                                text(move || {
+                                                    banner.with(|b| {
+                                                        b.as_ref()
+                                                            .map(|v| v.bot_name.clone())
+                                                            .unwrap_or_else(|| "Bot".to_owned())
+                                                    })
+                                                })
+                                                .truncate()
+                                                .text_size(px(theme::font_heading()))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::foreground)
+                                                .text_center(),
+                                            )
+                                    },
+                                )),
+                        ),
+                )
+                .child(when(
+                    move || show_empty_copy.get(),
+                    move || {
+                        view()
+                            .test_id("mobile-bot-chat-empty-hero")
+                            .absolute()
+                            .top(px(108.0))
+                            .left(px(theme::SPACING_XL))
+                            .right(px(theme::SPACING_XL))
+                            .items_center()
+                            .pointer_events(PointerEvents::None)
+                            .bind_translate_y(&subtitle_y)
+                            .bind_opacity(&subtitle_opacity)
+                            .child(
+                                text(copy::text(
+                                    "Say hi to start a conversation.",
+                                    "打个招呼开始聊天吧。",
+                                    "打聲招呼開始聊天吧。",
+                                ))
+                                .text_size(px(theme::font_detail()))
+                                .text_color(theme::text_muted)
+                                .text_center(),
+                            )
+                    },
+                )),
         )
 }
 
@@ -1253,54 +1514,6 @@ const BOT_BUBBLE_TAIL_RADIUS: f32 = 5.0;
 const BOT_REACTION_SIZE: f32 = 22.0;
 const BOT_REACTION_HANG: f32 = 6.0;
 
-/// Warm conversational empty state rendered in an empty direct Bot chat.
-pub(crate) fn bot_empty_state(
-    banner: Signal<Option<BotChatBannerView>>,
-    render_avatar: Option<BotAvatarRenderer>,
-) -> impl IntoElement {
-    view()
-        .flex_1()
-        .w_full()
-        .items_center()
-        .justify_center()
-        .px(px(theme::SPACING_XL))
-        .gap(px(theme::SPACING_SM))
-        .child(dynamic({
-            let render_avatar = render_avatar.clone();
-            move || {
-                let (bot_id, fallback_svg) = banner.with(|b| {
-                    b.as_ref()
-                        .map(|v| (v.bot_id.clone(), v.avatar_svg.clone()))
-                        .unwrap_or_default()
-                });
-                render_bot_avatar(&render_avatar, &bot_id, fallback_svg.as_deref(), 72.0, true)
-            }
-        }))
-        .child(
-            text(move || {
-                banner.with(|b| {
-                    b.as_ref()
-                        .map(|v| v.bot_name.clone())
-                        .unwrap_or_else(|| "Bot".to_owned())
-                })
-            })
-            .text_size(px(theme::font_heading()))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme::foreground)
-            .text_center(),
-        )
-        .child(
-            text(copy::text(
-                "Say hi to start a conversation.",
-                "打个招呼开始聊天吧。",
-                "打聲招呼開始聊天吧。",
-            ))
-            .text_size(px(theme::font_detail()))
-            .text_color(theme::text_muted)
-            .text_center(),
-        )
-}
-
 /// Conversational user bubble for direct Bot chat: right-aligned IM bubble with
 /// grouped corners, borderless reaction pill, attachments, and no permanent
 /// Copy/Share/Edit action bar cluttering the stream.
@@ -1713,5 +1926,75 @@ mod tests {
             collapsed_bot_preview_counts(MAX_COLLAPSED_BOT_AVATARS + 3),
             (MAX_COLLAPSED_BOT_AVATARS, 3)
         );
+    }
+
+    #[test]
+    fn bot_dock_motion_animates_only_same_bot_empty_to_docked_with_motion_enabled() {
+        let empty_nova = BotDockState {
+            bot_id: "bot-nova".to_string(),
+            session_id: Some("s1".to_string()),
+            empty_hero: true,
+        };
+        let docked_nova = BotDockState {
+            bot_id: "bot-nova".to_string(),
+            session_id: Some("s1".to_string()),
+            empty_hero: false,
+        };
+        let empty_echo = BotDockState {
+            bot_id: "bot-echo".to_string(),
+            session_id: Some("s2".to_string()),
+            empty_hero: true,
+        };
+        let docked_echo = BotDockState {
+            bot_id: "bot-echo".to_string(),
+            session_id: Some("s2".to_string()),
+            empty_hero: false,
+        };
+
+        // Initial mount always snaps.
+        assert_eq!(
+            decide_bot_dock_motion(None, &empty_nova, false),
+            BotDockMotion::Snap
+        );
+        assert_eq!(
+            decide_bot_dock_motion(None, &docked_nova, false),
+            BotDockMotion::Snap
+        );
+
+        // Same Bot transitioning empty -> non-empty animates smoothly upward.
+        assert_eq!(
+            decide_bot_dock_motion(Some(&empty_nova), &docked_nova, false),
+            BotDockMotion::Animate
+        );
+
+        // Reduce motion always snaps.
+        assert_eq!(
+            decide_bot_dock_motion(Some(&empty_nova), &docked_nova, true),
+            BotDockMotion::Snap
+        );
+
+        // Switching to a different Bot or starting fresh (non-empty -> empty) always snaps.
+        assert_eq!(
+            decide_bot_dock_motion(Some(&empty_nova), &docked_echo, false),
+            BotDockMotion::Snap
+        );
+        assert_eq!(
+            decide_bot_dock_motion(Some(&docked_nova), &empty_nova, false),
+            BotDockMotion::Snap
+        );
+        assert_eq!(
+            decide_bot_dock_motion(Some(&docked_nova), &empty_echo, false),
+            BotDockMotion::Snap
+        );
+    }
+
+    #[test]
+    fn bot_hero_travel_y_centers_in_transcript_and_clamps_non_negative() {
+        // Portrait phone: safe_top = 48, transcript = [0, 720] -> docked center 80, target 330 -> travel 250.
+        assert!((bot_hero_travel_y(48.0, 0.0, 720.0) - 250.0).abs() < 0.01);
+        // With notices pushing transcript_top down by 60px, center shifts down by 60px.
+        assert!((bot_hero_travel_y(48.0, 60.0, 660.0) - 280.0).abs() < 0.01);
+        // Ultra-short landscape viewport with keyboard open clamps cleanly at 0 (never negative).
+        assert_eq!(bot_hero_travel_y(48.0, 0.0, 120.0), 0.0);
     }
 }

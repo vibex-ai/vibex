@@ -1578,6 +1578,18 @@ fn shell(
     let bot_banner_signal = bot_chat_host.banner;
     let bot_chat_active =
         computed(move || !creating.get() && bot_banner_signal.with(Option::is_some));
+    let bot_empty_hero = {
+        let active = host.active;
+        let conversation = host.conversation;
+        let timeline = host.timeline;
+        computed(move || {
+            bot_chat_active.get()
+                && active.with(Option::is_some)
+                && matches!(conversation.get(), ConversationState::Ready)
+                && timeline.with(|entries| !has_visible_bot_timeline(entries))
+        })
+    };
+    let transcript_bounds = signal(None::<(f32, f32)>);
     let bot_notices_visible =
         computed(move || bot_banner_signal.with(crate::screens::bot_chat::has_bot_chat_notices));
     let terminal_strip_above =
@@ -1623,6 +1635,18 @@ fn shell(
         .flex_col()
         .test_id("conversation-page")
         .child(header(host.clone(), pager, overlays, session_terminal_find))
+        .child(when(move || bot_chat_active.get(), {
+            let bot_chat_host = bot_chat_host.clone();
+            let active = host.active;
+            move || {
+                crate::screens::bot_chat::bot_chat_identity_overlay(
+                    bot_chat_host.clone(),
+                    active,
+                    bot_empty_hero,
+                    transcript_bounds,
+                )
+            }
+        }))
         .child(when(
             move || creating.get(),
             move || new_session_page(create_host.clone()),
@@ -1708,6 +1732,18 @@ fn shell(
                         .flex_1()
                         .min_h(px(0.0))
                         .flex_col()
+                        .on_layout(move |bounds: &Bounds<Points>| {
+                            let h = bounds.size.height.0;
+                            if h <= 0.0 {
+                                return;
+                            }
+                            let next = (bounds.origin.y.0, h);
+                            if transcript_bounds.get_untracked().is_none_or(|(py, ph)| {
+                                (py - next.0).abs() > 0.5 || (ph - next.1).abs() > 0.5
+                            }) {
+                                transcript_bounds.set(Some(next));
+                            }
+                        })
                         .child(
                             when(is_terminal, {
                                 let session_term = host.session_terminal.clone();
@@ -3100,59 +3136,52 @@ fn timeline_view(
         ))
         .child(when(
             move || active.get().is_some() && visible.with(Vec::is_empty),
-            {
-                let render_bot_avatar = host.bot.chat.render_avatar.clone();
-                move || {
-                    dynamic({
-                        let on_refresh = on_refresh.clone();
-                        let render_bot_avatar = render_bot_avatar.clone();
-                        move || match status.get() {
-                            ConversationState::Loading => empty_hint(copy::text(
-                                "Loading conversation…",
-                                "正在加载会话…",
-                                "正在載入工作階段…",
-                            ))
-                            .into_element(),
-                            ConversationState::Ready if bot_chat_active.get() => {
-                                crate::screens::bot_chat::bot_empty_state(
-                                    bot_banner,
-                                    render_bot_avatar.clone(),
-                                )
-                                .into_element()
-                            }
-                            ConversationState::Ready => surface::empty_state(
-                                icon!("message-square"),
-                                copy::text("No messages yet", "还没有消息", "還沒有訊息"),
+            move || {
+                dynamic({
+                    let on_refresh = on_refresh.clone();
+                    move || match status.get() {
+                        ConversationState::Loading => empty_hint(copy::text(
+                            "Loading conversation…",
+                            "正在加载会话…",
+                            "正在載入工作階段…",
+                        ))
+                        .into_element(),
+                        ConversationState::Ready if bot_chat_active.get() => {
+                            // Rendered by `bot_chat_identity_overlay` so the centered
+                            // Bot hero can spring smoothly into the top floating header.
+                            view().flex_1().w_full().into_element()
+                        }
+                        ConversationState::Ready => surface::empty_state(
+                            icon!("message-square"),
+                            copy::text("No messages yet", "还没有消息", "還沒有訊息"),
+                            copy::text(
+                                "Write the first one below.",
+                                "在下方写下第一条消息。",
+                                "在下方寫下第一則訊息。",
+                            ),
+                        )
+                        .into_element(),
+                        ConversationState::Failed(error) => {
+                            let on_refresh = on_refresh.clone();
+                            surface::empty_state(
+                                icon!("triangle-alert"),
+                                error,
                                 copy::text(
-                                    "Write the first one below.",
-                                    "在下方写下第一条消息。",
-                                    "在下方寫下第一則訊息。",
+                                    "The conversation could not be read.",
+                                    "无法读取这个会话。",
+                                    "無法讀取這個工作階段。",
                                 ),
                             )
-                            .into_element(),
-                            ConversationState::Failed(error) => {
-                                let on_refresh = on_refresh.clone();
-                                surface::empty_state(
-                                    icon!("triangle-alert"),
-                                    error,
-                                    copy::text(
-                                        "The conversation could not be read.",
-                                        "无法读取这个会话。",
-                                        "無法讀取這個工作階段。",
-                                    ),
-                                )
-                                .child(
-                                    action::tonal(
-                                        copy::text("Retry", "重试", "重試"),
-                                        move || on_refresh(),
-                                    )
-                                    .mt(px(theme::SPACING_SM)),
-                                )
-                                .into_element()
-                            }
+                            .child(
+                                action::tonal(copy::text("Retry", "重试", "重試"), move || {
+                                    on_refresh()
+                                })
+                                .mt(px(theme::SPACING_SM)),
+                            )
+                            .into_element()
                         }
-                    })
-                }
+                    }
+                })
             },
         ))
         .child(when(
@@ -3382,6 +3411,24 @@ fn visible_timeline(entries: &[TimelineEntry]) -> Vec<usize> {
     visible
 }
 
+fn is_visible_bot_entry(entry: &TimelineEntry) -> bool {
+    matches!(
+        entry.kind,
+        EntryKind::User
+            | EntryKind::Agent
+            | EntryKind::Generating
+            | EntryKind::Notice
+            | EntryKind::Error
+            | EntryKind::Permission
+            | EntryKind::Question
+            | EntryKind::UiSurface
+    )
+}
+
+fn has_visible_bot_timeline(entries: &[TimelineEntry]) -> bool {
+    entries.iter().any(is_visible_bot_entry)
+}
+
 /// Visible rows for a direct Bot chat: conversational messages, typing bubble,
 /// structured system event pills, errors, approvals/questions, and smart cards.
 /// Never surfaces project-session process headers, raw tool/activity folds,
@@ -3390,20 +3437,7 @@ fn visible_bot_timeline(entries: &[TimelineEntry]) -> Vec<usize> {
     entries
         .iter()
         .enumerate()
-        .filter_map(|(index, entry)| {
-            matches!(
-                entry.kind,
-                EntryKind::User
-                    | EntryKind::Agent
-                    | EntryKind::Generating
-                    | EntryKind::Notice
-                    | EntryKind::Error
-                    | EntryKind::Permission
-                    | EntryKind::Question
-                    | EntryKind::UiSurface
-            )
-            .then_some(index)
-        })
+        .filter_map(|(index, entry)| is_visible_bot_entry(entry).then_some(index))
         .collect()
 }
 

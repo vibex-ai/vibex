@@ -5342,6 +5342,82 @@ fn bot_sidebar_chat_banner_activity_and_needs_you_wire_end_to_end() {
 }
 
 #[component]
+fn EmptyBotShell() -> impl IntoElement {
+    use vibex_mobile_ui::screens::{bot_chat::BotChatBannerView, session::BotSessionHost};
+
+    let mut host = host_with(None, None);
+    host.timeline.set(Vec::new());
+    let mut bot = BotSessionHost::inert();
+    bot.chat.banner.set(Some(BotChatBannerView {
+        bot_id: "bot-nova".to_owned(),
+        bot_name: "Nova".to_owned(),
+        expression_label: "Idle".to_owned(),
+        is_paused: false,
+        authority_host_label: "mac-mini".to_owned(),
+        is_headless_server: false,
+        avatar_svg: None,
+        active_worker_count: 0,
+        needs_you_count: 0,
+        first_look_summary: None,
+        quota_resume_caption: None,
+        offers: Vec::new(),
+    }));
+    let activity_open = bot.activity.open;
+    let activity_bot_id = bot.activity.bot_id;
+    let activity_name = bot.activity.bot_name;
+    bot.chat.on_open_activity = Rc::new(move |bot_id| {
+        activity_bot_id.set(SharedString::from(bot_id.to_owned()));
+        activity_name.set(SharedString::from("Nova"));
+        activity_open.set(true);
+    });
+    on_back_press(session::handle_back);
+    host.bot = bot;
+    session::session(host)
+}
+
+#[test]
+fn bot_empty_state_avatar_opens_detail_and_docks_to_header_on_first_message() {
+    let mut config = EngineConfig::new(Root::of::<EmptyBotShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(900.0));
+    let mut app = Headless::start(config).unwrap();
+
+    // 1. On an empty Bot session, the centered hero avatar + greeting render with
+    //    NO duplicate top floating Bot name pill.
+    app.wait_for("id:mobile-bot-chat-header-avatar").unwrap();
+    app.wait_for("id:mobile-bot-chat-empty-hero").unwrap();
+    app.wait_for("Say hi to start a conversation.").unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:mobile-bot-chat-header-pill")
+            .unwrap(),
+        "empty Bot chat must hide the top floating Bot avatar pill"
+    );
+
+    // 2. Tapping the centered Bot avatar opens the Bot Detail page.
+    app.press("id:mobile-bot-chat-header-avatar").unwrap();
+    app.wait_for("id:bot-detail-page").unwrap();
+    app.back().unwrap();
+    app.wait_for_gone("id:bot-detail-page", std::time::Duration::from_secs(3))
+        .unwrap();
+
+    // 3. Sending the first message smoothly docks the avatar into the top floating
+    //    header pill and removes the empty-state greeting.
+    app.type_text("text:Message Nova…", "Hello Nova").unwrap();
+    app.press("role:button[Send]").unwrap();
+    app.wait_for("Hello Nova").unwrap();
+    app.wait_for("id:mobile-bot-chat-header-pill").unwrap();
+    app.wait_for_gone(
+        "id:mobile-bot-chat-empty-hero",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+
+    // 4. Tapping the docked top header avatar still opens the Bot Detail page.
+    app.press("id:mobile-bot-chat-header-avatar").unwrap();
+    app.wait_for("id:bot-detail-page").unwrap();
+}
+
+#[component]
 fn PredictedInputShell() -> impl IntoElement {
     let host = host_with(None, None);
     host.predicted_input.set(Some(
