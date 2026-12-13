@@ -16,14 +16,13 @@ use nsh_base::{
 use nsh_core::prelude::*;
 use vibex_bot::{BotRoomDraftAudience, BotRoomMember, preview_room_draft_audience};
 use vibex_core::{
-    AgentMessagePhase, BOT_FIRST_LOOK_GREETING_POLICY_ID, BotAvatar, BotAvatarKind,
-    BotExpressionState, BotId, BotInboxMarkState, BotManagedSessionState, BotRoomMessage,
-    BotRoomReplyMode, BotRoomSenderKind, BotSoulDriftResolution, BotStatusSnapshot,
-    BotTimelineEventKind, BotTimelineEventPayload, BotWorkerSummary, CommandStatus,
-    ElicitationResolution, FileOperationKind, MessageProvenance, PlanStepPayload, PlanStepStatus,
-    ProjectId, TimelineItem, TimelinePayload, ToolCallStatus, UiSurfaceId, UserMessagePayload,
-    VIBEX_USE_REACTION_CORRELATION_PREFIX, is_bot_quiet_reply, is_potential_bot_quiet_prefix,
-    split_bot_message_bubbles, split_bot_message_bubbles_streaming,
+    AgentMessagePhase, BotAvatar, BotAvatarKind, BotExpressionState, BotId, BotInboxMarkState,
+    BotManagedSessionState, BotRoomMessage, BotRoomReplyMode, BotRoomSenderKind,
+    BotSoulDriftResolution, BotStatusSnapshot, BotTimelineEventKind, BotTimelineEventPayload,
+    BotWorkerSummary, CommandStatus, ElicitationResolution, FileOperationKind, MessageProvenance,
+    PlanStepPayload, PlanStepStatus, ProjectId, TimelineItem, TimelinePayload, ToolCallStatus,
+    UiSurfaceId, UserMessagePayload, VIBEX_USE_REACTION_CORRELATION_PREFIX, is_bot_quiet_reply,
+    is_potential_bot_quiet_prefix, split_bot_message_bubbles, split_bot_message_bubbles_streaming,
 };
 
 use vibex_ui::{
@@ -568,12 +567,12 @@ fn render_quick_action_row(
         )
 }
 
-fn is_internal_greeting_trigger(msg: &UserMessagePayload) -> bool {
-    matches!(
-        &msg.provenance,
-        MessageProvenance::SystemContinuation { policy_id, .. }
-            if policy_id == BOT_FIRST_LOOK_GREETING_POLICY_ID
-    )
+fn is_hidden_internal_bot_trigger(msg: &UserMessagePayload) -> bool {
+    matches!(msg.provenance, MessageProvenance::SystemContinuation { .. })
+        || msg
+            .text
+            .trim_start()
+            .starts_with("[From Worker Coordinator · ")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -629,10 +628,10 @@ impl DirectRenderEntry {
 /// Projects raw direct-session timeline items into visible render entries,
 /// coalescing incremental [`TimelinePayload::AgentMessageDelta`] chunks into
 /// live streaming Bot bubble(s) whenever no finalized [`TimelinePayload::AgentMessage`]
-/// has superseded that turn yet. Internal greeting bootstrap prompts and
-/// `[[QUIET]]` replies are hidden, `[[NEXT]]` bursts split into consecutive
-/// bubbles, while interactive elicitation forms and deduplicated `UiSurface`
-/// cards are surfaced inline.
+/// has superseded that turn yet. Internal host continuation triggers (greetings,
+/// worker wakes, timers, routines) and `[[QUIET]]` replies are hidden,
+/// `[[NEXT]]` bursts split into consecutive bubbles, while interactive
+/// elicitation forms and deduplicated `UiSurface` cards are surfaced inline.
 fn collect_direct_chat_entries(timeline: &[TimelineItem]) -> (Vec<DirectRenderEntry>, bool) {
     let mut entries = Vec::new();
     let mut ui_surface_positions: HashMap<UiSurfaceId, usize> = HashMap::new();
@@ -665,7 +664,7 @@ fn collect_direct_chat_entries(timeline: &[TimelineItem]) -> (Vec<DirectRenderEn
                     &mut pending_ts,
                     &mut pending_saw_final_answer,
                 );
-                if is_internal_greeting_trigger(msg)
+                if is_hidden_internal_bot_trigger(msg)
                     || (msg.text.trim().is_empty() && msg.attachments.is_empty())
                 {
                     continue;
@@ -2247,7 +2246,7 @@ fn direct_timeline_counts(timeline: &[TimelineItem]) -> (usize, usize) {
     for item in timeline {
         match &item.payload {
             TimelinePayload::UserMessage(msg)
-                if !is_internal_greeting_trigger(msg)
+                if !is_hidden_internal_bot_trigger(msg)
                     && (!msg.text.trim().is_empty() || !msg.attachments.is_empty()) =>
             {
                 user_count += 1;
@@ -9713,6 +9712,59 @@ mod tests {
         // Internal greeting trigger must NOT count as a human user turn.
         let (user_count, reply_count) = super::direct_timeline_counts(&timeline);
         assert_eq!(user_count, 0);
+        assert_eq!(reply_count, 1);
+    }
+
+    #[test]
+    fn direct_entries_hide_worker_wake_and_system_continuation_prompts() {
+        use vibex_core::{
+            AgentMessagePayload, MessageProvenance, TimelinePayload, UserMessagePayload,
+        };
+
+        let timeline = vec![
+            make_item(
+                1,
+                1_000,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "帮我检查一下 git status".into(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
+                    delivery: Default::default(),
+                    provenance: MessageProvenance::human_input(),
+                }),
+            ),
+            make_item(
+                2,
+                2_000,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "[From Worker Coordinator · worker_wake · authority=info_only]\nDelegated worker update(s) ready for review.".into(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
+                    delivery: Default::default(),
+                    provenance: MessageProvenance::SystemContinuation {
+                        policy_id: "bot:worker_wake".into(),
+                        trigger_event_id: "bot-wake-1".into(),
+                    },
+                }),
+            ),
+            make_item(
+                3,
+                2_500,
+                TimelinePayload::AgentMessage(AgentMessagePayload {
+                    text: "检查完成了，当前工作区干净。".into(),
+                    is_final: true,
+                }),
+            ),
+        ];
+
+        let (entries, has_streaming) = super::collect_direct_chat_entries(&timeline);
+        assert!(!has_streaming);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].kind(), super::DirectEntryKind::User);
+        assert_eq!(entries[1].kind(), super::DirectEntryKind::Bot);
+
+        let (user_count, reply_count) = super::direct_timeline_counts(&timeline);
+        assert_eq!(user_count, 1);
         assert_eq!(reply_count, 1);
     }
 

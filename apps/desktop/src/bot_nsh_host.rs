@@ -508,10 +508,14 @@ impl VibexWorkbench {
             .and_then(|id| self.bot_shell.bots.iter().find(|b| &b.id == id));
 
         let direct_timeline = if let Some(bot) = active_bot {
-            if bot.home_session_id.is_some()
-                && self.view_session_id.as_ref() == bot.home_session_id.as_ref()
-            {
-                self.timeline.items.clone()
+            if let Some(home_sid) = bot.home_session_id.as_ref() {
+                if self.view_session_id.as_ref() == Some(home_sid) {
+                    self.timeline.items.clone()
+                } else if let Some(view) = self.session_views.get(home_sid.as_str()) {
+                    view.timeline.items.clone()
+                } else {
+                    Vec::new()
+                }
             } else {
                 Vec::new()
             }
@@ -876,6 +880,7 @@ impl VibexWorkbench {
         self.bot_shell.bot_mode = true;
         self.settings_open = false;
         self.new_session_open = false;
+        self.sync_agent_streaming_surface_visibility();
         self.bot_shell.action_error = None;
         self.bot_shell.nsh_file_preview = None;
         self.bot_shell.nsh_idle_review_open = false;
@@ -1332,17 +1337,22 @@ impl VibexWorkbench {
             .find(|b| b.id == bot_id)
             .and_then(|b| b.home_session_id.clone());
 
-        if let Some(sid) = home_session_id.as_ref()
-            && self.try_dispatch_bot_composer_message(
+        if let Some(sid) = home_session_id.as_ref() {
+            if self.selected_session_id.as_ref() != Some(sid)
+                || self.view_session_id.as_ref() != Some(sid)
+            {
+                self.select_session(sid.clone(), cx);
+            }
+            if self.try_dispatch_bot_composer_message(
                 sid,
                 &trimmed,
                 &[],
                 effective_runtime.clone(),
                 cx,
-            )
-        {
-            cx.notify();
-            return;
+            ) {
+                cx.notify();
+                return;
+            }
         }
 
         let Some(backend) = self.backend.clone() else {

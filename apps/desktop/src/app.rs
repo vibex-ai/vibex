@@ -37294,6 +37294,18 @@ impl VibexWorkbench {
         if let Some(live) = self.view_session_id.as_ref() {
             pinned.insert(live.as_str().to_string());
         }
+        if self.bot_shell.bot_mode
+            && let Some(bot_wiring::BotSpaceTarget::Bot(bot_id)) =
+                self.bot_shell.space_target.as_ref()
+            && let Some(home_sid) = self
+                .bot_shell
+                .bots
+                .iter()
+                .find(|b| &b.id == bot_id)
+                .and_then(|b| b.home_session_id.as_ref())
+        {
+            pinned.insert(home_sid.as_str().to_string());
+        }
         if let Some((_, group)) = self.active_session_group() {
             pinned.extend(group.painted_session_ids());
         }
@@ -39687,10 +39699,11 @@ impl VibexWorkbench {
             });
         }
         if !navigation_changed
-            && !should_defer_timeline_streaming_work(
-                &self.ui_state.workbench.active_tab,
-                self.new_session_open,
-            )
+            && (self.bot_shell.bot_mode
+                || !should_defer_timeline_streaming_work(
+                    &self.ui_state.workbench.active_tab,
+                    self.new_session_open,
+                ))
         {
             self.refresh_deferred_child_agent_timelines(cx);
         }
@@ -40059,10 +40072,12 @@ impl VibexWorkbench {
                                     cx,
                                 );
                             }
-                            if !should_defer_timeline_streaming_work(
-                                &this.ui_state.workbench.active_tab,
-                                this.new_session_open,
-                            ) {
+                            if this.bot_shell.bot_mode
+                                || !should_defer_timeline_streaming_work(
+                                    &this.ui_state.workbench.active_tab,
+                                    this.new_session_open,
+                                )
+                            {
                                 this.rebuild_timeline_sizes();
                             }
                             if this.timeline_follow.following_bottom {
@@ -40256,16 +40271,20 @@ impl VibexWorkbench {
                                     cx,
                                 );
                             }
-                            if !should_defer_timeline_streaming_work(
-                                &this.ui_state.workbench.active_tab,
-                                this.new_session_open,
-                            ) {
+                            if this.bot_shell.bot_mode
+                                || !should_defer_timeline_streaming_work(
+                                    &this.ui_state.workbench.active_tab,
+                                    this.new_session_open,
+                                )
+                            {
                                 this.rebuild_timeline_sizes();
                             }
-                            if !should_defer_timeline_streaming_work(
-                                &this.ui_state.workbench.active_tab,
-                                this.new_session_open,
-                            ) {
+                            if this.bot_shell.bot_mode
+                                || !should_defer_timeline_streaming_work(
+                                    &this.ui_state.workbench.active_tab,
+                                    this.new_session_open,
+                                )
+                            {
                                 this.start_agent_poll(
                                     poll_runtime.clone(),
                                     session_id.clone(),
@@ -40977,19 +40996,23 @@ impl VibexWorkbench {
                                         }
                                     }
                                     if selected_projection_changed
-                                        && !should_defer_timeline_streaming_work(
-                                            &this.ui_state.workbench.active_tab,
-                                            this.new_session_open,
-                                        )
+                                        && (this.bot_shell.bot_mode
+                                            || !should_defer_timeline_streaming_work(
+                                                &this.ui_state.workbench.active_tab,
+                                                this.new_session_open,
+                                            ))
                                     {
                                         this.refresh_last_timeline_size();
                                     }
-                                    RuntimeUiRepaint::from_bool(session_update_should_repaint(
-                                        &this.ui_state.workbench.active_tab,
-                                        this.new_session_open,
-                                        changed,
-                                        sidebar_changed,
-                                    ))
+                                    RuntimeUiRepaint::from_bool(
+                                        (this.bot_shell.bot_mode && changed)
+                                            || session_update_should_repaint(
+                                                &this.ui_state.workbench.active_tab,
+                                                this.new_session_open,
+                                                changed,
+                                                sidebar_changed,
+                                            ),
+                                    )
                                 }
                                 AgentPollSignal::RuntimeSelection(state) => {
                                     let changed = this.apply_runtime_selection_state(
@@ -41707,19 +41730,21 @@ impl VibexWorkbench {
                         })
                     && self.clear_turn_scoped_active_controls(session_id.as_str());
                 if selected_projection_changed
-                    && !should_defer_timeline_streaming_work(
-                        &self.ui_state.workbench.active_tab,
-                        self.new_session_open,
-                    )
+                    && (self.bot_shell.bot_mode
+                        || !should_defer_timeline_streaming_work(
+                            &self.ui_state.workbench.active_tab,
+                            self.new_session_open,
+                        ))
                 {
                     self.refresh_last_timeline_size();
                 }
-                session_update_should_repaint(
-                    &self.ui_state.workbench.active_tab,
-                    self.new_session_open,
-                    changed || control_cleared || terminal_unread_changed,
-                    sidebar_changed || control_cleared || terminal_unread_changed,
-                )
+                (self.bot_shell.bot_mode && (changed || control_cleared))
+                    || session_update_should_repaint(
+                        &self.ui_state.workbench.active_tab,
+                        self.new_session_open,
+                        changed || control_cleared || terminal_unread_changed,
+                        sidebar_changed || control_cleared || terminal_unread_changed,
+                    )
             }
             DesktopEvent::SessionsRemoved(session_ids) => {
                 // The row is gone, so no snapshot will describe it. The ids are
@@ -41879,10 +41904,11 @@ impl VibexWorkbench {
                 skipped,
                 refetch,
             } => {
-                let defer_streaming_work = should_defer_timeline_streaming_work(
-                    &self.ui_state.workbench.active_tab,
-                    self.new_session_open,
-                );
+                let defer_streaming_work = !self.bot_shell.bot_mode
+                    && should_defer_timeline_streaming_work(
+                        &self.ui_state.workbench.active_tab,
+                        self.new_session_open,
+                    );
                 // A gap is reported by the repair that follows it, not by the
                 // manager's note line: the panel is not open most of the time,
                 // so a note there would either go unseen or wait until a reader
@@ -60605,8 +60631,9 @@ impl VibexWorkbench {
         self.ui_state.terminal.selected_terminal_id = state.selected_terminal_id;
     }
 
-    fn sync_agent_streaming_surface_visibility(&mut self) {
-        let visible = self.ui_state.workbench.active_tab == "agent" && !self.new_session_open;
+    pub(super) fn sync_agent_streaming_surface_visibility(&mut self) {
+        let visible = self.bot_shell.bot_mode
+            || (self.ui_state.workbench.active_tab == "agent" && !self.new_session_open);
         let was_visible = self
             .agent_streaming_surface_visible
             .swap(visible, Ordering::Release);
@@ -73542,6 +73569,18 @@ impl VibexWorkbench {
                                     }),
                             );
                         }
+                        if batch_ids.is_none()
+                            && let Ok(bot_session_id) =
+                                VibexSessionId::parse(context_menu_session_id.as_str())
+                        {
+                            menu = Self::append_bot_session_handover_menu_items(
+                                menu,
+                                bot_session_id,
+                                context_entity.clone(),
+                                window,
+                                cx,
+                            );
+                        }
                         menu = menu.separator().item(
                             PopupMenuItem::new(pin_label)
                                 .icon(sidebar_icon("icons/vibex/pin.svg"))
@@ -73579,17 +73618,6 @@ impl VibexWorkbench {
                                         });
                                     }),
                             );
-                            if let Ok(bot_session_id) =
-                                VibexSessionId::parse(context_menu_session_id.as_str())
-                            {
-                                menu = Self::append_bot_session_handover_menu_items(
-                                    menu,
-                                    bot_session_id,
-                                    context_entity.clone(),
-                                    window,
-                                    cx,
-                                );
-                            }
                         }
                         menu
                             .item(
@@ -78998,14 +79026,6 @@ impl VibexWorkbench {
             None
         };
         let pinned_ui_strip = self.render_pinned_ui_surfaces_strip(cx);
-        let bot_custody_banner = self.view_session_id.clone().and_then(|sid| {
-            self.render_bot_session_custody_banner(
-                &sid,
-                content_max_width,
-                content_insets.horizontal,
-                cx,
-            )
-        });
         v_flex()
             .id("agent-workbench")
             .size_full()
@@ -79024,7 +79044,6 @@ impl VibexWorkbench {
                     .overflow_hidden()
                     .when_some(pinned_ui_strip, |this, strip| this.child(strip))
                     .child(runtime_controls)
-                    .when_some(bot_custody_banner, |this, banner| this.child(banner))
                     .when(pending_permission, |this| {
                         // Tauri parity: "Permission waiting for review" alert above the timeline.
                         // The alert doubles as the jump affordance: the request
@@ -94127,9 +94146,14 @@ impl VibexWorkbench {
         } else {
             self.render_composer_goal(cx)
         };
-        let phone_control_strip = self.render_active_phone_control_strip(
+        let bot_custody_strip = self.render_bot_session_custody_strip(
             self.view_session_id.as_ref(),
             composer_queue.is_some() || composer_goal.is_some(),
+            cx,
+        );
+        let phone_control_strip = self.render_active_phone_control_strip(
+            self.view_session_id.as_ref(),
+            composer_queue.is_some() || composer_goal.is_some() || bot_custody_strip.is_some(),
             cx,
         );
         // The reward of a won encounter rides this composer for as long as its
@@ -94169,6 +94193,7 @@ impl VibexWorkbench {
         let composer_is_expanded = self.composer_expanded;
         let composer_extension_visible = composer_queue.is_some()
             || composer_goal.is_some()
+            || bot_custody_strip.is_some()
             || phone_control_strip.is_some()
             || turn_stall_notice.is_some();
         // Which of the two densities this frame draws.
@@ -94849,6 +94874,15 @@ impl VibexWorkbench {
                                 .min_w_0()
                                 .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
                                 .child(goal),
+                        )
+                    })
+                    .when_some(bot_custody_strip, |this, strip| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
+                                .child(strip),
                         )
                     })
                     .when_some(phone_control_strip, |this, strip| {
@@ -145799,6 +145833,59 @@ mod tests {
         assert!(
             !phone_mount.contains(".pb_2()"),
             "phone control strip should dock flush against the composer input without a bottom gap"
+        );
+        assert!(strip.contains(".rounded_tl(px(COMPOSER_SURFACE_RADIUS))"));
+        assert!(strip.contains(".rounded_tr(px(COMPOSER_SURFACE_RADIUS))"));
+        assert!(strip.contains(".border_b_0()"));
+        assert!(strip.contains(".bg(composer_queue_surface_background("));
+    }
+
+    #[test]
+    fn bot_custody_strip_renders_above_composer_not_timeline_top() {
+        let source = include_str!("app.rs");
+        let bot_wiring = include_str!("bot_wiring.rs");
+        let workbench = source
+            .split_once("    fn render_agent_workbench_for(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_controls("))
+            .map(|(body, _)| body)
+            .expect("agent workbench renderer should remain inspectable");
+        let composer = source
+            .split_once("    fn render_composer(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_failure("))
+            .map(|(body, _)| body)
+            .expect("composer renderer should remain inspectable");
+        let strip = bot_wiring
+            .split_once("    pub(super) fn render_bot_session_custody_strip(")
+            .map(|(_, tail)| tail)
+            .expect("bot custody strip renderer should remain inspectable");
+
+        assert!(
+            !workbench.contains("render_bot_session_custody_"),
+            "bot custody strip should live docked above the composer input, not above the timeline"
+        );
+        let goal_pos = composer
+            .find(".when_some(composer_goal, |this, goal|")
+            .expect("composer should render the active goal tray");
+        let bot_pos = composer
+            .find(".when_some(bot_custody_strip, |this, strip|")
+            .expect("composer should render the bot custody strip");
+        let phone_pos = composer
+            .find(".when_some(phone_control_strip, |this, strip|")
+            .expect("composer should render the active phone control strip");
+        assert!(goal_pos < bot_pos);
+        assert!(bot_pos < phone_pos);
+        assert!(
+            composer.contains("|| bot_custody_strip.is_some()"),
+            "bot custody strip should enable the composer seam shadow like the phone control strip"
+        );
+        let bot_mount = &composer[bot_pos..phone_pos];
+        assert!(
+            bot_mount.contains(".px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))"),
+            "bot custody strip should share the queue tray's horizontal inset"
+        );
+        assert!(
+            !bot_mount.contains(".pb_2()"),
+            "bot custody strip should dock flush against the composer input without a bottom gap"
         );
         assert!(strip.contains(".rounded_tl(px(COMPOSER_SURFACE_RADIUS))"));
         assert!(strip.contains(".rounded_tr(px(COMPOSER_SURFACE_RADIUS))"));

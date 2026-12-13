@@ -27,7 +27,7 @@ use gpui_component::{
 };
 use vibex_bot_ui::BotSpaceLocale;
 use vibex_core::{
-    AgentSession, BOT_MEMORY_MAX_BYTES, BOT_NOOP_CORRELATION_PREFIX, BotBtwForkRequest,
+    AgentSession, BOT_MEMORY_MAX_BYTES, BOT_NOOP_CORRELATION_PREFIX, BotAvatar, BotBtwForkRequest,
     BotBtwRequest, BotBtwResponse, BotDreamReport, BotEvent, BotId, BotInboxMarkState, BotItemId,
     BotItemStatus, BotManagedSessionOrigin, BotManagedSessionState, BotManagedSessionSummary,
     BotMemoryScope, BotMemorySnapshot, BotNeedsYouEntry, BotOfferCard, BotPeerCollaborationRequest,
@@ -45,8 +45,9 @@ use vibex_remote_client::RemoteConnectionState;
 use crate::locale::text;
 
 use super::{
-    TimelineModel, USER_MESSAGE_EDGE_REACTION_HANG, VibexWorkbench, inline_tokens, sidebar_icon,
-    timeline_live_event_is_well_formed,
+    COMPOSER_GOAL_BAR_HEIGHT, COMPOSER_SURFACE_RADIUS, TimelineModel,
+    USER_MESSAGE_EDGE_REACTION_HANG, VibexWorkbench, composer_queue_surface_background,
+    inline_tokens, sidebar_icon, timeline_live_event_is_well_formed,
 };
 
 fn bot_locale() -> BotSpaceLocale {
@@ -229,13 +230,11 @@ impl VibexWorkbench {
                     .insert(sid.clone(), bot.id.clone());
             }
         }
-        for status in &statuses {
-            for worker in &status.active_workers {
-                if let Some(wid) = &worker.workspace_id {
-                    owned_workspaces.insert(wid.clone());
-                }
-            }
-        }
+        // Only private Bot home workspaces belong in `bot_owned_workspace_ids`.
+        // Active workers frequently run inside user project workspaces, user
+        // worktrees, or visible Bot-created project worktrees; adding their
+        // `workspace_id` here caused those worktrees and all their sessions to
+        // disappear from the Projects sidebar while a worker was active.
         let workspace_sets_changed = self.bot_shell.bot_owned_workspace_ids != owned_workspaces
             || self.bot_shell.bot_home_workspace_ids != home_workspaces;
         self.bot_shell.bots = bots
@@ -287,6 +286,17 @@ impl VibexWorkbench {
                 } else {
                     self.bot_shell.space_target = None;
                 }
+            } else if let Some(BotSpaceTarget::Bot(bot_id)) = self.bot_shell.space_target.clone()
+                && let Some(home_sid) = self
+                    .bot_shell
+                    .bots
+                    .iter()
+                    .find(|b| b.id == bot_id)
+                    .and_then(|b| b.home_session_id.clone())
+                && (self.selected_session_id.as_ref() != Some(&home_sid)
+                    || self.view_session_id.as_ref() != Some(&home_sid))
+            {
+                self.select_session(home_sid, cx);
             }
         } else {
             // Never allow a Bot home session to remain selected in Projects mode
@@ -395,6 +405,21 @@ impl VibexWorkbench {
                     }
                     BotEvent::NoopTurn { session_id, .. } => {
                         this.bot_shell.noop_sessions.insert(session_id);
+                    }
+                    BotEvent::BotUpdated { bot } => {
+                        let viewing_bot = this.bot_shell.bot_mode
+                            && this.bot_shell.space_target.as_ref()
+                                == Some(&BotSpaceTarget::Bot(bot.id.clone()));
+                        if let Some(home_sid) = bot.home_session_id.clone() {
+                            this.register_bot_home_session(&bot.id, &home_sid);
+                            if viewing_bot
+                                && (this.selected_session_id.as_ref() != Some(&home_sid)
+                                    || this.view_session_id.as_ref() != Some(&home_sid))
+                            {
+                                this.select_session(home_sid, cx);
+                            }
+                        }
+                        this.schedule_bot_event_refresh(true, cx);
                     }
                     BotEvent::ManagedSessionUpdated { .. } => {
                         this.notify_sidebar_surface(cx);
@@ -1392,6 +1417,7 @@ impl VibexWorkbench {
         self.bot_shell.bot_mode = true;
         self.settings_open = false;
         self.new_session_open = false;
+        self.sync_agent_streaming_surface_visibility();
         self.bot_shell.action_error = None;
         self.refresh_bots_snapshot(cx);
         if self.runtime_catalog.is_none() {
@@ -1424,6 +1450,7 @@ impl VibexWorkbench {
         self.bot_shell.nsh_file_preview = None;
         self.bot_shell.nsh_idle_review_open = false;
         self.stop_bot_nsh_host(cx);
+        self.sync_agent_streaming_surface_visibility();
 
         let active_is_bot = self
             .selected_session_id
@@ -1477,6 +1504,7 @@ impl VibexWorkbench {
         self.composer_command_entry = None;
         self.clear_suggestions();
         self.new_session_open = true;
+        self.sync_agent_streaming_surface_visibility();
     }
 
     pub(super) fn select_bot_space_bot(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
@@ -2528,19 +2556,93 @@ impl VibexWorkbench {
         paused_match
     }
 
-    fn active_bots_for_handover(&self) -> Vec<(BotId, String)> {
+    fn active_bots_for_handover(&self) -> Vec<BotRecord> {
         if !self.ui_state.developer.vibex_bot_beta {
             return Vec::new();
         }
-        let mut bots: Vec<(BotId, String)> = self
+        let mut bots: Vec<BotRecord> = self
             .bot_shell
             .bots
             .iter()
             .filter(|bot| bot.archived_at_ms.is_none())
-            .map(|bot| (bot.id.clone(), bot.name.clone()))
+            .cloned()
             .collect();
-        bots.sort_by_key(|a| a.1.to_lowercase());
+        bots.sort_by_key(|bot| bot.name.to_lowercase());
         bots
+    }
+
+    fn bot_submenu_choice_item(avatar: BotAvatar, name: String) -> PopupMenuItem {
+        let a11y_label = format!("@{name}");
+        PopupMenuItem::element(move |_, cx| {
+            let (_, _, accent) = inline_tokens::bot_avatar_accent_colors(&avatar, cx);
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .size_4()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .child(inline_tokens::render_bot_avatar_icon(&avatar, px(16.0), cx)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(accent)
+                        .child(format!("@{name}")),
+                )
+        })
+        .accessibility_label(a11y_label)
+    }
+
+    fn bot_open_chat_menu_item(avatar: BotAvatar, name: String) -> PopupMenuItem {
+        let a11y_label = bot_text_filled(
+            "Open @{bot}",
+            "去 @{bot} 对话",
+            "前往 @{bot} 對話",
+            &[("bot", name.clone())],
+        );
+        let (prefix, suffix) = match bot_locale() {
+            BotSpaceLocale::ZhCn => ("去 ", " 对话"),
+            BotSpaceLocale::ZhTw => ("前往 ", " 對話"),
+            _ => ("Open ", ""),
+        };
+        PopupMenuItem::element(move |_, cx| {
+            let (_, _, accent) = inline_tokens::bot_avatar_accent_colors(&avatar, cx);
+            h_flex()
+                .w_full()
+                .ml(px(-16.0))
+                .items_center()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .size_4()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .child(inline_tokens::render_bot_avatar_icon(&avatar, px(16.0), cx)),
+                )
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .child(prefix)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(accent)
+                                .child(format!("@{name}")),
+                        )
+                        .when(!suffix.is_empty(), |this| this.child(suffix)),
+                )
+        })
+        .accessibility_label(a11y_label)
     }
 
     pub(super) fn hand_over_session_to_bot_from_ui(
@@ -2672,7 +2774,12 @@ impl VibexWorkbench {
                 let active_custody =
                     this.active_bot_managed_session(&session_id)
                         .map(|(bot, managed)| {
-                            (bot.id.clone(), bot.name.clone(), managed.custody_state)
+                            (
+                                bot.id.clone(),
+                                bot.name.clone(),
+                                bot.avatar.clone(),
+                                managed.custody_state,
+                            )
                         });
                 let bots = this.active_bots_for_handover();
                 Some((active_custody, bots))
@@ -2684,23 +2791,19 @@ impl VibexWorkbench {
             return menu;
         };
 
-        if let Some((owner_bot_id, owner_bot_name, custody_state)) = active_custody {
+        if let Some((owner_bot_id, owner_bot_name, owner_bot_avatar, custody_state)) =
+            active_custody
+        {
             let open_entity = entity.clone();
             let open_bot_id = owner_bot_id.clone();
-            let open_label = bot_text_filled(
-                "Open @{bot}",
-                "去 @{bot} 对话",
-                "前往 @{bot} 對話",
-                &[("bot", owner_bot_name.clone())],
-            );
             menu = menu.separator().item(
-                PopupMenuItem::new(open_label)
-                    .icon(sidebar_icon("icons/vibex/bot-circle-fill.svg"))
-                    .on_click(move |_, _, cx| {
+                Self::bot_open_chat_menu_item(owner_bot_avatar, owner_bot_name.clone()).on_click(
+                    move |_, _, cx| {
                         let _ = open_entity.update(cx, |this, cx| {
                             this.select_bot_by_id(open_bot_id.clone(), cx);
                         });
-                    }),
+                    },
+                ),
             );
 
             if custody_state == BotManagedSessionState::PausedByHuman {
@@ -2745,9 +2848,9 @@ impl VibexWorkbench {
                     }),
             );
 
-            let other_bots: Vec<(BotId, String)> = active_bots
+            let other_bots: Vec<BotRecord> = active_bots
                 .into_iter()
-                .filter(|(id, _)| *id != owner_bot_id)
+                .filter(|bot| bot.id != owner_bot_id)
                 .collect();
             if !other_bots.is_empty() {
                 let transfer_entity = entity.clone();
@@ -2762,22 +2865,24 @@ impl VibexWorkbench {
                     window,
                     cx,
                     move |mut submenu, _, _| {
-                        for (target_bot_id, target_bot_name) in &other_bots {
-                            let target_bot_id = target_bot_id.clone();
+                        for target_bot in &other_bots {
+                            let target_bot_id = target_bot.id.clone();
                             let target_session_id = transfer_session_id.clone();
                             let click_entity = transfer_entity.clone();
                             submenu = submenu.item(
-                                PopupMenuItem::new(format!("@{target_bot_name}"))
-                                    .icon(sidebar_icon("icons/vibex/bot-circle-fill.svg"))
-                                    .on_click(move |_, _, cx| {
-                                        let _ = click_entity.update(cx, |this, cx| {
-                                            this.hand_over_session_to_bot_from_ui(
-                                                target_bot_id.clone(),
-                                                target_session_id.clone(),
-                                                cx,
-                                            );
-                                        });
-                                    }),
+                                Self::bot_submenu_choice_item(
+                                    target_bot.avatar.clone(),
+                                    target_bot.name.clone(),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    let _ = click_entity.update(cx, |this, cx| {
+                                        this.hand_over_session_to_bot_from_ui(
+                                            target_bot_id.clone(),
+                                            target_session_id.clone(),
+                                            cx,
+                                        );
+                                    });
+                                }),
                             );
                         }
                         submenu
@@ -2793,22 +2898,24 @@ impl VibexWorkbench {
                 window,
                 cx,
                 move |mut submenu, _, _| {
-                    for (target_bot_id, target_bot_name) in &active_bots {
-                        let target_bot_id = target_bot_id.clone();
+                    for target_bot in &active_bots {
+                        let target_bot_id = target_bot.id.clone();
                         let target_session_id = handover_session_id.clone();
                         let click_entity = handover_entity.clone();
                         submenu = submenu.item(
-                            PopupMenuItem::new(format!("@{target_bot_name}"))
-                                .icon(sidebar_icon("icons/vibex/bot-circle-fill.svg"))
-                                .on_click(move |_, _, cx| {
-                                    let _ = click_entity.update(cx, |this, cx| {
-                                        this.hand_over_session_to_bot_from_ui(
-                                            target_bot_id.clone(),
-                                            target_session_id.clone(),
-                                            cx,
-                                        );
-                                    });
-                                }),
+                            Self::bot_submenu_choice_item(
+                                target_bot.avatar.clone(),
+                                target_bot.name.clone(),
+                            )
+                            .on_click(move |_, _, cx| {
+                                let _ = click_entity.update(cx, |this, cx| {
+                                    this.hand_over_session_to_bot_from_ui(
+                                        target_bot_id.clone(),
+                                        target_session_id.clone(),
+                                        cx,
+                                    );
+                                });
+                            }),
                         );
                     }
                     submenu
@@ -2880,25 +2987,25 @@ impl VibexWorkbench {
         )
     }
 
-    pub(super) fn render_bot_session_custody_banner(
+    /// Renders the active Bot custody strip docked directly above the composer
+    /// input, wearing the same extension shell as the active phone control
+    /// strip and queued-message tray.
+    pub(super) fn render_bot_session_custody_strip(
         &self,
-        session_id: &VibexSessionId,
-        content_max_width: Option<f32>,
-        content_horizontal_inset: f32,
+        session_id: Option<&VibexSessionId>,
+        attached_below_extension: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let session_id = session_id?;
         let (bot, managed) = self.active_bot_managed_session(session_id)?;
         let bot_id = bot.id.clone();
         let bot_name = bot.name.clone();
         let session_id_owned = session_id.clone();
-        let (badge_bg, badge_border, bot_accent) =
-            inline_tokens::bot_avatar_accent_colors(&bot.avatar, cx);
+        let (_, _, bot_accent) = inline_tokens::bot_avatar_accent_colors(&bot.avatar, cx);
         let is_paused = managed.custody_state == BotManagedSessionState::PausedByHuman;
 
-        let (surface_bg, surface_border, dot_color, status_text) = if is_paused {
+        let (dot_color, status_text) = if is_paused {
             (
-                cx.theme().warning.opacity(0.08),
-                cx.theme().warning.opacity(0.28),
                 cx.theme().warning,
                 bot_text_filled(
                     "You took over this session · @{bot} is paused",
@@ -2922,7 +3029,7 @@ impl VibexWorkbench {
                     &[("bot", bot_name.clone())],
                 ),
             };
-            (badge_bg, badge_border, bot_accent, copy)
+            (bot_accent, copy)
         };
 
         let branch_chip = (managed.workspace_mode == WorkspaceMode::VibexWorktree)
@@ -2947,7 +3054,7 @@ impl VibexWorkbench {
         let mut actions = h_flex().flex_none().items_center().gap_1p5().child(
             Button::new(format!("bot-custody-open-{}", session_id_owned.as_str()))
                 .xsmall()
-                .ghost()
+                .secondary()
                 .label(open_label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.select_bot_by_id(open_bot_id.clone(), cx);
@@ -2963,7 +3070,7 @@ impl VibexWorkbench {
                 .child(
                     Button::new(format!("bot-custody-resume-{}", session_id_owned.as_str()))
                         .xsmall()
-                        .outline()
+                        .secondary()
                         .label(bot_text("Resume custody", "恢复托管", "恢復託管"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.resume_managed_session_from_ui(
@@ -2992,7 +3099,7 @@ impl VibexWorkbench {
             actions = actions.child(
                 Button::new(format!("bot-custody-release-{}", session_id_owned.as_str()))
                     .xsmall()
-                    .outline()
+                    .secondary()
                     .label(bot_text("Take over & release", "接管并释放", "接管並釋放"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.release_managed_session_from_ui(
@@ -3006,74 +3113,76 @@ impl VibexWorkbench {
 
         Some(
             h_flex()
+                .id(format!(
+                    "bot-session-custody-strip-{}",
+                    session_id_owned.as_str()
+                ))
                 .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .flex_wrap()
                 .flex_none()
-                .justify_center()
-                .px(px(content_horizontal_inset))
-                .pt_2()
+                .min_h(px(COMPOSER_GOAL_BAR_HEIGHT))
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .when(!attached_below_extension, |this| {
+                    this.rounded_tl(px(COMPOSER_SURFACE_RADIUS))
+                        .rounded_tr(px(COMPOSER_SURFACE_RADIUS))
+                })
+                .border_1()
+                .border_b_0()
+                .border_color(if is_paused && !attached_below_extension {
+                    cx.theme().warning.opacity(0.38)
+                } else {
+                    cx.theme().border
+                })
+                .bg(composer_queue_surface_background(cx.theme().is_dark()))
+                .px_3()
+                .py_1p5()
                 .child(
                     h_flex()
-                        .id(format!(
-                            "bot-session-custody-banner-{}",
-                            session_id_owned.as_str()
-                        ))
-                        .w_full()
-                        .when_some(content_max_width, |this, max_width| {
-                            this.max_w(px(max_width))
-                        })
+                        .min_w(px(160.0))
+                        .flex_1()
                         .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(surface_border)
-                        .bg(surface_bg)
-                        .px_3()
-                        .py(px(6.5))
+                        .gap_2()
+                        .child(inline_tokens::render_bot_avatar_icon(
+                            &bot.avatar,
+                            px(16.0),
+                            cx,
+                        ))
+                        .child(div().size(px(6.0)).flex_none().rounded_full().bg(dot_color))
                         .child(
-                            h_flex()
+                            div()
                                 .min_w_0()
-                                .flex_1()
-                                .items_center()
-                                .gap_2()
-                                .child(inline_tokens::render_bot_avatar_icon(
-                                    &bot.avatar,
-                                    px(18.0),
-                                    cx,
-                                ))
-                                .child(div().size(px(6.0)).flex_none().rounded_full().bg(dot_color))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(cx.theme().foreground)
-                                        .child(status_text),
-                                )
-                                .when_some(branch_chip, |this, branch| {
-                                    this.child(
-                                        h_flex()
-                                            .flex_none()
-                                            .items_center()
-                                            .gap_1()
-                                            .px(px(6.0))
-                                            .py(px(1.5))
-                                            .rounded_full()
-                                            .bg(cx.theme().muted)
-                                            .text_color(cx.theme().muted_foreground)
-                                            .text_xs()
-                                            .child(
-                                                sidebar_icon("icons/vibex/git-branch.svg")
-                                                    .size(px(11.0))
-                                                    .text_color(cx.theme().muted_foreground),
-                                            )
-                                            .child(branch),
-                                    )
-                                }),
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().foreground)
+                                .child(status_text),
                         )
-                        .child(actions),
+                        .when_some(branch_chip, |this, branch| {
+                            this.child(
+                                h_flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap_1()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded_full()
+                                    .bg(cx.theme().muted)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .text_xs()
+                                    .child(
+                                        sidebar_icon("icons/vibex/git-branch.svg")
+                                            .size(px(11.0))
+                                            .text_color(cx.theme().muted_foreground),
+                                    )
+                                    .child(branch),
+                            )
+                        }),
                 )
+                .child(actions)
                 .into_any_element(),
         )
     }

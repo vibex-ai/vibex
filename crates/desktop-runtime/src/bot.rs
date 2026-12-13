@@ -1245,6 +1245,77 @@ impl Drop for InitialTurnGuard {
     }
 }
 
+struct RoomStreamAccumulator {
+    streamed_text: String,
+    saw_final_answer_phase: bool,
+    captured_final: Option<String>,
+    streaming_emitted: bool,
+    streamed_multi_bubble: bool,
+}
+
+impl RoomStreamAccumulator {
+    fn new(emitted_streaming: bool) -> Self {
+        Self {
+            streamed_text: String::new(),
+            saw_final_answer_phase: false,
+            captured_final: None,
+            streaming_emitted: emitted_streaming,
+            streamed_multi_bubble: false,
+        }
+    }
+
+    fn handle_live_event(
+        &mut self,
+        live: &vibex_core::TimelineLiveEvent,
+        target_session_id: &VibexSessionId,
+        seq_before: i64,
+        room_id: &str,
+        target_bot: &BotRecord,
+        events: &broadcast::Sender<BotEvent>,
+    ) {
+        if live.session_id != *target_session_id || live.sequence <= seq_before {
+            return;
+        }
+        match &live.item.payload {
+            TimelinePayload::AgentMessageDelta(delta) => {
+                if delta.phase == Some(AgentMessagePhase::Commentary) {
+                    return;
+                }
+                if delta.phase == Some(AgentMessagePhase::FinalAnswer) {
+                    if !self.saw_final_answer_phase {
+                        self.saw_final_answer_phase = true;
+                        self.streamed_text.clear();
+                    }
+                    self.streamed_text.push_str(&delta.text_delta);
+                } else if !self.saw_final_answer_phase {
+                    self.streamed_text.push_str(&delta.text_delta);
+                } else {
+                    return;
+                }
+                if !self.streamed_text.trim().is_empty()
+                    && !is_bot_quiet_reply(&self.streamed_text)
+                    && !is_potential_bot_quiet_prefix(&self.streamed_text)
+                {
+                    if split_bot_message_bubbles_streaming(&self.streamed_text).len() > 1 {
+                        self.streamed_multi_bubble = true;
+                    }
+                    self.streaming_emitted = true;
+                    let _ = events.send(BotEvent::RoomReplyStreaming {
+                        room_id: room_id.to_string(),
+                        bot_id: target_bot.id.clone(),
+                        sender_label: target_bot.name.clone(),
+                        text: self.streamed_text.clone(),
+                    });
+                }
+            }
+            TimelinePayload::AgentMessage(msg) if msg.is_final && !msg.text.trim().is_empty() => {
+                self.captured_final = Some(msg.text.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
 struct BotService {
     db_path: PathBuf,
     home_fs: BotHomeFs,
@@ -1258,6 +1329,8 @@ struct BotService {
     first_look: Mutex<HashMap<BotId, FirstLookTracker>>,
     last_turn_seen_ms: Mutex<HashMap<VibexSessionId, i64>>,
     pending_paused_wakes: Mutex<HashMap<BotId, Vec<QueuedWorkerWake>>>,
+    deferred_busy_wakes: Mutex<HashMap<BotId, HashMap<AgentDelegationId, QueuedWorkerWake>>>,
+    turn_finished_notify: Notify,
     explicit_forget_sessions: Mutex<HashSet<VibexSessionId>>,
     stall_trackers: Mutex<HashMap<VibexSessionId, BotStallTracker>>,
     active_turn_contexts: Mutex<HashMap<VibexSessionId, Vec<(u64, ActiveBotTurnContext)>>>,
@@ -1293,6 +1366,8 @@ impl BotService {
             first_look: Mutex::new(HashMap::new()),
             last_turn_seen_ms: Mutex::new(HashMap::new()),
             pending_paused_wakes: Mutex::new(HashMap::new()),
+            deferred_busy_wakes: Mutex::new(HashMap::new()),
+            turn_finished_notify: Notify::new(),
             explicit_forget_sessions: Mutex::new(HashSet::new()),
             stall_trackers: Mutex::new(HashMap::new()),
             active_turn_contexts: Mutex::new(HashMap::new()),
@@ -1936,6 +2011,9 @@ impl BotService {
             if let Ok(mut map) = self.pending_paused_wakes.lock() {
                 map.remove(bot_id);
             }
+            if let Ok(mut map) = self.deferred_busy_wakes.lock() {
+                map.remove(bot_id);
+            }
             if let Ok(mut map) = self.bot_dispatch_gates.lock() {
                 map.remove(bot_id);
             }
@@ -1989,8 +2067,9 @@ impl BotService {
                     .expect("pending_paused_wakes lock poisoned");
                 map.remove(bot_id).unwrap_or_default()
             };
-            if !queued.is_empty() {
-                let summary = format_coalesced_wake_report(&queued);
+            let live_wakes = self.refresh_live_worker_wakes(queued);
+            if !live_wakes.is_empty() {
+                let summary = format_coalesced_wake_report(&live_wakes);
                 let _ = self
                     .send_bot_message(
                         bot_id,
@@ -2045,8 +2124,9 @@ impl BotService {
                     .unwrap_or_else(|e| e.into_inner());
                 map.remove(&bot.id).unwrap_or_default()
             };
-            if !queued.is_empty() {
-                let summary = format_coalesced_wake_report(&queued);
+            let live_wakes = self.refresh_live_worker_wakes(queued);
+            if !live_wakes.is_empty() {
+                let summary = format_coalesced_wake_report(&live_wakes);
                 let _ = self
                     .send_bot_message(
                         &bot.id,
@@ -2398,6 +2478,7 @@ impl BotService {
         let turn_token = self.next_turn_token.fetch_add(1, Ordering::Relaxed);
         struct ActiveTurnCleanup<'a> {
             map: &'a Mutex<HashMap<VibexSessionId, Vec<(u64, ActiveBotTurnContext)>>>,
+            notify: &'a Notify,
             session_id: VibexSessionId,
             turn_token: u64,
         }
@@ -2413,6 +2494,7 @@ impl BotService {
                         guard.remove(&self.session_id);
                     }
                 }
+                self.notify.notify_one();
             }
         }
         {
@@ -2435,6 +2517,7 @@ impl BotService {
         }
         let _active_turn_guard = ActiveTurnCleanup {
             map: &self.active_turn_contexts,
+            notify: &self.turn_finished_notify,
             session_id: target_session_id.clone(),
             turn_token,
         };
@@ -2475,6 +2558,7 @@ impl BotService {
             }
             removed
         });
+        self.turn_finished_notify.notify_one();
 
         let explicit_forget = {
             let mut set = self
@@ -3859,15 +3943,37 @@ impl BotService {
     /// Background Worker wake coordinator (`P1-T08`):
     /// subscribes to `AgentManager::subscribe_session_updates`, coalesces
     /// terminal/attention transitions of `AutoWakeParent` delegations with a
-    /// 2-second debounce, skips human-controlled workers, queues wakes when
-    /// the parent Bot is paused, and wakes the parent Bot with an objective
-    /// `info_only` evidence report.
+    /// 2-second debounce (deduplicated per delegation), skips human-controlled
+    /// workers, defers wakes while the parent Bot session is busy or paused,
+    /// re-validates live delegation/worker state right before dispatch, and
+    /// wakes the parent Bot with an objective `info_only` evidence report.
     fn spawn_wake_coordinator(self: &Arc<Self>) -> JoinHandle<()> {
         let service = Arc::clone(self);
         tokio::spawn(async move {
             let mut rx = service.manager.subscribe_session_updates();
-            let mut pending: HashMap<BotId, Vec<QueuedWorkerWake>> = HashMap::new();
+            let mut pending: HashMap<BotId, HashMap<AgentDelegationId, QueuedWorkerWake>> =
+                HashMap::new();
             let mut debounce_deadline: Option<tokio::time::Instant> = None;
+
+            let merge_ready_deferred =
+                |pending: &mut HashMap<BotId, HashMap<AgentDelegationId, QueuedWorkerWake>>,
+                 debounce_deadline: &mut Option<tokio::time::Instant>,
+                 ready: Vec<(BotId, Vec<QueuedWorkerWake>)>| {
+                    if ready.is_empty() {
+                        return;
+                    }
+                    for (bot_id, wakes) in ready {
+                        let entry = pending.entry(bot_id).or_default();
+                        for wake in wakes {
+                            entry.entry(wake.delegation_id.clone()).or_insert(wake);
+                        }
+                    }
+                    let flush_at = tokio::time::Instant::now() + Duration::from_millis(200);
+                    *debounce_deadline = Some(match *debounce_deadline {
+                        Some(existing) => existing.min(flush_at),
+                        None => flush_at,
+                    });
+                };
 
             loop {
                 let sleep_fut = async {
@@ -3891,15 +3997,31 @@ impl BotService {
                             continue;
                         }
                         service.handle_bot_own_session_update(&session).await;
+                        if session.state == AgentSessionState::Idle {
+                            let ready = service.take_ready_deferred_busy_wakes();
+                            merge_ready_deferred(&mut pending, &mut debounce_deadline, ready);
+                        }
                         if let Some(wake) = service.inspect_worker_session_update(&session) {
-                            pending.entry(wake.bot_id.clone()).or_default().push(wake);
+                            pending
+                                .entry(wake.bot_id.clone())
+                                .or_default()
+                                .insert(wake.delegation_id.clone(), wake);
                             debounce_deadline = Some(tokio::time::Instant::now() + BOT_WAKE_DEBOUNCE);
                         }
+                    }
+                    _ = service.turn_finished_notify.notified() => {
+                        let ready = service.take_ready_deferred_busy_wakes();
+                        merge_ready_deferred(&mut pending, &mut debounce_deadline, ready);
                     }
                     _ = sleep_fut => {
                         debounce_deadline = None;
                         let batch = std::mem::take(&mut pending);
-                        for (bot_id, wakes) in batch {
+                        for (bot_id, wakes_by_delegation) in batch {
+                            let wakes: Vec<QueuedWorkerWake> =
+                                wakes_by_delegation.into_values().collect();
+                            if wakes.is_empty() {
+                                continue;
+                            }
                             let svc = Arc::clone(&service);
                             let gate = svc.bot_dispatch_gate(&bot_id);
                             tokio::spawn(async move {
@@ -4013,6 +4135,7 @@ impl BotService {
         let delegation = active.into_iter().find(|d| {
             d.child_session_id.as_ref() == Some(&session.id)
                 && d.wake_mode == DelegationWakeMode::AutoWakeParent
+                && !d.phase().is_terminal()
         })?;
         let link =
             BotSessionRepository::get_by_session(&conn, &delegation.parent_session_id).ok()??;
@@ -4025,6 +4148,146 @@ impl BotService {
             worker_state: session.state,
             evidence,
         })
+    }
+
+    fn is_bot_session_busy(&self, session_id: &VibexSessionId) -> bool {
+        if let Ok(contexts) = self.active_turn_contexts.lock()
+            && contexts
+                .get(session_id)
+                .is_some_and(|stack| !stack.is_empty())
+        {
+            return true;
+        }
+        let Ok(conn) = self.open() else {
+            return false;
+        };
+        matches!(
+            SessionRepository::get(&conn, session_id),
+            Ok(Some(session)) if session.state == AgentSessionState::Running
+        )
+    }
+
+    fn park_deferred_busy_wakes(
+        &self,
+        bot_id: &BotId,
+        wakes: impl IntoIterator<Item = QueuedWorkerWake>,
+    ) {
+        if let Ok(mut map) = self.deferred_busy_wakes.lock() {
+            let entry = map.entry(bot_id.clone()).or_default();
+            for wake in wakes {
+                entry.insert(wake.delegation_id.clone(), wake);
+            }
+        }
+    }
+
+    fn take_ready_deferred_busy_wakes(&self) -> Vec<(BotId, Vec<QueuedWorkerWake>)> {
+        let candidates: Vec<(BotId, AgentDelegationId, VibexSessionId)> = {
+            let Ok(map) = self.deferred_busy_wakes.lock() else {
+                return Vec::new();
+            };
+            map.iter()
+                .flat_map(|(bot_id, wakes)| {
+                    wakes.iter().map(|(delegation_id, wake)| {
+                        (
+                            bot_id.clone(),
+                            delegation_id.clone(),
+                            wake.parent_session_id.clone(),
+                        )
+                    })
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let ready_keys: Vec<(BotId, AgentDelegationId)> = candidates
+            .into_iter()
+            .filter(|(_, _, parent_sid)| !self.is_bot_session_busy(parent_sid))
+            .map(|(bot_id, delegation_id, _)| (bot_id, delegation_id))
+            .collect();
+        if ready_keys.is_empty() {
+            return Vec::new();
+        }
+        let mut grouped: HashMap<BotId, Vec<QueuedWorkerWake>> = HashMap::new();
+        if let Ok(mut map) = self.deferred_busy_wakes.lock() {
+            for (bot_id, delegation_id) in ready_keys {
+                if let Some(wakes) = map.get_mut(&bot_id) {
+                    if let Some(wake) = wakes.remove(&delegation_id) {
+                        grouped.entry(bot_id.clone()).or_default().push(wake);
+                    }
+                    if wakes.is_empty() {
+                        map.remove(&bot_id);
+                    }
+                }
+            }
+        }
+        grouped.into_iter().collect()
+    }
+
+    fn refresh_live_worker_wakes(&self, wakes: Vec<QueuedWorkerWake>) -> Vec<QueuedWorkerWake> {
+        if wakes.is_empty() {
+            return Vec::new();
+        }
+        let mut order: Vec<AgentDelegationId> = Vec::with_capacity(wakes.len());
+        let mut deduped: HashMap<AgentDelegationId, QueuedWorkerWake> =
+            HashMap::with_capacity(wakes.len());
+        for wake in wakes {
+            let id = wake.delegation_id.clone();
+            if !deduped.contains_key(&id) {
+                order.push(id.clone());
+            }
+            deduped.insert(id, wake);
+        }
+        let Ok(conn) = self.open() else {
+            return Vec::new();
+        };
+        let Ok(active_list) = AgentDelegationRepository::list_active(&conn) else {
+            return Vec::new();
+        };
+        let active_by_id: HashMap<AgentDelegationId, AgentDelegation> =
+            active_list.into_iter().map(|d| (d.id.clone(), d)).collect();
+
+        let mut refreshed = Vec::with_capacity(order.len());
+        for delegation_id in order {
+            let Some(wake) = deduped.remove(&delegation_id) else {
+                continue;
+            };
+            let Some(delegation) = active_by_id.get(&delegation_id) else {
+                continue;
+            };
+            if delegation.wake_mode != DelegationWakeMode::AutoWakeParent
+                || delegation.phase().is_terminal()
+            {
+                continue;
+            }
+            let Some(child_sid) = delegation.child_session_id.as_ref() else {
+                continue;
+            };
+            if let Ok(Some(controller)) = SessionControllerRepository::get(&conn, child_sid)
+                && controller.human_controlled
+            {
+                continue;
+            }
+            let Ok(Some(child_session)) = SessionRepository::get(&conn, child_sid) else {
+                continue;
+            };
+            if !matches!(
+                child_session.state,
+                AgentSessionState::Idle | AgentSessionState::NeedsInput | AgentSessionState::Error
+            ) {
+                continue;
+            }
+            let evidence = collect_objective_worker_evidence(&conn, delegation, &child_session);
+            refreshed.push(QueuedWorkerWake {
+                bot_id: wake.bot_id,
+                parent_session_id: delegation.parent_session_id.clone(),
+                delegation_id: delegation.id.clone(),
+                worker_title: delegation.title.clone(),
+                worker_state: child_session.state,
+                evidence,
+            });
+        }
+        refreshed
     }
 
     async fn dispatch_coalesced_wakes(&self, bot_id: &BotId, wakes: Vec<QueuedWorkerWake>) {
@@ -4040,11 +4303,24 @@ impl BotService {
             }
             return;
         }
-        let target_session = wakes
+        let live_wakes = self.refresh_live_worker_wakes(wakes);
+        if live_wakes.is_empty() {
+            return;
+        }
+        let target_session = live_wakes
             .first()
             .map(|w| w.parent_session_id.clone())
             .or(bot.home_session_id.clone());
-        let report = format_coalesced_wake_report(&wakes);
+        if let Some(ref sid) = target_session
+            && self.is_bot_session_busy(sid)
+        {
+            self.park_deferred_busy_wakes(bot_id, live_wakes);
+            if !self.is_bot_session_busy(sid) {
+                self.turn_finished_notify.notify_one();
+            }
+            return;
+        }
+        let report = format_coalesced_wake_report(&live_wakes);
         if let Err(err) = self
             .send_bot_message(
                 bot_id,
@@ -5945,8 +6221,10 @@ impl BotService {
         } else {
             BotInputAuthority::Owner
         };
-        let dispatch_result = self
-            .send_bot_message(
+        let mut accumulator = RoomStreamAccumulator::new(emitted_streaming);
+        let mut timeline_open = true;
+        let dispatch_result = {
+            let send_fut = self.send_bot_message(
                 &target_bot_id,
                 Some(target_session_id.clone()),
                 room_text,
@@ -5958,25 +6236,72 @@ impl BotService {
                     "bot_room"
                 },
                 authority,
-            )
-            .await;
+            );
+            tokio::pin!(send_fut);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = timeline_rx.recv(), if timeline_open => {
+                        match res {
+                            Ok(live) => accumulator.handle_live_event(
+                                &live,
+                                &target_session_id,
+                                seq_before,
+                                &room.id,
+                                &target_bot,
+                                &self.events,
+                            ),
+                            Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(broadcast::error::RecvError::Closed) => {
+                                timeline_open = false;
+                            }
+                        }
+                    }
+                    result = &mut send_fut => break result,
+                }
+            }
+        };
+        if timeline_open {
+            loop {
+                match timeline_rx.try_recv() {
+                    Ok(live) => accumulator.handle_live_event(
+                        &live,
+                        &target_session_id,
+                        seq_before,
+                        &room.id,
+                        &target_bot,
+                        &self.events,
+                    ),
+                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::TryRecvError::Empty) => break,
+                    Err(broadcast::error::TryRecvError::Closed) => {
+                        timeline_open = false;
+                        break;
+                    }
+                }
+            }
+        }
 
         match dispatch_result {
             Ok(items) => {
-                let immediate_reply = items.iter().rev().find_map(|item| match &item.payload {
-                    TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
-                        Some(msg.text.clone())
-                    }
-                    _ => None,
-                });
+                let immediate_reply = items
+                    .iter()
+                    .rev()
+                    .find_map(|item| match &item.payload {
+                        TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
+                            Some(msg.text.clone())
+                        }
+                        _ => None,
+                    })
+                    .or_else(|| accumulator.captured_final.take());
                 if let Some(reply_text) = immediate_reply {
                     let posted = self
                         .settle_room_reply(
                             &room.id,
                             &target_bot,
                             &reply_text,
-                            false,
-                            emitted_streaming,
+                            accumulator.streamed_multi_bubble,
+                            accumulator.streaming_emitted,
                         )
                         .await;
                     let trigger_seq = if let Some(guard) = initial_guard.take() {
@@ -6004,13 +6329,9 @@ impl BotService {
                     tokio::spawn(async move {
                         let mut initial_guard = initial_guard;
                         let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
-                        let mut streamed_text = String::new();
-                        let mut saw_final_answer_phase = false;
-                        let mut captured_final: Option<String> = None;
-                        let mut timeline_open = true;
+                        let mut accumulator = accumulator;
+                        let mut timeline_open = timeline_open;
                         let mut session_open = true;
-                        let mut streaming_emitted = emitted_streaming;
-                        let mut streamed_multi_bubble = false;
                         loop {
                             if !timeline_open && !session_open {
                                 break;
@@ -6018,42 +6339,18 @@ impl BotService {
                             let settled = tokio::select! {
                                 res = tokio::time::timeout_at(deadline, timeline_rx.recv()), if timeline_open => {
                                     match res {
-                                        Ok(Ok(live)) if live.session_id == target_session_id && live.sequence > seq_before => {
-                                            match &live.item.payload {
-                                                TimelinePayload::AgentMessageDelta(delta) => {
-                                                    if delta.phase != Some(AgentMessagePhase::Commentary) {
-                                                        if delta.phase == Some(AgentMessagePhase::FinalAnswer) && !saw_final_answer_phase {
-                                                            saw_final_answer_phase = true;
-                                                            streamed_text.clear();
-                                                        }
-                                                        streamed_text.push_str(&delta.text_delta);
-                                                        if !streamed_text.trim().is_empty()
-                                                            && !is_bot_quiet_reply(&streamed_text)
-                                                            && !is_potential_bot_quiet_prefix(&streamed_text)
-                                                        {
-                                                            if split_bot_message_bubbles_streaming(&streamed_text).len() > 1 {
-                                                                streamed_multi_bubble = true;
-                                                            }
-                                                            streaming_emitted = true;
-                                                            let _ = service.events.send(BotEvent::RoomReplyStreaming {
-                                                                room_id: room_id_owned.clone(),
-                                                                bot_id: target_bot_clone.id.clone(),
-                                                                sender_label: target_bot_clone.name.clone(),
-                                                                text: streamed_text.clone(),
-                                                            });
-                                                        }
-                                                    }
-                                                }
-                                                TimelinePayload::AgentMessage(msg)
-                                                    if msg.is_final && !msg.text.trim().is_empty() =>
-                                                {
-                                                    captured_final = Some(msg.text.clone());
-                                                }
-                                                _ => {}
-                                            }
+                                        Ok(Ok(live)) => {
+                                            accumulator.handle_live_event(
+                                                &live,
+                                                &target_session_id,
+                                                seq_before,
+                                                &room_id_owned,
+                                                &target_bot_clone,
+                                                &service.events,
+                                            );
                                             false
                                         }
-                                        Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => false,
+                                        Ok(Err(broadcast::error::RecvError::Lagged(_))) => false,
                                         Ok(Err(broadcast::error::RecvError::Closed)) => {
                                             timeline_open = false;
                                             false
@@ -6081,7 +6378,7 @@ impl BotService {
                                 }
                             };
                             if settled {
-                                let reply = captured_final.or_else(|| {
+                                let reply = accumulator.captured_final.take().or_else(|| {
                                     open_database(&service.db_path)
                                         .ok()
                                         .and_then(|conn| {
@@ -6108,11 +6405,11 @@ impl BotService {
                                                 })
                                         })
                                         .or_else(|| {
-                                            let trimmed = streamed_text.trim();
+                                            let trimmed = accumulator.streamed_text.trim();
                                             if trimmed.is_empty() {
                                                 None
                                             } else {
-                                                Some(streamed_text.clone())
+                                                Some(accumulator.streamed_text.clone())
                                             }
                                         })
                                 });
@@ -6122,8 +6419,8 @@ impl BotService {
                                             &room_id_owned,
                                             &target_bot_clone,
                                             &reply_text,
-                                            streamed_multi_bubble,
-                                            streaming_emitted,
+                                            accumulator.streamed_multi_bubble,
+                                            accumulator.streaming_emitted,
                                         )
                                         .await;
                                     let trigger_seq = if let Some(guard) = initial_guard.take() {
@@ -6147,7 +6444,7 @@ impl BotService {
                                     if let Some(guard) = initial_guard.take() {
                                         guard.finish(false);
                                     }
-                                    if streaming_emitted {
+                                    if accumulator.streaming_emitted {
                                         let _ = service.events.send(BotEvent::RoomReplyCompleted {
                                             room_id: room_id_owned.clone(),
                                             bot_id: target_bot_clone.id.clone(),
@@ -6164,7 +6461,7 @@ impl BotService {
                 }
             }
             Err(_) => {
-                if emitted_streaming {
+                if accumulator.streaming_emitted {
                     self.emit(BotEvent::RoomReplyCompleted {
                         room_id: room.id.clone(),
                         bot_id: target_bot.id.clone(),
@@ -9528,5 +9825,1050 @@ mod tests {
         );
 
         let _ = runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn refresh_live_worker_wakes_drops_stale_and_defers_while_parent_busy() {
+        use vibex_core::{
+            AgentDelegationStatus, SessionRuntimeSelection, VibexUseActor, VibexUseRef,
+            VibexUseTool, VibexUseToolHost,
+        };
+
+        let home = test_tempdir();
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let bots = runtime.bots().clone();
+        let vibex_use = runtime.vibex_use().clone();
+
+        let agent_id = AgentId::parse("claude").unwrap();
+        let profile = vibex_config_switch::ProviderConfigService::new(&bots.service.db_path)
+            .create_agent_model_provider_profile(
+                vibex_core::AgentModelProviderProfileCreateRequest {
+                    agent_id: agent_id.clone(),
+                    display_name: "Offline Wake Test Provider".to_string(),
+                    account_alias: None,
+                    base_url: None,
+                    default_model: Some("test-model".to_string()),
+                    small_model: None,
+                    large_model: None,
+                    configured_models: vec![vibex_core::ProviderConfiguredModel {
+                        id: "test-model".to_string(),
+                        display_name: Some("Test Model".to_string()),
+                        enabled: true,
+                        wire_api: None,
+                        capabilities: Default::default(),
+                    }],
+                    reasoning_effort: None,
+                    sandbox_defaults: None,
+                    network_defaults: None,
+                    permission_defaults: None,
+                    provider_options: None,
+                    secret_references: Vec::new(),
+                },
+            )
+            .expect("create offline test provider profile");
+        let test_runtime_selection =
+            SessionRuntimeSelection::provider(agent_id, profile.id, "test-model");
+
+        let bot = bots
+            .create_bot(CreateBotRequest {
+                name: "Kitty".to_string(),
+                description: None,
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: Some(test_runtime_selection.clone()),
+                autonomy_preset: None,
+                execution_policy: Some(BotExecutionPolicy::DelegateCodeWork),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create bot");
+
+        let home_sid = if let Some(sid) = bot.home_session_id.clone() {
+            sid
+        } else {
+            let home_root = {
+                let conn = bots.service.open().expect("open db");
+                WorkspaceRepository::get(&conn, &bot.home_workspace_id)
+                    .unwrap()
+                    .unwrap()
+                    .1
+                    .root_path
+            };
+            let session = bots
+                .service
+                .manager
+                .create_session(CreateAgentSessionRequest {
+                    runtime: test_runtime_selection.clone(),
+                    workspace_root: home_root,
+                    workspace_mode: WorkspaceMode::CurrentCheckout,
+                    title: Some("Kitty Home".to_string()),
+                    safety: Some(AgentSessionSafety::workspace_write_ask_on_risk()),
+                    session_id: None,
+                    defer_runtime_materialization: true,
+                    tools: SessionToolSettings::default(),
+                })
+                .await
+                .expect("create home session");
+            let conn = bots.service.open().expect("open db");
+            BotSessionRepository::link(
+                &conn,
+                &BotSessionLink {
+                    bot_id: bot.id.clone(),
+                    session_id: session.id.clone(),
+                    kind: BotSessionKind::Home,
+                    external_ref: None,
+                    is_home: true,
+                    created_at_ms: unix_timestamp_ms(),
+                },
+            )
+            .unwrap();
+            BotRepository::set_home_session(&conn, &bot.id, Some(&session.id)).unwrap();
+            session.id
+        };
+
+        // Mark an active owner turn so vibex_delegate is authorized, then create a real delegation.
+        bots.service
+            .active_turn_contexts
+            .lock()
+            .unwrap()
+            .entry(home_sid.clone())
+            .or_default()
+            .push((
+                1,
+                ActiveBotTurnContext {
+                    authority: BotInputAuthority::Owner,
+                    user_turn_text: Some("Check git status".to_string()),
+                    noop_marked: false,
+                    productive_tool_calls: 0,
+                },
+            ));
+
+        let actor = VibexUseActor::new(vibex_use.authority().to_string(), home_sid.clone(), 1);
+        let delegated = vibex_use
+            .call(
+                actor,
+                VibexUseTool::Delegate,
+                serde_json::json!({
+                    "idempotencyKey": "wake-refresh-test-1",
+                    "task": {
+                        "title": "git status check",
+                        "prompt": "Check repository status"
+                    },
+                    "session": {
+                        "kind": "new"
+                    }
+                }),
+            )
+            .await
+            .expect("delegate worker");
+        let child_sid = VibexUseRef::parse(delegated["sessionRef"].as_str().unwrap())
+            .unwrap()
+            .session_id()
+            .unwrap();
+        let delegation_id = {
+            let conn = bots.service.open().expect("open db");
+            AgentDelegationRepository::list_for_parent(&conn, &home_sid)
+                .expect("list parent delegations")
+                .into_iter()
+                .find(|d| d.child_session_id.as_ref() == Some(&child_sid))
+                .expect("delegation created for child session")
+                .id
+        };
+
+        let stale_needs_input = QueuedWorkerWake {
+            bot_id: bot.id.clone(),
+            parent_session_id: home_sid.clone(),
+            delegation_id: delegation_id.clone(),
+            worker_title: "git status check".to_string(),
+            worker_state: AgentSessionState::NeedsInput,
+            evidence: "- Worker `git status check`: state=NeedsInput, phase=active".to_string(),
+        };
+        let stale_idle = QueuedWorkerWake {
+            worker_state: AgentSessionState::Idle,
+            evidence: "- Worker `git status check`: state=Idle, phase=active".to_string(),
+            ..stale_needs_input.clone()
+        };
+
+        // 1. While the worker child session is Running (e.g. after approval), stale wakes are dropped.
+        {
+            let conn = bots.service.open().expect("open db");
+            SessionRepository::update_state(&conn, &child_sid, AgentSessionState::Running)
+                .expect("mark child running");
+        }
+        assert!(
+            bots.service
+                .refresh_live_worker_wakes(vec![stale_needs_input.clone()])
+                .is_empty(),
+            "stale NeedsInput wake must be dropped once worker resumed Running"
+        );
+
+        // 2. When the worker finishes (Idle), duplicate wakes collapse to one with fresh live state.
+        {
+            let conn = bots.service.open().expect("open db");
+            SessionRepository::update_state(&conn, &child_sid, AgentSessionState::Idle)
+                .expect("mark child idle");
+        }
+        let refreshed = bots
+            .service
+            .refresh_live_worker_wakes(vec![stale_needs_input.clone(), stale_idle.clone()]);
+        assert_eq!(refreshed.len(), 1);
+        assert_eq!(refreshed[0].delegation_id, delegation_id);
+        assert_eq!(refreshed[0].worker_state, AgentSessionState::Idle);
+        assert!(refreshed[0].evidence.contains("state=Idle"));
+
+        // 3. While the parent Bot session has an active turn, dispatch_coalesced_wakes defers the wake
+        //    instead of queuing a stale prompt into AgentManager.
+        assert!(bots.service.is_bot_session_busy(&home_sid));
+        bots.service
+            .dispatch_coalesced_wakes(&bot.id, vec![stale_needs_input.clone()])
+            .await;
+        assert!(
+            bots.service.take_ready_deferred_busy_wakes().is_empty(),
+            "deferred wake must remain parked while parent Bot session is busy"
+        );
+
+        // Once the parent turn finishes, the deferred wake becomes ready to drain.
+        bots.service.active_turn_contexts.lock().unwrap().clear();
+        assert!(!bots.service.is_bot_session_busy(&home_sid));
+        let ready = bots.service.take_ready_deferred_busy_wakes();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].0, bot.id);
+        assert_eq!(ready[0].1.len(), 1);
+
+        // 4. Once the Bot has already completed/accepted the delegation, refresh drops the wake completely.
+        {
+            let conn = bots.service.open().expect("open db");
+            AgentDelegationRepository::update_status_if_active(
+                &conn,
+                &delegation_id,
+                AgentDelegationStatus::Completed,
+                Some("accepted by bot"),
+                None,
+            )
+            .expect("complete delegation");
+        }
+        assert!(
+            bots.service
+                .refresh_live_worker_wakes(ready[0].1.clone())
+                .is_empty(),
+            "completed delegation must never emit a lagging worker_wake"
+        );
+
+        let _ = runtime.shutdown().await;
+    }
+
+    #[test]
+    fn room_stream_accumulator_emits_live_deltas_and_suppresses_quiet() {
+        use vibex_core::{AgentMessageDeltaPayload, TimelineItemId, TimelineLiveEvent};
+
+        let (tx, mut rx) = broadcast::channel::<BotEvent>(16);
+        let session_id = VibexSessionId::new();
+        let other_session_id = VibexSessionId::new();
+        let bot = BotRecord {
+            id: BotId::new(),
+            slug: "cat".to_string(),
+            name: "小猫".to_string(),
+            description: String::new(),
+            template_id: Some(BotTemplateId::EngineeringPartner),
+            avatar: Default::default(),
+            reply_style: BotReplyStyle::default(),
+            soul: String::new(),
+            soul_sha256: String::new(),
+            paused: false,
+            first_look_completed: false,
+            default_runtime: None,
+            autonomy_preset: BotAutonomyPreset::default(),
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: SessionToolSettings::default(),
+            execution_policy: BotExecutionPolicy::DelegateCodeWork,
+            allowed_project_ids: Vec::new(),
+            skill_project_ids: Vec::new(),
+            home_workspace_id: vibex_core::WorkspaceId::new(),
+            home_session_id: Some(session_id.clone()),
+            accepted_offers: Vec::new(),
+            memory_config: Default::default(),
+            look_around: Default::default(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            archived_at_ms: None,
+        };
+
+        let make_live = |sid: &VibexSessionId, seq: i64, payload: TimelinePayload| {
+            let kind = match &payload {
+                TimelinePayload::AgentMessageDelta(_) => {
+                    vibex_core::TimelineItemKind::AgentMessageDelta
+                }
+                TimelinePayload::AgentMessage(_) => vibex_core::TimelineItemKind::AgentMessage,
+                _ => vibex_core::TimelineItemKind::SystemNotice,
+            };
+            TimelineLiveEvent {
+                session_id: sid.clone(),
+                sequence: seq,
+                item: TimelineItem {
+                    id: TimelineItemId::new(),
+                    session_id: sid.clone(),
+                    sequence: seq,
+                    timestamp_ms: 1_000 + seq,
+                    source: TimelineSource::Agent,
+                    kind,
+                    payload,
+                    payload_depth: vibex_core::TimelinePayloadDepth::default(),
+                    correlation_id: None,
+                    provider_correlation_id: None,
+                    redaction_state: TimelineRedactionState::None,
+                    execution_attribution: None,
+                },
+            }
+        };
+
+        let mut acc = RoomStreamAccumulator::new(false);
+
+        // Wrong session and stale sequence are ignored.
+        acc.handle_live_event(
+            &make_live(
+                &other_session_id,
+                5,
+                TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                    text_delta: "wrong".into(),
+                    chunk_index: 0,
+                    phase: None,
+                }),
+            ),
+            &session_id,
+            2,
+            "room-1",
+            &bot,
+            &tx,
+        );
+        acc.handle_live_event(
+            &make_live(
+                &session_id,
+                2,
+                TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                    text_delta: "stale".into(),
+                    chunk_index: 0,
+                    phase: None,
+                }),
+            ),
+            &session_id,
+            2,
+            "room-1",
+            &bot,
+            &tx,
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Commentary delta is ignored.
+        acc.handle_live_event(
+            &make_live(
+                &session_id,
+                3,
+                TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                    text_delta: "thinking...".into(),
+                    chunk_index: 0,
+                    phase: Some(AgentMessagePhase::Commentary),
+                }),
+            ),
+            &session_id,
+            2,
+            "room-1",
+            &bot,
+            &tx,
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Incremental FinalAnswer deltas emit live RoomReplyStreaming events and detect [[NEXT]].
+        acc.handle_live_event(
+            &make_live(
+                &session_id,
+                4,
+                TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                    text_delta: "第一段".into(),
+                    chunk_index: 1,
+                    phase: Some(AgentMessagePhase::FinalAnswer),
+                }),
+            ),
+            &session_id,
+            2,
+            "room-1",
+            &bot,
+            &tx,
+        );
+        acc.handle_live_event(
+            &make_live(
+                &session_id,
+                5,
+                TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                    text_delta: "[[NEXT]]第二段".into(),
+                    chunk_index: 2,
+                    phase: Some(AgentMessagePhase::FinalAnswer),
+                }),
+            ),
+            &session_id,
+            2,
+            "room-1",
+            &bot,
+            &tx,
+        );
+        acc.handle_live_event(
+            &make_live(
+                &session_id,
+                6,
+                TimelinePayload::AgentMessage(AgentMessagePayload {
+                    text: "第一段[[NEXT]]第二段".into(),
+                    is_final: true,
+                }),
+            ),
+            &session_id,
+            2,
+            "room-1",
+            &bot,
+            &tx,
+        );
+
+        let first = rx.try_recv().expect("first streaming delta emitted");
+        let second = rx.try_recv().expect("second streaming delta emitted");
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(
+            first,
+            BotEvent::RoomReplyStreaming { ref room_id, ref text, .. }
+                if room_id == "room-1" && text == "第一段"
+        ));
+        assert!(matches!(
+            second,
+            BotEvent::RoomReplyStreaming { ref room_id, ref text, .. }
+                if room_id == "room-1" && text == "第一段[[NEXT]]第二段"
+        ));
+        assert!(acc.streaming_emitted);
+        assert!(acc.streamed_multi_bubble);
+        assert_eq!(acc.captured_final.as_deref(), Some("第一段[[NEXT]]第二段"));
+
+        // Quiet prefix must not emit streaming events.
+        let mut quiet_acc = RoomStreamAccumulator::new(false);
+        quiet_acc.handle_live_event(
+            &make_live(
+                &session_id,
+                7,
+                TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                    text_delta: "[[QU".into(),
+                    chunk_index: 0,
+                    phase: Some(AgentMessagePhase::FinalAnswer),
+                }),
+            ),
+            &session_id,
+            2,
+            "room-1",
+            &bot,
+            &tx,
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(!quiet_acc.streaming_emitted);
+    }
+
+    #[tokio::test]
+    async fn room_turn_streams_deltas_before_completion() {
+        use async_trait::async_trait;
+        use vibex_agent::{
+            ActiveWorkGate, ActiveWorkSnapshot, AgentProvider, JournaledOperation,
+            OperationReconcileOutcome, PreparedAttachment, PreparedProcess, ProviderCreateRequest,
+            ProviderEvent, ProviderSessionHandle, ProviderTurnRequest, ProviderTurnResult,
+            ResolvedRuntimeSelection, RestoreAssessment, RuntimeSelectionResolver,
+            RuntimeSelectionServiceConfig, RuntimeSwitchCoordinator,
+            RuntimeSwitchCoordinatorConfig, RuntimeSwitchStrategy, SwitchIntent,
+            SwitchTargetAssessment, SwitchTargetExecutor,
+        };
+        use vibex_core::{
+            AcpAdapterId, ActiveWorkKind, AgentAuthContextId, AgentMessageDeltaPayload,
+            AgentRuntimeRouteKey, BindingState, NativeStateHomeId, ProviderBinding,
+            ProviderCapabilities, ProviderNativeBinding, RuntimeAuthSource, RuntimeBinding,
+            RuntimeModelSelection, SessionRuntimeConfigState, TransportKind,
+        };
+        use vibex_db::SwitchOperationRecord;
+
+        #[derive(Clone)]
+        struct TestSwitchRuntime {
+            adapter_id: AcpAdapterId,
+            db_path: PathBuf,
+        }
+
+        impl TestSwitchRuntime {
+            fn attachment(&self, intent: &SwitchIntent) -> PreparedAttachment {
+                let conn = open_database(&self.db_path).expect("open db");
+                let generation = vibex_db::AgentSessionRuntimeRepository::get_runtime_state(
+                    &conn,
+                    &intent.session_id,
+                )
+                .expect("read runtime state")
+                .expect("session exists before materialization")
+                .activation_generation
+                .saturating_add(1);
+                let mut config = SessionRuntimeConfigState {
+                    preferred_model: intent.target_selection.model_id().map(str::to_string),
+                    effective_model: intent.target_selection.model_id().map(str::to_string),
+                    preferred_mode: intent.target_selection.mode_id.clone(),
+                    effective_mode: intent.target_selection.mode_id.clone(),
+                    preferred_reasoning_effort: intent.target_selection.reasoning_effort.clone(),
+                    effective_reasoning_effort: intent.target_selection.reasoning_effort.clone(),
+                    state_revision: 1,
+                    ..SessionRuntimeConfigState::default()
+                };
+                config.mark_generation_if_converged(generation);
+                let now = unix_timestamp_ms();
+                let binding_id = intent
+                    .target_binding_id
+                    .clone()
+                    .expect("target binding reserved");
+                PreparedAttachment {
+                    binding: RuntimeBinding {
+                        binding_id: binding_id.clone(),
+                        session_id: intent.session_id.clone(),
+                        agent_id: intent.target_selection.agent_id.clone(),
+                        transport_kind: TransportKind::Acp,
+                        auth_source: intent.target_selection.auth_source.clone(),
+                        auth_source_revision: intent.target_auth_source_revision,
+                        adapter_id: intent.target_adapter_id.clone(),
+                        adapter_version: "test-adapter-v1".to_string(),
+                        adapter_compatibility_identity: "test-adapter-compatible-v1".to_string(),
+                        native_session_id: Some(format!("test-native-{}", binding_id.as_str())),
+                        native_state_home_id: NativeStateHomeId::new(),
+                        provider_resume_identity: None,
+                        process_spawn_fingerprint: "test-process-fingerprint".to_string(),
+                        session_runtime_config_state: config,
+                        capability_snapshot: None,
+                        restore_compatibility_key: None,
+                        last_context_sequence: 0,
+                        last_summary_sequence: 0,
+                        context_bridge_version: 0,
+                        activation_generation: generation,
+                        binding_state: BindingState::Preparing,
+                        created_by_switch_id: Some(intent.switch_id.clone()),
+                        created_at_ms: now,
+                        updated_at_ms: now,
+                    },
+                    opaque_handle: "test-attachment".to_string(),
+                    restore_result: None,
+                }
+            }
+        }
+
+        #[async_trait]
+        impl RuntimeSelectionResolver for TestSwitchRuntime {
+            async fn resolve(
+                &self,
+                _session_id: &VibexSessionId,
+                selection: &SessionRuntimeSelection,
+                preferred_adapter_id: Option<&AcpAdapterId>,
+            ) -> VibexResult<ResolvedRuntimeSelection> {
+                Ok(ResolvedRuntimeSelection {
+                    adapter_id: preferred_adapter_id
+                        .cloned()
+                        .unwrap_or_else(|| self.adapter_id.clone()),
+                    auth_source_revision: 1,
+                    selection: selection.clone(),
+                    session_config: None,
+                })
+            }
+        }
+
+        #[async_trait]
+        impl SwitchTargetExecutor for TestSwitchRuntime {
+            async fn assess_target(
+                &self,
+                _intent: &SwitchIntent,
+            ) -> VibexResult<SwitchTargetAssessment> {
+                Ok(SwitchTargetAssessment {
+                    same_route: false,
+                    process_config_changed: true,
+                    session_scoped_changes_only: false,
+                    live_ops_supported: false,
+                    exact_descriptor: false,
+                    runtime_evidence_verified: false,
+                    projection_fingerprint_matches: false,
+                    active_turn: false,
+                    restore: RestoreAssessment::Incompatible,
+                    resumable_historical_binding: false,
+                    supports_client_idempotency: true,
+                })
+            }
+
+            async fn ensure_process(
+                &self,
+                _intent: &SwitchIntent,
+                _operation: &JournaledOperation,
+            ) -> VibexResult<PreparedProcess> {
+                Ok(PreparedProcess {
+                    opaque_handle: "test-process".to_string(),
+                })
+            }
+
+            async fn reacquire_process(
+                &self,
+                _intent: &SwitchIntent,
+            ) -> VibexResult<PreparedProcess> {
+                Ok(PreparedProcess {
+                    opaque_handle: "test-process".to_string(),
+                })
+            }
+
+            async fn restore_or_create_session(
+                &self,
+                intent: &SwitchIntent,
+                _process: &PreparedProcess,
+                _strategy: RuntimeSwitchStrategy,
+                _operation: &JournaledOperation,
+            ) -> VibexResult<PreparedAttachment> {
+                Ok(self.attachment(intent))
+            }
+
+            async fn recover_attachment(
+                &self,
+                intent: &SwitchIntent,
+                _operation: &SwitchOperationRecord,
+            ) -> VibexResult<PreparedAttachment> {
+                Ok(self.attachment(intent))
+            }
+
+            async fn acquire_prepared(
+                &self,
+                _intent: &SwitchIntent,
+                binding: &RuntimeBinding,
+            ) -> VibexResult<PreparedAttachment> {
+                Ok(PreparedAttachment {
+                    binding: binding.clone(),
+                    opaque_handle: "test-attachment".to_string(),
+                    restore_result: None,
+                })
+            }
+
+            async fn apply_session_config(
+                &self,
+                _intent: &SwitchIntent,
+                _attachment: &PreparedAttachment,
+                _operation: &JournaledOperation,
+            ) -> VibexResult<()> {
+                Ok(())
+            }
+
+            async fn apply_live_mutation(
+                &self,
+                _intent: &SwitchIntent,
+                _attachment: &PreparedAttachment,
+                _operation: &JournaledOperation,
+            ) -> VibexResult<()> {
+                Ok(())
+            }
+
+            async fn revalidate_prepared(
+                &self,
+                _intent: &SwitchIntent,
+                _attachment: &PreparedAttachment,
+            ) -> VibexResult<()> {
+                Ok(())
+            }
+
+            async fn activate(
+                &self,
+                _intent: &SwitchIntent,
+                _attachment: &PreparedAttachment,
+                _activation_generation: i64,
+            ) -> VibexResult<()> {
+                Ok(())
+            }
+
+            async fn cleanup_target(
+                &self,
+                _intent: &SwitchIntent,
+                _attachment: Option<&PreparedAttachment>,
+            ) -> VibexResult<()> {
+                Ok(())
+            }
+
+            async fn reconcile_operation(
+                &self,
+                _intent: &SwitchIntent,
+                _operation: &SwitchOperationRecord,
+            ) -> VibexResult<OperationReconcileOutcome> {
+                Ok(OperationReconcileOutcome::NotFound)
+            }
+        }
+
+        #[async_trait]
+        impl ActiveWorkGate for TestSwitchRuntime {
+            async fn probe(&self, _session_id: &VibexSessionId) -> VibexResult<ActiveWorkSnapshot> {
+                Ok(ActiveWorkSnapshot::default())
+            }
+
+            async fn set_prompt_gate(
+                &self,
+                _session_id: &VibexSessionId,
+                _closed: bool,
+            ) -> VibexResult<()> {
+                Ok(())
+            }
+
+            async fn cancel(
+                &self,
+                _session_id: &VibexSessionId,
+                _kind: ActiveWorkKind,
+                _operation: &JournaledOperation,
+            ) -> VibexResult<()> {
+                Ok(())
+            }
+        }
+
+        struct StreamingRoomTestProvider {
+            release_turn: Arc<Notify>,
+            auth_context_id: AgentAuthContextId,
+        }
+
+        #[async_trait]
+        impl AgentProvider for StreamingRoomTestProvider {
+            fn kind(&self) -> ProviderKind {
+                ProviderKind::Acp
+            }
+
+            fn capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities::conservative(ProviderKind::Acp, "room-streaming-test")
+            }
+
+            async fn create_session(
+                &self,
+                request: ProviderCreateRequest,
+            ) -> VibexResult<ProviderSessionHandle> {
+                let now = unix_timestamp_ms();
+                let mut native = ProviderNativeBinding::empty();
+                native.native_session_id = Some(format!("mock-{}", BotWaitId::new().as_str()));
+                Ok(ProviderSessionHandle {
+                    binding: ProviderBinding {
+                        session_id: request.session_id,
+                        provider_kind: ProviderKind::Acp,
+                        auth_source: RuntimeAuthSource::agent_account(self.auth_context_id.clone()),
+                        auth_source_revision: 0,
+                        native,
+                        created_at_ms: now,
+                        updated_at_ms: now,
+                    },
+                    capabilities: self.capabilities(),
+                })
+            }
+
+            async fn resume_session(
+                &self,
+                binding: ProviderBinding,
+            ) -> VibexResult<ProviderSessionHandle> {
+                Ok(ProviderSessionHandle {
+                    binding,
+                    capabilities: self.capabilities(),
+                })
+            }
+
+            async fn prepare_turn_execution(
+                &self,
+                _handle: &ProviderSessionHandle,
+                request: &ProviderTurnRequest,
+            ) -> VibexResult<Option<vibex_agent::ProviderTurnExecutionIdentity>> {
+                Ok(request.execution_identity.clone())
+            }
+
+            async fn send_turn(
+                &self,
+                _handle: ProviderSessionHandle,
+                request: ProviderTurnRequest,
+            ) -> VibexResult<ProviderTurnResult> {
+                if let Some(sender) = request.event_sender.as_ref() {
+                    let _ = sender.send(ProviderEvent::agent(TimelinePayload::AgentMessageDelta(
+                        AgentMessageDeltaPayload {
+                            text_delta: "第一部分".to_string(),
+                            chunk_index: 0,
+                            phase: Some(AgentMessagePhase::FinalAnswer),
+                        },
+                    )));
+                }
+                // Hold the turn open until the test confirms it already observed the live
+                // RoomReplyStreaming event while send_bot_message is still in flight.
+                self.release_turn.notified().await;
+                if let Some(sender) = request.event_sender.as_ref() {
+                    let _ = sender.send(ProviderEvent::agent(TimelinePayload::AgentMessageDelta(
+                        AgentMessageDeltaPayload {
+                            text_delta: "，第二部分".to_string(),
+                            chunk_index: 1,
+                            phase: Some(AgentMessagePhase::FinalAnswer),
+                        },
+                    )));
+                }
+                Ok(ProviderTurnResult {
+                    stop_reason: Some("end_turn".to_string()),
+                    events: vec![ProviderEvent::agent(TimelinePayload::AgentMessage(
+                        AgentMessagePayload {
+                            text: "第一部分，第二部分".to_string(),
+                            is_final: true,
+                        },
+                    ))],
+                    binding_update: None,
+                    completed: true,
+                })
+            }
+        }
+
+        let home = test_tempdir();
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let runtime_catalog = Arc::clone(&runtime.bots().service.runtime_catalog);
+        let _ = runtime.shutdown().await;
+
+        let db_path = home.path().join("room-stream-test.sqlite");
+        let agent_id = AgentId::parse("claude").expect("claude agent id");
+        let adapter_id = vibex_core::default_acp_adapter_id(&agent_id);
+        let release_turn = Arc::new(Notify::new());
+        let mut custom_manager = AgentManager::new(&db_path).expect("create test agent manager");
+        let auth_context_id = {
+            let conn = open_database(&db_path).expect("open migrated test db");
+            let initial = vibex_db::AgentAuthContextRepository::ensure_default(&conn, &agent_id)
+                .expect("ensure default claude auth context");
+            vibex_db::AgentAuthContextRepository::compare_and_set(
+                &conn,
+                &initial.id,
+                initial.revision,
+                vibex_core::AgentAuthContextStatus::Authenticated,
+                None,
+                Some("test-login"),
+                Some(unix_timestamp_ms()),
+                false,
+            )
+            .expect("mark test auth context authenticated")
+            .id
+        };
+        let provider = Arc::new(StreamingRoomTestProvider {
+            release_turn: Arc::clone(&release_turn),
+            auth_context_id: auth_context_id.clone(),
+        });
+        custom_manager
+            .register_runtime(
+                AgentRuntimeRouteKey {
+                    agent_id: agent_id.clone(),
+                    transport_kind: TransportKind::Acp,
+                    adapter_id: adapter_id.clone(),
+                },
+                provider,
+            )
+            .expect("register streaming test provider");
+
+        let custom_manager = Arc::new(custom_manager);
+        let switch_runtime = Arc::new(TestSwitchRuntime {
+            adapter_id,
+            db_path: db_path.clone(),
+        });
+        let switch_coordinator = RuntimeSwitchCoordinator::new(
+            &db_path,
+            switch_runtime.clone(),
+            switch_runtime.clone(),
+            RuntimeSwitchCoordinatorConfig {
+                lease_duration_ms: 1_000,
+                idle_poll_interval: Duration::from_millis(1),
+            },
+        )
+        .expect("create test switch coordinator");
+        let custom_runtime_selection = Arc::new(
+            RuntimeSelectionService::new(
+                switch_coordinator,
+                switch_runtime,
+                RuntimeSelectionServiceConfig {
+                    seamless_wait_deadline_ms: 1_000,
+                    poll_interval: Duration::from_millis(1),
+                    broadcast_capacity: 16,
+                },
+            )
+            .expect("create test runtime selection service"),
+        );
+        custom_manager
+            .install_runtime_selection_service(&custom_runtime_selection)
+            .expect("install runtime selection service");
+        let message_submission = Arc::new(
+            vibex_agent::MessageSubmissionCoordinator::new(
+                &db_path,
+                custom_runtime_selection.clone(),
+                vibex_agent::manager_message_dispatcher(&custom_manager),
+                vibex_agent::MessageSubmissionCoordinatorConfig {
+                    poll_interval: Duration::from_millis(1),
+                    fallback_poll_interval: Duration::from_millis(1),
+                },
+            )
+            .expect("create message submission coordinator"),
+        );
+        custom_manager
+            .install_message_submission_coordinator(&message_submission)
+            .expect("install message submission coordinator");
+
+        let bots = BotHandle::new(
+            home.path().to_path_buf(),
+            db_path.clone(),
+            custom_manager,
+            custom_runtime_selection,
+            runtime_catalog,
+            "test-host".to_string(),
+            false,
+        );
+
+        let bot = bots
+            .create_bot(CreateBotRequest {
+                name: "StreamCat".to_string(),
+                description: Some("Streaming test bot".to_string()),
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: Some(SessionRuntimeSelection {
+                    agent_id,
+                    auth_source: RuntimeAuthSource::agent_account(auth_context_id),
+                    model: RuntimeModelSelection::AgentDefault,
+                    reasoning_effort: None,
+                    mode_id: None,
+                    config_values: Default::default(),
+                }),
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create bot");
+
+        let room = bots
+            .create_bot_room(CreateBotRoomRequest {
+                title: "Stream Room".to_string(),
+                lead_bot_id: Some(bot.id.clone()),
+                member_bot_ids: vec![bot.id.clone()],
+                group_id: None,
+                reply_mode: Some(BotRoomReplyMode::All),
+            })
+            .expect("create room");
+
+        let mut events_rx = bots.subscribe_events();
+        let bots_for_route = bots.clone();
+        let room_id_for_route = room.id.clone();
+        let route_task = tokio::spawn(async move {
+            bots_for_route
+                .route_bot_room_message(
+                    &room_id_for_route,
+                    "Owner",
+                    "hello streaming room".to_string(),
+                    Vec::new(),
+                )
+                .await
+        });
+
+        // Must observe the first live streaming chunk BEFORE releasing the turn.
+        let mut seen_events: Vec<String> = Vec::new();
+        let saw_first_chunk = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events_rx.recv().await {
+                    Ok(BotEvent::RoomReplyStreaming {
+                        room_id,
+                        bot_id,
+                        text,
+                        ..
+                    }) if room_id == room.id && bot_id == bot.id && text == "第一部分" => {
+                        return Ok(true);
+                    }
+                    Ok(BotEvent::RoomReplyCompleted { room_id, bot_id })
+                        if room_id == room.id && bot_id == bot.id =>
+                    {
+                        return Ok(false);
+                    }
+                    Ok(ev) => {
+                        seen_events.push(format!("{ev:?}"));
+                        continue;
+                    }
+                    Err(err) => return Err(format!("events_rx error: {err}")),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|err| {
+            panic!(
+                "timed out waiting for live RoomReplyStreaming chunk: {err:?}; seen_events={seen_events:?}; route_finished={}",
+                route_task.is_finished()
+            )
+        })
+        .unwrap_or_else(|err| panic!("unexpected failure before first chunk: {err}; seen_events={seen_events:?}"));
+        if !saw_first_chunk {
+            let sessions = bots.list_bot_sessions(&bot.id).unwrap_or_default();
+            let timeline_dump: Vec<_> = sessions
+                .iter()
+                .map(|link| {
+                    let conn = bots.service.open().expect("open db");
+                    let items = TimelineRepository::fetch_before(&conn, &link.session_id, None, 20)
+                        .map(|p| p.items)
+                        .unwrap_or_default();
+                    let selection = bots
+                        .service
+                        .runtime_selection
+                        .get_selection_state(&link.session_id);
+                    (link.session_id.clone(), selection, items)
+                })
+                .collect();
+            panic!(
+                "expected live RoomReplyStreaming text delta while send_turn was still in flight; seen_events={seen_events:?}; sessions={timeline_dump:?}"
+            );
+        }
+
+        // Now let the provider finish streaming the second chunk and settle the turn.
+        release_turn.notify_one();
+
+        let (saw_second_chunk, saw_completed) =
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut second = false;
+                loop {
+                    match events_rx.recv().await {
+                        Ok(BotEvent::RoomReplyStreaming {
+                            room_id,
+                            bot_id,
+                            text,
+                            ..
+                        }) if room_id == room.id
+                            && bot_id == bot.id
+                            && text == "第一部分，第二部分" =>
+                        {
+                            second = true;
+                        }
+                        Ok(BotEvent::RoomReplyCompleted { room_id, bot_id })
+                            if room_id == room.id && bot_id == bot.id =>
+                        {
+                            return (second, true);
+                        }
+                        Ok(_) => continue,
+                        Err(_) => return (second, false),
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for room turn completion");
+        assert!(saw_second_chunk, "expected second live streaming chunk");
+        assert!(saw_completed, "expected RoomReplyCompleted");
+
+        route_task
+            .await
+            .expect("route task join")
+            .expect("route room message succeeded");
+
+        let messages = bots
+            .list_bot_room_messages(&room.id, Some(10))
+            .expect("list room messages");
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.sender_kind == BotRoomSenderKind::Bot && m.text == "第一部分，第二部分"),
+            "expected settled bot reply persisted in room messages, got {messages:?}"
+        );
     }
 }
