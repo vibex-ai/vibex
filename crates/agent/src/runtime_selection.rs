@@ -908,7 +908,8 @@ impl RuntimeSelectionService {
                             );
                         break;
                     }
-                    _ => break,
+                    Err(error) if crate::storage_retry::is_transient_storage_error(&error) => {}
+                    Ok(None) | Err(_) => break,
                 }
                 if driver
                     .as_ref()

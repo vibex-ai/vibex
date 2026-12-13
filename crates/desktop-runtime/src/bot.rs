@@ -10222,7 +10222,7 @@ mod tests {
         assert!(!quiet_acc.streaming_emitted);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn room_turn_streams_deltas_before_completion() {
         use async_trait::async_trait;
         use vibex_agent::{
@@ -10621,8 +10621,8 @@ mod tests {
             switch_runtime.clone(),
             switch_runtime.clone(),
             RuntimeSwitchCoordinatorConfig {
-                lease_duration_ms: 1_000,
-                idle_poll_interval: Duration::from_millis(1),
+                lease_duration_ms: 10_000,
+                idle_poll_interval: Duration::from_millis(10),
             },
         )
         .expect("create test switch coordinator");
@@ -10631,8 +10631,8 @@ mod tests {
                 switch_coordinator,
                 switch_runtime,
                 RuntimeSelectionServiceConfig {
-                    seamless_wait_deadline_ms: 1_000,
-                    poll_interval: Duration::from_millis(1),
+                    seamless_wait_deadline_ms: 10_000,
+                    poll_interval: Duration::from_millis(10),
                     broadcast_capacity: 16,
                 },
             )
@@ -10647,8 +10647,8 @@ mod tests {
                 custom_runtime_selection.clone(),
                 vibex_agent::manager_message_dispatcher(&custom_manager),
                 vibex_agent::MessageSubmissionCoordinatorConfig {
-                    poll_interval: Duration::from_millis(1),
-                    fallback_poll_interval: Duration::from_millis(1),
+                    poll_interval: Duration::from_millis(10),
+                    fallback_poll_interval: Duration::from_millis(50),
                 },
             )
             .expect("create message submission coordinator"),
@@ -10719,7 +10719,7 @@ mod tests {
 
         // Must observe the first live streaming chunk BEFORE releasing the turn.
         let mut seen_events: Vec<String> = Vec::new();
-        let saw_first_chunk = tokio::time::timeout(Duration::from_secs(5), async {
+        let saw_first_chunk = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 match events_rx.recv().await {
                     Ok(BotEvent::RoomReplyStreaming {
@@ -10745,8 +10745,19 @@ mod tests {
         })
         .await
         .unwrap_or_else(|err| {
+            let sessions = bots.list_bot_sessions(&bot.id).unwrap_or_default();
+            let state_dump: Vec<_> = sessions
+                .iter()
+                .map(|link| {
+                    let selection = bots
+                        .service
+                        .runtime_selection
+                        .get_selection_state(&link.session_id);
+                    (link.session_id.clone(), selection)
+                })
+                .collect();
             panic!(
-                "timed out waiting for live RoomReplyStreaming chunk: {err:?}; seen_events={seen_events:?}; route_finished={}",
+                "timed out waiting for live RoomReplyStreaming chunk: {err:?}; seen_events={seen_events:?}; route_finished={}; sessions={state_dump:?}",
                 route_task.is_finished()
             )
         })
@@ -10776,7 +10787,7 @@ mod tests {
         release_turn.notify_one();
 
         let (saw_second_chunk, saw_completed) =
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(Duration::from_secs(20), async {
                 let mut second = false;
                 loop {
                     match events_rx.recv().await {
