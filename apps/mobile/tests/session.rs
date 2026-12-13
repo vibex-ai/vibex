@@ -5231,12 +5231,42 @@ fn bot_sidebar_chat_banner_activity_and_needs_you_wire_end_to_end() {
     config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1600.0));
     let mut app = Headless::start(config).unwrap();
 
-    // 1. Dedicated floating Bot chat header + inline offer card render above the conversation.
+    // 1. Dedicated floating Bot chat header renders, while project-authorization
+    // offers stay hidden in direct chat (project access lives in Bot Detail -> Computer).
     app.wait_for("id:mobile-bot-chat-header-avatar").unwrap();
     app.wait_for("Nova").unwrap();
-    app.wait_for("Authorize access to vibex").unwrap();
-    app.press("role:button[Authorize project]").unwrap();
-    app.wait_for("Authorized").unwrap();
+    assert!(
+        !app.screen().matches("Authorize access to vibex").unwrap(),
+        "direct Bot chat must not render the top authorize-project offer banner"
+    );
+    assert!(
+        !app.screen()
+            .matches("role:button[Authorize project]")
+            .unwrap(),
+        "direct Bot chat must not render the authorize-project action button"
+    );
+    app.wait_for("Message Nova…").unwrap();
+
+    // Bot menu omits Workbench, and swiping left from Bot chat cannot open Workbench.
+    app.press("role:button[Bot menu]").unwrap();
+    app.wait_for("Bot details").unwrap();
+    assert!(
+        !app.screen().matches("Workbench").unwrap(),
+        "Bot menu must not offer Workbench"
+    );
+    app.back().unwrap();
+    app.wait_for_gone("Bot details", std::time::Duration::from_secs(3))
+        .unwrap();
+    app.drag(
+        "id:transcript",
+        nsh_core::geometry::Point::new(px(-140.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        !app.screen().matches("role:button[Changes]").unwrap(),
+        "swiping left on a Bot chat must not open Workbench"
+    );
 
     // 2. Tapping the centered Bot avatar/name opens the full-screen Desktop-aligned Bot Detail page.
     app.press("id:mobile-bot-chat-header-avatar").unwrap();

@@ -212,6 +212,37 @@ pub fn spinner(size: f32, color: impl Fn() -> Hsla + Copy + 'static) -> View {
     }
 }
 
+/// Three horizontal pulsing dots for Bot chat typing bubbles, driven on the
+/// platform's own animation clock.
+pub fn typing_dots(color: impl Fn() -> Hsla + Copy + 'static) -> View {
+    const DOTS: usize = 3;
+    const STOPS: usize = 24;
+    let clock = ActivityClock::with_lap(1100.0);
+    let stops: Vec<f32> = (0..=STOPS).map(|step| step as f32 / STOPS as f32).collect();
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .h(px(18.0))
+        .children((0..DOTS).map(move |index| {
+            let dot = view().w(px(6.0)).h(px(6.0)).rounded_full().bg(color);
+            if clock.moving {
+                let offset = index as f32 / DOTS as f32;
+                let levels: Vec<f32> = stops
+                    .iter()
+                    .map(|&stop| {
+                        let phase = (stop - offset).rem_euclid(1.0);
+                        let intensity = 0.5 + 0.5 * (phase * std::f32::consts::TAU).cos();
+                        0.28 + 0.72 * intensity
+                    })
+                    .collect();
+                dot.bind_opacity(&clock.phase.interpolate(&stops, &levels))
+            } else {
+                dot.opacity(if index == 1 { 0.8 } else { 0.45 })
+            }
+        }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

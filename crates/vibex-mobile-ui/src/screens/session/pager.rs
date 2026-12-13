@@ -83,6 +83,9 @@ pub struct Pager {
     /// Whether the workbench has been opened at all: its surfaces are made on
     /// the first visit.
     workbench_made: Signal<bool>,
+    /// Whether the right-side workbench page is available for the active conversation.
+    /// Disabled in Bot chats (which have no project workbench right screen).
+    workbench_enabled: Signal<bool>,
     /// Counts settles, so a finished animation only tidies up after itself.
     run: Stored<u64>,
     drag_page: Stored<Option<ShellPage>>,
@@ -139,6 +142,7 @@ impl Pager {
             sessions_shown: signal(false),
             workbench_shown: signal(false),
             workbench_made: signal(false),
+            workbench_enabled: signal(true),
             run: stored(0),
             drag_page: stored(None),
             active_selections: stored(HashMap::new()),
@@ -229,7 +233,27 @@ impl Pager {
         }
     }
 
+    /// Enables or disables the right-side workbench page (disabled in Bot chats).
+    pub fn set_workbench_enabled(self, enabled: bool) {
+        if self.workbench_enabled.get_untracked() == enabled {
+            return;
+        }
+        self.workbench_enabled.set(enabled);
+        if !enabled {
+            self.gate_workbench.set(0.0);
+            self.workbench_shown.set(false);
+            if self.page_untracked() == ShellPage::Workbench {
+                self.settle(ShellPage::Home);
+            }
+        }
+    }
+
     pub(super) fn show_initial(self, page: ShellPage) {
+        let page = if page == ShellPage::Workbench && !self.workbench_enabled.get_untracked() {
+            ShellPage::Home
+        } else {
+            page
+        };
         self.arm(page);
         self.page.set(page);
         self.sync_text_selecting();
@@ -238,6 +262,9 @@ impl Pager {
 
     /// Slides `page` in, or back to the conversation for [`ShellPage::Home`].
     pub fn open(self, page: ShellPage) {
+        if page == ShellPage::Workbench && !self.workbench_enabled.get_untracked() {
+            return;
+        }
         self.settle(page);
     }
 
@@ -294,6 +321,12 @@ impl Pager {
                 self.workbench_shown.set(false);
             }
             ShellPage::Workbench => {
+                if !self.workbench_enabled.get_untracked() {
+                    self.gate_sessions.set(0.0);
+                    self.gate_workbench.set(0.0);
+                    self.workbench_shown.set(false);
+                    return;
+                }
                 self.gate_sessions.set(0.0);
                 self.gate_workbench.set(1.0);
                 self.workbench_made.set(true);
@@ -306,6 +339,11 @@ impl Pager {
 
     /// Animates to `target` and tidies up when the page lands.
     fn settle(self, target: ShellPage) {
+        let target = if target == ShellPage::Workbench && !self.workbench_enabled.get_untracked() {
+            ShellPage::Home
+        } else {
+            target
+        };
         let run = self.run.get().wrapping_add(1);
         self.run.replace(run);
         self.drag_page.replace(None);
@@ -365,37 +403,54 @@ impl Pager {
         } else {
             event.velocity_x
         };
-        let page = match from {
-            ShellPage::Home if delta > 0.0 => Some(ShellPage::Sessions),
-            ShellPage::Home if delta < 0.0 => Some(ShellPage::Workbench),
-            ShellPage::Home => None,
-            page => Some(page),
-        };
-        self.drag_page.replace(page);
-        if let Some(page) = page {
-            self.arm(page);
-        } else {
-            self.gate_sessions.set(1.0);
-            self.gate_workbench.set(1.0);
-            self.sessions_shown.set(true);
-            self.workbench_made.set(true);
-            self.workbench_shown.set(true);
+        let workbench_enabled = self.workbench_enabled.get_untracked();
+        match pan_start_target(from, delta, workbench_enabled) {
+            PanStartTarget::Page(page) => {
+                self.drag_page.replace(Some(page));
+                self.arm(page);
+            }
+            PanStartTarget::Either => {
+                self.drag_page.replace(None);
+                self.gate_sessions.set(1.0);
+                self.gate_workbench.set(1.0);
+                self.sessions_shown.set(true);
+                self.workbench_made.set(true);
+                self.workbench_shown.set(true);
+            }
+            PanStartTarget::Blocked => {
+                self.drag_page.replace(Some(ShellPage::Home));
+                self.gate_sessions.set(0.0);
+                self.gate_workbench.set(0.0);
+                self.sessions_shown.set(false);
+                self.workbench_shown.set(false);
+            }
         }
     }
 
     /// The drag was let go: settle on the page the release asks for.
     fn pan_ended(self, event: &PanEvent) {
         let from = self.page.get_untracked();
+        let workbench_enabled = self.workbench_enabled.get_untracked();
         let value = event
             .value_x
             .unwrap_or(self.rest(from) + event.translation.x.0);
         let moved = self.drag_page.replace(None).unwrap_or({
-            if value >= 0.0 {
+            if value >= 0.0 || !workbench_enabled {
                 ShellPage::Sessions
             } else {
                 ShellPage::Workbench
             }
         });
+        if moved == ShellPage::Home || (moved == ShellPage::Workbench && !workbench_enabled) {
+            if from == ShellPage::Home {
+                self.drag.set(0.0);
+                self.sessions_shown.set(false);
+                self.workbench_shown.set(false);
+            } else {
+                self.settle(ShellPage::Home);
+            }
+            return;
+        }
         let direction = moved.open_offset();
         let reveal = (value / self.width_now() * direction).clamp(0.0, 1.0);
         let target = if event.cancelled {
@@ -414,6 +469,26 @@ impl Pager {
             motion::tick();
         }
         self.settle(target);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanStartTarget {
+    Page(ShellPage),
+    Either,
+    Blocked,
+}
+
+fn pan_start_target(from: ShellPage, delta: f32, workbench_enabled: bool) -> PanStartTarget {
+    match from {
+        ShellPage::Home if delta > 0.0 => PanStartTarget::Page(ShellPage::Sessions),
+        ShellPage::Home if delta < 0.0 && workbench_enabled => {
+            PanStartTarget::Page(ShellPage::Workbench)
+        }
+        ShellPage::Home if delta < 0.0 => PanStartTarget::Blocked,
+        ShellPage::Home if !workbench_enabled => PanStartTarget::Page(ShellPage::Sessions),
+        ShellPage::Home => PanStartTarget::Either,
+        page => PanStartTarget::Page(page),
     }
 }
 
@@ -574,5 +649,29 @@ mod tests {
     fn a_diagonal_fling_is_not_a_swipe() {
         // Fast, but mostly along the other axis: travel decides.
         assert!(!release_opens(0.05, 100.0, 900.0, false));
+    }
+
+    #[test]
+    fn disabled_workbench_blocks_left_swipe_from_home() {
+        assert_eq!(
+            pan_start_target(ShellPage::Home, -12.0, false),
+            PanStartTarget::Blocked
+        );
+        assert_eq!(
+            pan_start_target(ShellPage::Home, 0.0, false),
+            PanStartTarget::Page(ShellPage::Sessions)
+        );
+        assert_eq!(
+            pan_start_target(ShellPage::Home, 12.0, false),
+            PanStartTarget::Page(ShellPage::Sessions)
+        );
+        assert_eq!(
+            pan_start_target(ShellPage::Home, -12.0, true),
+            PanStartTarget::Page(ShellPage::Workbench)
+        );
+        assert_eq!(
+            pan_start_target(ShellPage::Home, 0.0, true),
+            PanStartTarget::Either
+        );
     }
 }

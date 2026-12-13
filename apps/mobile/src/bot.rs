@@ -25,7 +25,7 @@ use vibex_core::{
     BotSuggestionStatus, BotTodayDigest, BotUpNextSuggestion, BotWait, BotWaitId,
     FirstLookStepStatus, ForgetBotMemoryRequest, PermissionResolution, PermissionResponseKind,
     ProjectId, RequestId, ResolvePermissionRequest, ScheduledTask, ScheduledTaskSchedule,
-    ScheduledTaskStatus, UpdateBotRequest, VibexSessionId, WorkspaceId,
+    ScheduledTaskStatus, UpdateBotRequest, VibexSessionId,
 };
 
 use crate::{bot_avatar::MobileAvatarClock, session::detach};
@@ -38,10 +38,7 @@ use vibex_mobile_ui::{
             BotMemoryTopicRowView, BotRoomRowView, BotRoutineRowView, BotTodaySummaryView,
             BotUpNextRowView, BotWaitRowView, BotWorkerRowView,
         },
-        bot_chat::{
-            BotAvatarRenderer, BotChatBannerHost, BotChatBannerView, BotOfferCardView,
-            BotSidebarRowView,
-        },
+        bot_chat::{BotAvatarRenderer, BotChatBannerHost, BotChatBannerView, BotSidebarRowView},
         needs_you_inbox::{NeedsYouCardView, NeedsYouInboxHost, SnoozePresetView},
         session::BotSessionHost,
     },
@@ -235,6 +232,11 @@ impl BotController {
     /// regular Projects/Sessions tree.
     pub(crate) fn excluded_ids(&self) -> Signal<BotExcludedIds> {
         self.excluded_ids
+    }
+
+    /// Reactive banner for the currently active Bot chat, if any.
+    pub(crate) fn chat_banner(&self) -> Signal<Option<BotChatBannerView>> {
+        self.chat_banner
     }
 
     /// Returns whether Desktop's `developer.vibex_bot_beta` feature toggle is enabled.
@@ -504,7 +506,6 @@ impl BotController {
             return;
         }
         let active_session = self.active_session.borrow().clone();
-        let spaces = self.workspaces.get_untracked();
         let sessions = self.session_records.get_untracked();
         let unread_sessions = self.unread_sessions.get_untracked();
         let local_unread = self.local_unread_bots.borrow().clone();
@@ -531,7 +532,7 @@ impl BotController {
                 .statuses
                 .iter()
                 .find(|status| &status.bot.id == bot_id)
-                .map(|status| project_chat_banner(status, &cache.statuses, &spaces, locale))
+                .map(|status| project_chat_banner(status, locale))
         });
         let total_needs_you = cache.needs_you.len();
         let has_bots = !cache.statuses.is_empty();
@@ -2127,60 +2128,8 @@ fn project_managed_sessions(
         .collect()
 }
 
-fn project_inline_offers(
-    bot: &BotRecord,
-    all_statuses: &[BotStatusSnapshot],
-    workspaces: &[WorkspaceSummary],
-    locale: vibex_ui::locale::Locale,
-) -> Vec<BotOfferCardView> {
-    if !bot.allowed_project_ids.is_empty() {
-        return Vec::new();
-    }
-    let bot_home_workspaces: HashSet<&WorkspaceId> = all_statuses
-        .iter()
-        .map(|status| &status.bot.home_workspace_id)
-        .collect();
-    for space in workspaces {
-        if bot_home_workspaces.contains(&space.workspace.id)
-            || vibex_core::is_bot_home_root_path(&space.workspace.root_path, None)
-        {
-            continue;
-        }
-        let offer_id = format!("authorize_project:{}", space.project.id.as_str());
-        if bot
-            .accepted_offers
-            .iter()
-            .any(|accepted| accepted == &offer_id)
-        {
-            continue;
-        }
-        return vec![BotOfferCardView {
-            offer_id,
-            title: locale.text_filled(
-                "Authorize access to {project}",
-                "授权访问 {project}",
-                "授權存取 {project}",
-                &[("project", space.project.name.clone())],
-            ),
-            description: locale.text_filled(
-                "Allow this Bot to delegate worktree workers inside {project}.",
-                "允许此 Bot 在 {project} 中委派工作树工作代理。",
-                "允許此 Bot 在 {project} 中委派工作樹工作代理。",
-                &[("project", space.project.name.clone())],
-            ),
-            action_label: locale
-                .text("Authorize project", "授权项目", "授權專案")
-                .to_owned(),
-            accepted: false,
-        }];
-    }
-    Vec::new()
-}
-
 fn project_chat_banner(
     status: &BotStatusSnapshot,
-    all_statuses: &[BotStatusSnapshot],
-    workspaces: &[WorkspaceSummary],
     locale: vibex_ui::locale::Locale,
 ) -> BotChatBannerView {
     let first_look_summary = status
@@ -2215,7 +2164,9 @@ fn project_chat_banner(
         needs_you_count: status.needs_you.len(),
         first_look_summary,
         quota_resume_caption,
-        offers: project_inline_offers(&status.bot, all_statuses, workspaces, locale),
+        // Project authorization lives exclusively in Bot Detail -> Computer, never
+        // as an inline offer banner inside direct Bot chat (matches Desktop).
+        offers: Vec::new(),
     }
 }
 
@@ -2369,7 +2320,7 @@ mod tests {
     use vibex_core::{
         AgentSessionSafety, BotAutonomyPreset, BotAvatarColor, BotExecutionPolicy,
         BotLookAroundConfig, BotMemoryConfig, BotOutfitId, BotReplyStyle, ProjectRecord,
-        SessionToolSettings, VibexSessionId, WorkspaceMode, WorkspaceRecord,
+        SessionToolSettings, VibexSessionId, WorkspaceId, WorkspaceMode, WorkspaceRecord,
     };
 
     fn sample_bot_record(
@@ -2462,9 +2413,8 @@ mod tests {
     }
 
     #[test]
-    fn project_chat_banner_surfaces_authorize_project_offer_for_non_home_workspace() {
+    fn project_chat_banner_hides_authorize_project_offer_in_direct_chat() {
         let home_ws = WorkspaceId::new();
-        let project_ws = WorkspaceId::new();
         let home_session = VibexSessionId::new();
         let bot = sample_bot_record("bot_01J0000000000000000000001", &home_ws, &home_session);
         let status = BotStatusSnapshot {
@@ -2482,38 +2432,10 @@ mod tests {
             pending_offers: Vec::new(),
             managed_sessions: Vec::new(),
         };
-        let proj_id = ProjectId::new();
-        let workspaces = vec![WorkspaceSummary {
-            project: ProjectRecord {
-                id: proj_id.clone(),
-                name: "vibex".to_owned(),
-                root_path: "/repo/vibex".to_owned(),
-                created_at_ms: 0,
-                updated_at_ms: 0,
-            },
-            workspace: WorkspaceRecord {
-                id: project_ws,
-                project_id: proj_id.clone(),
-                root_path: "/repo/vibex".to_owned(),
-                mode: WorkspaceMode::CurrentCheckout,
-                created_at_ms: 0,
-                updated_at_ms: 0,
-            },
-            git_branch: Some("main".to_owned()),
-        }];
-        let banner = project_chat_banner(
-            &status,
-            std::slice::from_ref(&status),
-            &workspaces,
-            vibex_ui::locale::Locale::En,
-        );
+        let banner = project_chat_banner(&status, vibex_ui::locale::Locale::En);
         assert_eq!(banner.bot_name, "Nova");
         assert!(banner.is_headless_server);
-        assert_eq!(banner.offers.len(), 1);
-        assert_eq!(
-            banner.offers[0].offer_id,
-            format!("authorize_project:{}", proj_id.as_str())
-        );
+        assert!(banner.offers.is_empty());
     }
 
     fn sample_status(id: &str, name: &str) -> BotStatusSnapshot {

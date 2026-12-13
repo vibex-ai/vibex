@@ -39,7 +39,7 @@ use crate::{
     update,
 };
 
-mod find;
+pub(crate) mod find;
 pub(crate) mod pager;
 mod tree;
 mod workbench;
@@ -591,7 +591,7 @@ type ChooseAgent = Rc<dyn Fn(&str)>;
 type ChooseFeature = Rc<dyn Fn(&str, Option<&str>)>;
 /// Opens one user message for replacement.
 type EditMessage = Rc<dyn Fn(i64, &str)>;
-type OpenAttachment = Rc<dyn Fn(&AttachmentItem)>;
+pub(crate) type OpenAttachment = Rc<dyn Fn(&AttachmentItem)>;
 type BatchAction = Rc<dyn Fn(&[String])>;
 type FolderNameAction = Rc<dyn Fn(&str, &str)>;
 type CancelScheduledAction = Rc<dyn Fn(&str, u64)>;
@@ -1110,7 +1110,6 @@ impl BotSessionHost {
                 on_refresh: noop.clone(),
                 on_toggle_pause: noop_str_bool.clone(),
                 on_start_fresh: noop_str.clone(),
-                on_new_thread: noop_str.clone(),
                 on_open_worker_session: noop_str.clone(),
                 on_open_worker_diff: noop_str.clone(),
                 on_dismiss_item: noop_str.clone(),
@@ -1299,6 +1298,14 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
         if creating.get() && pager.page_untracked() != ShellPage::Home {
             pager.close();
         }
+    });
+    // Bot chats are conversational IM surfaces with no right-side Workbench
+    // pane; disabling it in the pager blocks both left-swipe and programmatic
+    // opens while a Bot chat is active.
+    let bot_banner = host.bot.chat.banner;
+    effect(move || {
+        let bot_active = !creating.get() && bot_banner.with(Option::is_some);
+        pager.set_workbench_enabled(!bot_active);
     });
     let active = host.active;
     let session = active_session(&host);
@@ -1760,7 +1767,7 @@ fn shell(
                             )
                         }),
                 )
-                .child(when(move || !is_terminal(), {
+                .child(when(move || !is_terminal() && !bot_chat_active.get(), {
                     let host = host.clone();
                     move || {
                         composer_palettes(
@@ -1814,6 +1821,9 @@ fn shell(
                                 let open_files = open_files.clone();
                                 let open_file = open_file.clone();
                                 Rc::new(move |path| {
+                                    if bot_chat_active.get_untracked() {
+                                        return;
+                                    }
                                     open_files();
                                     open_file(path, None);
                                     tab.set(WorkbenchTab::Files);
@@ -1878,6 +1888,9 @@ fn shell(
             let open_file = host.on_open_file.clone();
             let on_open_file: crate::ui::smart_card::SmartCardOpenFile = Rc::new(move |path| {
                 smart_card_sheet_model.set(None);
+                if bot_chat_active.get_untracked() {
+                    return;
+                }
                 open_files();
                 open_file(path, None);
                 tab.set(WorkbenchTab::Files);
@@ -1966,11 +1979,6 @@ fn header(
                             move || history(),
                         ));
                     }
-                    entries.push(MenuEntry::new(
-                        icon!("panel-right"),
-                        copy::text("Workbench", "工作台", "工作台"),
-                        move || pager.open(ShellPage::Workbench),
-                    ));
                     let anchor = safe_area().top.0 + crate::screens::bot_chat::BOT_HEADER_HEIGHT;
                     let menu = entries
                         .into_iter()
@@ -2359,7 +2367,8 @@ fn group_members(host: &SessionHost) -> Memo<Vec<String>> {
 /// session shares its group with another, the only time the strip is drawn.
 fn group_tabs_visible(host: &SessionHost) -> Memo<bool> {
     let members = group_members(host);
-    computed(move || members.with(|members| members.len() > 1))
+    let bot_banner = host.bot.chat.banner;
+    computed(move || bot_banner.with(Option::is_none) && members.with(|members| members.len() > 1))
 }
 
 fn group_tabs(host: &SessionHost) -> impl IntoElement {
@@ -2367,8 +2376,9 @@ fn group_tabs(host: &SessionHost) -> impl IntoElement {
     let sessions = host.sessions;
     let on_select = host.on_select.clone();
     let members = group_members(host);
+    let visible = group_tabs_visible(host);
     when(
-        move || members.with(|members| members.len() > 1),
+        move || visible.get(),
         move || {
             let on_select = on_select.clone();
             scroll()
@@ -2716,7 +2726,16 @@ fn timeline_view(
     // those siblings: they clear the bar themselves only when neither sibling did.
     let strip_above =
         computed(move || sibling_strip_above.get() || find_open.get() || has_pinned_cards.get());
-    let visible = computed(move || source.with(|entries| visible_timeline(entries)));
+    let visible = computed(move || {
+        let is_bot = bot_chat_active.get();
+        source.with(|entries| {
+            if is_bot {
+                visible_bot_timeline(entries)
+            } else {
+                visible_timeline(entries)
+            }
+        })
+    });
     let position_for = move |predicate: &dyn Fn(&TimelineEntry) -> bool| {
         visible.with(|indices| {
             source.with(|entries| {
@@ -2826,6 +2845,9 @@ fn timeline_view(
             let open_files = host.on_open_files.clone();
             let open_file = host.on_open_file.clone();
             Rc::new(move |path| {
+                if bot_chat_active.get_untracked() {
+                    return;
+                }
                 open_files();
                 open_file(path, None);
                 tab.set(WorkbenchTab::Files);
@@ -2837,6 +2859,7 @@ fn timeline_view(
         open_smart_card_sheet: Rc::new(move |card| smart_card_sheet_model.set(Some(card))),
         known_entities: known_inline_entities(&host),
         on_activate_inline_token: inline_token_activator(&host, pager, tab, smart_card_sheet_model),
+        bot_chat_active,
     };
     let list_ref = element_ref();
     effect(move || {
@@ -3070,47 +3093,59 @@ fn timeline_view(
         ))
         .child(when(
             move || active.get().is_some() && visible.with(Vec::is_empty),
-            move || {
-                dynamic({
-                    let on_refresh = on_refresh.clone();
-                    move || match status.get() {
-                        ConversationState::Loading => empty_hint(copy::text(
-                            "Loading conversation…",
-                            "正在加载会话…",
-                            "正在載入工作階段…",
-                        ))
-                        .into_element(),
-                        ConversationState::Ready => surface::empty_state(
-                            icon!("message-square"),
-                            copy::text("No messages yet", "还没有消息", "還沒有訊息"),
-                            copy::text(
-                                "Write the first one below.",
-                                "在下方写下第一条消息。",
-                                "在下方寫下第一則訊息。",
-                            ),
-                        )
-                        .into_element(),
-                        ConversationState::Failed(error) => {
-                            let on_refresh = on_refresh.clone();
-                            surface::empty_state(
-                                icon!("triangle-alert"),
-                                error,
+            {
+                let render_bot_avatar = host.bot.chat.render_avatar.clone();
+                move || {
+                    dynamic({
+                        let on_refresh = on_refresh.clone();
+                        let render_bot_avatar = render_bot_avatar.clone();
+                        move || match status.get() {
+                            ConversationState::Loading => empty_hint(copy::text(
+                                "Loading conversation…",
+                                "正在加载会话…",
+                                "正在載入工作階段…",
+                            ))
+                            .into_element(),
+                            ConversationState::Ready if bot_chat_active.get() => {
+                                crate::screens::bot_chat::bot_empty_state(
+                                    bot_banner,
+                                    render_bot_avatar.clone(),
+                                )
+                                .into_element()
+                            }
+                            ConversationState::Ready => surface::empty_state(
+                                icon!("message-square"),
+                                copy::text("No messages yet", "还没有消息", "還沒有訊息"),
                                 copy::text(
-                                    "The conversation could not be read.",
-                                    "无法读取这个会话。",
-                                    "無法讀取這個工作階段。",
+                                    "Write the first one below.",
+                                    "在下方写下第一条消息。",
+                                    "在下方寫下第一則訊息。",
                                 ),
                             )
-                            .child(
-                                action::tonal(copy::text("Retry", "重试", "重試"), move || {
-                                    on_refresh()
-                                })
-                                .mt(px(theme::SPACING_SM)),
-                            )
-                            .into_element()
+                            .into_element(),
+                            ConversationState::Failed(error) => {
+                                let on_refresh = on_refresh.clone();
+                                surface::empty_state(
+                                    icon!("triangle-alert"),
+                                    error,
+                                    copy::text(
+                                        "The conversation could not be read.",
+                                        "无法读取这个会话。",
+                                        "無法讀取這個工作階段。",
+                                    ),
+                                )
+                                .child(
+                                    action::tonal(
+                                        copy::text("Retry", "重试", "重試"),
+                                        move || on_refresh(),
+                                    )
+                                    .mt(px(theme::SPACING_SM)),
+                                )
+                                .into_element()
+                            }
                         }
-                    }
-                })
+                    })
+                }
             },
         ))
         .child(when(
@@ -3338,6 +3373,31 @@ fn visible_timeline(entries: &[TimelineEntry]) -> Vec<usize> {
         }
     }
     visible
+}
+
+/// Visible rows for a direct Bot chat: conversational messages, typing bubble,
+/// structured system event pills, errors, approvals/questions, and smart cards.
+/// Never surfaces project-session process headers, raw tool/activity folds,
+/// reasoning blocks, or git diff summaries.
+fn visible_bot_timeline(entries: &[TimelineEntry]) -> Vec<usize> {
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            matches!(
+                entry.kind,
+                EntryKind::User
+                    | EntryKind::Agent
+                    | EntryKind::Generating
+                    | EntryKind::Notice
+                    | EntryKind::Error
+                    | EntryKind::Permission
+                    | EntryKind::Question
+                    | EntryKind::UiSurface
+            )
+            .then_some(index)
+        })
+        .collect()
 }
 
 /// The text a find searches in one row: what the row actually shows, so a hit
@@ -3574,6 +3634,7 @@ fn inline_token_activator(
     let timeline = host.timeline;
     let attachments = host.attachments;
     let sidebar_bots = host.bot.sidebar_bots;
+    let bot_banner = host.bot.chat.banner;
     let draft = host.draft;
     let on_select = host.on_select.clone();
     let on_select_bot = host.bot.on_select_bot.clone();
@@ -3632,7 +3693,8 @@ fn inline_token_activator(
                     });
                 if let Some(item) = found {
                     on_open_attachment(&item);
-                } else if !target.is_empty()
+                } else if !bot_banner.with_untracked(Option::is_some)
+                    && !target.is_empty()
                     && !target.starts_with("vibex-image://")
                     && !target.starts_with("http://")
                     && !target.starts_with("https://")
@@ -3645,6 +3707,9 @@ fn inline_token_activator(
                 }
             }
             InlineTokenKind::File => {
+                if bot_banner.with_untracked(Option::is_some) {
+                    return;
+                }
                 let path = token
                     .target
                     .trim()
@@ -3785,6 +3850,7 @@ struct TranscriptActions {
     open_smart_card_sheet: Rc<dyn Fn(crate::ui::smart_card::SmartCardModel)>,
     known_entities: Memo<Vec<crate::ui::inline_token::KnownInlineEntity>>,
     on_activate_inline_token: crate::ui::inline_token::InlineTokenAction,
+    bot_chat_active: Memo<bool>,
 }
 
 /// The find bar's query, as the rows read it.
@@ -4120,6 +4186,12 @@ fn older_history_row(loading_older: Signal<bool>) -> impl IntoElement {
         ))
 }
 
+#[derive(Clone, Copy)]
+struct BotBubbleGroup {
+    same_as_prev: Memo<bool>,
+    same_as_next: Memo<bool>,
+}
+
 fn entry_row(at: Position, actions: TranscriptActions) -> impl IntoElement {
     let entries = actions.entries;
     let visible = actions.visible;
@@ -4156,6 +4228,40 @@ fn entry_row(at: Position, actions: TranscriptActions) -> impl IntoElement {
             step_row(row) && step_row(row + 1)
         }),
     };
+    let kind_at = move |index: usize| {
+        visible.with(|indices| {
+            indices.get(index).and_then(|&entry_idx| {
+                entries.with(|entries| entries.get(entry_idx).map(|e| e.kind))
+            })
+        })
+    };
+    let bot_group = BotBubbleGroup {
+        same_as_prev: computed(move || {
+            let row = at.index();
+            if row == 0 {
+                return false;
+            }
+            matches!(
+                (kind_at(row - 1), kind_at(row)),
+                (Some(EntryKind::User), Some(EntryKind::User))
+                    | (
+                        Some(EntryKind::Agent),
+                        Some(EntryKind::Agent | EntryKind::Generating)
+                    )
+            )
+        }),
+        same_as_next: computed(move || {
+            let row = at.index();
+            matches!(
+                (kind_at(row), kind_at(row + 1)),
+                (Some(EntryKind::User), Some(EntryKind::User))
+                    | (
+                        Some(EntryKind::Agent),
+                        Some(EntryKind::Agent | EntryKind::Generating)
+                    )
+            )
+        }),
+    };
     view()
         .w_full()
         .px(px(theme::SPACING_LG))
@@ -4163,12 +4269,13 @@ fn entry_row(at: Position, actions: TranscriptActions) -> impl IntoElement {
         // around it. A whole row painted made the reader hunt for their own
         // query inside a highlighted paragraph, which is the opposite of what
         // a find is for. `entry_element` marks the matched text instead.
-        .child(entry_element(entry, rail, actions))
+        .child(entry_element(entry, rail, bot_group, actions))
 }
 
 fn entry_element(
     entry: Memo<Option<TimelineEntry>>,
     rail: Rail,
+    bot_group: BotBubbleGroup,
     actions: TranscriptActions,
 ) -> impl IntoElement {
     let TranscriptActions {
@@ -4190,6 +4297,7 @@ fn entry_element(
         open_smart_card_sheet,
         known_entities,
         on_activate_inline_token,
+        bot_chat_active,
         ..
     } = actions;
 
@@ -4251,9 +4359,10 @@ fn entry_element(
         .w_full()
         .flex_col()
         .child(when(
-            move || kind.with(|kind| *kind == Some(EntryKind::User)),
+            move || !bot_chat_active.get() && kind.with(|kind| *kind == Some(EntryKind::User)),
             {
                 let on_activate_inline_token = on_activate_inline_token.clone();
+                let on_open_attachment = on_open_attachment.clone();
                 move || {
                     user_bubble(
                         body,
@@ -4274,7 +4383,30 @@ fn entry_element(
             },
         ))
         .child(when(
-            move || kind.with(|kind| *kind == Some(EntryKind::ProcessHeader)),
+            move || bot_chat_active.get() && kind.with(|kind| *kind == Some(EntryKind::User)),
+            {
+                let on_activate_inline_token = on_activate_inline_token.clone();
+                move || {
+                    crate::screens::bot_chat::bot_user_bubble(
+                        body,
+                        attachments,
+                        reaction,
+                        delivery,
+                        bot_group.same_as_prev,
+                        bot_group.same_as_next,
+                        on_open_attachment.clone(),
+                        find.query,
+                        find_active,
+                        known_entities,
+                        on_activate_inline_token.clone(),
+                    )
+                }
+            },
+        ))
+        .child(when(
+            move || {
+                !bot_chat_active.get() && kind.with(|kind| *kind == Some(EntryKind::ProcessHeader))
+            },
             {
                 let on_toggle_turn = on_toggle_turn.clone();
                 move || {
@@ -4297,7 +4429,7 @@ fn entry_element(
             },
         ))
         .child(when(
-            move || kind.get() == Some(EntryKind::ActivityGroup),
+            move || !bot_chat_active.get() && kind.get() == Some(EntryKind::ActivityGroup),
             {
                 let on_toggle_turn = on_toggle_turn.clone();
                 move || {
@@ -4327,7 +4459,7 @@ fn entry_element(
             },
         ))
         .child(when(
-            move || kind.with(|kind| *kind == Some(EntryKind::Agent)),
+            move || !bot_chat_active.get() && kind.with(|kind| *kind == Some(EntryKind::Agent)),
             {
                 let on_fork = on_fork.clone();
                 let on_activate_inline_token = on_activate_inline_token.clone();
@@ -4350,7 +4482,25 @@ fn entry_element(
             },
         ))
         .child(when(
-            move || kind.with(|kind| *kind == Some(EntryKind::Reasoning)),
+            move || bot_chat_active.get() && kind.with(|kind| *kind == Some(EntryKind::Agent)),
+            {
+                let on_activate_inline_token = on_activate_inline_token.clone();
+                move || {
+                    crate::screens::bot_chat::bot_agent_bubble(
+                        body,
+                        streaming,
+                        bot_group.same_as_prev,
+                        bot_group.same_as_next,
+                        find.query,
+                        find_active,
+                        known_entities,
+                        on_activate_inline_token.clone(),
+                    )
+                }
+            },
+        ))
+        .child(when(
+            move || !bot_chat_active.get() && kind.with(|kind| *kind == Some(EntryKind::Reasoning)),
             {
                 let toggle = toggle_detail.clone();
                 move || {
@@ -4369,7 +4519,7 @@ fn entry_element(
             },
         ))
         .child(when(
-            move || kind.get() == Some(EntryKind::Tool),
+            move || !bot_chat_active.get() && kind.get() == Some(EntryKind::Tool),
             move || {
                 activity_row(
                     title,
@@ -4386,19 +4536,27 @@ fn entry_element(
             },
         ))
         .child(when(
-            move || kind.get() == Some(EntryKind::Generating),
+            move || !bot_chat_active.get() && kind.get() == Some(EntryKind::Generating),
             move || working_row(body, clock, find.query, find_active),
         ))
         .child(when(
-            move || kind.get() == Some(EntryKind::Notice),
+            move || bot_chat_active.get() && kind.get() == Some(EntryKind::Generating),
+            move || crate::screens::bot_chat::bot_typing_bubble(body, bot_group.same_as_prev),
+        ))
+        .child(when(
+            move || !bot_chat_active.get() && kind.get() == Some(EntryKind::Notice),
             move || notice_row(body, find.query, find_active),
+        ))
+        .child(when(
+            move || bot_chat_active.get() && kind.get() == Some(EntryKind::Notice),
+            move || crate::screens::bot_chat::bot_event_pill(body, find.query, find_active),
         ))
         .child(when(
             move || kind.with(|kind| *kind == Some(EntryKind::Error)),
             move || error_card(body, find.query, find_active),
         ))
         .child(when(
-            move || kind.with(|kind| *kind == Some(EntryKind::Changes)),
+            move || !bot_chat_active.get() && kind.with(|kind| *kind == Some(EntryKind::Changes)),
             {
                 let open_file = open_file.clone();
                 move || {
@@ -4600,7 +4758,7 @@ fn user_bubble(
         )
 }
 
-fn message_attachments(
+pub(crate) fn message_attachments(
     attachments: Memo<Vec<AttachmentItem>>,
     on_open: OpenAttachment,
 ) -> impl IntoElement {
@@ -4844,7 +5002,7 @@ fn agent_prose(
         ))
 }
 
-fn markdown_images(text: &str) -> Vec<String> {
+pub(crate) fn markdown_images(text: &str) -> Vec<String> {
     let mut images = Vec::new();
     let mut rest = text;
     while let Some(start) = rest.find("![") {
@@ -6680,10 +6838,12 @@ fn composer_add_sheet(
     photo: Action,
     camera: Action,
     file: Action,
+    show_schedule: Memo<bool>,
     can_schedule: impl Fn() -> bool + 'static,
     on_schedule: Action,
 ) -> impl IntoElement {
     use crate::ui::sheet::{bottom_sheet, sheet_body, sheet_card, sheet_header};
+    let can_schedule: Rc<dyn Fn() -> bool> = Rc::new(can_schedule);
     let attach =
         move |icon: ImageSrc, label: &'static str, detail: &'static str, action: Action| {
             surface::row_captioned(icon, label, detail, move || {
@@ -6738,30 +6898,35 @@ fn composer_add_sheet(
                                 file,
                             )),
                     )
-                    .child(
-                        sheet_card().child(
-                            surface::row_captioned(
-                                icon!("clock"),
-                                copy::text("Send later", "稍后发送", "稍後傳送"),
-                                copy::text(
-                                    "Hold what is written until a later hour",
-                                    "把已写好的消息留到稍后再发",
-                                    "把已寫好的訊息留到稍後再傳",
-                                ),
-                                move || {
-                                    open.set(false);
-                                    on_schedule();
-                                },
+                    .child(when(
+                        move || show_schedule.get(),
+                        move || {
+                            let can_schedule = can_schedule.clone();
+                            let on_schedule = on_schedule.clone();
+                            sheet_card().child(
+                                surface::row_captioned(
+                                    icon!("clock"),
+                                    copy::text("Send later", "稍后发送", "稍後傳送"),
+                                    copy::text(
+                                        "Hold what is written until a later hour",
+                                        "把已写好的消息留到稍后再发",
+                                        "把已寫好的訊息留到稍後再傳",
+                                    ),
+                                    move || {
+                                        open.set(false);
+                                        on_schedule();
+                                    },
+                                )
+                                .accessibility_label(copy::text(
+                                    "Schedule message",
+                                    "定时发送",
+                                    "定時傳送",
+                                ))
+                                .disabled(move || !can_schedule())
+                                .child(surface::chevron()),
                             )
-                            .accessibility_label(copy::text(
-                                "Schedule message",
-                                "定时发送",
-                                "定時傳送",
-                            ))
-                            .disabled(move || !can_schedule())
-                            .child(surface::chevron()),
-                        ),
-                    ),
+                        },
+                    )),
             ),
     )
 }
@@ -6777,11 +6942,17 @@ fn composer(
     smart_card_sheet_model: Signal<Option<crate::ui::smart_card::SmartCardModel>>,
 ) -> impl IntoElement {
     let draft = host.draft;
+    let bot_banner = host.bot.chat.banner;
+    let bot_chat_active = computed(move || bot_banner.with(Option::is_some));
+    let show_schedule = computed(move || !bot_chat_active.get());
     let known_entities = known_inline_entities(&host);
     let on_activate_inline_token =
         inline_token_activator(&host, pager, tab, smart_card_sheet_model);
     let on_open_attachment = host.on_open_attachment.clone();
     let draft_tokens = computed(move || {
+        if bot_chat_active.get() {
+            return Vec::new();
+        }
         let text = draft.get();
         let entities = known_entities.get();
         crate::ui::inline_token::scan_inline_tokens(&text, &entities, true, false)
@@ -6962,7 +7133,7 @@ fn composer(
                 voice_listening_overlay(v, voice_holding, voice_zone)
             },
         ))
-        .child(when(move || needs_continue.get(), {
+        .child(when(move || !bot_chat_active.get() && needs_continue.get(), {
             let on_continue_turn = on_continue_turn.clone();
             move || {
                 let on_continue_turn = on_continue_turn.clone();
@@ -6977,7 +7148,7 @@ fn composer(
                 )
             }
         }))
-        .child(when(move || editing.get(), {
+        .child(when(move || !bot_chat_active.get() && editing.get(), {
             let on_cancel_edit = on_cancel_edit.clone();
             move || {
                 let on_cancel_edit = on_cancel_edit.clone();
@@ -7009,7 +7180,7 @@ fn composer(
                 )
             },
         ))
-        .child(when(move || scheduled.get(), {
+        .child(when(move || !bot_chat_active.get() && scheduled.get(), {
             let on_cancel_schedule = on_cancel_schedule.clone();
             move || {
                 let on_cancel_schedule = on_cancel_schedule.clone();
@@ -7065,14 +7236,14 @@ fn composer(
             }
         }))
         .child(when(
-            move || show_plan_goal.get() && goal.get().is_some(),
+            move || !bot_chat_active.get() && show_plan_goal.get() && goal.get().is_some(),
             {
                 let on_goal_control = on_goal_control.clone();
                 move || goal_bar(goal, on_goal_control.clone())
             },
         ))
         .child(when(
-            move || show_plan_goal.get() && plan.get().is_some(),
+            move || !bot_chat_active.get() && show_plan_goal.get() && plan.get().is_some(),
             move || plan_bar(plan, plan_open),
         ))
         .child(when(
@@ -7231,20 +7402,33 @@ fn composer(
                     },
                 ))
                 .child(
-                    compose::field(draft, compose::placeholder(), move |text: &str| {
-                        trigger_composer_palettes(
-                            text,
-                            commands,
-                            commands_status,
-                            mentions,
-                            mentions_status,
-                            skills,
-                            skills_status,
-                            &on_query,
-                            &on_mention,
-                            &on_skill,
-                        );
-                    })
+                    compose::field(
+                        draft,
+                        move || {
+                            if bot_chat_active.get() {
+                                bot_banner.with(crate::screens::bot_chat::bot_composer_placeholder)
+                            } else {
+                                compose::placeholder().to_owned()
+                            }
+                        },
+                        move |text: &str| {
+                            if bot_chat_active.get_untracked() {
+                                return;
+                            }
+                            trigger_composer_palettes(
+                                text,
+                                commands,
+                                commands_status,
+                                mentions,
+                                mentions_status,
+                                skills,
+                                skills_status,
+                                &on_query,
+                                &on_mention,
+                                &on_skill,
+                            );
+                        },
+                    )
                     .element_ref(&composer_input),
                 )
                 .child(
@@ -7273,7 +7457,7 @@ fn composer(
                                 )),
                         )
                         .child(when(
-                            move || show_token_usage.get(),
+                            move || !bot_chat_active.get() && show_token_usage.get(),
                             move || token_chip(token_usage),
                         ))
                         .child(when(
@@ -7343,6 +7527,7 @@ fn composer(
             host.on_attach_image,
             host.on_attach_camera,
             host.on_attach_file,
+            show_schedule,
             move || {
                 can_send() && !editing.get() && editing_queued_in_composer.with(Option::is_none)
             },

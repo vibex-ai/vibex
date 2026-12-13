@@ -133,6 +133,18 @@ pub(crate) fn render_bot_avatar(
         .into_element()
 }
 
+/// Returns inline offers permitted in direct Bot chat.
+///
+/// Project authorization offers (`authorize_project:*`) are never rendered in
+/// direct Bot chat (they belong exclusively in Bot Detail -> Computer).
+pub(crate) fn visible_bot_offers(offers: &[BotOfferCardView]) -> Vec<BotOfferCardView> {
+    offers
+        .iter()
+        .filter(|offer| !offer.offer_id.starts_with("authorize_project:"))
+        .cloned()
+        .collect()
+}
+
 /// Returns `true` when the active Bot chat has any genuinely actionable notice
 /// or inline offer card to render below the floating Bot header.
 pub fn has_bot_chat_notices(banner: &Option<BotChatBannerView>) -> bool {
@@ -140,8 +152,23 @@ pub fn has_bot_chat_notices(banner: &Option<BotChatBannerView>) -> bool {
         v.is_paused
             || v.quota_resume_caption.is_some()
             || v.first_look_summary.is_some()
-            || !v.offers.is_empty()
+            || !visible_bot_offers(&v.offers).is_empty()
     })
+}
+
+/// Conversational composer placeholder for a direct Bot chat, aligned with Desktop.
+pub fn bot_composer_placeholder(banner: &Option<BotChatBannerView>) -> String {
+    let name = banner
+        .as_ref()
+        .map(|v| v.bot_name.trim())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("Bot");
+    copy::fill(
+        "Message {name}…",
+        "给 {name} 发消息…",
+        "傳訊息給 {name}…",
+        &[("name", name.to_owned())],
+    )
 }
 
 /// Dedicated floating top bar rendered when the active conversation belongs to a Bot:
@@ -465,15 +492,22 @@ pub fn bot_chat_notices(host: BotChatBannerHost) -> impl IntoElement {
                             )
                     },
                 ))
-                // Inline interactive offer cards (e.g. Authorize access to <project>)
+                // Inline interactive offer cards (excluding authorize_project offers)
                 .child(when(
-                    move || banner.with(|b| b.as_ref().is_some_and(|v| !v.offers.is_empty())),
+                    move || {
+                        banner.with(|b| {
+                            b.as_ref()
+                                .is_some_and(|v| !visible_bot_offers(&v.offers).is_empty())
+                        })
+                    },
                     move || {
                         let on_accept_offer = on_accept_offer.clone();
                         view().gap(px(theme::SPACING_XS)).child(each(
                             move || {
                                 banner.with(|b| {
-                                    b.as_ref().map(|v| v.offers.clone()).unwrap_or_default()
+                                    b.as_ref()
+                                        .map(|v| visible_bot_offers(&v.offers))
+                                        .unwrap_or_default()
                                 })
                             },
                             |offer| offer.offer_id.clone(),
@@ -984,12 +1018,354 @@ pub fn bot_sidebar_section(
     )
 }
 
+/// Corner radius for standalone Bot chat IM bubbles, matching Desktop `bot-ui`.
+const BOT_BUBBLE_RADIUS: f32 = 19.0;
+/// Subtle inner corner radius when adjacent bubbles share the same sender.
+const BOT_BUBBLE_GROUPED_RADIUS: f32 = 7.0;
+/// Tail corner radius on the trailing edge of a bubble group.
+const BOT_BUBBLE_TAIL_RADIUS: f32 = 5.0;
+/// Reaction pill size & overlap for Bot user bubbles.
+const BOT_REACTION_SIZE: f32 = 22.0;
+const BOT_REACTION_HANG: f32 = 6.0;
+
+/// Warm conversational empty state rendered in an empty direct Bot chat.
+pub(crate) fn bot_empty_state(
+    banner: Signal<Option<BotChatBannerView>>,
+    render_avatar: Option<BotAvatarRenderer>,
+) -> impl IntoElement {
+    view()
+        .flex_1()
+        .w_full()
+        .items_center()
+        .justify_center()
+        .px(px(theme::SPACING_XL))
+        .gap(px(theme::SPACING_SM))
+        .child(dynamic({
+            let render_avatar = render_avatar.clone();
+            move || {
+                let (bot_id, fallback_svg) = banner.with(|b| {
+                    b.as_ref()
+                        .map(|v| (v.bot_id.clone(), v.avatar_svg.clone()))
+                        .unwrap_or_default()
+                });
+                render_bot_avatar(&render_avatar, &bot_id, fallback_svg.as_deref(), 72.0, true)
+            }
+        }))
+        .child(
+            text(move || {
+                banner.with(|b| {
+                    b.as_ref()
+                        .map(|v| v.bot_name.clone())
+                        .unwrap_or_else(|| "Bot".to_owned())
+                })
+            })
+            .text_size(px(theme::font_heading()))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme::foreground)
+            .text_center(),
+        )
+        .child(
+            text(copy::text(
+                "Say hi to start a conversation.",
+                "打个招呼开始聊天吧。",
+                "打聲招呼開始聊天吧。",
+            ))
+            .text_size(px(theme::font_detail()))
+            .text_color(theme::text_muted)
+            .text_center(),
+        )
+}
+
+/// Conversational user bubble for direct Bot chat: right-aligned IM bubble with
+/// grouped corners, borderless reaction pill, attachments, and no permanent
+/// Copy/Share/Edit action bar cluttering the stream.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bot_user_bubble(
+    body: Memo<String>,
+    attachments: Memo<Vec<crate::screens::session::AttachmentItem>>,
+    reaction: Memo<Option<SharedString>>,
+    delivery: Memo<Option<crate::screens::session::MessageDelivery>>,
+    same_as_prev: Memo<bool>,
+    same_as_next: Memo<bool>,
+    on_open_attachment: crate::screens::session::OpenAttachment,
+    query: Signal<String>,
+    active: Memo<bool>,
+    known_entities: Memo<Vec<crate::ui::inline_token::KnownInlineEntity>>,
+    on_activate_inline_token: crate::ui::inline_token::InlineTokenAction,
+) -> impl IntoElement {
+    let has_edge_marks =
+        computed(move || reaction.with(Option::is_some) || delivery.with(Option::is_some));
+    view()
+        .w_full()
+        .flex_col()
+        .items_end()
+        .gap(px(theme::SPACING_XS))
+        .pt(move || {
+            if same_as_prev.get() {
+                px(3.0)
+            } else {
+                px(14.0)
+            }
+        })
+        .pb(move || {
+            if has_edge_marks.get() {
+                px(BOT_REACTION_HANG + 2.0)
+            } else {
+                px(0.0)
+            }
+        })
+        .child(
+            view()
+                .max_w(relative(0.86))
+                .relative()
+                .child(
+                    view()
+                        .rounded(px(BOT_BUBBLE_RADIUS))
+                        .style_when(
+                            move || same_as_prev.get(),
+                            |style| style.rounded_tr(px(BOT_BUBBLE_GROUPED_RADIUS)),
+                        )
+                        .style_when(
+                            move || same_as_next.get(),
+                            |style| style.rounded_br(px(BOT_BUBBLE_GROUPED_RADIUS)),
+                        )
+                        .style_when(
+                            move || !same_as_next.get(),
+                            |style| style.rounded_br(px(BOT_BUBBLE_TAIL_RADIUS)),
+                        )
+                        .bg(theme::bubble)
+                        .px(px(surface::ROW_INSET))
+                        .py(px(10.0))
+                        .child(crate::screens::session::find::marked_user_message_view(
+                            body,
+                            query,
+                            active,
+                            known_entities,
+                            on_activate_inline_token,
+                        )),
+                )
+                .child(when(
+                    move || has_edge_marks.get(),
+                    move || {
+                        view()
+                            .absolute()
+                            .bottom(px(-BOT_REACTION_HANG))
+                            .right(px(theme::SPACING_XS))
+                            .h(px(BOT_REACTION_SIZE))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.0))
+                            .px(px(theme::SPACING_SM))
+                            .rounded_full()
+                            .bg(theme::block_surface)
+                            .shadow(theme::floating_pane_shadow())
+                            .child(when(
+                                move || reaction.with(Option::is_some),
+                                move || {
+                                    text(move || {
+                                        reaction
+                                            .with(|reaction| reaction.clone())
+                                            .unwrap_or_default()
+                                    })
+                                    .text_size(px(theme::font_caption()))
+                                },
+                            ))
+                            .child(when(
+                                move || delivery.with(Option::is_some),
+                                move || {
+                                    if delivery.get()
+                                        == Some(crate::screens::session::MessageDelivery::Resend)
+                                    {
+                                        svg(icon!("rotate-ccw"))
+                                            .size(px(13.0))
+                                            .flex_shrink_0()
+                                            .text_color(theme::accent_yellow())
+                                    } else {
+                                        svg(icon!("corner-down-right"))
+                                            .size(px(13.0))
+                                            .flex_shrink_0()
+                                            .text_color(theme::accent_success())
+                                    }
+                                },
+                            ))
+                    },
+                )),
+        )
+        .child(when(
+            move || !attachments.with(|items| items.is_empty()),
+            move || {
+                crate::screens::session::message_attachments(
+                    attachments,
+                    on_open_attachment.clone(),
+                )
+            },
+        ))
+}
+
+/// Conversational Bot reply bubble for direct Bot chat: left-aligned IM bubble
+/// with grouped corners so `[[NEXT]]` bursts read as natural consecutive messages.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bot_agent_bubble(
+    body: Memo<String>,
+    streaming: Memo<bool>,
+    same_as_prev: Memo<bool>,
+    same_as_next: Memo<bool>,
+    query: Signal<String>,
+    active: Memo<bool>,
+    known_entities: Memo<Vec<crate::ui::inline_token::KnownInlineEntity>>,
+    on_activate_inline_token: crate::ui::inline_token::InlineTokenAction,
+) -> impl IntoElement {
+    let images = computed(move || crate::screens::session::markdown_images(&body.get()));
+    view()
+        .w_full()
+        .flex_col()
+        .items_start()
+        .gap(px(theme::SPACING_XS))
+        .pt(move || {
+            if same_as_prev.get() {
+                px(3.0)
+            } else {
+                px(14.0)
+            }
+        })
+        .child(
+            view()
+                .max_w(relative(0.86))
+                .rounded(px(BOT_BUBBLE_RADIUS))
+                .style_when(
+                    move || same_as_prev.get(),
+                    |style| style.rounded_tl(px(BOT_BUBBLE_GROUPED_RADIUS)),
+                )
+                .style_when(
+                    move || same_as_next.get(),
+                    |style| style.rounded_bl(px(BOT_BUBBLE_GROUPED_RADIUS)),
+                )
+                .style_when(
+                    move || !same_as_next.get(),
+                    |style| style.rounded_bl(px(BOT_BUBBLE_TAIL_RADIUS)),
+                )
+                .bg(theme::block_surface)
+                .px(px(surface::ROW_INSET))
+                .py(px(10.0))
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    crate::screens::session::find::marked_markdown_view_with_tokens(
+                        body,
+                        query,
+                        active,
+                        streaming,
+                        known_entities,
+                        on_activate_inline_token,
+                        |view| view.selectable(true),
+                    ),
+                )
+                .child(when(
+                    move || images.with(|images| !images.is_empty()),
+                    move || {
+                        view()
+                            .w_full()
+                            .flex_col()
+                            .gap(px(theme::SPACING_SM))
+                            .child(each(
+                                move || images.get(),
+                                |source| source.clone(),
+                                move |source, _| {
+                                    image(move || ImageSrc::from(source.get_untracked()))
+                                        .w_full()
+                                        .max_h(px(280.0))
+                                        .rounded(px(theme::RADIUS_CHIP))
+                                        .object_fit(nsh_core::ResizeMode::Contain)
+                                },
+                            ))
+                    },
+                )),
+        )
+}
+
+/// Compact left-aligned Bot typing / working bubble with three pulsing dots and
+/// an optional short humanized status caption.
+pub(crate) fn bot_typing_bubble(body: Memo<String>, same_as_prev: Memo<bool>) -> impl IntoElement {
+    view()
+        .test_id("bot-typing-bubble")
+        .w_full()
+        .flex_col()
+        .items_start()
+        .pt(move || {
+            if same_as_prev.get() {
+                px(3.0)
+            } else {
+                px(14.0)
+            }
+        })
+        .pb(px(theme::SPACING_SM))
+        .child(
+            view()
+                .max_w(relative(0.86))
+                .rounded(px(BOT_BUBBLE_RADIUS))
+                .style_when(
+                    move || same_as_prev.get(),
+                    |style| style.rounded_tl(px(BOT_BUBBLE_GROUPED_RADIUS)),
+                )
+                .rounded_bl(px(BOT_BUBBLE_TAIL_RADIUS))
+                .bg(theme::block_surface)
+                .px(px(surface::ROW_INSET))
+                .py(px(10.0))
+                .flex_row()
+                .items_center()
+                .gap(px(theme::SPACING_SM))
+                .child(crate::ui::activity::typing_dots(theme::text_muted))
+                .child(when(
+                    move || !body.with(|text| text.trim().is_empty()),
+                    move || {
+                        text(move || body.get())
+                            .min_w(px(0.0))
+                            .flex_shrink(1.0)
+                            .truncate()
+                            .text_size(px(theme::font_caption()))
+                            .text_color(theme::text_muted)
+                    },
+                )),
+        )
+}
+
+/// Compact centered system event pill rendered for structured Bot timeline notices.
+pub(crate) fn bot_event_pill(
+    body: Memo<String>,
+    query: Signal<String>,
+    active: Memo<bool>,
+) -> impl IntoElement {
+    view()
+        .w_full()
+        .py(px(6.0))
+        .items_center()
+        .justify_center()
+        .child(
+            view()
+                .max_w(relative(0.88))
+                .rounded_full()
+                .bg(theme::fill)
+                .px(px(theme::SPACING_MD))
+                .py(px(5.0))
+                .child(crate::screens::session::find::marked_line(
+                    body,
+                    query,
+                    active,
+                    |line| {
+                        line.text_center()
+                            .text_size(px(theme::font_micro()))
+                            .text_color(theme::text_muted)
+                    },
+                )),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn bot_chat_banner_view_keeps_compact_status_and_offers() {
+    fn bot_chat_banner_view_keeps_compact_status_and_ignores_authorize_project_offers() {
         let view = BotChatBannerView {
             bot_id: "bot-1".to_string(),
             bot_name: "Nova".to_string(),
@@ -1012,9 +1388,57 @@ mod tests {
         };
         assert!(view.is_headless_server);
         assert_eq!(view.active_worker_count, 2);
-        assert_eq!(view.offers.len(), 1);
-        assert!(!view.offers[0].accepted);
+        assert!(visible_bot_offers(&view.offers).is_empty());
         assert!(has_bot_chat_notices(&Some(view)));
+
+        let only_auth_offer = BotChatBannerView {
+            bot_id: "bot-1".to_string(),
+            bot_name: "Nova".to_string(),
+            expression_label: "Idle".to_string(),
+            is_paused: false,
+            authority_host_label: "mac-mini".to_string(),
+            is_headless_server: false,
+            avatar_svg: None,
+            active_worker_count: 0,
+            needs_you_count: 0,
+            first_look_summary: None,
+            quota_resume_caption: None,
+            offers: vec![BotOfferCardView {
+                offer_id: "authorize_project:proj_1".to_string(),
+                title: "Authorize access to vibex".to_string(),
+                description: "Allow this Bot to delegate worktree workers.".to_string(),
+                action_label: "Authorize project".to_string(),
+                accepted: false,
+            }],
+        };
+        assert!(!has_bot_chat_notices(&Some(only_auth_offer)));
+    }
+
+    #[test]
+    fn bot_composer_placeholder_uses_bot_name() {
+        let banner = BotChatBannerView {
+            bot_id: "bot-1".to_string(),
+            bot_name: "Nova".to_string(),
+            expression_label: "Idle".to_string(),
+            is_paused: false,
+            authority_host_label: "mac-mini".to_string(),
+            is_headless_server: false,
+            avatar_svg: None,
+            active_worker_count: 0,
+            needs_you_count: 0,
+            first_look_summary: None,
+            quota_resume_caption: None,
+            offers: Vec::new(),
+        };
+        let previous = copy::preference();
+        copy::set_preference(copy::LanguagePreference::English);
+        assert_eq!(
+            bot_composer_placeholder(&Some(banner.clone())),
+            "Message Nova…"
+        );
+        copy::set_preference(copy::LanguagePreference::SimplifiedChinese);
+        assert_eq!(bot_composer_placeholder(&Some(banner)), "给 Nova 发消息…");
+        copy::set_preference(previous);
     }
 
     #[test]
