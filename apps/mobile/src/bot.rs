@@ -52,6 +52,8 @@ use vibex_ui::{
 const DEFAULT_SNOOZE_MS: i64 = 60 * 60 * 1000;
 /// Persistent storage key for user-defined horizontal ordering in the mobile Bots strip.
 const BOT_ORDER_KEY: &str = "vibex.mobile.bot_order.v1";
+/// Persistent storage key for whether the mobile sidebar Bots strip is collapsed.
+const BOT_SIDEBAR_COLLAPSED_KEY: &str = "vibex.mobile.bot_sidebar_collapsed.v1";
 
 /// Set of Bot-owned workspace and session ids excluded from the regular
 /// Projects/Sessions sidebar tree so Bot internals never leak into Projects.
@@ -118,6 +120,7 @@ pub(crate) struct BotController {
     cache: Rc<RefCell<BotCache>>,
     // Sidebar + header signals
     sidebar_bots: Signal<Vec<BotSidebarRowView>>,
+    sidebar_collapsed: Signal<bool>,
     needs_you_count: Signal<usize>,
     // Active Bot chat banner signals
     chat_banner: Signal<Option<BotChatBannerView>>,
@@ -186,6 +189,7 @@ impl BotController {
             avatar_clock,
             cache: Rc::new(RefCell::new(BotCache::default())),
             sidebar_bots: signal(Vec::new()),
+            sidebar_collapsed: signal(load_bot_sidebar_collapsed()),
             needs_you_count: signal(0),
             chat_banner: signal(None),
             chat_busy: signal(false),
@@ -1440,6 +1444,15 @@ impl BotController {
         BotSessionHost {
             sidebar_bots: self.sidebar_bots,
             needs_you_count: self.needs_you_count,
+            sidebar_collapsed: self.sidebar_collapsed,
+            on_toggle_sidebar_collapsed: {
+                let collapsed = self.sidebar_collapsed;
+                Rc::new(move || {
+                    let next = !collapsed.get_untracked();
+                    collapsed.set(next);
+                    save_bot_sidebar_collapsed(next);
+                })
+            },
             render_avatar: Some(avatar_renderer.clone()),
             on_select_bot: {
                 let controller = self.clone();
@@ -1709,6 +1722,16 @@ fn save_bot_order(order: &[String]) {
     if let Ok(serialized) = serde_json::to_string(order) {
         let _ = Storage::set_item(BOT_ORDER_KEY, serialized);
     }
+}
+
+fn load_bot_sidebar_collapsed() -> bool {
+    Storage::get_item(BOT_SIDEBAR_COLLAPSED_KEY)
+        .map(|raw| raw.trim() == "1" || raw.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn save_bot_sidebar_collapsed(collapsed: bool) {
+    let _ = Storage::set_item(BOT_SIDEBAR_COLLAPSED_KEY, if collapsed { "1" } else { "0" });
 }
 
 /// Applies the user's locally persisted horizontal ordering to `statuses`,

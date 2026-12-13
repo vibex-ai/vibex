@@ -247,6 +247,7 @@ pub fn bot_chat_header(
                                         if let Some(id) = banner.with_untracked(|b| {
                                             b.as_ref().map(|v| v.bot_id.clone())
                                         }) {
+                                            crate::motion::tick();
                                             on_open_activity(&id);
                                         }
                                     }
@@ -608,15 +609,164 @@ fn sibling_shift_x(index: usize, count: usize, drag: &BotStripDrag) -> f32 {
     }
 }
 
+/// Maximum number of mini Bot avatars shown inline on the right of the
+/// collapsed `Bots` header row before showing a `+N` overflow badge.
+const MAX_COLLAPSED_BOT_AVATARS: usize = 4;
+
+/// Returns `(visible_count, overflow_count)` for the collapsed sidebar Bot preview.
+fn collapsed_bot_preview_counts(total: usize) -> (usize, usize) {
+    let visible = total.min(MAX_COLLAPSED_BOT_AVATARS);
+    (visible, total.saturating_sub(visible))
+}
+
+/// Compact row of shrunken circular Bot avatars shown on the right of the
+/// collapsed `Bots` header row.
+fn collapsed_bot_avatars(
+    bots: Signal<Vec<BotSidebarRowView>>,
+    render_avatar: Option<BotAvatarRenderer>,
+    on_select_bot: Rc<dyn Fn(&str)>,
+    on_expand: Rc<dyn Fn()>,
+) -> impl IntoElement {
+    view()
+        .test_id("mobile-sidebar-bots-collapsed-avatars")
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .child(each(
+            move || {
+                bots.with(|items| {
+                    let (visible, _) = collapsed_bot_preview_counts(items.len());
+                    items.iter().take(visible).cloned().collect::<Vec<_>>()
+                })
+            },
+            |row| row.bot_id.clone(),
+            move |row, _| {
+                let bot_id = row.with_untracked(|r| r.bot_id.clone());
+                let tile_name = row.with_untracked(|r| r.name.clone());
+                let render_avatar = render_avatar.clone();
+                let on_select = on_select_bot.clone();
+                let avatar_id = bot_id.clone();
+                let press_id = bot_id.clone();
+
+                button()
+                    .test_id(&format!("mobile-sidebar-bot-mini-{bot_id}"))
+                    .accessibility_label(tile_name)
+                    .relative()
+                    .size(px(26.0))
+                    .rounded_full()
+                    .items_center()
+                    .justify_center()
+                    .bg(move || {
+                        if row.with(|r| r.active) {
+                            theme::sidebar_selected_bg()
+                        } else {
+                            theme::block_surface()
+                        }
+                    })
+                    .border(px(1.5))
+                    .border_color(move || {
+                        if row.with(|r| r.active) {
+                            theme::foreground()
+                        } else {
+                            theme::border_subtle()
+                        }
+                    })
+                    .active(|style| style.opacity(0.7))
+                    .on_press(move || {
+                        crate::motion::tick();
+                        on_select(&press_id);
+                    })
+                    .child(dynamic(move || {
+                        let fallback_svg = row.with(|r| r.avatar_svg.clone());
+                        render_bot_avatar(
+                            &render_avatar,
+                            &avatar_id,
+                            fallback_svg.as_deref(),
+                            20.0,
+                            false,
+                        )
+                    }))
+                    .child(when(
+                        move || {
+                            row.with(|r| {
+                                r.needs_you_count > 0
+                                    || r.unread_count > 0
+                                    || r.is_running
+                                    || r.active_workers > 0
+                                    || r.is_paused
+                            })
+                        },
+                        move || {
+                            view()
+                                .absolute()
+                                .right(px(-1.0))
+                                .bottom(px(-1.0))
+                                .size(px(8.0))
+                                .rounded_full()
+                                .border(px(1.5))
+                                .border_color(theme::sidebar_bg)
+                                .pointer_events(PointerEvents::None)
+                                .bg(move || {
+                                    row.with(|r| {
+                                        if r.needs_you_count > 0 {
+                                            theme::accent_yellow()
+                                        } else if r.unread_count > 0
+                                            || r.is_running
+                                            || r.active_workers > 0
+                                        {
+                                            theme::accent_green()
+                                        } else {
+                                            theme::text_muted()
+                                        }
+                                    })
+                                })
+                        },
+                    ))
+            },
+        ))
+        .child(when(
+            move || bots.with(|items| collapsed_bot_preview_counts(items.len()).1 > 0),
+            move || {
+                let on_expand = on_expand.clone();
+                button()
+                    .h(px(22.0))
+                    .px(px(6.0))
+                    .rounded_full()
+                    .bg(theme::fill)
+                    .items_center()
+                    .justify_center()
+                    .active(|style| style.opacity(0.65))
+                    .accessibility_label(copy::text("Expand Bots", "展开 Bots", "展開 Bots"))
+                    .on_press(move || {
+                        crate::motion::tick();
+                        on_expand();
+                    })
+                    .child(
+                        text(move || {
+                            let (_, overflow) =
+                                bots.with(|items| collapsed_bot_preview_counts(items.len()));
+                            format!("+{overflow}")
+                        })
+                        .text_size(px(theme::font_micro()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::sidebar_text_muted),
+                    )
+            },
+        ))
+}
+
 /// Horizontal animated `Bots` strip rendered above `Projects` inside the mobile
 /// sidebar drawer. Hidden completely when the user has not created any Bots yet.
 ///
 /// Supports tap to open a Bot chat, long-press to lift a context action menu,
-/// and long-press + horizontal drag to reorder Bots.
+/// long-press + horizontal drag to reorder Bots, and collapsing the strip into
+/// compact shrunken avatars tucked onto the right of the header row.
 #[allow(clippy::too_many_arguments)]
 pub fn bot_sidebar_section(
     bots: Signal<Vec<BotSidebarRowView>>,
     needs_you_count: Signal<usize>,
+    collapsed: Signal<bool>,
+    on_toggle_collapsed: Rc<dyn Fn()>,
     render_avatar: Option<BotAvatarRenderer>,
     armed_menu_key: Rc<dyn Fn() -> Option<String>>,
     on_dismiss_menu: Rc<dyn Fn()>,
@@ -630,13 +780,17 @@ pub fn bot_sidebar_section(
     when(
         move || bots.with(|items| !items.is_empty()),
         move || {
-            let render_avatar = render_avatar.clone();
+            let render_avatar_collapsed = render_avatar.clone();
+            let render_avatar_expanded = render_avatar.clone();
             let armed_menu_key = armed_menu_key.clone();
             let on_dismiss_menu = on_dismiss_menu.clone();
-            let on_select_bot = on_select_bot.clone();
+            let on_select_bot_collapsed = on_select_bot.clone();
+            let on_select_bot_expanded = on_select_bot.clone();
             let on_long_press_bot = on_long_press_bot.clone();
             let on_reorder_bot = on_reorder_bot.clone();
             let on_open_needs_you = on_open_needs_you.clone();
+            let on_toggle_collapsed_btn = on_toggle_collapsed.clone();
+            let on_toggle_collapsed_overflow = on_toggle_collapsed.clone();
 
             view()
                 .w_full()
@@ -646,6 +800,7 @@ pub fn bot_sidebar_section(
                 .child(
                     view()
                         .w_full()
+                        .min_h(px(34.0))
                         .pl(px(theme::SPACING_XL + theme::SPACING_XS))
                         .pr(px(theme::SIDEBAR_LIST_PADDING))
                         .pt(px(theme::SPACING_XS))
@@ -661,41 +816,111 @@ pub fn bot_sidebar_section(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::sidebar_text_muted),
                         )
-                        .child(when(move || needs_you_count.get() > 0, {
-                            let on_open_needs_you = on_open_needs_you.clone();
-                            move || {
-                                let on_open_needs_you = on_open_needs_you.clone();
-                                button()
-                                    .h(px(24.0))
-                                    .px(px(10.0))
-                                    .rounded_full()
-                                    .bg(theme::accent_yellow().opacity(0.16))
-                                    .items_center()
-                                    .justify_center()
-                                    .active(|style| style.opacity(0.65))
-                                    .accessibility_label(copy::text(
-                                        "Needs you",
-                                        "待你确认",
-                                        "待你確認",
-                                    ))
-                                    .on_press(move || on_open_needs_you())
-                                    .child(
-                                        text(move || {
-                                            copy::fill(
-                                                "Needs you · {count}",
-                                                "待你确认 · {count}",
-                                                "待你確認 · {count}",
-                                                &[("count", needs_you_count.get().to_string())],
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .flex_shrink_0()
+                                .gap(px(6.0))
+                                .child(when(
+                                    move || collapsed.get(),
+                                    move || {
+                                        collapsed_bot_avatars(
+                                            bots,
+                                            render_avatar_collapsed.clone(),
+                                            on_select_bot_collapsed.clone(),
+                                            on_toggle_collapsed_overflow.clone(),
+                                        )
+                                    },
+                                ))
+                                .child(when(move || needs_you_count.get() > 0, {
+                                    let on_open_needs_you = on_open_needs_you.clone();
+                                    move || {
+                                        let on_open_needs_you = on_open_needs_you.clone();
+                                        button()
+                                            .h(px(24.0))
+                                            .px(px(10.0))
+                                            .rounded_full()
+                                            .bg(theme::accent_yellow().opacity(0.16))
+                                            .items_center()
+                                            .justify_center()
+                                            .active(|style| style.opacity(0.65))
+                                            .accessibility_label(copy::text(
+                                                "Needs you",
+                                                "待你确认",
+                                                "待你確認",
+                                            ))
+                                            .on_press(move || on_open_needs_you())
+                                            .child(
+                                                text(move || {
+                                                    let count = needs_you_count.get().to_string();
+                                                    if collapsed.get() {
+                                                        count
+                                                    } else {
+                                                        copy::fill(
+                                                            "Needs you · {count}",
+                                                            "待你确认 · {count}",
+                                                            "待你確認 · {count}",
+                                                            &[("count", count)],
+                                                        )
+                                                    }
+                                                })
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::accent_yellow),
                                             )
+                                    }
+                                }))
+                                .child(
+                                    button()
+                                        .test_id("mobile-sidebar-bots-toggle")
+                                        .accessibility_label(move || {
+                                            SharedString::from(if collapsed.get() {
+                                                copy::text(
+                                                    "Expand Bots",
+                                                    "展开 Bots",
+                                                    "展開 Bots",
+                                                )
+                                            } else {
+                                                copy::text(
+                                                    "Collapse Bots",
+                                                    "折叠 Bots",
+                                                    "摺疊 Bots",
+                                                )
+                                            })
                                         })
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::accent_yellow),
-                                    )
-                            }
-                        })),
+                                        .h(px(30.0))
+                                        .min_w(px(30.0))
+                                        .px(px(6.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                        .items_center()
+                                        .justify_center()
+                                        .active(|style| style.bg(theme::row_pressed_bg()))
+                                        .on_press(move || {
+                                            crate::motion::tick();
+                                            on_toggle_collapsed_btn();
+                                        })
+                                        .child(dynamic(move || {
+                                            svg(if collapsed.get() {
+                                                icon!("chevron-down")
+                                            } else {
+                                                icon!("chevron-up")
+                                            })
+                                            .w(px(14.0))
+                                            .h(px(14.0))
+                                            .text_color(theme::text_secondary)
+                                        })),
+                                ),
+                        ),
                 )
-                .child({
+                .child(when(move || !collapsed.get(), move || {
+                    let render_avatar = render_avatar_expanded.clone();
+                    let armed_menu_key = armed_menu_key.clone();
+                    let on_dismiss_menu = on_dismiss_menu.clone();
+                    let on_select_bot = on_select_bot_expanded.clone();
+                    let on_long_press_bot = on_long_press_bot.clone();
+                    let on_reorder_bot = on_reorder_bot.clone();
                     let touch_lock = pager::track_horizontal_scroll();
                     let scroll_lock = pager::track_horizontal_scroll();
                     let drag_lock = pager::track_horizontal_scroll();
@@ -1013,7 +1238,7 @@ pub fn bot_sidebar_section(
                                     },
                                 )),
                         )
-                })
+                }))
         },
     )
 }
@@ -1474,5 +1699,19 @@ mod tests {
         };
         assert_eq!(sibling_shift_x(1, 3, &drag), -BOT_TILE_PITCH);
         assert_eq!(sibling_shift_x(2, 3, &drag), 0.0);
+    }
+
+    #[test]
+    fn collapsed_bot_preview_counts_caps_inline_avatars_and_tracks_overflow() {
+        assert_eq!(collapsed_bot_preview_counts(0), (0, 0));
+        assert_eq!(collapsed_bot_preview_counts(2), (2, 0));
+        assert_eq!(
+            collapsed_bot_preview_counts(MAX_COLLAPSED_BOT_AVATARS),
+            (MAX_COLLAPSED_BOT_AVATARS, 0)
+        );
+        assert_eq!(
+            collapsed_bot_preview_counts(MAX_COLLAPSED_BOT_AVATARS + 3),
+            (MAX_COLLAPSED_BOT_AVATARS, 3)
+        );
     }
 }

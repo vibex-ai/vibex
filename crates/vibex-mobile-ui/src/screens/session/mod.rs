@@ -1042,6 +1042,8 @@ pub struct VoiceComposerHost {
 pub struct BotSessionHost {
     pub sidebar_bots: Signal<Vec<crate::screens::bot_chat::BotSidebarRowView>>,
     pub needs_you_count: Signal<usize>,
+    pub sidebar_collapsed: Signal<bool>,
+    pub on_toggle_sidebar_collapsed: Action,
     pub render_avatar: Option<crate::screens::bot_chat::BotAvatarRenderer>,
     pub on_select_bot: Rc<dyn Fn(&str)>,
     pub on_reorder_bot: crate::screens::bot_chat::BotReorderCallback,
@@ -1060,9 +1062,14 @@ impl BotSessionHost {
         let noop_str_bool: crate::screens::bot_chat::BotPauseCallback = Rc::new(|_, _| {});
         let noop_str_str: crate::screens::bot_chat::BotOfferAcceptCallback = Rc::new(|_, _| {});
         let noop_reorder: crate::screens::bot_chat::BotReorderCallback = Rc::new(|_, _| {});
+        let sidebar_collapsed = signal(false);
         Self {
             sidebar_bots: signal(Vec::new()),
             needs_you_count: signal(0),
+            sidebar_collapsed,
+            on_toggle_sidebar_collapsed: Rc::new(move || {
+                sidebar_collapsed.set(!sidebar_collapsed.get_untracked());
+            }),
             render_avatar: None,
             on_select_bot: noop_str.clone(),
             on_reorder_bot: noop_reorder,
@@ -11243,6 +11250,8 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             crate::screens::bot_chat::bot_sidebar_section(
                 host.bot.sidebar_bots,
                 host.bot.needs_you_count,
+                host.bot.sidebar_collapsed,
+                host.bot.on_toggle_sidebar_collapsed.clone(),
                 host.bot.render_avatar.clone(),
                 armed_menu_key,
                 on_dismiss_menu,

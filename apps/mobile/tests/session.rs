@@ -5308,6 +5308,25 @@ fn bot_sidebar_chat_banner_activity_and_needs_you_wire_end_to_end() {
     app.wait_for("id:mobile-sidebar-bot-unread-bot-echo")
         .unwrap();
 
+    // Collapsing the Bots strip hides the tile strip and shows shrunken Bot avatars on the right.
+    app.press("id:mobile-sidebar-bots-toggle").unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-bot-bot-nova",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.wait_for("id:mobile-sidebar-bot-mini-bot-nova").unwrap();
+    app.wait_for("id:mobile-sidebar-bot-mini-bot-echo").unwrap();
+
+    // Expanding restores the full horizontal Bot tiles strip.
+    app.press("id:mobile-sidebar-bots-toggle").unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-bot-mini-bot-nova",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.wait_for("id:mobile-sidebar-bot-bot-nova").unwrap();
+
     // 5. Long-pressing a Bot tile lifts its context menu with reorder actions.
     app.long_press("id:mobile-sidebar-bot-bot-nova").unwrap();
     app.wait_for("Move right").unwrap();
