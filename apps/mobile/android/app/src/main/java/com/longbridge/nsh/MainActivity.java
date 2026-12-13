@@ -344,8 +344,8 @@ public final class MainActivity extends Activity {
             header.setOrientation(android.widget.LinearLayout.HORIZONTAL);
             header.setGravity(android.view.Gravity.CENTER_VERTICAL);
             header.setBackgroundColor(headerBg);
-            int padH = (int) (16 * density);
-            int padV = (int) (12 * density);
+            final int padH = Math.round(16 * density);
+            final int padV = Math.round(10 * density);
             header.setPadding(padH, padV, padH, padV);
 
             android.widget.TextView titleView = new android.widget.TextView(this);
@@ -358,13 +358,38 @@ public final class MainActivity extends Activity {
             android.widget.LinearLayout.LayoutParams titleLp =
                     new android.widget.LinearLayout.LayoutParams(
                             0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            titleLp.setMarginEnd(Math.round(12 * density));
             header.addView(titleView, titleLp);
 
             android.widget.TextView closeBtn = new android.widget.TextView(this);
-            closeBtn.setText("Close");
+            String closeLabel = tr("Close", "关闭", "關閉");
+            closeBtn.setText(closeLabel);
+            closeBtn.setContentDescription(closeLabel);
             closeBtn.setTextColor(textColor);
-            closeBtn.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 14);
-            closeBtn.setPadding((int) (12 * density), (int) (6 * density), 0, (int) (6 * density));
+            closeBtn.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13);
+            closeBtn.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+            closeBtn.setGravity(android.view.Gravity.CENTER);
+            closeBtn.setMinHeight(Math.round(36 * density));
+            closeBtn.setMinWidth(Math.round(56 * density));
+            closeBtn.setPadding(
+                    Math.round(14 * density),
+                    Math.round(8 * density),
+                    Math.round(14 * density),
+                    Math.round(8 * density));
+            android.graphics.drawable.GradientDrawable closePill =
+                    new android.graphics.drawable.GradientDrawable();
+            closePill.setColor(isDark ? 0xFF2A2F3A : 0xFFE5E7EB);
+            closePill.setCornerRadius(18 * density);
+            closePill.setStroke(Math.max(1, Math.round(density)), borderColor);
+            android.graphics.drawable.RippleDrawable closeBg =
+                    new android.graphics.drawable.RippleDrawable(
+                            android.content.res.ColorStateList.valueOf(
+                                    isDark ? 0x33FFFFFF : 0x22000000),
+                            closePill,
+                            null);
+            closeBtn.setBackground(closeBg);
+            closeBtn.setClickable(true);
+            closeBtn.setFocusable(true);
             closeBtn.setOnClickListener(v -> dialog.dismiss());
             header.addView(closeBtn);
 
@@ -440,12 +465,40 @@ public final class MainActivity extends Activity {
                     new android.widget.LinearLayout.LayoutParams(
                             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                             Math.max(1, (int) density)));
-            root.addView(
-                    webView,
+            final android.widget.LinearLayout.LayoutParams webViewLp =
                     new android.widget.LinearLayout.LayoutParams(
-                            android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+            root.addView(webView, webViewLp);
+
+            final java.util.function.Consumer<HtmlSheetInsets> applyInsets = insets -> {
+                int headerLeft = padH + insets.left;
+                int headerTop = insets.top + padV;
+                int headerRight = padH + insets.right;
+                if (header.getPaddingLeft() != headerLeft
+                        || header.getPaddingTop() != headerTop
+                        || header.getPaddingRight() != headerRight
+                        || header.getPaddingBottom() != padV) {
+                    header.setPadding(headerLeft, headerTop, headerRight, padV);
+                }
+                if (webViewLp.leftMargin != insets.left || webViewLp.rightMargin != insets.right) {
+                    webViewLp.leftMargin = insets.left;
+                    webViewLp.rightMargin = insets.right;
+                    webView.setLayoutParams(webViewLp);
+                }
+                if (root.getPaddingBottom() != insets.bottom) {
+                    root.setPadding(0, 0, 0, insets.bottom);
+                }
+            };
+            applyInsets.accept(resolveHtmlSheetInsets(null));
+            androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(
+                    root,
+                    (v, windowInsets) -> {
+                        applyInsets.accept(resolveHtmlSheetInsets(windowInsets));
+                        return androidx.core.view.WindowInsetsCompat.CONSUMED;
+                    });
 
             dialog.setContentView(root);
+            configureHtmlSheetWindow(dialog, isDark);
             dialog.setOnDismissListener(d -> {
                 if (htmlSheetDialog == dialog) {
                     htmlSheetDialog = null;
@@ -461,8 +514,113 @@ public final class MainActivity extends Activity {
             htmlSheetWebView = webView;
             htmlSheetSurfaceId = surfaceId;
             dialog.show();
+            android.view.Window shownWindow = dialog.getWindow();
+            if (shownWindow != null) {
+                shownWindow.setLayout(
+                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                        android.view.ViewGroup.LayoutParams.MATCH_PARENT);
+            }
+            androidx.core.view.ViewCompat.requestApplyInsets(root);
+            root.post(() -> androidx.core.view.ViewCompat.requestApplyInsets(root));
         } catch (Exception ignored) {
         }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void configureHtmlSheetWindow(android.app.Dialog dialog, boolean isDark) {
+        android.view.Window dialogWindow = dialog.getWindow();
+        if (dialogWindow == null) {
+            return;
+        }
+        dialogWindow.setLayout(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT);
+        dialogWindow.setSoftInputMode(
+                android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        androidx.core.view.WindowCompat.setDecorFitsSystemWindows(dialogWindow, false);
+        dialogWindow.addFlags(
+                android.view.WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+        dialogWindow.setStatusBarColor(android.graphics.Color.TRANSPARENT);
+        dialogWindow.setNavigationBarColor(android.graphics.Color.TRANSPARENT);
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            dialogWindow.setNavigationBarContrastEnforced(false);
+        }
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+            android.view.WindowManager.LayoutParams attrs = dialogWindow.getAttributes();
+            attrs.layoutInDisplayCutoutMode =
+                    android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R
+                            ? android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                            : android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            dialogWindow.setAttributes(attrs);
+        }
+        androidx.core.view.WindowInsetsControllerCompat controller =
+                androidx.core.view.WindowCompat.getInsetsController(
+                        dialogWindow, dialogWindow.getDecorView());
+        if (controller != null) {
+            controller.setAppearanceLightStatusBars(!isDark);
+            controller.setAppearanceLightNavigationBars(!isDark);
+        }
+    }
+
+    private HtmlSheetInsets resolveHtmlSheetInsets(
+            androidx.core.view.WindowInsetsCompat dialogInsets) {
+        int barMask =
+                androidx.core.view.WindowInsetsCompat.Type.systemBars()
+                        | androidx.core.view.WindowInsetsCompat.Type.displayCutout();
+        androidx.core.graphics.Insets dBars =
+                dialogInsets != null
+                        ? dialogInsets.getInsets(barMask)
+                        : androidx.core.graphics.Insets.NONE;
+        androidx.core.graphics.Insets dIme =
+                dialogInsets != null
+                        ? dialogInsets.getInsets(
+                                androidx.core.view.WindowInsetsCompat.Type.ime())
+                        : androidx.core.graphics.Insets.NONE;
+
+        androidx.core.view.WindowInsetsCompat hostInsets =
+                getWindow() != null
+                        ? androidx.core.view.ViewCompat.getRootWindowInsets(
+                                getWindow().getDecorView())
+                        : null;
+        androidx.core.graphics.Insets hBars =
+                hostInsets != null
+                        ? hostInsets.getInsets(barMask)
+                        : androidx.core.graphics.Insets.NONE;
+
+        int fallbackStatusBar = 0;
+        int resId = getResources().getIdentifier("status_bar_height", "dimen", "android");
+        if (resId > 0) {
+            fallbackStatusBar = getResources().getDimensionPixelSize(resId);
+        }
+
+        return HtmlSheetInsets.resolve(
+                dBars.left,
+                dBars.top,
+                dBars.right,
+                dBars.bottom,
+                dIme.bottom,
+                hostInsets != null,
+                hBars.left,
+                hBars.top,
+                hBars.right,
+                hBars.bottom,
+                fallbackStatusBar);
+    }
+
+    private String tr(String en, String zhCn, String zhTw) {
+        java.util.Locale locale = getResources().getConfiguration().getLocales().get(0);
+        if (!"zh".equals(locale.getLanguage())) {
+            return en;
+        }
+        String region = locale.getCountry();
+        boolean traditional =
+                "TW".equalsIgnoreCase(region)
+                        || "HK".equalsIgnoreCase(region)
+                        || "MO".equalsIgnoreCase(region);
+        if (!traditional) {
+            traditional = "Hant".equalsIgnoreCase(locale.getScript());
+        }
+        return traditional ? zhTw : zhCn;
     }
 
     private void deliverHtmlSheetBridgeReplies(String rawJson) {
