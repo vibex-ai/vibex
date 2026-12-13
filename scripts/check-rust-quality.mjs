@@ -199,7 +199,7 @@ run("cargo", [
   "-D",
   "warnings"
 ]);
-run("cargo", ["test", "--workspace", "--locked"]);
+run("cargo", ["test", "--workspace", "--locked", "--no-fail-fast"]);
 // The PTY layer drives the real binary through a real pseudo-terminal, which
 // needs the harness entry point. It is built only here, so a normal build does
 // not carry a second binary. The PTY assertions require a transparent Unix

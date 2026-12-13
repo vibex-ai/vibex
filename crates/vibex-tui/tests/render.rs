@@ -6826,14 +6826,15 @@ fn a_sent_image_keeps_its_place_in_the_message() {
         "the picture was not placed where it was written"
     );
     let uri = attachments[0].uri.clone().expect("a uri");
-    let path = uri
-        .strip_prefix("file://")
+    let path = url::Url::parse(&uri)
+        .ok()
+        .and_then(|url| url.to_file_path().ok())
         .unwrap_or_else(|| panic!("a client cannot draw {uri}"));
     assert_eq!(
-        std::fs::read(path).expect("the bytes were written beside the message"),
+        std::fs::read(&path).expect("the bytes were written beside the message"),
         vec![0x89, b'P', b'N', b'G']
     );
-    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(&path);
 
     // A remote seat has no file the runtime can reach, so the bytes travel with
     // the message — but the place is still named.
