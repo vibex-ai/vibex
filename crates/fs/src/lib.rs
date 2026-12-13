@@ -370,9 +370,7 @@ impl WorkspaceFileService {
                 let Ok(file_type) = entry.file_type() else {
                     continue;
                 };
-                // A Windows directory symlink also reports `is_dir() == true`,
-                // so exclude symlinks before treating an entry as a directory.
-                let is_dir = !file_type.is_symlink() && file_type.is_dir();
+                let is_dir = kind_for_entry(&entry.path(), file_type) == FileEntryKind::Directory;
                 let relative_path = match parent_path.as_deref() {
                     Some(parent) => format!("{parent}/{name}"),
                     None => name.clone(),
@@ -437,17 +435,11 @@ impl WorkspaceFileService {
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
-            let is_dir = !file_type.is_symlink() && file_type.is_dir();
+            let kind = kind_for_entry(&entry.path(), file_type);
+            let is_dir = kind == FileEntryKind::Directory;
             let relative_path = match base_rel.as_deref() {
                 Some(parent) => format!("{parent}/{name}"),
                 None => name.clone(),
-            };
-            let kind = if is_dir {
-                FileEntryKind::Directory
-            } else if file_type.is_symlink() {
-                FileEntryKind::Symlink
-            } else {
-                FileEntryKind::File
             };
             let ignored = self.is_gitignored(&relative_path, kind);
             let path_lower = relative_path.to_lowercase();
@@ -544,7 +536,7 @@ impl WorkspaceFileService {
         }
         if path.exists()
             && fs::symlink_metadata(&path)
-                .map(|metadata| metadata.file_type().is_symlink())
+                .map(|metadata| is_symbolic_link(&path, metadata.file_type()))
                 .unwrap_or(false)
         {
             return Err(VibexError::validation(
@@ -1106,7 +1098,7 @@ impl WorkspaceFileService {
         })?;
         let name = file_name(path);
         let relative_path = self.relative_path(path)?.unwrap_or_default();
-        let kind = kind_for_metadata(&metadata);
+        let kind = kind_for_entry(path, metadata.file_type());
         Ok(FileTreeEntry {
             workspace_id: self.workspace_id.clone(),
             path: relative_path.clone(),
@@ -1197,7 +1189,7 @@ impl WorkspaceFileService {
                     .with_diagnostic("path", current.display().to_string())
                     .with_diagnostic("error", err.to_string())
             })?;
-            if !metadata.file_type().is_symlink() {
+            if !is_symbolic_link(&current, metadata.file_type()) {
                 continue;
             }
             let missing_code = if is_final {
@@ -1790,22 +1782,80 @@ fn copy_directory_recursive(source: &Path, target: &Path, overwrite: bool) -> Vi
     Ok(())
 }
 
+/// Returns `true` when `path` is a Windows NTFS directory junction
+/// (`IO_REPARSE_TAG_MOUNT_POINT`).
+///
+/// Rust's `FileType::is_symlink()` reports `true` for both symbolic links
+/// (`IO_REPARSE_TAG_SYMLINK`) and directory junctions
+/// (`IO_REPARSE_TAG_MOUNT_POINT`) because both set the name-surrogate reparse
+/// bit. Distinguishing junctions lets the workspace expand and read them as
+/// directories through their logical path while still fencing real symlinks.
+#[cfg(target_os = "windows")]
+fn is_windows_directory_junction(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FindClose, FindFirstFileW,
+        WIN32_FIND_DATAW,
+    };
+
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const INVALID_HANDLE: *mut std::ffi::c_void = -1isize as *mut std::ffi::c_void;
+
+    let raw = path.as_os_str().to_string_lossy();
+    let trimmed = if raw.len() > 3 {
+        raw.trim_end_matches(['\\', '/'])
+    } else {
+        raw.as_ref()
+    };
+    let wide: Vec<u16> = std::ffi::OsStr::new(trimmed)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `WIN32_FIND_DATAW` is a plain Win32 C struct of integers/arrays.
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    // SAFETY: `wide` is NUL-terminated and `data` is valid for writes.
+    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+    if handle == INVALID_HANDLE {
+        return false;
+    }
+    // SAFETY: `handle` is a valid search handle returned by `FindFirstFileW`.
+    unsafe {
+        FindClose(handle);
+    }
+    (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        && (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+        && data.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_windows_directory_junction(_path: &Path) -> bool {
+    false
+}
+
+fn is_symbolic_link(path: &Path, file_type: fs::FileType) -> bool {
+    file_type.is_symlink() && !is_windows_directory_junction(path)
+}
+
 fn kind_for_path(path: &Path) -> VibexResult<FileEntryKind> {
     let metadata = fs::symlink_metadata(path).map_err(|err| {
         VibexError::storage("file_metadata_failed", "failed to read file metadata")
             .with_diagnostic("path", path.display().to_string())
             .with_diagnostic("error", err.to_string())
     })?;
-    Ok(kind_for_metadata(&metadata))
+    Ok(kind_for_entry(path, metadata.file_type()))
 }
 
-fn kind_for_metadata(metadata: &fs::Metadata) -> FileEntryKind {
-    let ty = metadata.file_type();
-    // A Windows directory symbolic link also carries the directory attribute,
-    // so the link check must win. Junctions are not symbolic links and stay
-    // directories, which is what lets the tree expand them.
+fn kind_for_entry(path: &Path, ty: fs::FileType) -> FileEntryKind {
+    // On Windows, `FileType::is_symlink()` is true for both symbolic links and
+    // NTFS directory junctions (with `is_dir()` false for both). Check the
+    // reparse tag so junctions remain expandable directories while true
+    // symbolic links stay classified as `FileEntryKind::Symlink`.
     if ty.is_symlink() {
-        FileEntryKind::Symlink
+        if is_windows_directory_junction(path) {
+            FileEntryKind::Directory
+        } else {
+            FileEntryKind::Symlink
+        }
     } else if ty.is_dir() {
         FileEntryKind::Directory
     } else if ty.is_file() {
