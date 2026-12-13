@@ -11628,7 +11628,9 @@ mod tests {
             serde_json::from_value(response.payload.unwrap()).unwrap();
         assert_eq!(
             PathBuf::from(&payload.root),
-            temp_root.canonicalize().unwrap()
+            vibex_core::workspace::simplify_windows_verbatim_path(
+                temp_root.canonicalize().unwrap()
+            )
         );
 
         let accepted = published_agent_session_request(
@@ -12647,11 +12649,15 @@ mod tests {
         let now = unix_timestamp_ms();
         let running_terminal_id = TerminalId::new();
         let stale_terminal_id = TerminalId::new();
+        #[cfg(target_os = "windows")]
+        let shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string());
+        #[cfg(not(target_os = "windows"))]
+        let shell = "/bin/sh".to_string();
         let stored_running_terminal = TerminalSession {
             id: running_terminal_id.clone(),
             workspace_id: workspace.id.clone(),
             title: "running shell".to_string(),
-            shell: "/bin/sh".to_string(),
+            shell: shell.clone(),
             cwd: nested_cwd.to_string_lossy().to_string(),
             rows: 24,
             cols: 80,
@@ -12664,7 +12670,7 @@ mod tests {
             id: stale_terminal_id.clone(),
             workspace_id: workspace.id.clone(),
             title: "old stale shell".to_string(),
-            shell: "/bin/sh".to_string(),
+            shell,
             cwd: workspace.root_path.clone(),
             rows: 30,
             cols: 100,

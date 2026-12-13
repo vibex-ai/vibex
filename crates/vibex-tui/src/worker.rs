@@ -373,15 +373,18 @@ fn local_directory_listing(
         Some(path) if !path.trim().is_empty() => std::path::PathBuf::from(path),
         _ => home_directory(),
     };
-    let canonical = requested.canonicalize().map_err(|error| {
-        BackendError::failed(
-            "directory_unavailable",
-            "the requested directory does not exist on this machine",
-        )
-        .with_recovery_hint(format!(
-            "Choose a directory that exists, or walk up from the one you are in ({error})"
-        ))
-    })?;
+    let canonical = requested
+        .canonicalize()
+        .map(vibex_core::workspace::simplify_windows_verbatim_path)
+        .map_err(|error| {
+            BackendError::failed(
+                "directory_unavailable",
+                "the requested directory does not exist on this machine",
+            )
+            .with_recovery_hint(format!(
+                "Choose a directory that exists, or walk up from the one you are in ({error})"
+            ))
+        })?;
     // Blocking, and deliberately so: it is one short read on the worker's
     // runtime, and the same call the desktop's own picker makes from its.
     let read_dir = std::fs::read_dir(&canonical).map_err(|error| {
@@ -3510,7 +3513,10 @@ mod tests {
     #[test]
     fn a_local_listing_offers_directories_and_a_way_up() {
         let root = tempfile::tempdir().expect("a temporary directory");
-        let inside = root.path().join("clash-report");
+        let canonical_root = vibex_core::workspace::simplify_windows_verbatim_path(
+            root.path().canonicalize().expect("canonical tempdir"),
+        );
+        let inside = canonical_root.join("clash-report");
         std::fs::create_dir(&inside).expect("a directory");
         std::fs::create_dir(root.path().join(".hidden")).expect("a hidden directory");
         std::fs::write(root.path().join("notes.md"), "x").expect("a file");
@@ -3523,10 +3529,10 @@ mod tests {
             vec!["clash-report"],
             "a file or a hidden name reached the picker: {names:?}"
         );
-        assert_eq!(listing.path, inside.parent().unwrap().to_string_lossy());
+        assert_eq!(listing.path, canonical_root.to_string_lossy());
         assert_eq!(
             listing.parent.as_deref(),
-            Some(root.path().parent().unwrap().to_string_lossy().as_ref()),
+            Some(canonical_root.parent().unwrap().to_string_lossy().as_ref()),
             "the reader cannot walk out of the directory they opened"
         );
         assert!(listing.roots.is_empty(), "a local listing has no roots");
