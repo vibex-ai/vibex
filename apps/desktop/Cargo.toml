@@ -119,6 +119,9 @@ gtk = { version = "0.19" }
 # and would keep the vulnerable glib in the graph on its own.
 tray-icon = { workspace = true, features = ["ksni"] }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_Shell"] }
+
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Same version gpui-fast already resolves; needed by the Linux test-only
 # `A11yHookWindow` wrapper in `platform::bounded_text`.

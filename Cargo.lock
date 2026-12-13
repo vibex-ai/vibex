@@ -11180,6 +11180,7 @@ dependencies = [
  "vibex-terminal",
  "vibex-tui",
  "vibex-ui",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

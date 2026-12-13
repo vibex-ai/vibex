@@ -2396,7 +2396,7 @@ mod tests {
         fs::write(root.join("a.txt"), "one\n").unwrap();
         let workspace_id = WorkspaceId::new();
         let service = WorkspaceFileService::new(&root, workspace_id.clone()).unwrap();
-        let _claim = FileMutationGuard::claim([root.clone()]).unwrap();
+        let _claim = FileMutationGuard::claim([service.root().to_path_buf()]).unwrap();
         let error = service
             .write_file(&FileWriteRequest {
                 workspace_id,

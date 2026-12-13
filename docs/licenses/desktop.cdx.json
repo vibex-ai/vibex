@@ -50599,6 +50599,7 @@
         "cargo:vibex-terminal@0.1.14:73363de7836b4dd0",
         "cargo:vibex-tui@0.1.14:97b7354da06442ef",
         "cargo:vibex-ui@0.1.14:5b03b27578a01810",
+        "cargo:windows-sys@0.59.0:c19b7c6f923b580a",
         "font:vibex-desktop-ibm-plex-sans:550b0b7d6dee90b4",
         "font:vibex-desktop-lilex:8e69f85c04197d91",
         "font:vibex-desktop-nerd-symbols:39f44d7c7f96f646",

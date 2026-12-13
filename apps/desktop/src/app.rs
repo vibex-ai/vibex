@@ -103489,8 +103489,7 @@ fn attachment_local_path(uri: &str) -> Option<String> {
     if let Some(path) = uri.strip_prefix("file://") {
         return Some(path.to_string());
     }
-    std::path::Path::new(uri)
-        .is_absolute()
+    (std::path::Path::new(uri).is_absolute() || uri.starts_with('/') || is_windows_drive_path(uri))
         .then(|| uri.to_string())
 }
 
@@ -127755,7 +127754,8 @@ fn user_message_attachment_action(
     // and its click promise instead of silently dropping the attachment.
     let destination = agent_file_operation_preview_path(path, workspace_root).or_else(|| {
         let path = path.trim();
-        (Path::new(path).is_absolute() || is_windows_drive_path(path)).then(|| path.to_string())
+        (Path::new(path).is_absolute() || path.starts_with('/') || is_windows_drive_path(path))
+            .then(|| path.to_string())
     })?;
     Some(UserMessageAttachmentAction::OpenFile(destination))
 }

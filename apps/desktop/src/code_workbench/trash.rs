@@ -202,33 +202,84 @@ fn move_to_macos_trash(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("Failed to move to ~/.Trash: {error}"))
 }
 
+/// Strip `\\?\` verbatim prefixes emitted by `Path::canonicalize` on Windows
+/// and normalize separators to backslashes for Shell APIs (`SHFileOperationW`).
+#[cfg(any(target_os = "windows", test))]
+fn normalize_windows_shell_path(raw: &str) -> String {
+    let stripped = if let Some(unc) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    };
+    let normalized = stripped.replace('/', r"\");
+    if normalized.len() > 3 {
+        normalized.trim_end_matches('\\').to_string()
+    } else {
+        normalized
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn move_to_windows_recycle_bin(path: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt as _;
-    use std::process::Command;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
+        SHFileOperationW,
+    };
 
     let abs_path = resolve_trash_target_path(path);
-    let escaped = abs_path.to_string_lossy().replace('\'', "''");
-    let script = if abs_path.is_dir() {
-        format!(
-            "Add-Type -AssemblyName Microsoft.VisualBasic; \
-             [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('{escaped}', 'OnlyErrorDialogs', 'SendToRecycleBin')"
-        )
-    } else {
-        format!(
-            "Add-Type -AssemblyName Microsoft.VisualBasic; \
-             [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('{escaped}', 'OnlyErrorDialogs', 'SendToRecycleBin')"
-        )
+    let shell_path = normalize_windows_shell_path(&abs_path.to_string_lossy());
+    let wide: Vec<u16> = OsStr::new(&shell_path)
+        .encode_wide()
+        .chain([0u16, 0u16])
+        .collect();
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: std::ptr::null_mut(),
+        wFunc: FO_DELETE,
+        pFrom: wide.as_ptr(),
+        pTo: std::ptr::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as u16,
+        fAnyOperationsAborted: 0,
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: std::ptr::null(),
     };
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
-    cmd.creation_flags(0x0800_0000);
-    let output = cmd
-        .output()
-        .map_err(|error| format!("Failed to move item to Recycle Bin: {error}"))?;
-    if output.status.success() {
+    // SAFETY: `wide` outlives the synchronous `SHFileOperationW` call and is
+    // double-NUL-terminated as required by `SHFILEOPSTRUCTW::pFrom`.
+    let status = unsafe { SHFileOperationW(&mut op) };
+    if status == 0 && op.fAnyOperationsAborted == 0 {
         Ok(())
+    } else if op.fAnyOperationsAborted != 0 {
+        Err("Move to Recycle Bin was aborted".to_string())
     } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+        Err(format!(
+            "Failed to move item to Recycle Bin (SHFileOperationW error {status})"
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_windows_shell_path;
+
+    #[test]
+    fn normalize_windows_shell_path_strips_verbatim_prefixes() {
+        assert_eq!(
+            normalize_windows_shell_path(r"\\?\C:\Users\runner\AppData\Local\Temp\renamed.txt"),
+            r"C:\Users\runner\AppData\Local\Temp\renamed.txt"
+        );
+        assert_eq!(
+            normalize_windows_shell_path(r"\\?\UNC\server\share\dir\file.txt"),
+            r"\\server\share\dir\file.txt"
+        );
+        assert_eq!(
+            normalize_windows_shell_path("C:/Users/runner/dir/"),
+            r"C:\Users\runner\dir"
+        );
     }
 }
