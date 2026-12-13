@@ -4918,6 +4918,172 @@ fn an_explicit_ad_hoc_split_wins_over_the_group_it_borrows_from(cx: &mut TestApp
     });
 }
 
+fn tab_drag(host: PaneHostKey, index: usize) -> SessionGroupTabDrag {
+    SessionGroupTabDrag {
+        host,
+        session_id: session(index).id.to_string(),
+        label: SharedString::from(format!("session {index}")),
+        agent_id: String::new(),
+    }
+}
+
+/// A pane takes a tab drag only from its own host. A drag that outlived the
+/// host it started in — the active host switched mid-drag — is refused and
+/// leaves both layouts as they were; without the guard an edge drop would open
+/// an empty pane in the host in front, since every host's first pane is
+/// `main`. A drag from the host in front still splits.
+#[gpui::test]
+fn a_tab_dragged_from_another_host_is_refused_by_the_panes_in_front(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 4);
+    workbench.update(cx, |workbench, cx| {
+        group(workbench, 3);
+        let main = vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID;
+        let group_host = PaneHostKey::Group("team".into());
+        workbench.ad_hoc_pane_layout = Some(PaneLayout::single_pane(
+            main,
+            &[session(3).id.to_string(), session(0).id.to_string()],
+        ));
+        let organization = workbench.ui_state.sidebar.organization.clone();
+        let ad_hoc = workbench.ad_hoc_pane_layout.clone();
+        let edge = |workbench: &mut VibexWorkbench| {
+            workbench.session_group_pane_drop_target = Some(SessionGroupPaneDropTarget {
+                pane_id: main.to_string(),
+                region: SessionGroupPaneDropRegion::Right,
+            });
+        };
+
+        // A group tab over the ad-hoc split, and an ad-hoc tab over the group.
+        edge(workbench);
+        workbench.drop_session_group_tab_drag_on_pane(
+            &tab_drag(group_host.clone(), 1),
+            &PaneHostKey::AdHoc,
+            main,
+            cx,
+        );
+        assert_eq!(workbench.ad_hoc_pane_layout, ad_hoc);
+        assert!(workbench.session_group_pane_drop_target.is_none());
+        edge(workbench);
+        workbench.drop_session_group_tab_drag_on_pane(
+            &tab_drag(PaneHostKey::AdHoc, 3),
+            &group_host,
+            main,
+            cx,
+        );
+        assert_eq!(workbench.ui_state.sidebar.organization, organization);
+        assert!(workbench.session_group_pane_drop_target.is_none());
+        let mut stale = tab_drag(group_host.clone(), 1);
+        workbench.session_group_tab_removal_active = true;
+        assert!(workbench.refuse_cross_host_tab_drop(&stale, &PaneHostKey::AdHoc, cx));
+        assert!(!workbench.session_group_tab_removal_active);
+        stale.host = PaneHostKey::AdHoc;
+        assert!(!workbench.refuse_cross_host_tab_drop(&stale, &PaneHostKey::AdHoc, cx));
+
+        // The same gesture from the host in front lands.
+        edge(workbench);
+        workbench.drop_session_group_tab_drag_on_pane(
+            &tab_drag(PaneHostKey::AdHoc, 0),
+            &PaneHostKey::AdHoc,
+            main,
+            cx,
+        );
+        assert_eq!(ad_hoc_pane_count(workbench), 2);
+        assert_ne!(
+            workbench
+                .ad_hoc_pane_layout
+                .as_ref()
+                .unwrap()
+                .tree
+                .pane_containing_session(session(0).id.as_str())
+                .as_deref(),
+            Some(main)
+        );
+        assert_eq!(workbench.ui_state.sidebar.organization, organization);
+    });
+}
+
+/// Both of a pane's tab-drop handlers go through the host guard; the plain
+/// session view and the sidebar, which have no pane host to compare with, do
+/// not.
+#[test]
+fn only_pane_tab_drops_compare_the_drags_host() {
+    let source = include_str!("app.rs");
+    let section = |start: &str, end: &str| {
+        source
+            .split_once(start)
+            .and_then(|(_, tail)| tail.split_once(end))
+            .map(|(body, _)| body)
+            .unwrap_or_else(|| panic!("{start} should remain inspectable"))
+    };
+    let pane = section(
+        "    fn render_session_group_pane(",
+        "\n    fn render_session_group_pane_content(",
+    );
+    assert!(pane.contains("this.refuse_cross_host_tab_drop(drag, &drop_host, cx)"));
+    assert!(pane.contains("this.drop_session_group_tab_drag_on_pane(drag, &host, &pane_id, cx)"));
+    let on_pane = section(
+        "    fn drop_session_group_tab_drag_on_pane(",
+        "\n    fn drop_session_group_tab(",
+    );
+    assert!(on_pane.contains("self.refuse_cross_host_tab_drop(drag, host, cx)"));
+    let surface = section(
+        "    fn render_single_session_drop_surface(",
+        "\n    fn track_single_session_drop(",
+    );
+    assert!(!surface.contains("refuse_cross_host_tab_drop("));
+    let sidebar = section(
+        "    fn render_agent_sidebar(",
+        "\n    fn render_sidebar_root_children(",
+    );
+    assert!(!sidebar.contains("refuse_cross_host_tab_drop("));
+    assert!(sidebar.contains("match drag.host.group_id()"));
+}
+
+/// The ad-hoc layout is window-local and not part of `DesktopUiStateV1`, so
+/// changing it queues no ui-state write; a group's layout change still does.
+#[gpui::test]
+fn an_ad_hoc_layout_change_queues_no_ui_state_write(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("tempdir should exist");
+    let (workbench, cx, _receiver) = fixture(cx, 3);
+    workbench.update(cx, |workbench, cx| {
+        workbench.ui_writer = Some(ThrottledUiStateWriter::new(
+            UiStateStore::new(dir.path().join("desktop-ui-state.json")),
+            60_000,
+        ));
+        let pending = |workbench: &VibexWorkbench| {
+            workbench
+                .ui_writer
+                .as_ref()
+                .is_some_and(ThrottledUiStateWriter::has_pending_write)
+        };
+        let main = vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID;
+        let ids: Vec<String> = (0..3).map(|index| session(index).id.to_string()).collect();
+        workbench.ad_hoc_pane_layout = Some(PaneLayout::single_pane(main, &ids));
+        assert!(!pending(workbench));
+
+        workbench.drop_session_group_tab(
+            &PaneHostKey::AdHoc,
+            main,
+            &ids[2],
+            SessionGroupPaneDropRegion::Right,
+            cx,
+        );
+        assert_eq!(ad_hoc_pane_count(workbench), 2);
+        workbench.merge_session_group_panes(&PaneHostKey::AdHoc, cx);
+        assert!(workbench.ad_hoc_pane_layout.is_none());
+        assert!(!pending(workbench), "the ad-hoc split is never saved");
+
+        group(workbench, 3);
+        workbench.drop_session_group_tab(
+            &PaneHostKey::Group("team".into()),
+            main,
+            &ids[2],
+            SessionGroupPaneDropRegion::Bottom,
+            cx,
+        );
+        assert!(pending(workbench), "a group's layout is saved");
+    });
+}
+
 /// Ctrl+Alt+W closes the focused pane; a split closed down to one pane
 /// returns the plain session view.
 #[gpui::test]

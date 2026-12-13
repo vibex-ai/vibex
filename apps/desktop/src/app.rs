@@ -66987,6 +66987,8 @@ impl VibexWorkbench {
                                     }
                                 },
                             ))
+                            // This acts on the drag's own host, whichever host
+                            // is in front; see `refuse_cross_host_tab_drop`.
                             .on_drop(cx.listener(|this, drag: &SessionGroupTabDrag, _, cx| {
                                 this.session_group_tab_removal_active = false;
                                 match drag.host.group_id() {
@@ -68322,20 +68324,21 @@ impl VibexWorkbench {
 
     /// Records a change the user made to a host's pane layout.
     ///
-    /// Every change queues a window-state save. A group's layout is also part
-    /// of the user's group, so the change is synced to the runtime and the
-    /// sidebar's observers are told; an ad-hoc layout is local to this window
-    /// and is never synced or published.
+    /// A group's layout is part of the user's group: the change is synced to
+    /// the runtime, queues a window-state save, and the sidebar's observers
+    /// are told. An ad-hoc layout lives on this window, not in
+    /// `DesktopUiStateV1`, so it is never synced or published and a change to
+    /// it has nothing to save — queueing one would only rewrite the file with
+    /// the state it already holds. It is only settled, which dissolves a split
+    /// that has nothing left to split.
     fn commit_pane_layout_change(&mut self, host: &PaneHostKey) {
-        if let PaneHostKey::Group(group_id) = host {
-            self.sync_user_session_group(group_id);
-        }
-        if *host == PaneHostKey::AdHoc {
-            self.settle_ad_hoc_pane_layout();
-        }
-        self.queue_ui_state();
-        if host.group_id().is_some() {
-            self.publish_sidebar_invalidation();
+        match host {
+            PaneHostKey::Group(group_id) => {
+                self.sync_user_session_group(group_id);
+                self.queue_ui_state();
+                self.publish_sidebar_invalidation();
+            }
+            PaneHostKey::AdHoc => self.settle_ad_hoc_pane_layout(),
         }
     }
 
@@ -69122,6 +69125,10 @@ impl VibexWorkbench {
                             },
                         ))
                         .on_drop(cx.listener(move |this, drag: &SessionGroupTabDrag, _, cx| {
+                            // A tab only reorders within its own host's strips.
+                            if this.refuse_cross_host_tab_drop(drag, &drop_host, cx) {
+                                return;
+                            }
                             this.session_group_pane_drop_target = None;
                             this.session_group_tab_removal_active = false;
                             // A tab is always a landing slot for the strip it lives
@@ -69425,14 +69432,9 @@ impl VibexWorkbench {
                 let host = host.clone();
                 let pane_id = pane_id.clone();
                 move |this, drag: &SessionGroupTabDrag, _, cx| {
-                    let target = this.session_group_pane_drop_target.take();
-                    this.session_group_tab_drop_target = None;
-                    this.session_group_tab_removal_active = false;
-                    let region = target
-                        .filter(|target| target.pane_id == pane_id)
-                        .map(|target| target.region)
-                        .unwrap_or(SessionGroupPaneDropRegion::TabGroup);
-                    this.drop_session_group_tab(&host, &pane_id, &drag.session_id, region, cx);
+                    // A drag from another host is refused inside; see
+                    // `refuse_cross_host_tab_drop` for where a tab may land.
+                    this.drop_session_group_tab_drag_on_pane(drag, &host, &pane_id, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -70119,6 +70121,63 @@ impl VibexWorkbench {
             }
         }
         cx.notify();
+    }
+
+    /// Refuses a tab drag that a pane of `host` must not take, clearing the
+    /// drag's hover state. Answers `true` when the drop is refused.
+    ///
+    /// Where a `SessionGroupTabDrag` may land:
+    ///
+    /// - A pane, or a tab in a pane's strip, takes only a drag from its own
+    ///   host. One host is on screen at a time, so a drag from another host
+    ///   means the active host switched mid-drag — the keyboard moved to a
+    ///   session outside it, or the group or split went away. The session is
+    ///   not in this layout and every host's first pane has the same id, so
+    ///   applying the drop would edit the wrong layout: a drop on a pane edge
+    ///   would open a stray empty pane there.
+    /// - The sidebar acts on the drag's own host, whichever host is in front:
+    ///   it takes the session out of the group or split it was dragged from.
+    /// - The plain session view has no host. A tab dropped there opens its
+    ///   session beside the one on screen — the path a sidebar row's drop of
+    ///   the same session takes, so a group keeps the session — and is not
+    ///   a move between hosts, so it is not refused.
+    fn refuse_cross_host_tab_drop(
+        &mut self,
+        drag: &SessionGroupTabDrag,
+        host: &PaneHostKey,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if drag.host == *host {
+            return false;
+        }
+        self.session_group_pane_drop_target = None;
+        self.session_group_tab_drop_target = None;
+        self.session_group_tab_removal_active = false;
+        cx.notify();
+        true
+    }
+
+    /// Lands a tab dropped on a pane (below its tab strip, or on the strip
+    /// past its tabs) where the overlay said it would: a split on the right or
+    /// bottom edge, or a tab of the pane anywhere else.
+    fn drop_session_group_tab_drag_on_pane(
+        &mut self,
+        drag: &SessionGroupTabDrag,
+        host: &PaneHostKey,
+        pane_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.refuse_cross_host_tab_drop(drag, host, cx) {
+            return;
+        }
+        let target = self.session_group_pane_drop_target.take();
+        self.session_group_tab_drop_target = None;
+        self.session_group_tab_removal_active = false;
+        let region = target
+            .filter(|target| target.pane_id == pane_id)
+            .map(|target| target.region)
+            .unwrap_or(SessionGroupPaneDropRegion::TabGroup);
+        self.drop_session_group_tab(host, pane_id, &drag.session_id, region, cx);
     }
 
     fn drop_session_group_tab(
@@ -98222,6 +98281,10 @@ impl VibexWorkbench {
                 this.drop_on_single_session_view(drag.session_id.as_str(), cx);
                 cx.stop_propagation();
             }))
+            // The plain view has no host, so `drag.host` is not compared: a tab
+            // that lands here opens beside the session on screen exactly as a
+            // sidebar row's drop does, which is not a move between hosts. See
+            // `refuse_cross_host_tab_drop` for where a tab may land.
             .on_drop(cx.listener(|this, drag: &SessionGroupTabDrag, _, cx| {
                 this.session_group_tab_drop_target = None;
                 this.session_group_tab_removal_active = false;
