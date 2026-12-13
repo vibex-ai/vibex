@@ -171,6 +171,13 @@ pub fn vibex_use_session_scope(
     if actor == target {
         return Ok(VibexUseScope::Owned);
     }
+    // Project sessions and Bot sessions are isolated: a non-Bot project session
+    // must never gain read or control scope over a Bot session.
+    if !crate::BotSessionRepository::is_bot_session(conn, actor)?
+        && crate::BotSessionRepository::is_bot_session(conn, target)?
+    {
+        return Ok(VibexUseScope::ReadOnly);
+    }
     let mut current = target.clone();
     let mut seen = std::collections::BTreeSet::new();
     let root = vibex_use_root_session(conn, actor)?;

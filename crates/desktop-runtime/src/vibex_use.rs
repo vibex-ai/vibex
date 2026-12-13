@@ -5780,6 +5780,12 @@ impl VibexUseService {
             _ => "referenced",
         };
         let conn = self.open()?;
+        if grantee != target && vibex_db::BotSessionRepository::is_bot_session(&conn, target)? {
+            return Err(VibexError::validation(
+                "session_not_found",
+                "referenced session was not found",
+            ));
+        }
         SessionGrantRepository::grant(&conn, grantee, target, scope, granted_by)?;
         Ok(())
     }

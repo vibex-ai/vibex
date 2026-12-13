@@ -20,6 +20,37 @@ fn visible_session(conn: &Connection, id: &VibexSessionId) -> VibexResult<AgentS
         .ok_or_else(|| VibexError::validation("session_not_found", "session was not found"))
 }
 
+fn reject_isolated_bot_session_target(
+    conn: &Connection,
+    caller_session_id: &VibexSessionId,
+    target_session_id: &VibexSessionId,
+) -> VibexResult<()> {
+    if target_session_id != caller_session_id
+        && vibex_db::BotSessionRepository::is_bot_session(conn, target_session_id)?
+    {
+        return Err(VibexError::validation(
+            "session_not_found",
+            "referenced session was not found",
+        ));
+    }
+    Ok(())
+}
+
+fn reject_isolated_bot_session_mentions(
+    conn: &Connection,
+    caller_session_id: &VibexSessionId,
+    mentions: &[VibexUseMention],
+) -> VibexResult<()> {
+    for mention in mentions {
+        if mention.kind == VibexUseMentionKind::Session
+            && let Some(target_session_id) = mention.reference.session_id()
+        {
+            reject_isolated_bot_session_target(conn, caller_session_id, &target_session_id)?;
+        }
+    }
+    Ok(())
+}
+
 /// Most referenced conversations one prompt carries a digest for.
 const MAX_REFERENCE_DIGESTS: usize = 3;
 
@@ -41,6 +72,9 @@ fn mention_prompt_context(conn: &Connection, mentions: &[VibexUseMention]) -> Op
         .filter(|mention| mention.kind == VibexUseMentionKind::Session)
         .filter_map(|mention| mention.reference.session_id())
     {
+        if vibex_db::BotSessionRepository::is_bot_session(conn, &session_id).unwrap_or(false) {
+            continue;
+        }
         if seen.len() == MAX_REFERENCE_DIGESTS {
             break;
         }
@@ -209,17 +243,38 @@ impl VibexUseService {
         query: &str,
         limit: usize,
     ) -> VibexResult<Vec<AgentSession>> {
+        let capped_limit = limit.min(TEAM_PAGE_LIMIT);
+        if capped_limit == 0 {
+            return Ok(Vec::new());
+        }
         let conn = self.open()?;
-        let ids = bounded_ids(
-            &conn,
-            "SELECT session_id FROM agent_sessions
-             WHERE deleted_at_ms IS NULL AND archived_at_ms IS NULL
-               AND (?1 = '' OR instr(lower(title), lower(?1)) > 0
-                    OR instr(lower(session_id), lower(?1)) > 0
-                    OR instr(lower(current_agent_id), lower(?1)) > 0)
-             ORDER BY updated_at_ms DESC, session_id DESC LIMIT ?2",
-            params![query.trim(), limit.min(TEAM_PAGE_LIMIT)],
-        )?;
+        let sql = format!(
+            "SELECT s.session_id, s.workspace_root FROM agent_sessions s
+             WHERE s.deleted_at_ms IS NULL AND s.archived_at_ms IS NULL
+               AND {}
+               AND (?1 = '' OR instr(lower(s.title), lower(?1)) > 0
+                    OR instr(lower(s.session_id), lower(?1)) > 0
+                    OR instr(lower(s.current_agent_id), lower(?1)) > 0)
+             ORDER BY s.updated_at_ms DESC, s.session_id DESC",
+            vibex_db::BotSessionRepository::NON_BOT_AGENT_SESSION_PREDICATE,
+        );
+        let mut stmt = conn.prepare(&sql).map_err(storage_error)?;
+        let rows = stmt
+            .query_map(params![query.trim()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(storage_error)?;
+        let mut ids = Vec::with_capacity(capped_limit);
+        for row in rows {
+            let (id, workspace_root) = row.map_err(storage_error)?;
+            if vibex_core::is_bot_home_root_path(&workspace_root, None) {
+                continue;
+            }
+            ids.push(id);
+            if ids.len() >= capped_limit {
+                break;
+            }
+        }
         let mut sessions = Vec::with_capacity(ids.len());
         for id in ids {
             if let Some(session) = SessionRepository::get(&conn, &VibexSessionId::parse(id)?)? {
@@ -234,30 +289,42 @@ impl VibexUseService {
         query: &str,
         limit: usize,
     ) -> VibexResult<Vec<(VibexSessionId, String, AgentId)>> {
+        let capped_limit = limit.min(TEAM_PAGE_LIMIT);
+        if capped_limit == 0 {
+            return Ok(Vec::new());
+        }
         let conn = self.open()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT session_id, title, current_agent_id FROM agent_sessions
-                 WHERE deleted_at_ms IS NULL AND archived_at_ms IS NULL
-                   AND (?1 = '' OR instr(lower(title), lower(?1)) > 0
-                        OR instr(lower(session_id), lower(?1)) > 0
-                        OR instr(lower(current_agent_id), lower(?1)) > 0)
-                 ORDER BY updated_at_ms DESC, session_id DESC LIMIT ?2",
-            )
-            .map_err(storage_error)?;
+        let sql = format!(
+            "SELECT s.session_id, s.title, s.current_agent_id, s.workspace_root FROM agent_sessions s
+             WHERE s.deleted_at_ms IS NULL AND s.archived_at_ms IS NULL
+               AND {}
+               AND (?1 = '' OR instr(lower(s.title), lower(?1)) > 0
+                    OR instr(lower(s.session_id), lower(?1)) > 0
+                    OR instr(lower(s.current_agent_id), lower(?1)) > 0)
+             ORDER BY s.updated_at_ms DESC, s.session_id DESC",
+            vibex_db::BotSessionRepository::NON_BOT_AGENT_SESSION_PREDICATE,
+        );
+        let mut stmt = conn.prepare(&sql).map_err(storage_error)?;
         let rows = stmt
-            .query_map(params![query.trim(), limit.min(TEAM_PAGE_LIMIT)], |row| {
+            .query_map(params![query.trim()], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
                 ))
             })
             .map_err(storage_error)?;
-        let mut sessions = Vec::new();
+        let mut sessions = Vec::with_capacity(capped_limit);
         for row in rows {
-            let (id, title, agent_id) = row.map_err(storage_error)?;
+            let (id, title, agent_id, workspace_root) = row.map_err(storage_error)?;
+            if vibex_core::is_bot_home_root_path(&workspace_root, None) {
+                continue;
+            }
             sessions.push((VibexSessionId::parse(id)?, title, AgentId::parse(agent_id)?));
+            if sessions.len() >= capped_limit {
+                break;
+            }
         }
         Ok(sessions)
     }
@@ -459,7 +526,13 @@ impl VibexUseService {
         granted_by: String,
     ) -> VibexResult<Vec<TimelineItem>> {
         human_identity(&granted_by)?;
-        visible_session(&self.open()?, &request.message.session_id)?;
+        let conn = self.open()?;
+        visible_session(&conn, &request.message.session_id)?;
+        reject_isolated_bot_session_mentions(
+            &conn,
+            &request.message.session_id,
+            &request.mentions,
+        )?;
         if !(granted_by.starts_with("operator:")
             && matches!(
                 request.message.provenance,
@@ -471,7 +544,8 @@ impl VibexUseService {
         // The runtime constructs routing instructions from the typed selection.
         // Text, history and arbitrary client-supplied prompt context do not
         // become an authorization credential.
-        request.message.prompt_context = mention_prompt_context(&self.open()?, &request.mentions);
+        request.message.prompt_context = mention_prompt_context(&conn, &request.mentions);
+        drop(conn);
         let coordinator = self.require_coordinator()?;
         let submission_id = coordinator.prepare_submission_with_mentions(
             request.message,
@@ -487,7 +561,13 @@ impl VibexUseService {
         granted_by: String,
     ) -> VibexResult<MessageSubmissionId> {
         human_identity(&granted_by)?;
-        visible_session(&self.open()?, &request.message.session_id)?;
+        let conn = self.open()?;
+        visible_session(&conn, &request.message.session_id)?;
+        reject_isolated_bot_session_mentions(
+            &conn,
+            &request.message.session_id,
+            &request.mentions,
+        )?;
         if !(granted_by.starts_with("operator:")
             && matches!(
                 request.message.provenance,
@@ -496,7 +576,8 @@ impl VibexUseService {
         {
             request.message.provenance = MessageProvenance::HumanInput;
         }
-        request.message.prompt_context = mention_prompt_context(&self.open()?, &request.mentions);
+        request.message.prompt_context = mention_prompt_context(&conn, &request.mentions);
+        drop(conn);
         let coordinator = self.require_coordinator()?;
         coordinator.submit_in_background_with_mentions(
             request.message,
@@ -511,7 +592,14 @@ impl VibexUseService {
         granted_by: String,
     ) -> VibexResult<Vec<TimelineItem>> {
         human_identity(&granted_by)?;
-        let prompt_context = mention_prompt_context(&self.open()?, &request.message.mentions);
+        let conn = self.open()?;
+        reject_isolated_bot_session_mentions(
+            &conn,
+            &request.message.session_id,
+            &request.message.mentions,
+        )?;
+        let prompt_context = mention_prompt_context(&conn, &request.message.mentions);
+        drop(conn);
         self.require_coordinator()?
             .replace_user_message_with_prompt_context(
                 vibex_agent::ReplaceUserMessageRequest {
@@ -546,6 +634,13 @@ impl VibexUseService {
                 "team_access_self",
                 "a session's own access cannot be changed",
             ));
+        }
+        if request.access != SessionAccess::Revoke {
+            reject_isolated_bot_session_target(
+                &tx,
+                &request.grantee_session_id,
+                &request.target_session_id,
+            )?;
         }
         let value = serde_json::to_value(&request).map_err(internal_encode_error)?;
         let (operation, claimed) =
@@ -721,6 +816,7 @@ impl VibexUseService {
         }
         for target in targets {
             visible_session(&tx, &target)?;
+            reject_isolated_bot_session_target(&tx, &request.parent_session_id, &target)?;
             if target != request.parent_session_id
                 && SessionGrantRepository::get(&tx, &request.parent_session_id, &target)?.is_none()
             {

@@ -8557,7 +8557,28 @@ impl SessionService {
             }
             let still_active = mention_query(&service.active_palette_text()).is_some();
             match result {
-                Ok(Ok(discovery)) => {
+                Ok(Ok(mut discovery)) => {
+                    let is_bot_session_entry = |entry: &AgentCommandEntry| {
+                        let session_id = entry
+                            .metadata
+                            .iter()
+                            .find(|m| m.key == COMPOSER_SESSION_REFERENCE_KEY)
+                            .and_then(|m| VibexUseRef::parse(&m.value))
+                            .and_then(|r| r.session_id())
+                            .or_else(|| {
+                                entry
+                                    .id
+                                    .strip_prefix("reference:session:")
+                                    .and_then(|id| VibexSessionId::parse(id.trim()).ok())
+                            });
+                        session_id.is_some_and(|id| service.is_bot_session(id.as_str()))
+                    };
+                    discovery
+                        .delegation_entries
+                        .retain(|entry| !is_bot_session_entry(entry));
+                    discovery
+                        .session_entries
+                        .retain(|entry| !is_bot_session_entry(entry));
                     service.remember_entries(&discovery);
                     let entries = command_entries(discovery);
                     *service.mentions_scope.borrow_mut() = Some((scope, trimmed));

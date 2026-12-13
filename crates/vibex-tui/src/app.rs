@@ -2573,6 +2573,9 @@ impl App {
         }
         if let Some(sessions) = self.agent.state.sessions.value.as_ref() {
             for session in sessions {
+                if self.is_bot_session_record(session) {
+                    continue;
+                }
                 let title = session.title.trim();
                 if !title.is_empty() {
                     out.push(KnownInlineEntity::session(title, session.id.as_str()));
@@ -2580,6 +2583,30 @@ impl App {
             }
         }
         out
+    }
+
+    pub fn is_bot_session_record(&self, session: &vibex_core::AgentSession) -> bool {
+        self.bots.iter().any(|bot| {
+            bot.home_session_id.as_ref() == Some(&session.id)
+                || bot.home_workspace_id == session.workspace_id
+        }) || vibex_core::is_bot_home_root_path(&session.workspace_root, None)
+    }
+
+    pub fn is_bot_session_id(&self, session_id: &VibexSessionId) -> bool {
+        if self
+            .bots
+            .iter()
+            .any(|bot| bot.home_session_id.as_ref() == Some(session_id))
+        {
+            return true;
+        }
+        self.agent
+            .state
+            .sessions
+            .value
+            .as_ref()
+            .and_then(|sessions| sessions.iter().find(|session| &session.id == session_id))
+            .is_some_and(|session| self.is_bot_session_record(session))
     }
 
     /// The index of this page's runtime choice in the loaded catalogue.

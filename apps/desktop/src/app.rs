@@ -2593,6 +2593,24 @@ fn composer_suggestion_is_session(entry: &AgentCommandEntry) -> bool {
             .any(|metadata| metadata.key == vibex_desktop_runtime::COMPOSER_SESSION_REFERENCE_KEY)
 }
 
+/// Extracts the referenced session id from a composer conversation suggestion row.
+fn composer_suggestion_session_id(entry: &AgentCommandEntry) -> Option<VibexSessionId> {
+    if let Some(value) = entry
+        .metadata
+        .iter()
+        .find(|metadata| metadata.key == vibex_desktop_runtime::COMPOSER_SESSION_REFERENCE_KEY)
+        .map(|metadata| metadata.value.as_str())
+        && let Some(session_id) =
+            vibex_core::VibexUseRef::parse(value).and_then(|reference| reference.session_id())
+    {
+        return Some(session_id);
+    }
+    entry
+        .id
+        .strip_prefix("reference:session:")
+        .and_then(|id| VibexSessionId::parse(id.trim()).ok())
+}
+
 /// Splits one discovery's `@` rows into the delegation tab's and the
 /// conversation tab's.
 ///
@@ -44384,8 +44402,12 @@ impl VibexWorkbench {
                         };
                     this.suggestions = entries;
                     this.phrase_suggestions = quick_phrases;
-                    let (delegation_entries, session_entries) =
+                    let (delegation_entries, mut session_entries) =
                         split_mention_suggestions(delegation_entries, session_entries);
+                    session_entries.retain(|entry| {
+                        composer_suggestion_session_id(entry)
+                            .is_none_or(|session_id| !this.is_bot_session(&session_id))
+                    });
                     this.delegation_suggestions = delegation_entries;
                     this.session_suggestions = session_entries;
                     // Keep the selected row where it was across a query update;
@@ -49005,10 +49027,14 @@ impl VibexWorkbench {
                         let name = token.label.trim_start_matches('@').trim();
                         self.sessions
                             .iter()
-                            .find(|session| session.title.trim() == name)
+                            .find(|session| {
+                                !self.is_bot_session_record(session) && session.title.trim() == name
+                            })
                             .map(|session| session.id.clone())
                     });
-                if let Some(session_id) = session_id {
+                if let Some(session_id) = session_id
+                    && !self.is_bot_session(&session_id)
+                {
                     self.select_session(session_id, cx);
                 }
             }

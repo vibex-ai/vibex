@@ -791,6 +791,61 @@ impl BotSessionRepository {
             "failed to lookup bot session by kind and external_ref",
         ))
     }
+
+    /// SQL predicate matching `agent_sessions` rows (aliased as `s`) that do
+    /// not belong to any Bot (`bot_sessions`, `bots.home_session_id`, or
+    /// `bots.home_workspace_id`). Project sessions managed by a Bot
+    /// (`bot_managed_sessions`) live in user project workspaces and are NOT
+    /// excluded. Callers should additionally filter
+    /// `vibex_core::is_bot_home_root_path(&workspace_root, None)` to cover
+    /// orphaned Bot home directories.
+    pub const NON_BOT_AGENT_SESSION_PREDICATE: &'static str = "NOT EXISTS (SELECT 1 FROM bot_sessions bs WHERE bs.session_id = s.session_id)
+        AND NOT EXISTS (SELECT 1 FROM bots b WHERE b.home_session_id = s.session_id OR b.home_workspace_id = s.workspace_id)";
+
+    /// Returns `true` when `session_id` belongs to a Bot (linked in
+    /// `bot_sessions`, recorded as any Bot's `home_session_id`, located in any
+    /// Bot's `home_workspace_id`, or rooted under an isolated Bot home path).
+    ///
+    /// User project sessions delegated to or managed by a Bot
+    /// (`bot_managed_sessions`) live in ordinary project workspaces and return
+    /// `false`.
+    pub fn is_bot_session(conn: &Connection, session_id: &VibexSessionId) -> VibexResult<bool> {
+        let matched: i64 = conn
+            .query_row(
+                "SELECT CASE WHEN
+                    EXISTS (SELECT 1 FROM bot_sessions WHERE session_id = ?1)
+                    OR EXISTS (SELECT 1 FROM bots WHERE home_session_id = ?1)
+                    OR EXISTS (
+                        SELECT 1 FROM agent_sessions s
+                        JOIN bots b ON b.home_workspace_id = s.workspace_id
+                        WHERE s.session_id = ?1
+                    )
+                 THEN 1 ELSE 0 END",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(storage_err(
+                "bot_session_lookup_failed",
+                "failed to check whether session belongs to a bot",
+            ))?;
+        if matched != 0 {
+            return Ok(true);
+        }
+        let workspace_root: Option<String> = conn
+            .query_row(
+                "SELECT workspace_root FROM agent_sessions WHERE session_id = ?1",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage_err(
+                "bot_session_lookup_failed",
+                "failed to inspect session workspace root",
+            ))?;
+        Ok(workspace_root
+            .as_deref()
+            .is_some_and(|root| vibex_core::is_bot_home_root_path(root, None)))
+    }
 }
 
 fn map_bot_item_row(row: &Row<'_>) -> rusqlite::Result<BotItem> {

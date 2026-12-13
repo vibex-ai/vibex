@@ -4039,7 +4039,10 @@ impl MessageSubmissionRepository {
                                 "referenced session was not found",
                             )
                         })?;
-                    if session.deleted_at_ms.is_some() {
+                    if session.deleted_at_ms.is_some()
+                        || (target != request.session_id
+                            && crate::BotSessionRepository::is_bot_session(conn, &target)?)
+                    {
                         return Err(VibexError::validation(
                             "session_not_found",
                             "referenced session was not found",

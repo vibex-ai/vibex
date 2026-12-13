@@ -3463,6 +3463,26 @@ fn apply_message(app: &mut App, worker: &Worker, message: AppMessage) -> Backend
             }
             match result {
                 Ok(discovery) => {
+                    let project_sessions: Vec<_> = discovery
+                        .session_entries
+                        .iter()
+                        .filter(|entry| {
+                            let session_id = entry
+                                .metadata
+                                .iter()
+                                .find(|m| m.key == "vibexUseSessionReference")
+                                .and_then(|m| vibex_core::VibexUseRef::parse(&m.value))
+                                .and_then(|r| r.session_id())
+                                .or_else(|| {
+                                    entry
+                                        .id
+                                        .strip_prefix("reference:session:")
+                                        .and_then(|id| vibex_core::VibexSessionId::parse(id).ok())
+                                });
+                            session_id.is_none_or(|id| !app.is_bot_session_id(&id))
+                        })
+                        .cloned()
+                        .collect();
                     if let Some(menu) = app.completion.as_mut() {
                         // Each panel gets the list the authority resolved for it,
                         // which arrived whole in this one answer — the same
@@ -3510,7 +3530,7 @@ fn apply_message(app: &mut App, worker: &Worker, message: AppMessage) -> Backend
                                             .map(|mention| (entry.insertion_text.clone(), mention))
                                     })
                                     .collect();
-                                menu.lists.sessions = rows(&discovery.session_entries);
+                                menu.lists.sessions = rows(&project_sessions);
                             }
                             crate::composer::CompletionTrigger::Dollar => {
                                 menu.lists.commands = rows(&discovery.response.entries);

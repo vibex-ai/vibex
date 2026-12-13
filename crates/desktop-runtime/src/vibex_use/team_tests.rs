@@ -1554,3 +1554,328 @@ fn mention_context_appends_fenced_digests_within_one_shared_budget() {
     let context = mention_prompt_context(&conn, &agent_only).unwrap();
     assert!(!context.contains(read::DIGEST_FENCE_BEGIN));
 }
+
+#[test]
+fn referenceable_sessions_and_summaries_exclude_bot_sessions_and_bot_home_workspaces() {
+    let fixture = Fixture::new();
+    let project_session = fixture.session("Project conversation");
+    let managed_project_session = fixture.session("Bot managed project session");
+
+    let conn = fixture.service.open().unwrap();
+    let bot_home_dir = fixture.directory.path().join("custom-bot-home");
+    std::fs::create_dir_all(&bot_home_dir).unwrap();
+    let (bot_project, bot_workspace) =
+        WorkspaceRepository::ensure(&conn, &bot_home_dir, WorkspaceMode::CurrentCheckout).unwrap();
+    let orphan_bot_dir = fixture
+        .directory
+        .path()
+        .join(".vibex")
+        .join("bots")
+        .join("orphan-bot")
+        .join("home");
+    std::fs::create_dir_all(&orphan_bot_dir).unwrap();
+    let (orphan_project, orphan_workspace) =
+        WorkspaceRepository::ensure(&conn, &orphan_bot_dir, WorkspaceMode::CurrentCheckout)
+            .unwrap();
+
+    let now = unix_timestamp_ms();
+    let insert_session = |title: &str,
+                          project_id: &vibex_core::ProjectId,
+                          workspace: &vibex_core::WorkspaceRecord| {
+        let session = AgentSession {
+            id: VibexSessionId::new(),
+            title: title.to_string(),
+            project_id: project_id.clone(),
+            workspace_id: workspace.id.clone(),
+            workspace_root: workspace.root_path.clone(),
+            workspace_mode: WorkspaceMode::CurrentCheckout,
+            agent_id: AgentId::parse("codex").unwrap(),
+            state: AgentSessionState::Idle,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_message_at_ms: now,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+        SessionRepository::insert(&conn, &session).unwrap();
+        session
+    };
+
+    let bot_home_session = insert_session("Cat Home", &bot_project.id, &bot_workspace);
+    let bot_thread_session = insert_session("Cat Topic", &bot_project.id, &bot_workspace);
+    let bot_unlinked_home_session = insert_session("Cat Scratch", &bot_project.id, &bot_workspace);
+    let orphan_bot_session =
+        insert_session("Orphan Cat Home", &orphan_project.id, &orphan_workspace);
+
+    let bot_id = vibex_core::BotId::new();
+    let bot = vibex_core::BotRecord {
+        id: bot_id.clone(),
+        slug: "cat".to_string(),
+        name: "Cat".to_string(),
+        description: String::new(),
+        template_id: None,
+        avatar: vibex_core::BotAvatar::default(),
+        reply_style: vibex_core::BotReplyStyle::Concise,
+        soul: String::new(),
+        soul_sha256: String::new(),
+        paused: false,
+        first_look_completed: false,
+        default_runtime: None,
+        autonomy_preset: vibex_core::BotAutonomyPreset::default(),
+        safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+        tools: Default::default(),
+        execution_policy: Default::default(),
+        allowed_project_ids: vec![project_session.project_id.clone()],
+        skill_project_ids: Vec::new(),
+        memory_config: Default::default(),
+        look_around: Default::default(),
+        accepted_offers: Vec::new(),
+        home_workspace_id: bot_workspace.id.clone(),
+        home_session_id: Some(bot_home_session.id.clone()),
+        created_at_ms: now,
+        updated_at_ms: now,
+        archived_at_ms: None,
+    };
+    vibex_db::BotRepository::insert(&conn, &bot).unwrap();
+    vibex_db::BotSessionRepository::link(
+        &conn,
+        &vibex_core::BotSessionLink {
+            bot_id: bot_id.clone(),
+            session_id: bot_home_session.id.clone(),
+            kind: vibex_core::BotSessionKind::Home,
+            external_ref: None,
+            is_home: true,
+            created_at_ms: now,
+        },
+    )
+    .unwrap();
+    vibex_db::BotSessionRepository::link(
+        &conn,
+        &vibex_core::BotSessionLink {
+            bot_id: bot_id.clone(),
+            session_id: bot_thread_session.id.clone(),
+            kind: vibex_core::BotSessionKind::Thread,
+            external_ref: None,
+            is_home: false,
+            created_at_ms: now,
+        },
+    )
+    .unwrap();
+    vibex_db::BotManagedSessionRepository::upsert(
+        &conn,
+        &vibex_core::BotManagedSessionRecord {
+            bot_id: bot_id.clone(),
+            session_id: managed_project_session.id.clone(),
+            project_id: managed_project_session.project_id.clone(),
+            workspace_id: managed_project_session.workspace_id.clone(),
+            origin: vibex_core::BotManagedSessionOrigin::Created,
+            state: vibex_core::BotManagedSessionState::Controlled,
+            keep_open: false,
+            item_id: None,
+            note: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        },
+    )
+    .unwrap();
+
+    let expected: std::collections::BTreeSet<_> = [
+        project_session.id.clone(),
+        managed_project_session.id.clone(),
+    ]
+    .into_iter()
+    .collect();
+
+    let full: std::collections::BTreeSet<_> = fixture
+        .service
+        .referenceable_sessions("", 20)
+        .unwrap()
+        .into_iter()
+        .map(|session| session.id)
+        .collect();
+    assert_eq!(full, expected);
+
+    let summaries: std::collections::BTreeSet<_> = fixture
+        .service
+        .referenceable_session_summaries("", 20)
+        .unwrap()
+        .into_iter()
+        .map(|(id, _, _)| id)
+        .collect();
+    assert_eq!(summaries, expected);
+
+    // Searching specifically for a Bot session by title or id returns nothing.
+    for query in [
+        "Cat",
+        "Orphan",
+        bot_home_session.id.as_str(),
+        bot_thread_session.id.as_str(),
+        bot_unlinked_home_session.id.as_str(),
+        orphan_bot_session.id.as_str(),
+    ] {
+        assert!(
+            fixture
+                .service
+                .referenceable_sessions(query, 10)
+                .unwrap()
+                .is_empty(),
+            "bot session should not match referenceable_sessions for query {query:?}"
+        );
+        assert!(
+            fixture
+                .service
+                .referenceable_session_summaries(query, 10)
+                .unwrap()
+                .is_empty(),
+            "bot session should not match referenceable_session_summaries for query {query:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn project_session_cannot_mention_or_gain_scope_over_bot_session() {
+    let fixture = Fixture::new();
+    let project_session = fixture.session("Project session");
+
+    let conn = fixture.service.open().unwrap();
+    let bot_home_dir = fixture.directory.path().join("isolated-bot-home");
+    std::fs::create_dir_all(&bot_home_dir).unwrap();
+    let (bot_project, bot_workspace) =
+        WorkspaceRepository::ensure(&conn, &bot_home_dir, WorkspaceMode::CurrentCheckout).unwrap();
+    let now = unix_timestamp_ms();
+    let bot_home_session = AgentSession {
+        id: VibexSessionId::new(),
+        title: "Nova Home".to_string(),
+        project_id: bot_project.id,
+        workspace_id: bot_workspace.id.clone(),
+        workspace_root: bot_workspace.root_path,
+        workspace_mode: WorkspaceMode::CurrentCheckout,
+        agent_id: AgentId::parse("codex").unwrap(),
+        state: AgentSessionState::Idle,
+        safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+        created_at_ms: now,
+        updated_at_ms: now,
+        last_message_at_ms: now,
+        archived_at_ms: None,
+        deleted_at_ms: None,
+        tools: Default::default(),
+        transport: vibex_core::SessionTransport::Acp,
+        terminal: None,
+    };
+    SessionRepository::insert(&conn, &bot_home_session).unwrap();
+    let bot_id = vibex_core::BotId::new();
+    let bot = vibex_core::BotRecord {
+        id: bot_id.clone(),
+        slug: "nova".to_string(),
+        name: "Nova".to_string(),
+        description: String::new(),
+        template_id: None,
+        avatar: vibex_core::BotAvatar::default(),
+        reply_style: vibex_core::BotReplyStyle::Concise,
+        soul: String::new(),
+        soul_sha256: String::new(),
+        paused: false,
+        first_look_completed: false,
+        default_runtime: None,
+        autonomy_preset: vibex_core::BotAutonomyPreset::default(),
+        safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+        tools: Default::default(),
+        execution_policy: Default::default(),
+        allowed_project_ids: Vec::new(),
+        skill_project_ids: Vec::new(),
+        memory_config: Default::default(),
+        look_around: Default::default(),
+        accepted_offers: Vec::new(),
+        home_workspace_id: bot_workspace.id,
+        home_session_id: Some(bot_home_session.id.clone()),
+        created_at_ms: now,
+        updated_at_ms: now,
+        archived_at_ms: None,
+    };
+    vibex_db::BotRepository::insert(&conn, &bot).unwrap();
+    vibex_db::BotSessionRepository::link(
+        &conn,
+        &vibex_core::BotSessionLink {
+            bot_id,
+            session_id: bot_home_session.id.clone(),
+            kind: vibex_core::BotSessionKind::Home,
+            external_ref: None,
+            is_home: true,
+            created_at_ms: now,
+        },
+    )
+    .unwrap();
+    drop(conn);
+
+    // 1. Direct scope grant from a project session to a Bot session is rejected.
+    let err = fixture
+        .service
+        .grant_session_scope(
+            &project_session.id,
+            &bot_home_session.id,
+            VibexUseScope::Referenced,
+            "human:local",
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "session_not_found");
+
+    // 2. Human team session access grant to a Bot session is rejected.
+    let err = fixture
+        .service
+        .human_set_session_access(
+            SessionAccessRequest {
+                grantee_session_id: project_session.id.clone(),
+                target_session_id: bot_home_session.id.clone(),
+                access: SessionAccess::Read,
+            },
+            "grant-bot-session".to_string(),
+            "human:local".to_string(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "session_not_found");
+
+    // 3. Human composer message referencing a Bot session is rejected before enqueue.
+    let mut message = team_control_message(
+        &project_session,
+        "mention-bot-session",
+        MessageProvenance::HumanInput,
+    );
+    message.text = "Please check @Nova Home".to_string();
+    message.mentions = vec![VibexUseMention::session(
+        &bot_home_session.id,
+        Some("@Nova Home"),
+    )];
+    let err = fixture
+        .service
+        .human_send_message_with_mentions(
+            HumanAgentMessageRequest {
+                message: message.clone(),
+                mentions: message.mentions.clone(),
+            },
+            "human:local".to_string(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "session_not_found");
+
+    // 4. Even if a historical grant row exists in SQLite, a project session
+    //    never resolves readable scope over a Bot session.
+    let conn = fixture.service.open().unwrap();
+    SessionGrantRepository::grant(
+        &conn,
+        &project_session.id,
+        &bot_home_session.id,
+        "referenced",
+        "human:legacy",
+    )
+    .unwrap();
+    let scope = vibex_db::vibex_use_session_scope(&conn, &project_session.id, &bot_home_session.id)
+        .unwrap();
+    assert!(!scope.can_read_content());
+    assert_eq!(scope, VibexUseScope::ReadOnly);
+}
