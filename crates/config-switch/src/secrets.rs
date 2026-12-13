@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use vibex_core::{
     ProviderSecretBackend, ProviderSecretKind, ProviderSecretReference, ProviderSecretSetupState,
@@ -23,7 +24,7 @@ const HOST_SECRET_FILE: &str = "provider-secrets.json";
 #[cfg(test)]
 use std::collections::HashMap;
 #[cfg(test)]
-use std::sync::{Mutex, OnceLock as TestOnceLock};
+use std::sync::OnceLock as TestOnceLock;
 
 #[cfg(test)]
 const TEST_PROVIDER_SECRET_STORE_FAILURE_VALUE: &str =
@@ -422,17 +423,37 @@ fn delete_keychain_secret(lookup_key: &str) -> VibexResult<()> {
     }
 }
 
+static HOST_SECRET_FILE_LOCK: Mutex<()> = Mutex::new(());
+static HOST_SECRET_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn lock_host_secret_file() -> MutexGuard<'static, ()> {
+    HOST_SECRET_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn unique_host_secret_temp_path(path: &Path) -> PathBuf {
+    let seq = HOST_SECRET_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("secrets.json");
+    path.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()))
+}
+
 fn host_secret_path(root: &Path) -> PathBuf {
     root.join(HOST_SECRET_FILE)
 }
 
 fn store_host_file_secret(root: &Path, lookup_key: &str, secret: &str) -> VibexResult<()> {
+    let _guard = lock_host_secret_file();
     let mut secrets = read_host_secret_file(root)?;
     secrets.insert(lookup_key.to_string(), secret.to_string());
     write_host_secret_file(root, &secrets)
 }
 
 fn load_host_file_secret(root: &Path, lookup_key: &str) -> VibexResult<Option<String>> {
+    let _guard = lock_host_secret_file();
     Ok(read_host_secret_file(root)?
         .get(lookup_key)
         .cloned()
@@ -440,6 +461,7 @@ fn load_host_file_secret(root: &Path, lookup_key: &str) -> VibexResult<Option<St
 }
 
 fn delete_host_file_secret(root: &Path, lookup_key: &str) -> VibexResult<()> {
+    let _guard = lock_host_secret_file();
     let mut secrets = read_host_secret_file(root)?;
     if secrets.remove(lookup_key).is_none() {
         return Ok(());
@@ -472,7 +494,7 @@ fn write_host_secret_file(root: &Path, secrets: &BTreeMap<String, String>) -> Vi
     std::fs::create_dir_all(root)
         .map_err(|error| host_secret_file_error("create", root, &error))?;
     let path = host_secret_path(root);
-    let temp_path = path.with_extension("json.tmp");
+    let temp_path = unique_host_secret_temp_path(&path);
     let bytes = serde_json::to_vec_pretty(secrets).map_err(|error| {
         VibexError::storage(
             "provider_secret_host_file_write_failed",
@@ -489,9 +511,11 @@ fn write_host_secret_file(root: &Path, secrets: &BTreeMap<String, String>) -> Vi
         options.mode(0o600);
     }
     let result = (|| -> std::io::Result<()> {
-        let mut file = options.open(&temp_path)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
+        {
+            let mut file = options.open(&temp_path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
         std::fs::rename(&temp_path, &path)?;
         Ok(())
     })();
@@ -701,6 +725,7 @@ fn im_host_secret_path(root: &Path) -> PathBuf {
 
 #[cfg(not(test))]
 fn store_im_host_file_secret(root: &Path, lookup_key: &str, secret: &str) -> VibexResult<()> {
+    let _guard = lock_host_secret_file();
     let mut secrets = read_im_host_secret_file(root)?;
     secrets.insert(lookup_key.to_string(), secret.to_string());
     write_im_host_secret_file(root, &secrets)
@@ -708,6 +733,7 @@ fn store_im_host_file_secret(root: &Path, lookup_key: &str, secret: &str) -> Vib
 
 #[cfg(not(test))]
 fn load_im_host_file_secret(root: &Path, lookup_key: &str) -> VibexResult<Option<String>> {
+    let _guard = lock_host_secret_file();
     Ok(read_im_host_secret_file(root)?
         .get(lookup_key)
         .cloned()
@@ -716,6 +742,7 @@ fn load_im_host_file_secret(root: &Path, lookup_key: &str) -> VibexResult<Option
 
 #[cfg(not(test))]
 fn delete_im_host_file_secret(root: &Path, lookup_key: &str) -> VibexResult<()> {
+    let _guard = lock_host_secret_file();
     let mut secrets = read_im_host_secret_file(root)?;
     if secrets.remove(lookup_key).is_none() {
         return Ok(());
@@ -750,7 +777,7 @@ fn write_im_host_secret_file(root: &Path, secrets: &BTreeMap<String, String>) ->
     std::fs::create_dir_all(root)
         .map_err(|error| im_host_secret_file_error("create", root, &error))?;
     let path = im_host_secret_path(root);
-    let temp_path = path.with_extension("json.tmp");
+    let temp_path = unique_host_secret_temp_path(&path);
     let bytes = serde_json::to_vec_pretty(secrets).map_err(|error| {
         VibexError::storage(
             "im_secret_host_file_write_failed",
@@ -767,9 +794,11 @@ fn write_im_host_secret_file(root: &Path, secrets: &BTreeMap<String, String>) ->
         options.mode(0o600);
     }
     let result = (|| -> std::io::Result<()> {
-        let mut file = options.open(&temp_path)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
+        {
+            let mut file = options.open(&temp_path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
         std::fs::rename(&temp_path, &path)?;
         Ok(())
     })();
@@ -888,5 +917,28 @@ mod tests {
             provider_secret_storage_hint(ProviderSecretBackend::OsKeychain),
             "stored in Vibex OS keychain"
         );
+    }
+
+    #[test]
+    fn host_secret_file_handles_concurrent_reads_writes_and_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            for worker in 0..8 {
+                let root = dir.path();
+                scope.spawn(move || {
+                    for iter in 0..5 {
+                        let key = format!("worker-{worker}-secret-{iter}");
+                        let value = format!("val-{worker}-{iter}");
+                        store_host_file_secret(root, &key, &value).unwrap();
+                        assert_eq!(
+                            load_host_file_secret(root, &key).unwrap().as_deref(),
+                            Some(value.as_str())
+                        );
+                        delete_host_file_secret(root, &key).unwrap();
+                        assert_eq!(load_host_file_secret(root, &key).unwrap(), None);
+                    }
+                });
+            }
+        });
     }
 }

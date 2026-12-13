@@ -2864,6 +2864,11 @@ fn the_new_session_page_opens_again_after_it_is_closed() {
         app.wait_for("role:button[New session]").unwrap();
         app.press(NEW_SESSION).unwrap();
         app.wait_for("role:button[Choose workspace]").unwrap();
+        app.wait_for_gone(
+            "role:button[Back to session]",
+            std::time::Duration::from_secs(3),
+        )
+        .unwrap();
         assert!(
             app.screen().shows("Start something new with"),
             "the page is shown on attempt {attempt}"
@@ -2888,6 +2893,11 @@ fn a_session_is_written_under_the_conversations_own_header() {
     app.wait_for("role:button[New session]").unwrap();
     app.press("role:button[New session]").unwrap();
     app.wait_for("role:button[Choose workspace]").unwrap();
+    app.wait_for_gone(
+        "role:button[Back to session]",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
     // The transcript gives its place to the blank page, and comes back when
     // the session is given up.
     assert!(!app.screen().shows("Morning. The build is green."));
@@ -3707,6 +3717,11 @@ fn a_new_worktree_session_can_be_started_from_the_creation_page() {
     app.press("role:button[Sessions]").unwrap();
     app.press(NEW_SESSION).unwrap();
     app.wait_for("role:button[Choose workspace]").unwrap();
+    app.wait_for_gone(
+        "role:button[Back to session]",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
     app.press("role:button[Choose workspace]").unwrap();
     app.press("New worktree").unwrap();
     app.wait_for("text:Branch name").unwrap();
@@ -3721,6 +3736,11 @@ fn backing_out_of_creation_returns_to_the_open_conversation() {
     app.press("role:button[Sessions]").unwrap();
     app.press(NEW_SESSION).unwrap();
     app.wait_for("role:button[Choose workspace]").unwrap();
+    app.wait_for_gone(
+        "role:button[Back to session]",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
     app.back().unwrap();
     app.wait_for_gone(
         "role:button[Choose workspace]",
@@ -5531,6 +5551,11 @@ fn composer_palette_shows_loading_error_retry_and_cjk_triggers() {
     app.wait_for(NEW_SESSION).unwrap();
     app.press(NEW_SESSION).unwrap();
     app.wait_for("Start something new with").unwrap();
+    app.wait_for_gone(
+        "role:button[Back to session]",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
     app.type_text(COMPOSER, "先看这个/").unwrap();
     app.wait_for("Review changes").unwrap();
     app.press("Review changes").unwrap();
@@ -5568,6 +5593,11 @@ fn composer_palette_renders_loading_state_in_normal_and_new_session() {
     app.wait_for(NEW_SESSION).unwrap();
     app.press(NEW_SESSION).unwrap();
     app.wait_for("Start something new with").unwrap();
+    app.wait_for_gone(
+        "role:button[Back to session]",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
     app.type_text(COMPOSER, "帮我看看/").unwrap();
     app.wait_for("Loading commands…").unwrap();
 }
