@@ -466,6 +466,13 @@ mod tests {
             (None, ImageProtocol::None),
         ] {
             let support = ImageSupport::from_profile(&profile(name, None));
+            // On Windows, ConPTY strips APC/OSC image sequences so detection
+            // intentionally disables pixel protocols unless overridden.
+            let expected = if cfg!(windows) {
+                ImageProtocol::None
+            } else {
+                expected
+            };
             assert_eq!(support.protocol, expected, "{name:?}");
         }
     }
@@ -494,7 +501,12 @@ mod tests {
             "TERM" => Some("xterm-kitty".to_string()),
             _ => None,
         });
-        assert_eq!(unknown.protocol, ImageProtocol::Kitty);
+        let expected_fallback = if cfg!(windows) {
+            ImageProtocol::None
+        } else {
+            ImageProtocol::Kitty
+        };
+        assert_eq!(unknown.protocol, expected_fallback);
     }
 
     #[test]
@@ -502,6 +514,9 @@ mod tests {
         let support = ImageSupport::detect_from(|key| match key {
             "TMUX" => Some("/tmp/tmux-1000/default,1,0".to_string()),
             "TERM" => Some("xterm-kitty".to_string()),
+            // On Windows, detection disables pixels for ConPTY unless explicitly
+            // forced; set the override so multiplexer wrapping is still verified.
+            "VIBEX_TUI_IMAGE" if cfg!(windows) => Some("kitty".to_string()),
             _ => None,
         });
         assert_eq!(support.multiplexer, Some(Multiplexer::Tmux));

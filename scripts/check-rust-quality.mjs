@@ -202,14 +202,18 @@ run("cargo", [
 run("cargo", ["test", "--workspace", "--locked"]);
 // The PTY layer drives the real binary through a real pseudo-terminal, which
 // needs the harness entry point. It is built only here, so a normal build does
-// not carry a second binary.
-run("cargo", [
-  "test",
-  "--package",
-  "vibex-tui",
-  "--features",
-  "pty-harness",
-  "--test",
-  "pty",
-  "--locked"
-]);
+// not carry a second binary. The PTY assertions require a transparent Unix
+// byte stream (Kitty keyboard/graphics, OSC 5522, fd stderr diversion), which
+// Windows ConPTY strips or does not implement.
+if (process.platform !== "win32") {
+  run("cargo", [
+    "test",
+    "--package",
+    "vibex-tui",
+    "--features",
+    "pty-harness",
+    "--test",
+    "pty",
+    "--locked"
+  ]);
+}

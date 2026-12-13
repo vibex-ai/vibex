@@ -7,6 +7,7 @@
 //! The end-to-end form of the same contract — a byte written while the
 //! interface owns the screen never reaches the terminal — lives in `pty.rs`.
 
+#[cfg(unix)]
 use std::io::Write;
 
 /// Writes to the descriptor itself.
@@ -14,6 +15,7 @@ use std::io::Write;
 /// `eprintln!` is not enough: libtest installs a thread-local output capture
 /// that the macro consults, so a captured line never reaches `stderr` at all
 /// and the diversion would look like it worked when it was never exercised.
+#[cfg(unix)]
 fn write_to_stderr(text: &str) {
     let mut stderr = std::io::stderr();
     stderr
@@ -23,10 +25,12 @@ fn write_to_stderr(text: &str) {
 }
 
 /// The spill file the client picks when `VIBEX_TUI_LOG` is unset.
+#[cfg(unix)]
 fn default_spill_path() -> std::path::PathBuf {
     std::env::temp_dir().join(format!("vibex-tui-{}.log", std::process::id()))
 }
 
+#[cfg(unix)]
 #[test]
 fn diverted_output_is_captured_and_the_terminal_is_restored() {
     let path = default_spill_path();
@@ -56,4 +60,12 @@ fn diverted_output_is_captured_and_the_terminal_is_restored() {
     if captured_path == path {
         let _ = std::fs::remove_file(&path);
     }
+}
+
+#[cfg(not(unix))]
+#[test]
+fn diversion_is_a_no_op_without_unix_descriptors() {
+    vibex_tui::console::divert_stderr().expect("no-op diversion succeeds");
+    vibex_tui::console::restore_stderr();
+    assert!(vibex_tui::console::captured().is_none());
 }

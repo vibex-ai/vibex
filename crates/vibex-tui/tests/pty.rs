@@ -16,7 +16,10 @@
 //! grid the terminal pane uses, so the assertion is on the rendered result
 //! rather than on a byte pattern.
 
-#![cfg(feature = "pty-harness")]
+// These end-to-end tests assert transparent VT byte streams (Kitty keyboard
+// and graphics sequences, OSC 5522 clipboard reads, and Unix fd stderr
+// diversion), which Windows ConPTY strips or does not implement.
+#![cfg(all(unix, feature = "pty-harness"))]
 
 use std::io::Read;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
