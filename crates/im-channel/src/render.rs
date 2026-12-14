@@ -887,6 +887,67 @@ pub fn forge_ci_watch_notice(
     )
 }
 
+/// Renders a concise IM notice when a linked Forge issue escalates to NeedsYou.
+pub fn forge_issue_watch_notice(
+    locale: ImLocale,
+    repo_full_name: &str,
+    issue_number: u64,
+    title: &str,
+    summary: &str,
+) -> String {
+    let prefix = match locale {
+        ImLocale::En => "Issue update",
+        ImLocale::ZhCn => "议题动态",
+        ImLocale::ZhTw => "議題動態",
+    };
+    format!(
+        "📌 {prefix} · {} #{}\n{}\n{}",
+        escape_markdown(repo_full_name),
+        issue_number,
+        escape_markdown(&truncate(title, 90)),
+        escape_markdown(&truncate(summary.trim(), 280)),
+    )
+}
+
+/// Renders an IM card offering to clean up or keep a merged PR's local worktree.
+pub fn forge_cleanup_offer_card(
+    locale: ImLocale,
+    repo_full_name: &str,
+    pr_number: u64,
+    worktree_path: &str,
+) -> String {
+    let (heading, rows, footer) = match locale {
+        ImLocale::En => (
+            format!(
+                "🧹 Merged PR cleanup · {} #{}",
+                escape_markdown(repo_full_name),
+                pr_number
+            ),
+            vec![("Worktree", truncate(worktree_path, 100))],
+            "Remove the merged worktree now, or keep it on disk.",
+        ),
+        ImLocale::ZhCn => (
+            format!(
+                "🧹 合并后工作树清理 · {} #{}",
+                escape_markdown(repo_full_name),
+                pr_number
+            ),
+            vec![("工作树路径", truncate(worktree_path, 100))],
+            "立即清理已合并的工作树，或保留在本地磁盘。",
+        ),
+        ImLocale::ZhTw => (
+            format!(
+                "🧹 合併後工作樹清理 · {} #{}",
+                escape_markdown(repo_full_name),
+                pr_number
+            ),
+            vec![("工作樹路徑", truncate(worktree_path, 100))],
+            "立即清理已合併的工作樹，或保留在本地磁碟。",
+        ),
+    };
+    format!("{heading}\n{}\n{footer}", table(&rows))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

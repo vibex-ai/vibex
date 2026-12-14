@@ -4127,6 +4127,9 @@ impl DesktopRuntime {
         startup_stage("startup_reconciliation_spawn", || {
             runtime.spawn_startup_reconciliation()
         })?;
+        startup_stage("scheduled_task_runner_spawn", || {
+            runtime.spawn_scheduled_task_runner()
+        })?;
         // A terminal-mode session that survived the restart has a row but no
         // process. Rebuilding it is a startup stage of its own so a failing
         // Agent is reported against its own session rather than failing the
@@ -4435,6 +4438,97 @@ impl DesktopRuntime {
                     error_code = %error.code,
                     "Forge startup action ledger reconciliation failed"
                 ),
+            }
+        }));
+        Ok(())
+    }
+
+    /// Runs durable scheduled tasks (`ScheduledTaskRunner`, including Bot
+    /// routines & LookAround) and opt-in Forge pre-review triage passes on a
+    /// low-overhead background cadence.
+    fn spawn_scheduled_task_runner(&self) -> VibexResult<()> {
+        let mut tasks = self.tasks.lock().map_err(|_| {
+            VibexError::process(
+                "desktop_runtime_task_lock_failed",
+                "desktop runtime task ownership is unavailable",
+            )
+        })?;
+        let manager = Arc::downgrade(&self.agent.manager);
+        let bots = self.bots.clone();
+        tasks.push(tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_triage_ms: std::collections::HashMap<vibex_core::BotId, i64> =
+                std::collections::HashMap::new();
+            let mut triage_backoff_until_ms: i64 = 0;
+            loop {
+                interval.tick().await;
+                let Some(manager) = manager.upgrade() else {
+                    break;
+                };
+                let now_ms = vibex_core::unix_timestamp_ms();
+                match vibex_agent::ScheduledTaskRunner::new(&manager)
+                    .tick(now_ms)
+                    .await
+                {
+                    Ok(tick) if tick.claimed > 0 || tick.recovered > 0 => {
+                        tracing::debug!(
+                            target: "vibex_scheduler",
+                            checked = tick.checked,
+                            claimed = tick.claimed,
+                            succeeded = tick.succeeded,
+                            failed = tick.failed,
+                            skipped = tick.skipped,
+                            recovered = tick.recovered,
+                            "scheduled task runner tick completed"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "vibex_scheduler",
+                            error_code = %error.code,
+                            "scheduled task runner tick failed"
+                        );
+                    }
+                }
+
+                // Opt-in Forge Pre-Review Triage routine (§7.2.6): only runs for
+                // active Bots whose owner opted into Look Around, throttled per
+                // Bot interval and backed off immediately on Forge rate limits.
+                if now_ms >= triage_backoff_until_ms
+                    && let Ok(active_bots) = bots.list_bots(false)
+                {
+                    for bot in active_bots {
+                        if bot.paused || !bot.look_around.enabled {
+                            continue;
+                        }
+                        let min_interval_ms =
+                            i64::from(bot.look_around.interval_minutes.max(15)) * 60_000;
+                        let last = last_triage_ms.get(&bot.id).copied().unwrap_or(0);
+                        if now_ms.saturating_sub(last) < min_interval_ms {
+                            continue;
+                        }
+                        last_triage_ms.insert(bot.id.clone(), now_ms);
+                        match bots.run_forge_pre_review_triage_routine(&bot.id, 3).await {
+                            Ok(reports) => {
+                                if reports.iter().any(|r| r.rate_limited) {
+                                    triage_backoff_until_ms = now_ms.saturating_add(15 * 60_000);
+                                    break;
+                                }
+                            }
+                            Err(error) => {
+                                tracing::debug!(
+                                    target: "vibex_forge",
+                                    bot_id = %bot.id,
+                                    error_code = %error.code,
+                                    "forge pre-review triage routine skipped"
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }));
         Ok(())
@@ -4765,37 +4859,241 @@ impl DesktopRuntime {
                 }
             }
         }));
-        // Mirror Bot PR watch NeedsYou escalations to bound IM channels (§7.3).
+        // Mirror Bot PR & Issue NeedsYou escalations to bound IM channels (§7.3).
         let mut bot_events = self.bots.subscribe_events();
         let bot_im_channels = Arc::clone(&self.im_channels);
+        let bots_for_im_items = self.bots.clone();
         tasks.push(tokio::spawn(async move {
             loop {
                 match bot_events.recv().await {
                     Ok(vibex_core::BotEvent::ItemUpserted { item })
                         if item.status == vibex_core::BotItemStatus::NeedsYou
-                            && !item.linked_pr_refs.is_empty() =>
+                            && (!item.linked_pr_refs.is_empty()
+                                || !item.linked_issue_refs.is_empty()) =>
                     {
-                        if let Some(session_id) = item.origin_session_id.as_ref()
-                            && let Some(pr) = item.linked_pr_refs.first()
-                        {
+                        let session_id = item.origin_session_id.clone().or_else(|| {
+                            bots_for_im_items
+                                .get_bot(&item.bot_id)
+                                .ok()
+                                .and_then(|bot| bot.home_session_id)
+                        });
+                        if let Some(session_id) = session_id {
                             let summary = item
                                 .question
                                 .as_ref()
                                 .and_then(|q| q.detail.as_deref())
                                 .or(item.summary.as_deref())
                                 .unwrap_or(&item.title);
-                            let _ = bot_im_channels
-                                .send_forge_ci_watch_notice(
-                                    session_id,
-                                    &pr.repo,
-                                    pr.number,
-                                    &item.title,
-                                    summary,
-                                )
-                                .await;
+                            if let Some(pr) = item.linked_pr_refs.first() {
+                                let _ = bot_im_channels
+                                    .send_forge_ci_watch_notice(
+                                        &session_id,
+                                        &pr.repo,
+                                        pr.number,
+                                        &item.title,
+                                        summary,
+                                    )
+                                    .await;
+                            } else if let Some(issue) = item.linked_issue_refs.first() {
+                                let _ = bot_im_channels
+                                    .send_forge_issue_watch_notice(
+                                        &session_id,
+                                        &issue.repo,
+                                        issue.number,
+                                        &item.title,
+                                        summary,
+                                    )
+                                    .await;
+                            }
                         }
                     }
                     Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }));
+        // Mirror Bot Forge offer cards (PR merge, issue/PR comment, post-merge worktree
+        // cleanup, and pre-review triage) to bound IM channels (§7.3).
+        let mut bot_offers = self.bots.subscribe_offers();
+        let offer_im_channels = Arc::clone(&self.im_channels);
+        let bots_for_im_offers = self.bots.clone();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                match bot_offers.recv().await {
+                    Ok((bot_id, home_session_id, card)) => {
+                        if card.accepted {
+                            continue;
+                        }
+                        let session_id = home_session_id.or_else(|| {
+                            bots_for_im_offers
+                                .get_bot(&bot_id)
+                                .ok()
+                                .and_then(|bot| bot.home_session_id)
+                        });
+                        let Some(session_id) = session_id else {
+                            continue;
+                        };
+                        let idempotency_key = format!("bot-offer:{}", card.offer_id);
+                        match card.kind.as_str() {
+                            "forge_approve_pr_merge" => {
+                                let input = serde_json::from_value::<
+                                    vibex_core::MergeChangeRequestInput,
+                                >(card.payload.clone())
+                                .ok()
+                                .or_else(|| {
+                                    let repo = card
+                                        .payload
+                                        .get("repo")
+                                        .and_then(serde_json::Value::as_str)
+                                        .and_then(bot::parse_bot_watch_repo_ref)?;
+                                    let pr_number = card
+                                        .payload
+                                        .get("prNumber")
+                                        .and_then(serde_json::Value::as_u64)?;
+                                    let expected_head_sha = card
+                                        .payload
+                                        .get("expectedHeadSha")
+                                        .and_then(serde_json::Value::as_str)?
+                                        .to_string();
+                                    let method = card
+                                        .payload
+                                        .get("method")
+                                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                        .unwrap_or(vibex_core::MergeMethod::Squash);
+                                    let delete_branch = card
+                                        .payload
+                                        .get("deleteBranch")
+                                        .and_then(serde_json::Value::as_bool)
+                                        .unwrap_or(false);
+                                    Some(vibex_core::MergeChangeRequestInput {
+                                        repo,
+                                        pr_number,
+                                        method,
+                                        expected_head_sha,
+                                        delete_branch,
+                                        commit_title: None,
+                                        commit_message: None,
+                                    })
+                                });
+                                if let Some(input) = input {
+                                    let _ = offer_im_channels
+                                        .send_forge_pr_merge_approval_card(
+                                            &session_id,
+                                            &idempotency_key,
+                                            &input,
+                                            &card.title,
+                                        )
+                                        .await;
+                                }
+                            }
+                            "forge_approve_issue_comment" | "forge_approve_pr_comment" => {
+                                let is_pr = card.kind == "forge_approve_pr_comment";
+                                let input = serde_json::from_value::<vibex_core::PostCommentInput>(
+                                    card.payload.clone(),
+                                )
+                                .ok()
+                                .or_else(|| {
+                                    let repo = card
+                                        .payload
+                                        .get("repo")
+                                        .and_then(serde_json::Value::as_str)
+                                        .and_then(bot::parse_bot_watch_repo_ref)?;
+                                    let entity_number = card
+                                        .payload
+                                        .get(if is_pr { "prNumber" } else { "issueNumber" })
+                                        .or_else(|| card.payload.get("entityNumber"))
+                                        .and_then(serde_json::Value::as_u64)?;
+                                    let body = card
+                                        .payload
+                                        .get("body")
+                                        .or_else(|| card.payload.get("preview"))
+                                        .and_then(serde_json::Value::as_str)?
+                                        .to_string();
+                                    Some(vibex_core::PostCommentInput {
+                                        repo,
+                                        entity_kind: if is_pr {
+                                            vibex_core::ForgeEntityKind::Pr
+                                        } else {
+                                            vibex_core::ForgeEntityKind::Issue
+                                        },
+                                        entity_number,
+                                        body,
+                                    })
+                                });
+                                if let Some(input) = input {
+                                    let _ = offer_im_channels
+                                        .send_forge_issue_comment_approval_card(
+                                            &session_id,
+                                            &idempotency_key,
+                                            &input,
+                                            &card.title,
+                                        )
+                                        .await;
+                                }
+                            }
+                            "forge_cleanup_worktree" => {
+                                let repo_str =
+                                    card.payload.get("repo").and_then(serde_json::Value::as_str);
+                                let parsed_repo = repo_str.and_then(bot::parse_bot_watch_repo_ref);
+                                let repo_key = card
+                                    .payload
+                                    .get("repoKey")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(String::from)
+                                    .or_else(|| parsed_repo.as_ref().map(|r| r.repo_key()));
+                                let repo_full_name = parsed_repo
+                                    .as_ref()
+                                    .map(|r| r.full_name())
+                                    .or_else(|| repo_str.map(String::from));
+                                let pr_number = card
+                                    .payload
+                                    .get("prNumber")
+                                    .and_then(serde_json::Value::as_u64);
+                                let worktree_path = card
+                                    .payload
+                                    .get("worktreePath")
+                                    .and_then(serde_json::Value::as_str);
+                                if let (
+                                    Some(repo_key),
+                                    Some(repo_full_name),
+                                    Some(pr_number),
+                                    Some(worktree_path),
+                                ) = (repo_key, repo_full_name, pr_number, worktree_path)
+                                {
+                                    let _ = offer_im_channels
+                                        .send_forge_cleanup_offer_card(
+                                            &session_id,
+                                            &idempotency_key,
+                                            &repo_full_name,
+                                            &repo_key,
+                                            pr_number,
+                                            worktree_path,
+                                        )
+                                        .await;
+                                }
+                            }
+                            "forge_pre_review_triage" => {
+                                if let (Some(repo), Some(pr_number)) = (
+                                    card.payload.get("repo").and_then(serde_json::Value::as_str),
+                                    card.payload
+                                        .get("prNumber")
+                                        .and_then(serde_json::Value::as_u64),
+                                ) {
+                                    let _ = offer_im_channels
+                                        .send_forge_ci_watch_notice(
+                                            &session_id,
+                                            repo,
+                                            pr_number,
+                                            &card.title,
+                                            &card.description,
+                                        )
+                                        .await;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => break,
                 }

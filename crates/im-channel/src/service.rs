@@ -100,6 +100,9 @@ struct Inner {
     /// Sessions whose current Bot turn called `vibex_bot_noop` so final replies
     /// are suppressed from bound IM chats.
     noop_sessions: Mutex<std::collections::HashSet<VibexSessionId>>,
+    /// Deduplication keys (`"{binding_id}:{dedup_key}"`) for outbound Forge
+    /// approval/cleanup cards so repeated offer updates never double-send.
+    sent_forge_cards: Mutex<std::collections::HashSet<String>>,
 }
 
 struct ChannelRuntime {
@@ -151,6 +154,7 @@ impl ImChannelService {
                 prompt_targets: Mutex::new(reactions::PromptTargets::default()),
                 lag_recovery: LagRecovery::default(),
                 noop_sessions: Mutex::new(std::collections::HashSet::new()),
+                sent_forge_cards: Mutex::new(std::collections::HashSet::new()),
             }),
         })
     }

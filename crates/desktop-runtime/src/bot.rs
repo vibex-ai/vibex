@@ -110,6 +110,12 @@ impl BotHandle {
         self.service.events.subscribe()
     }
 
+    pub(crate) fn subscribe_offers(
+        &self,
+    ) -> broadcast::Receiver<(BotId, Option<VibexSessionId>, BotOfferCard)> {
+        self.service.offers_tx.subscribe()
+    }
+
     pub fn home_fs(&self) -> &BotHomeFs {
         &self.service.home_fs
     }
@@ -1319,6 +1325,7 @@ struct BotService {
     authority_host_label: String,
     is_headless_server: bool,
     events: broadcast::Sender<BotEvent>,
+    offers_tx: broadcast::Sender<(BotId, Option<VibexSessionId>, BotOfferCard)>,
     first_look: Mutex<HashMap<BotId, FirstLookTracker>>,
     last_turn_seen_ms: Mutex<HashMap<VibexSessionId, i64>>,
     pending_paused_wakes: Mutex<HashMap<BotId, Vec<QueuedWorkerWake>>>,
@@ -1347,6 +1354,7 @@ impl BotService {
         let home_fs = BotHomeFs::new(home_dir);
         let memory = BotMemoryService::new(home_fs.clone());
         let (events, _) = broadcast::channel(256);
+        let (offers_tx, _) = broadcast::channel(128);
         Self {
             db_path,
             home_fs,
@@ -1357,6 +1365,7 @@ impl BotService {
             authority_host_label,
             is_headless_server,
             events,
+            offers_tx,
             first_look: Mutex::new(HashMap::new()),
             last_turn_seen_ms: Mutex::new(HashMap::new()),
             pending_paused_wakes: Mutex::new(HashMap::new()),
@@ -1377,7 +1386,7 @@ impl BotService {
     }
 }
 
-fn parse_bot_watch_repo_ref(raw: &str) -> Option<vibex_core::ForgeRepoRef> {
+pub(crate) fn parse_bot_watch_repo_ref(raw: &str) -> Option<vibex_core::ForgeRepoRef> {
     let trimmed = raw.trim().trim_end_matches(".git");
     let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
     match parts.as_slice() {
@@ -4742,6 +4751,34 @@ impl BotService {
                         Some(summary.clone()),
                     );
                 }
+                if matches!(signal, BotPrWatchSignal::Merged)
+                    && let Some(forge) = self.forge_handle()
+                    && let Ok(pending) = forge.list_pending_cleanup_offers()
+                {
+                    let expected_repo_key =
+                        parse_bot_watch_repo_ref(&trigger.repo).map(|r| r.repo_key());
+                    if let Some(offer) = pending.into_iter().find(|o| {
+                        o.pr_number == trigger.pr_number
+                            && expected_repo_key
+                                .as_deref()
+                                .is_none_or(|rk| o.repo_key.eq_ignore_ascii_case(rk))
+                    }) && let Ok(bot) = self.get_bot(&wait.bot_id)
+                    {
+                        let mut card = vibex_bot::BotOfferSpec::CleanupMergedWorktree {
+                            repo: trigger.repo.clone(),
+                            pr_number: trigger.pr_number,
+                            worktree_path: offer.worktree_path.clone(),
+                        }
+                        .to_card(&bot.accepted_offers);
+                        if let Some(obj) = card.payload.as_object_mut() {
+                            obj.insert(
+                                "repoKey".to_string(),
+                                serde_json::Value::String(offer.repo_key),
+                            );
+                        }
+                        let _ = self.record_offer(&wait.bot_id, card);
+                    }
+                }
             }
             PrWatchDecision::EmitWaitEndedCard { title, detail } => {
                 {
@@ -5177,7 +5214,13 @@ impl BotService {
             }
         }
         self.write_offers_for_slug(&bot.slug, &offers)?;
+        let home_session_id = bot.home_session_id.clone();
         self.emit(BotEvent::BotUpdated { bot });
+        if !card.accepted {
+            let _ = self
+                .offers_tx
+                .send((bot_id.clone(), home_session_id, card.clone()));
+        }
         Ok(card)
     }
 

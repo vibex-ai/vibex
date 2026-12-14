@@ -133,6 +133,17 @@ pub trait ImAgentPort: Send + Sync + 'static {
             "this channel host cannot execute Repo Hub comment actions",
         ))
     }
+
+    /// Executes a human-approved post-merge worktree cleanup decision (Clean or Keep).
+    async fn execute_forge_cleanup_decision(
+        &self,
+        _input: vibex_core::MergeCleanupDecisionInput,
+    ) -> VibexResult<vibex_core::MergeCleanupOffer> {
+        Err(vibex_core::VibexError::capability(
+            "im_forge_unavailable",
+            "this channel host cannot execute Repo Hub cleanup actions",
+        ))
+    }
 }
 
 /// The Agent port for administrative commands that never run a turn.

@@ -751,6 +751,8 @@ fn find_single_select(node: &vibex_core::UiNode) -> Option<(&str, &[vibex_core::
 
 pub(super) const ACTION_FORGE_MERGE_APPROVE: &str = "forge:merge:approve";
 pub(super) const ACTION_FORGE_COMMENT_APPROVE: &str = "forge:comment:approve";
+pub(super) const ACTION_FORGE_CLEANUP_APPROVE: &str = "forge:cleanup:approve";
+pub(super) const ACTION_FORGE_CLEANUP_KEEP: &str = "forge:cleanup:keep";
 pub(super) const ACTION_FORGE_DENY: &str = "forge:deny";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -768,11 +770,30 @@ struct ForgeCommentActionPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct ForgeCleanupActionPayload {
+    repo_full_name: String,
+    input: vibex_core::MergeCleanupDecisionInput,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ForgeDenyActionPayload {
     label: String,
 }
 
 impl ImChannelService {
+    /// Atomically claims delivery of a Forge IM card for `(binding_id, dedup_key)`
+    /// so repeated `record_offer` updates never spam duplicate cards.
+    fn claim_forge_card_delivery(&self, binding_id: &ImBindingId, dedup_key: &str) -> bool {
+        let key = format!("{}:{dedup_key}", binding_id.as_str());
+        let Ok(mut guard) = self.inner.sent_forge_cards.lock() else {
+            return true;
+        };
+        if guard.len() > 1024 {
+            guard.clear();
+        }
+        guard.insert(key)
+    }
+
     /// Sends an interactive Forge PR merge approval card (pinned to `expected_head_sha`)
     /// to every active IM binding for `session_id` (§7.3).
     pub async fn send_forge_pr_merge_approval_card(
@@ -808,6 +829,9 @@ impl ImChannelService {
         })?;
 
         for binding in bindings {
+            if !self.claim_forge_card_delivery(&binding.binding_id, idempotency_key) {
+                continue;
+            }
             let Some(runtime) = self
                 .inner
                 .channels
@@ -932,6 +956,9 @@ impl ImChannelService {
         })?;
 
         for binding in bindings {
+            if !self.claim_forge_card_delivery(&binding.binding_id, idempotency_key) {
+                continue;
+            }
             let Some(runtime) = self
                 .inner
                 .channels
@@ -1020,6 +1047,141 @@ impl ImChannelService {
         Ok(delivered)
     }
 
+    /// Sends an interactive post-merge worktree cleanup offer card (`Clean Up` / `Keep`)
+    /// to every active IM binding for `session_id` (§7.3).
+    pub async fn send_forge_cleanup_offer_card(
+        &self,
+        session_id: &VibexSessionId,
+        idempotency_key: &str,
+        repo_full_name: &str,
+        repo_key: &str,
+        pr_number: u64,
+        worktree_path: &str,
+    ) -> VibexResult<usize> {
+        let conn = self.open()?;
+        let bindings = ImBindingRepository::list_active_for_session(&conn, session_id)?;
+        let mut delivered = 0usize;
+        let now = unix_timestamp_ms();
+        let clean_payload = serde_json::to_string(&ForgeCleanupActionPayload {
+            repo_full_name: repo_full_name.to_string(),
+            input: vibex_core::MergeCleanupDecisionInput {
+                repo_key: repo_key.to_string(),
+                pr_number,
+                worktree_path: worktree_path.to_string(),
+                decision: vibex_core::MergeCleanupStatus::Cleaned,
+                client_id: Some("im_channel".to_string()),
+            },
+        })
+        .map_err(|_| {
+            VibexError::validation(
+                "im_forge_payload_invalid",
+                "forge cleanup payload could not be encoded",
+            )
+        })?;
+        let keep_payload = serde_json::to_string(&ForgeCleanupActionPayload {
+            repo_full_name: repo_full_name.to_string(),
+            input: vibex_core::MergeCleanupDecisionInput {
+                repo_key: repo_key.to_string(),
+                pr_number,
+                worktree_path: worktree_path.to_string(),
+                decision: vibex_core::MergeCleanupStatus::Kept,
+                client_id: Some("im_channel".to_string()),
+            },
+        })
+        .map_err(|_| {
+            VibexError::validation(
+                "im_forge_payload_invalid",
+                "forge keep payload could not be encoded",
+            )
+        })?;
+
+        for binding in bindings {
+            if !self.claim_forge_card_delivery(&binding.binding_id, idempotency_key) {
+                continue;
+            }
+            let Some(runtime) = self
+                .inner
+                .channels
+                .read()
+                .await
+                .get(&binding.channel_id)
+                .cloned()
+            else {
+                continue;
+            };
+            let card_id = format!("imforge_{}", Uuid::new_v4().simple());
+            let locale = self.locale_for_channel(&binding.channel_id);
+            let clean_id = ImActionId::new();
+            let clean_code = action_short_code(&clean_id);
+            let keep_id = ImActionId::new();
+            let keep_code = action_short_code(&keep_id);
+
+            ImActionRepository::insert(
+                &conn,
+                &ImActionRecord {
+                    action_id: clean_id.clone(),
+                    short_code: clean_code.clone(),
+                    card_id: Some(card_id.clone()),
+                    channel_id: binding.channel_id.clone(),
+                    binding_id: binding.binding_id.clone(),
+                    kind: ACTION_FORGE_CLEANUP_APPROVE.to_string(),
+                    payload_json: clean_payload.clone(),
+                    expires_at_ms: now.saturating_add(PAIRING_TTL_MS * 6),
+                    consumed_at_ms: None,
+                    consumed_by_principal_id: None,
+                    created_at_ms: now,
+                },
+            )?;
+            ImActionRepository::insert(
+                &conn,
+                &ImActionRecord {
+                    action_id: keep_id.clone(),
+                    short_code: keep_code.clone(),
+                    card_id: Some(card_id.clone()),
+                    channel_id: binding.channel_id.clone(),
+                    binding_id: binding.binding_id.clone(),
+                    kind: ACTION_FORGE_CLEANUP_KEEP.to_string(),
+                    payload_json: keep_payload.clone(),
+                    expires_at_ms: now.saturating_add(PAIRING_TTL_MS * 6),
+                    consumed_at_ms: None,
+                    consumed_by_principal_id: None,
+                    created_at_ms: now,
+                },
+            )?;
+
+            let clean_label = locale.text("Clean Up Worktree", "清理工作树", "清理工作樹");
+            let keep_label = locale.text("Keep Worktree", "保留工作树", "保留工作樹");
+            let mut text =
+                render::forge_cleanup_offer_card(locale, repo_full_name, pr_number, worktree_path);
+            text.push_str(&format!(
+                "\n{clean_label}: {clean_code} · {keep_label}: {keep_code}"
+            ));
+            let buttons = vec![
+                ImButton {
+                    action_id: clean_id,
+                    label: format!("{clean_label} ({clean_code})"),
+                },
+                ImButton {
+                    action_id: keep_id,
+                    label: format!("{keep_label} ({keep_code})"),
+                },
+            ];
+            let target = ImTarget {
+                chat_id: binding.external_chat_id.clone(),
+                thread_key: binding.thread_key.clone(),
+            };
+            if runtime
+                .outbox
+                .send(target, text, buttons, false, OutboundPriority::Normal)
+                .await
+                .is_ok()
+            {
+                delivered += 1;
+            }
+        }
+        Ok(delivered)
+    }
+
     /// Sends a concise Forge CI / PR watch notice to every active IM binding for `session_id` (§7.3).
     pub async fn send_forge_ci_watch_notice(
         &self,
@@ -1062,8 +1224,56 @@ impl ImChannelService {
         Ok(delivered)
     }
 
+    /// Sends a concise Forge issue watch / NeedsYou notice to every active IM binding for `session_id` (§7.3).
+    pub async fn send_forge_issue_watch_notice(
+        &self,
+        session_id: &VibexSessionId,
+        repo_full_name: &str,
+        issue_number: u64,
+        title: &str,
+        summary: &str,
+    ) -> VibexResult<usize> {
+        let conn = self.open()?;
+        let bindings = ImBindingRepository::list_active_for_session(&conn, session_id)?;
+        let mut delivered = 0usize;
+        for binding in bindings {
+            let Some(runtime) = self
+                .inner
+                .channels
+                .read()
+                .await
+                .get(&binding.channel_id)
+                .cloned()
+            else {
+                continue;
+            };
+            let locale = self.locale_for_channel(&binding.channel_id);
+            let text = render::forge_issue_watch_notice(
+                locale,
+                repo_full_name,
+                issue_number,
+                title,
+                summary,
+            );
+            let target = ImTarget {
+                chat_id: binding.external_chat_id.clone(),
+                thread_key: binding.thread_key.clone(),
+            };
+            if runtime
+                .outbox
+                .send(target, text, Vec::new(), false, OutboundPriority::Normal)
+                .await
+                .is_ok()
+            {
+                delivered += 1;
+            }
+        }
+        Ok(delivered)
+    }
+
     /// Handles interactive Forge approval buttons (`forge:merge:approve`,
-    /// `forge:comment:approve`, `forge:deny`) atomically through the Forge action ledger.
+    /// `forge:comment:approve`, `forge:cleanup:approve`, `forge:cleanup:keep`,
+    /// `forge:deny`) atomically through the Forge action ledger / cleanup offer store.
     pub(super) async fn handle_forge_action(
         &self,
         event: &ImInboundEvent,
@@ -1074,7 +1284,11 @@ impl ImChannelService {
         let kind = action.kind.as_str();
         if !matches!(
             kind,
-            ACTION_FORGE_MERGE_APPROVE | ACTION_FORGE_COMMENT_APPROVE | ACTION_FORGE_DENY
+            ACTION_FORGE_MERGE_APPROVE
+                | ACTION_FORGE_COMMENT_APPROVE
+                | ACTION_FORGE_CLEANUP_APPROVE
+                | ACTION_FORGE_CLEANUP_KEEP
+                | ACTION_FORGE_DENY
         ) {
             return Ok(false);
         }
@@ -1192,6 +1406,70 @@ impl ImChannelService {
                             ImLocale::ZhTw => {
                                 format!("❌ 在 {repo_name} #{num} 發佈評論失敗：{}", err.message)
                             }
+                        };
+                        self.reply(event, runtime, &msg).await?;
+                    }
+                }
+            }
+            ACTION_FORGE_CLEANUP_APPROVE | ACTION_FORGE_CLEANUP_KEEP => {
+                let payload: ForgeCleanupActionPayload = serde_json::from_str(&action.payload_json)
+                    .map_err(|_| {
+                        VibexError::validation(
+                            "im_action_payload_invalid",
+                            "forge cleanup action payload is invalid",
+                        )
+                    })?;
+                let repo_name = payload.repo_full_name;
+                let pr_number = payload.input.pr_number;
+                let cleaned = kind == ACTION_FORGE_CLEANUP_APPROVE;
+                match self
+                    .inner
+                    .agent
+                    .execute_forge_cleanup_decision(payload.input)
+                    .await
+                {
+                    Ok(_) => {
+                        let msg = if cleaned {
+                            match locale {
+                                ImLocale::En => {
+                                    format!("🧹 Cleaned up worktree for {repo_name} #{pr_number}.")
+                                }
+                                ImLocale::ZhCn => {
+                                    format!("🧹 已清理 {repo_name} #{pr_number} 的工作树。")
+                                }
+                                ImLocale::ZhTw => {
+                                    format!("🧹 已清理 {repo_name} #{pr_number} 的工作樹。")
+                                }
+                            }
+                        } else {
+                            match locale {
+                                ImLocale::En => {
+                                    format!("📁 Kept worktree for {repo_name} #{pr_number}.")
+                                }
+                                ImLocale::ZhCn => {
+                                    format!("📁 已保留 {repo_name} #{pr_number} 的工作树。")
+                                }
+                                ImLocale::ZhTw => {
+                                    format!("📁 已保留 {repo_name} #{pr_number} 的工作樹。")
+                                }
+                            }
+                        };
+                        self.reply(event, runtime, &msg).await?;
+                    }
+                    Err(err) => {
+                        let msg = match locale {
+                            ImLocale::En => format!(
+                                "❌ Worktree cleanup failed for {repo_name} #{pr_number}: {}",
+                                err.message
+                            ),
+                            ImLocale::ZhCn => format!(
+                                "❌ 处理 {repo_name} #{pr_number} 工作树失败：{}",
+                                err.message
+                            ),
+                            ImLocale::ZhTw => format!(
+                                "❌ 處理 {repo_name} #{pr_number} 工作樹失敗：{}",
+                                err.message
+                            ),
                         };
                         self.reply(event, runtime, &msg).await?;
                     }

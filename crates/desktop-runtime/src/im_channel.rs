@@ -159,6 +159,13 @@ impl ImAgentPort for AgentManagerImPort {
         self.forge.post_comment(idempotency_key, input).await
     }
 
+    async fn execute_forge_cleanup_decision(
+        &self,
+        input: vibex_core::MergeCleanupDecisionInput,
+    ) -> VibexResult<vibex_core::MergeCleanupOffer> {
+        self.forge.decide_cleanup_offer(input)
+    }
+
     async fn interrupt(&self, session_id: &VibexSessionId) -> VibexResult<()> {
         self.manager.interrupt(session_id).await
     }
