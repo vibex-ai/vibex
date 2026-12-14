@@ -23,14 +23,20 @@ pub fn parse_remote_url(
         return Err(ForgeError::RemoteResolution("empty remote URL".to_string()));
     }
 
-    let (raw_host, raw_path) = if trimmed.contains("://") {
+    let (raw_host, raw_path, is_ssh) = if trimmed.contains("://") {
         let parsed = Url::parse(trimmed)
             .map_err(|e| ForgeError::RemoteResolution(format!("invalid remote URL: {e}")))?;
         let host = parsed
             .host_str()
             .ok_or_else(|| ForgeError::RemoteResolution("remote URL missing host".to_string()))?
             .to_string();
-        (host, parsed.path().trim_start_matches('/').to_string())
+        let is_ssh = parsed.scheme().eq_ignore_ascii_case("ssh")
+            || parsed.scheme().eq_ignore_ascii_case("git+ssh");
+        (
+            host,
+            parsed.path().trim_start_matches('/').to_string(),
+            is_ssh,
+        )
     } else if let Some((left, right)) = trimmed.split_once(':') {
         // SCP syntax: `[user@]host:owner/repo[.git]`
         let host = left.rsplit_once('@').map(|(_, h)| h).unwrap_or(left);
@@ -39,18 +45,38 @@ pub fn parse_remote_url(
                 "unsupported remote URL format: {trimmed}"
             )));
         }
-        (host.to_string(), right.trim_start_matches('/').to_string())
+        (
+            host.to_string(),
+            right.trim_start_matches('/').to_string(),
+            true,
+        )
     } else {
         return Err(ForgeError::RemoteResolution(format!(
             "unsupported remote URL format: {trimmed}"
         )));
     };
 
-    let resolved_host = ssh_config_text
-        .and_then(|cfg| resolve_ssh_hostname(cfg, &raw_host))
-        .unwrap_or(raw_host)
-        .trim()
-        .to_ascii_lowercase();
+    let normalized_raw = normalize_forge_host(&raw_host);
+    let resolved_host = if is_ssh && !is_well_known_forge_host(&normalized_raw) {
+        match ssh_config_text.and_then(|cfg| resolve_ssh_hostname(cfg, &raw_host)) {
+            Some(ssh_target) => {
+                let normalized_target = normalize_forge_host(&ssh_target);
+                // Keep a real DNS hostname when `~/.ssh/config` only overrides `HostName`
+                // with a raw IP address for routing or proxy purposes.
+                if normalized_raw.contains('.')
+                    && normalized_raw.parse::<std::net::IpAddr>().is_err()
+                    && normalized_target.parse::<std::net::IpAddr>().is_ok()
+                {
+                    normalized_raw
+                } else {
+                    normalized_target
+                }
+            }
+            None => normalized_raw,
+        }
+    } else {
+        normalized_raw
+    };
 
     let clean_path = raw_path
         .trim_end_matches('/')
@@ -77,9 +103,30 @@ pub fn parse_remote_url(
     })
 }
 
+/// Normalizes transport-specific SSH hostnames to their canonical Forge API/web host.
+///
+/// For example, GitHub's official SSH-over-HTTPS endpoint `ssh.github.com` maps to
+/// `github.com`, and GitLab's `altssh.gitlab.com` maps to `gitlab.com`.
+pub fn normalize_forge_host(host: &str) -> String {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    match lower.as_str() {
+        "ssh.github.com" => "github.com".to_string(),
+        "altssh.gitlab.com" => "gitlab.com".to_string(),
+        "altssh.bitbucket.org" => "bitbucket.org".to_string(),
+        _ => lower,
+    }
+}
+
+fn is_well_known_forge_host(host: &str) -> bool {
+    matches!(
+        host,
+        "github.com" | "gitlab.com" | "codeberg.org" | "gitee.com" | "bitbucket.org"
+    )
+}
+
 /// Infers `ForgeKind` from a normalized lowercase host name.
 pub fn infer_forge_kind(host: &str) -> ForgeKind {
-    let lower = host.to_ascii_lowercase();
+    let lower = normalize_forge_host(host);
     if lower == "github.com" || lower.ends_with(".github.com") || lower.contains("github") {
         ForgeKind::GitHub
     } else if lower == "gitlab.com" || lower.ends_with(".gitlab.com") || lower.contains("gitlab") {
@@ -378,6 +425,83 @@ Host work-gh
             parse_remote_url("git@work-gh:org/service.git", "origin", Some(ssh_cfg), None).unwrap();
         assert_eq!(aliased.host, "github.enterprise.internal");
         assert_eq!(aliased.kind, ForgeKind::GitHub);
+    }
+
+    #[test]
+    fn normalizes_ssh_over_https_hosts_and_ignores_transport_overrides() {
+        let ssh_cfg = r#"
+Host github.com
+    HostName ssh.github.com
+    Port 443
+    User git
+
+Host gh-personal
+    HostName ssh.github.com
+    Port 443
+
+Host gitlab.com
+    HostName altssh.gitlab.com
+    Port 443
+
+Host git.corp.internal
+    HostName 10.0.1.50
+"#;
+
+        let scp_github = parse_remote_url(
+            "git@github.com:vibex-ai/vibex.git",
+            "origin",
+            Some(ssh_cfg),
+            None,
+        )
+        .unwrap();
+        assert_eq!(scp_github.host, "github.com");
+        assert_eq!(scp_github.kind, ForgeKind::GitHub);
+
+        let direct_443 = parse_remote_url(
+            "ssh://git@ssh.github.com:443/vibex-ai/vibex.git",
+            "origin",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(direct_443.host, "github.com");
+
+        let alias_to_ssh_github = parse_remote_url(
+            "git@gh-personal:vibex-ai/vibex.git",
+            "origin",
+            Some(ssh_cfg),
+            None,
+        )
+        .unwrap();
+        assert_eq!(alias_to_ssh_github.host, "github.com");
+
+        let https_github = parse_remote_url(
+            "https://github.com/vibex-ai/vibex.git",
+            "origin",
+            Some(ssh_cfg),
+            None,
+        )
+        .unwrap();
+        assert_eq!(https_github.host, "github.com");
+
+        let altssh_gitlab = parse_remote_url(
+            "ssh://git@altssh.gitlab.com:443/acme/core.git",
+            "origin",
+            Some(ssh_cfg),
+            None,
+        )
+        .unwrap();
+        assert_eq!(altssh_gitlab.host, "gitlab.com");
+        assert_eq!(altssh_gitlab.kind, ForgeKind::GitLab);
+
+        let corp_ip = parse_remote_url(
+            "git@git.corp.internal:org/app.git",
+            "origin",
+            Some(ssh_cfg),
+            None,
+        )
+        .unwrap();
+        assert_eq!(corp_ip.host, "git.corp.internal");
     }
 
     #[test]

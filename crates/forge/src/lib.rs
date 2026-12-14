@@ -30,8 +30,9 @@ pub use redaction::{
     redact_and_tail_log, redact_text,
 };
 pub use remote::{
-    discover_repo_conventions, infer_forge_kind, match_codeowners, parse_git_remote_v,
-    parse_remote_url, read_default_ssh_config, resolve_ssh_hostname, select_preferred_remote,
+    discover_repo_conventions, infer_forge_kind, match_codeowners, normalize_forge_host,
+    parse_git_remote_v, parse_remote_url, read_default_ssh_config, resolve_ssh_hostname,
+    select_preferred_remote,
 };
 
 /// Builds a `ForgeRegistry` populated with GitHub (`gh`), GitLab (`glab`),

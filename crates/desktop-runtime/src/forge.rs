@@ -32,8 +32,8 @@ use vibex_db::{
 use vibex_forge::{
     CliRequest, CliRunner, ForgeCallContext, ForgeError, ForgeRegistry, RateLimitBreaker,
     RemoteWriteOutcome, TokioCliRunner, build_default_registry, build_op_marker,
-    discover_repo_conventions, extract_op_marker, parse_git_remote_v, read_default_ssh_config,
-    select_preferred_remote,
+    discover_repo_conventions, extract_op_marker, infer_forge_kind, normalize_forge_host,
+    parse_git_remote_v, read_default_ssh_config, select_preferred_remote,
 };
 
 use crate::worktree::{WorktreeCoordinator, WorktreeCreateContext};
@@ -89,7 +89,15 @@ impl ForgeHandle {
     ) -> VibexResult<ForgeWorkspaceBinding> {
         {
             let conn = open_database(&self.inner.db_path)?;
-            if let Some(binding) = ForgeRepository::get_workspace_binding(&conn, workspace_id)? {
+            if let Some(mut binding) = ForgeRepository::get_workspace_binding(&conn, workspace_id)?
+            {
+                let normalized_host = normalize_forge_host(&binding.repo.host);
+                if normalized_host != binding.repo.host {
+                    binding.repo.host = normalized_host;
+                    binding.repo.kind = infer_forge_kind(&binding.repo.host);
+                    binding.updated_at_ms = unix_timestamp_ms();
+                    ForgeRepository::upsert_workspace_binding(&conn, &binding)?;
+                }
                 return Ok(binding);
             }
         }
@@ -2241,6 +2249,14 @@ impl ForgeHandle {
         workspace_id: Option<&WorkspaceId>,
         explicit_repo: Option<ForgeRepoRef>,
     ) -> VibexResult<(ForgeRepoRef, ForgeCallContext)> {
+        let explicit_repo = explicit_repo.map(|mut repo| {
+            let normalized_host = normalize_forge_host(&repo.host);
+            if normalized_host != repo.host {
+                repo.host = normalized_host;
+                repo.kind = infer_forge_kind(&repo.host);
+            }
+            repo
+        });
         if let Some(ws_id) = workspace_id {
             let binding = self.resolve_workspace_binding(ws_id).await?;
             let repo = explicit_repo.unwrap_or(binding.repo);
