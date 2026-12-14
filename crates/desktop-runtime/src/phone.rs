@@ -104,6 +104,9 @@ impl RemotePhoneDriver {
             .map_err(|err| {
                 let code = match err.code.as_str() {
                     "remote_device_offline" | "remote_device_disconnected" => codes::DEVICE_OFFLINE,
+                    // The device is connected but is not a phone (a compute
+                    // worker): it is not a phone device this tool can drive.
+                    "remote_device_capability_unavailable" => codes::DEVICE_NOT_FOUND,
                     "remote_device_rpc_timeout" => codes::TIMEOUT,
                     "remote_relay_live_preview_disabled" => "remote_relay_live_preview_disabled",
                     "remote_relay_server_live_preview_disabled" => {
@@ -151,6 +154,12 @@ impl RemotePhoneDriver {
         let mut seen = HashSet::new();
         let mut devices = Vec::new();
         for record in stored {
+            // Only clients can be phones. A compute worker is marked seen so
+            // the connected-but-unlisted pass below cannot surface it either.
+            if !record.device_role.is_client() {
+                seen.insert(record.detail.device_id.as_str().to_string());
+                continue;
+            }
             if record.detail.status != vibex_core::RemoteDeviceStatus::Active {
                 continue;
             }
@@ -1417,6 +1426,70 @@ fn save_allowlist(home_dir: &Path, ids: &[String]) -> VibexResult<()> {
 #[cfg(test)]
 mod frame_tests {
     use super::*;
+
+    #[test]
+    fn phone_device_list_never_includes_a_compute_worker() {
+        use vibex_core::{
+            RemoteClaimPairingCodeRequest, RemoteCreatePairingCodeRequest,
+            RemoteDevicePermissionLevel,
+        };
+        use vibex_remote::{
+            RemoteDispatcher, RemoteGatewayConfig, RemoteServiceConfig, RemoteTrustService,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("vibex.db");
+        let mut conn = vibex_db::open_database(&db_path).unwrap();
+        vibex_db::apply_migrations(&mut conn).unwrap();
+        let claim = |code: String, name: &str, key: &str| RemoteClaimPairingCodeRequest {
+            pairing_code: code,
+            display_name: name.to_string(),
+            public_key: Some(key.to_string()),
+        };
+        let phone_code = RemoteTrustService::create_pairing_code(
+            &conn,
+            RemoteCreatePairingCodeRequest {
+                permission_level: RemoteDevicePermissionLevel::FullControl,
+                ttl_ms: Some(60_000),
+            },
+        )
+        .unwrap();
+        let phone = RemoteTrustService::claim_pairing_code(
+            &conn,
+            claim(phone_code.pairing_code, "Pixel", "phone-key"),
+        )
+        .unwrap();
+        let worker_code =
+            RemoteTrustService::create_compute_worker_pairing_code(&conn, Some(60_000)).unwrap();
+        RemoteTrustService::claim_compute_worker_pairing_code(
+            &conn,
+            claim(worker_code.pairing_code, "build-box", "worker-key"),
+        )
+        .unwrap();
+        drop(conn);
+
+        let gateway = RemoteGateway::new(
+            RemoteGatewayConfig::default(),
+            RemoteDispatcher::new(RemoteServiceConfig::loopback_disabled()),
+            db_path.clone(),
+            directory.path().join("identity.json"),
+        );
+        let driver = RemotePhoneDriver {
+            gateway,
+            db_path,
+            allowlist: Arc::new(StdMutex::new(HashSet::new())),
+            readiness: Arc::new(StdMutex::new(HashMap::new())),
+            policy: Arc::new(PhonePolicy::new()),
+        };
+        let devices = driver.snapshot_devices_sync();
+        assert_eq!(
+            devices
+                .iter()
+                .map(|device| device.device_id.clone())
+                .collect::<Vec<_>>(),
+            vec![phone.device.device_id.as_str().to_string()]
+        );
+    }
 
     #[test]
     fn a_session_id_cannot_escape_its_frame_directory() {

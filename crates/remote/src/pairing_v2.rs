@@ -278,6 +278,7 @@ impl RemoteTrustService {
             Some(request.device_identity_public_key.as_str()),
             display_name,
             record.summary.permission_level,
+            record.device_role,
             now,
         )?;
         RemoteDeviceRepository::upsert(
@@ -780,5 +781,64 @@ mod tests {
         assert_eq!(re_paired.device.status, RemoteDeviceStatus::Active);
         assert_eq!(re_paired.device.revoked_at_ms, None);
         assert_eq!(RemoteDeviceRepository::list(&conn).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_offer_claim_with_a_compute_worker_identity_key_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let identity = test_identity(&directory);
+        let mut conn = DbConnection::open_in_memory().unwrap();
+        apply_migrations(&mut conn).unwrap();
+
+        let worker_key = URL_SAFE_NO_PAD.encode([13u8; 32]);
+        let code =
+            RemoteTrustService::create_compute_worker_pairing_code(&conn, Some(60_000)).unwrap();
+        let worker = RemoteTrustService::claim_compute_worker_pairing_code(
+            &conn,
+            vibex_core::RemoteClaimPairingCodeRequest {
+                pairing_code: code.pairing_code,
+                display_name: "build-box".to_string(),
+                public_key: Some(worker_key),
+            },
+        )
+        .unwrap();
+
+        // A phone presenting the worker's identity key is refused: the worker
+        // row keeps its role, its grant, and its device id, and the offer
+        // stays claimable.
+        let offer = create_offer(&conn, &identity);
+        let error = RemoteTrustService::claim_pairing_offer(
+            &conn,
+            claim_request(&offer, 13, "claim-nonce-worker"),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "remote_pairing_role_mismatch");
+        let devices = RemoteDeviceRepository::list(&conn).unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].device_role, RemoteDeviceRole::ComputeWorker);
+        assert_eq!(devices[0].detail.grant_revision, 1);
+        assert!(
+            RemoteTrustService::authenticate(
+                &conn,
+                RemoteAuthProof {
+                    device_id: worker.device.device_id.clone(),
+                    auth_token: worker.auth_token,
+                },
+            )
+            .is_ok(),
+            "the worker grant survives the refused claim"
+        );
+        assert!(
+            RemotePairingOfferRepository::get(&conn, &offer.offer.summary.offer_id)
+                .unwrap()
+                .unwrap()
+                .claimed_at_ms
+                .is_none()
+        );
+        RemoteTrustService::claim_pairing_offer(
+            &conn,
+            claim_request(&offer, 14, "claim-nonce-phone"),
+        )
+        .expect("the refused claim left the offer claimable");
     }
 }

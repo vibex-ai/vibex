@@ -12207,6 +12207,12 @@ impl WorktreeOperationRepository {
 }
 
 impl RemoteDeviceRepository {
+    /// Inserts a device row, or replaces the grant an existing row holds.
+    ///
+    /// A row's role is written once, when the row is created: an update never
+    /// moves an existing device to another role, so a re-pairing that reuses
+    /// a row can refresh its grant but cannot turn a client into a compute
+    /// worker or the reverse.
     pub fn upsert(conn: &Connection, record: &RemoteDeviceRecord) -> VibexResult<()> {
         let detail = &record.detail;
         conn.execute(
@@ -12227,8 +12233,7 @@ impl RemoteDeviceRepository {
                 paired_at_ms = excluded.paired_at_ms,
                 last_seen_at_ms = excluded.last_seen_at_ms,
                 revoked_at_ms = excluded.revoked_at_ms,
-                updated_at_ms = excluded.updated_at_ms,
-                device_role = excluded.device_role
+                updated_at_ms = excluded.updated_at_ms
             ",
             params![
                 detail.device_id.as_str(),
@@ -27985,6 +27990,18 @@ mod tests {
         // Metadata updates leave the role where pairing put it.
         let renamed = RemoteDeviceRepository::rename(&conn, &device_id, "rack-7", now + 1).unwrap();
         assert_eq!(renamed.device_role, RemoteDeviceRole::ComputeWorker);
+        // A grant replacement that names another role refreshes the grant but
+        // never moves the existing row to that role.
+        let mut regranted = worker.clone();
+        regranted.detail.grant_revision = 2;
+        regranted.auth_secret_hash = "hash:regrant".to_string();
+        regranted.device_role = RemoteDeviceRole::Client;
+        RemoteDeviceRepository::upsert(&conn, &regranted).unwrap();
+        let stored = RemoteDeviceRepository::get(&conn, &device_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.detail.grant_revision, 2);
+        assert_eq!(stored.device_role, RemoteDeviceRole::ComputeWorker);
 
         // A role written by a newer build reads as `Unknown` instead of failing
         // every lookup of the device.

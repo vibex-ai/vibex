@@ -1810,9 +1810,16 @@ fn relay_error_code(error: &VibexError) -> RelayErrorCode {
         "relay_decrypt_failed" => RelayErrorCode::DecryptFailed,
         "relay_replay_detected" => RelayErrorCode::ReplayDetected,
         "relay_frame_out_of_order" => RelayErrorCode::FrameOutOfOrder,
+        // A hello that fails its role or identity check is not a bad frame
+        // the device may resend: the session it opened is evicted so nothing
+        // it registered outlives the failure.
         "remote_device_revoked"
         | "remote_device_unknown"
         | "remote_device_identity_mismatch"
+        | "remote_device_identity_required"
+        | "remote_device_identity_key_invalid"
+        | "remote_device_identity_proof_invalid"
+        | "remote_device_role_mismatch"
         | "remote_relay_session_epoch_stale"
         | "remote_permission_context_changed" => RelayErrorCode::SessionRevoked,
         _ => RelayErrorCode::InvalidFrame,
@@ -1856,6 +1863,36 @@ mod tests {
         assert!(!settings.enabled);
         assert_eq!(status.state, RelayClientConnectionState::Disabled);
         assert_eq!(status.room_id, settings.room_id);
+    }
+
+    #[test]
+    fn hello_role_and_identity_failures_evict_the_relay_session() {
+        for code in [
+            "remote_device_role_mismatch",
+            "remote_device_identity_proof_invalid",
+            "remote_device_identity_required",
+            "remote_device_identity_key_invalid",
+            "remote_device_identity_mismatch",
+        ] {
+            assert_eq!(
+                relay_error_code(&VibexError::new(
+                    vibex_core::ErrorCategory::Permission,
+                    code,
+                    "rejected",
+                )),
+                RelayErrorCode::SessionRevoked,
+                "{code}"
+            );
+        }
+        // A frame a worker may not send is refused without evicting it.
+        assert_eq!(
+            relay_error_code(&VibexError::new(
+                vibex_core::ErrorCategory::Permission,
+                "remote_device_role_frame_forbidden",
+                "rejected",
+            )),
+            RelayErrorCode::InvalidFrame
+        );
     }
 
     #[tokio::test]

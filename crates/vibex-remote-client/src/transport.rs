@@ -31,12 +31,12 @@ use vibex_core::{
     RelayTransportMode, RemoteAttachRequestV2, RemoteAttachmentAcceptedV2, RemoteAuthProof,
     RemoteBinaryFrame, RemoteClaimPairingCodeRequest, RemoteClaimPairingCodeResponse,
     RemoteClaimPairingOfferRequest, RemoteClaimPairingOfferResponse, RemoteCloseCode,
-    RemoteControlMessageV2, RemoteDeviceEventV2, RemoteDeviceRpcRequestV2,
+    RemoteCloseReason, RemoteControlMessageV2, RemoteDeviceEventV2, RemoteDeviceRpcRequestV2,
     RemoteDeviceRpcResponseV2, RemoteEventV2, RemoteHello, RemoteJsonMessageV2,
-    RemotePhoneFrameAckV2, RemotePing, RemoteProtocolVersionRange, RemoteRpcRequestV2,
-    RemoteRpcResponseV2, RemoteServerInfoV2, RemoteStreamCursor, RemoteSubscribeRequestV2,
-    RemoteSubscriptionAcceptedV2, RemoteTimeoutClass, RemoteWsTicketRequest,
-    RemoteWsTicketResponse, RequestId, VibexError, unix_timestamp_ms,
+    RemotePhoneFrameAckV2, RemotePing, RemoteProtocolVersionRange, RemoteRetryClass,
+    RemoteRpcRequestV2, RemoteRpcResponseV2, RemoteServerInfoV2, RemoteStreamCursor,
+    RemoteSubscribeRequestV2, RemoteSubscriptionAcceptedV2, RemoteTimeoutClass,
+    RemoteWsTicketRequest, RemoteWsTicketResponse, RequestId, VibexError, unix_timestamp_ms,
 };
 use vibex_relay::{
     RELAY_CAPABILITY_PLAINTEXT_DEFLATE_V1, RELAY_CRYPTO_SUITE_V2, RelayCryptoSuite, RelayKeypair,
@@ -4391,6 +4391,27 @@ where
     }
 }
 
+/// The error a close sent in place of `server_info` stands for, when it is one
+/// retrying cannot fix. Anything else keeps the historical
+/// `remote_socket_closed`, which callers treat as transient.
+///
+/// A runtime refuses a hello for good either because the device was revoked or
+/// because the hello's client type disagrees with the role the device was
+/// paired with (`PolicyViolation` that must not be retried). Without this the
+/// two read as a dropped socket and a headless caller retries forever.
+fn handshake_close_error(reason: &RemoteCloseReason) -> Option<BackendError> {
+    match (reason.code, reason.retry) {
+        (RemoteCloseCode::DeviceRevoked, _) => Some(BackendError::permission(
+            "remote_device_revoked",
+            reason.message.clone(),
+        )),
+        (RemoteCloseCode::PolicyViolation, RemoteRetryClass::Never) => Some(
+            BackendError::permission("remote_handshake_refused", reason.message.clone()),
+        ),
+        _ => None,
+    }
+}
+
 async fn next_server_info<R>(reader: &mut R) -> BackendResult<RemoteServerInfoV2>
 where
     R: WireReader,
@@ -4406,10 +4427,16 @@ where
                         "remote handshake frame is invalid",
                     )
                 })?;
-                if let RemoteJsonMessageV2::Control(RemoteControlMessageV2::ServerInfo(info)) =
-                    message
-                {
-                    return Ok(info);
+                match message {
+                    RemoteJsonMessageV2::Control(RemoteControlMessageV2::ServerInfo(info)) => {
+                        return Ok(info);
+                    }
+                    RemoteJsonMessageV2::Control(RemoteControlMessageV2::Close(reason)) => {
+                        if let Some(error) = handshake_close_error(&reason) {
+                            return Err(error);
+                        }
+                    }
+                    _ => {}
                 }
             }
             #[cfg(not(target_family = "wasm"))]
@@ -7155,6 +7182,47 @@ mod tests {
                 auth_token: "token".to_string(),
             },
         )
+    }
+
+    #[test]
+    fn a_final_handshake_close_surfaces_instead_of_reading_as_a_dropped_socket() {
+        let close = |code, retry| RemoteCloseReason {
+            code,
+            message: "closed".to_string(),
+            retry,
+        };
+        assert_eq!(
+            handshake_close_error(&close(
+                RemoteCloseCode::PolicyViolation,
+                RemoteRetryClass::Never
+            ))
+            .unwrap()
+            .code,
+            "remote_handshake_refused"
+        );
+        assert_eq!(
+            handshake_close_error(&close(
+                RemoteCloseCode::DeviceRevoked,
+                RemoteRetryClass::Never
+            ))
+            .unwrap()
+            .code,
+            "remote_device_revoked"
+        );
+        // A close that invites a retry keeps the transient path.
+        for (code, retry) in [
+            (
+                RemoteCloseCode::AuthenticationRequired,
+                RemoteRetryClass::RefreshAuthentication,
+            ),
+            (
+                RemoteCloseCode::PolicyViolation,
+                RemoteRetryClass::Reconnect,
+            ),
+            (RemoteCloseCode::ProtocolError, RemoteRetryClass::Never),
+        ] {
+            assert!(handshake_close_error(&close(code, retry)).is_none());
+        }
     }
 
     #[test]

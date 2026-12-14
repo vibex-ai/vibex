@@ -97,15 +97,15 @@ impl WorkerCommand {
                 "worker requires a subcommand: pair, run, status, or runtimes",
             )
         })?;
-        let home = option_value(args, "--home").map(PathBuf::from);
+        let home = option_value(args, "--home")?.map(PathBuf::from);
         let json = args.iter().any(|arg| arg == "--json");
         let allow_insecure_loopback = args.iter().any(|arg| arg == "--allow-insecure-loopback");
         match sub {
             "pair" => {
                 let target = match (
-                    option_value(args, "--link"),
-                    option_value(args, "--runtime"),
-                    option_value(args, "--code"),
+                    option_value(args, "--link")?,
+                    option_value(args, "--runtime")?,
+                    option_value(args, "--code")?,
                 ) {
                     (Some(link), None, None) => WorkerPairTarget::Link(link),
                     (None, Some(runtime_url), Some(code)) => {
@@ -120,7 +120,7 @@ impl WorkerCommand {
                 };
                 Ok(Self::Pair {
                     target,
-                    display_name: option_value(args, "--name"),
+                    display_name: option_value(args, "--name")?,
                     home,
                     allow_insecure_loopback,
                 })
@@ -166,7 +166,10 @@ pub async fn run(command: WorkerCommand) -> Result<(), VibexError> {
         } => {
             let store = WorkerStore::new(resolve_worker_home(home)?);
             let display_name = display_name.unwrap_or_else(default_display_name);
-            let record = pair_with_runtime(target, &display_name, allow_insecure_loopback).await?;
+            let previous = store.load()?;
+            let record =
+                pair_with_runtime(target, &display_name, allow_insecure_loopback, &previous)
+                    .await?;
             store.upsert(record.clone())?;
             println!("paired=true");
             println!("server_id={}", record.server_id);
@@ -403,11 +406,21 @@ impl WorkerStore {
                 "the compute worker runtime list could not be encoded",
             )
         })?;
-        let temporary = self.path().with_extension("json.tmp");
-        write_private_file(&temporary, &encoded)?;
+        // A fresh name per write, created exclusively: an existing file at
+        // the temporary path (left by a crash, or planted) is never reused
+        // with whatever mode it already had.
+        let temporary = self.home.join(format!(
+            "{WORKER_STORE_FILE}.{}.tmp",
+            vibex_core::RequestId::new().as_str()
+        ));
+        if let Err(error) = write_private_file(&temporary, &encoded) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
         #[cfg(windows)]
         let _ = std::fs::remove_file(self.path());
         std::fs::rename(&temporary, self.path()).map_err(|_| {
+            let _ = std::fs::remove_file(&temporary);
             VibexError::storage(
                 "worker_store_commit_failed",
                 "the compute worker runtime list could not be committed",
@@ -436,27 +449,35 @@ fn create_private_dir(path: &Path) -> Result<(), VibexError> {
     Ok(())
 }
 
+/// Writes `bytes` to a new file only the worker's OS user can read.
+///
+/// The file must not exist yet. `mode(0o600)` only applies when the file is
+/// created and is still narrowed by the umask, so the mode is also set
+/// explicitly on the open handle before anything is written.
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), VibexError> {
     use std::io::Write as _;
+    let write_failed = || {
+        VibexError::storage(
+            "worker_store_write_failed",
+            "the compute worker runtime list could not be written",
+        )
+    };
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path).map_err(|_| {
-        VibexError::storage(
-            "worker_store_write_failed",
-            "the compute worker runtime list could not be written",
-        )
-    })?;
-    file.write_all(bytes).map_err(|_| {
-        VibexError::storage(
-            "worker_store_write_failed",
-            "the compute worker runtime list could not be written",
-        )
-    })
+    let mut file = options.open(path).map_err(|_| write_failed())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|_| write_failed())?;
+    }
+    file.write_all(bytes).map_err(|_| write_failed())?;
+    file.sync_all().map_err(|_| write_failed())
 }
 
 fn resolve_worker_home(explicit: Option<PathBuf>) -> Result<PathBuf, VibexError> {
@@ -489,10 +510,18 @@ fn backend_error(error: BackendError) -> VibexError {
 }
 
 /// Claims a compute-worker code and returns the credential to store.
+///
+/// `paired` is what this worker already stored. When it holds a runtime at
+/// the same URL, the identity key stored for it is presented again, so the
+/// runtime recognises the same worker and replaces the grant on its existing
+/// device row instead of leaving that row behind as an orphaned active device.
+/// The runtime only reuses the row for a pairing of the same role; it never
+/// lets the key take over a device of another role.
 pub async fn pair_with_runtime(
     target: WorkerPairTarget,
     display_name: &str,
     allow_insecure_loopback: bool,
+    paired: &[WorkerRuntimeRecord],
 ) -> Result<WorkerRuntimeRecord, VibexError> {
     let (server_url, code, certificate_der, certificate_base64) = match target {
         WorkerPairTarget::Link(link) => {
@@ -508,13 +537,24 @@ pub async fn pair_with_runtime(
         }
         WorkerPairTarget::Code { runtime_url, code } => (runtime_url, code, None, None),
     };
+    let previous_identity = paired
+        .iter()
+        .find(|record| same_runtime_url(&record.server_url, &server_url))
+        .map(|record| {
+            ClientDeviceIdentity::from_private_key_base64(
+                record.device_id.clone(),
+                &record.identity_private_key,
+            )
+            .map_err(backend_error)
+        })
+        .transpose()?;
     let bundle = claim_compute_worker_pairing_code(
         server_url,
         code,
         display_name,
         allow_insecure_loopback,
         certificate_der,
-        None,
+        previous_identity,
     )
     .await
     .map_err(backend_error)?;
@@ -540,6 +580,12 @@ pub async fn pair_with_runtime(
         pinned_tls_certificate_der: certificate_base64,
         paired_at_ms: unix_timestamp_ms(),
     })
+}
+
+/// Whether two stored runtime URLs name the same runtime endpoint.
+fn same_runtime_url(left: &str, right: &str) -> bool {
+    let normalize = |url: &str| url.trim().trim_end_matches('/').to_ascii_lowercase();
+    normalize(left) == normalize(right)
 }
 
 /// The connection config a worker uses for one runtime.
@@ -610,21 +656,68 @@ async fn serve(
     }
     println!("worker_home={}", store.home.display());
     println!("runtimes={}", runtimes.len());
-    let mut tasks = Vec::new();
+    serve_until(runtimes, platform, allow_insecure_loopback, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+}
+
+/// Serves every runtime until `shutdown` resolves or every runtime has
+/// stopped for good (revoked, deleted, or refused), whichever comes first.
+/// A worker with nothing left to serve exits with an error instead of idling
+/// until someone presses Ctrl-C.
+async fn serve_until(
+    runtimes: Vec<WorkerRuntimeRecord>,
+    platform: Arc<dyn WorkerPlatform>,
+    allow_insecure_loopback: bool,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<(), VibexError> {
+    let mut tasks = tokio::task::JoinSet::new();
     for record in runtimes {
-        let platform = platform.clone();
-        tasks.push(tokio::spawn(serve_runtime(
+        tasks.spawn(serve_runtime(
             record,
-            platform,
+            platform.clone(),
             allow_insecure_loopback,
-        )));
+        ));
     }
-    let _ = tokio::signal::ctrl_c().await;
-    for task in tasks {
-        task.abort();
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            () = &mut shutdown => {
+                tasks.abort_all();
+                println!("worker=stopped");
+                return Ok(());
+            }
+            joined = tasks.join_next() => {
+                if joined.is_none() {
+                    eprintln!("worker=stopped reason=no_runtime_left");
+                    return Err(VibexError::new(
+                        ErrorCategory::Remote,
+                        "worker_runtimes_stopped",
+                        "every runtime this worker was paired with refused it; pair it again to resume",
+                    ));
+                }
+            }
+        }
     }
-    println!("worker=stopped");
-    Ok(())
+}
+
+/// Whether a connect failure is final for this pairing: the grant is gone or
+/// was refused, so retrying only burns the runtime's auth-failure budget.
+/// Re-pairing is an operator decision.
+fn connect_error_is_final(code: &str) -> bool {
+    matches!(
+        code,
+        // The runtime revoked or deleted the device, or replaced its grant.
+        "remote_device_revoked"
+            | "remote_device_unknown"
+            | "remote_auth_invalid"
+            // The hello was refused for good (its client type disagrees with
+            // the stored role), or the runtime's own check said so directly.
+            | "remote_handshake_refused"
+            | "remote_device_role_mismatch"
+            | "remote_device_identity_mismatch"
+    )
 }
 
 /// Keeps one runtime connected, reconnecting with backoff. A revoked grant
@@ -662,10 +755,11 @@ async fn serve_runtime(
                     "runtime_connect_failed server_id={} error_code={}",
                     record.server_id, error.code
                 );
-                if matches!(
-                    error.code.as_str(),
-                    "remote_device_revoked" | "remote_device_role_mismatch"
-                ) {
+                if connect_error_is_final(&error.code) {
+                    eprintln!(
+                        "runtime_stopped server_id={} error_code={}; pair this worker again to resume",
+                        record.server_id, error.code
+                    );
                     return;
                 }
             }
@@ -700,10 +794,20 @@ async fn hold_connection(transport: &DirectWebSocketTransport) -> RemoteConnecti
     }
 }
 
-fn option_value(args: &[String], name: &str) -> Option<String> {
-    args.windows(2)
-        .find(|pair| pair[0] == name)
-        .map(|pair| pair[1].clone())
+/// The value after `name`, if the flag is present. A flag with nothing after
+/// it, or followed by another flag (`--name --json`), is an error rather than
+/// silently consuming the next flag as its value.
+fn option_value(args: &[String], name: &str) -> Result<Option<String>, VibexError> {
+    let Some(position) = args.iter().position(|arg| arg == name) else {
+        return Ok(None);
+    };
+    match args.get(position + 1) {
+        Some(value) if !value.starts_with("--") => Ok(Some(value.clone())),
+        _ => Err(VibexError::validation(
+            "worker_option_value_missing",
+            format!("{name} needs a value"),
+        )),
+    }
 }
 
 #[cfg(test)]

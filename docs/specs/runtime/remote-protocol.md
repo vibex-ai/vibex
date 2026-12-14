@@ -256,11 +256,15 @@ introducing a second connection:
   (optional on-device OCR merging `source: "ocr"` nodes into sparse trees).
   A compute worker (`clientType = compute_worker`) advertises `compute_exec.v1`.
   The gateway honours `compute_exec.*` capabilities only from a device whose
-  stored role is `compute_worker`, and drops them from any other hello. See
+  stored role is `compute_worker`, and drops them from any other hello; a
+  worker's hello keeps nothing else, and its device events and phone screen
+  frames are refused. See
   [Workspace Snapshot, Compute Worker, and Project Port](./workspace-snapshot-compute-port.md)
   §B.8.
 - **Routing and liveness** (`crates/remote/src/gateway.rs`):
-  - `RemoteGateway::call_device_rpc` dispatches to the authenticated device
+  - `RemoteGateway::call_device_rpc` dispatches only to connections of the role
+    the method's namespace names (`device.exec.*` to compute workers, everything
+    else to clients), then to the authenticated device
     connection that carries the capability the method's namespace needs. For
     `device.exec.*` that is `compute_exec.v1`, and a call fails with
     `remote_device_capability_unavailable` when no connection carries it. For

@@ -789,11 +789,32 @@ pub fn remote_device_rpc_capability_requirement(
     }
 }
 
-/// Whether a device with `role` may advertise `capability`. Compute
-/// capabilities belong to compute workers only; everything else is unchanged.
+/// The only role a reverse device RPC `method` may be routed to.
+///
+/// `device.exec.*` reaches compute workers only. Every other device RPC
+/// namespace, the phone's included, reaches clients only: a compute worker
+/// answers nothing but exec, whatever it advertises.
+pub fn remote_device_rpc_target_role(method: &str) -> RemoteDeviceRole {
+    if method.starts_with(REMOTE_DEVICE_RPC_EXEC_PREFIX) {
+        RemoteDeviceRole::ComputeWorker
+    } else {
+        RemoteDeviceRole::Client
+    }
+}
+
+/// Whether a device with `role` may advertise `capability`.
+///
+/// The two roles hold disjoint capability sets: compute capabilities belong to
+/// compute workers only, and a compute worker holds nothing else, so it cannot
+/// present itself as a phone (`android_vscreen.*`, `phone_frame_ack.v1`) or
+/// any other kind of client. A role this build does not know holds nothing.
 pub fn remote_capability_allowed_for_role(role: RemoteDeviceRole, capability: &str) -> bool {
-    !capability.starts_with(REMOTE_CAPABILITY_COMPUTE_EXEC_PREFIX)
-        || role == RemoteDeviceRole::ComputeWorker
+    let compute = capability.starts_with(REMOTE_CAPABILITY_COMPUTE_EXEC_PREFIX);
+    match role {
+        RemoteDeviceRole::Client => !compute,
+        RemoteDeviceRole::ComputeWorker => compute,
+        RemoteDeviceRole::Unknown => false,
+    }
 }
 
 /// The capabilities from a hello the gateway will actually honour for a device
@@ -3265,20 +3286,44 @@ mod tests {
                 REMOTE_CAPABILITY_ANDROID_VSCREEN_V1.to_string()
             ]
         );
+        assert!(
+            remote_device_capabilities_for_role(RemoteDeviceRole::Unknown, advertised.clone())
+                .is_empty()
+        );
+        // A worker keeps only its compute capabilities: it cannot pass itself
+        // off as a phone.
+        let mut worker_advertised = advertised.clone();
+        worker_advertised.extend([
+            REMOTE_CAPABILITY_ANDROID_VSCREEN_STREAM_V1.to_string(),
+            REMOTE_CAPABILITY_ANDROID_VSCREEN_OCR_V1.to_string(),
+            REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1.to_string(),
+        ]);
         assert_eq!(
-            remote_device_capabilities_for_role(RemoteDeviceRole::Unknown, advertised.clone()),
+            remote_device_capabilities_for_role(RemoteDeviceRole::ComputeWorker, worker_advertised),
             vec![
-                "rpc".to_string(),
-                REMOTE_CAPABILITY_ANDROID_VSCREEN_V1.to_string()
+                REMOTE_CAPABILITY_COMPUTE_EXEC_V1.to_string(),
+                "compute_exec.container.v1".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn device_rpc_namespaces_route_to_one_role() {
         assert_eq!(
-            remote_device_capabilities_for_role(
-                RemoteDeviceRole::ComputeWorker,
-                advertised.clone()
-            ),
-            advertised
+            remote_device_rpc_target_role(REMOTE_DEVICE_RPC_EXEC_STATUS),
+            RemoteDeviceRole::ComputeWorker
         );
+        assert_eq!(
+            remote_device_rpc_target_role("device.exec.submit"),
+            RemoteDeviceRole::ComputeWorker
+        );
+        for method in ["device.phone.observe", "device.other", "device.execute"] {
+            assert_eq!(
+                remote_device_rpc_target_role(method),
+                RemoteDeviceRole::Client,
+                "{method}"
+            );
+        }
     }
 
     #[test]

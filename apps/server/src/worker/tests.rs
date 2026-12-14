@@ -222,6 +222,19 @@ fn worker_command_parsing_requires_one_pairing_target() {
         WorkerCommand::parse(&args(&["serve"])).unwrap_err().code,
         "worker_subcommand_unknown"
     );
+    // A flag never swallows the next flag as its value.
+    for line in [
+        &["pair", "--link", "vibex://pair#/code/x", "--name", "--json"][..],
+        &["pair", "--link", "--name", "rack-7"][..],
+        &["runtimes", "--home"][..],
+        &["run", "--home", "--allow-insecure-loopback"][..],
+    ] {
+        assert_eq!(
+            WorkerCommand::parse(&args(line)).unwrap_err().code,
+            "worker_option_value_missing",
+            "{line:?}"
+        );
+    }
     // The one-time code never reaches a debug log.
     let debug = format!(
         "{:?}",
@@ -258,6 +271,12 @@ fn worker_store_round_trips_replaces_by_runtime_and_redacts_secrets() {
     let debug = format!("{record:?}");
     assert!(!debug.contains("grant-secret"));
     assert!(!debug.contains("identity-secret"));
+    // Each save goes through its own temporary file, and none is left behind.
+    let leftovers = std::fs::read_dir(home.join("nested"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(leftovers, vec![WORKER_STORE_FILE.to_string()]);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -268,6 +287,60 @@ fn worker_store_round_trips_replaces_by_runtime_and_redacts_secrets() {
         assert_eq!(mode & 0o777, 0o600);
     }
     let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn private_file_write_refuses_an_existing_file_and_sets_its_mode() {
+    let home = scratch_dir("private-file");
+    let path = home.join("secret.json");
+    // A file already at the path (with whatever mode it was given) is never
+    // written through.
+    std::fs::write(&path, b"planted").unwrap();
+    assert_eq!(
+        write_private_file(&path, b"secret").unwrap_err().code,
+        "worker_store_write_failed"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"planted");
+    std::fs::remove_file(&path).unwrap();
+
+    write_private_file(&path, b"secret").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), b"secret");
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn connect_failures_that_retrying_cannot_fix_stop_the_runtime_loop() {
+    for code in [
+        "remote_device_revoked",
+        "remote_device_unknown",
+        "remote_auth_invalid",
+        "remote_handshake_refused",
+        "remote_device_role_mismatch",
+    ] {
+        assert!(connect_error_is_final(code), "{code}");
+    }
+    for code in [
+        "remote_socket_closed",
+        "remote_http_unreachable",
+        "remote_handshake_timeout",
+        "remote_rate_limited",
+    ] {
+        assert!(!connect_error_is_final(code), "{code}");
+    }
+    assert!(same_runtime_url(
+        "https://Runtime.example/",
+        " https://runtime.example"
+    ));
+    assert!(!same_runtime_url(
+        "https://runtime.example",
+        "https://runtime.example:8443"
+    ));
 }
 
 /// The Phase 1 acceptance path over a real loopback gateway: a runtime mints
@@ -300,6 +373,7 @@ async fn compute_worker_pairs_connects_and_answers_status_end_to_end() {
         },
         "build-box",
         true,
+        &[],
     )
     .await
     .unwrap_err();
@@ -313,6 +387,7 @@ async fn compute_worker_pairs_connects_and_answers_status_end_to_end() {
         },
         "build-box",
         true,
+        &[],
     )
     .await
     .expect("the worker claims its own code");
@@ -415,26 +490,25 @@ async fn compute_worker_pairs_connects_and_answers_status_end_to_end() {
 
     // The hello must agree with the stored role in both directions.
     let _ = worker.disconnect().await;
+    // The refusal reaches the caller as a final error, not as a dropped
+    // socket, so `worker run` stops instead of retrying it forever.
     let mut impostor = worker_client_config(&record, true).unwrap();
     impostor.client_type = RemoteClientType::Native;
-    assert!(
-        DirectWebSocketTransport::new(impostor)
-            .unwrap()
-            .connect()
-            .await
-            .is_err(),
-        "a worker credential must not connect as a client"
-    );
+    let refused = DirectWebSocketTransport::new(impostor)
+        .unwrap()
+        .connect()
+        .await
+        .expect_err("a worker credential must not connect as a client");
+    assert_eq!(refused.code, "remote_handshake_refused");
+    assert!(connect_error_is_final(&refused.code));
     let mut impostor = phone_config;
     impostor.client_type = RemoteClientType::ComputeWorker;
-    assert!(
-        DirectWebSocketTransport::new(impostor)
-            .unwrap()
-            .connect()
-            .await
-            .is_err(),
-        "a client credential must not connect as a compute worker"
-    );
+    let refused = DirectWebSocketTransport::new(impostor)
+        .unwrap()
+        .connect()
+        .await
+        .expect_err("a client credential must not connect as a compute worker");
+    assert_eq!(refused.code, "remote_handshake_refused");
     // The refusals above came from the client type alone: the same worker
     // credential still connects when it says what it is.
     let worker = connect_worker(&record, Arc::new(FixedPlatform), true)
@@ -444,4 +518,90 @@ async fn compute_worker_pairs_connects_and_answers_status_end_to_end() {
 
     runtime.stop().await;
     let _ = std::fs::remove_dir_all(home);
+}
+
+/// A worker that pairs with the same runtime again presents the identity it
+/// stored, so the runtime replaces the grant on the existing row instead of
+/// leaving an orphaned active device behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn re_pairing_a_worker_reuses_its_device_row() {
+    let runtime = LoopbackRuntime::start().await;
+    let target = |code: String| WorkerPairTarget::Code {
+        runtime_url: runtime.base_url.clone(),
+        code,
+    };
+    let first = pair_with_runtime(target(runtime.worker_code()), "build-box", true, &[])
+        .await
+        .unwrap();
+    let second = pair_with_runtime(
+        target(runtime.worker_code()),
+        "build-box",
+        true,
+        std::slice::from_ref(&first),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.device_id, first.device_id);
+    assert_eq!(second.identity_private_key, first.identity_private_key);
+    assert_ne!(second.grant_token, first.grant_token);
+    let conn = open_database(&runtime.db_path).unwrap();
+    let devices = vibex_db::RemoteDeviceRepository::list(&conn).unwrap();
+    assert_eq!(devices.len(), 1, "no orphaned device row: {devices:?}");
+    drop(conn);
+
+    // The superseded grant no longer connects; the new one does.
+    let stale = connect_worker(&first, Arc::new(FixedPlatform), true)
+        .await
+        .expect_err("the replaced grant must not connect");
+    assert!(connect_error_is_final(&stale.code), "{}", stale.code);
+    let worker = connect_worker(&second, Arc::new(FixedPlatform), true)
+        .await
+        .expect("the new grant connects");
+    let _ = worker.disconnect().await;
+
+    runtime.stop().await;
+}
+
+/// `worker run` stops on its own once no runtime will take it: a deleted
+/// device is final, and with nothing left to serve the worker exits instead
+/// of idling until Ctrl-C.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_run_exits_once_every_runtime_refuses_it() {
+    let runtime = LoopbackRuntime::start().await;
+    let record = pair_with_runtime(
+        WorkerPairTarget::Code {
+            runtime_url: runtime.base_url.clone(),
+            code: runtime.worker_code(),
+        },
+        "build-box",
+        true,
+        &[],
+    )
+    .await
+    .unwrap();
+    let conn = open_database(&runtime.db_path).unwrap();
+    RemoteTrustService::delete_device(
+        &conn,
+        vibex_core::RemoteDeleteDeviceRequest {
+            device_id: record.device_id.clone(),
+            reason: None,
+        },
+    )
+    .unwrap();
+    drop(conn);
+
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        serve_until(
+            vec![record],
+            Arc::new(FixedPlatform),
+            true,
+            std::future::pending(),
+        ),
+    )
+    .await
+    .expect("a worker with no runtime left must not wait for Ctrl-C");
+    assert_eq!(outcome.unwrap_err().code, "worker_runtimes_stopped");
+
+    runtime.stop().await;
 }

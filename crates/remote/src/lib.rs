@@ -1647,17 +1647,31 @@ impl RemoteTrustService {
     /// one entry per client and keeps every audit record attached to it. A
     /// client that presents a new identity — a reinstall, or a client that
     /// never sent one — still gets its own row.
+    ///
+    /// A row is only reused for a pairing of the role it was created with. An
+    /// identity key already held by a device of another role fails
+    /// `remote_pairing_role_mismatch` before anything is written: presenting
+    /// a client's key to a worker code (or a worker's key to a client code or
+    /// offer) must neither flip that row's role in place nor take over its
+    /// device id.
     fn paired_device(
         conn: &DbConnection,
         public_key: Option<&str>,
         display_name: &str,
         permission_level: RemoteDevicePermissionLevel,
+        device_role: RemoteDeviceRole,
         now: i64,
     ) -> VibexResult<RemoteDeviceDetail> {
         let existing = public_key
             .map(|key| RemoteDeviceRepository::find_by_public_key(conn, key))
             .transpose()?
             .flatten();
+        if existing
+            .as_ref()
+            .is_some_and(|record| record.device_role != device_role)
+        {
+            return Err(pairing_role_mismatch());
+        }
         Ok(RemoteDeviceDetail {
             device_id: existing
                 .as_ref()
@@ -1797,13 +1811,36 @@ impl RemoteTrustService {
         }
 
         let auth_token = generate_secret("auth");
-        let device = Self::paired_device(
+        let device = match Self::paired_device(
             conn,
             request.public_key.as_deref(),
             request.display_name.trim(),
             pairing_record.pairing.permission_level,
+            pairing_record.device_role,
             now,
-        )?;
+        ) {
+            Ok(device) => device,
+            Err(error) => {
+                if error.code == "remote_pairing_role_mismatch" {
+                    Self::insert_audit(
+                        conn,
+                        None,
+                        RemoteAuditAction::PairingCodeRejected,
+                        RemoteAuditTargetKind::PairingCode,
+                        Some(pairing_record.pairing.pairing_id.as_str().to_string()),
+                        RemoteAuditOutcome::Denied,
+                        format!(
+                            "Pairing claim rejected: the identity key belongs to a device \
+                             that is not a {}",
+                            pairing_record.device_role.wire_name()
+                        ),
+                        None,
+                        None,
+                    )?;
+                }
+                return Err(error);
+            }
+        };
         let transaction = conn.unchecked_transaction().map_err(|_| {
             VibexError::storage(
                 "remote_pairing_transaction_failed",
@@ -10764,6 +10801,113 @@ mod tests {
         .filter(|audit| audit.action == RemoteAuditAction::PairingCodeRejected)
         .count();
         assert_eq!(rejected, 2, "both refused claims are audited");
+    }
+
+    #[test]
+    fn identity_key_reuse_across_roles_neither_flips_nor_takes_over_a_device() {
+        let mut conn = vibex_db::DbConnection::open_in_memory().unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let claim = |code: &str, name: &str, key: &str| RemoteClaimPairingCodeRequest {
+            pairing_code: code.to_string(),
+            display_name: name.to_string(),
+            public_key: Some(key.to_string()),
+        };
+        let client_code = |conn: &vibex_db::DbConnection| {
+            RemoteTrustService::create_pairing_code(
+                conn,
+                RemoteCreatePairingCodeRequest {
+                    permission_level: RemoteDevicePermissionLevel::FullControl,
+                    ttl_ms: Some(60_000),
+                },
+            )
+            .unwrap()
+        };
+
+        let phone_code = client_code(&conn);
+        let phone = RemoteTrustService::claim_pairing_code(
+            &conn,
+            claim(&phone_code.pairing_code, "Pixel", "phone-key"),
+        )
+        .unwrap();
+        let worker_code =
+            RemoteTrustService::create_compute_worker_pairing_code(&conn, Some(60_000)).unwrap();
+        let worker = RemoteTrustService::claim_compute_worker_pairing_code(
+            &conn,
+            claim(&worker_code.pairing_code, "build-box", "worker-key"),
+        )
+        .unwrap();
+
+        // A worker code presented with the phone's identity key.
+        let second_worker_code =
+            RemoteTrustService::create_compute_worker_pairing_code(&conn, Some(60_000)).unwrap();
+        let refused = RemoteTrustService::claim_compute_worker_pairing_code(
+            &conn,
+            claim(&second_worker_code.pairing_code, "rogue", "phone-key"),
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, "remote_pairing_role_mismatch");
+        // A client code presented with the worker's identity key.
+        let second_client_code = client_code(&conn);
+        let refused = RemoteTrustService::claim_pairing_code(
+            &conn,
+            claim(&second_client_code.pairing_code, "rogue", "worker-key"),
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, "remote_pairing_role_mismatch");
+
+        // Neither row moved: same role, same grant, same name, and both
+        // original credentials still authenticate.
+        for (device, token, role, name) in [
+            (
+                &phone.device,
+                &phone.auth_token,
+                RemoteDeviceRole::Client,
+                "Pixel",
+            ),
+            (
+                &worker.device,
+                &worker.auth_token,
+                RemoteDeviceRole::ComputeWorker,
+                "build-box",
+            ),
+        ] {
+            let row = RemoteDeviceRepository::get(&conn, &device.device_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.device_role, role);
+            assert_eq!(row.detail.grant_revision, 1);
+            assert_eq!(row.detail.display_name, name);
+            let auth = RemoteTrustService::authenticate(
+                &conn,
+                RemoteAuthProof {
+                    device_id: device.device_id.clone(),
+                    auth_token: token.clone(),
+                },
+            )
+            .unwrap();
+            assert_eq!(auth.device_role, role);
+        }
+        assert_eq!(RemoteDeviceRepository::list(&conn).unwrap().len(), 2);
+        // Both refused codes stay claimable by the kind they were minted for.
+        for code in [&second_worker_code, &second_client_code] {
+            assert!(
+                RemotePairingCodeRepository::get_by_id(&conn, &code.pairing.pairing_id)
+                    .unwrap()
+                    .unwrap()
+                    .pairing
+                    .claimed_at_ms
+                    .is_none()
+            );
+        }
+
+        // Re-pairing with the same role still reuses the row.
+        let re_paired = RemoteTrustService::claim_compute_worker_pairing_code(
+            &conn,
+            claim(&second_worker_code.pairing_code, "build-box", "worker-key"),
+        )
+        .unwrap();
+        assert_eq!(re_paired.device.device_id, worker.device.device_id);
+        assert_eq!(re_paired.device.grant_revision, 2);
     }
 
     #[test]

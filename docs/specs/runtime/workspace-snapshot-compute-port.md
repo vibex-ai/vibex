@@ -580,14 +580,34 @@ paragraph).
 - The gateway also refuses every v2 RPC from such a device before dispatch, with
   `remote_permission_denied`. It accepts no subscription topic from it.
 - At connect, `verify_hello_device_identity` requires the hello's `clientType` to
-  match the stored role in both directions (`remote_device_role_mismatch`).
-- `compute_exec.*` capabilities are dropped from the hello of any device that is
-  not a worker, on both Direct and Relay.
+  match the stored role in both directions (`remote_device_role_mismatch`). On
+  Direct the socket closes with `PolicyViolation` and retry `Never`, which the
+  client surfaces as `remote_handshake_refused`. On Relay the error evicts the
+  session, as does a hello whose identity proof fails, and a Relay hello changes
+  the connection's capabilities only after both checks pass.
+- The two roles advertise disjoint capability sets, on both Direct and Relay:
+  `compute_exec.*` is dropped from any hello that is not a worker's, and a
+  worker keeps nothing else (no `android_vscreen.*` or `phone_frame_ack.v1`).
+- A worker's `DeviceEvent` frames and `PhoneScreenFrame` binaries are refused
+  (`remote_device_role_frame_forbidden` on Relay, a `PolicyViolation` close for
+  a Direct device event), so it cannot mark itself phone-ready or feed the phone
+  tooling. The phone device list shows client devices only.
+- A worker connection starts no agent event pumps.
+- A role never changes once a device row exists. A claim whose identity key
+  already belongs to a device of the other role fails
+  `remote_pairing_role_mismatch` without writing anything, and
+  `RemoteDeviceRepository::upsert` never rewrites `device_role` on conflict.
+- `POST /api/v2/pairing/worker/claim` shares the per-peer unauthenticated
+  request budget with the other claim endpoints.
 
-**Connection selection.** `remote_device_rpc_capability_requirement(method)` maps
+**Connection selection.** `remote_device_rpc_target_role(method)` names the one
+role a device RPC may reach: `device.exec.*` goes to compute workers only, and every
+other namespace, `device.phone.*` included, to clients only.
+`remote_device_rpc_capability_requirement(method)` maps
 `device.exec.*` to `compute_exec.v1`, which is *required*: with no capable connection
 the call fails at once with `remote_device_capability_unavailable`, and with no
-connection at all with `remote_device_offline`. `device.phone.*` maps to
+connection at all with `remote_device_offline`. A device that is connected but has
+the wrong role fails the same way. `device.phone.*` maps to
 `android_vscreen.v1`, which is only *preferred*, as before. The capable connection
 ranks first, then Direct before Relay, then the most recent activity.
 
@@ -601,7 +621,10 @@ Unix, keyed by `serverId`. The worker home is `--home`, else `VIBEX_WORKER_HOME`
 else `<VIBEX_HOME>/compute-worker`.
 
 `worker run` holds one Direct connection per runtime and reconnects with capped
-backoff. It stops for a runtime whose grant is revoked. It connects with
+backoff. It stops for a runtime that revoked, deleted, superseded or refused its
+grant, and exits with `worker_runtimes_stopped` once no runtime is left. `worker
+pair` presents the identity key already stored for a runtime at the same URL, so
+re-pairing replaces the grant on the existing device row instead of orphaning it. It connects with
 `clientType = compute_worker` and a per-connection `compute_exec.v1` capability,
 through the new `RemoteClientConfig.extra_capabilities` field, so the
 process-wide capability list is untouched. It answers only `device.exec.status`.
