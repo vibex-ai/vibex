@@ -101,6 +101,10 @@ pub enum BranchForgeCardAction {
         pr_number: u64,
         worktree_path: String,
     },
+    KeepWorktree {
+        pr_number: u64,
+        worktree_path: String,
+    },
 }
 
 /// Shared view-model for the compact Branch PR/CI card in Desktop Right Git Rail
@@ -339,8 +343,9 @@ pub fn project_branch_forge_card(
                         worktree_path: offer.worktree_path.clone(),
                     },
                     secondary_label: Some(locale.text("Keep", "保留", "保留").to_string()),
-                    secondary_action: Some(BranchForgeCardAction::OpenChangeRequest {
+                    secondary_action: Some(BranchForgeCardAction::KeepWorktree {
                         pr_number: num,
+                        worktree_path: offer.worktree_path.clone(),
                     }),
                     stale_notice,
                 }
@@ -469,12 +474,18 @@ pub fn build_work_on_issue_prompt(issue: &ForgeIssueSummary, body: &str) -> Stri
     } else {
         snippet
     };
+    let labels_line = if issue.labels.is_empty() {
+        String::new()
+    } else {
+        format!("\nLabels: {}", issue.labels.join(", "))
+    };
     format!(
-        "Work on Issue #{} ({}) in `{}`.\nURL: {}\n\nIssue Description:\n{}\n\nWhen opening a PR, include `Closes #{}`.",
+        "Work on Issue #{} ({}) in `{}`.\nURL: {}{}\n\nIssue Description:\n{}\n\nWhen opening a PR, include `Closes #{}`.",
         issue.number,
         issue.title,
         issue.repo.full_name(),
         issue.html_url,
+        labels_line,
         bounded,
         issue.number
     )
@@ -508,6 +519,30 @@ pub fn build_quote_diff_snippet(
     format!(
         "Regarding PR #{pr_number} (`{loc}`):\n```diff\n{}\n```\n",
         excerpt.trim()
+    )
+}
+
+/// Formats a structured PR review thread quote for the coding session Composer (§7.1.2).
+pub fn build_quote_review_thread_snippet(
+    pr_number: u64,
+    file_path: &str,
+    line: Option<u32>,
+    author: &str,
+    comment_body: &str,
+    thread_id: &str,
+) -> String {
+    let loc = match line {
+        Some(l) => format!("{file_path}:{l}"),
+        None => file_path.to_string(),
+    };
+    let quoted = comment_body
+        .trim()
+        .lines()
+        .map(|l| format!("> {l}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "Regarding PR #{pr_number} review thread `{thread_id}` on `{loc}` from `@{author}`:\n{quoted}\n"
     )
 }
 

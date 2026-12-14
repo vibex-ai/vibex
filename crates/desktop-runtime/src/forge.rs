@@ -904,6 +904,7 @@ impl ForgeHandle {
             .change_requests()
             .ok_or_else(|| VibexError::capability("forge_unsupported", "PRs not supported"))?;
 
+        let call_ctx = self.call_context_for_repo(&repo);
         let receipt = self
             .execute_ledger_write(
                 idempotency_key,
@@ -912,7 +913,7 @@ impl ForgeHandle {
                 Some(pr_number),
                 None,
                 ForgeEntityKind::Pr,
-                &ForgeCallContext::default(),
+                &call_ctx,
                 |ctx| {
                     let input_ref = &input;
                     Box::pin(async move { cr.submit_review(input_ref, &ctx).await })
@@ -945,6 +946,7 @@ impl ForgeHandle {
         let cr = provider
             .change_requests()
             .ok_or_else(|| VibexError::capability("forge_unsupported", "PRs not supported"))?;
+        let call_ctx = self.call_context_for_repo(&repo);
 
         self.execute_ledger_write(
             idempotency_key,
@@ -953,7 +955,7 @@ impl ForgeHandle {
             Some(pr_number),
             Some(sha.as_str()),
             ForgeEntityKind::Pr,
-            &ForgeCallContext::default(),
+            &call_ctx,
             |ctx| {
                 let input_ref = &input;
                 Box::pin(async move { cr.merge_change_request(input_ref, &ctx).await })
@@ -977,6 +979,7 @@ impl ForgeHandle {
         let cr = provider
             .change_requests()
             .ok_or_else(|| VibexError::capability("forge_unsupported", "PRs not supported"))?;
+        let call_ctx = self.call_context_for_repo(&repo);
 
         self.execute_ledger_write(
             idempotency_key,
@@ -985,7 +988,7 @@ impl ForgeHandle {
             Some(pr_number),
             None,
             ForgeEntityKind::Pr,
-            &ForgeCallContext::default(),
+            &call_ctx,
             |ctx| {
                 let input_ref = &input;
                 Box::pin(async move { cr.close_change_request(input_ref, &ctx).await })
@@ -1010,6 +1013,7 @@ impl ForgeHandle {
         let cr = provider
             .change_requests()
             .ok_or_else(|| VibexError::capability("forge_unsupported", "Comments not supported"))?;
+        let call_ctx = self.call_context_for_repo(&repo);
 
         self.execute_ledger_write(
             idempotency_key,
@@ -1018,7 +1022,7 @@ impl ForgeHandle {
             Some(number),
             None,
             kind,
-            &ForgeCallContext::default(),
+            &call_ctx,
             |ctx| {
                 let input_ref = &input;
                 Box::pin(async move { cr.post_comment(input_ref, &ctx).await })
@@ -1042,6 +1046,7 @@ impl ForgeHandle {
         let issue_provider = provider
             .issues()
             .ok_or_else(|| VibexError::capability("forge_unsupported", "Issues not supported"))?;
+        let call_ctx = self.call_context_for_repo(&repo);
 
         let receipt = self
             .execute_ledger_write(
@@ -1051,7 +1056,7 @@ impl ForgeHandle {
                 None,
                 None,
                 ForgeEntityKind::Issue,
-                &ForgeCallContext::default(),
+                &call_ctx,
                 |ctx| {
                     let input_ref = &input;
                     Box::pin(async move { issue_provider.create_issue(input_ref, &ctx).await })
@@ -1090,6 +1095,7 @@ impl ForgeHandle {
         let ci = provider
             .ci_runs()
             .ok_or_else(|| VibexError::capability("forge_unsupported", "CI rerun not supported"))?;
+        let call_ctx = self.call_context_for_repo(&repo);
 
         self.execute_ledger_write(
             idempotency_key,
@@ -1098,7 +1104,7 @@ impl ForgeHandle {
             Some(run_id),
             None,
             ForgeEntityKind::Pr,
-            &ForgeCallContext::default(),
+            &call_ctx,
             |ctx| {
                 let input_ref = &input;
                 Box::pin(async move { ci.rerun_ci(input_ref, &ctx).await })
@@ -1362,7 +1368,7 @@ impl ForgeHandle {
             ForgeKind::GitLab => format!("merge-requests/{}/head", input.pr_number),
             _ => format!("pull/{}/head", input.pr_number),
         };
-        let _ = self
+        let fetch_out = self
             .inner
             .runner
             .run(CliRequest {
@@ -1370,7 +1376,7 @@ impl ForgeHandle {
                 args: vec![
                     "fetch".to_string(),
                     remote_name.clone(),
-                    format!("{fetch_refspec}:refs/heads/{local_preview_branch}"),
+                    format!("+{fetch_refspec}:refs/heads/{local_preview_branch}"),
                 ],
                 cwd: Some(workspace_path),
                 extra_env: Vec::new(),
@@ -1381,13 +1387,26 @@ impl ForgeHandle {
                 host_key: None,
                 dedup_key: None,
             })
-            .await;
+            .await
+            .map_err(ForgeError::into_vibex_error)?;
+        if !fetch_out.success() {
+            return Err(VibexError::process(
+                "forge_preview_fetch_failed",
+                format!(
+                    "failed to fetch PR #{} ref '{}' from remote '{}': {}",
+                    input.pr_number,
+                    fetch_refspec,
+                    remote_name,
+                    fetch_out.stderr.trim()
+                ),
+            ));
+        }
 
         let coordinator = WorktreeCoordinator::new(self.inner.db_path.clone());
         let create_req = GitWorktreeCreateRequest {
             workspace_id: input.workspace_id.clone(),
             branch_name: local_preview_branch.clone(),
-            base_ref: Some(format!("{remote_name}/{}", input.head_ref)),
+            base_ref: Some(local_preview_branch.clone()),
             name: Some(format!("pr-{}", input.pr_number)),
             worktree_path: None,
             target_workspace_id: None,
@@ -1477,13 +1496,9 @@ impl ForgeHandle {
             } else {
                 ForgeEntityKind::Pr
             };
+            let call_ctx = self.call_context_for_repo(&repo);
             match self
-                .try_reconcile_ledger_entry(
-                    &entry,
-                    &repo,
-                    entity_kind,
-                    &ForgeCallContext::default(),
-                )
+                .try_reconcile_ledger_entry(&entry, &repo, entity_kind, &call_ctx)
                 .await
             {
                 ReconcileOutcome::Committed(_) => summary.reconciled_committed += 1,
@@ -1503,8 +1518,9 @@ impl ForgeHandle {
         let conn = open_database(&self.inner.db_path)?;
         let mut stmt = conn
             .prepare(
-                "SELECT cache_key, payload_json
+                "SELECT entity_kind, payload_json
                  FROM forge_snapshot_cache
+                 WHERE entity_kind IN ('pr_list', 'issue_list')
                  ORDER BY fetched_at_ms DESC
                  LIMIT 64",
             )
@@ -1520,8 +1536,8 @@ impl ForgeHandle {
         let mut seen_issues: HashSet<(String, u64)> = HashSet::new();
 
         for row in rows.flatten() {
-            let (key, payload) = row;
-            if key.starts_with("prs:") {
+            let (entity_kind, payload) = row;
+            if entity_kind == "pr_list" {
                 if let Ok(page) = serde_json::from_str::<ChangeRequestPage>(&payload) {
                     for pr in page.items {
                         if !matches!(
@@ -1567,7 +1583,7 @@ impl ForgeHandle {
                         }
                     }
                 }
-            } else if key.starts_with("issues:")
+            } else if entity_kind == "issue_list"
                 && let Ok(page) = serde_json::from_str::<IssuePage>(&payload)
             {
                 for issue in page.items {
@@ -1765,8 +1781,11 @@ impl ForgeHandle {
                     .as_deref()
                     .is_some_and(|r| r.eq_ignore_ascii_case("CHANGES_REQUESTED"))
                 {
+                    // Conservatively attribute CHANGES_REQUESTED without an explicit
+                    // comment author to an external reviewer so `watch_pr` escalates
+                    // to `NeedsYou` rather than misclassifying it as an owner comment.
                     Some(BotPrWatchSignal::ReviewComment {
-                        author_login: pr.author_login.clone(),
+                        author_login: "external-reviewer".to_string(),
                         body: summary,
                     })
                 } else if pr.check_rollup == CheckRollupState::Passing
@@ -2285,6 +2304,20 @@ impl ForgeHandle {
             };
         }
         ForgeCallContext::default()
+    }
+
+    pub fn bound_account_login_for_repo(&self, repo: &ForgeRepoRef) -> Option<String> {
+        let conn = open_database(&self.inner.db_path).ok()?;
+        ForgeRepository::find_account_login_for_repo(&conn, &repo.host, &repo.owner, &repo.name)
+            .ok()
+            .flatten()
+    }
+
+    fn call_context_for_repo(&self, repo: &ForgeRepoRef) -> ForgeCallContext {
+        ForgeCallContext {
+            account_login: self.bound_account_login_for_repo(repo),
+            op_marker: None,
+        }
     }
 
     async fn detect_current_branch(&self, ws_path: &PathBuf) -> Option<String> {

@@ -1316,11 +1316,36 @@ impl ForgeController {
                             let backend = ctrl.backend.clone();
                             let on_start_prompt = on_start_prompt.clone();
                             detach(async move {
-                                let Ok(Ok(detail)) = crate::runtime::handle()
+                                let Ok(Ok((detail, log_tail))) = crate::runtime::handle()
                                     .spawn(async move {
-                                        backend
-                                            .get_change_request_detail(ws_id, repo, pr_number)
-                                            .await
+                                        let detail = backend
+                                            .get_change_request_detail(
+                                                ws_id.clone(),
+                                                repo.clone(),
+                                                pr_number,
+                                            )
+                                            .await?;
+                                        let failed_run_id = detail
+                                            .checks
+                                            .iter()
+                                            .find(|c| {
+                                                c.status == vibex_core::CheckRollupState::Failing
+                                            })
+                                            .and_then(|c| c.run_id);
+                                        let log_tail = if let Some(run_id) = failed_run_id {
+                                            backend
+                                                .get_failed_log_tail(
+                                                    ws_id,
+                                                    Some(detail.summary.repo.clone()),
+                                                    run_id,
+                                                    MOBILE_LOG_TAIL_CAP_BYTES,
+                                                )
+                                                .await
+                                                .ok()
+                                        } else {
+                                            None
+                                        };
+                                        Ok::<_, vibex_backend::BackendError>((detail, log_tail))
                                     })
                                     .await
                                 else {
@@ -1329,25 +1354,34 @@ impl ForgeController {
                                 if !ctrl_clone.alive.get() {
                                     return;
                                 }
-                                let fallback = RedactedLogTail {
+                                let tail = log_tail.unwrap_or_else(|| RedactedLogTail {
                                     repo: detail.summary.repo.clone(),
                                     run_id: 0,
                                     failure_categories: Vec::new(),
                                     content: String::new(),
                                     truncated: false,
                                     redacted_secrets_count: 0,
-                                };
-                                let prompt = build_fix_ci_prompt(&detail.summary, &fallback);
+                                });
+                                let prompt = build_fix_ci_prompt(&detail.summary, &tail);
                                 on_start_prompt(
                                     format!("Fix CI PR #{}", detail.summary.number),
                                     prompt,
                                 );
                             });
                         }
-                        BranchForgeCardAction::CleanupWorktree {
-                            pr_number,
-                            worktree_path,
-                        } => {
+                        action @ (BranchForgeCardAction::CleanupWorktree { .. }
+                        | BranchForgeCardAction::KeepWorktree { .. }) => {
+                            let (decision, pr_number, worktree_path) = match action {
+                                BranchForgeCardAction::CleanupWorktree {
+                                    pr_number,
+                                    worktree_path,
+                                } => (MergeCleanupStatus::Cleaned, pr_number, worktree_path),
+                                BranchForgeCardAction::KeepWorktree {
+                                    pr_number,
+                                    worktree_path,
+                                } => (MergeCleanupStatus::Kept, pr_number, worktree_path),
+                                _ => unreachable!(),
+                            };
                             let Some(repo_key) = ctrl
                                 .cache
                                 .borrow()
@@ -1364,7 +1398,7 @@ impl ForgeController {
                                     repo_key,
                                     pr_number,
                                     worktree_path,
-                                    decision: MergeCleanupStatus::Cleaned,
+                                    decision,
                                     client_id: Some("mobile".to_string()),
                                 };
                                 let _ = crate::runtime::handle()

@@ -117,7 +117,14 @@ impl GhForgeProvider {
             req = req.with_stdin(bytes);
         }
         if let Some(key) = dedup_key {
-            req = req.with_dedup_key(key);
+            let scoped = match ctx.account_login.as_deref() {
+                Some(login) => format!("{login}@{key}"),
+                None => key,
+            };
+            req = req.with_dedup_key(scoped);
+        }
+        if !host.eq_ignore_ascii_case("github.com") {
+            req = req.with_env("GH_HOST", host.to_string());
         }
         if let Some(token) = self
             .resolve_transient_token(host, ctx.account_login.as_deref())
@@ -1543,6 +1550,8 @@ impl ProjectBoardProvider for GhForgeProvider {
         let args = vec![
             "api".to_string(),
             "graphql".to_string(),
+            "--hostname".to_string(),
+            repo.host.clone(),
             "-f".to_string(),
             format!("query={query}"),
             "-f".to_string(),

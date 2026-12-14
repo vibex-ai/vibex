@@ -6264,6 +6264,8 @@ impl VibexUseService {
         let item_id = optional_string(arguments, "itemId", 128)
             .map(vibex_core::BotItemId::parse)
             .transpose()?;
+        let owner_login =
+            optional_string(arguments, "ownerLogin", 128).unwrap_or_else(|| bot.slug.clone());
         let wait = bots.schedule_wait(
             &bot.id,
             actor.session_id.clone(),
@@ -6273,6 +6275,7 @@ impl VibexUseService {
             serde_json::json!({
                 "repo": repo,
                 "prNumber": pr_number,
+                "ownerLogin": owner_login,
                 "maxAttempts": arguments.get("maxAttempts").and_then(serde_json::Value::as_u64).unwrap_or(2),
             }),
             note,

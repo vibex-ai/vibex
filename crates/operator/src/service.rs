@@ -723,6 +723,21 @@ impl OperatorService {
         check_workspace_allowed(principal, &ws.root_path)
     }
 
+    async fn ensure_optional_workspace_id_allowed(
+        &self,
+        principal: &OperatorPrincipal,
+        workspace_id: Option<&WorkspaceId>,
+    ) -> VibexResult<()> {
+        match workspace_id {
+            Some(ws_id) => self.ensure_workspace_id_allowed(principal, ws_id).await,
+            None if principal.workspace_allowlist.is_empty() => Ok(()),
+            None => Err(VibexError::permission(
+                "operator_workspace_required",
+                "workspaceId is required when principal has a workspace allowlist",
+            )),
+        }
+    }
+
     async fn ensure_graph_allowed(
         &self,
         principal: &OperatorPrincipal,
@@ -2195,9 +2210,8 @@ impl OperatorService {
             }
             FORGE_LIST_PRS => {
                 let query: vibex_core::ChangeRequestListQuery = parse_args(args)?;
-                if let Some(ref ws_id) = query.workspace_id {
-                    self.ensure_workspace_id_allowed(p, ws_id).await?;
-                }
+                self.ensure_optional_workspace_id_allowed(p, query.workspace_id.as_ref())
+                    .await?;
                 to_json(self.port.forge_list_prs(query).await?)
             }
             FORGE_GET_PR => {
@@ -2217,9 +2231,8 @@ impl OperatorService {
                         "number must be >= 1",
                     ));
                 }
-                if let Some(ref ws_id) = req.workspace_id {
-                    self.ensure_workspace_id_allowed(p, ws_id).await?;
-                }
+                self.ensure_optional_workspace_id_allowed(p, req.workspace_id.as_ref())
+                    .await?;
                 to_json(
                     self.port
                         .forge_get_pr(req.workspace_id, req.repo, req.number)
@@ -2228,9 +2241,8 @@ impl OperatorService {
             }
             FORGE_LIST_ISSUES => {
                 let query: vibex_core::IssueListQuery = parse_args(args)?;
-                if let Some(ref ws_id) = query.workspace_id {
-                    self.ensure_workspace_id_allowed(p, ws_id).await?;
-                }
+                self.ensure_optional_workspace_id_allowed(p, query.workspace_id.as_ref())
+                    .await?;
                 to_json(self.port.forge_list_issues(query).await?)
             }
             FORGE_GET_ISSUE => {
@@ -2250,9 +2262,8 @@ impl OperatorService {
                         "number must be >= 1",
                     ));
                 }
-                if let Some(ref ws_id) = req.workspace_id {
-                    self.ensure_workspace_id_allowed(p, ws_id).await?;
-                }
+                self.ensure_optional_workspace_id_allowed(p, req.workspace_id.as_ref())
+                    .await?;
                 to_json(
                     self.port
                         .forge_get_issue(req.workspace_id, req.repo, req.number)
@@ -2261,9 +2272,8 @@ impl OperatorService {
             }
             FORGE_LIST_CI_RUNS => {
                 let query: vibex_core::CiRunListQuery = parse_args(args)?;
-                if let Some(ref ws_id) = query.workspace_id {
-                    self.ensure_workspace_id_allowed(p, ws_id).await?;
-                }
+                self.ensure_optional_workspace_id_allowed(p, query.workspace_id.as_ref())
+                    .await?;
                 to_json(self.port.forge_list_ci_runs(query).await?)
             }
             FORGE_GET_FAILED_LOG => {
@@ -2285,9 +2295,8 @@ impl OperatorService {
                         "runId must be >= 1",
                     ));
                 }
-                if let Some(ref ws_id) = req.workspace_id {
-                    self.ensure_workspace_id_allowed(p, ws_id).await?;
-                }
+                self.ensure_optional_workspace_id_allowed(p, req.workspace_id.as_ref())
+                    .await?;
                 let max_bytes = req.max_bytes.unwrap_or(16_384).clamp(256, 65_536);
                 to_json(
                     self.port
@@ -2314,9 +2323,8 @@ impl OperatorService {
                         "number must be >= 1 and body must not be empty",
                     ));
                 }
-                if let Some(ref ws_id) = req.workspace_id {
-                    self.ensure_workspace_id_allowed(p, ws_id).await?;
-                }
+                self.ensure_optional_workspace_id_allowed(p, req.workspace_id.as_ref())
+                    .await?;
                 let input = vibex_core::PostCommentInput {
                     repo: req.repo,
                     entity_kind: req.entity_kind,
@@ -2376,9 +2384,8 @@ impl OperatorService {
                         "number must be >= 1",
                     ));
                 }
-                if let Some(ref ws_id) = req.workspace_id {
-                    self.ensure_workspace_id_allowed(p, ws_id).await?;
-                }
+                self.ensure_optional_workspace_id_allowed(p, req.workspace_id.as_ref())
+                    .await?;
                 to_json(
                     self.port
                         .forge_get_pr_diff(req.workspace_id, req.repo, req.number, req.head_sha)
@@ -2412,9 +2419,8 @@ impl OperatorService {
                         "repoKey, prNumber, filePath, and body are required",
                     ));
                 }
-                if let Some(ref ws_id) = req.workspace_id {
-                    self.ensure_workspace_id_allowed(p, ws_id).await?;
-                }
+                self.ensure_optional_workspace_id_allowed(p, req.workspace_id.as_ref())
+                    .await?;
                 to_json(
                     self.port
                         .forge_stage_review_draft(
@@ -2481,9 +2487,8 @@ impl OperatorService {
                         "automated PR approval is prohibited by §5.3 safety invariant; submit a comment review or request human approval",
                     ));
                 }
-                if let Some(ref ws_id) = req.workspace_id {
-                    self.ensure_workspace_id_allowed(p, ws_id).await?;
-                }
+                self.ensure_optional_workspace_id_allowed(p, req.workspace_id.as_ref())
+                    .await?;
                 let input = vibex_core::SubmitReviewInput {
                     repo: req.repo,
                     pr_number: req.pr_number,
@@ -2518,9 +2523,8 @@ impl OperatorService {
                         "title must not be empty",
                     ));
                 }
-                if let Some(ref ws_id) = req.workspace_id {
-                    self.ensure_workspace_id_allowed(p, ws_id).await?;
-                }
+                self.ensure_optional_workspace_id_allowed(p, req.workspace_id.as_ref())
+                    .await?;
                 let input = vibex_core::CreateIssueInput {
                     repo: req.repo,
                     title: req.title,
@@ -2552,9 +2556,8 @@ impl OperatorService {
                         "runId must be >= 1",
                     ));
                 }
-                if let Some(ref ws_id) = req.workspace_id {
-                    self.ensure_workspace_id_allowed(p, ws_id).await?;
-                }
+                self.ensure_optional_workspace_id_allowed(p, req.workspace_id.as_ref())
+                    .await?;
                 let input = vibex_core::RerunCiInput {
                     repo: req.repo,
                     run_id: req.run_id,
@@ -2597,9 +2600,8 @@ impl OperatorService {
                         "expectedHeadSha (>= 7 chars) and idempotencyKey are required for pinned merge",
                     ));
                 }
-                if let Some(ref ws_id) = req.workspace_id {
-                    self.ensure_workspace_id_allowed(p, ws_id).await?;
-                }
+                self.ensure_optional_workspace_id_allowed(p, req.workspace_id.as_ref())
+                    .await?;
                 let input = vibex_core::MergeChangeRequestInput {
                     repo: req.repo,
                     pr_number: req.pr_number,
@@ -2644,9 +2646,8 @@ impl OperatorService {
                         "prNumber >= 1 and idempotencyKey are required",
                     ));
                 }
-                if let Some(ref ws_id) = req.workspace_id {
-                    self.ensure_workspace_id_allowed(p, ws_id).await?;
-                }
+                self.ensure_optional_workspace_id_allowed(p, req.workspace_id.as_ref())
+                    .await?;
                 let input = vibex_core::CloseChangeRequestInput {
                     repo: req.repo,
                     pr_number: req.pr_number,

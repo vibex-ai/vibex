@@ -178,7 +178,8 @@ impl TokioCliRunner {
             .env("NO_COLOR", "1")
             .env("CLICOLOR", "0")
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env("PAGER", "cat");
+            .env("PAGER", "cat")
+            .env("GH_PAGER", "cat");
 
         if let Some(cwd) = &request.cwd {
             cmd.current_dir(cwd);

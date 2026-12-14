@@ -282,6 +282,32 @@ impl ForgeRepository {
         Ok(updated > 0)
     }
 
+    pub fn find_account_login_for_repo(
+        conn: &Connection,
+        host: &str,
+        owner: &str,
+        repo_name: &str,
+    ) -> VibexResult<Option<String>> {
+        conn.query_row(
+            "SELECT account_login
+             FROM forge_workspace_bindings
+             WHERE lower(host) = lower(?1)
+               AND lower(owner) = lower(?2)
+               AND lower(repo_name) = lower(?3)
+               AND account_login IS NOT NULL
+             ORDER BY updated_at_ms DESC
+             LIMIT 1",
+            params![host, owner, repo_name],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map(|opt| opt.flatten())
+        .map_err(storage_err(
+            "forge_binding_account_lookup_failed",
+            "failed to look up bound forge account for repository",
+        ))
+    }
+
     // -----------------------------------------------------------------------
     // Snapshot Cache (Stale-While-Revalidate)
     // -----------------------------------------------------------------------

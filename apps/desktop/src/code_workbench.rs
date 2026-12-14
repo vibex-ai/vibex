@@ -5987,7 +5987,7 @@ impl CodeWorkbench {
                 let Some(status) = self.branch_forge_status.as_ref() else {
                     return;
                 };
-                let Some(pr) = status.active_pr.as_ref() else {
+                let Some(pr) = status.active_pr.clone() else {
                     cx.emit(CodeWorkbenchEvent::OpenForgeHub {
                         workspace_id,
                         pr_number: Some(pr_number),
@@ -5995,31 +5995,108 @@ impl CodeWorkbench {
                     });
                     return;
                 };
-                let prompt = vibex_ui::build_fix_ci_prompt(
-                    pr,
-                    &vibex_core::RedactedLogTail {
-                        repo: pr.repo.clone(),
-                        run_id: 0,
+                let Some(backend) = self.backend.clone() else {
+                    return;
+                };
+                let repo = pr.repo.clone();
+                let ws_for_fetch = workspace_id.clone();
+                let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                    let detail = backend
+                        .forge()
+                        .get_change_request_detail(
+                            ws_for_fetch.clone(),
+                            Some(repo.clone()),
+                            pr_number,
+                        )
+                        .await
+                        .ok();
+                    let failed_run_id = detail.as_ref().and_then(|d| {
+                        d.checks
+                            .iter()
+                            .find(|c| c.status == vibex_core::CheckRollupState::Failing)
+                            .and_then(|c| c.run_id)
+                    });
+                    if let Some(run_id) = failed_run_id
+                        && let Ok(tail) = backend
+                            .forge()
+                            .get_failed_log_tail(ws_for_fetch, Some(repo.clone()), run_id, 65_536)
+                            .await
+                    {
+                        return tail;
+                    }
+                    vibex_core::RedactedLogTail {
+                        repo,
+                        run_id: failed_run_id.unwrap_or(0),
                         failure_categories: Vec::new(),
                         content: "Inspect failing checks via Repo Hub or local test suite."
                             .to_string(),
                         truncated: false,
                         redacted_secrets_count: 0,
-                    },
-                );
-                cx.emit(CodeWorkbenchEvent::OpenNewSessionWithPrompt {
-                    workspace_id,
-                    prompt,
+                    }
                 });
+                cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+                    if let Ok(log_tail) = runner.await {
+                        let prompt = vibex_ui::build_fix_ci_prompt(&pr, &log_tail);
+                        let _ = entity.update(cx, |_, cx| {
+                            cx.emit(CodeWorkbenchEvent::OpenNewSessionWithPrompt {
+                                workspace_id,
+                                prompt,
+                            });
+                        });
+                    }
+                })
+                .detach();
             }
-            vibex_ui::BranchForgeCardAction::CleanupWorktree { pr_number, .. } => {
-                self.load_worktree_lifecycle(cx);
-                self.load_branch_forge_status(true, cx);
-                cx.emit(CodeWorkbenchEvent::OpenForgeHub {
-                    workspace_id,
-                    pr_number: Some(pr_number),
-                    open_create_pr: false,
+            action @ (vibex_ui::BranchForgeCardAction::CleanupWorktree { .. }
+            | vibex_ui::BranchForgeCardAction::KeepWorktree { .. }) => {
+                let (decision, pr_number, worktree_path) = match action {
+                    vibex_ui::BranchForgeCardAction::CleanupWorktree {
+                        pr_number,
+                        worktree_path,
+                    } => (
+                        vibex_core::MergeCleanupStatus::Cleaned,
+                        pr_number,
+                        worktree_path,
+                    ),
+                    vibex_ui::BranchForgeCardAction::KeepWorktree {
+                        pr_number,
+                        worktree_path,
+                    } => (
+                        vibex_core::MergeCleanupStatus::Kept,
+                        pr_number,
+                        worktree_path,
+                    ),
+                    _ => unreachable!(),
+                };
+                let Some(repo_key) = self
+                    .branch_forge_status
+                    .as_ref()
+                    .and_then(|s| s.repo.as_ref())
+                    .map(vibex_core::ForgeRepoRef::repo_key)
+                else {
+                    return;
+                };
+                let Some(backend) = self.backend.clone() else {
+                    return;
+                };
+                let input = vibex_core::MergeCleanupDecisionInput {
+                    repo_key,
+                    pr_number,
+                    worktree_path,
+                    decision,
+                    client_id: Some("desktop".to_string()),
+                };
+                let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                    backend.forge().decide_cleanup_offer(input).await
                 });
+                cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+                    let _ = runner.await;
+                    let _ = entity.update(cx, |this, cx| {
+                        this.load_worktree_lifecycle(cx);
+                        this.load_branch_forge_status(true, cx);
+                    });
+                })
+                .detach();
             }
         }
     }

@@ -3411,17 +3411,106 @@ impl BotService {
             handle.spawn(async move {
                 match kind.as_str() {
                     "forge_approve_issue_comment" => {
-                        if let Ok(input) =
-                            serde_json::from_value::<vibex_core::PostCommentInput>(payload)
-                        {
+                        let input =
+                            serde_json::from_value::<vibex_core::PostCommentInput>(payload.clone())
+                                .ok()
+                                .or_else(|| {
+                                    let repo = payload
+                                        .get("repo")
+                                        .and_then(serde_json::Value::as_str)
+                                        .and_then(parse_bot_watch_repo_ref)?;
+                                    let entity_number = payload
+                                        .get("issueNumber")
+                                        .and_then(serde_json::Value::as_u64)?;
+                                    let body = payload
+                                        .get("body")
+                                        .or_else(|| payload.get("preview"))
+                                        .and_then(serde_json::Value::as_str)?
+                                        .to_string();
+                                    Some(vibex_core::PostCommentInput {
+                                        repo,
+                                        entity_kind: vibex_core::ForgeEntityKind::Issue,
+                                        entity_number,
+                                        body,
+                                    })
+                                });
+                        if let Some(input) = input {
                             let _ = forge.post_comment(&idempotency_key, input).await;
                         }
                     }
                     "forge_approve_pr_merge" => {
-                        if let Ok(input) =
-                            serde_json::from_value::<vibex_core::MergeChangeRequestInput>(payload)
-                        {
+                        let input = serde_json::from_value::<vibex_core::MergeChangeRequestInput>(
+                            payload.clone(),
+                        )
+                        .ok()
+                        .or_else(|| {
+                            let repo = payload
+                                .get("repo")
+                                .and_then(serde_json::Value::as_str)
+                                .and_then(parse_bot_watch_repo_ref)?;
+                            let pr_number = payload
+                                .get("prNumber")
+                                .and_then(serde_json::Value::as_u64)?;
+                            let expected_head_sha = payload
+                                .get("expectedHeadSha")
+                                .and_then(serde_json::Value::as_str)?
+                                .to_string();
+                            let method = payload
+                                .get("method")
+                                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                .unwrap_or(vibex_core::MergeMethod::Squash);
+                            let delete_branch = payload
+                                .get("deleteBranch")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false);
+                            Some(vibex_core::MergeChangeRequestInput {
+                                repo,
+                                pr_number,
+                                method,
+                                expected_head_sha,
+                                delete_branch,
+                                commit_title: None,
+                                commit_message: None,
+                            })
+                        });
+                        if let Some(input) = input {
                             let _ = forge.merge_change_request(&idempotency_key, input).await;
+                        }
+                    }
+                    "forge_cleanup_worktree" => {
+                        let decision_input = serde_json::from_value::<
+                            vibex_core::MergeCleanupDecisionInput,
+                        >(payload.clone())
+                        .ok()
+                        .or_else(|| {
+                            let repo_key = payload
+                                .get("repoKey")
+                                .and_then(serde_json::Value::as_str)
+                                .map(String::from)
+                                .or_else(|| {
+                                    payload
+                                        .get("repo")
+                                        .and_then(serde_json::Value::as_str)
+                                        .and_then(parse_bot_watch_repo_ref)
+                                        .map(|r| r.repo_key())
+                                })?;
+                            let pr_number = payload
+                                .get("prNumber")
+                                .and_then(serde_json::Value::as_u64)?;
+                            let worktree_path = payload
+                                .get("worktreePath")
+                                .and_then(serde_json::Value::as_str)?
+                                .to_string();
+                            Some(vibex_core::MergeCleanupDecisionInput {
+                                repo_key,
+                                pr_number,
+                                worktree_path,
+                                decision: vibex_core::MergeCleanupStatus::Cleaned,
+                                client_id: Some("bot-offer".to_string()),
+                            })
+                        });
+                        if let Some(input) = decision_input {
+                            let _ = forge.decide_cleanup_offer(input);
                         }
                     }
                     _ => {}
@@ -4623,6 +4712,28 @@ impl BotService {
                     if let Some(updated) = BotWaitRepository::get(&conn, &wait.id)? {
                         self.emit(BotEvent::WaitUpdated { wait: updated });
                     }
+                    if let Some(item_id) = &wait.item_id
+                        && let Some(new_pr_state) = match &signal {
+                            BotPrWatchSignal::Merged => Some("merged"),
+                            BotPrWatchSignal::Closed => Some("closed"),
+                            _ => None,
+                        }
+                        && let Ok(Some(mut item)) = BotItemRepository::get(&conn, item_id)
+                    {
+                        let mut touched = false;
+                        for pr_ref in &mut item.linked_pr_refs {
+                            if pr_ref.number == trigger.pr_number
+                                && pr_ref.repo.eq_ignore_ascii_case(&trigger.repo)
+                            {
+                                pr_ref.state = Some(new_pr_state.to_string());
+                                touched = true;
+                            }
+                        }
+                        if touched {
+                            item.updated_at_ms = unix_timestamp_ms();
+                            let _ = BotItemRepository::update(&conn, &item);
+                        }
+                    }
                 }
                 if let Some(item_id) = &wait.item_id {
                     let _ = self.update_item_status(
@@ -5514,42 +5625,73 @@ impl BotService {
                     serde_json::from_value::<BotPrWatchTrigger>(wait.trigger.clone())
                 && let Some(repo) = parse_bot_watch_repo_ref(&trigger.repo)
             {
+                let active_bot_login = forge.bound_account_login_for_repo(&repo);
                 let detail_res = forge
                     .get_change_request_detail(None, Some(repo.clone()), trigger.pr_number)
                     .await;
-                if let Ok(detail) = detail_res {
-                    let failed_tail = if detail.summary.check_rollup
-                        == vibex_core::CheckRollupState::Failing
-                    {
-                        if let Some(failed_run) = detail
-                            .checks
-                            .iter()
-                            .find(|c| c.status == vibex_core::CheckRollupState::Failing)
-                            .and_then(|c| c.run_id)
+                match detail_res {
+                    Ok(detail) => {
+                        let failed_tail = if detail.summary.check_rollup
+                            == vibex_core::CheckRollupState::Failing
                         {
-                            forge
-                                .get_failed_log_tail(None, Some(repo.clone()), failed_run, 16_384)
-                                .await
-                                .ok()
-                                .map(|t| t.content)
+                            if let Some(failed_run) = detail
+                                .checks
+                                .iter()
+                                .find(|c| c.status == vibex_core::CheckRollupState::Failing)
+                                .and_then(|c| c.run_id)
+                            {
+                                forge
+                                    .get_failed_log_tail(
+                                        None,
+                                        Some(repo.clone()),
+                                        failed_run,
+                                        16_384,
+                                    )
+                                    .await
+                                    .ok()
+                                    .map(|t| t.content)
+                            } else {
+                                None
+                            }
                         } else {
                             None
+                        };
+                        if let Some(signal) = crate::ForgeHandle::evaluate_pr_watch_detail(
+                            &detail,
+                            active_bot_login.as_deref(),
+                            wait.updated_at_ms,
+                            failed_tail,
+                        ) {
+                            let _ = self.process_pr_watch_signal(&wait.id, signal).await;
+                            processed += 1;
+                            continue;
+                        } else if wait.attempt < wait.max_attempts {
+                            // Still open/pending — adaptive backoff instead of firing prematurely.
+                            let backoff_ms = 60_000_i64.saturating_mul((wait.attempt as i64) + 1);
+                            let next_due =
+                                unix_timestamp_ms().saturating_add(backoff_ms.min(300_000));
+                            if let Ok(conn) = self.open() {
+                                let _ = conn.execute(
+                                    "UPDATE bot_waits SET due_at_ms = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                                    rusqlite::params![next_due, unix_timestamp_ms(), wait.id.as_str()],
+                                );
+                            }
+                            processed += 1;
+                            continue;
+                        } else {
+                            let _ = self
+                                .process_pr_watch_signal(&wait.id, BotPrWatchSignal::TimedOut)
+                                .await;
+                            processed += 1;
+                            continue;
                         }
-                    } else {
-                        None
-                    };
-                    if let Some(signal) = crate::ForgeHandle::evaluate_pr_watch_detail(
-                        &detail,
-                        None,
-                        wait.updated_at_ms,
-                        failed_tail,
-                    ) {
-                        let _ = self.process_pr_watch_signal(&wait.id, signal).await;
-                        processed += 1;
-                        continue;
-                    } else if wait.attempt < wait.max_attempts {
-                        // Still open/pending — defer next poll with exponential backoff instead of firing prematurely.
-                        let next_due = unix_timestamp_ms().saturating_add(60_000);
+                    }
+                    Err(err) => {
+                        // Pause/defer watch on rate-limit or transient CLI/network failure rather than expiring.
+                        let is_rate_limited = err.code.contains("rate_limit")
+                            || err.message.to_ascii_lowercase().contains("rate limit");
+                        let backoff_ms = if is_rate_limited { 120_000 } else { 60_000 };
+                        let next_due = unix_timestamp_ms().saturating_add(backoff_ms);
                         if let Ok(conn) = self.open() {
                             let _ = conn.execute(
                                 "UPDATE bot_waits SET due_at_ms = ?1, updated_at_ms = ?2 WHERE id = ?3",

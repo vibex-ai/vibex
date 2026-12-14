@@ -10986,10 +10986,15 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             let select = host.on_select.clone();
             let creating = host.new_session_open;
             let stop_creating = host.on_close_new_session.clone();
+            let forge_open = host.forge.open;
+            let close_forge = host.forge.on_close.clone();
             Rc::new(move |row| {
-                // Opening a session puts away the one that was being written.
+                // Opening a session puts away the one that was being written or Repo Hub.
                 if creating.get_untracked() {
                     stop_creating();
+                }
+                if forge_open.get_untracked() {
+                    close_forge();
                 }
                 select(&row.id)
             })

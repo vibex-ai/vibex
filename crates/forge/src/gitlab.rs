@@ -765,6 +765,8 @@ impl ReleaseProvider for GlabForgeProvider {
             "list".to_string(),
             "--repo".to_string(),
             repo.full_name(),
+            "--output".to_string(),
+            "json".to_string(),
             "--per-page".to_string(),
             limit.clamp(1, 50).to_string(),
         ];
