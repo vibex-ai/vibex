@@ -109,6 +109,30 @@ pub trait ImAgentPort: Send + Sync + 'static {
     ) -> VibexResult<Option<vibex_core::BotRecord>> {
         Ok(None)
     }
+
+    /// Executes a human-approved Forge PR merge through the authoritative Forge ledger.
+    async fn execute_forge_merge(
+        &self,
+        _idempotency_key: &str,
+        _input: vibex_core::MergeChangeRequestInput,
+    ) -> VibexResult<vibex_core::ForgeActionReceipt> {
+        Err(vibex_core::VibexError::capability(
+            "im_forge_unavailable",
+            "this channel host cannot execute Repo Hub merge actions",
+        ))
+    }
+
+    /// Executes a human-approved Forge issue or PR comment through the authoritative Forge ledger.
+    async fn execute_forge_comment(
+        &self,
+        _idempotency_key: &str,
+        _input: vibex_core::PostCommentInput,
+    ) -> VibexResult<vibex_core::ForgeActionReceipt> {
+        Err(vibex_core::VibexError::capability(
+            "im_forge_unavailable",
+            "this channel host cannot execute Repo Hub comment actions",
+        ))
+    }
 }
 
 /// The Agent port for administrative commands that never run a turn.

@@ -797,15 +797,24 @@ pub mod tool_names {
     pub const GIT_REBASE: &str = "vibex_git_rebase";
     pub const GIT_STASH: &str = "vibex_git_stash";
 
-    // Forge / Repo Hub (read-first, write-gated; approve/merge are intentionally excluded)
+    // Forge / Repo Hub (full §7.4 read-first / write-gated / high-impact toolset)
+    pub const FORGE_GET_STATUS: &str = "vibex_forge_get_status";
     pub const FORGE_LIST_PRS: &str = "vibex_forge_list_prs";
     pub const FORGE_GET_PR: &str = "vibex_forge_get_pr";
+    pub const FORGE_GET_PR_DIFF: &str = "vibex_forge_get_pr_diff";
     pub const FORGE_LIST_ISSUES: &str = "vibex_forge_list_issues";
     pub const FORGE_GET_ISSUE: &str = "vibex_forge_get_issue";
     pub const FORGE_LIST_CI_RUNS: &str = "vibex_forge_list_ci_runs";
     pub const FORGE_GET_FAILED_LOG: &str = "vibex_forge_get_failed_log";
+    pub const FORGE_STAGE_REVIEW_DRAFT: &str = "vibex_forge_stage_review_draft";
+    pub const FORGE_LINK_SESSION: &str = "vibex_forge_link_session";
     pub const FORGE_POST_COMMENT: &str = "vibex_forge_post_comment";
     pub const FORGE_CREATE_PR: &str = "vibex_forge_create_pr";
+    pub const FORGE_SUBMIT_REVIEW: &str = "vibex_forge_submit_review";
+    pub const FORGE_CREATE_ISSUE: &str = "vibex_forge_create_issue";
+    pub const FORGE_RERUN_CI: &str = "vibex_forge_rerun_ci";
+    pub const FORGE_MERGE_PR: &str = "vibex_forge_merge_pr";
+    pub const FORGE_CLOSE_PR: &str = "vibex_forge_close_pr";
 
     // Automation graphs
     pub const LIST_AUTOMATIONS: &str = "vibex_list_automations";
@@ -5432,8 +5441,79 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
             }),
         },
         OperatorToolDescriptor {
+            name: FORGE_GET_STATUS,
+            description: "Inspect Forge readiness, bound repository, and current branch PR/CI status for an allowed workspace.",
+            required_scope: OperatorScope::WorkbenchRead,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["workspaceId"],
+                "properties": {
+                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                    "branch": { "type": ["string", "null"], "description": "Optional branch override." }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: FORGE_GET_PR_DIFF,
+            description: "Fetch changed files and bounded unified diff patches for a pull request / merge request.",
+            required_scope: OperatorScope::WorkbenchRead,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["number"],
+                "properties": {
+                    "workspaceId": { "type": ["string", "null"] },
+                    "repo": { "type": ["object", "null"] },
+                    "number": { "type": "integer", "minimum": 1 },
+                    "headSha": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: FORGE_STAGE_REVIEW_DRAFT,
+            description: "Stage a local uncommitted PR review comment draft in SQLite without publishing externally.",
+            required_scope: OperatorScope::WorkbenchRead,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["repoKey", "prNumber", "headSha", "filePath", "body"],
+                "properties": {
+                    "workspaceId": { "type": ["string", "null"] },
+                    "repoKey": { "type": "string", "minLength": 1 },
+                    "prNumber": { "type": "integer", "minimum": 1 },
+                    "headSha": { "type": "string", "minLength": 1 },
+                    "filePath": { "type": "string", "minLength": 1 },
+                    "lineNumber": { "type": ["integer", "null"], "minimum": 1 },
+                    "side": { "type": ["string", "null"], "enum": ["LEFT", "RIGHT", null] },
+                    "body": { "type": "string", "minLength": 1 }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: FORGE_LINK_SESSION,
+            description: "Bind a coding session to a Forge PR or Issue locally in forge_session_links.",
+            required_scope: OperatorScope::WorkbenchRead,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["sessionId", "repoKey", "entityKind", "entityNumber"],
+                "properties": {
+                    "sessionId": { "type": "string", "minLength": 1 },
+                    "repoKey": { "type": "string", "minLength": 1 },
+                    "entityKind": { "type": "string", "enum": ["pr", "issue"] },
+                    "entityNumber": { "type": "integer", "minimum": 1 },
+                    "strength": { "type": ["string", "null"], "enum": ["strong", "suggested", null] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
             name: FORGE_POST_COMMENT,
-            description: "Post a comment to a pull request or issue (requires `git.write`; approval/merge actions are intentionally excluded from Operator MCP).",
+            description: "Post a comment to a pull request or issue (requires `git.write`; recorded in `forge_action_ledger`).",
             required_scope: OperatorScope::GitWrite,
             mutating: true,
             exempt_from_rate_limit: false,
@@ -5452,7 +5532,7 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
         },
         OperatorToolDescriptor {
             name: FORGE_CREATE_PR,
-            description: "Create a pull request / merge request for an allowed workspace (requires `git.write`; approval/merge actions are intentionally excluded from Operator MCP).",
+            description: "Create a pull request / merge request for an allowed workspace (requires `git.write`; recorded in `forge_action_ledger`).",
             required_scope: OperatorScope::GitWrite,
             mutating: true,
             exempt_from_rate_limit: false,
@@ -5470,6 +5550,105 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                     "labels": { "type": "array", "items": { "type": "string" } },
                     "sessionId": { "type": ["string", "null"] },
                     "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: FORGE_SUBMIT_REVIEW,
+            description: "Submit a pull request review (`comment` or `request_changes`; automated `approve` is forbidden by §5.3 safety invariant unless explicitly confirmed by a human).",
+            required_scope: OperatorScope::GitWrite,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["repo", "prNumber", "event"],
+                "properties": {
+                    "workspaceId": { "type": ["string", "null"] },
+                    "repo": { "type": "object" },
+                    "prNumber": { "type": "integer", "minimum": 1 },
+                    "event": { "type": "string", "enum": ["comment", "request_changes"] },
+                    "body": { "type": "string" },
+                    "includeLocalDrafts": { "type": "boolean" },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: FORGE_CREATE_ISSUE,
+            description: "Create a Forge issue in an allowed workspace repository (requires `git.write`; recorded in `forge_action_ledger`).",
+            required_scope: OperatorScope::GitWrite,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["repo", "title"],
+                "properties": {
+                    "workspaceId": { "type": ["string", "null"] },
+                    "repo": { "type": "object" },
+                    "title": { "type": "string", "minLength": 1 },
+                    "body": { "type": "string" },
+                    "labels": { "type": "array", "items": { "type": "string" } },
+                    "assignees": { "type": "array", "items": { "type": "string" } },
+                    "sessionId": { "type": ["string", "null"] },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: FORGE_RERUN_CI,
+            description: "Rerun failed jobs for a CI workflow run (requires `git.write`; recorded in `forge_action_ledger`).",
+            required_scope: OperatorScope::GitWrite,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["repo", "runId"],
+                "properties": {
+                    "workspaceId": { "type": ["string", "null"] },
+                    "repo": { "type": "object" },
+                    "runId": { "type": "integer", "minimum": 1 },
+                    "failedOnly": { "type": "boolean" },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: FORGE_MERGE_PR,
+            description: "Merge a pull request with pinned `expectedHeadSha` and explicit human approval confirmation (requires `git.write`, `expectedHeadSha`, `humanApproved: true`, and `idempotencyKey`).",
+            required_scope: OperatorScope::GitWrite,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["repo", "prNumber", "method", "expectedHeadSha", "humanApproved", "idempotencyKey"],
+                "properties": {
+                    "workspaceId": { "type": ["string", "null"] },
+                    "repo": { "type": "object" },
+                    "prNumber": { "type": "integer", "minimum": 1 },
+                    "method": { "type": "string", "enum": ["merge", "squash", "rebase"] },
+                    "expectedHeadSha": { "type": "string", "minLength": 7 },
+                    "deleteBranch": { "type": "boolean" },
+                    "humanApproved": { "type": "boolean", "description": "Must be true, confirming explicit human approval." },
+                    "idempotencyKey": { "type": "string", "minLength": 1 }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: FORGE_CLOSE_PR,
+            description: "Close a pull request / merge request with explicit human approval confirmation (requires `git.write`, `humanApproved: true`, and `idempotencyKey`).",
+            required_scope: OperatorScope::GitWrite,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["repo", "prNumber", "humanApproved", "idempotencyKey"],
+                "properties": {
+                    "workspaceId": { "type": ["string", "null"] },
+                    "repo": { "type": "object" },
+                    "prNumber": { "type": "integer", "minimum": 1 },
+                    "comment": { "type": ["string", "null"] },
+                    "humanApproved": { "type": "boolean", "description": "Must be true, confirming explicit human approval." },
+                    "idempotencyKey": { "type": "string", "minLength": 1 }
                 }
             }),
         },

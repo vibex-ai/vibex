@@ -3749,6 +3749,7 @@ impl DesktopRuntime {
                     runtime_selection.clone(),
                     runtime_catalog.clone(),
                     bots.clone(),
+                    forge.clone(),
                 )),
                 telegram_api_base: None,
                 lark_api_base: None,
@@ -4366,6 +4367,7 @@ impl DesktopRuntime {
         let message_submission = self.agent.message_submission.clone();
         let manager = self.agent.manager.clone();
         let vibex_use = self.vibex_use.clone();
+        let forge = self.forge.clone();
         tasks.push(tokio::spawn(async move {
             if let Err(error) = startup_stage_async(
                 "runtime_selection_reconcile",
@@ -4414,6 +4416,24 @@ impl DesktopRuntime {
                     target: "vibex_desktop",
                     error_code = %error.code,
                     "Vibex-use execution recovery failed"
+                ),
+            }
+            // Reconcile any interrupted Repo Hub write ledger rows (`Unknown`)
+            // against remote Forge state without blocking startup (§5.2).
+            match forge.reconcile_unknown_ledger_entries().await {
+                Ok(summary) if summary.inspected > 0 => tracing::info!(
+                    target: "vibex_forge",
+                    inspected = summary.inspected,
+                    committed = summary.reconciled_committed,
+                    not_executed = summary.reconciled_not_executed,
+                    still_unknown = summary.still_unknown,
+                    "Forge startup action ledger reconciliation completed"
+                ),
+                Ok(_) => {}
+                Err(error) => tracing::warn!(
+                    target: "vibex_forge",
+                    error_code = %error.code,
+                    "Forge startup action ledger reconciliation failed"
                 ),
             }
         }));
@@ -4689,6 +4709,8 @@ impl DesktopRuntime {
         let session_event_tx = self.events.clone();
         let session_gateway = self.remote.gateway.clone();
         let auth_contexts = self.agent.auth_contexts();
+        let cli_intercept_forge = self.forge.clone();
+        let cli_intercept_manager = self.agent.manager.clone();
         tasks.push(tokio::spawn(async move {
             loop {
                 match timeline.recv().await {
@@ -4708,6 +4730,29 @@ impl DesktopRuntime {
                                 "Agent authentication failure invalidation failed"
                             );
                         }
+                        // Intercept Forge CLI commands (`gh pr`, `glab mr`, `tea pr`, `gh issue`)
+                        // from session tool calls and command executions (§7.1.1).
+                        let candidate_cmd: Option<&str> = match &event.item.payload {
+                            TimelinePayload::Command(cmd) => Some(cmd.command.as_str()),
+                            TimelinePayload::ToolCall(tool) => tool
+                                .input_summary
+                                .as_deref()
+                                .or(Some(tool.summary.as_str())),
+                            _ => None,
+                        };
+                        if let Some(cmd_text) = candidate_cmd
+                            && (cmd_text.contains("gh ")
+                                || cmd_text.contains("glab ")
+                                || cmd_text.contains("tea "))
+                            && let Ok(session) =
+                                cli_intercept_manager.get_session(&event.session_id).await
+                        {
+                            let _ = cli_intercept_forge.intercept_cli_command(
+                                &event.session_id,
+                                &session.workspace_id,
+                                cmd_text,
+                            );
+                        }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         let _ = timeline_events.send(DesktopEvent::Lagged {
@@ -4716,6 +4761,42 @@ impl DesktopRuntime {
                             refetch: AuthoritativeRefetch::for_stream(DesktopEventStream::Timeline),
                         });
                     }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }));
+        // Mirror Bot PR watch NeedsYou escalations to bound IM channels (§7.3).
+        let mut bot_events = self.bots.subscribe_events();
+        let bot_im_channels = Arc::clone(&self.im_channels);
+        tasks.push(tokio::spawn(async move {
+            loop {
+                match bot_events.recv().await {
+                    Ok(vibex_core::BotEvent::ItemUpserted { item })
+                        if item.status == vibex_core::BotItemStatus::NeedsYou
+                            && !item.linked_pr_refs.is_empty() =>
+                    {
+                        if let Some(session_id) = item.origin_session_id.as_ref()
+                            && let Some(pr) = item.linked_pr_refs.first()
+                        {
+                            let summary = item
+                                .question
+                                .as_ref()
+                                .and_then(|q| q.detail.as_deref())
+                                .or(item.summary.as_deref())
+                                .unwrap_or(&item.title);
+                            let _ = bot_im_channels
+                                .send_forge_ci_watch_notice(
+                                    session_id,
+                                    &pr.repo,
+                                    pr.number,
+                                    &item.title,
+                                    summary,
+                                )
+                                .await;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }

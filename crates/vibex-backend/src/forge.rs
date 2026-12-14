@@ -169,4 +169,31 @@ pub trait ForgeBackend: BackendBound {
         &self,
         input: DispatchIssueToBotInput,
     ) -> BackendFuture<'_, DispatchedBotItemSummary>;
+
+    fn list_project_boards(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        limit: u32,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeProjectBoard>>;
+
+    fn close_change_request(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::CloseChangeRequestInput,
+    ) -> BackendFuture<'_, ForgeActionReceipt>;
+
+    fn preview_pr(
+        &self,
+        input: vibex_core::PreviewPrInput,
+    ) -> BackendFuture<'_, vibex_core::PreviewPrOutcome>;
+
+    fn teardown_pr_preview(
+        &self,
+        input: vibex_core::TeardownPrPreviewInput,
+    ) -> BackendFuture<'_, ()>;
+
+    fn reconcile_unknown_ledger(
+        &self,
+    ) -> BackendFuture<'_, vibex_core::ForgeLedgerReconcileSummary>;
 }

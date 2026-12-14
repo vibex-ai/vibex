@@ -10,17 +10,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use vibex_core::{
-    BotId, BotIssueRef, BotItem, BotItemStatus, BotPrWatchSignal, BranchForgeLifecycle,
-    BranchForgeStatus, ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestPage,
-    ChangeRequestState, ChangeRequestSummary, CheckRollupState, CiRunListQuery, CiRunPage,
-    CreateChangeRequestInput, CreateIssueInput, DispatchIssueToBotInput, DispatchedBotItemSummary,
-    ForgeActionReceipt, ForgeActionState, ForgeCapabilities, ForgeDiffFile, ForgeEntityKind,
-    ForgeIssueDetail, ForgeKind, ForgeLinkSource, ForgeLinkStrength, ForgeReadiness,
-    ForgeReleaseSummary, ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft,
-    ForgeWorkspaceBinding, IssueListQuery, IssuePage, LinkSessionForgeInput,
-    MergeChangeRequestInput, MergeCleanupDecisionInput, MergeCleanupOffer, PostCommentInput,
-    RedactedLogTail, RerunCiInput, SessionForgeLink, SubmitReviewInput, VibexError, VibexResult,
-    VibexSessionId, WorkspaceId, unix_timestamp_ms,
+    BotId, BotIssueRef, BotItem, BotItemStatus, BotPrWatchSignal, BotTodayForgeHighlights,
+    BotTodayForgeItem, BranchForgeLifecycle, BranchForgeStatus, ChangeRequestDetail,
+    ChangeRequestListQuery, ChangeRequestPage, ChangeRequestState, ChangeRequestSummary,
+    CheckRollupState, CiRunListQuery, CiRunPage, CloseChangeRequestInput, CreateChangeRequestInput,
+    CreateIssueInput, DispatchIssueToBotInput, DispatchedBotItemSummary, ForgeActionReceipt,
+    ForgeActionState, ForgeCapabilities, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail,
+    ForgeKind, ForgeLedgerReconcileSummary, ForgeLinkSource, ForgeLinkStrength, ForgeProjectBoard,
+    ForgeReadiness, ForgeReleaseSummary, ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft,
+    ForgeWorkspaceBinding, GitWorktreeCreateRequest, GitWorktreeDiscardRequest, IssueListQuery,
+    IssuePage, LinkSessionForgeInput, MergeChangeRequestInput, MergeCleanupDecisionInput,
+    MergeCleanupOffer, MergeCleanupStatus, PostCommentInput, PreviewPrInput, PreviewPrOutcome,
+    RedactedLogTail, RequestId, RerunCiInput, SessionForgeLink, SubmitReviewInput,
+    TeardownPrPreviewInput, VibexError, VibexResult, VibexSessionId, WorkspaceId,
+    managed_worktree_name_slug, unix_timestamp_ms,
 };
 use vibex_db::{
     BotItemRepository, BotRepository, ForgeActionClaimOutcome, ForgeRepository,
@@ -29,9 +32,11 @@ use vibex_db::{
 use vibex_forge::{
     CliRequest, CliRunner, ForgeCallContext, ForgeError, ForgeRegistry, RateLimitBreaker,
     RemoteWriteOutcome, TokioCliRunner, build_default_registry, build_op_marker,
-    discover_repo_conventions, parse_git_remote_v, read_default_ssh_config,
+    discover_repo_conventions, extract_op_marker, parse_git_remote_v, read_default_ssh_config,
     select_preferred_remote,
 };
+
+use crate::worktree::{WorktreeCoordinator, WorktreeCreateContext};
 
 const LIST_CACHE_TTL_MS: i64 = 30_000;
 const DETAIL_CACHE_TTL_MS: i64 = 20_000;
@@ -140,11 +145,59 @@ impl ForgeHandle {
         account_login: Option<String>,
     ) -> VibexResult<ForgeWorkspaceBinding> {
         let mut binding = self.resolve_workspace_binding(workspace_id).await?;
+        let previous_login = binding.account_login.clone();
         let normalized = account_login
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let conn = open_database(&self.inner.db_path)?;
-        ForgeRepository::set_workspace_account_login(&conn, workspace_id, normalized.as_deref())?;
+        {
+            let conn = open_database(&self.inner.db_path)?;
+            ForgeRepository::set_workspace_account_login(
+                &conn,
+                workspace_id,
+                normalized.as_deref(),
+            )?;
+        }
+
+        // Validate explicit non-null override against provider readiness; if
+        // authentication fails, roll back to the previous persisted value (including NULL).
+        if let Some(target_login) = normalized.as_deref() {
+            let validation = async {
+                let provider = self
+                    .inner
+                    .registry
+                    .get(binding.repo.kind)
+                    .map_err(ForgeError::into_vibex_error)?;
+                let readiness = provider
+                    .probe_readiness(&binding.repo.host, Some(target_login))
+                    .await
+                    .map_err(ForgeError::into_vibex_error)?;
+                if !readiness.authenticated {
+                    return Err(VibexError::validation(
+                        "forge_account_not_authenticated",
+                        readiness.diagnostic.unwrap_or_else(|| {
+                            format!(
+                                "account '{target_login}' is not authenticated for host '{}'",
+                                binding.repo.host
+                            )
+                        }),
+                    ));
+                }
+                Ok(())
+            }
+            .await;
+
+            if let Err(err) = validation {
+                if let Ok(conn) = open_database(&self.inner.db_path) {
+                    let _ = ForgeRepository::set_workspace_account_login(
+                        &conn,
+                        workspace_id,
+                        previous_login.as_deref(),
+                    );
+                }
+                return Err(err);
+            }
+        }
+
         binding.account_login = normalized;
         binding.updated_at_ms = unix_timestamp_ms();
         Ok(binding)
@@ -730,6 +783,27 @@ impl ForgeHandle {
             .map_err(ForgeError::into_vibex_error)
     }
 
+    pub async fn list_project_boards(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        limit: u32,
+    ) -> VibexResult<Vec<ForgeProjectBoard>> {
+        let (repo, ctx) = self.resolve_repo_and_ctx(workspace_id, repo).await?;
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let Some(boards) = provider.project_boards() else {
+            return Ok(Vec::new());
+        };
+        boards
+            .list_project_boards(&repo, limit, &ctx)
+            .await
+            .map_err(ForgeError::into_vibex_error)
+    }
+
     // -----------------------------------------------------------------------
     // Ledger-Backed Idempotent Write APIs
     // -----------------------------------------------------------------------
@@ -875,6 +949,38 @@ impl ForgeHandle {
             |ctx| {
                 let input_ref = &input;
                 Box::pin(async move { cr.merge_change_request(input_ref, &ctx).await })
+            },
+        )
+        .await
+    }
+
+    pub async fn close_change_request(
+        &self,
+        idempotency_key: &str,
+        input: CloseChangeRequestInput,
+    ) -> VibexResult<ForgeActionReceipt> {
+        let repo = input.repo.clone();
+        let pr_number = input.pr_number;
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let cr = provider
+            .change_requests()
+            .ok_or_else(|| VibexError::capability("forge_unsupported", "PRs not supported"))?;
+
+        self.execute_ledger_write(
+            idempotency_key,
+            "close_pr",
+            &repo,
+            Some(pr_number),
+            None,
+            ForgeEntityKind::Pr,
+            &ForgeCallContext::default(),
+            |ctx| {
+                let input_ref = &input;
+                Box::pin(async move { cr.close_change_request(input_ref, &ctx).await })
             },
         )
         .await
@@ -1106,15 +1212,97 @@ impl ForgeHandle {
         Ok(created)
     }
 
+    /// Intercepts Forge CLI commands executed in a session terminal or tool runner
+    /// (`gh pr create/checkout/edit/view`, `glab mr ...`, `tea pr ...`) and binds a
+    /// strong `CliIntercept` session link (§7.1.1).
+    pub fn intercept_cli_command(
+        &self,
+        session_id: &VibexSessionId,
+        workspace_id: &WorkspaceId,
+        command: &str,
+    ) -> VibexResult<Option<SessionForgeLink>> {
+        let Some((entity_kind, number)) = parse_forge_cli_command_target(command) else {
+            return Ok(None);
+        };
+        let conn = open_database(&self.inner.db_path)?;
+        let Some(binding) = ForgeRepository::get_workspace_binding(&conn, workspace_id)? else {
+            return Ok(None);
+        };
+        let link = ForgeRepository::upsert_session_link(
+            &conn,
+            session_id,
+            &binding.repo.repo_key(),
+            entity_kind,
+            number,
+            ForgeLinkStrength::Strong,
+            ForgeLinkSource::CliIntercept,
+        )?;
+        Ok(Some(link))
+    }
+
     pub fn list_pending_cleanup_offers(&self) -> VibexResult<Vec<MergeCleanupOffer>> {
         let conn = open_database(&self.inner.db_path)?;
         ForgeRepository::list_pending_cleanup_offers(&conn)
     }
 
+    /// Resolves a post-merge worktree cleanup offer. When `decision == Cleaned`,
+    /// executes `WorktreeCoordinator::discard_preflight` + `discard` before marking
+    /// the offer `cleaned` across clients (§7.1.2).
     pub fn decide_cleanup_offer(
         &self,
         input: MergeCleanupDecisionInput,
     ) -> VibexResult<MergeCleanupOffer> {
+        if input.decision == MergeCleanupStatus::Cleaned
+            && std::path::Path::new(&input.worktree_path).exists()
+        {
+            let ws_id = {
+                let conn = open_database(&self.inner.db_path)?;
+                conn.query_row(
+                    "SELECT id FROM workspaces WHERE root_path = ?1 LIMIT 1",
+                    [&input.worktree_path],
+                    |row| row.get::<_, String>(0),
+                )
+                .ok()
+                .and_then(|raw| WorkspaceId::parse(raw).ok())
+            };
+            if let Some(workspace_id) = ws_id {
+                let coordinator = WorktreeCoordinator::new(self.inner.db_path.clone());
+                let preflight_req = GitWorktreeDiscardRequest {
+                    workspace_id: workspace_id.clone(),
+                    worktree_path: input.worktree_path.clone(),
+                    force: false,
+                    delete_branch: false,
+                    expected_head: None,
+                    preflight_revision: None,
+                };
+                let preflight = coordinator.discard_preflight(&preflight_req)?;
+                if !preflight.allowed {
+                    let reasons = preflight
+                        .risks
+                        .iter()
+                        .map(|r| r.summary.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    return Err(VibexError::conflict(
+                        "forge_cleanup_worktree_blocked",
+                        format!(
+                            "worktree '{}' failed destructive cleanup preflight: {}",
+                            input.worktree_path, reasons
+                        ),
+                    ));
+                }
+                let discard_req = GitWorktreeDiscardRequest {
+                    workspace_id,
+                    worktree_path: input.worktree_path.clone(),
+                    force: false,
+                    delete_branch: false,
+                    expected_head: preflight.source_head.clone(),
+                    preflight_revision: Some(preflight.revision),
+                };
+                coordinator.discard(&discard_req)?;
+            }
+        }
+
         let conn = open_database(&self.inner.db_path)?;
         ForgeRepository::decide_cleanup_offer(
             &conn,
@@ -1124,6 +1312,292 @@ impl ForgeHandle {
             input.decision,
             input.client_id.as_deref(),
         )
+    }
+
+    /// Provisions an isolated ephemeral worktree via `WorktreeCoordinator` to preview
+    /// an open PR without disturbing the user's active working tree (§7.1.3).
+    /// Enforces §5.3 fork isolation: cross-repository PRs require `confirmed_external_fork == true`.
+    pub async fn preview_pr(&self, input: PreviewPrInput) -> VibexResult<PreviewPrOutcome> {
+        if input.is_cross_repository && !input.confirmed_external_fork {
+            return Err(VibexError::validation(
+                "forge_fork_confirmation_required",
+                format!(
+                    "external fork PR #{} requires explicit human confirmation before local checkout or preview",
+                    input.pr_number
+                ),
+            ));
+        }
+
+        let workspace_path = {
+            let conn = open_database(&self.inner.db_path)?;
+            WorkspaceRepository::get(&conn, &input.workspace_id)?
+                .map(|(_, ws)| PathBuf::from(ws.root_path))
+                .ok_or_else(|| {
+                    VibexError::storage(
+                        "workspace_not_found",
+                        format!("workspace '{}' not found", input.workspace_id.as_str()),
+                    )
+                })?
+        };
+
+        let remote_name = if input.repo.remote_name.trim().is_empty() {
+            "origin".to_string()
+        } else {
+            input.repo.remote_name.clone()
+        };
+        let local_preview_branch = format!(
+            "pr-preview-{}-{}",
+            input.pr_number,
+            managed_worktree_name_slug(&input.head_ref)
+        );
+        let fetch_refspec = match input.repo.kind {
+            ForgeKind::GitLab => format!("merge-requests/{}/head", input.pr_number),
+            _ => format!("pull/{}/head", input.pr_number),
+        };
+        let _ = self
+            .inner
+            .runner
+            .run(CliRequest {
+                program: "git".to_string(),
+                args: vec![
+                    "fetch".to_string(),
+                    remote_name.clone(),
+                    format!("{fetch_refspec}:refs/heads/{local_preview_branch}"),
+                ],
+                cwd: Some(workspace_path),
+                extra_env: Vec::new(),
+                stdin: None,
+                timeout_ms: 30_000,
+                max_stdout_bytes: 128 * 1024,
+                max_stderr_bytes: 64 * 1024,
+                host_key: None,
+                dedup_key: None,
+            })
+            .await;
+
+        let coordinator = WorktreeCoordinator::new(self.inner.db_path.clone());
+        let create_req = GitWorktreeCreateRequest {
+            workspace_id: input.workspace_id.clone(),
+            branch_name: local_preview_branch.clone(),
+            base_ref: Some(format!("{remote_name}/{}", input.head_ref)),
+            name: Some(format!("pr-{}", input.pr_number)),
+            worktree_path: None,
+            target_workspace_id: None,
+            target_branch: None,
+        };
+        let created = coordinator.create(
+            &create_req,
+            WorktreeCreateContext::new(
+                RequestId::new(),
+                Some(format!(
+                    "forge-preview:{}:{}:{}",
+                    input.workspace_id.as_str(),
+                    input.repo.repo_key(),
+                    input.pr_number
+                )),
+            ),
+        )?;
+
+        Ok(PreviewPrOutcome {
+            workspace_id: created.workspace.id,
+            pr_number: input.pr_number,
+            branch_name: created.worktree.branch.unwrap_or(local_preview_branch),
+            worktree_path: created.worktree.path,
+            preview_url: input.preview_url,
+        })
+    }
+
+    /// Tears down an ephemeral PR preview worktree provisioned by `preview_pr`.
+    pub fn teardown_pr_preview(&self, input: TeardownPrPreviewInput) -> VibexResult<()> {
+        let coordinator = WorktreeCoordinator::new(self.inner.db_path.clone());
+        let preflight_req = GitWorktreeDiscardRequest {
+            workspace_id: input.workspace_id.clone(),
+            worktree_path: input.worktree_path.clone(),
+            force: input.force,
+            delete_branch: true,
+            expected_head: None,
+            preflight_revision: None,
+        };
+        let preflight = coordinator.discard_preflight(&preflight_req)?;
+        if !preflight.allowed && !input.force {
+            let reasons = preflight
+                .risks
+                .iter()
+                .map(|r| r.summary.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(VibexError::conflict(
+                "forge_preview_teardown_blocked",
+                format!(
+                    "preview worktree '{}' has uncommitted changes: {}",
+                    input.worktree_path, reasons
+                ),
+            ));
+        }
+        let discard_req = GitWorktreeDiscardRequest {
+            workspace_id: input.workspace_id,
+            worktree_path: input.worktree_path,
+            force: input.force,
+            delete_branch: true,
+            expected_head: preflight.source_head,
+            preflight_revision: Some(preflight.revision),
+        };
+        let _ = coordinator.discard(&discard_req)?;
+        Ok(())
+    }
+
+    /// Runs the §5.2 Recheck Protocol across all `Unknown` rows in `forge_action_ledger`
+    /// (called on startup recovery or explicitly via RPC).
+    pub async fn reconcile_unknown_ledger_entries(
+        &self,
+    ) -> VibexResult<ForgeLedgerReconcileSummary> {
+        let entries = {
+            let conn = open_database(&self.inner.db_path)?;
+            ForgeRepository::list_unknown_actions(&conn)?
+        };
+        let mut summary = ForgeLedgerReconcileSummary {
+            inspected: entries.len() as u32,
+            ..Default::default()
+        };
+        for entry in entries {
+            let Some(repo) = parse_repo_key_for_reconcile(&entry.repo_key) else {
+                summary.still_unknown += 1;
+                continue;
+            };
+            let entity_kind = if entry.action_kind.contains("issue") {
+                ForgeEntityKind::Issue
+            } else {
+                ForgeEntityKind::Pr
+            };
+            match self
+                .try_reconcile_ledger_entry(
+                    &entry,
+                    &repo,
+                    entity_kind,
+                    &ForgeCallContext::default(),
+                )
+                .await
+            {
+                ReconcileOutcome::Committed(_) => summary.reconciled_committed += 1,
+                ReconcileOutcome::NotExecuted => summary.reconciled_not_executed += 1,
+                ReconcileOutcome::StillUnknown => summary.still_unknown += 1,
+            }
+        }
+        Ok(summary)
+    }
+
+    /// Collects cached Forge highlights for `BotTodayDigest` (`forge.md` §7.2.5)
+    /// without blocking on external CLI/network calls.
+    pub fn collect_today_forge_highlights(
+        &self,
+        owner_login: Option<&str>,
+    ) -> VibexResult<BotTodayForgeHighlights> {
+        let conn = open_database(&self.inner.db_path)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT cache_key, payload_json
+                 FROM forge_snapshot_cache
+                 ORDER BY fetched_at_ms DESC
+                 LIMIT 64",
+            )
+            .map_err(|e| VibexError::storage("forge_today_cache_query_failed", e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| VibexError::storage("forge_today_cache_query_failed", e.to_string()))?;
+
+        let mut highlights = BotTodayForgeHighlights::default();
+        let mut seen_prs: HashSet<(String, u64)> = HashSet::new();
+        let mut seen_issues: HashSet<(String, u64)> = HashSet::new();
+
+        for row in rows.flatten() {
+            let (key, payload) = row;
+            if key.starts_with("prs:") {
+                if let Ok(page) = serde_json::from_str::<ChangeRequestPage>(&payload) {
+                    for pr in page.items {
+                        if !matches!(
+                            pr.state,
+                            ChangeRequestState::Open | ChangeRequestState::Draft
+                        ) {
+                            continue;
+                        }
+                        let repo_name = pr.repo.full_name();
+                        if !seen_prs.insert((repo_name.clone(), pr.number)) {
+                            continue;
+                        }
+                        let item = BotTodayForgeItem {
+                            repo: repo_name,
+                            number: pr.number,
+                            title: pr.title.clone(),
+                            html_url: Some(pr.html_url.clone()),
+                            status: Some(format!("{:?}", pr.check_rollup)),
+                        };
+                        if pr.check_rollup == CheckRollupState::Failing {
+                            highlights.failing_ci_prs.push(item.clone());
+                        }
+                        let is_owner =
+                            owner_login.is_some_and(|l| l.eq_ignore_ascii_case(&pr.author_login));
+                        let approved = pr
+                            .review_decision
+                            .as_deref()
+                            .is_some_and(|r| r.eq_ignore_ascii_case("APPROVED"));
+                        if approved
+                            && pr.check_rollup == CheckRollupState::Passing
+                            && pr.state == ChangeRequestState::Open
+                        {
+                            highlights.prs_ready_to_merge.push(item.clone());
+                        }
+                        if !is_owner
+                            && pr.state == ChangeRequestState::Open
+                            && pr
+                                .review_decision
+                                .as_deref()
+                                .is_none_or(|r| r.eq_ignore_ascii_case("REVIEW_REQUIRED"))
+                        {
+                            highlights.prs_awaiting_review.push(item);
+                        }
+                    }
+                }
+            } else if key.starts_with("issues:")
+                && let Ok(page) = serde_json::from_str::<IssuePage>(&payload)
+            {
+                for issue in page.items {
+                    if !issue.state.eq_ignore_ascii_case("open") {
+                        continue;
+                    }
+                    let repo_name = issue.repo.full_name();
+                    if !seen_issues.insert((repo_name.clone(), issue.number)) {
+                        continue;
+                    }
+                    let assigned = match owner_login {
+                        Some(login) => {
+                            issue.assignees.is_empty()
+                                || issue
+                                    .assignees
+                                    .iter()
+                                    .any(|a| a.eq_ignore_ascii_case(login))
+                        }
+                        None => true,
+                    };
+                    if assigned {
+                        highlights.assigned_open_issues.push(BotTodayForgeItem {
+                            repo: repo_name,
+                            number: issue.number,
+                            title: issue.title,
+                            html_url: Some(issue.html_url),
+                            status: Some(issue.state),
+                        });
+                    }
+                }
+            }
+        }
+
+        highlights.assigned_open_issues.truncate(10);
+        highlights.prs_awaiting_review.truncate(10);
+        highlights.prs_ready_to_merge.truncate(10);
+        highlights.failing_ci_prs.truncate(10);
+        Ok(highlights)
     }
 
     // -----------------------------------------------------------------------
@@ -1233,18 +1707,29 @@ impl ForgeHandle {
     /// or Issues can only auto-close when every linked PR is `merged` and every
     /// linked Issue is `closed`.
     pub fn close_guard_allows_done(item: &BotItem) -> bool {
-        let all_prs_merged = item.linked_pr_refs.iter().all(|pr| {
-            pr.state
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case("merged"))
-        });
-        let all_issues_closed = item.linked_issue_refs.iter().all(|issue| {
-            issue
-                .state
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case("closed"))
-        });
-        all_prs_merged && all_issues_closed
+        Self::close_guard_blocking_reasons(item).is_empty()
+    }
+
+    /// Returns human-readable descriptions of any open linked PRs or Issues
+    /// blocking silent closure of a `BotItem` (§7.2.4).
+    pub fn close_guard_blocking_reasons(item: &BotItem) -> Vec<String> {
+        let mut reasons = Vec::new();
+        for pr in &item.linked_pr_refs {
+            let state = pr.state.as_deref().unwrap_or("open");
+            if !state.eq_ignore_ascii_case("merged") {
+                reasons.push(format!("PR {}#{} is still {}", pr.repo, pr.number, state));
+            }
+        }
+        for issue in &item.linked_issue_refs {
+            let state = issue.state.as_deref().unwrap_or("open");
+            if !state.eq_ignore_ascii_case("closed") {
+                reasons.push(format!(
+                    "Issue {}#{} is still {}",
+                    issue.repo, issue.number, state
+                ));
+            }
+        }
+        reasons
     }
 
     /// Converts a live `ChangeRequestSummary` snapshot into a `BotPrWatchSignal`
@@ -1290,9 +1775,180 @@ impl ForgeHandle {
         }
     }
 
+    /// Rich detail-level PR watch evaluator (§7.2.3 & §5.3):
+    /// detects newly arrived timeline/review comments newer than `since_ms` while
+    /// strictly filtering out comments carrying a `vibex-op` marker (self-comment loop
+    /// prevention) and preserving the true `author_login` so `watch_pr` enforces the
+    /// Owner-vs-External reviewer boundary.
+    pub fn evaluate_pr_watch_detail(
+        detail: &ChangeRequestDetail,
+        active_bot_login: Option<&str>,
+        since_ms: i64,
+        ci_failures_tail: Option<String>,
+    ) -> Option<BotPrWatchSignal> {
+        // Terminal or hard-failure states take priority.
+        if matches!(
+            detail.summary.state,
+            ChangeRequestState::Merged | ChangeRequestState::Closed
+        ) {
+            return Self::build_pr_watch_signal(&detail.summary, ci_failures_tail);
+        }
+
+        // Check for newly arrived review thread comments or timeline comments after `since_ms`.
+        let mut newest_comment: Option<(i64, String, String)> = None;
+        for c in &detail.timeline_comments {
+            if c.created_at_ms <= since_ms {
+                continue;
+            }
+            if extract_op_marker(&c.body).is_some() {
+                continue;
+            }
+            if active_bot_login.is_some_and(|bot| bot.eq_ignore_ascii_case(&c.author_login)) {
+                continue;
+            }
+            if newest_comment
+                .as_ref()
+                .is_none_or(|(ts, _, _)| c.created_at_ms > *ts)
+            {
+                newest_comment = Some((c.created_at_ms, c.author_login.clone(), c.body.clone()));
+            }
+        }
+        for thread in &detail.review_threads {
+            if thread.is_resolved {
+                continue;
+            }
+            for c in &thread.comments {
+                if c.created_at_ms <= since_ms {
+                    continue;
+                }
+                if extract_op_marker(&c.body).is_some() {
+                    continue;
+                }
+                if active_bot_login.is_some_and(|bot| bot.eq_ignore_ascii_case(&c.author_login)) {
+                    continue;
+                }
+                let loc = match thread.line {
+                    Some(l) => format!("{}:{l}", thread.path),
+                    None => thread.path.clone(),
+                };
+                if newest_comment
+                    .as_ref()
+                    .is_none_or(|(ts, _, _)| c.created_at_ms > *ts)
+                {
+                    newest_comment = Some((
+                        c.created_at_ms,
+                        c.author_login.clone(),
+                        format!("[{loc}] {}", c.body),
+                    ));
+                }
+            }
+        }
+
+        if let Some((_, author_login, body)) = newest_comment {
+            return Some(BotPrWatchSignal::ReviewComment { author_login, body });
+        }
+
+        Self::build_pr_watch_signal(&detail.summary, ci_failures_tail)
+    }
+
     // -----------------------------------------------------------------------
     // Internal Helpers
     // -----------------------------------------------------------------------
+
+    async fn try_reconcile_ledger_entry(
+        &self,
+        entry: &vibex_core::ForgeActionLedgerEntry,
+        repo: &ForgeRepoRef,
+        entity_kind: ForgeEntityKind,
+        ctx: &ForgeCallContext,
+    ) -> ReconcileOutcome {
+        let Ok(provider) = self.inner.registry.get(repo.kind) else {
+            return ReconcileOutcome::StillUnknown;
+        };
+        let Some(cr) = provider.change_requests() else {
+            return ReconcileOutcome::StillUnknown;
+        };
+
+        // 1. Marker-based reconciliation for comment / review / create operations.
+        if let Ok(Some(reconciled)) = cr
+            .reconcile_marker(
+                repo,
+                entity_kind,
+                entry.entity_number,
+                &entry.op_marker,
+                ctx,
+            )
+            .await
+        {
+            let ref_json = serde_json::json!({ "htmlUrl": reconciled.html_url }).to_string();
+            if let Ok(conn) = open_database(&self.inner.db_path) {
+                let _ = ForgeRepository::mark_action_committed(
+                    &conn,
+                    &entry.idempotency_key,
+                    reconciled.entity_number,
+                    Some(&ref_json),
+                );
+            }
+            return ReconcileOutcome::Committed(ForgeActionReceipt {
+                idempotency_key: entry.idempotency_key.clone(),
+                state: ForgeActionState::Committed,
+                replayed: true,
+                entity_number: reconciled.entity_number,
+                html_url: reconciled.html_url,
+                message: reconciled.message,
+            });
+        }
+
+        // 2. State-based reconciliation for merge_pr / close_pr operations.
+        if matches!(entry.action_kind.as_str(), "merge_pr" | "close_pr")
+            && let Some(pr_num) = entry.entity_number
+            && let Ok(detail) = cr.get_change_request_detail(repo, pr_num, ctx).await
+        {
+            let expected_committed = match entry.action_kind.as_str() {
+                "merge_pr" => detail.summary.state == ChangeRequestState::Merged,
+                "close_pr" => detail.summary.state == ChangeRequestState::Closed,
+                _ => false,
+            };
+            if expected_committed {
+                let ref_json =
+                    serde_json::json!({ "htmlUrl": detail.summary.html_url }).to_string();
+                if let Ok(conn) = open_database(&self.inner.db_path) {
+                    let _ = ForgeRepository::mark_action_committed(
+                        &conn,
+                        &entry.idempotency_key,
+                        Some(pr_num),
+                        Some(&ref_json),
+                    );
+                }
+                return ReconcileOutcome::Committed(ForgeActionReceipt {
+                    idempotency_key: entry.idempotency_key.clone(),
+                    state: ForgeActionState::Committed,
+                    replayed: true,
+                    entity_number: Some(pr_num),
+                    html_url: Some(detail.summary.html_url),
+                    message: Some(format!(
+                        "Reconciled {} state from remote repository",
+                        entry.action_kind
+                    )),
+                });
+            }
+            if matches!(
+                detail.summary.state,
+                ChangeRequestState::Open | ChangeRequestState::Draft
+            ) {
+                if let Ok(conn) = open_database(&self.inner.db_path) {
+                    let _ = ForgeRepository::mark_action_not_executed(
+                        &conn,
+                        &entry.idempotency_key,
+                        "reconciled as not executed: remote PR is still open",
+                    );
+                }
+                return ReconcileOutcome::NotExecuted;
+            }
+        }
+
+        ReconcileOutcome::StillUnknown
+    }
 
     #[allow(clippy::too_many_arguments)]
     async fn execute_ledger_write<'a, F>(
@@ -1354,40 +2010,24 @@ impl ForgeHandle {
                 ));
             }
             ForgeActionClaimOutcome::NeedsReconcile(entry) => {
-                if let Ok(provider) = self.inner.registry.get(repo.kind)
-                    && let Some(cr) = provider.change_requests()
-                    && let Ok(Some(reconciled)) = cr
-                        .reconcile_marker(
-                            repo,
-                            entity_kind,
-                            entry.entity_number,
-                            &entry.op_marker,
-                            ctx_base,
-                        )
-                        .await
+                match self
+                    .try_reconcile_ledger_entry(&entry, repo, entity_kind, ctx_base)
+                    .await
                 {
-                    let ref_json =
-                        serde_json::json!({ "htmlUrl": reconciled.html_url }).to_string();
-                    let conn = open_database(&self.inner.db_path)?;
-                    ForgeRepository::mark_action_committed(
-                        &conn,
-                        idempotency_key,
-                        reconciled.entity_number,
-                        Some(&ref_json),
-                    )?;
-                    return Ok(ForgeActionReceipt {
-                        idempotency_key: idempotency_key.to_string(),
-                        state: ForgeActionState::Committed,
-                        replayed: true,
-                        entity_number: reconciled.entity_number,
-                        html_url: reconciled.html_url,
-                        message: reconciled.message,
-                    });
+                    ReconcileOutcome::Committed(receipt) => return Ok(receipt),
+                    ReconcileOutcome::NotExecuted => {
+                        return Err(VibexError::conflict(
+                            "forge_action_reconciled_not_executed",
+                            "reconciled previous attempt as not executed; retry with a fresh idempotency key",
+                        ));
+                    }
+                    ReconcileOutcome::StillUnknown => {
+                        return Err(VibexError::conflict(
+                            "forge_action_unknown_outcome",
+                            "previous attempt had an unknown outcome; verify remote state before retrying",
+                        ));
+                    }
                 }
-                return Err(VibexError::conflict(
-                    "forge_action_unknown_outcome",
-                    "previous attempt had an unknown outcome; verify remote state before retrying",
-                ));
             }
             ForgeActionClaimOutcome::Claimed(_) => {}
         }
@@ -1598,6 +2238,83 @@ fn extract_forge_references(cleaned: &str) -> Vec<(ForgeEntityKind, u64)> {
     out
 }
 
+enum ReconcileOutcome {
+    Committed(ForgeActionReceipt),
+    NotExecuted,
+    StillUnknown,
+}
+
+/// Parses `gh pr checkout/edit/view/create <num>`, `glab mr ...`, `tea pr ...`, or
+/// `gh issue view/edit <num>` commands into `(ForgeEntityKind, number)` (§7.1.1).
+pub(crate) fn parse_forge_cli_command_target(command: &str) -> Option<(ForgeEntityKind, u64)> {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    if tokens.len() < 3 {
+        return None;
+    }
+    let mut i = 0;
+    while i + 2 < tokens.len() {
+        let bin = tokens[i]
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(tokens[i])
+            .trim_end_matches(".exe");
+        let group = tokens[i + 1];
+        let sub = tokens[i + 2];
+        let entity_kind = match (bin, group) {
+            ("gh", "pr") | ("glab", "mr") | ("tea", "pr" | "pulls") => Some(ForgeEntityKind::Pr),
+            ("gh", "issue") | ("glab", "issue") | ("tea", "issue" | "issues") => {
+                Some(ForgeEntityKind::Issue)
+            }
+            _ => None,
+        };
+        if let Some(kind) = entity_kind
+            && matches!(
+                sub,
+                "checkout" | "co" | "edit" | "view" | "create" | "merge" | "comment" | "review"
+            )
+        {
+            for arg in &tokens[i + 3..] {
+                if arg.starts_with('-') {
+                    continue;
+                }
+                let cleaned = arg.trim_start_matches('#');
+                if let Ok(num) = cleaned.parse::<u64>()
+                    && num > 0
+                {
+                    return Some((kind, num));
+                }
+                // Also match full URLs like https://github.com/org/repo/pull/418
+                if let Some(last) = arg.rsplit('/').next()
+                    && let Ok(num) = last.parse::<u64>()
+                    && num > 0
+                {
+                    return Some((kind, num));
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_repo_key_for_reconcile(repo_key: &str) -> Option<ForgeRepoRef> {
+    let mut parts = repo_key.splitn(3, '/');
+    let host = parts.next()?.trim().to_ascii_lowercase();
+    let owner = parts.next()?.trim().to_string();
+    let name = parts.next()?.trim().to_string();
+    if host.is_empty() || owner.is_empty() || name.is_empty() {
+        return None;
+    }
+    let kind = vibex_forge::infer_forge_kind(&host);
+    Some(ForgeRepoRef {
+        kind,
+        host,
+        owner,
+        name,
+        remote_name: "origin".to_string(),
+    })
+}
+
 fn truncate_summary(body: &str, max_chars: usize) -> String {
     let trimmed = body.trim();
     if trimmed.chars().count() <= max_chars {
@@ -1692,6 +2409,14 @@ impl vibex_remote::RemoteForgeService for ForgeHandle {
                 self.list_releases(workspace_id.as_ref(), repo, limit)
                     .await?,
             )),
+            A::ListProjectBoards {
+                workspace_id,
+                repo,
+                limit,
+            } => encode(serde_json::to_value(
+                self.list_project_boards(workspace_id.as_ref(), repo, limit)
+                    .await?,
+            )),
             A::CreateChangeRequest {
                 idempotency_key,
                 input,
@@ -1709,6 +2434,12 @@ impl vibex_remote::RemoteForgeService for ForgeHandle {
                 input,
             } => encode(serde_json::to_value(
                 self.merge_change_request(&idempotency_key, input).await?,
+            )),
+            A::CloseChangeRequest {
+                idempotency_key,
+                input,
+            } => encode(serde_json::to_value(
+                self.close_change_request(&idempotency_key, input).await?,
             )),
             A::PostComment {
                 idempotency_key,
@@ -1779,6 +2510,14 @@ impl vibex_remote::RemoteForgeService for ForgeHandle {
             }
             A::DispatchIssueToBot { input } => encode(serde_json::to_value(
                 self.dispatch_issue_to_bot(input).await?,
+            )),
+            A::PreviewPr { input } => encode(serde_json::to_value(self.preview_pr(input).await?)),
+            A::TeardownPrPreview { input } => {
+                self.teardown_pr_preview(input)?;
+                Ok(serde_json::Value::Null)
+            }
+            A::ReconcileUnknownLedger => encode(serde_json::to_value(
+                self.reconcile_unknown_ledger_entries().await?,
             )),
         }
     }

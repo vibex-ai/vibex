@@ -4,16 +4,18 @@ use std::sync::Arc;
 
 use crate::bot::BotHandle;
 use crate::catalog::RuntimeOptionCatalogService;
+use crate::forge::ForgeHandle;
 use async_trait::async_trait;
 use tokio::sync::broadcast;
 use vibex_agent::{AgentManager, RuntimeSelectionService};
 use vibex_core::{
     AgentNotificationIntent, AgentSession, AgentSessionRuntimeSelectionState, BotId,
     BotInputAuthority, BotRecord, CreateAgentSessionRequest, FetchTimelineRequest,
-    ImRuntimeAgentChoice, ImRuntimeChoice, ImRuntimeOptions, ImRuntimeProviderChoice,
-    ResolveElicitationRequest, ResolvePermissionRequest, RuntimeOptionAvailability,
-    SendAgentMessageRequest, SetDesiredAgentSessionRuntimeRequest, TimelineItem, TimelineLiveEvent,
-    TimelinePage, VibexResult, VibexSessionId,
+    ForgeActionReceipt, ImRuntimeAgentChoice, ImRuntimeChoice, ImRuntimeOptions,
+    ImRuntimeProviderChoice, MergeChangeRequestInput, PostCommentInput, ResolveElicitationRequest,
+    ResolvePermissionRequest, RuntimeOptionAvailability, SendAgentMessageRequest,
+    SetDesiredAgentSessionRuntimeRequest, TimelineItem, TimelineLiveEvent, TimelinePage,
+    VibexResult, VibexSessionId,
 };
 use vibex_im_channel::ImAgentPort;
 
@@ -22,6 +24,7 @@ pub struct AgentManagerImPort {
     runtime_selection: Arc<RuntimeSelectionService>,
     catalog: Arc<RuntimeOptionCatalogService>,
     bots: BotHandle,
+    forge: ForgeHandle,
 }
 
 impl AgentManagerImPort {
@@ -30,12 +33,14 @@ impl AgentManagerImPort {
         runtime_selection: Arc<RuntimeSelectionService>,
         catalog: Arc<RuntimeOptionCatalogService>,
         bots: BotHandle,
+        forge: ForgeHandle,
     ) -> Self {
         Self {
             manager,
             runtime_selection,
             catalog,
             bots,
+            forge,
         }
     }
 }
@@ -134,6 +139,24 @@ impl ImAgentPort for AgentManagerImPort {
             self.bots.resume_bot(bot_id).await?
         };
         Ok(Some(record))
+    }
+
+    async fn execute_forge_merge(
+        &self,
+        idempotency_key: &str,
+        input: MergeChangeRequestInput,
+    ) -> VibexResult<ForgeActionReceipt> {
+        self.forge
+            .merge_change_request(idempotency_key, input)
+            .await
+    }
+
+    async fn execute_forge_comment(
+        &self,
+        idempotency_key: &str,
+        input: PostCommentInput,
+    ) -> VibexResult<ForgeActionReceipt> {
+        self.forge.post_comment(idempotency_key, input).await
     }
 
     async fn interrupt(&self, session_id: &VibexSessionId) -> VibexResult<()> {

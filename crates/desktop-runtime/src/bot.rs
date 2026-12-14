@@ -4407,10 +4407,14 @@ impl BotService {
             && (!item.linked_pr_refs.is_empty() || !item.linked_issue_refs.is_empty())
             && !crate::ForgeHandle::close_guard_allows_done(&item)
         {
-            return Err(VibexError::conflict(
-                "bot_item_close_guard_blocked",
-                "Cannot close Bot item while linked pull requests are unmerged or linked issues remain open",
-            ));
+            let reasons = crate::ForgeHandle::close_guard_blocking_reasons(&item);
+            let detail = if reasons.is_empty() {
+                "Cannot close Bot item while linked pull requests are unmerged or linked issues remain open"
+                    .to_string()
+            } else {
+                format!("Cannot close Bot item: {}", reasons.join("; "))
+            };
+            return Err(VibexError::conflict("bot_item_close_guard_blocked", detail));
         }
         item.status = status;
         if let Some(text) = summary {
@@ -4451,14 +4455,20 @@ impl BotService {
             all_items.extend(BotItemRepository::list_by_bot(&conn, &bot.id, true)?);
         }
         let needs_you = self.list_needs_you(bot_id)?;
-        Ok(build_bot_today_digest(
+        let mut digest = build_bot_today_digest(
             bot_id,
             &bots,
             &all_items,
             &needs_you,
             unix_timestamp_ms(),
             window_hours.unwrap_or(BOT_TODAY_DEFAULT_WINDOW_HOURS),
-        ))
+        );
+        if let Some(forge) = self.forge_handle()
+            && let Ok(highlights) = forge.collect_today_forge_highlights(None)
+        {
+            digest.forge_highlights = highlights;
+        }
+        Ok(digest)
     }
 
     fn register_pr_watch(
@@ -5438,9 +5448,12 @@ impl BotService {
                     } else {
                         None
                     };
-                    if let Some(signal) =
-                        crate::ForgeHandle::build_pr_watch_signal(&detail.summary, failed_tail)
-                    {
+                    if let Some(signal) = crate::ForgeHandle::evaluate_pr_watch_detail(
+                        &detail,
+                        None,
+                        wait.updated_at_ms,
+                        failed_tail,
+                    ) {
                         let _ = self.process_pr_watch_signal(&wait.id, signal).await;
                         processed += 1;
                         continue;

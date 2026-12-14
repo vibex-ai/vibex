@@ -2496,6 +2496,43 @@ impl crate::ForgeBackend for DisconnectedBackend {
     ) -> BackendFuture<'_, vibex_core::DispatchedBotItemSummary> {
         disconnected_future!()
     }
+
+    fn list_project_boards(
+        &self,
+        _workspace_id: Option<vibex_core::WorkspaceId>,
+        _repo: Option<vibex_core::ForgeRepoRef>,
+        _limit: u32,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeProjectBoard>> {
+        disconnected_future!()
+    }
+
+    fn close_change_request(
+        &self,
+        _idempotency_key: String,
+        _input: vibex_core::CloseChangeRequestInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        disconnected_future!()
+    }
+
+    fn preview_pr(
+        &self,
+        _input: vibex_core::PreviewPrInput,
+    ) -> BackendFuture<'_, vibex_core::PreviewPrOutcome> {
+        disconnected_future!()
+    }
+
+    fn teardown_pr_preview(
+        &self,
+        _input: vibex_core::TeardownPrPreviewInput,
+    ) -> BackendFuture<'_, ()> {
+        disconnected_future!()
+    }
+
+    fn reconcile_unknown_ledger(
+        &self,
+    ) -> BackendFuture<'_, vibex_core::ForgeLedgerReconcileSummary> {
+        disconnected_future!()
+    }
 }
 
 #[cfg(test)]

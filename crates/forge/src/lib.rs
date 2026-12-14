@@ -21,7 +21,7 @@ pub use github::{GhForgeProvider, MIN_GH_VERSION};
 pub use gitlab::GlabForgeProvider;
 pub use provider::{
     ChangeRequestProvider, CiRunProvider, ForgeCallContext, ForgeProvider, ForgeRegistry,
-    IssueProvider, ReleaseProvider, RemoteWriteOutcome,
+    IssueProvider, ProjectBoardProvider, ReleaseProvider, RemoteWriteOutcome,
 };
 pub use rate_limit::{RateLimitBreaker, detect_rate_limit_signal};
 pub use redaction::{

@@ -1537,6 +1537,14 @@ impl ImChannelService {
             }
             return Ok(());
         }
+        // Forge Repo Hub approval cards (PR merge / issue comment) run through
+        // the authoritative Forge action ledger with pinned SHA & idempotency.
+        if self
+            .handle_forge_action(event, runtime, &principal, &action)
+            .await?
+        {
+            return Ok(());
+        }
         // Command cards share the action table with approvals; a non-approval
         // kind is answered here and never reaches the approval payload.
         if self

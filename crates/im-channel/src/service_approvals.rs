@@ -748,3 +748,468 @@ fn find_single_select(node: &vibex_core::UiNode) -> Option<(&str, &[vibex_core::
         _ => None,
     }
 }
+
+pub(super) const ACTION_FORGE_MERGE_APPROVE: &str = "forge:merge:approve";
+pub(super) const ACTION_FORGE_COMMENT_APPROVE: &str = "forge:comment:approve";
+pub(super) const ACTION_FORGE_DENY: &str = "forge:deny";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ForgeMergeActionPayload {
+    idempotency_key: String,
+    input: vibex_core::MergeChangeRequestInput,
+    title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ForgeCommentActionPayload {
+    idempotency_key: String,
+    input: vibex_core::PostCommentInput,
+    title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ForgeDenyActionPayload {
+    label: String,
+}
+
+impl ImChannelService {
+    /// Sends an interactive Forge PR merge approval card (pinned to `expected_head_sha`)
+    /// to every active IM binding for `session_id` (§7.3).
+    pub async fn send_forge_pr_merge_approval_card(
+        &self,
+        session_id: &VibexSessionId,
+        idempotency_key: &str,
+        input: &vibex_core::MergeChangeRequestInput,
+        pr_title: &str,
+    ) -> VibexResult<usize> {
+        let conn = self.open()?;
+        let bindings = ImBindingRepository::list_active_for_session(&conn, session_id)?;
+        let mut delivered = 0usize;
+        let now = unix_timestamp_ms();
+        let approve_payload = serde_json::to_string(&ForgeMergeActionPayload {
+            idempotency_key: idempotency_key.to_string(),
+            input: input.clone(),
+            title: pr_title.to_string(),
+        })
+        .map_err(|_| {
+            VibexError::validation(
+                "im_forge_payload_invalid",
+                "forge merge approval payload could not be encoded",
+            )
+        })?;
+        let deny_payload = serde_json::to_string(&ForgeDenyActionPayload {
+            label: format!("{} #{}", input.repo.full_name(), input.pr_number),
+        })
+        .map_err(|_| {
+            VibexError::validation(
+                "im_forge_payload_invalid",
+                "forge deny payload could not be encoded",
+            )
+        })?;
+
+        for binding in bindings {
+            let Some(runtime) = self
+                .inner
+                .channels
+                .read()
+                .await
+                .get(&binding.channel_id)
+                .cloned()
+            else {
+                continue;
+            };
+            let card_id = format!("imforge_{}", Uuid::new_v4().simple());
+            let locale = self.locale_for_channel(&binding.channel_id);
+            let approve_id = ImActionId::new();
+            let approve_code = action_short_code(&approve_id);
+            let deny_id = ImActionId::new();
+            let deny_code = action_short_code(&deny_id);
+
+            ImActionRepository::insert(
+                &conn,
+                &ImActionRecord {
+                    action_id: approve_id.clone(),
+                    short_code: approve_code.clone(),
+                    card_id: Some(card_id.clone()),
+                    channel_id: binding.channel_id.clone(),
+                    binding_id: binding.binding_id.clone(),
+                    kind: ACTION_FORGE_MERGE_APPROVE.to_string(),
+                    payload_json: approve_payload.clone(),
+                    expires_at_ms: now.saturating_add(PAIRING_TTL_MS),
+                    consumed_at_ms: None,
+                    consumed_by_principal_id: None,
+                    created_at_ms: now,
+                },
+            )?;
+            ImActionRepository::insert(
+                &conn,
+                &ImActionRecord {
+                    action_id: deny_id.clone(),
+                    short_code: deny_code.clone(),
+                    card_id: Some(card_id.clone()),
+                    channel_id: binding.channel_id.clone(),
+                    binding_id: binding.binding_id.clone(),
+                    kind: ACTION_FORGE_DENY.to_string(),
+                    payload_json: deny_payload.clone(),
+                    expires_at_ms: now.saturating_add(PAIRING_TTL_MS),
+                    consumed_at_ms: None,
+                    consumed_by_principal_id: None,
+                    created_at_ms: now,
+                },
+            )?;
+
+            let approve_label = locale.text("Approve Merge", "批准合并", "批准合併");
+            let deny_label = locale.text("Cancel", "取消", "取消");
+            let mut text = render::forge_pr_merge_approval_card(
+                locale,
+                &input.repo.full_name(),
+                input.pr_number,
+                pr_title,
+                &input.expected_head_sha,
+                input.method,
+            );
+            text.push_str(&format!(
+                "\n{approve_label}: {approve_code} · {deny_label}: {deny_code}"
+            ));
+            let buttons = vec![
+                ImButton {
+                    action_id: approve_id,
+                    label: format!("{approve_label} ({approve_code})"),
+                },
+                ImButton {
+                    action_id: deny_id,
+                    label: format!("{deny_label} ({deny_code})"),
+                },
+            ];
+            let target = ImTarget {
+                chat_id: binding.external_chat_id.clone(),
+                thread_key: binding.thread_key.clone(),
+            };
+            if runtime
+                .outbox
+                .send(target, text, buttons, false, OutboundPriority::Critical)
+                .await
+                .is_ok()
+            {
+                delivered += 1;
+            }
+        }
+        Ok(delivered)
+    }
+
+    /// Sends an interactive Forge issue/PR comment approval card to every active IM
+    /// binding for `session_id` (§7.3).
+    pub async fn send_forge_issue_comment_approval_card(
+        &self,
+        session_id: &VibexSessionId,
+        idempotency_key: &str,
+        input: &vibex_core::PostCommentInput,
+        title: &str,
+    ) -> VibexResult<usize> {
+        let conn = self.open()?;
+        let bindings = ImBindingRepository::list_active_for_session(&conn, session_id)?;
+        let mut delivered = 0usize;
+        let now = unix_timestamp_ms();
+        let approve_payload = serde_json::to_string(&ForgeCommentActionPayload {
+            idempotency_key: idempotency_key.to_string(),
+            input: input.clone(),
+            title: title.to_string(),
+        })
+        .map_err(|_| {
+            VibexError::validation(
+                "im_forge_payload_invalid",
+                "forge comment approval payload could not be encoded",
+            )
+        })?;
+        let deny_payload = serde_json::to_string(&ForgeDenyActionPayload {
+            label: format!("{} #{}", input.repo.full_name(), input.entity_number),
+        })
+        .map_err(|_| {
+            VibexError::validation(
+                "im_forge_payload_invalid",
+                "forge deny payload could not be encoded",
+            )
+        })?;
+
+        for binding in bindings {
+            let Some(runtime) = self
+                .inner
+                .channels
+                .read()
+                .await
+                .get(&binding.channel_id)
+                .cloned()
+            else {
+                continue;
+            };
+            let card_id = format!("imforge_{}", Uuid::new_v4().simple());
+            let locale = self.locale_for_channel(&binding.channel_id);
+            let approve_id = ImActionId::new();
+            let approve_code = action_short_code(&approve_id);
+            let deny_id = ImActionId::new();
+            let deny_code = action_short_code(&deny_id);
+
+            ImActionRepository::insert(
+                &conn,
+                &ImActionRecord {
+                    action_id: approve_id.clone(),
+                    short_code: approve_code.clone(),
+                    card_id: Some(card_id.clone()),
+                    channel_id: binding.channel_id.clone(),
+                    binding_id: binding.binding_id.clone(),
+                    kind: ACTION_FORGE_COMMENT_APPROVE.to_string(),
+                    payload_json: approve_payload.clone(),
+                    expires_at_ms: now.saturating_add(PAIRING_TTL_MS),
+                    consumed_at_ms: None,
+                    consumed_by_principal_id: None,
+                    created_at_ms: now,
+                },
+            )?;
+            ImActionRepository::insert(
+                &conn,
+                &ImActionRecord {
+                    action_id: deny_id.clone(),
+                    short_code: deny_code.clone(),
+                    card_id: Some(card_id.clone()),
+                    channel_id: binding.channel_id.clone(),
+                    binding_id: binding.binding_id.clone(),
+                    kind: ACTION_FORGE_DENY.to_string(),
+                    payload_json: deny_payload.clone(),
+                    expires_at_ms: now.saturating_add(PAIRING_TTL_MS),
+                    consumed_at_ms: None,
+                    consumed_by_principal_id: None,
+                    created_at_ms: now,
+                },
+            )?;
+
+            let approve_label = locale.text("Post Comment", "发送评论", "發送評論");
+            let deny_label = locale.text("Cancel", "取消", "取消");
+            let mut text = render::forge_issue_comment_approval_card(
+                locale,
+                &input.repo.full_name(),
+                input.entity_number,
+                title,
+                &input.body,
+            );
+            text.push_str(&format!(
+                "\n{approve_label}: {approve_code} · {deny_label}: {deny_code}"
+            ));
+            let buttons = vec![
+                ImButton {
+                    action_id: approve_id,
+                    label: format!("{approve_label} ({approve_code})"),
+                },
+                ImButton {
+                    action_id: deny_id,
+                    label: format!("{deny_label} ({deny_code})"),
+                },
+            ];
+            let target = ImTarget {
+                chat_id: binding.external_chat_id.clone(),
+                thread_key: binding.thread_key.clone(),
+            };
+            if runtime
+                .outbox
+                .send(target, text, buttons, false, OutboundPriority::Critical)
+                .await
+                .is_ok()
+            {
+                delivered += 1;
+            }
+        }
+        Ok(delivered)
+    }
+
+    /// Sends a concise Forge CI / PR watch notice to every active IM binding for `session_id` (§7.3).
+    pub async fn send_forge_ci_watch_notice(
+        &self,
+        session_id: &VibexSessionId,
+        repo_full_name: &str,
+        pr_number: u64,
+        title: &str,
+        summary: &str,
+    ) -> VibexResult<usize> {
+        let conn = self.open()?;
+        let bindings = ImBindingRepository::list_active_for_session(&conn, session_id)?;
+        let mut delivered = 0usize;
+        for binding in bindings {
+            let Some(runtime) = self
+                .inner
+                .channels
+                .read()
+                .await
+                .get(&binding.channel_id)
+                .cloned()
+            else {
+                continue;
+            };
+            let locale = self.locale_for_channel(&binding.channel_id);
+            let text =
+                render::forge_ci_watch_notice(locale, repo_full_name, pr_number, title, summary);
+            let target = ImTarget {
+                chat_id: binding.external_chat_id.clone(),
+                thread_key: binding.thread_key.clone(),
+            };
+            if runtime
+                .outbox
+                .send(target, text, Vec::new(), false, OutboundPriority::Normal)
+                .await
+                .is_ok()
+            {
+                delivered += 1;
+            }
+        }
+        Ok(delivered)
+    }
+
+    /// Handles interactive Forge approval buttons (`forge:merge:approve`,
+    /// `forge:comment:approve`, `forge:deny`) atomically through the Forge action ledger.
+    pub(super) async fn handle_forge_action(
+        &self,
+        event: &ImInboundEvent,
+        runtime: &ChannelRuntime,
+        principal: &ImPrincipalRecord,
+        action: &ImActionRecord,
+    ) -> VibexResult<bool> {
+        let kind = action.kind.as_str();
+        if !matches!(
+            kind,
+            ACTION_FORGE_MERGE_APPROVE | ACTION_FORGE_COMMENT_APPROVE | ACTION_FORGE_DENY
+        ) {
+            return Ok(false);
+        }
+        let locale = self.locale(event);
+        let conn = self.open()?;
+        let now = unix_timestamp_ms();
+        if !ImActionRepository::consume(&conn, &action.action_id, &principal.principal_id, now)? {
+            self.reply(
+                event,
+                runtime,
+                locale.text(
+                    "That Repo Hub action was already handled.",
+                    "这个仓库中心操作已经处理过了。",
+                    "這個倉庫中心操作已經處理過了。",
+                ),
+            )
+            .await?;
+            return Ok(true);
+        }
+        if let Some(card_id) = action.card_id.as_deref() {
+            let _ = ImActionRepository::invalidate_for_card(&conn, card_id, now);
+        }
+
+        match kind {
+            ACTION_FORGE_MERGE_APPROVE => {
+                let payload: ForgeMergeActionPayload = serde_json::from_str(&action.payload_json)
+                    .map_err(|_| {
+                    VibexError::validation(
+                        "im_action_payload_invalid",
+                        "forge merge action payload is invalid",
+                    )
+                })?;
+                let repo_name = payload.input.repo.full_name();
+                let pr_number = payload.input.pr_number;
+                let short_sha: String = payload.input.expected_head_sha.chars().take(7).collect();
+                match self
+                    .inner
+                    .agent
+                    .execute_forge_merge(&payload.idempotency_key, payload.input)
+                    .await
+                {
+                    Ok(receipt) => {
+                        let detail = receipt.message.as_deref().unwrap_or("committed");
+                        let msg = match locale {
+                            ImLocale::En => format!(
+                                "✅ Merged {repo_name} #{pr_number} ({short_sha}) · {detail}"
+                            ),
+                            ImLocale::ZhCn => format!(
+                                "✅ 已合并 {repo_name} #{pr_number} ({short_sha}) · {detail}"
+                            ),
+                            ImLocale::ZhTw => format!(
+                                "✅ 已合併 {repo_name} #{pr_number} ({short_sha}) · {detail}"
+                            ),
+                        };
+                        self.reply(event, runtime, &msg).await?;
+                    }
+                    Err(err) => {
+                        let msg = match locale {
+                            ImLocale::En => {
+                                format!(
+                                    "❌ Merge failed for {repo_name} #{pr_number}: {}",
+                                    err.message
+                                )
+                            }
+                            ImLocale::ZhCn => {
+                                format!("❌ 合并 {repo_name} #{pr_number} 失败：{}", err.message)
+                            }
+                            ImLocale::ZhTw => {
+                                format!("❌ 合併 {repo_name} #{pr_number} 失敗：{}", err.message)
+                            }
+                        };
+                        self.reply(event, runtime, &msg).await?;
+                    }
+                }
+            }
+            ACTION_FORGE_COMMENT_APPROVE => {
+                let payload: ForgeCommentActionPayload = serde_json::from_str(&action.payload_json)
+                    .map_err(|_| {
+                        VibexError::validation(
+                            "im_action_payload_invalid",
+                            "forge comment action payload is invalid",
+                        )
+                    })?;
+                let repo_name = payload.input.repo.full_name();
+                let num = payload.input.entity_number;
+                match self
+                    .inner
+                    .agent
+                    .execute_forge_comment(&payload.idempotency_key, payload.input)
+                    .await
+                {
+                    Ok(receipt) => {
+                        let detail = receipt.message.as_deref().unwrap_or("committed");
+                        let msg = match locale {
+                            ImLocale::En => {
+                                format!("✅ Posted comment on {repo_name} #{num} · {detail}")
+                            }
+                            ImLocale::ZhCn => {
+                                format!("✅ 已在 {repo_name} #{num} 发布评论 · {detail}")
+                            }
+                            ImLocale::ZhTw => {
+                                format!("✅ 已在 {repo_name} #{num} 發佈評論 · {detail}")
+                            }
+                        };
+                        self.reply(event, runtime, &msg).await?;
+                    }
+                    Err(err) => {
+                        let msg = match locale {
+                            ImLocale::En => {
+                                format!("❌ Comment failed on {repo_name} #{num}: {}", err.message)
+                            }
+                            ImLocale::ZhCn => {
+                                format!("❌ 在 {repo_name} #{num} 发布评论失败：{}", err.message)
+                            }
+                            ImLocale::ZhTw => {
+                                format!("❌ 在 {repo_name} #{num} 發佈評論失敗：{}", err.message)
+                            }
+                        };
+                        self.reply(event, runtime, &msg).await?;
+                    }
+                }
+            }
+            ACTION_FORGE_DENY => {
+                let label = serde_json::from_str::<ForgeDenyActionPayload>(&action.payload_json)
+                    .map(|p| p.label)
+                    .unwrap_or_else(|_| "Repo Hub action".to_string());
+                let msg = match locale {
+                    ImLocale::En => format!("❎ Canceled {label}."),
+                    ImLocale::ZhCn => format!("❎ 已取消 {label}。"),
+                    ImLocale::ZhTw => format!("❎ 已取消 {label}。"),
+                };
+                self.reply(event, runtime, &msg).await?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}

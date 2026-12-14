@@ -1530,6 +1530,33 @@ pub struct BotTodayEntry {
     pub is_blocker: bool,
 }
 
+/// Compact Forge item surfaced in the Bot `Today` digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotTodayForgeItem {
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+/// Real-time / cached Forge highlights surfaced inside `BotTodayDigest` (`forge.md` §7.2.5).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotTodayForgeHighlights {
+    #[serde(default)]
+    pub assigned_open_issues: Vec<BotTodayForgeItem>,
+    #[serde(default)]
+    pub prs_awaiting_review: Vec<BotTodayForgeItem>,
+    #[serde(default)]
+    pub prs_ready_to_merge: Vec<BotTodayForgeItem>,
+    #[serde(default)]
+    pub failing_ci_prs: Vec<BotTodayForgeItem>,
+}
+
 /// Dual-section 24-hour digest summarizing delivered outputs and human blockers (`P2-T02`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1540,6 +1567,8 @@ pub struct BotTodayDigest {
     pub generated_at_ms: i64,
     pub delivered: Vec<BotTodayEntry>,
     pub blockers: Vec<BotTodayEntry>,
+    #[serde(default)]
+    pub forge_highlights: BotTodayForgeHighlights,
 }
 
 /// Trigger configuration stored inside `BotWait.trigger` for `watch_pr` waits (`P2-T04`).

@@ -7361,6 +7361,63 @@ impl crate::ForgeBackend for NativeBackend {
         let forge = self.runtime.forge();
         Box::pin(async move { forge.dispatch_issue_to_bot(input).await.map_err(Into::into) })
     }
+
+    fn list_project_boards(
+        &self,
+        workspace_id: Option<vibex_core::WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+        limit: u32,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeProjectBoard>> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .list_project_boards(workspace_id.as_ref(), repo, limit)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn close_change_request(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::CloseChangeRequestInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .close_change_request(&idempotency_key, input)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn preview_pr(
+        &self,
+        input: vibex_core::PreviewPrInput,
+    ) -> BackendFuture<'_, vibex_core::PreviewPrOutcome> {
+        let forge = self.runtime.forge();
+        Box::pin(async move { forge.preview_pr(input).await.map_err(Into::into) })
+    }
+
+    fn teardown_pr_preview(
+        &self,
+        input: vibex_core::TeardownPrPreviewInput,
+    ) -> BackendFuture<'_, ()> {
+        let forge = self.runtime.forge();
+        Box::pin(async move { forge.teardown_pr_preview(input).map_err(Into::into) })
+    }
+
+    fn reconcile_unknown_ledger(
+        &self,
+    ) -> BackendFuture<'_, vibex_core::ForgeLedgerReconcileSummary> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .reconcile_unknown_ledger_entries()
+                .await
+                .map_err(Into::into)
+        })
+    }
 }
 
 #[cfg(test)]

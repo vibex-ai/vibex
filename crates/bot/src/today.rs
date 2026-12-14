@@ -205,6 +205,7 @@ pub fn build_bot_today_digest(
         generated_at_ms: now_ms,
         delivered,
         blockers,
+        forge_highlights: Default::default(),
     }
 }
 

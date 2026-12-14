@@ -11,19 +11,20 @@ use semver::Version;
 use serde_json::Value;
 use vibex_core::{
     ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestPage, ChangeRequestState,
-    ChangeRequestSummary, CheckRollupState, CiRunListQuery, CiRunPage, CreateChangeRequestInput,
-    CreateIssueInput, ForgeCapabilities, ForgeCheckRun, ForgeComment, ForgeDiffFile,
-    ForgeEntityKind, ForgeIssueDetail, ForgeIssueSummary, ForgeKind, ForgeReadiness,
-    ForgeReleaseSummary, ForgeRepoRef, ForgeReviewThread, ForgeWorkflowRun, IssueListQuery,
-    IssuePage, MergeChangeRequestInput, MergeMethod, PostCommentInput, RedactedLogTail,
-    RerunCiInput, ReviewEvent, SubmitReviewInput,
+    ChangeRequestSummary, CheckRollupState, CiRunListQuery, CiRunPage, CloseChangeRequestInput,
+    CreateChangeRequestInput, CreateIssueInput, ForgeCapabilities, ForgeCheckRun, ForgeComment,
+    ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeIssueSummary, ForgeKind,
+    ForgeProjectBoard, ForgeProjectColumn, ForgeProjectItem, ForgeReadiness, ForgeReleaseSummary,
+    ForgeRepoRef, ForgeReviewThread, ForgeWorkflowRun, IssueListQuery, IssuePage,
+    MergeChangeRequestInput, MergeMethod, PostCommentInput, RedactedLogTail, RerunCiInput,
+    ReviewEvent, SubmitReviewInput,
 };
 
 use crate::cli_runner::{CliOutput, CliRequest, CliRunner};
 use crate::error::{ForgeError, ForgeResult};
 use crate::provider::{
     ChangeRequestProvider, CiRunProvider, ForgeCallContext, ForgeProvider, IssueProvider,
-    ReleaseProvider, RemoteWriteOutcome,
+    ProjectBoardProvider, ReleaseProvider, RemoteWriteOutcome,
 };
 use crate::rate_limit::{RateLimitBreaker, detect_rate_limit_signal};
 use crate::redaction::{
@@ -370,6 +371,10 @@ impl ForgeProvider for GhForgeProvider {
     }
 
     fn releases(&self) -> Option<&dyn ReleaseProvider> {
+        Some(self)
+    }
+
+    fn project_boards(&self) -> Option<&dyn ProjectBoardProvider> {
         Some(self)
     }
 }
@@ -955,6 +960,46 @@ query($owner: String!, $name: String!, $headRefName: String!) {
         })
     }
 
+    async fn close_change_request(
+        &self,
+        input: &CloseChangeRequestInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        let mut args = vec![
+            "pr".to_string(),
+            "close".to_string(),
+            input.pr_number.to_string(),
+            "--repo".to_string(),
+            Self::gh_repo_arg(&input.repo),
+        ];
+        if let Some(comment) = input
+            .comment
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let body = match ctx.op_marker.as_deref() {
+                Some(marker) => append_op_marker(comment, marker),
+                None => comment.to_string(),
+            };
+            args.push("--comment".to_string());
+            args.push(body);
+        }
+        self.run_gh(&input.repo.host, args, None, None, ctx, true)
+            .await?;
+
+        Ok(RemoteWriteOutcome {
+            entity_number: Some(input.pr_number),
+            html_url: Some(format!(
+                "https://{}/{}/pull/{}",
+                input.repo.host,
+                input.repo.full_name(),
+                input.pr_number
+            )),
+            message: Some("Pull Request closed".to_string()),
+        })
+    }
+
     async fn post_comment(
         &self,
         input: &PostCommentInput,
@@ -1441,6 +1486,164 @@ impl ReleaseProvider for GhForgeProvider {
             })
             .collect();
         Ok(items)
+    }
+}
+
+#[async_trait]
+impl ProjectBoardProvider for GhForgeProvider {
+    async fn list_project_boards(
+        &self,
+        repo: &ForgeRepoRef,
+        limit: u32,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<Vec<ForgeProjectBoard>> {
+        let cap = limit.clamp(1, 10);
+        let query = r#"query($owner: String!, $name: String!, $first: Int!) {
+  repository(owner: $owner, name: $name) {
+    projectsV2(first: $first) {
+      nodes {
+        id
+        number
+        title
+        url
+        items(first: 40) {
+          nodes {
+            id
+            fieldValueByName(name: "Status") {
+              ... on ProjectV2ItemFieldSingleSelectValue { name }
+            }
+            content {
+              __typename
+              ... on Issue {
+                number
+                title
+                url
+                repository { nameWithOwner }
+                assignees(first: 5) { nodes { login } }
+              }
+              ... on PullRequest {
+                number
+                title
+                url
+                repository { nameWithOwner }
+                assignees(first: 5) { nodes { login } }
+              }
+              ... on DraftIssue {
+                title
+                assignees(first: 5) { nodes { login } }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}"#;
+        let dedup = format!("gh:projects_v2:{}:{cap}", repo.repo_key());
+        let args = vec![
+            "api".to_string(),
+            "graphql".to_string(),
+            "-f".to_string(),
+            format!("query={query}"),
+            "-f".to_string(),
+            format!("owner={}", repo.owner),
+            "-f".to_string(),
+            format!("name={}", repo.name),
+            "-F".to_string(),
+            format!("first={cap}"),
+        ];
+        let out = self
+            .run_gh(&repo.host, args, None, Some(dedup), ctx, false)
+            .await?;
+        let root: Value = serde_json::from_str(&out.stdout)
+            .map_err(|e| ForgeError::ParseError(format!("invalid projectsV2 JSON: {e}")))?;
+
+        let nodes = root["data"]["repository"]["projectsV2"]["nodes"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let mut boards = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            if node.is_null() {
+                continue;
+            }
+            let id = node["id"].as_str().unwrap_or_default().to_string();
+            let number = node["number"].as_u64().unwrap_or(0);
+            let title = node["title"]
+                .as_str()
+                .unwrap_or("Untitled Project")
+                .to_string();
+            let html_url = node["url"].as_str().unwrap_or_default().to_string();
+
+            let mut column_order: Vec<String> = Vec::new();
+            let mut column_items: std::collections::HashMap<String, Vec<ForgeProjectItem>> =
+                std::collections::HashMap::new();
+
+            if let Some(item_nodes) = node["items"]["nodes"].as_array() {
+                for item in item_nodes {
+                    if item.is_null() {
+                        continue;
+                    }
+                    let status = item["fieldValueByName"]["name"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("No Status")
+                        .to_string();
+                    let content = &item["content"];
+                    let typename = content["__typename"].as_str().unwrap_or("");
+                    let entity_kind = match typename {
+                        "PullRequest" => Some(ForgeEntityKind::Pr),
+                        "Issue" => Some(ForgeEntityKind::Issue),
+                        _ => None,
+                    };
+                    let item_title = content["title"]
+                        .as_str()
+                        .unwrap_or("Untitled item")
+                        .to_string();
+                    let assignees = content["assignees"]["nodes"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|a| a["login"].as_str().map(String::from))
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    let entry = ForgeProjectItem {
+                        id: item["id"].as_str().unwrap_or_default().to_string(),
+                        title: item_title,
+                        status: status.clone(),
+                        entity_kind,
+                        entity_number: content["number"].as_u64(),
+                        repo_full_name: content["repository"]["nameWithOwner"]
+                            .as_str()
+                            .map(String::from),
+                        html_url: content["url"].as_str().map(String::from),
+                        assignees,
+                    };
+                    if !column_items.contains_key(&status) {
+                        column_order.push(status.clone());
+                    }
+                    column_items.entry(status).or_default().push(entry);
+                }
+            }
+
+            let columns = column_order
+                .into_iter()
+                .map(|name| ForgeProjectColumn {
+                    items: column_items.remove(&name).unwrap_or_default(),
+                    name,
+                })
+                .collect();
+
+            boards.push(ForgeProjectBoard {
+                id,
+                number,
+                title,
+                html_url,
+                columns,
+            });
+        }
+        Ok(boards)
     }
 }
 

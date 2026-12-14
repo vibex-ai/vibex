@@ -11,10 +11,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use vibex_core::{
     ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestPage, ChangeRequestSummary,
-    CiRunListQuery, CiRunPage, CreateChangeRequestInput, CreateIssueInput, ForgeCapabilities,
-    ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeKind, ForgeReadiness,
-    ForgeReleaseSummary, ForgeRepoRef, IssueListQuery, IssuePage, MergeChangeRequestInput,
-    PostCommentInput, RedactedLogTail, RerunCiInput, SubmitReviewInput,
+    CiRunListQuery, CiRunPage, CloseChangeRequestInput, CreateChangeRequestInput, CreateIssueInput,
+    ForgeCapabilities, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeKind,
+    ForgeProjectBoard, ForgeReadiness, ForgeReleaseSummary, ForgeRepoRef, IssueListQuery,
+    IssuePage, MergeChangeRequestInput, PostCommentInput, RedactedLogTail, RerunCiInput,
+    SubmitReviewInput,
 };
 
 use crate::error::{ForgeError, ForgeResult};
@@ -55,6 +56,9 @@ pub trait ForgeProvider: Send + Sync {
         None
     }
     fn releases(&self) -> Option<&dyn ReleaseProvider> {
+        None
+    }
+    fn project_boards(&self) -> Option<&dyn ProjectBoardProvider> {
         None
     }
 }
@@ -107,6 +111,16 @@ pub trait ChangeRequestProvider: Send + Sync {
         input: &MergeChangeRequestInput,
         ctx: &ForgeCallContext,
     ) -> ForgeResult<RemoteWriteOutcome>;
+
+    async fn close_change_request(
+        &self,
+        _input: &CloseChangeRequestInput,
+        _ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        Err(ForgeError::Unsupported(
+            "closing change requests is not supported by this provider".to_string(),
+        ))
+    }
 
     async fn post_comment(
         &self,
@@ -183,6 +197,17 @@ pub trait ReleaseProvider: Send + Sync {
         limit: u32,
         ctx: &ForgeCallContext,
     ) -> ForgeResult<Vec<ForgeReleaseSummary>>;
+}
+
+/// Project Board operations (e.g. GitHub Projects V2).
+#[async_trait]
+pub trait ProjectBoardProvider: Send + Sync {
+    async fn list_project_boards(
+        &self,
+        repo: &ForgeRepoRef,
+        limit: u32,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<Vec<ForgeProjectBoard>>;
 }
 
 /// Registry mapping `ForgeKind` to concrete `ForgeProvider` implementations.

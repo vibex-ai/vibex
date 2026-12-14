@@ -1257,6 +1257,113 @@ impl OperatorPort for RuntimeOperatorPort {
             .await
     }
 
+    async fn forge_get_status(
+        &self,
+        workspace_id: WorkspaceId,
+        branch_override: Option<String>,
+    ) -> VibexResult<vibex_core::BranchForgeStatus> {
+        self.runtime()?
+            .forge()
+            .get_branch_status(&workspace_id, branch_override)
+            .await
+    }
+
+    async fn forge_get_pr_diff(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+        number: u64,
+        head_sha: Option<String>,
+    ) -> VibexResult<Vec<vibex_core::ForgeDiffFile>> {
+        self.runtime()?
+            .forge()
+            .get_change_request_diff(workspace_id.as_ref(), repo, number, head_sha)
+            .await
+    }
+
+    async fn forge_stage_review_draft(
+        &self,
+        repo_key: String,
+        pr_number: u64,
+        head_sha: String,
+        file_path: String,
+        line_number: Option<u32>,
+        side: Option<String>,
+        body: String,
+    ) -> VibexResult<vibex_core::ForgeReviewDraft> {
+        self.runtime()?.forge().add_review_draft(
+            &repo_key,
+            pr_number,
+            &head_sha,
+            &file_path,
+            line_number,
+            side.as_deref(),
+            &body,
+        )
+    }
+
+    async fn forge_link_session(
+        &self,
+        input: vibex_core::LinkSessionForgeInput,
+    ) -> VibexResult<vibex_core::SessionForgeLink> {
+        self.runtime()?.forge().link_session(input)
+    }
+
+    async fn forge_submit_review(
+        &self,
+        ctx: &OperatorCallContext,
+        input: vibex_core::SubmitReviewInput,
+    ) -> VibexResult<vibex_core::ForgeActionReceipt> {
+        self.runtime()?
+            .forge()
+            .submit_review(&ctx.effective_idempotency_key(), input)
+            .await
+    }
+
+    async fn forge_create_issue(
+        &self,
+        ctx: &OperatorCallContext,
+        input: vibex_core::CreateIssueInput,
+    ) -> VibexResult<vibex_core::ForgeActionReceipt> {
+        self.runtime()?
+            .forge()
+            .create_issue(&ctx.effective_idempotency_key(), input)
+            .await
+    }
+
+    async fn forge_rerun_ci(
+        &self,
+        ctx: &OperatorCallContext,
+        input: vibex_core::RerunCiInput,
+    ) -> VibexResult<vibex_core::ForgeActionReceipt> {
+        self.runtime()?
+            .forge()
+            .rerun_ci(&ctx.effective_idempotency_key(), input)
+            .await
+    }
+
+    async fn forge_merge_pr(
+        &self,
+        ctx: &OperatorCallContext,
+        input: vibex_core::MergeChangeRequestInput,
+    ) -> VibexResult<vibex_core::ForgeActionReceipt> {
+        self.runtime()?
+            .forge()
+            .merge_change_request(&ctx.effective_idempotency_key(), input)
+            .await
+    }
+
+    async fn forge_close_pr(
+        &self,
+        ctx: &OperatorCallContext,
+        input: vibex_core::CloseChangeRequestInput,
+    ) -> VibexResult<vibex_core::ForgeActionReceipt> {
+        self.runtime()?
+            .forge()
+            .close_change_request(&ctx.effective_idempotency_key(), input)
+            .await
+    }
+
     async fn list_automations(
         &self,
         request: AutomationGraphListRequest,

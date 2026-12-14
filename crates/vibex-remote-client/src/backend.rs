@@ -10250,6 +10250,50 @@ impl vibex_backend::ForgeBackend for WebRemoteBackend {
     ) -> BackendFuture<'_, vibex_core::DispatchedBotItemSummary> {
         self.forge_rpc(vibex_core::RemoteForgeAction::DispatchIssueToBot { input })
     }
+
+    fn list_project_boards(
+        &self,
+        workspace_id: Option<vibex_core::WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+        limit: u32,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeProjectBoard>> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ListProjectBoards {
+            workspace_id,
+            repo,
+            limit,
+        })
+    }
+
+    fn close_change_request(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::CloseChangeRequestInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::CloseChangeRequest {
+            idempotency_key,
+            input,
+        })
+    }
+
+    fn preview_pr(
+        &self,
+        input: vibex_core::PreviewPrInput,
+    ) -> BackendFuture<'_, vibex_core::PreviewPrOutcome> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::PreviewPr { input })
+    }
+
+    fn teardown_pr_preview(
+        &self,
+        input: vibex_core::TeardownPrPreviewInput,
+    ) -> BackendFuture<'_, ()> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::TeardownPrPreview { input })
+    }
+
+    fn reconcile_unknown_ledger(
+        &self,
+    ) -> BackendFuture<'_, vibex_core::ForgeLedgerReconcileSummary> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ReconcileUnknownLedger)
+    }
 }
 
 #[cfg(test)]

@@ -2340,6 +2340,320 @@ impl OperatorService {
                     .await?;
                 to_json(self.port.forge_create_pr(ctx, input).await?)
             }
+            FORGE_GET_STATUS => {
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Req {
+                    workspace_id: WorkspaceId,
+                    #[serde(default)]
+                    branch: Option<String>,
+                }
+                let req: Req = parse_args(args)?;
+                self.ensure_workspace_id_allowed(p, &req.workspace_id)
+                    .await?;
+                to_json(
+                    self.port
+                        .forge_get_status(req.workspace_id, req.branch)
+                        .await?,
+                )
+            }
+            FORGE_GET_PR_DIFF => {
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Req {
+                    #[serde(default)]
+                    workspace_id: Option<WorkspaceId>,
+                    #[serde(default)]
+                    repo: Option<vibex_core::ForgeRepoRef>,
+                    number: u64,
+                    #[serde(default)]
+                    head_sha: Option<String>,
+                }
+                let req: Req = parse_args(args)?;
+                if req.number == 0 {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "number must be >= 1",
+                    ));
+                }
+                if let Some(ref ws_id) = req.workspace_id {
+                    self.ensure_workspace_id_allowed(p, ws_id).await?;
+                }
+                to_json(
+                    self.port
+                        .forge_get_pr_diff(req.workspace_id, req.repo, req.number, req.head_sha)
+                        .await?,
+                )
+            }
+            FORGE_STAGE_REVIEW_DRAFT => {
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Req {
+                    #[serde(default)]
+                    workspace_id: Option<WorkspaceId>,
+                    repo_key: String,
+                    pr_number: u64,
+                    head_sha: String,
+                    file_path: String,
+                    #[serde(default)]
+                    line_number: Option<u32>,
+                    #[serde(default)]
+                    side: Option<String>,
+                    body: String,
+                }
+                let req: Req = parse_args(args)?;
+                if req.pr_number == 0
+                    || req.repo_key.trim().is_empty()
+                    || req.file_path.trim().is_empty()
+                    || req.body.trim().is_empty()
+                {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "repoKey, prNumber, filePath, and body are required",
+                    ));
+                }
+                if let Some(ref ws_id) = req.workspace_id {
+                    self.ensure_workspace_id_allowed(p, ws_id).await?;
+                }
+                to_json(
+                    self.port
+                        .forge_stage_review_draft(
+                            req.repo_key,
+                            req.pr_number,
+                            req.head_sha,
+                            req.file_path,
+                            req.line_number,
+                            req.side,
+                            req.body,
+                        )
+                        .await?,
+                )
+            }
+            FORGE_LINK_SESSION => {
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Req {
+                    session_id: VibexSessionId,
+                    repo_key: String,
+                    entity_kind: vibex_core::ForgeEntityKind,
+                    entity_number: u64,
+                    #[serde(default)]
+                    strength: Option<vibex_core::ForgeLinkStrength>,
+                }
+                let req: Req = parse_args(args)?;
+                if req.entity_number == 0 || req.repo_key.trim().is_empty() {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "repoKey and entityNumber >= 1 are required",
+                    ));
+                }
+                self.ensure_session_allowed(p, &req.session_id).await?;
+                let input = vibex_core::LinkSessionForgeInput {
+                    session_id: req.session_id,
+                    repo_key: req.repo_key,
+                    entity_kind: req.entity_kind,
+                    entity_number: req.entity_number,
+                    strength: req
+                        .strength
+                        .unwrap_or(vibex_core::ForgeLinkStrength::Strong),
+                    source: vibex_core::ForgeLinkSource::Manual,
+                };
+                to_json(self.port.forge_link_session(input).await?)
+            }
+            FORGE_SUBMIT_REVIEW => {
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Req {
+                    #[serde(default)]
+                    workspace_id: Option<WorkspaceId>,
+                    repo: vibex_core::ForgeRepoRef,
+                    pr_number: u64,
+                    event: vibex_core::ReviewEvent,
+                    #[serde(default)]
+                    body: String,
+                    #[serde(default)]
+                    include_local_drafts: bool,
+                }
+                let req: Req = parse_args(args)?;
+                if req.event == vibex_core::ReviewEvent::Approve {
+                    return Err(VibexError::permission(
+                        "operator_forge_auto_approve_forbidden",
+                        "automated PR approval is prohibited by §5.3 safety invariant; submit a comment review or request human approval",
+                    ));
+                }
+                if let Some(ref ws_id) = req.workspace_id {
+                    self.ensure_workspace_id_allowed(p, ws_id).await?;
+                }
+                let input = vibex_core::SubmitReviewInput {
+                    repo: req.repo,
+                    pr_number: req.pr_number,
+                    event: req.event,
+                    body: req.body,
+                    include_local_drafts: req.include_local_drafts,
+                    human_confirmed: false,
+                };
+                to_json(self.port.forge_submit_review(ctx, input).await?)
+            }
+            FORGE_CREATE_ISSUE => {
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Req {
+                    #[serde(default)]
+                    workspace_id: Option<WorkspaceId>,
+                    repo: vibex_core::ForgeRepoRef,
+                    title: String,
+                    #[serde(default)]
+                    body: String,
+                    #[serde(default)]
+                    labels: Vec<String>,
+                    #[serde(default)]
+                    assignees: Vec<String>,
+                    #[serde(default)]
+                    session_id: Option<VibexSessionId>,
+                }
+                let req: Req = parse_args(args)?;
+                if req.title.trim().is_empty() {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "title must not be empty",
+                    ));
+                }
+                if let Some(ref ws_id) = req.workspace_id {
+                    self.ensure_workspace_id_allowed(p, ws_id).await?;
+                }
+                let input = vibex_core::CreateIssueInput {
+                    repo: req.repo,
+                    title: req.title,
+                    body: req.body,
+                    labels: req.labels,
+                    assignees: req.assignees,
+                    session_id: req.session_id,
+                };
+                to_json(self.port.forge_create_issue(ctx, input).await?)
+            }
+            FORGE_RERUN_CI => {
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Req {
+                    #[serde(default)]
+                    workspace_id: Option<WorkspaceId>,
+                    repo: vibex_core::ForgeRepoRef,
+                    run_id: u64,
+                    #[serde(default = "default_true_op")]
+                    failed_only: bool,
+                }
+                fn default_true_op() -> bool {
+                    true
+                }
+                let req: Req = parse_args(args)?;
+                if req.run_id == 0 {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "runId must be >= 1",
+                    ));
+                }
+                if let Some(ref ws_id) = req.workspace_id {
+                    self.ensure_workspace_id_allowed(p, ws_id).await?;
+                }
+                let input = vibex_core::RerunCiInput {
+                    repo: req.repo,
+                    run_id: req.run_id,
+                    failed_only: req.failed_only,
+                };
+                to_json(self.port.forge_rerun_ci(ctx, input).await?)
+            }
+            FORGE_MERGE_PR => {
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Req {
+                    #[serde(default)]
+                    workspace_id: Option<WorkspaceId>,
+                    repo: vibex_core::ForgeRepoRef,
+                    pr_number: u64,
+                    method: vibex_core::MergeMethod,
+                    expected_head_sha: String,
+                    #[serde(default)]
+                    delete_branch: bool,
+                    #[serde(default)]
+                    human_approved: bool,
+                    #[serde(default)]
+                    idempotency_key: Option<String>,
+                }
+                let req: Req = parse_args(args)?;
+                if !req.human_approved {
+                    return Err(VibexError::permission(
+                        "operator_forge_human_approval_required",
+                        "merging a pull request requires explicit human approval (`humanApproved: true`)",
+                    ));
+                }
+                if req.expected_head_sha.trim().len() < 7
+                    || req
+                        .idempotency_key
+                        .as_deref()
+                        .is_none_or(|k| k.trim().is_empty())
+                {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "expectedHeadSha (>= 7 chars) and idempotencyKey are required for pinned merge",
+                    ));
+                }
+                if let Some(ref ws_id) = req.workspace_id {
+                    self.ensure_workspace_id_allowed(p, ws_id).await?;
+                }
+                let input = vibex_core::MergeChangeRequestInput {
+                    repo: req.repo,
+                    pr_number: req.pr_number,
+                    method: req.method,
+                    expected_head_sha: req.expected_head_sha,
+                    delete_branch: req.delete_branch,
+                    commit_title: None,
+                    commit_message: None,
+                };
+                to_json(self.port.forge_merge_pr(ctx, input).await?)
+            }
+            FORGE_CLOSE_PR => {
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Req {
+                    #[serde(default)]
+                    workspace_id: Option<WorkspaceId>,
+                    repo: vibex_core::ForgeRepoRef,
+                    pr_number: u64,
+                    #[serde(default)]
+                    comment: Option<String>,
+                    #[serde(default)]
+                    human_approved: bool,
+                    #[serde(default)]
+                    idempotency_key: Option<String>,
+                }
+                let req: Req = parse_args(args)?;
+                if !req.human_approved {
+                    return Err(VibexError::permission(
+                        "operator_forge_human_approval_required",
+                        "closing a pull request requires explicit human approval (`humanApproved: true`)",
+                    ));
+                }
+                if req.pr_number == 0
+                    || req
+                        .idempotency_key
+                        .as_deref()
+                        .is_none_or(|k| k.trim().is_empty())
+                {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "prNumber >= 1 and idempotencyKey are required",
+                    ));
+                }
+                if let Some(ref ws_id) = req.workspace_id {
+                    self.ensure_workspace_id_allowed(p, ws_id).await?;
+                }
+                let input = vibex_core::CloseChangeRequestInput {
+                    repo: req.repo,
+                    pr_number: req.pr_number,
+                    comment: req.comment,
+                };
+                to_json(self.port.forge_close_pr(ctx, input).await?)
+            }
             LIST_AUTOMATIONS => {
                 let req: OperatorListAutomationsToolRequest = parse_args(args)?;
                 if req.list.limit == Some(0) {

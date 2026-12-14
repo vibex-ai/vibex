@@ -99,7 +99,7 @@ impl ForgeCapabilities {
             issues: true,
             ci_runs: true,
             releases: true,
-            project_boards: false,
+            project_boards: true,
             draft_review_threads: true,
             merge_methods: vec![MergeMethod::Squash, MergeMethod::Merge, MergeMethod::Rebase],
             change_request_singular: "Pull Request".to_string(),
@@ -874,6 +874,106 @@ pub struct MergeCleanupDecisionInput {
     pub client_id: Option<String>,
 }
 
+/// Input to close a pull request / merge request through the action ledger.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloseChangeRequestInput {
+    pub repo: ForgeRepoRef,
+    pub pr_number: u64,
+    #[serde(default)]
+    pub comment: Option<String>,
+}
+
+/// Input to check out a PR into an isolated ephemeral worktree for local preview.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewPrInput {
+    pub workspace_id: WorkspaceId,
+    pub repo: ForgeRepoRef,
+    pub pr_number: u64,
+    pub head_ref: String,
+    #[serde(default)]
+    pub is_cross_repository: bool,
+    /// Must be `true` when `is_cross_repository` is true (§5.3 fork isolation invariant).
+    #[serde(default)]
+    pub confirmed_external_fork: bool,
+    #[serde(default)]
+    pub preview_url: Option<String>,
+}
+
+/// Result of provisioning an ephemeral PR preview worktree.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewPrOutcome {
+    pub workspace_id: WorkspaceId,
+    pub pr_number: u64,
+    pub branch_name: String,
+    pub worktree_path: String,
+    #[serde(default)]
+    pub preview_url: Option<String>,
+}
+
+/// Input to tear down an ephemeral PR preview worktree.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TeardownPrPreviewInput {
+    pub workspace_id: WorkspaceId,
+    pub worktree_path: String,
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Summary of startup/explicit unknown-ledger reconciliation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeLedgerReconcileSummary {
+    pub inspected: u32,
+    pub reconciled_committed: u32,
+    pub reconciled_not_executed: u32,
+    pub still_unknown: u32,
+}
+
+/// GitHub Projects V2 board item (P3).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeProjectItem {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    #[serde(default)]
+    pub entity_kind: Option<ForgeEntityKind>,
+    #[serde(default)]
+    pub entity_number: Option<u64>,
+    #[serde(default)]
+    pub repo_full_name: Option<String>,
+    #[serde(default)]
+    pub html_url: Option<String>,
+    #[serde(default)]
+    pub assignees: Vec<String>,
+}
+
+/// Column grouping items by `Status` on a GitHub Projects V2 board.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeProjectColumn {
+    pub name: String,
+    #[serde(default)]
+    pub items: Vec<ForgeProjectItem>,
+}
+
+/// GitHub Projects V2 board snapshot (P3).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeProjectBoard {
+    pub id: String,
+    pub number: u64,
+    pub title: String,
+    #[serde(default)]
+    pub html_url: String,
+    #[serde(default)]
+    pub columns: Vec<ForgeProjectColumn>,
+}
+
 /// Authoritative RPC action routed over LAN/Relay E2EE transport to `RemoteForgeService`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -929,6 +1029,11 @@ pub enum RemoteForgeAction {
         repo: Option<ForgeRepoRef>,
         limit: u32,
     },
+    ListProjectBoards {
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        limit: u32,
+    },
     CreateChangeRequest {
         idempotency_key: String,
         input: CreateChangeRequestInput,
@@ -940,6 +1045,10 @@ pub enum RemoteForgeAction {
     MergeChangeRequest {
         idempotency_key: String,
         input: MergeChangeRequestInput,
+    },
+    CloseChangeRequest {
+        idempotency_key: String,
+        input: CloseChangeRequestInput,
     },
     PostComment {
         idempotency_key: String,
@@ -992,6 +1101,13 @@ pub enum RemoteForgeAction {
     DispatchIssueToBot {
         input: DispatchIssueToBotInput,
     },
+    PreviewPr {
+        input: PreviewPrInput,
+    },
+    TeardownPrPreview {
+        input: TeardownPrPreviewInput,
+    },
+    ReconcileUnknownLedger,
 }
 
 impl RemoteForgeAction {
@@ -1009,6 +1125,7 @@ impl RemoteForgeAction {
                 | Self::ListCiRuns { .. }
                 | Self::GetFailedLogTail { .. }
                 | Self::ListReleases { .. }
+                | Self::ListProjectBoards { .. }
                 | Self::ListReviewDrafts { .. }
                 | Self::ListSessionLinks { .. }
                 | Self::ListPendingCleanupOffers
