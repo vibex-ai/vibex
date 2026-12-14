@@ -11,7 +11,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use vibex_core::{
     AgentQuotaStatus, AgentQuotaWindow, AgentSubscriptionQuota, AgentTokenUsage, unix_timestamp_ms,
@@ -157,7 +157,7 @@ pub fn render_composer_usage_hover_card(
                         .xsmall()
                         .ghost()
                         .compact()
-                        .icon(IconName::Redo2)
+                        .icon(crate::theme::refresh_icon())
                         .disabled(model.quota_loading)
                         .tooltip(locale::text_for(
                             locale,

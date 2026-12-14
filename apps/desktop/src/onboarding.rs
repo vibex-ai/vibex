@@ -262,6 +262,7 @@ pub enum OnboardingAgentStatus {
 pub struct OnboardingState {
     pub open: bool,
     pub reentry: bool,
+    pub suspended_for_config: bool,
     pub step: OnboardingStep,
     pub welcome_showcase_surface: WelcomeShowcaseSurface,
     pub welcome_showcase_hovered: Option<WelcomeShowcaseSurface>,
@@ -286,6 +287,7 @@ impl OnboardingState {
         Self {
             open,
             reentry: false,
+            suspended_for_config: false,
             step: OnboardingStep::from_index(initial_step),
             welcome_showcase_surface: WelcomeShowcaseSurface::Desktop,
             welcome_showcase_hovered: None,
@@ -1011,7 +1013,7 @@ fn render_welcome_step(show_showcase: bool, content_width: f32, cx: &App) -> Any
         Named(IconName),
     }
 
-    let features: [(WelcomeFeatureIcon, &str); 12] = [
+    let features: [(WelcomeFeatureIcon, &str); 6] = [
         (
             WelcomeFeatureIcon::Path("icons/vibex/sparkles.svg"),
             locale::text(
@@ -1055,46 +1057,6 @@ fn render_welcome_step(show_showcase: bool, content_width: f32, cx: &App) -> Any
                 "共享供应商与本地网关",
                 "共用供應商與本機閘道",
             ),
-        ),
-        (
-            WelcomeFeatureIcon::Path("icons/vibex/monitor.svg"),
-            locale::text(
-                "Browser / Desktop / Phone Control",
-                "浏览器/电脑/手机控制",
-                "瀏覽器/電腦/手機控制",
-            ),
-        ),
-        (
-            WelcomeFeatureIcon::Path("icons/vibex/square-terminal.svg"),
-            locale::text("Vibex TUI", "Vibex TUI 端", "Vibex TUI 端"),
-        ),
-        (
-            WelcomeFeatureIcon::Path("icons/vibex/server.svg"),
-            locale::text(
-                "Remote Instances & Multi-Host",
-                "远程实例与多机互联",
-                "遠端執行個體與多機互連",
-            ),
-        ),
-        (
-            WelcomeFeatureIcon::Path("icons/vibex/puzzle.svg"),
-            locale::text(
-                "MCP / Skill / Prompt Hub",
-                "MCP/Skill/Prompt 管理与市场",
-                "MCP/Skill/Prompt 管理與市場",
-            ),
-        ),
-        (
-            WelcomeFeatureIcon::Path("icons/vibex/workflow.svg"),
-            locale::text(
-                "External Control · AI Drives AI",
-                "外部控制实现AI控制AI",
-                "外部控制實現AI控制AI",
-            ),
-        ),
-        (
-            WelcomeFeatureIcon::Path("icons/vibex/chart-column.svg"),
-            locale::text("Usage Analytics", "用量统计", "用量統計"),
         ),
     ];
 
@@ -1820,7 +1782,7 @@ fn render_agents_step(workbench: &VibexWorkbench, cx: &mut Context<VibexWorkbenc
                                 .xsmall()
                                 .ghost()
                                 .disabled(refreshing)
-                                .icon(Icon::default().path("icons/vibex/rotate-ccw.svg"))
+                                .icon(crate::theme::refresh_icon())
                                 .label(if refreshing {
                                     locale::text("Checking", "检测中", "偵測中")
                                 } else {
@@ -2033,13 +1995,7 @@ fn render_agent_card(
             .outline()
             .label(locale::text("Configure", "去配置", "去設定"))
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.complete_onboarding_with_action(
-                    Some(OnboardingPostAction::OpenAgentAuth(
-                        agent_id_for_auth.clone(),
-                    )),
-                    window,
-                    cx,
-                );
+                this.suspend_onboarding_for_agent_config(agent_id_for_auth.clone(), window, cx);
             }))
             .into_any_element()
         }

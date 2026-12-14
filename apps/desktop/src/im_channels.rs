@@ -1079,6 +1079,16 @@ fn row_text(title: impl IntoElement, description: Option<String>, cx: &App) -> A
         .into_any_element()
 }
 
+impl ImChannelsView {
+    /// Returns true when the page renders its two-column split layout with
+    /// dedicated inner scroll regions and therefore must not sit inside an
+    /// outer scrolling settings viewport.
+    pub fn owns_internal_scroll(&self, viewport_width: f32) -> bool {
+        !self.channels.is_empty()
+            && settings_page_width(viewport_width) >= CHANNEL_LANE_MIN_PAGE_WIDTH
+    }
+}
+
 impl Render for ImChannelsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.loaded && !self.loading {
@@ -1088,7 +1098,8 @@ impl Render for ImChannelsView {
 
         let foreground = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
-        let page_width = settings_page_width(f32::from(window.viewport_size().width));
+        let viewport_width = f32::from(window.viewport_size().width);
+        let page_width = settings_page_width(viewport_width);
         // The lane and the work area only split once the page is wide enough
         // to give both a readable column; below that they stack and the page
         // itself scrolls.
@@ -1098,7 +1109,7 @@ impl Render for ImChannelsView {
         // put and the lane and the work area each scroll what does not fit.
         // The settings viewport above must not scroll as well, or a wheel over
         // a column would move the page's title out from under the reader.
-        let split = has_channels && wide;
+        let split = self.owns_internal_scroll(viewport_width);
 
         let header = h_flex()
             .w_full()

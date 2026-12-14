@@ -169,6 +169,7 @@ pub struct UsageView {
     /// range that was selected before the latest switch. Registered when the
     /// range changes so a switch reads as one move instead of a jump.
     range_thumb_from: usize,
+    show_weekday_heatmap: bool,
     table: Option<Entity<TableState<UsageTableDelegate>>>,
     generation: u64,
     refresh_task: Option<Task<()>>,
@@ -186,6 +187,7 @@ impl UsageView {
         Self {
             backend: None,
             range_thumb_from: usage_range_index(request.range),
+            show_weekday_heatmap: false,
             request,
             statistics: None,
             loading: false,
@@ -574,7 +576,7 @@ impl UsageView {
                             .small()
                             .secondary()
                             .compact()
-                            .icon(IconName::Redo2)
+                            .icon(crate::theme::refresh_icon())
                             .disabled(self.loading && self.quotas_loading)
                             .tooltip(locale::text(
                                 "Refresh usage and quotas",
@@ -842,11 +844,13 @@ impl UsageView {
     fn render_summary(
         &self,
         aggregate: &AgentUsageAggregate,
+        trend_buckets: &[vibex_core::AgentUsageTrendBucket],
         viewport_width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let columns = summary_columns(viewport_width);
         let is_dark = cx.theme().is_dark();
+        let period_delta = compute_period_trend_delta(trend_buckets);
         // Turns and API requests differ by two orders of magnitude on agentic
         // adapters, so the tile names whichever it shows. A per-request sum
         // covering only the turns of the adapters that report one would
@@ -950,6 +954,8 @@ impl UsageView {
                     theme::semantic_color("chart-1", is_dark),
                     &aggregate.total_tokens,
                     total_subtext,
+                    period_delta,
+                    true,
                     cx,
                 ),
                 summary_metric(
@@ -963,6 +969,8 @@ impl UsageView {
                         format_full_number(request_value)
                     )),
                     false,
+                    None,
+                    false,
                     cx,
                 ),
                 summary_metric_value(
@@ -971,6 +979,8 @@ impl UsageView {
                     theme::semantic_color("chart-3", is_dark),
                     &aggregate.input_tokens,
                     input_share,
+                    None,
+                    false,
                     cx,
                 ),
                 summary_metric_value(
@@ -979,6 +989,8 @@ impl UsageView {
                     theme::semantic_color("chart-4", is_dark),
                     &aggregate.output_tokens,
                     output_share,
+                    None,
+                    false,
                     cx,
                 ),
                 summary_metric_value(
@@ -987,6 +999,8 @@ impl UsageView {
                     theme::semantic_color("chart-5", is_dark),
                     &aggregate.cached_tokens,
                     cached_subtext,
+                    None,
+                    false,
                     cx,
                 ),
                 summary_metric(
@@ -1005,6 +1019,8 @@ impl UsageView {
                         )
                     }),
                     aggregate.cache_hit_rate.basis_points.is_none(),
+                    None,
+                    true,
                     cx,
                 ),
             ])
@@ -1303,7 +1319,7 @@ impl UsageView {
                         Button::new("usage-quota-refresh")
                             .small()
                             .secondary()
-                            .icon(IconName::Redo2)
+                            .icon(crate::theme::refresh_icon())
                             .label(if self.quotas_loading {
                                 locale::text("Checking...", "查询中...", "查詢中...")
                             } else {
@@ -1805,32 +1821,63 @@ impl UsageView {
             );
         }
 
+        let expanded = self.show_weekday_heatmap;
+        let toggle_label = if expanded {
+            locale::text("Hide", "收起", "收合")
+        } else {
+            locale::text("Show grid", "展开时段热力图", "展開時段熱力圖")
+        };
+
         Some(
             usage_card(cx)
                 .gap_2p5()
                 .px_4()
-                .py_3p5()
+                .py_3()
                 .child(
                     h_flex()
                         .w_full()
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(div().text_sm().font_semibold().child(locale::text(
-                            "Activity by hour of week",
-                            "按时段活跃分布",
-                            "按時段活躍分佈",
-                        )))
-                        .children(peak_badge.map(|text| {
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(text)
-                        })),
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .items_center()
+                                .gap_2()
+                                .child(div().text_sm().font_semibold().child(locale::text(
+                                    "Activity by hour of week",
+                                    "按时段活跃分布",
+                                    "按時段活躍分佈",
+                                )))
+                                .children(peak_badge.map(|text| {
+                                    div()
+                                        .text_xs()
+                                        .font_features(crate::typography::tabular_numerals())
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(text)
+                                })),
+                        )
+                        .child(
+                            Button::new("usage-toggle-weekday-heatmap")
+                                .xsmall()
+                                .ghost()
+                                .label(toggle_label)
+                                .icon(if expanded {
+                                    IconName::ChevronUp
+                                } else {
+                                    IconName::ChevronDown
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_weekday_heatmap = !this.show_weekday_heatmap;
+                                    cx.notify();
+                                })),
+                        ),
                 )
-                .child(rows)
-                .child(hour_axis)
-                .child(render_heatmap_legend(cx))
+                .when(expanded, |card| {
+                    card.child(rows)
+                        .child(hour_axis)
+                        .child(render_heatmap_legend(cx))
+                })
                 .into_any_element(),
         )
     }
@@ -2024,13 +2071,7 @@ impl UsageView {
 /// stay with the caller — the trend card is inset, the dimension card clips its
 /// table.
 fn usage_card(cx: &App) -> gpui::Div {
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .rounded_lg()
-        .border_1()
-        .border_color(cx.theme().border)
-        .bg(theme::semantic_color("card", cx.theme().is_dark()).opacity(0.72))
+    theme::grouped_card(cx)
 }
 
 impl Render for UsageView {
@@ -2059,10 +2100,15 @@ impl Render for UsageView {
                         .gap_4()
                         .children(status)
                         .child(self.render_toolbar(window, cx))
-                        .child(self.render_summary(&statistics.totals, viewport_width, cx))
+                        .children(subscription_quotas)
+                        .child(self.render_summary(
+                            &statistics.totals,
+                            &statistics.trend_buckets,
+                            viewport_width,
+                            cx,
+                        ))
                         .child(self.render_trend(&statistics, viewport_width, cx))
                         .child(self.render_insights_grid(&statistics, viewport_width, cx))
-                        .children(subscription_quotas)
                         .children(weekday_heatmap)
                         .child(self.render_dimensions(window, cx))
                         .into_any_element()
@@ -2095,6 +2141,7 @@ impl Render for UsageView {
                                     cx,
                                 )),
                         )
+                        .children(subscription_quotas)
                         .child(
                             div()
                                 .grid()
@@ -2113,7 +2160,6 @@ impl Render for UsageView {
                                 .child(skeleton::skeleton_bar(24.0, 0.34, cx))
                                 .child(skeleton::skeleton_bar(USAGE_CHART_HEIGHT, 1.0, cx)),
                         )
-                        .children(subscription_quotas)
                         .child(
                             usage_card(cx)
                                 .overflow_hidden()
@@ -2194,7 +2240,7 @@ impl Render for UsageView {
                     .overflow_y_scrollbar()
                     .p_4()
                     .pb_6()
-                    .child(content),
+                    .child(div().w_full().max_w(px(1240.0)).mx_auto().child(content)),
             )
     }
 }
@@ -2345,12 +2391,38 @@ fn usage_filter_trigger_label(
     }
 }
 
+/// Compares the second half of `buckets` against the first half to compute a
+/// real period-over-period percentage change in total tokens (no fake cost
+/// fields). Returns `None` when fewer than 2 buckets exist or the earlier half
+/// had zero tokens.
+fn compute_period_trend_delta(buckets: &[vibex_core::AgentUsageTrendBucket]) -> Option<f64> {
+    if buckets.len() < 2 {
+        return None;
+    }
+    let split = buckets.len() / 2;
+    let earlier: u64 = buckets[..split]
+        .iter()
+        .filter_map(|bucket| bucket.aggregate.total_tokens.value)
+        .sum();
+    let recent: u64 = buckets[split..]
+        .iter()
+        .filter_map(|bucket| bucket.aggregate.total_tokens.value)
+        .sum();
+    if earlier == 0 {
+        return None;
+    }
+    Some(((recent as f64 - earlier as f64) / earlier as f64) * 100.0)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn summary_metric_value(
     id: &'static str,
     label: &'static str,
     accent: Hsla,
     metric: &AgentUsageMetricValue,
     subtext: String,
+    delta_percent: Option<f64>,
+    primary: bool,
     cx: &mut Context<UsageView>,
 ) -> AnyElement {
     let display_value = metric
@@ -2378,6 +2450,8 @@ fn summary_metric_value(
         subtext,
         tooltip,
         metric.value.is_none(),
+        delta_percent,
+        primary,
         cx,
     )
 }
@@ -2391,8 +2465,32 @@ fn summary_metric(
     subtext: String,
     tooltip: Option<String>,
     unknown: bool,
+    delta_percent: Option<f64>,
+    primary: bool,
     cx: &mut Context<UsageView>,
 ) -> AnyElement {
+    let delta_badge = delta_percent.map(|delta| {
+        let rounded = delta.round() as i64;
+        let (text, color) = if rounded > 0 {
+            (format!("+{rounded}%"), cx.theme().warning)
+        } else if rounded < 0 {
+            (format!("{rounded}%"), cx.theme().success)
+        } else {
+            ("0%".to_string(), cx.theme().muted_foreground)
+        };
+        div()
+            .flex_none()
+            .px_1p5()
+            .py(px(1.0))
+            .rounded_sm()
+            .bg(color.opacity(0.14))
+            .text_color(color)
+            .text_size(px(10.5))
+            .font_medium()
+            .font_features(crate::typography::tabular_numerals())
+            .child(text)
+    });
+
     v_flex()
         .id(SharedString::from(format!("usage-summary-{id}")))
         .min_w_0()
@@ -2400,8 +2498,16 @@ fn summary_metric(
         .gap_1p5()
         .rounded_lg()
         .border_1()
-        .border_color(cx.theme().border)
-        .bg(theme::semantic_color("card", cx.theme().is_dark()).opacity(0.76))
+        .border_color(if primary {
+            accent.opacity(0.32)
+        } else {
+            cx.theme().border
+        })
+        .bg(if primary {
+            theme::module_tile_surface(cx.theme().is_dark())
+        } else {
+            theme::module_surface(cx.theme().is_dark())
+        })
         .px_3p5()
         .py_3()
         .when_some(tooltip, |tile, tip| {
@@ -2411,11 +2517,19 @@ fn summary_metric(
             h_flex()
                 .min_w_0()
                 .items_center()
+                .justify_between()
                 .gap_1p5()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(div().size(px(7.0)).flex_none().rounded_full().bg(accent))
-                .child(div().min_w_0().truncate().child(label)),
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(div().size(px(7.0)).flex_none().rounded_full().bg(accent))
+                        .child(div().min_w_0().truncate().child(label)),
+                )
+                .children(delta_badge),
         )
         .child(
             div()
@@ -2423,6 +2537,7 @@ fn summary_metric(
                 .text_2xl()
                 .line_height(gpui::relative(1.15))
                 .font_semibold()
+                .font_features(crate::typography::tabular_numerals())
                 .when(unknown, |this| this.text_color(cx.theme().muted_foreground))
                 .child(value),
         )
@@ -2430,6 +2545,7 @@ fn summary_metric(
             div()
                 .truncate()
                 .text_size(px(11.0))
+                .font_features(crate::typography::tabular_numerals())
                 .text_color(cx.theme().muted_foreground)
                 .child(subtext),
         )
@@ -4027,6 +4143,7 @@ fn usage_table_value_cell(
             div()
                 .truncate()
                 .text_xs()
+                .font_features(crate::typography::tabular_numerals())
                 .when(unknown, |this| this.text_color(cx.theme().muted_foreground))
                 .child(value),
         );

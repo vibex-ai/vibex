@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use crate::typography::{apply_code_font_weight, apply_terminal_visuals};
 use gpui::{App, Hsla, Window, WindowAppearance, px};
 use gpui_component::{
-    Theme, ThemeMode as ComponentThemeMode,
+    IconName, Theme, ThemeMode as ComponentThemeMode,
     highlighter::{HighlightTheme, HighlightThemeStyle},
 };
 use vibex_desktop_model::{AppearanceUiState, ThemeMode, ThemeSelection};
@@ -292,16 +292,42 @@ fn state_wash(is_dark: bool, alpha: f32) -> Hsla {
 /// the wash in the theme's family, low enough that it never reads as a color.
 const WASH_CHROMA_SCALE: f32 = 0.35;
 
+/// Appearance-calibrated wash alphas. Light surfaces turn muddy under dark-mode
+/// scrim opacities, so light stays subtle while dark keeps clear elevation.
+const HOVER_WASH_ALPHA_LIGHT: f32 = 0.045;
+const HOVER_WASH_ALPHA_DARK: f32 = 0.065;
+const ACTIVE_WASH_ALPHA_LIGHT: f32 = 0.075;
+const ACTIVE_WASH_ALPHA_DARK: f32 = 0.105;
+
 /// Hover wash for interactive rows, buttons, and tabs (theme-independent —
 /// callers blending it per-frame through `motion::hover_blend` need a value,
 /// not a borrow of the global theme).
 pub fn hover_wash(is_dark: bool) -> Hsla {
-    state_wash(is_dark, 0.11)
+    state_wash(
+        is_dark,
+        if is_dark {
+            HOVER_WASH_ALPHA_DARK
+        } else {
+            HOVER_WASH_ALPHA_LIGHT
+        },
+    )
 }
 
 /// Active/pressed and selected wash.
 pub fn active_wash(is_dark: bool) -> Hsla {
-    state_wash(is_dark, 0.16)
+    state_wash(
+        is_dark,
+        if is_dark {
+            ACTIVE_WASH_ALPHA_DARK
+        } else {
+            ACTIVE_WASH_ALPHA_LIGHT
+        },
+    )
+}
+
+/// Shared semantic glyph for refresh/reload controls across desktop surfaces.
+pub fn refresh_icon() -> IconName {
+    IconName::RefreshCw
 }
 
 /// How far the tab-strip plate leans from the page toward `muted`.
@@ -328,6 +354,11 @@ pub fn tab_strip_plate(theme: &Theme) -> Hsla {
         .background
         .blend(theme.muted.opacity(TAB_STRIP_PLATE_MIX))
 }
+
+/// The shared top-bar baseline height across workbench panes (Session Group tab
+/// strip, Editor tab strip, Terminal header, and Right Rail header), so their
+/// horizontal dividers align on a single 36px baseline.
+pub const WORKBENCH_PANE_HEADER_HEIGHT: f32 = 36.0;
 
 /// The fill a module panel paints behind its rows.
 ///
@@ -366,6 +397,21 @@ pub fn module_surface(is_dark: bool) -> Hsla {
 /// the cards laid on it.
 pub fn module_tile_surface(is_dark: bool) -> Hsla {
     semantic_color("card", is_dark)
+}
+
+/// Shared grouped card container for secondary surfaces (Usage, Remote Access,
+/// Operator Access, Management), keeping corner radius, border hairline, and
+/// surface tone uniform across the desktop app.
+pub fn grouped_card(cx: &App) -> gpui::Div {
+    use gpui::Styled as _;
+    let theme = Theme::global(cx);
+    gpui_component::v_flex()
+        .w_full()
+        .min_w_0()
+        .rounded_lg()
+        .border_1()
+        .border_color(theme.border)
+        .bg(module_surface(theme.is_dark()))
 }
 
 /// The native appearance a theme asks the platform's window chrome to adopt.
@@ -1105,14 +1151,30 @@ mod tests {
 
     #[test]
     fn state_washes_flip_tone_between_appearances() {
-        for (is_dark, wash_channel) in [(true, 0.92_f32), (false, 0.10)] {
+        for (is_dark, wash_channel, hover_alpha, active_alpha) in [
+            (
+                true,
+                0.92_f32,
+                HOVER_WASH_ALPHA_DARK,
+                ACTIVE_WASH_ALPHA_DARK,
+            ),
+            (
+                false,
+                0.10_f32,
+                HOVER_WASH_ALPHA_LIGHT,
+                ACTIVE_WASH_ALPHA_LIGHT,
+            ),
+        ] {
             let hover = hover_wash(is_dark);
             assert_eq!(hover.l, wash_channel);
-            assert!((hover.a - 0.11).abs() < 1e-6);
+            assert!((hover.a - hover_alpha).abs() < 1e-6);
             let active = active_wash(is_dark);
             assert_eq!(active.l, wash_channel);
-            assert!((active.a - 0.16).abs() < 1e-6);
+            assert!((active.a - active_alpha).abs() < 1e-6);
+            assert!(active.a > hover.a);
         }
+        assert!(hover_wash(false).a < hover_wash(true).a);
+        assert!(active_wash(false).a < active_wash(true).a);
     }
 
     /// A folder tab is filled with the page color, so a strip plate that lands
@@ -1186,9 +1248,54 @@ mod tests {
         // guard: a test that points them at a named variant would otherwise
         // make the locked defaults look like that variant's block.
         let _guard = slot_guard();
-        assert_eq!(
-            shared_highlight_theme(GpuiThemeMode::Light).style,
-            HighlightTheme::default_light().style
+        let light_theme = shared_highlight_theme(GpuiThemeMode::Light);
+        let light = &light_theme.style;
+        assert_ne!(
+            *light,
+            HighlightTheme::default_light().style,
+            "vibex-light uses Vibex's modern syntax palette rather than gpui-component's legacy TextMate colors"
+        );
+        let fg = light.editor_foreground.expect("light editor foreground");
+        assert!(
+            fg.l > 0.10 && fg.l < 0.25,
+            "light editor foreground should be soft charcoal rather than pure black: {fg:?}"
+        );
+        let comment = light
+            .syntax
+            .comment
+            .and_then(|s| gpui::HighlightStyle::from(s).color)
+            .expect("light comment color");
+        assert!(
+            comment.s < 0.20,
+            "light comments should stay muted neutral rather than saturated blue: {comment:?}"
+        );
+        assert!(
+            light
+                .syntax
+                .keyword
+                .and_then(|s| gpui::HighlightStyle::from(s).color)
+                .is_some()
+        );
+        assert!(
+            light
+                .syntax
+                .function
+                .and_then(|s| gpui::HighlightStyle::from(s).color)
+                .is_some()
+        );
+        assert!(
+            light
+                .syntax
+                .string
+                .and_then(|s| gpui::HighlightStyle::from(s).color)
+                .is_some()
+        );
+        assert!(
+            light
+                .syntax
+                .type_
+                .and_then(|s| gpui::HighlightStyle::from(s).color)
+                .is_some()
         );
         assert_eq!(
             shared_highlight_theme(GpuiThemeMode::Dark).style,

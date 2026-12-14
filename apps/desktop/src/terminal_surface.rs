@@ -9,6 +9,7 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 
+use crate::locale;
 use crate::theme;
 use crate::typography::code_font_weight;
 use gpui::{
@@ -21,11 +22,12 @@ use gpui::{
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, ElementExt as _, Icon, IconName, Selectable as _,
-    Sizable as _,
+    Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     empty::{Empty, EmptyDescription, EmptyHeader},
     h_flex,
     input::{Input, InputEvent, InputState},
+    menu::{DropdownMenu as _, PopupMenuItem},
     tab::{Tab, TabBar},
     v_flex,
 };
@@ -612,7 +614,7 @@ impl TerminalSurface {
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .submit_on_enter(true)
-                .placeholder("Search terminal")
+                .placeholder(locale::text("Search terminal", "搜索终端", "搜尋終端"))
         });
         let focus = cx.focus_handle();
         let focus_in = cx.on_focus_in(&focus, window, |this, window, cx| {
@@ -2402,111 +2404,50 @@ impl TerminalSurface {
         cx.notify();
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let has_selection = self.selection_text.is_some();
-        let has_link = self.active_hyperlink.is_some();
-        h_flex()
-            .min_h(px(38.0))
-            .flex_none()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .when(self.mode.shows_chrome(), |toolbar| {
-                toolbar
-                    .child(
-                        Button::new("terminal-new-tab")
-                            .small()
-                            .ghost()
-                            .icon(IconName::Plus)
-                            .tooltip("New terminal")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.new_tab(None, window, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("terminal-restart")
-                            .small()
-                            .ghost()
-                            .icon(IconName::Replace)
-                            .tooltip("Restart terminal")
-                            .disabled(self.active_tab.is_none())
-                            .on_click(cx.listener(|this, _, _, cx| this.restart_active(cx))),
-                    )
-                    .child(
-                        Button::new("terminal-close")
-                            .small()
-                            .ghost()
-                            .icon(IconName::Close)
-                            .tooltip("Close terminal")
-                            .disabled(self.active_tab.is_none())
-                            .on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.close_active_tab(window, cx)
-                                }),
-                            ),
-                    )
-            })
-            .child(
-                Button::new("terminal-search")
-                    .small()
-                    .ghost()
-                    .icon(IconName::Search)
-                    .tooltip("Search terminal")
-                    .selected(self.search_open)
-                    .disabled(self.active_tab.is_none())
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_search(window, cx))),
-            )
-            .child(
-                Button::new("terminal-copy")
-                    .small()
-                    .ghost()
-                    .label("Copy")
-                    .disabled(!has_selection)
-                    .on_click(cx.listener(|this, _, _, cx| this.copy_selection(cx))),
-            )
-            .child(
-                Button::new("terminal-paste")
-                    .small()
-                    .ghost()
-                    .label("Paste")
-                    .disabled(self.active_tab.is_none())
-                    .on_click(cx.listener(|this, _, _, cx| this.paste_clipboard(cx))),
-            )
-            .when(has_link, |toolbar| {
-                toolbar.child(
-                    Button::new("terminal-open-link")
-                        .small()
-                        .ghost()
-                        .icon(IconName::ExternalLink)
-                        .label("Open link")
-                        .on_click(cx.listener(|this, _, _, cx| this.open_hyperlink(cx))),
-                )
-            })
-            .child(div().flex_1())
-            .children(available_shells().into_iter().map(|(label, path)| {
-                Button::new(format!("terminal-shell-{label}"))
-                    .small()
-                    .ghost()
-                    .label(label)
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.switch_shell(path.clone(), cx)),
-                    )
-            }))
-            .into_any_element()
+    fn active_shell_label(&self, shells: &[(String, String)]) -> String {
+        let active_shell = self
+            .active_tab
+            .and_then(|index| self.tabs.get(index))
+            .map(|tab| tab.session.shell.as_str());
+        if let Some(shell) = active_shell {
+            if let Some((label, _)) = shells.iter().find(|(_, path)| shell_matches(shell, path)) {
+                return label.clone();
+            }
+            if let Some(name) = Path::new(shell).file_name().and_then(|name| name.to_str())
+                && !name.is_empty()
+            {
+                return name.to_string();
+            }
+        }
+        shells
+            .first()
+            .map(|(label, _)| label.clone())
+            .unwrap_or_else(|| "shell".to_string())
     }
 
-    fn render_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let active = self.active_tab;
+        let has_tab = active.is_some();
+        let has_selection = self.selection_text.is_some();
+        let has_link = self.active_hyperlink.is_some();
+        let shells = available_shells();
+        let active_shell_path = active
+            .and_then(|index| self.tabs.get(index))
+            .map(|tab| tab.session.shell.clone());
+        let active_shell_label = self.active_shell_label(&shells);
+        let shell_entity = cx.weak_entity();
+        let more_entity = cx.weak_entity();
+
         // The folder bar draws the selected tab's shape; the plate behind it is
         // what the shape rises out of. Every tab strip in the app takes the same
-        // plate, so the editor and the terminal read as one kind of strip.
+        // plate and 36px baseline height so editor, session, and terminal strips
+        // read as one surface.
         h_flex()
             .id("terminal-tab-strip")
-            .h(px(36.0))
+            .h(px(theme::WORKBENCH_PANE_HEADER_HEIGHT))
             .flex_none()
             .min_w_0()
+            .items_center()
             .bg(theme::tab_strip_plate(cx.theme()))
             .border_b_1()
             .border_color(cx.theme().border)
@@ -2514,7 +2455,6 @@ impl TerminalSurface {
                 TabBar::new("terminal-tab-bar")
                     .folder()
                     .h_full()
-                    .flex_1()
                     .min_w_0()
                     .bg(cx.theme().transparent)
                     .when_some(active, |bar, index| bar.selected_index(index))
@@ -2536,18 +2476,178 @@ impl TerminalSurface {
                                     .child(Icon::new(IconName::SquareTerminal).small())
                                     .child(title),
                             )
-                            .suffix(div().pl_1().text_xs().child(status))
+                            .when(tab.session.status != TerminalStatus::Running, |this| {
+                                this.suffix(
+                                    div()
+                                        .pl_1()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(status),
+                                )
+                            })
                     }))
                     .on_click(cx.listener(|this, index: &usize, window, cx| {
                         this.select_tab(*index, window, cx)
                     })),
+            )
+            .child(
+                Button::new("terminal-new-tab")
+                    .xsmall()
+                    .ghost()
+                    .compact()
+                    .ml_1()
+                    .flex_none()
+                    .icon(IconName::Plus)
+                    .text_color(cx.theme().muted_foreground)
+                    .tooltip(locale::text("New terminal", "新建终端", "新增終端"))
+                    .on_click(cx.listener(|this, _, window, cx| this.new_tab(None, window, cx))),
+            )
+            .child(div().flex_1().min_w_0())
+            .child(
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .pr_1p5()
+                    .when(!shells.is_empty(), |actions| {
+                        let shells_for_menu = shells.clone();
+                        let active_shell_for_menu = active_shell_path.clone();
+                        actions.child(
+                            Button::new("terminal-shell-picker")
+                                .xsmall()
+                                .ghost()
+                                .compact()
+                                .disabled(!has_tab)
+                                .text_color(cx.theme().muted_foreground)
+                                .tooltip(locale::text("Switch shell", "切换 Shell", "切換 Shell"))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .child(active_shell_label.clone()),
+                                        )
+                                        .child(Icon::new(IconName::ChevronDown).xsmall()),
+                                )
+                                .dropdown_menu(move |mut menu, _, _| {
+                                    for (label, path) in &shells_for_menu {
+                                        let is_active = active_shell_for_menu
+                                            .as_deref()
+                                            .is_some_and(|current| shell_matches(current, path));
+                                        let entity = shell_entity.clone();
+                                        let target_path = path.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(label.clone())
+                                                .checked(is_active)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = entity.update(cx, |this, cx| {
+                                                        this.switch_shell(target_path.clone(), cx);
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                    menu
+                                })
+                                .anchor(gpui::Anchor::TopRight),
+                        )
+                    })
+                    .child(
+                        Button::new("terminal-search")
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .icon(IconName::Search)
+                            .tooltip(locale::text("Search terminal", "搜索终端", "搜尋終端"))
+                            .selected(self.search_open)
+                            .disabled(!has_tab)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_search(window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("terminal-restart")
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .icon(theme::refresh_icon())
+                            .tooltip(locale::text("Restart terminal", "重启终端", "重啟終端"))
+                            .disabled(!has_tab)
+                            .on_click(cx.listener(|this, _, _, cx| this.restart_active(cx))),
+                    )
+                    .when(has_link, |actions| {
+                        actions.child(
+                            Button::new("terminal-open-link")
+                                .xsmall()
+                                .ghost()
+                                .compact()
+                                .icon(IconName::ExternalLink)
+                                .tooltip(locale::text("Open link", "打开链接", "開啟連結"))
+                                .on_click(cx.listener(|this, _, _, cx| this.open_hyperlink(cx))),
+                        )
+                    })
+                    .child(
+                        Button::new("terminal-more-actions")
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .icon(IconName::Ellipsis)
+                            .tooltip(locale::text("Terminal actions", "终端操作", "終端操作"))
+                            .disabled(!has_tab)
+                            .dropdown_menu(move |menu, _, _| {
+                                let copy_entity = more_entity.clone();
+                                let paste_entity = more_entity.clone();
+                                let close_entity = more_entity.clone();
+                                menu.min_w(px(164.0))
+                                    .item(
+                                        PopupMenuItem::new(locale::text("Copy", "复制", "複製"))
+                                            .icon(IconName::Copy)
+                                            .disabled(!has_selection)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = copy_entity.update(cx, |this, cx| {
+                                                    this.copy_selection(cx);
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new(locale::text("Paste", "粘贴", "貼上"))
+                                            .disabled(!has_tab)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = paste_entity.update(cx, |this, cx| {
+                                                    this.paste_clipboard(cx);
+                                                });
+                                            }),
+                                    )
+                                    .separator()
+                                    .item(
+                                        PopupMenuItem::new(locale::text(
+                                            "Close terminal",
+                                            "关闭终端",
+                                            "關閉終端",
+                                        ))
+                                        .icon(IconName::Close)
+                                        .disabled(!has_tab)
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                let _ = close_entity.update(cx, |this, cx| {
+                                                    this.close_active_tab(window, cx);
+                                                });
+                                            },
+                                        ),
+                                    )
+                            })
+                            .anchor(gpui::Anchor::TopRight),
+                    ),
             )
             .into_any_element()
     }
 
     fn render_search(&self, cx: &mut Context<Self>) -> AnyElement {
         h_flex()
-            .h(px(40.0))
+            .h(px(34.0))
             .flex_none()
             .items_center()
             .gap_2()
@@ -2561,7 +2661,7 @@ impl TerminalSurface {
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(if self.search_matches.is_empty() {
-                        "0 matches".into()
+                        locale::text("0 matches", "0 个匹配", "0 個相符").into()
                     } else {
                         format!(
                             "{} / {}",
@@ -2572,19 +2672,21 @@ impl TerminalSurface {
             )
             .child(
                 Button::new("terminal-search-previous")
-                    .small()
+                    .xsmall()
                     .ghost()
+                    .compact()
                     .icon(IconName::ArrowUp)
-                    .tooltip("Previous match")
+                    .tooltip(locale::text("Previous match", "上一个匹配", "上一個相符"))
                     .disabled(self.search_matches.is_empty())
                     .on_click(cx.listener(|this, _, _, cx| this.select_previous_search_match(cx))),
             )
             .child(
                 Button::new("terminal-search-next")
-                    .small()
+                    .xsmall()
                     .ghost()
+                    .compact()
                     .icon(IconName::ArrowDown)
-                    .tooltip("Next match")
+                    .tooltip(locale::text("Next match", "下一个匹配", "下一個相符"))
                     .disabled(self.search_matches.is_empty())
                     .on_click(cx.listener(|this, _, _, cx| this.select_next_search_match(cx))),
             )
@@ -2595,8 +2697,11 @@ impl TerminalSurface {
         let Some(tab) = self.active_tab.and_then(|index| self.tabs.get(index)) else {
             return Empty::new()
                 .header(
-                    EmptyHeader::new()
-                        .description(EmptyDescription::new().child("Terminal is unavailable")),
+                    EmptyHeader::new().description(EmptyDescription::new().child(locale::text(
+                        "Terminal is unavailable",
+                        "终端不可用",
+                        "終端無法使用",
+                    ))),
                 )
                 .into_any_element();
         };
@@ -4354,9 +4459,7 @@ impl Render for TerminalSurface {
             })
             .text_color(cx.theme().foreground)
             .when(self.mode.shows_chrome(), |surface| {
-                surface
-                    .child(self.render_tabs(cx))
-                    .child(self.render_toolbar(cx))
+                surface.child(self.render_header(cx))
             })
             .when(self.search_open, |surface| {
                 surface.child(self.render_search(cx))
@@ -4490,10 +4593,10 @@ fn indexed_terminal_color(index: u8) -> Hsla {
 
 fn terminal_status_label(status: TerminalStatus) -> &'static str {
     match status {
-        TerminalStatus::Running => "running",
-        TerminalStatus::Exited => "exited",
-        TerminalStatus::Killed => "killed",
-        TerminalStatus::Stale => "stale",
+        TerminalStatus::Running => locale::text("running", "运行中", "執行中"),
+        TerminalStatus::Exited => locale::text("exited", "已退出", "已結束"),
+        TerminalStatus::Killed => locale::text("killed", "已终止", "已終止"),
+        TerminalStatus::Stale => locale::text("stale", "已失效", "已失效"),
     }
 }
 
@@ -4528,6 +4631,17 @@ pub(crate) fn available_shells() -> Vec<(String, String)> {
         .filter(|(_, path)| cfg!(target_os = "windows") || Path::new(path).exists())
         .map(|(label, path)| (label.to_string(), path.to_string()))
         .collect()
+}
+
+fn shell_matches(active: &str, candidate: &str) -> bool {
+    if active.eq_ignore_ascii_case(candidate) {
+        return true;
+    }
+    let active_name = Path::new(active).file_name().and_then(|name| name.to_str());
+    let candidate_name = Path::new(candidate)
+        .file_name()
+        .and_then(|name| name.to_str());
+    matches!((active_name, candidate_name), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
 }
 
 #[cfg(target_os = "linux")]

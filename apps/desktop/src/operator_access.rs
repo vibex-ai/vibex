@@ -1540,7 +1540,7 @@ impl OperatorAccessView {
                         Button::new("operator-access-refresh")
                             .small()
                             .ghost()
-                            .icon(IconName::RefreshCw)
+                            .icon(crate::theme::refresh_icon())
                             .tooltip(locale::text("Refresh", "刷新", "重新整理"))
                             .disabled(self.loading)
                             .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
@@ -3076,15 +3076,7 @@ fn card(
                     )
                 }),
         )
-        .child(
-            v_flex()
-                .w_full()
-                .min_w_0()
-                .rounded(px(12.0))
-                .bg(theme::module_surface(is_dark))
-                .p_4()
-                .child(body),
-        )
+        .child(theme::grouped_card(cx).p_4().child(body))
         .into_any_element()
 }
 

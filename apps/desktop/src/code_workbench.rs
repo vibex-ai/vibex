@@ -14557,11 +14557,14 @@ impl CodeWorkbench {
     fn render_preview_node(
         &mut self,
         node: PreviewSplitNode,
+        show_editor_chrome: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match node {
-            PreviewSplitNode::Pane { pane } => self.render_preview_pane(pane, window, cx),
+            PreviewSplitNode::Pane { pane } => {
+                self.render_preview_pane(pane, show_editor_chrome, window, cx)
+            }
             PreviewSplitNode::Split {
                 id,
                 direction,
@@ -14570,6 +14573,7 @@ impl CodeWorkbench {
             } => {
                 let weak = cx.weak_entity();
                 let resize_id = id.clone();
+                let child_count = children.len();
                 let mut group = match direction {
                     vibex_desktop_model::SplitDirection::Horizontal => h_resizable(id),
                     vibex_desktop_model::SplitDirection::Vertical => v_resizable(id),
@@ -14594,11 +14598,18 @@ impl CodeWorkbench {
                 });
                 for (index, child) in children.into_iter().enumerate() {
                     let ratio = sizes.get(index).copied().unwrap_or(0.5).clamp(0.05, 0.95);
+                    let child_owns_chrome = show_editor_chrome
+                        && match direction {
+                            vibex_desktop_model::SplitDirection::Horizontal => {
+                                index + 1 == child_count
+                            }
+                            vibex_desktop_model::SplitDirection::Vertical => index == 0,
+                        };
                     group = group.child(
                         resizable_panel()
                             .size(px(600.0 * ratio))
                             .size_range(px(140.0)..gpui::Pixels::MAX)
-                            .child(self.render_preview_node(child, window, cx)),
+                            .child(self.render_preview_node(child, child_owns_chrome, window, cx)),
                     );
                 }
                 group.into_any_element()
@@ -14609,6 +14620,7 @@ impl CodeWorkbench {
     fn render_preview_pane(
         &mut self,
         pane: PreviewPane,
+        show_editor_chrome: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -14665,6 +14677,9 @@ impl CodeWorkbench {
         let tabs_menu_pane_id = pane_id.clone();
         let terminal_available = self.workspace.is_some() && self.terminal_transport.is_some();
         let browser_available = self.workspace.is_some() && self.browser_transport.is_some();
+        let is_detached = self.preview_detached;
+        let is_fullscreen = self.preview_panel_fullscreen;
+        let new_browser_label = locale::text("New browser", "新建浏览器", "新增瀏覽器");
         // The file browser reads this machine's disk, so it is only offered
         // while the project itself is on this machine.
         let file_browser_available = self.local_workspace_root.is_some();
@@ -14702,12 +14717,15 @@ impl CodeWorkbench {
                     if !event.bounds.contains(&event.event.position) {
                         return;
                     }
-                    let header_bottom = event.bounds.origin.y + px(36.0);
+                    let header_bottom =
+                        event.bounds.origin.y + px(theme::WORKBENCH_PANE_HEADER_HEIGHT);
                     if event.event.position.y < header_bottom {
                         return;
                     }
                     let content_top = header_bottom;
-                    let content_height = (event.bounds.size.height - px(36.0)).max(px(1.0));
+                    let content_height = (event.bounds.size.height
+                        - px(theme::WORKBENCH_PANE_HEADER_HEIGHT))
+                    .max(px(1.0));
                     let rel_x = (event.event.position.x - event.bounds.origin.x)
                         / event.bounds.size.width.max(px(1.0));
                     let rel_y = (event.event.position.y - content_top) / content_height;
@@ -14779,9 +14797,10 @@ impl CodeWorkbench {
             .child(
                 tab_strip
                     .id(format!("preview-tab-strip:{pane_id}"))
-                    .h(px(36.0))
+                    .h(px(theme::WORKBENCH_PANE_HEADER_HEIGHT))
                     .flex_none()
                     .min_w_0()
+                    .items_center()
                     .overflow_hidden()
                     // The strip draws no bottom border. A border owns a layout
                     // row, and the strip paints its plate across that row, so
@@ -15027,6 +15046,129 @@ impl CodeWorkbench {
                                     )
                             }),
                     )
+                    .when(show_editor_chrome, |strip| {
+                        strip.child(
+                            h_flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_1()
+                                .pr_1p5()
+                                .child(div().mx_0p5().h(px(16.0)).w(px(1.0)).bg(cx.theme().border))
+                                .child(
+                                    Button::new("preview-new-terminal")
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .size(px(26.0))
+                                        .icon(IconName::SquareTerminal)
+                                        .tooltip(locale::text(
+                                            "New terminal",
+                                            "新建终端",
+                                            "新增終端",
+                                        ))
+                                        .debug_selector(|| "preview-new-terminal".to_string())
+                                        .disabled(!terminal_available)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.request_new_preview_terminal(
+                                                window.window_handle(),
+                                                None,
+                                                None,
+                                                cx,
+                                            )
+                                        })),
+                                )
+                                .child(
+                                    Button::new("preview-new-browser")
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .size(px(26.0))
+                                        .icon(IconName::Globe)
+                                        .tooltip(new_browser_label)
+                                        .accessibility_label(new_browser_label)
+                                        .debug_selector(|| "preview-new-browser".to_string())
+                                        .disabled(!browser_available)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_browser_new_tab(None, window, cx)
+                                        })),
+                                )
+                                .child(div().mx_0p5().h(px(16.0)).w(px(1.0)).bg(cx.theme().border))
+                                .child(
+                                    Button::new("toggle-preview-window")
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .size(px(26.0))
+                                        .icon(if is_detached {
+                                            IconName::PanelRightClose
+                                        } else {
+                                            IconName::ExternalLink
+                                        })
+                                        .tooltip(if is_detached {
+                                            locale::text(
+                                                "Dock editor into the main window",
+                                                "将编辑器嵌入主窗口",
+                                                "將編輯器嵌入主視窗",
+                                            )
+                                        } else {
+                                            locale::text(
+                                                "Pop out editor window",
+                                                "弹出编辑器窗口",
+                                                "彈出編輯器視窗",
+                                            )
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.request_preview_window(
+                                                window.window_handle(),
+                                                !is_detached,
+                                                cx,
+                                            )
+                                        })),
+                                )
+                                .when(!is_detached, |this| {
+                                    this.child(
+                                        Button::new("toggle-preview-fullscreen")
+                                            .xsmall()
+                                            .ghost()
+                                            .compact()
+                                            .size(px(26.0))
+                                            .icon(if is_fullscreen {
+                                                IconName::Minimize
+                                            } else {
+                                                IconName::Maximize
+                                            })
+                                            .tooltip(if is_fullscreen {
+                                                locale::text(
+                                                    "Exit full screen",
+                                                    "退出全屏",
+                                                    "退出全螢幕",
+                                                )
+                                            } else {
+                                                locale::text("Full screen", "全屏", "全螢幕")
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_fullscreen(cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("close-preview-panel")
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .size(px(26.0))
+                                        .icon(IconName::Close)
+                                        .tooltip(locale::text(
+                                            "Close editor",
+                                            "关闭编辑器",
+                                            "關閉編輯器",
+                                        ))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.request_close_preview_panel(cx)
+                                        })),
+                                ),
+                        )
+                    })
                     // The drop cue is painted over the strip's bottom edge, not
                     // as a border, so it costs the tabs no height.
                     .when(tab_group_drop_active, |this| {
@@ -17282,7 +17424,7 @@ impl CodeWorkbench {
                 .min_h_0()
                 .child(
                     h_flex()
-                        .h(px(38.0))
+                        .h(px(30.0))
                         .flex_none()
                         .items_center()
                         .justify_between()
@@ -17519,7 +17661,7 @@ impl CodeWorkbench {
                 .relative()
                 .child(
                     h_flex()
-                        .h(px(38.0))
+                        .h(px(30.0))
                         .flex_none()
                         .items_center()
                         .justify_between()
@@ -20230,12 +20372,6 @@ impl Render for CodeWorkbench {
         self.diff_view_options
             .retain(|tab_id, _| tab_ids.contains(tab_id));
         let is_fullscreen = self.preview_panel_fullscreen;
-        let is_detached = self.preview_detached;
-        let terminal_available = self.workspace.is_some() && self.terminal_transport.is_some();
-        let browser_available = self.workspace.is_some() && self.browser_transport.is_some();
-        // The browser entry is an icon, so the pointer reads the tooltip and
-        // assistive technology reads the same words as its name.
-        let new_browser_label = locale::text("New browser", "新建浏览器", "新增瀏覽器");
         let root = self.preview.root.clone();
         let side_preview = self.preview.side_preview_tab_id.clone();
         v_flex()
@@ -20353,151 +20489,6 @@ impl Render for CodeWorkbench {
                     }
                 }
             }))
-            .child(
-                h_flex()
-                    .h(px(44.0))
-                    .flex_none()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_3()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .text_sm()
-                            .font_medium()
-                            .child(locale::text("Editor", "编辑器", "編輯器")),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new("preview-new-terminal")
-                                    .small()
-                                    .ghost()
-                                    .compact()
-                                    .size(px(28.0))
-                                    .icon(IconName::SquareTerminal)
-                                    .tooltip(locale::text(
-                                        "New terminal",
-                                        "新建终端",
-                                        "新增終端",
-                                    ))
-                                    .debug_selector(|| "preview-new-terminal".to_string())
-                                    .disabled(!terminal_available)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.request_new_preview_terminal(
-                                            window.window_handle(),
-                                            None,
-                                            None,
-                                            cx,
-                                        )
-                                    })),
-                            )
-                            // The header keeps the browser one click away, the
-                            // way it already does for the terminal: a reader
-                            // should not have to find the tab strip's "+" menu
-                            // to start a page in the pane in front of them.
-                            .child(
-                                Button::new("preview-new-browser")
-                                    .small()
-                                    .ghost()
-                                    .compact()
-                                    .size(px(28.0))
-                                    .icon(IconName::Globe)
-                                    .tooltip(new_browser_label)
-                                    .accessibility_label(new_browser_label)
-                                    .debug_selector(|| "preview-new-browser".to_string())
-                                    .disabled(!browser_available)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_browser_new_tab(None, window, cx)
-                                    })),
-                            )
-                            .child(div().mx_1().h(px(20.0)).w(px(1.0)).bg(cx.theme().border))
-                            .child(
-                                Button::new("toggle-preview-window")
-                                    .small()
-                                    .ghost()
-                                    .compact()
-                                    .size(px(28.0))
-                                    .icon(if is_detached {
-                                        IconName::PanelRightClose
-                                    } else {
-                                        IconName::ExternalLink
-                                    })
-                                    .tooltip(if is_detached {
-                                        locale::text(
-                                            "Dock editor into the main window",
-                                            "将编辑器嵌入主窗口",
-                                            "將編輯器嵌入主視窗",
-                                        )
-                                    } else {
-                                        locale::text(
-                                            "Pop out editor window",
-                                            "弹出编辑器窗口",
-                                            "彈出編輯器視窗",
-                                        )
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.request_preview_window(
-                                            window.window_handle(),
-                                            !is_detached,
-                                            cx,
-                                        )
-                                    })),
-                            )
-                            .when(!is_detached, |this| {
-                                this.child(
-                                    Button::new("toggle-preview-fullscreen")
-                                        .small()
-                                        .ghost()
-                                        .compact()
-                                        .size(px(28.0))
-                                        .icon(if is_fullscreen {
-                                            IconName::Minimize
-                                        } else {
-                                            IconName::Maximize
-                                        })
-                                        .tooltip(if is_fullscreen {
-                                            locale::text(
-                                                "Exit full screen",
-                                                "退出全屏",
-                                                "退出全螢幕",
-                                            )
-                                        } else {
-                                            locale::text(
-                                                "Full screen",
-                                                "全屏",
-                                                "全螢幕",
-                                            )
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_fullscreen(cx);
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new("close-preview-panel")
-                                    .small()
-                                    .ghost()
-                                    .compact()
-                                    .size(px(28.0))
-                                    .icon(IconName::Close)
-                                    .tooltip(locale::text(
-                                        "Close editor",
-                                        "关闭编辑器",
-                                        "關閉編輯器",
-                                    ))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.request_close_preview_panel(cx)
-                                    })),
-                            ),
-                    ),
-            )
             .when_some(self.pending_workspace.clone(), |this, pending| {
                 this.child(
                     h_flex()
@@ -20548,14 +20539,14 @@ impl Render for CodeWorkbench {
                     .min_h_0()
                     .min_w_0()
                     .child(if is_fullscreen {
-                        self.render_preview_node(root, window, cx)
+                        self.render_preview_node(root, true, window, cx)
                     } else if let Some(side_tab) = side_preview {
                         h_resizable("preview-side-layout")
                             .child(
                                 resizable_panel()
                                     .size(px(420.0))
                                     .size_range(px(180.0)..gpui::Pixels::MAX)
-                                    .child(self.render_preview_node(root, window, cx)),
+                                    .child(self.render_preview_node(root, true, window, cx)),
                             )
                             .child(
                                 resizable_panel()
@@ -20565,7 +20556,7 @@ impl Render for CodeWorkbench {
                             )
                             .into_any_element()
                     } else {
-                        self.render_preview_node(root, window, cx)
+                        self.render_preview_node(root, true, window, cx)
                     }),
             )
             .when_some(self.render_quick_open_overlay(cx), |this, overlay| {
@@ -25873,12 +25864,16 @@ impl CodeRightRail {
         let history_search_input = self.history_search_input.clone();
         let (pull_count, push_count) = git_sync_counts(&git.branches);
 
+        let toolbar_icon_color = cx.theme().sidebar_foreground.opacity(0.85);
+        let pull_menu_workbench = self.workbench.downgrade();
+        let pull_dropdown_workbench = self.workbench.downgrade();
+
         v_flex()
             .size_full()
             .min_h_0()
             .child(
                 h_flex()
-                    .h(px(40.0))
+                    .h(px(theme::WORKBENCH_PANE_HEADER_HEIGHT))
                     .flex_none()
                     .border_b_1()
                     .border_color(cx.theme().border)
@@ -25897,7 +25892,6 @@ impl CodeRightRail {
                                     .child(
                                         h_flex()
                                             .items_center()
-                                            .justify_center()
                                             .gap_1()
                                             .child(locale::text("Changes", "更改", "變更"))
                                             .when(pull_count > 0, |this| {
@@ -26000,38 +25994,34 @@ impl CodeRightRail {
             })
             .child(
                 h_flex()
-                    .h(px(40.0))
+                    .h(px(theme::WORKBENCH_PANE_HEADER_HEIGHT))
                     .flex_none()
-                    .gap_2()
-                    .px_3()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2p5()
                     .border_b_1()
                     .border_color(if changes_active {
                         cx.theme().border.opacity(0.45)
                     } else {
                         cx.theme().border.opacity(0.70)
                     })
-                    .child({
-                        let pull_menu_workbench = self.workbench.downgrade();
+                    .child(
                         h_flex()
                             .id("git-pull-action")
                             .flex_none()
                             .items_center()
-                            .gap_1()
                             .child(
                                 Button::new("git-pull")
-                                    .small()
+                                    .xsmall()
                                     .ghost()
                                     .compact()
-                                    .w(px(20.0))
-                                    .h(px(20.0))
+                                    .w(px(26.0))
+                                    .h(px(26.0))
                                     .p_0()
                                     .icon(Icon::default().path("icons/vibex/download.svg"))
-                                    .text_color(cx.theme().sidebar_foreground.opacity(0.48))
-                                    .tooltip(locale::text(
-                                        "Pull (right-click for Rebase / Merge)",
-                                        "拉取（右键可选变基 / 合并）",
-                                        "拉取（右鍵可選變基 / 合併）",
-                                    ))
+                                    .text_color(toolbar_icon_color)
+                                    .tooltip(locale::text("Pull", "拉取", "拉取"))
                                     .loading(pending_kind == Some(GitMutationKind::Pull))
                                     .disabled(pending)
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -26043,6 +26033,76 @@ impl CodeRightRail {
                                             )
                                         })
                                     })),
+                            )
+                            .child(
+                                Button::new("git-pull-strategy")
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .w(px(18.0))
+                                    .h(px(26.0))
+                                    .p_0()
+                                    .icon(Icon::new(IconName::ChevronDown).xsmall())
+                                    .text_color(toolbar_icon_color)
+                                    .tooltip(locale::text("Pull strategy", "拉取策略", "拉取策略"))
+                                    .disabled(pending)
+                                    .dropdown_menu(move |menu, _, _| {
+                                        let wb_ff = pull_dropdown_workbench.clone();
+                                        let wb_rebase = pull_dropdown_workbench.clone();
+                                        let wb_merge = pull_dropdown_workbench.clone();
+                                        menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Pull (Fast-forward only)",
+                                                "拉取（仅快进）",
+                                                "拉取（僅快進）",
+                                            ))
+                                            .disabled(pending)
+                                            .on_click(move |_, window, cx| {
+                                                let _ = wb_ff.update(cx, |workbench, cx| {
+                                                    workbench.pull_with_strategy(
+                                                        GitPullStrategy::FastForwardOnly,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Pull with Rebase",
+                                                "变基拉取 (Rebase)",
+                                                "變基拉取 (Rebase)",
+                                            ))
+                                            .disabled(pending)
+                                            .on_click(move |_, window, cx| {
+                                                let _ = wb_rebase.update(cx, |workbench, cx| {
+                                                    workbench.pull_with_strategy(
+                                                        GitPullStrategy::Rebase,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Pull with Merge",
+                                                "合并拉取 (Merge)",
+                                                "合併拉取 (Merge)",
+                                            ))
+                                            .disabled(pending)
+                                            .on_click(move |_, window, cx| {
+                                                let _ = wb_merge.update(cx, |workbench, cx| {
+                                                    workbench.pull_with_strategy(
+                                                        GitPullStrategy::Merge,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        )
+                                    })
+                                    .anchor(gpui::Anchor::TopLeft),
                             )
                             .context_menu(move |menu, _, _| {
                                 let wb_ff = pull_menu_workbench.clone();
@@ -26105,43 +26165,37 @@ impl CodeRightRail {
                                         },
                                     ),
                                 )
-                            })
-                    })
+                            }),
+                    )
                     .child(
-                        h_flex().flex_none().items_center().gap_1().child(
-                            Button::new("git-push")
-                                .small()
-                                .ghost()
-                                .compact()
-                                .w(px(20.0))
-                                .h(px(20.0))
-                                .p_0()
-                                .icon(Icon::default().path("icons/vibex/upload.svg"))
-                                .text_color(cx.theme().sidebar_foreground.opacity(0.48))
-                                .tooltip(locale::text("Push", "推送", "推送"))
-                                .loading(pending_kind == Some(GitMutationKind::Push))
-                                .disabled(pending)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.update_workbench(cx, |workbench, cx| {
-                                        workbench.remote_action(
-                                            GitRemoteActionKind::Push,
-                                            window,
-                                            cx,
-                                        )
-                                    })
-                                })),
-                        ),
+                        Button::new("git-push")
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .p_0()
+                            .icon(Icon::default().path("icons/vibex/upload.svg"))
+                            .text_color(toolbar_icon_color)
+                            .tooltip(locale::text("Push", "推送", "推送"))
+                            .loading(pending_kind == Some(GitMutationKind::Push))
+                            .disabled(pending)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.update_workbench(cx, |workbench, cx| {
+                                    workbench.remote_action(GitRemoteActionKind::Push, window, cx)
+                                })
+                            })),
                     )
                     .child(
                         Button::new("refresh-git")
-                            .small()
+                            .xsmall()
                             .ghost()
                             .compact()
-                            .w(px(20.0))
-                            .h(px(20.0))
+                            .w(px(26.0))
+                            .h(px(26.0))
                             .p_0()
-                            .icon(Icon::default().path("icons/vibex/rotate-ccw.svg"))
-                            .text_color(cx.theme().sidebar_foreground.opacity(0.48))
+                            .icon(crate::theme::refresh_icon())
+                            .text_color(toolbar_icon_color)
                             .tooltip(locale::text("Refresh Git", "刷新 Git", "重新整理 Git"))
                             .loading(status_loading || pending_kind == Some(GitMutationKind::Fetch))
                             .disabled(pending)
@@ -26155,11 +26209,11 @@ impl CodeRightRail {
                         this.child(
                             Input::new(&history_search_input)
                                 .small()
-                                .h(px(28.0))
-                                .min_w_0()
+                                .h(px(26.0))
                                 .ml_auto()
-                                .flex_none()
-                                .w(px(260.0))
+                                .flex_1()
+                                .min_w(px(110.0))
+                                .max_w(px(260.0))
                                 .prefix(
                                     Icon::new(IconName::Search)
                                         .xsmall()
@@ -26189,14 +26243,14 @@ impl CodeRightRail {
                     .when(changes_active, |this| {
                         this.child(
                             Button::new("revert-selected-toolbar")
-                                .small()
+                                .xsmall()
                                 .ghost()
                                 .compact()
-                                .w(px(20.0))
-                                .h(px(20.0))
+                                .w(px(26.0))
+                                .h(px(26.0))
                                 .p_0()
                                 .icon(IconName::Undo2)
-                                .text_color(cx.theme().sidebar_foreground.opacity(0.48))
+                                .text_color(toolbar_icon_color)
                                 .tooltip(locale::text(
                                     "Rollback selected changes",
                                     "回滚所选更改",
@@ -26233,24 +26287,24 @@ impl CodeRightRail {
                         .child(
                             div()
                                 .w(px(1.0))
-                                .h(px(24.0))
+                                .h(px(18.0))
                                 .flex_none()
                                 .bg(cx.theme().border.opacity(0.70)),
                         )
                         .child(
                             Button::new("toggle-all-git-directories")
-                                .small()
+                                .xsmall()
                                 .ghost()
                                 .compact()
-                                .w(px(20.0))
-                                .h(px(20.0))
+                                .w(px(26.0))
+                                .h(px(26.0))
                                 .p_0()
                                 .icon(if all_directories_expanded {
                                     Icon::default().path("icons/vibex/chevrons-down-up.svg")
                                 } else {
                                     Icon::new(IconName::ChevronsUpDown)
                                 })
-                                .text_color(cx.theme().sidebar_foreground.opacity(0.48))
+                                .text_color(toolbar_icon_color)
                                 .tooltip(if all_directories_expanded {
                                     locale::text(
                                         "Collapse all changes",
@@ -26278,20 +26332,21 @@ impl CodeRightRail {
             .when(changes_active, |this| {
                 this.child(
                     h_flex()
-                        .h(px(48.0))
+                        .h(px(40.0))
                         .flex_none()
                         .min_w_0()
+                        .items_center()
                         .gap_2()
                         .px_3()
                         .border_b_1()
                         .border_color(cx.theme().border.opacity(0.70))
                         .child(
                             Button::new("select-all-git-changes")
-                                .small()
+                                .xsmall()
                                 .ghost()
                                 .compact()
-                                .w(px(20.0))
-                                .h(px(20.0))
+                                .w(px(22.0))
+                                .h(px(22.0))
                                 .p_0()
                                 .tooltip(locale::text(
                                     "Select all changes",
@@ -26311,12 +26366,13 @@ impl CodeRightRail {
                             div().min_w_0().flex_1().child(
                                 h_flex()
                                     .min_w_0()
-                                    .gap_2()
+                                    .items_center()
+                                    .gap_1p5()
                                     .child(
                                         div()
                                             .min_w_0()
                                             .truncate()
-                                            .text_base()
+                                            .text_sm()
                                             .font_medium()
                                             .child(workspace_name),
                                     )
@@ -26324,7 +26380,8 @@ impl CodeRightRail {
                                         div()
                                             .flex_none()
                                             .text_xs()
-                                            .text_color(cx.theme().sidebar_foreground.opacity(0.45))
+                                            .font_features(crate::typography::tabular_numerals())
+                                            .text_color(cx.theme().sidebar_foreground.opacity(0.50))
                                             .child(match locale::current_locale() {
                                                 locale::ResolvedLocale::En => {
                                                     format!("({change_count} files)")
@@ -26345,9 +26402,11 @@ impl CodeRightRail {
                         .child(
                             h_flex()
                                 .flex_none()
-                                .gap_3()
+                                .items_center()
+                                .gap_2()
                                 .font_family(cx.theme().mono_font_family.clone())
                                 .font_weight(code_font_weight(cx))
+                                .font_features(crate::typography::tabular_numerals())
                                 .text_xs()
                                 .font_semibold()
                                 .child(
@@ -28214,7 +28273,7 @@ impl Render for CodeRightRail {
             .bg(rail_surface(cx))
             .child(
                 h_flex()
-                    .h(px(48.0))
+                    .h(px(theme::WORKBENCH_PANE_HEADER_HEIGHT))
                     .flex_none()
                     .items_center()
                     .justify_between()
@@ -28233,19 +28292,23 @@ impl Render for CodeRightRail {
                     .child(
                         h_flex()
                             .flex_none()
+                            .items_center()
                             .gap_1()
                             .when(mode == RightRailMode::Files, |this| {
                                 this.child(self.render_file_header_actions(cx))
                             })
                             .child(
                                 Button::new("close-right-rail")
+                                    .xsmall()
                                     .ghost()
-                                    .w_8()
+                                    .compact()
+                                    .w(px(26.0))
+                                    .h(px(26.0))
                                     .px_0()
                                     .child(
                                         Icon::default()
                                             .path("icons/vibex/chevrons-right.svg")
-                                            .size(px(20.0)),
+                                            .size(px(16.0)),
                                     )
                                     .tooltip(locale::text("Close panel", "关闭面板", "關閉面板"))
                                     .on_click(cx.listener(|this, _, _, cx| this.close_panel(cx))),
@@ -28781,6 +28844,7 @@ fn git_sync_badge(count: u32, arrow: &'static str, color: Hsla, cx: &App) -> Any
         .bg(color.opacity(0.12))
         .text_color(color)
         .font_family(cx.theme().mono_font_family.clone())
+        .font_features(crate::typography::tabular_numerals())
         .text_xs()
         .child(format!("{arrow} {count}"))
         .into_any_element()

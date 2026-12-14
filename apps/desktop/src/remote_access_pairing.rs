@@ -2582,7 +2582,12 @@ impl RemoteAccessPairing {
                     .flex_1()
                     .items_center()
                     .gap_3()
-                    .child(icon_tile(IconName::SquareTerminal, px(40.0), px(20.0), cx))
+                    .child(icon_tile(
+                        Icon::default().path("icons/vibex/smartphone.svg"),
+                        px(40.0),
+                        px(20.0),
+                        cx,
+                    ))
                     .child(
                         v_flex()
                             .min_w_0()
@@ -2766,6 +2771,7 @@ impl RemoteAccessPairing {
                             .min_w_0()
                             .flex_1()
                             .text_xs()
+                            .font_features(crate::typography::tabular_numerals())
                             .text_color(cx.theme().muted_foreground)
                             .child(summary),
                     )
@@ -2782,7 +2788,7 @@ impl RemoteAccessPairing {
                                 "重新整理裝置",
                             ))
                             .disabled(pending)
-                            .child(Icon::new(IconName::Redo2).size(px(15.0)))
+                            .child(Icon::new(crate::theme::refresh_icon()).size(px(15.0)))
                             .on_click(move |_, _, cx| {
                                 let _ = refresh_entity.update(cx, |this, cx| {
                                     this.dispatch_action(RemoteAccessAction::RefreshDevices, cx)
@@ -3172,7 +3178,7 @@ impl RemoteAccessPairing {
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .rounded(px(10.0))
+                .rounded_lg()
                 .border_1()
                 .border_color(cx.theme().border.opacity(0.62))
                 .px_3()
@@ -3240,7 +3246,7 @@ impl RemoteAccessPairing {
             .min_w_0()
             .items_center()
             .gap_3()
-            .rounded(px(10.0))
+            .rounded_lg()
             .border_1()
             .border_color(if selected {
                 cx.theme().primary.opacity(0.55)
@@ -3574,7 +3580,7 @@ impl RemoteAccessPairing {
                         Button::new("repair-remote-method")
                             .small()
                             .secondary()
-                            .icon(IconName::Redo2)
+                            .icon(crate::theme::refresh_icon())
                             .label(recovery_label(recovery))
                             .disabled(pending)
                             .on_click(move |_, _, cx| {
@@ -4098,7 +4104,7 @@ impl RemoteAccessPairing {
                     .child(
                         Button::new("regenerate-pairing-offer")
                             .secondary()
-                            .icon(IconName::Redo2)
+                            .icon(crate::theme::refresh_icon())
                             .label(locale::text("Regenerate", "重新生成", "重新產生"))
                             .loading(matches!(
                                 self.state.pending,
@@ -4501,7 +4507,7 @@ impl RemoteAccessPairing {
                 Button::new("create-pairing-offer")
                     .primary()
                     .w_full()
-                    .icon(IconName::SquareTerminal)
+                    .icon(Icon::default().path("icons/vibex/smartphone.svg"))
                     .label(locale::text(
                         "Generate pairing QR code",
                         "生成配对二维码",
@@ -5101,7 +5107,12 @@ fn origin_editor(
         .into_any_element()
 }
 
-fn icon_tile(icon: IconName, tile: gpui::Pixels, glyph: gpui::Pixels, cx: &App) -> gpui::Div {
+fn icon_tile(
+    icon: impl Into<Icon>,
+    tile: gpui::Pixels,
+    glyph: gpui::Pixels,
+    cx: &App,
+) -> gpui::Div {
     div()
         .size(tile)
         .flex_none()
@@ -5110,7 +5121,7 @@ fn icon_tile(icon: IconName, tile: gpui::Pixels, glyph: gpui::Pixels, cx: &App) 
         .justify_center()
         .rounded(px(8.0))
         .bg(cx.theme().primary.opacity(0.10))
-        .child(Icon::new(icon).size(glyph).text_color(cx.theme().primary))
+        .child(icon.into().size(glyph).text_color(cx.theme().primary))
 }
 
 fn status_pill(label: impl Into<SharedString>, color: ColorName) -> gpui::AnyElement {

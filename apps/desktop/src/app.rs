@@ -243,12 +243,13 @@ use crate::usage_hover::{
 use vibex_core::AgentSubscriptionQuota;
 
 use crate::actions::{
-    CloseSessionPane, FocusSettingsSearch, FocusWorkspaceSearch, FormatActiveFile,
-    GoToLineInEditor, NavigateBack, NavigateForward, NewSession, OpenCommandPalette,
-    OpenConversationFind, OpenDocumentOutline, OpenQuickOpen, OpenRuntimeManager, OpenSettings,
-    PairMobileDevice, RedoImageEdit, RetryRuntime, SaveActiveFile, SendSelectionToChat,
-    ToggleComposerMode, ToggleLineComment, TogglePreview, ToggleRightRail, ToggleSidebar,
-    UndoImageEdit, ZoomEditorIn, ZoomEditorOut, ZoomEditorReset,
+    CloseSessionPane, FocusNextSessionPane, FocusPrevSessionPane, FocusSettingsSearch,
+    FocusWorkspaceSearch, FormatActiveFile, GoToLineInEditor, NavigateBack, NavigateForward,
+    NewSession, OpenCommandPalette, OpenConversationFind, OpenDocumentOutline, OpenQuickOpen,
+    OpenRuntimeManager, OpenSettings, PairMobileDevice, RedoImageEdit, RetryRuntime,
+    SaveActiveFile, SendSelectionToChat, SplitSessionDown, SplitSessionRight, ToggleComposerMode,
+    ToggleLineComment, TogglePreview, ToggleRightRail, ToggleSidebar, UndoImageEdit, ZoomEditorIn,
+    ZoomEditorOut, ZoomEditorReset,
 };
 
 use crate::activity_indicator::ActivityIndicator;
@@ -1222,7 +1223,7 @@ const AGENT_TIMELINE_FETCH_PAGE_LIMIT: u32 = 500;
 const CHILD_AGENT_TIMELINE_PREVIEW_ROW_LIMIT: usize = 6;
 const CHILD_AGENT_TIMELINE_MAX_NESTING: u8 = 3;
 const AGENT_CONTENT_NARROW_MAX_WIDTH: f32 = 768.0;
-const AGENT_CONTENT_STANDARD_MAX_WIDTH: f32 = 1024.0;
+const AGENT_CONTENT_STANDARD_MAX_WIDTH: f32 = 820.0;
 /// How many session views stay resident after the user switches away.
 ///
 /// A view carries the timeline plus the per-view projections (markdown
@@ -8432,6 +8433,7 @@ pub struct SessionView {
     suggestion_request_serial: u64,
     composer_history: ComposerHistoryState,
     composer_expanded: bool,
+    composer_run_tray_collapsed: bool,
     /// The session whose draft the surface's height morph last painted. A
     /// borrow that moved to another session snaps the morph instead of
     /// gliding between two sessions' heights.
@@ -8614,6 +8616,7 @@ impl SessionView {
             suggestion_task: None,
             composer_history: ComposerHistoryState::default(),
             composer_expanded: false,
+            composer_run_tray_collapsed: false,
             composer_surface_session: None,
             composer_density_probe: None,
             composer_applied_placeholder: SharedString::default(),
@@ -13386,6 +13389,10 @@ const COMMAND_PALETTE_ACTIONS: &[&str] = &[
     "toggle_composer_mode",
     "toggle_preview",
     "toggle_right_rail",
+    "split_session_right",
+    "split_session_down",
+    "focus_next_session_pane",
+    "focus_prev_session_pane",
     "navigate_back",
     "navigate_forward",
     "pair_mobile_device",
@@ -44205,6 +44212,60 @@ impl VibexWorkbench {
             })
     }
 
+    /// Scrolls the timeline to an approximate vertical fraction inside `turn_id`
+    /// (used by the long-response Markdown outline TOC).
+    fn scroll_to_timeline_turn_fraction(
+        &mut self,
+        turn_id: &str,
+        fraction: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(turn_index) = self
+            .conversation_turns()
+            .iter()
+            .position(|turn| turn.id == turn_id)
+        else {
+            return;
+        };
+        let clamped = fraction.clamp(0.0, 0.96);
+        let offset_in_item = self
+            .timeline_measured_turn_heights
+            .get(turn_id)
+            .copied()
+            .map(|height| px((height * clamped).max(0.0)))
+            .unwrap_or(px(0.0));
+        self.timeline_scroll_wheel_idle_task = None;
+        self.timeline_follow.set_following_bottom(false);
+        self.timeline_scroll_to_latest_pending = false;
+        self.timeline_scroll_anchor_pending = false;
+        self.timeline_scroll.scroll_to(gpui::ListOffset {
+            item_ix: turn_index,
+            offset_in_item,
+        });
+        cx.notify();
+    }
+
+    /// Returns the newest pending [`vibex_core::PermissionRequest`] in the live
+    /// timeline session, paired with its owning session ID.
+    fn active_pending_permission_request(
+        &mut self,
+    ) -> Option<(VibexSessionId, vibex_core::PermissionRequest)> {
+        let session_id = self.timeline.session_id.clone()?;
+        let turns = self.conversation_turns_cached();
+        let row = turns.iter().rev().find_map(|turn| {
+            if !turn.pending_permission {
+                return None;
+            }
+            turn.process_rows
+                .iter()
+                .rev()
+                .find(|row| row.pending_permission)
+                .cloned()
+        })?;
+        let request = self.permission_request_for_row(&row)?;
+        Some((session_id, request))
+    }
+
     /// Hides the permission alert for the live session and refreshes the state
     /// the sidebar shows for it.
     ///
@@ -63199,6 +63260,54 @@ impl VibexWorkbench {
         }
     }
 
+    fn on_split_session_right(
+        &mut self,
+        _: &SplitSessionRight,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.onboarding.open
+            || !self.split_active_session_pane(vibex_desktop_model::SplitDirection::Horizontal, cx)
+        {
+            cx.propagate();
+        }
+    }
+
+    fn on_split_session_down(
+        &mut self,
+        _: &SplitSessionDown,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.onboarding.open
+            || !self.split_active_session_pane(vibex_desktop_model::SplitDirection::Vertical, cx)
+        {
+            cx.propagate();
+        }
+    }
+
+    fn on_focus_next_session_pane(
+        &mut self,
+        _: &FocusNextSessionPane,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.onboarding.open || !self.focus_adjacent_session_pane(1, cx) {
+            cx.propagate();
+        }
+    }
+
+    fn on_focus_prev_session_pane(
+        &mut self,
+        _: &FocusPrevSessionPane,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.onboarding.open || !self.focus_adjacent_session_pane(-1, cx) {
+            cx.propagate();
+        }
+    }
+
     fn on_navigate_back(&mut self, _: &NavigateBack, window: &mut Window, cx: &mut Context<Self>) {
         if !self.navigate_back(window, cx) {
             cx.propagate();
@@ -65727,15 +65836,19 @@ impl VibexWorkbench {
         &mut self,
         session: &AgentSession,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
         let states = self.session_tool_states(session);
+        let active_states: Vec<&SessionToolState> =
+            states.iter().filter(|state| state.is_active()).collect();
+        if active_states.is_empty() {
+            return None;
+        }
         let open = self.session_capabilities_open
             && self.session_capabilities_session.as_ref() == Some(&session.id);
         let session_id = session.id.clone();
         let trigger_session_id = session_id.clone();
-        let enabled_names: Vec<&'static str> = states
+        let enabled_names: Vec<&'static str> = active_states
             .iter()
-            .filter(|state| state.is_active())
             .map(|state| match state.tool {
                 AgentBuiltinTool::Browser => {
                     locale::text("Browser tools", "浏览器工具", "瀏覽器工具")
@@ -65744,16 +65857,12 @@ impl VibexWorkbench {
                 AgentBuiltinTool::Phone => locale::text("Phone control", "手机控制", "手機控制"),
             })
             .collect();
-        let summary = if enabled_names.is_empty() {
-            locale::text("No session tools", "未启用会话能力", "未啟用會話能力").to_string()
-        } else {
-            format!(
-                "{}: {}",
-                locale::text("Session tools", "会话能力", "會話能力"),
-                enabled_names.join(" · ")
-            )
-        };
-        let glyphs = states
+        let summary = format!(
+            "{}: {}",
+            locale::text("Session tools", "会话能力", "會話能力"),
+            enabled_names.join(" · ")
+        );
+        let glyphs = active_states
             .iter()
             .map(|state| {
                 let icon = match state.tool {
@@ -65761,14 +65870,10 @@ impl VibexWorkbench {
                     AgentBuiltinTool::Computer => "icons/vibex/monitor.svg",
                     AgentBuiltinTool::Phone => "icons/vibex/smartphone.svg",
                 };
-                let color = match (&state.availability, state.enabled) {
-                    (SessionToolAvailability::Unavailable(_), _) => {
-                        cx.theme().muted_foreground.opacity(0.40)
-                    }
-                    (SessionToolAvailability::Available, true) => cx.theme().success,
-                    (SessionToolAvailability::Available, false) => cx.theme().muted_foreground,
-                };
-                Icon::default().path(icon).size(px(14.0)).text_color(color)
+                Icon::default()
+                    .path(icon)
+                    .size(px(14.0))
+                    .text_color(cx.theme().success)
             })
             .collect::<Vec<_>>();
         // No `on_click`: `Popover` owns the toggle and applies its own pressed
@@ -65789,36 +65894,38 @@ impl VibexWorkbench {
                         .text_color(cx.theme().muted_foreground),
                 ),
             );
-        div()
-            .flex_none()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                Popover::new("session-capabilities-popover")
-                    .appearance(false)
-                    .anchor(Anchor::TopLeft)
-                    .open(self.session_capabilities_open)
-                    .on_open_change({
-                        let open_session_id = trigger_session_id.clone();
-                        cx.listener(move |this, open: &bool, _window, cx| {
-                            if *open {
-                                this.open_session_capabilities(open_session_id.clone(), cx);
-                            } else {
-                                this.close_session_capabilities(cx);
-                            }
+        Some(
+            div()
+                .flex_none()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    Popover::new("session-capabilities-popover")
+                        .appearance(false)
+                        .anchor(Anchor::TopLeft)
+                        .open(self.session_capabilities_open)
+                        .on_open_change({
+                            let open_session_id = trigger_session_id.clone();
+                            cx.listener(move |this, open: &bool, _window, cx| {
+                                if *open {
+                                    this.open_session_capabilities(open_session_id.clone(), cx);
+                                } else {
+                                    this.close_session_capabilities(cx);
+                                }
+                            })
                         })
-                    })
-                    .trigger(trigger)
-                    .child(
-                        self.render_session_capabilities_panel(
-                            self.session_capabilities_session
-                                .clone()
-                                .unwrap_or_else(|| session_id.clone()),
-                            cx,
-                        ),
-                    )
-                    .offset(px(6.0)),
-            )
-            .into_any_element()
+                        .trigger(trigger)
+                        .child(
+                            self.render_session_capabilities_panel(
+                                self.session_capabilities_session
+                                    .clone()
+                                    .unwrap_or_else(|| session_id.clone()),
+                                cx,
+                            ),
+                        )
+                        .offset(px(6.0)),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The read-only panel behind a session's capability pill.
@@ -66104,7 +66211,7 @@ impl VibexWorkbench {
         let title_session_capabilities = selected_session
             .as_ref()
             .filter(|_| show_session_context)
-            .map(|session| self.render_session_capability_pill(session, cx));
+            .and_then(|session| self.render_session_capability_pill(session, cx));
         // The ad-hoc split's own controls ride beside the focused session's
         // heading: merging returns the plain view, and closing drops the
         // focused pane.
@@ -66879,12 +66986,14 @@ impl VibexWorkbench {
         Self::hold_sidebar_hover_preview_for_menu(&menu_entity, &entity, window, cx);
         let rename_entity = entity.clone();
         let pin_entity = entity.clone();
+        let details_entity = entity.clone();
         let clone_entity = entity.clone();
         let archive_entity = entity.clone();
         let bot_entity = entity.clone();
         let delete_entity = entity;
         let rename_id = session_id.clone();
         let pin_id = session_id.clone();
+        let details_id = session_id.clone();
         let clone_id = session_id.clone();
         let archive_id = session_id.clone();
         let bot_session_id = session_id.clone();
@@ -66917,6 +67026,19 @@ impl VibexWorkbench {
                         let _ =
                             pin_entity.update(cx, |this, cx| this.toggle_session_pin(&pin_id, cx));
                     }),
+            )
+            .item(
+                PopupMenuItem::new(locale::text(
+                    "Session details & shortcuts",
+                    "会话详情与快捷键",
+                    "會話詳情與快捷鍵",
+                ))
+                .icon(Icon::new(IconName::PanelRight))
+                .on_click(move |_, window, cx| {
+                    let _ = details_entity.update(cx, |this, cx| {
+                        this.open_session_inspector_sheet(details_id.clone(), window, cx)
+                    });
+                }),
             );
         if can_clone_to_instance {
             menu = menu.item(
@@ -67001,6 +67123,243 @@ impl VibexWorkbench {
                     }),
             );
         menu
+    }
+
+    /// Opens a native GPUI Kit `Sheet` drawer summarizing the active session's
+    /// workspace, runtime, enabled tools, and core keyboard shortcuts.
+    fn open_session_inspector_sheet(
+        &mut self,
+        session_id: VibexSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.registered_session(session_id.as_str()).cloned() else {
+            return;
+        };
+        let title = if session.title.trim().is_empty() {
+            agent_session_fallback_title(&session.agent_id)
+        } else {
+            session.title.clone()
+        };
+        let agent_name = self.session_agent_label(session.id.as_str());
+        let workspace_path = self
+            .workspaces
+            .iter()
+            .find(|(_, workspace)| workspace.id == session.workspace_id)
+            .map(|(_, workspace)| workspace.root_path.clone())
+            .unwrap_or_else(|| session.workspace_id.as_str().to_string());
+        let tool_rows: Vec<(&'static str, &'static str, bool)> = self
+            .session_tool_states(&session)
+            .into_iter()
+            .map(|state| {
+                let name = match state.tool {
+                    AgentBuiltinTool::Browser => {
+                        locale::text("Browser tools", "浏览器工具", "瀏覽器工具")
+                    }
+                    AgentBuiltinTool::Computer => {
+                        locale::text("Computer use", "电脑操作", "電腦操作")
+                    }
+                    AgentBuiltinTool::Phone => {
+                        locale::text("Phone control", "手机控制", "手機控制")
+                    }
+                };
+                let status = match &state.availability {
+                    SessionToolAvailability::Unavailable(_) => {
+                        locale::text("Unavailable", "不可用", "不可用")
+                    }
+                    SessionToolAvailability::Available if state.enabled => {
+                        locale::text("On", "已启用", "已啟用")
+                    }
+                    SessionToolAvailability::Available => locale::text("Off", "未启用", "未啟用"),
+                };
+                (name, status, state.is_active())
+            })
+            .collect();
+        let shortcuts: [(&'static str, &'static str); 7] = [
+            (
+                locale::text("New session", "新建会话", "新增會話"),
+                if cfg!(target_os = "macos") {
+                    "⌘N"
+                } else {
+                    "Ctrl+N"
+                },
+            ),
+            (
+                locale::text("Command palette", "命令面板", "命令面板"),
+                if cfg!(target_os = "macos") {
+                    "⌘K / ⌘⇧P"
+                } else {
+                    "Ctrl+K / Ctrl+Shift+P"
+                },
+            ),
+            (
+                locale::text("Toggle sidebar", "切换侧边栏", "切換側邊欄"),
+                if cfg!(target_os = "macos") {
+                    "⌘B"
+                } else {
+                    "Ctrl+B"
+                },
+            ),
+            (
+                locale::text("Toggle editor preview", "切换编辑器面板", "切換編輯器面板"),
+                if cfg!(target_os = "macos") {
+                    "⌘⇧E"
+                } else {
+                    "Ctrl+Shift+E"
+                },
+            ),
+            (
+                locale::text(
+                    "Split pane right / down",
+                    "向右 / 向下分屏",
+                    "向右 / 向下分割",
+                ),
+                if cfg!(target_os = "macos") {
+                    "⌘D / ⌘⇧D"
+                } else {
+                    "Ctrl+D / Ctrl+Shift+D"
+                },
+            ),
+            (
+                locale::text("Focus next / previous pane", "切换焦点分屏", "切換焦點分割"),
+                if cfg!(target_os = "macos") {
+                    "⌘] / ⌘["
+                } else {
+                    "Ctrl+] / Ctrl+["
+                },
+            ),
+            (
+                locale::text(
+                    "Approve / deny permission",
+                    "批准 / 拒绝权限请求",
+                    "核准 / 拒絕權限請求",
+                ),
+                "Y / N",
+            ),
+        ];
+
+        window.open_sheet(cx, move |sheet, _, cx| {
+            let mut body = v_flex()
+                .w_full()
+                .gap_4()
+                .child(
+                    theme::grouped_card(cx)
+                        .p_3()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(locale::text("Session", "会话信息", "會話資訊")),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .text_color(cx.theme().foreground)
+                                        .child(title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!(
+                                            "{}: {agent_name}",
+                                            locale::text("Agent", "Agent", "Agent")
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(workspace_path.clone()),
+                                ),
+                        ),
+                )
+                .child({
+                    let mut card = theme::grouped_card(cx).p_3().gap_2().child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(locale::text("Session tools", "会话能力", "會話能力")),
+                    );
+                    for &(name, status, active) in &tool_rows {
+                        card = card.child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .text_xs()
+                                .child(div().text_color(cx.theme().foreground).child(name))
+                                .child(
+                                    div()
+                                        .font_medium()
+                                        .text_color(if active {
+                                            cx.theme().success
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        })
+                                        .child(status),
+                                ),
+                        );
+                    }
+                    card
+                });
+
+            let mut shortcut_card = theme::grouped_card(cx).p_3().gap_2().child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(locale::text(
+                        "Keyboard shortcuts",
+                        "常用快捷键",
+                        "常用快捷鍵",
+                    )),
+            );
+            for (action_label, keycap) in shortcuts {
+                shortcut_card = shortcut_card.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .text_xs()
+                        .child(div().text_color(cx.theme().foreground).child(action_label))
+                        .child(
+                            div()
+                                .flex_none()
+                                .px_1p5()
+                                .py(px(1.5))
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .bg(cx.theme().background)
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .font_features(tabular_numerals())
+                                .text_size(px(10.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(keycap),
+                        ),
+                );
+            }
+            body = body.child(shortcut_card);
+
+            sheet
+                .title(locale::text(
+                    "Session details & shortcuts",
+                    "会话详情与快捷键",
+                    "會話詳情與快捷鍵",
+                ))
+                .size(px(400.0))
+                .child(body)
+        });
     }
 
     /// The funnel's filter surface: persistent checkboxes, not a one-shot menu.
@@ -69304,6 +69663,162 @@ impl VibexWorkbench {
             self.select_session(next, cx);
         }
         cx.notify();
+        true
+    }
+
+    /// Picks the most recent eligible session not already shown in `excluded`,
+    /// preferring sessions from the active session's project.
+    fn pick_ad_hoc_split_candidate(&self, excluded: &[String]) -> Option<String> {
+        let selected = self.selected_session_id.as_ref()?.as_str();
+        let selected_project = self
+            .registered_session(selected)
+            .map(|session| session.project_id.clone());
+        self.sessions
+            .iter()
+            .filter(|session| {
+                !excluded.iter().any(|id| id == session.id.as_str())
+                    && self.open_in_split_availability(session.id.as_str())
+                        == OpenInSplitAvailability::Available
+            })
+            .max_by_key(|session| {
+                let same_project = selected_project
+                    .as_ref()
+                    .is_some_and(|project_id| *project_id == session.project_id);
+                (
+                    same_project,
+                    session.last_message_at_ms.max(session.updated_at_ms),
+                )
+            })
+            .map(|session| session.id.as_str().to_string())
+    }
+
+    /// Splits the focused conversation pane to the right or below via keyboard
+    /// shortcut (`Cmd+\` / `Cmd+Shift+\`) or command palette.
+    fn split_active_session_pane(
+        &mut self,
+        direction: vibex_desktop_model::SplitDirection,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.new_session_open
+            || self.bot_shell.bot_mode
+            || self.settings_open
+            || !self.conversation_context_active()
+        {
+            return false;
+        }
+        if let Some(host) = self.active_pane_host() {
+            if host == PaneHostKey::AdHoc {
+                let painted = self
+                    .ad_hoc_pane_layout
+                    .as_ref()
+                    .map(|layout| layout.painted_session_ids())
+                    .unwrap_or_default();
+                if let Some(candidate) = self.pick_ad_hoc_split_candidate(&painted) {
+                    return self.open_in_split(&candidate, direction, cx);
+                }
+            }
+            let selected_session = self
+                .selected_session_id
+                .as_ref()
+                .map(|id| id.as_str().to_string());
+            let changed = self.pane_layout_mut(&host).is_some_and(|layout| {
+                let pane_id = selected_session
+                    .as_deref()
+                    .and_then(|selected| layout.tree.pane_containing_session(selected))
+                    .unwrap_or_else(|| layout.focused_pane_id.clone());
+                let active_in_multi_tab = layout
+                    .tree
+                    .find_pane(&pane_id)
+                    .filter(|pane| pane.session_ids.len() >= 2)
+                    .and_then(|pane| pane.active_session_id.clone());
+                let new_pane = if let Some(active_session_id) = active_in_multi_tab {
+                    layout.tree.split_with_session(
+                        &pane_id,
+                        &active_session_id,
+                        direction,
+                        RequestId::new().to_string(),
+                        RequestId::new().to_string(),
+                        SessionGroupSplitPosition::After,
+                    )
+                } else {
+                    layout.tree.split_open_pane(
+                        &pane_id,
+                        direction,
+                        RequestId::new().to_string(),
+                        RequestId::new().to_string(),
+                        SessionGroupSplitPosition::After,
+                    )
+                };
+                if let Some(new_pane_id) = new_pane {
+                    layout.focus_pane(&new_pane_id);
+                    true
+                } else {
+                    false
+                }
+            });
+            if changed {
+                self.commit_pane_layout_change(&host);
+                cx.notify();
+            }
+            return changed;
+        }
+
+        let Some(selected) = self.selected_session_id.clone() else {
+            return false;
+        };
+        if !self.session_can_join_ad_hoc_split(selected.as_str()) {
+            return false;
+        }
+        if let Some(candidate) = self.pick_ad_hoc_split_candidate(&[selected.as_str().to_string()])
+        {
+            return self.open_in_split(&candidate, direction, cx);
+        }
+        let mut layout = PaneLayout::single_pane(
+            vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID,
+            &[selected.as_str().to_string()],
+        );
+        let Some(new_pane_id) = layout.tree.split_open_pane(
+            vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID,
+            direction,
+            RequestId::new().to_string(),
+            RequestId::new().to_string(),
+            SessionGroupSplitPosition::After,
+        ) else {
+            return false;
+        };
+        layout.focus_pane(&new_pane_id);
+        self.dissolve_ad_hoc_pane_layout();
+        self.ad_hoc_pane_layout = Some(layout);
+        self.commit_pane_layout_change(&PaneHostKey::AdHoc);
+        cx.notify();
+        true
+    }
+
+    /// Cycles keyboard focus across open split panes (`Cmd+Alt+Right` /
+    /// `Cmd+Alt+Left`).
+    fn focus_adjacent_session_pane(&mut self, offset: isize, cx: &mut Context<Self>) -> bool {
+        if self.new_session_open
+            || self.bot_shell.bot_mode
+            || self.settings_open
+            || !self.conversation_context_active()
+        {
+            return false;
+        }
+        let Some(host) = self.active_pane_host() else {
+            return false;
+        };
+        let Some((pane_ids, focused)) = self
+            .pane_layout(&host)
+            .map(|layout| (layout.tree.pane_ids(), layout.focused_pane_id.clone()))
+        else {
+            return false;
+        };
+        if pane_ids.len() <= 1 {
+            return false;
+        }
+        let current = pane_ids.iter().position(|id| id == &focused).unwrap_or(0);
+        let next_index = (current as isize + offset).rem_euclid(pane_ids.len() as isize) as usize;
+        self.focus_session_group_pane(&host, &pane_ids[next_index], cx);
         true
     }
 
@@ -72912,10 +73427,7 @@ impl VibexWorkbench {
                     .items_center()
                     .gap(px(SIDEBAR_ICON_TITLE_GAP))
                     .when(self.sidebar_batch_mode, |this| this.pl(px(28.0)).pr_2())
-                    .when(!self.sidebar_batch_mode && !renaming, |this| {
-                        this.pr(px(92.0))
-                    })
-                    .when(!self.sidebar_batch_mode && renaming, |this| this.pr_2())
+                    .when(!self.sidebar_batch_mode, |this| this.pr_2())
                     .text_color(if active {
                         cx.theme().sidebar_foreground
                     } else {
@@ -72973,16 +73485,25 @@ impl VibexWorkbench {
                 )
             })
             .when(!self.sidebar_batch_mode && !renaming, |this| {
+                let action_pill_bg = cx
+                    .theme()
+                    .sidebar
+                    .blend(theme::hover_wash(cx.theme().is_dark()));
                 this.child(
                     h_flex()
                         .id(format!("sidebar-project-actions-{project_id_string}"))
                         .absolute()
                         // The row reaches the list's right edge, so the same
                         // inset the session rows' action cluster uses keeps the
-                        // two trailing edges in line.
+                        // two trailing edges in line. An opaque hover-blended
+                        // pill masks the row tail cleanly without reserving
+                        // 92px of empty space when idle.
                         .right_1()
                         .top_1()
                         .h(px(24.0))
+                        .px_0p5()
+                        .rounded(px(6.0))
+                        .bg(action_pill_bg)
                         .items_center()
                         .gap(px(2.0))
                         .invisible()
@@ -73513,7 +74034,7 @@ impl VibexWorkbench {
                     .items_center()
                     .gap(px(SIDEBAR_ICON_TITLE_GAP))
                     .pl_0()
-                    .pr(px(if managed_worktree { 106.0 } else { 34.0 }))
+                    .pr_2()
                     .child(
                         h_flex()
                             .w(px(SIDEBAR_PROJECT_ICON_SLOT_SIZE))
@@ -73558,6 +74079,12 @@ impl VibexWorkbench {
                     .right_1()
                     .top(px(8.0))
                     .h(px(24.0))
+                    .px_0p5()
+                    .rounded(px(6.0))
+                    .bg(cx
+                        .theme()
+                        .sidebar
+                        .blend(theme::hover_wash(cx.theme().is_dark())))
                     .items_center()
                     .invisible()
                     .group_hover(&hover_group, |style| style.visible())
@@ -73937,6 +74464,8 @@ impl VibexWorkbench {
         };
         let auto_continue_paused_label =
             locale::text("Auto continue paused", "自动继续已暂停", "自動繼續已暫停");
+        let yield_hover_group = hover_group.filter(|_| !self.sidebar_batch_mode);
+        let pin_hover_group = yield_hover_group.clone();
         h_flex()
             .debug_selector({
                 let selector = format!("{prefix}-status-{session_id}");
@@ -73949,14 +74478,6 @@ impl VibexWorkbench {
             .gap(px(6.0))
             .text_sm()
             .text_color(cx.theme().sidebar_foreground.opacity(0.48))
-            // The hover action cluster paints over this exact column, so the
-            // whole column yields to it in every row that owns one. A pinned
-            // row yields too: the cluster's own pin button carries the pinned
-            // mark in the warning color while the pointer is on the row.
-            .when_some(
-                hover_group.filter(|_| !self.sidebar_batch_mode),
-                |this, hover_group| this.group_hover(&hover_group, |style| style.invisible()),
-            )
             .when(auto_continue_paused, |this| {
                 this.child(
                     div()
@@ -73974,25 +74495,40 @@ impl VibexWorkbench {
             })
             .when_some(status_mark, |this, mark| this.child(mark))
             .when(!pinned && !awaiting_user && !generating, |this| {
-                this.when_some(state_label, |this, label| {
-                    this.child(
-                        div()
-                            .h(px(16.0))
-                            .flex_none()
-                            .rounded(px(4.0))
-                            .px(px(6.0))
-                            .text_xs()
-                            .bg(cx.theme().secondary)
-                            .text_color(cx.theme().muted_foreground)
-                            .child(label),
-                    )
-                })
-                .when(
-                    state_label.is_none()
-                        && !has_unread_completion
-                        && !has_error
-                        && !auto_continue_paused,
-                    |this| this.child(time_label),
+                // Only low-priority trailing metadata (time / settled state pill)
+                // yields to the hover action cluster; live status marks stay visible.
+                this.child(
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when_some(yield_hover_group, |this, hover_group| {
+                            this.group_hover(&hover_group, |style| style.invisible())
+                        })
+                        .when_some(state_label, |this, label| {
+                            this.child(
+                                div()
+                                    .h(px(16.0))
+                                    .flex_none()
+                                    .rounded(px(4.0))
+                                    .px(px(6.0))
+                                    .text_xs()
+                                    .bg(cx.theme().secondary)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(label),
+                            )
+                        })
+                        .when(
+                            state_label.is_none()
+                                && !has_unread_completion
+                                && !has_error
+                                && !auto_continue_paused,
+                            |this| {
+                                this.child(
+                                    div().font_features(tabular_numerals()).child(time_label),
+                                )
+                            },
+                        ),
                 )
             })
             .when(has_unread_completion, |this| {
@@ -74010,12 +74546,20 @@ impl VibexWorkbench {
             })
             // The pin mark owns the column's trailing slot, so a pinned session
             // reports its state to the mark's left instead of losing it to the
-            // pin.
+            // pin. On hover the pin icon yields because the action pill carries
+            // the warning-tinted pin button itself.
             .when(pinned, |this| {
                 this.child(
-                    sidebar_icon("icons/vibex/pin.svg")
-                        .size(px(14.0))
-                        .text_color(cx.theme().warning),
+                    div()
+                        .flex_none()
+                        .when_some(pin_hover_group, |this, hover_group| {
+                            this.group_hover(&hover_group, |style| style.invisible())
+                        })
+                        .child(
+                            sidebar_icon("icons/vibex/pin.svg")
+                                .size(px(14.0))
+                                .text_color(cx.theme().warning),
+                        ),
                 )
             })
             .into_any_element()
@@ -75357,14 +75901,36 @@ impl VibexWorkbench {
                 )
             })
             .when(!self.sidebar_batch_mode, |this| {
+                let has_live_status = scheduled_at_ms.is_some()
+                    || session_generating
+                    || display_state == AgentSessionState::NeedsInput
+                    || has_unread_completion
+                    || display_state == AgentSessionState::Error
+                    || auto_continue_paused;
+                let action_pill_right = if has_live_status {
+                    if pinned { 44.0 } else { 26.0 }
+                } else {
+                    4.0
+                };
+                let action_pill_bg = if selected {
+                    cx.theme().sidebar.blend(sidebar_selected_session_background(
+                        cx.theme().sidebar_accent,
+                        is_dark,
+                    ))
+                } else {
+                    cx.theme().sidebar.blend(theme::hover_wash(is_dark))
+                };
                 this.child(
                     h_flex()
                         .id(format!("sidebar-session-actions-{session_id_string}"))
                         .absolute()
-                        .right_1()
+                        .right(px(action_pill_right))
                         .top(px(8.0))
                         .h(px(24.0))
                         .w(px(76.0))
+                        .px_0p5()
+                        .rounded(px(6.0))
+                        .bg(action_pill_bg)
                         .items_center()
                         .justify_end()
                         .gap(px(2.0))
@@ -80638,13 +81204,13 @@ impl VibexWorkbench {
                                         .gap_2()
                                         .rounded_lg()
                                         .border_1()
-                                        .border_color(cx.theme().border)
-                                        .bg(cx.theme().background)
+                                        .border_color(cx.theme().warning.opacity(0.45))
+                                        .bg(cx.theme().warning.opacity(0.08))
                                         .px_3()
                                         .py_2()
                                         .cursor_pointer()
                                         .hover(|style| {
-                                            style.bg(theme::hover_wash(cx.theme().is_dark()))
+                                            style.bg(cx.theme().warning.opacity(0.14))
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.reveal_pending_permission_card(cx)
@@ -80653,7 +81219,7 @@ impl VibexWorkbench {
                                             Icon::default()
                                                 .path("icons/vibex/shield-alert.svg")
                                                 .size(px(16.0))
-                                                .text_color(cx.theme().foreground),
+                                                .text_color(cx.theme().warning),
                                         )
                                         .child(
                                             v_flex()
@@ -81380,8 +81946,25 @@ impl VibexWorkbench {
             .iter()
             .find(|choice| choice.value == runtime_reasoning_effort_value(Some(&desired)))
             .map(|choice| choice.label.clone());
-        let trigger_label = match &effort_label {
-            Some(effort) => format!("{trigger_model_label} · {effort}"),
+        let mode_label = desired
+            .mode_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .and_then(|mode_id| {
+                projection
+                    .modes
+                    .iter()
+                    .find(|choice| choice.value == mode_id)
+                    .map(|choice| choice.label.clone())
+            });
+        let chip_suffix = match (&mode_label, &effort_label) {
+            (Some(mode), Some(effort)) => Some(format!("{mode} · {effort}")),
+            (Some(mode), None) => Some(mode.clone()),
+            (None, Some(effort)) => Some(effort.clone()),
+            (None, None) => None,
+        };
+        let trigger_label = match &chip_suffix {
+            Some(suffix) => format!("{trigger_model_label} · {suffix}"),
             None => trigger_model_label.clone(),
         };
         // The tooltip spells the pair out in words, and names the account on
@@ -81411,7 +81994,7 @@ impl VibexWorkbench {
         let content = runtime_selector_dropdown_content_parts(
             model_icon,
             trigger_model_label,
-            effort_label,
+            chip_suffix,
             compact,
             cx,
         );
@@ -90042,6 +90625,7 @@ impl VibexWorkbench {
                         div()
                             .ml_1()
                             .text_xs()
+                            .font_features(tabular_numerals())
                             .text_color(cx.theme().muted_foreground)
                             .child(format_timeline_hover_time(timestamp, locale))
                             .into_any_element()
@@ -90051,6 +90635,10 @@ impl VibexWorkbench {
         } else {
             Vec::new()
         };
+        let markdown_toc_control = (!self.row_is_arriving(row)
+            && !self.rendering_child_agent_timeline())
+        .then(|| render_assistant_markdown_toc_popover(row, cx))
+        .flatten();
         let show_answer_footer = answer_metadata.is_some() || show_answer_actions;
         let menu_entity = cx.weak_entity();
         let menu_context = AgentMessageMenuContext {
@@ -90076,6 +90664,16 @@ impl VibexWorkbench {
             .py_1()
             .when(conversation_conclusion, |this| {
                 this.group(hover_group.clone())
+            })
+            .when_some(markdown_toc_control, |this, toc| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .justify_end()
+                        .mb_0p5()
+                        .child(toc),
+                )
             })
             .when_some(markdown_view, |this, body| {
                 this.child(div().w_full().min_w_0().child(body))
@@ -93572,9 +94170,18 @@ impl VibexWorkbench {
             .children(options.into_iter().map(|(option_id, label, response)| {
                 let resolve_id = request_id.clone();
                 let resolve_session_id = resolve_session_id.clone();
+                let keycap = match response {
+                    PermissionResponseKind::Approve => Some("Y"),
+                    PermissionResponseKind::Deny => Some("N"),
+                    PermissionResponseKind::AlwaysAllowForSession => None,
+                };
+                let display_label = match keycap {
+                    Some(key) => format!("{label} [{key}]"),
+                    None => label.clone(),
+                };
                 let button = Button::new(format!("permission-response:{request_id}:{label}"))
                     .small()
-                    .label(label)
+                    .label(display_label)
                     .disabled(self.agent_action_pending)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let Some(session_id) = resolve_session_id.clone() else {
@@ -93597,6 +94204,107 @@ impl VibexWorkbench {
                 }
             }))
             .into_any_element()
+    }
+
+    /// Docked pending-approval card pinned directly above the composer input
+    /// so the user can review and approve (`Y`) / deny (`N`) without hunting
+    /// up the timeline.
+    fn render_docked_pending_approval(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (session_id, request) = self.active_pending_permission_request()?;
+        if self.permission_alert_is_dismissed(Some(&session_id)) {
+            return None;
+        }
+        let summary = request.details.first().map(|detail| {
+            if detail.label.trim().is_empty() {
+                detail.value.trim().to_string()
+            } else {
+                format!("{}: {}", detail.label.trim(), detail.value.trim())
+            }
+        });
+        let title = if request.title.trim().is_empty() {
+            locale::text(
+                "Permission waiting for review",
+                "权限等待审核",
+                "權限等待審核",
+            )
+            .to_string()
+        } else {
+            request.title.clone()
+        };
+        let actions = self.render_permission_response_actions(&request, cx);
+
+        Some(
+            v_flex()
+                .id("composer-docked-permission-approval")
+                .w_full()
+                .min_w_0()
+                .mb_2()
+                .gap_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(cx.theme().warning.opacity(0.55))
+                .bg(cx.theme().warning.opacity(0.09))
+                .px_3()
+                .py_2p5()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_start()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .flex_1()
+                                .items_start()
+                                .gap_2()
+                                .child(
+                                    Icon::default()
+                                        .path("icons/vibex/shield-alert.svg")
+                                        .size(px(16.0))
+                                        .text_color(cx.theme().warning),
+                                )
+                                .child(
+                                    v_flex()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_sm()
+                                                .font_semibold()
+                                                .text_color(cx.theme().foreground)
+                                                .child(title),
+                                        )
+                                        .when_some(summary, |col, summary| {
+                                            col.child(
+                                                div()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .font_family(
+                                                        cx.theme().mono_font_family.clone(),
+                                                    )
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(summary),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(
+                            Button::new("composer-docked-permission-jump")
+                                .xsmall()
+                                .ghost()
+                                .label(locale::text("View in timeline", "定位卡片", "定位卡片"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.reveal_pending_permission_card(cx);
+                                })),
+                        ),
+                )
+                .child(actions)
+                .into_any_element(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -96357,7 +97065,35 @@ impl VibexWorkbench {
                         .child(statuses),
                 )
             })
-            .child(
+            .child({
+                let docked_pending_approval = self.render_docked_pending_approval(cx);
+                let secondary_tray_count = [
+                    failover_notices.is_some(),
+                    failover_prompt.is_some(),
+                    agent_readiness_banner.is_some(),
+                    turn_stall_notice.is_some(),
+                    composer_collaboration.is_some(),
+                    composer_plan.is_some(),
+                    composer_forge_strip.is_some(),
+                    composer_queue.is_some(),
+                    composer_goal.is_some(),
+                    bot_custody_strip.is_some(),
+                    phone_control_strip.is_some(),
+                ]
+                .into_iter()
+                .filter(|present| *present)
+                .count();
+                let tray_collapsible = secondary_tray_count >= 2;
+                let tray_collapsed = tray_collapsible && self.composer_run_tray_collapsed;
+                let tray_summary = match locale::current_locale() {
+                    locale::ResolvedLocale::ZhCn => {
+                        format!("{secondary_tray_count} 项运行状态与排队信息")
+                    }
+                    locale::ResolvedLocale::ZhTw => {
+                        format!("{secondary_tray_count} 項執行狀態與佇列資訊")
+                    }
+                    _ => format!("{secondary_tray_count} active run items"),
+                };
                 v_flex()
                     .w_full()
                     .when_some(content_max_width, |this, max_width| {
@@ -96374,111 +97110,145 @@ impl VibexWorkbench {
                                 .child(status),
                         )
                     })
-                    .when_some(failover_notices, |this, notices| {
+                    .when(tray_collapsible, |this| {
                         this.child(
-                            div()
+                            h_flex()
+                                .id("composer-run-tray-toggle")
                                 .w_full()
                                 .min_w_0()
+                                .items_center()
+                                .justify_between()
                                 .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
-                                .pb_2()
-                                .child(notices),
+                                .pb_1p5()
+                                .child(
+                                    Button::new("composer-run-tray-collapse")
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .label(tray_summary)
+                                        .icon(if tray_collapsed {
+                                            IconName::ChevronUp
+                                        } else {
+                                            IconName::ChevronDown
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.composer_run_tray_collapsed =
+                                                !this.composer_run_tray_collapsed;
+                                            cx.notify();
+                                        })),
+                                ),
                         )
                     })
-                    .when_some(failover_prompt, |this, prompt| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
-                                .pb_2()
-                                .child(prompt),
-                        )
+                    .when(!tray_collapsed, |this| {
+                        this.when_some(failover_notices, |this, notices| {
+                            this.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
+                                    .pb_2()
+                                    .child(notices),
+                            )
+                        })
+                        .when_some(failover_prompt, |this, prompt| {
+                            this.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
+                                    .pb_2()
+                                    .child(prompt),
+                            )
+                        })
+                        .when_some(agent_readiness_banner, |this, banner| {
+                            this.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
+                                    .pb_2()
+                                    .child(banner),
+                            )
+                        })
+                        .when_some(turn_stall_notice, |this, notice| {
+                            this.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
+                                    .pb_2()
+                                    .child(notice),
+                            )
+                        })
+                        .when_some(composer_collaboration, |this, collaboration| {
+                            this.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
+                                    .pb_2()
+                                    .child(collaboration),
+                            )
+                        })
+                        .when_some(composer_plan, |this, plan| {
+                            this.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
+                                    .pb_2()
+                                    .child(plan),
+                            )
+                        })
+                        .when_some(composer_forge_strip, |this, strip| {
+                            this.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
+                                    .pb_2()
+                                    .child(strip),
+                            )
+                        })
+                        .when_some(composer_queue, |this, queue| {
+                            this.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
+                                    .child(queue),
+                            )
+                        })
+                        .when_some(composer_goal, |this, goal| {
+                            this.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
+                                    .child(goal),
+                            )
+                        })
+                        .when_some(bot_custody_strip, |this, strip| {
+                            this.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
+                                    .child(strip),
+                            )
+                        })
+                        .when_some(phone_control_strip, |this, strip| {
+                            this.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
+                                    .child(strip),
+                            )
+                        })
                     })
-                    .when_some(agent_readiness_banner, |this, banner| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
-                                .pb_2()
-                                .child(banner),
-                        )
-                    })
-                    .when_some(turn_stall_notice, |this, notice| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
-                                .pb_2()
-                                .child(notice),
-                        )
-                    })
-                    .when_some(composer_collaboration, |this, collaboration| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
-                                .pb_2()
-                                .child(collaboration),
-                        )
-                    })
-                    .when_some(composer_plan, |this, plan| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
-                                .pb_2()
-                                .child(plan),
-                        )
-                    })
-                    .when_some(composer_forge_strip, |this, strip| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
-                                .pb_2()
-                                .child(strip),
-                        )
-                    })
-                    .when_some(composer_queue, |this, queue| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
-                                .child(queue),
-                        )
-                    })
-                    .when_some(composer_goal, |this, goal| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
-                                .child(goal),
-                        )
-                    })
-                    .when_some(bot_custody_strip, |this, strip| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
-                                .child(strip),
-                        )
-                    })
-                    .when_some(phone_control_strip, |this, strip| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
-                                .child(strip),
-                        )
+                    .when_some(docked_pending_approval, |this, approval| {
+                        this.child(approval)
                     })
                     .child(
                         v_flex()
@@ -97116,8 +97886,8 @@ impl VibexWorkbench {
                             12.0
                         },
                         cx,
-                    )),
-            )
+                    ))
+            })
             .into_any_element()
     }
 
@@ -99389,15 +100159,60 @@ impl VibexWorkbench {
         let center_content: AnyElement = if bot_mode {
             self.render_bot_nsh_main(window, cx)
         } else if management_open {
-            div()
+            v_flex()
                 .id("management-shell")
                 .size_full()
                 .min_w_0()
                 .min_h_0()
+                .when(self.onboarding.suspended_for_config, |this| {
+                    this.child(
+                        h_flex()
+                            .id("onboarding-return-banner")
+                            .flex_none()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .px_4()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(cx.theme().primary.opacity(0.28))
+                            .bg(cx.theme().primary.opacity(0.08))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground)
+                                    .child(locale::text(
+                                        "Configuring an Agent from setup — return when finished to continue.",
+                                        "正在从引导向导配置 Agent，完成后可随时返回继续引导。",
+                                        "正在從引導精靈設定 Agent，完成後可隨時返回繼續引導。",
+                                    )),
+                            )
+                            .child(
+                                Button::new("onboarding-return-button")
+                                    .xsmall()
+                                    .primary()
+                                    .label(locale::text(
+                                        "Return to setup",
+                                        "返回引导",
+                                        "返回引導",
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.resume_onboarding_from_config(window, cx);
+                                    })),
+                            ),
+                    )
+                })
                 .child(
-                    self.management_view
-                        .clone()
-                        .cached(StyleRefinement::default().size_full()),
+                    div().flex_1().min_w_0().min_h_0().w_full().child(
+                        self.management_view
+                            .clone()
+                            .cached(StyleRefinement::default().size_full()),
+                    ),
                 )
                 .into_any_element()
         } else if usage_open {
@@ -109548,7 +110363,165 @@ fn format_generation_speed(speed: f32) -> String {
 
 /// Tabular figures (`tnum`), so a changing number keeps one advance per digit.
 fn tabular_numerals() -> FontFeatures {
-    FontFeatures(Arc::new(vec![("tnum".to_string(), 1)]))
+    crate::typography::tabular_numerals()
+}
+
+const LONG_RESPONSE_TOC_MIN_BYTES: usize = 1_200;
+const LONG_RESPONSE_TOC_MIN_HEADINGS: usize = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MarkdownTocHeading {
+    level: u8,
+    title: String,
+    byte_offset: usize,
+}
+
+/// Extracts ATX headings (`# `, `## `, `### `) from `markdown` while skipping
+/// fenced code blocks (`` ``` `` / `~~~`) so code comments inside snippets
+/// never pollute the outline.
+fn extract_markdown_toc_headings(markdown: &str) -> Vec<MarkdownTocHeading> {
+    let mut headings = Vec::new();
+    let mut in_fence: Option<char> = None;
+    let mut byte_offset = 0usize;
+
+    for line in markdown.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if let Some(fence_ch) = in_fence {
+            if trimmed.starts_with(&fence_ch.to_string().repeat(3)) {
+                in_fence = None;
+            }
+            byte_offset += line.len();
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            in_fence = Some('`');
+            byte_offset += line.len();
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            in_fence = Some('~');
+            byte_offset += line.len();
+            continue;
+        }
+        let hash_count = trimmed.bytes().take_while(|b| *b == b'#').count();
+        if (1..=3).contains(&hash_count) {
+            let rest = &trimmed[hash_count..];
+            if rest.starts_with(' ') || rest.starts_with('\t') {
+                let title = rest.trim().trim_end_matches('#').trim();
+                if !title.is_empty() {
+                    headings.push(MarkdownTocHeading {
+                        level: hash_count as u8,
+                        title: title.to_string(),
+                        byte_offset,
+                    });
+                }
+            }
+        }
+        byte_offset += line.len();
+    }
+
+    headings
+}
+
+fn render_assistant_markdown_toc_popover(
+    row: &TimelineRow,
+    cx: &mut Context<VibexWorkbench>,
+) -> Option<AnyElement> {
+    if row.body.len() < LONG_RESPONSE_TOC_MIN_BYTES {
+        return None;
+    }
+    let headings = extract_markdown_toc_headings(&row.body);
+    if headings.len() < LONG_RESPONSE_TOC_MIN_HEADINGS {
+        return None;
+    }
+    let turn_id = row.turn_id.clone()?;
+    let body_len = row.body.len().max(1) as f32;
+    let count = headings.len();
+    let trigger_label = match locale::current_locale() {
+        locale::ResolvedLocale::ZhCn => format!("目录 ({count})"),
+        locale::ResolvedLocale::ZhTw => format!("目錄 ({count})"),
+        _ => format!("Outline ({count})"),
+    };
+    let entity = cx.weak_entity();
+    let row_id = row.id.clone();
+
+    let trigger = Button::new(SharedString::from(format!("markdown-toc-trigger:{row_id}")))
+        .xsmall()
+        .ghost()
+        .compact()
+        .h(px(22.0))
+        .px_2()
+        .icon(IconName::BookOpen)
+        .label(trigger_label);
+
+    Some(
+        div()
+            .flex_none()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                Popover::new(SharedString::from(format!("markdown-toc-popover:{row_id}")))
+                    .anchor(Anchor::TopRight)
+                    .trigger(trigger)
+                    .content(move |_, _window, cx| {
+                        let mut list = v_flex()
+                            .id(SharedString::from(format!("markdown-toc-list:{row_id}")))
+                            .w(px(280.0))
+                            .max_h(px(320.0))
+                            .overflow_y_scrollbar()
+                            .gap_0p5()
+                            .p_1();
+                        for (index, heading) in headings.iter().enumerate() {
+                            let indent = match heading.level {
+                                1 => px(6.0),
+                                2 => px(16.0),
+                                _ => px(26.0),
+                            };
+                            let fraction = (heading.byte_offset as f32 / body_len).clamp(0.0, 0.96);
+                            let jump_turn_id = turn_id.clone();
+                            let jump_entity = entity.clone();
+                            list = list.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "markdown-toc-item:{row_id}:{index}"
+                                    )))
+                                    .w_full()
+                                    .min_w_0()
+                                    .pl(indent)
+                                    .pr_2()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .truncate()
+                                    .when(heading.level == 1, |this| this.font_semibold())
+                                    .text_color(if heading.level == 1 {
+                                        cx.theme().foreground
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .hover(|style| {
+                                        style
+                                            .bg(theme::hover_wash(cx.theme().is_dark()))
+                                            .text_color(cx.theme().foreground)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = jump_entity.update(cx, |this, cx| {
+                                            this.scroll_to_timeline_turn_fraction(
+                                                &jump_turn_id,
+                                                fraction,
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .child(heading.title.clone()),
+                            );
+                        }
+                        list
+                    }),
+            )
+            .into_any_element(),
+    )
 }
 
 /// The usage ring on the footer.
@@ -109963,8 +110936,9 @@ fn timeline_notification_kind(
 }
 
 const FOUNDATION_SHORTCUTS: &[(&str, &str)] = &[
+    ("new_session", "cmd-n"),
     ("toggle_sidebar", "cmd-b"),
-    ("toggle_preview", "cmd-shift-p"),
+    ("toggle_preview", "cmd-shift-e"),
     ("toggle_right_rail", "cmd-shift-r"),
     ("toggle_composer_mode", "cmd-shift-t"),
     ("open_settings", "cmd-,"),
@@ -109987,6 +110961,10 @@ const FOUNDATION_SHORTCUTS: &[(&str, &str)] = &[
     ("zoom_editor_out", "cmd--"),
     ("zoom_editor_reset", "cmd-0"),
     ("send_selection_to_chat", "cmd-l"),
+    ("split_session_right", "cmd-\\"),
+    ("split_session_down", "cmd-shift-\\"),
+    ("focus_next_session_pane", "cmd-alt-right"),
+    ("focus_prev_session_pane", "cmd-alt-left"),
     ("close_session_pane", CLOSE_SESSION_PANE_SHORTCUT),
 ];
 
@@ -110018,6 +110996,7 @@ const REDO_IMAGE_EDIT_SHORTCUT: &str = "ctrl-shift-z";
 fn shortcut_action_label(action: &str, strings: &'static Strings) -> &'static str {
     let locale = strings.locale;
     match action {
+        "new_session" => locale::text_for(locale, "New session", "新建会话", "新增工作階段"),
         "toggle_sidebar" => locale::text_for(locale, "Toggle sidebar", "切换侧栏", "切換側邊欄"),
         "toggle_preview" => locale::text_for(locale, "Toggle editor", "切换编辑器", "切換編輯器"),
         "toggle_right_rail" => {
@@ -110097,6 +111076,22 @@ fn shortcut_action_label(action: &str, strings: &'static Strings) -> &'static st
             "发送选中内容到对话",
             "傳送選取內容到對話",
         ),
+        "split_session_right" => {
+            locale::text_for(locale, "Split pane right", "向右分屏", "向右分割")
+        }
+        "split_session_down" => locale::text_for(locale, "Split pane down", "向下分屏", "向下分割"),
+        "focus_next_session_pane" => locale::text_for(
+            locale,
+            "Focus next split pane",
+            "聚焦下一个分屏",
+            "聚焦下一個分割",
+        ),
+        "focus_prev_session_pane" => locale::text_for(
+            locale,
+            "Focus previous split pane",
+            "聚焦上一个分屏",
+            "聚焦上一個分割",
+        ),
         "close_session_pane" => {
             locale::text_for(locale, "Close split pane", "关闭分屏面板", "關閉分割面板")
         }
@@ -110116,9 +111111,14 @@ fn shortcut_action_group(action: &str, strings: &'static Strings) -> &'static st
         | "toggle_preview"
         | "toggle_right_rail"
         | "open_runtime_manager"
+        | "split_session_right"
+        | "split_session_down"
+        | "focus_next_session_pane"
+        | "focus_prev_session_pane"
         | "close_session_pane" => locale::text_for(locale, "Workbench", "工作台", "工作台"),
         "toggle_composer_mode" => locale::text_for(locale, "Composer", "输入框", "輸入框"),
-        "open_settings"
+        "new_session"
+        | "open_settings"
         | "open_conversation_find"
         | "open_command_palette"
         | "open_quick_open"
@@ -112011,7 +113011,6 @@ fn settings_candidates_without_disabled_betas(
 /// need wording here.
 fn command_palette_action_label(action: &'static str, strings: &'static Strings) -> &'static str {
     match action {
-        "new_session" => locale::text("New session", "新建会话", "新增工作階段"),
         "pair_mobile_device" => strings.pair_mobile,
         other => shortcut_action_label(other, strings),
     }
@@ -112032,8 +113031,12 @@ fn command_palette_action_keywords(action: &'static str) -> Vec<&'static str> {
         "open_conversation_find" => "find message",
         "toggle_sidebar" => "rail projects",
         "toggle_composer_mode" => "terminal shell",
-        "toggle_preview" => "browser web",
+        "toggle_preview" => "browser web editor",
         "toggle_right_rail" => "panel files git",
+        "split_session_right" => "pane split horizontal column side beside",
+        "split_session_down" => "pane split vertical row bottom below",
+        "focus_next_session_pane" => "pane switch cycle next split",
+        "focus_prev_session_pane" => "pane switch cycle previous split",
         "navigate_back" => "history previous",
         "navigate_forward" => "history next",
         "open_quick_open" => "file go to open path jump",
@@ -112060,6 +113063,10 @@ fn command_palette_action(action: &'static str) -> Option<Box<dyn gpui::Action>>
         "toggle_composer_mode" => Box::new(ToggleComposerMode),
         "toggle_preview" => Box::new(TogglePreview),
         "toggle_right_rail" => Box::new(ToggleRightRail),
+        "split_session_right" => Box::new(SplitSessionRight),
+        "split_session_down" => Box::new(SplitSessionDown),
+        "focus_next_session_pane" => Box::new(FocusNextSessionPane),
+        "focus_prev_session_pane" => Box::new(FocusPrevSessionPane),
         "navigate_back" => Box::new(NavigateBack),
         "navigate_forward" => Box::new(NavigateForward),
         "pair_mobile_device" => Box::new(PairMobileDevice),
@@ -112083,6 +113090,27 @@ fn command_palette_action_enabled(action: &str, workbench: &VibexWorkbench) -> b
         "open_conversation_find" | "toggle_composer_mode" => {
             workbench.conversation_context_active()
         }
+        "split_session_right" | "split_session_down" => {
+            workbench.conversation_context_active()
+                && !workbench.new_session_open
+                && !workbench.bot_shell.bot_mode
+                && !workbench.settings_open
+                && (workbench.active_pane_host().is_some()
+                    || workbench
+                        .selected_session_id
+                        .as_ref()
+                        .is_some_and(|id| workbench.session_can_join_ad_hoc_split(id.as_str())))
+        }
+        "focus_next_session_pane" | "focus_prev_session_pane" => {
+            workbench.conversation_context_active()
+                && !workbench.new_session_open
+                && !workbench.bot_shell.bot_mode
+                && !workbench.settings_open
+                && workbench
+                    .active_pane_host()
+                    .and_then(|host| workbench.pane_layout(&host))
+                    .is_some_and(|layout| layout.tree.pane_ids().len() > 1)
+        }
         "navigate_back" => workbench.navigation_history.can_go_back(),
         "navigate_forward" => workbench.navigation_history.can_go_forward(),
         _ => true,
@@ -112100,6 +113128,10 @@ fn command_palette_action_icon(action: &'static str) -> Icon {
         "toggle_composer_mode" => Icon::new(IconName::SquareTerminal),
         "toggle_preview" => Icon::new(IconName::Frame),
         "toggle_right_rail" => Icon::new(IconName::PanelRightClose),
+        "split_session_right" => Icon::default().path("icons/vibex/columns-2.svg"),
+        "split_session_down" => Icon::default().path("icons/vibex/chevrons-down-up.svg"),
+        "focus_next_session_pane" => Icon::new(IconName::ArrowRight),
+        "focus_prev_session_pane" => Icon::new(IconName::ArrowLeft),
         "navigate_back" => Icon::new(IconName::ArrowLeft),
         "navigate_forward" => Icon::new(IconName::ArrowRight),
         "pair_mobile_device" => Icon::new(IconName::Network),
@@ -116302,16 +117334,16 @@ impl FoundationSettings {
         &self,
         page: AnyElement,
         vertical_tabs: bool,
+        scrollable: bool,
         cx: &App,
     ) -> AnyElement {
-        div()
+        let viewport = div()
             .id("foundation-settings-page-scroll")
             .w_full()
             .h_full()
             .min_w_0()
             .min_h_0()
             .flex_1()
-            .track_scroll(&self.settings_render_context.scroll)
             .bg(theme::semantic_color("background", cx.theme().is_dark()))
             // The page viewport owns the dialog's bottom-right (and bottom-left
             // in narrow mode) corners, so it rounds them instead of painting
@@ -116322,14 +117354,20 @@ impl FoundationSettings {
             .when(!vertical_tabs, |this| {
                 this.rounded_bl(px(SETTINGS_DIALOG_CONTENT_RADIUS))
                     .rounded_br(px(SETTINGS_DIALOG_CONTENT_RADIUS))
-            })
-            .overflow_y_scroll()
-            .pinned_scrollbar(
-                &self.settings_render_context.scroll,
-                ScrollbarAxis::Vertical,
-            )
-            .child(page)
-            .into_any_element()
+            });
+        if scrollable {
+            viewport
+                .track_scroll(&self.settings_render_context.scroll)
+                .overflow_y_scroll()
+                .pinned_scrollbar(
+                    &self.settings_render_context.scroll,
+                    ScrollbarAxis::Vertical,
+                )
+                .child(page)
+                .into_any_element()
+        } else {
+            viewport.overflow_hidden().child(page).into_any_element()
+        }
     }
 
     fn render_navigation(
@@ -127461,9 +128499,9 @@ impl FoundationSettings {
                                 "IM 頻道（Beta）",
                             ),
                             locale::text(
-                                "Shows the IM channels entry in settings, where the Telegram and Lark bridges are configured. The bridges are unfinished, so the entry stays hidden until this is on.",
-                                "在设置中显示 IM 频道入口，用于配置 Telegram 与飞书/Lark 桥接。该功能尚未完成，开启后才会出现入口。",
-                                "在設定中顯示 IM 頻道入口，用於設定 Telegram 與 Lark 橋接。此功能尚未完成，開啟後才會出現入口。",
+                                "Shows the IM channels entry in settings, where the Telegram bridge is configured. The bridge is still in beta, so the entry stays hidden until this is on.",
+                                "在设置中显示 IM 频道入口，用于配置 Telegram 桥接。该功能仍在测试中，开启后才会出现入口。",
+                                "在設定中顯示 IM 頻道入口，用於設定 Telegram 橋接。此功能仍在測試中，開啟後才會出現入口。",
                             ),
                             im_channels_switch,
                             stacked,
@@ -127557,7 +128595,13 @@ impl Render for FoundationSettings {
             }
         };
         let header = self.render_header(has_changes, vertical_tabs, strings, cx);
-        let page_viewport = self.render_page_scroll_viewport(page, vertical_tabs, cx);
+        let page_owns_scroll = self.active_section == SettingsSection::Channels
+            && self
+                .im_channels_view
+                .read(cx)
+                .owns_internal_scroll(viewport_width);
+        let page_viewport =
+            self.render_page_scroll_viewport(page, vertical_tabs, !page_owns_scroll, cx);
         let background = theme::semantic_color("background", cx.theme().is_dark());
         let target_anchor = self
             .settings_render_context
@@ -128316,6 +129360,10 @@ impl Render for VibexWorkbench {
             .on_action(cx.listener(Self::on_send_selection_to_chat))
             .on_action(cx.listener(Self::on_navigate_back))
             .on_action(cx.listener(Self::on_close_session_pane))
+            .on_action(cx.listener(Self::on_split_session_right))
+            .on_action(cx.listener(Self::on_split_session_down))
+            .on_action(cx.listener(Self::on_focus_next_session_pane))
+            .on_action(cx.listener(Self::on_focus_prev_session_pane))
             .on_action(cx.listener(Self::on_navigate_forward))
             .on_action(cx.listener(Self::on_undo_image_edit))
             .on_action(cx.listener(Self::on_redo_image_edit))
@@ -128371,6 +129419,54 @@ impl Render for VibexWorkbench {
                         .map(|s| bot_wiring::BotSpaceTarget::Bot(s.bot.id.clone()));
                     cx.notify();
                     cx.stop_propagation();
+                } else {
+                    let modifiers = event.keystroke.modifiers;
+                    let bare_permission_response = if !modifiers.control
+                        && !modifiers.platform
+                        && !modifiers.alt
+                        && !modifiers.shift
+                        && !this.onboarding.open
+                        && !this.settings_open
+                        && !this.command_palette_open
+                        && !this.conversation_find_open
+                        && !this.runtime_manager_open
+                        && !window.has_active_dialog(cx)
+                        && !window.has_active_sheet(cx)
+                        && !this.agent_action_pending
+                        && this.conversation_context_active()
+                        && window
+                            .focused(cx)
+                            .as_ref()
+                            .is_none_or(|focused| *focused == this.focus_handle)
+                    {
+                        if event.keystroke.key.eq_ignore_ascii_case("y") {
+                            Some(PermissionResponseKind::Approve)
+                        } else if event.keystroke.key.eq_ignore_ascii_case("n") {
+                            Some(PermissionResponseKind::Deny)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(response_kind) = bare_permission_response
+                        && let Some((session_id, request)) =
+                            this.active_pending_permission_request()
+                    {
+                        let option_id = request
+                            .response_options
+                            .iter()
+                            .find(|option| option.response == response_kind)
+                            .map(|option| option.option_id.clone());
+                        this.resolve_permission(
+                            session_id,
+                            request.id.to_string(),
+                            response_kind,
+                            option_id,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }
                 }
             }))
             .on_drag_move(
@@ -128591,6 +129687,7 @@ impl VibexWorkbench {
         }
         self.onboarding.open = false;
         self.onboarding.reentry = false;
+        self.onboarding.suspended_for_config = false;
         self.onboarding.welcome_showcase_hovered = None;
         self.onboarding.welcome_carousel_task = None;
         self.focus_handle.focus(window, cx);
@@ -128610,6 +129707,7 @@ impl VibexWorkbench {
         }
         self.onboarding.open = false;
         self.onboarding.reentry = false;
+        self.onboarding.suspended_for_config = false;
         self.onboarding.welcome_showcase_hovered = None;
         self.onboarding.welcome_carousel_task = None;
         let selected_workspace_path = self.onboarding.selected_workspace_path.take();
@@ -128650,6 +129748,38 @@ impl VibexWorkbench {
                 });
             });
         }
+        cx.notify();
+    }
+
+    pub(crate) fn suspend_onboarding_for_agent_config(
+        &mut self,
+        agent_id: AgentId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.onboarding.open = false;
+        self.onboarding.suspended_for_config = true;
+        self.onboarding.welcome_showcase_hovered = None;
+        self.onboarding.welcome_carousel_task = None;
+        self.focus_handle.focus(window, cx);
+        self.open_agent_auth_management(agent_id, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn resume_onboarding_from_config(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.onboarding.suspended_for_config = false;
+        self.onboarding.open = true;
+        self.onboarding.step = onboarding::OnboardingStep::Agents;
+        self.onboarding
+            .scroll_handle
+            .set_offset(point(px(0.0), px(0.0)));
+        self.ui_state.workbench.active_tab = "agent".to_string();
+        self.load_agent_overview(cx);
+        self.onboarding.focus_handle.focus(window, cx);
         cx.notify();
     }
 
@@ -129064,6 +130194,20 @@ pub fn bind_foundation_keys(cx: &mut App) {
         }
         bind_action(&mut bindings, effective, action, false, cx);
     }
+    // Keep Cmd/Ctrl+Shift+P as a secondary command-palette alias (standard
+    // editor/Kettu muscle memory) unless the user reassigned that chord.
+    if !overrides
+        .values()
+        .any(|value| value.eq_ignore_ascii_case("cmd-shift-p"))
+    {
+        bind_action(
+            &mut bindings,
+            "cmd-shift-p",
+            "open_command_palette",
+            false,
+            cx,
+        );
+    }
     bindings.push(KeyBinding::new(
         "/",
         FocusSettingsSearch,
@@ -129119,6 +130263,7 @@ fn bind_action(
         };
     }
     match action {
+        "new_session" | "vibex::NewSession" => push!(NewSession, "vibex::NewSession"),
         "toggle_sidebar" | "vibex::ToggleSidebar" => push!(ToggleSidebar, "vibex::ToggleSidebar"),
         "toggle_preview" | "vibex::TogglePreview" => push!(TogglePreview, "vibex::TogglePreview"),
         "toggle_right_rail" | "vibex::ToggleRightRail" => {
@@ -129175,6 +130320,18 @@ fn bind_action(
         "send_selection_to_chat" | "vibex::SendSelectionToChat" => {
             push!(SendSelectionToChat, "vibex::SendSelectionToChat")
         }
+        "split_session_right" | "vibex::SplitSessionRight" => {
+            push!(SplitSessionRight, "vibex::SplitSessionRight")
+        }
+        "split_session_down" | "vibex::SplitSessionDown" => {
+            push!(SplitSessionDown, "vibex::SplitSessionDown")
+        }
+        "focus_next_session_pane" | "vibex::FocusNextSessionPane" => {
+            push!(FocusNextSessionPane, "vibex::FocusNextSessionPane")
+        }
+        "focus_prev_session_pane" | "vibex::FocusPrevSessionPane" => {
+            push!(FocusPrevSessionPane, "vibex::FocusPrevSessionPane")
+        }
         "close_session_pane" | "vibex::CloseSessionPane" => {
             push!(CloseSessionPane, "vibex::CloseSessionPane")
         }
@@ -129184,6 +130341,7 @@ fn bind_action(
 
 fn action_name(action: &str) -> &'static str {
     match action {
+        "new_session" => "vibex::NewSession",
         "toggle_sidebar" => "vibex::ToggleSidebar",
         "toggle_preview" => "vibex::TogglePreview",
         "toggle_right_rail" => "vibex::ToggleRightRail",
@@ -129208,6 +130366,10 @@ fn action_name(action: &str) -> &'static str {
         "zoom_editor_out" => "vibex::ZoomEditorOut",
         "zoom_editor_reset" => "vibex::ZoomEditorReset",
         "send_selection_to_chat" => "vibex::SendSelectionToChat",
+        "split_session_right" => "vibex::SplitSessionRight",
+        "split_session_down" => "vibex::SplitSessionDown",
+        "focus_next_session_pane" => "vibex::FocusNextSessionPane",
+        "focus_prev_session_pane" => "vibex::FocusPrevSessionPane",
         "close_session_pane" => "vibex::CloseSessionPane",
         _ => "vibex::NoAction",
     }
@@ -133395,6 +134557,44 @@ mod tests {
         assert_eq!(
             effective_shortcut(&overrides, "toggle_composer_mode"),
             Some("cmd-shift-t")
+        );
+        for keystroke in [
+            "cmd-n",
+            "cmd-shift-e",
+            "cmd-\\",
+            "cmd-shift-\\",
+            "cmd-alt-right",
+            "cmd-alt-left",
+        ] {
+            assert!(
+                shortcut_is_valid(keystroke, gpui::OperatingSystem::Linux),
+                "{keystroke} should parse on Linux",
+            );
+            assert!(
+                shortcut_is_valid(keystroke, gpui::OperatingSystem::Mac),
+                "{keystroke} should parse on macOS",
+            );
+        }
+        assert_eq!(effective_shortcut(&overrides, "new_session"), Some("cmd-n"));
+        assert_eq!(
+            effective_shortcut(&overrides, "toggle_preview"),
+            Some("cmd-shift-e")
+        );
+        assert_eq!(
+            effective_shortcut(&overrides, "split_session_right"),
+            Some("cmd-\\")
+        );
+        assert_eq!(
+            effective_shortcut(&overrides, "split_session_down"),
+            Some("cmd-shift-\\")
+        );
+        assert_eq!(
+            effective_shortcut(&overrides, "focus_next_session_pane"),
+            Some("cmd-alt-right")
+        );
+        assert_eq!(
+            effective_shortcut(&overrides, "focus_prev_session_pane"),
+            Some("cmd-alt-left")
         );
     }
 
@@ -162515,11 +163715,51 @@ mod tests {
         );
         assert_eq!(
             session_content_max_width(SessionContentWidthMode::Standard),
-            Some(1024.0)
+            Some(820.0)
         );
         assert_eq!(
             session_content_max_width(SessionContentWidthMode::Full),
             None
+        );
+    }
+
+    #[test]
+    fn markdown_toc_extracts_headings_outside_fenced_code_blocks() {
+        let sample = "\
+# Overview
+Intro paragraph.
+```bash
+# Not a heading inside backtick fence
+## Also ignored
+```
+## Architecture ##
+~~~python
+# Not a heading inside tilde fence
+~~~
+### Details
+#### Depth four ignored
+#NoSpaceIgnored
+";
+        let headings = extract_markdown_toc_headings(sample);
+        assert_eq!(
+            headings,
+            vec![
+                MarkdownTocHeading {
+                    level: 1,
+                    title: "Overview".to_string(),
+                    byte_offset: 0,
+                },
+                MarkdownTocHeading {
+                    level: 2,
+                    title: "Architecture".to_string(),
+                    byte_offset: sample.find("## Architecture").unwrap(),
+                },
+                MarkdownTocHeading {
+                    level: 3,
+                    title: "Details".to_string(),
+                    byte_offset: sample.find("### Details").unwrap(),
+                },
+            ]
         );
     }
 

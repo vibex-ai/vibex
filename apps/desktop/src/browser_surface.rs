@@ -215,6 +215,8 @@ pub struct BrowserSurface {
     stop_task: Option<Task<()>>,
     dialog: Option<BrowserDialogRequest>,
     prompt_input: String,
+    prompt_input_state: Entity<InputState>,
+    prompt_needs_sync: bool,
     file_chooser_pending: bool,
     /// Downloads this tab has announced, newest last.
     ///
@@ -319,6 +321,15 @@ impl BrowserSurface {
                 .submit_on_enter(true)
                 .placeholder("Find in page")
         });
+        let prompt_input_state = cx.new(|cx| {
+            InputState::new(window, cx)
+                .submit_on_enter(true)
+                .placeholder(locale::text(
+                    "Type your answer",
+                    "输入回答内容",
+                    "輸入回答內容",
+                ))
+        });
         // Enter steps forward, Shift+Enter back — the same contract as the
         // browser's own find bar. The page is searched as the reader types, so
         // there is nothing to submit besides the step.
@@ -345,6 +356,20 @@ impl BrowserSurface {
                 }
             },
         );
+        let prompt_subscription = cx.subscribe_in(
+            &prompt_input_state,
+            window,
+            |this, input, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
+                    this.prompt_input = input.read(cx).value().to_string();
+                }
+                InputEvent::PressEnter { .. } if this.dialog.is_some() => {
+                    this.prompt_input = input.read(cx).value().to_string();
+                    this.resolve_dialog(true, cx);
+                }
+                _ => {}
+            },
+        );
         Self {
             transport: None,
             tab_id: None,
@@ -368,6 +393,8 @@ impl BrowserSurface {
             dialog: None,
             recording: false,
             prompt_input: String::new(),
+            prompt_input_state,
+            prompt_needs_sync: false,
             file_chooser_pending: false,
             downloads: Vec::new(),
             downloads_hide_task: None,
@@ -395,7 +422,7 @@ impl BrowserSurface {
             focus: cx.focus_handle(),
             marked_text: None,
             active: false,
-            _subscriptions: vec![address_subscription, find_subscription],
+            _subscriptions: vec![address_subscription, find_subscription, prompt_subscription],
             address_input,
             search_template: vibex_desktop_model::BrowserUiState::default()
                 .resolved_search_url()
@@ -1068,6 +1095,18 @@ impl BrowserSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.keystroke.key == "escape" {
+            if self.dialog.is_some() {
+                self.resolve_dialog(false, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.file_chooser_pending {
+                self.cancel_file_chooser(cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
         // AltGr and friends produce characters; they belong to the text path.
         // A composition owns the keyboard while it is open: Backspace and the
         // arrows are editing the preedit, not the page.
@@ -1553,6 +1592,7 @@ impl BrowserSurface {
         let prompt_text = (dialog.dialog_type == "prompt").then(|| self.prompt_input.clone());
         self.dialog = None;
         self.prompt_input.clear();
+        self.prompt_needs_sync = false;
         // A human answering a dialog they can see is a local operation: there is
         // no remote browser transport yet, so the local service is the only
         // authority that can answer. The call still goes through the transport's
@@ -1595,6 +1635,13 @@ impl BrowserSurface {
         if self.tab_id.as_ref() != Some(&dialog.tab_id) {
             return;
         }
+        let is_prompt = dialog.dialog_type == "prompt";
+        self.prompt_input = if is_prompt {
+            dialog.default_prompt.clone().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        self.prompt_needs_sync = is_prompt;
         self.dialog = Some(dialog);
         cx.notify();
     }
@@ -1610,6 +1657,7 @@ impl BrowserSurface {
         }
         self.dialog = None;
         self.prompt_input.clear();
+        self.prompt_needs_sync = false;
         cx.notify();
     }
 
@@ -2317,7 +2365,7 @@ impl BrowserSurface {
                     )
                     .item(
                         PopupMenuItem::new(locale::text("Reload", "重新加载", "重新載入"))
-                            .icon(IconName::RotateCw)
+                            .icon(crate::theme::refresh_icon())
                             .on_click(move |_, _, cx| {
                                 let _ = reload.update(cx, |this, cx| this.reload(cx));
                             }),
@@ -2457,7 +2505,7 @@ impl BrowserSurface {
             )
             .child(
                 Button::new("browser-reload")
-                    .icon(Icon::new(IconName::RotateCw))
+                    .icon(Icon::new(crate::theme::refresh_icon()))
                     .ghost()
                     .xsmall()
                     .disabled(!interactive)
@@ -2852,72 +2900,51 @@ impl BrowserSurface {
     fn render_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dialog = self.dialog.clone()?;
         let is_prompt = dialog.dialog_type == "prompt";
-        let mut card = v_flex()
-            .id("browser-dialog")
-            .absolute()
-            .inset_0()
-            .items_center()
-            .justify_center()
-            .child(
-                v_flex()
-                    .w(px(420.0))
-                    .gap_3()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(cx.theme().background)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .shadow_lg()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(
-                        match dialog.dialog_type.as_str() {
-                            "confirm" => locale::text(
-                                "The page is asking for confirmation",
-                                "页面正在请求确认",
-                                "頁面正在請求確認",
-                            ),
-                            "prompt" => locale::text(
-                                "The page is asking for input",
-                                "页面正在请求输入",
-                                "頁面正在請求輸入",
-                            ),
-                            "beforeunload" => locale::text(
-                                "Leave this page?",
-                                "要离开此页面吗？",
-                                "要離開此頁面嗎？",
-                            ),
-                            _ => locale::text(
-                                "The page is showing an alert",
-                                "页面正在显示提示",
-                                "頁面正在顯示提示",
-                            ),
-                        },
-                    ))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(dialog.message.clone()),
+        let modal_card = v_flex()
+            .id("browser-dialog-card")
+            .w(px(420.0))
+            .max_w_full()
+            .gap_3()
+            .p_4()
+            .rounded_lg()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(
+                match dialog.dialog_type.as_str() {
+                    "confirm" => locale::text(
+                        "The page is asking for confirmation",
+                        "页面正在请求确认",
+                        "頁面正在請求確認",
                     ),
-            );
-        if is_prompt {
-            let prompt = if self.prompt_input.is_empty() {
-                locale::text("(type to answer)", "（输入以应答）", "（輸入以應答）").to_string()
-            } else {
-                self.prompt_input.clone()
-            };
-            card = card.child(
+                    "prompt" => locale::text(
+                        "The page is asking for input",
+                        "页面正在请求输入",
+                        "頁面正在請求輸入",
+                    ),
+                    "beforeunload" => {
+                        locale::text("Leave this page?", "要离开此页面吗？", "要離開此頁面嗎？")
+                    }
+                    _ => locale::text(
+                        "The page is showing an alert",
+                        "页面正在显示提示",
+                        "頁面正在顯示提示",
+                    ),
+                },
+            ))
+            .child(
                 div()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .text_sm()
-                    .child(prompt),
-            );
-        }
-        Some(
-            card.child(
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .whitespace_normal()
+                    .child(dialog.message.clone()),
+            )
+            .when(is_prompt, |this| {
+                this.child(Input::new(&self.prompt_input_state).small().w_full())
+            })
+            .child(
                 h_flex()
                     .w_full()
                     .justify_end()
@@ -2936,8 +2963,20 @@ impl BrowserSurface {
                             .small()
                             .on_click(cx.listener(|this, _, _, cx| this.resolve_dialog(true, cx))),
                     ),
-            )
-            .into_any_element(),
+            );
+        Some(
+            v_flex()
+                .id("browser-dialog")
+                .absolute()
+                .inset_0()
+                .p_4()
+                .items_center()
+                .justify_center()
+                .bg(gpui::black().opacity(0.45))
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(modal_card)
+                .into_any_element(),
         )
     }
 
@@ -2954,17 +2993,25 @@ impl BrowserSurface {
                 .id("browser-file-chooser")
                 .absolute()
                 .inset_0()
+                .p_4()
                 .items_center()
                 .justify_center()
+                .bg(gpui::black().opacity(0.45))
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     v_flex()
+                        .id("browser-file-chooser-card")
                         .w(px(420.0))
+                        .max_w_full()
                         .gap_3()
                         .p_4()
                         .rounded_lg()
-                        .bg(cx.theme().background)
+                        .bg(cx.theme().popover)
                         .border_1()
                         .border_color(cx.theme().border)
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(
                             locale::text(
                                 "The page wants to open a file",
@@ -2976,6 +3023,7 @@ impl BrowserSurface {
                             div()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
+                                .whitespace_normal()
                                 .child(locale::text(
                                     "A headless browser has no native file dialog. Choose the file \
                                      to attach it to the page, or cancel the request.",
@@ -3822,6 +3870,15 @@ impl Render for BrowserSurface {
         }
         self.unpainted_since = None;
         self.sync_address_field(window, cx);
+        if self.prompt_needs_sync {
+            self.prompt_needs_sync = false;
+            let initial = self.prompt_input.clone();
+            let input = self.prompt_input_state.clone();
+            input.update(cx, |state, cx| {
+                state.set_value(initial, window, cx);
+            });
+            window.focus(&self.prompt_input_state.read(cx).focus_handle(cx), cx);
+        }
         let toolbar = (!self.embedded_chrome_hidden).then(|| self.render_toolbar(cx));
         let find_bar = self.render_find_bar(cx);
         let takeover = self.render_takeover(cx);
@@ -4140,6 +4197,38 @@ mod tests {
             );
             surface.dismiss_dialog(&attached, cx);
             assert!(surface.dialog.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn prompt_dialog_prefills_default_and_clears_on_dismiss(cx: &mut gpui::TestAppContext) {
+        let (surface, mut cx) = test_surface(cx);
+        let attached = BrowserTabId::new();
+        surface.update(&mut cx, |surface, cx| {
+            surface.tab_id = Some(attached.clone());
+            surface.show_dialog(
+                BrowserDialogRequest {
+                    tab_id: attached.clone(),
+                    dialog_type: "prompt".to_string(),
+                    message: "Enter your name".to_string(),
+                    default_prompt: Some("alice".to_string()),
+                    at_ms: 0,
+                },
+                cx,
+            );
+            assert_eq!(surface.prompt_input, "alice");
+            assert!(surface.prompt_needs_sync);
+        });
+        cx.run_until_parked();
+        surface.read_with(&cx, |surface, cx| {
+            assert!(!surface.prompt_needs_sync);
+            assert_eq!(surface.prompt_input_state.read(cx).value(), "alice");
+        });
+        surface.update(&mut cx, |surface, cx| {
+            surface.dismiss_dialog(&attached, cx);
+            assert!(surface.dialog.is_none());
+            assert!(surface.prompt_input.is_empty());
+            assert!(!surface.prompt_needs_sync);
         });
     }
 

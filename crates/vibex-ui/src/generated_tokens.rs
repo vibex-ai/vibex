@@ -58,7 +58,7 @@ pub const TOKEN_SCHEMA_VERSION: &str = "vibex-design-tokens.v2";
 pub const TOKEN_PRODUCT_VISUAL_SOURCE: &str = "apps/desktop";
 pub const TOKEN_SOURCE_PATH: &str = "crates/vibex-ui/theme/tokens.json";
 pub const TOKEN_SOURCE_SHA256: &str =
-    "f6947dd953cf531b2fd588098ba857275fa6bfe69f550b947181ea85f4fbac40";
+    "0c6b66342c4c97ca5b1db1460a00d7269eb250770ef8c9dad3dd14b4377ffc9b";
 
 pub const INTERFACE_TYPOGRAPHY: GpuiTypographyToken = GpuiTypographyToken {
     family: "Inter Variable",
@@ -557,7 +557,7 @@ const THEME_VIBEX_LIGHT_TOKENS: &[GpuiColorToken] = &[
         alpha: 1.0,
     },
 ];
-const THEME_VIBEX_LIGHT_HIGHLIGHT_JSON: &str = r###"{"editor.foreground":"#000000","editor.background":"#ffffff","editor.active_line.background":"#F5F5F5","editor.line_number":"#929292","editor.active_line_number":"#000000","editor.invisible":"#73737366","conflict":"#C5060B","created":"#16a34a","hidden":"#6D6D6D","hint":"#9e5dff","modified":"#ca8a04","predictive":"#A4ABB6","warning":"#C99401","syntax":{"attribute":{"color":"#957931"},"boolean":{"color":"#C5060B"},"comment":{"color":"#007fff"},"comment.doc":{"color":"#007fff"},"constant":{"color":"#C5060B"},"constructor":{"color":"#0433ff"},"embedded":{"color":"#333333"},"emphasis":{"font_style":"italic"},"emphasis.strong":{"font_weight":700},"function":{"color":"#0000A2"},"keyword":{"color":"#0433ff"},"link_text":{"color":"#0000A2","font_style":"normal"},"link_uri":{"color":"#6A7293","font_style":"italic"},"number":{"color":"#0433ff"},"string":{"color":"#036A07"},"string.escape":{"color":"#036A07"},"string.regex":{"color":"#036A07"},"string.special":{"color":"#d21f07"},"string.special.symbol":{"color":"#d21f07"},"tag":{"color":"#0433ff"},"text.literal":{"color":"#6F42C1"},"text.code.span":{"color":"#6F42C1"},"title":{"color":"#0433FF"},"type":{"color":"#6f42c1"},"property":{"color":"#333333"},"variable":{"color":"#333333"},"variable.special":{"color":"#C5060B"}},"deleted":"#dc2626"}"###;
+const THEME_VIBEX_LIGHT_HIGHLIGHT_JSON: &str = r###"{"editor.foreground":"#24292F","editor.background":"#ffffff","editor.active_line.background":"#F6F8FA","editor.line_number":"#8C959F","editor.active_line_number":"#24292F","editor.invisible":"#6E778166","conflict":"#CF222E","created":"#1A7F37","hidden":"#6E7781","hint":"#8250DF","modified":"#9A6700","predictive":"#8C959F","warning":"#9A6700","syntax":{"attribute":{"color":"#0550AE"},"boolean":{"color":"#0550AE"},"comment":{"color":"#6E7781","font_style":"italic"},"comment.doc":{"color":"#6E7781","font_style":"italic"},"constant":{"color":"#0550AE"},"constructor":{"color":"#953800"},"embedded":{"color":"#24292F"},"emphasis":{"font_style":"italic"},"emphasis.strong":{"font_weight":700},"function":{"color":"#8250DF"},"keyword":{"color":"#CF222E"},"link_text":{"color":"#0969DA","font_style":"normal"},"link_uri":{"color":"#57606A","font_style":"italic"},"number":{"color":"#0550AE"},"string":{"color":"#0A3069"},"string.escape":{"color":"#116329"},"string.regex":{"color":"#116329"},"string.special":{"color":"#0550AE"},"string.special.symbol":{"color":"#0550AE"},"tag":{"color":"#116329"},"text.literal":{"color":"#0A3069"},"text.code.span":{"color":"#0550AE"},"title":{"color":"#0550AE"},"type":{"color":"#953800"},"property":{"color":"#0550AE"},"variable":{"color":"#24292F"},"variable.special":{"color":"#953800"}},"deleted":"#CF222E"}"###;
 
 const THEME_CATPPUCCIN_LATTE_TOKENS: &[GpuiColorToken] = &[
     GpuiColorToken {

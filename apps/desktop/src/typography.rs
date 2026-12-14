@@ -8,7 +8,9 @@
 //! information in a narrow column, so the steps are half-pixel apart and the
 //! section headings sit a full step below the row text.
 
-use gpui::{App, FontWeight, Global, Rems, rems};
+use std::sync::Arc;
+
+use gpui::{App, FontFeatures, FontWeight, Global, Rems, rems};
 
 /// The visual choices code surfaces paint with, as chosen in Appearance
 /// settings.
@@ -137,6 +139,12 @@ pub fn menu_body() -> Rems {
     ui_rems(MENU_BODY)
 }
 
+/// OpenType tabular figures (`tnum`) so counters, timers, diff stats, and
+/// numeric tables stay aligned without horizontal jitter.
+pub fn tabular_numerals() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("tnum".to_string(), 1)]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,5 +186,11 @@ mod tests {
         for pair in ladder.windows(2) {
             assert!(pair[0] > pair[1], "ladder must descend: {pair:?}");
         }
+    }
+
+    #[test]
+    fn tabular_numerals_enables_tnum_feature() {
+        let features = tabular_numerals();
+        assert_eq!(features.tag_value_list(), &[("tnum".to_string(), 1)]);
     }
 }
