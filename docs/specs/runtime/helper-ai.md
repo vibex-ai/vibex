@@ -177,6 +177,13 @@ it shows the `helper_unavailable` copy without making a call. It:
 - maps every `helper_*` code to its own localized sentence, with a link back to
   this page for `helper_not_configured` and `helper_gateway_unavailable`.
 
+The localized copy for the Helper AI's own failures (`helper_not_configured`,
+`helper_gateway_unavailable`, `helper_timeout`, `helper_upstream`,
+`helper_empty_reply`) lives once in `helper_ai_error_copy` next to
+`helper_ai_target` in `apps/desktop/src/app.rs`, for every helper to share;
+`helper_unavailable` is phrased by each feature, since it is the feature that
+is unavailable on a remote runtime.
+
 ## Tests
 
 - `crates/desktop-model/src/helper_ai.rs`, `ui_state.rs`: defaults, clamping,

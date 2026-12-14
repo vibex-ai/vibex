@@ -15034,9 +15034,10 @@ fn subscribe_composer_input(
                 // the arrows stop walking history and the preserved draft is
                 // dropped instead of overwriting the edit later.
                 this.reset_composer_history();
-                // An edit retires the rephraser's Undo: restoring the old
-                // draft now would throw the edit away.
-                this.expire_composer_rephrase_undo(cx);
+                // An edit retires the rephraser's Undo (restoring the old
+                // draft now would throw the edit away), and an edit that
+                // empties the draft puts the rephraser back to rest.
+                this.composer_rephrase_draft_edited(cx);
                 this.sync_inline_composer_attachments(false, cx);
                 this.sync_composer_command_entry(ComposerTarget::Session, cx);
                 this.refresh_suggestions(ComposerTarget::Session, window, cx);
@@ -45090,6 +45091,9 @@ impl VibexWorkbench {
         });
         self.sync_inline_composer_attachments(false, cx);
         self.sync_composer_command_entry(ComposerTarget::Session, cx);
+        // A recalled message is a different draft: the rephraser's preview
+        // and Undo belonged to the one it replaced.
+        self.reset_composer_rephrase();
         // The whole value was replaced, so an Escape dismissal from a previous
         // token no longer applies to whatever the recalled text now holds.
         self.suggestion_dismissed = None;
@@ -45871,6 +45875,9 @@ impl VibexWorkbench {
         self.composer_attachments.clear();
         self.composer_command_entry = None;
         self.clear_suggestions();
+        // `set_value` raises no change event, so the rephraser hears that its
+        // draft is gone here: no Undo pill or old preview outlives the send.
+        self.reset_composer_rephrase();
         // The message consumed the draft; the store must not hand it back when
         // the session is shown again.
         self.composer_drafts.consume(message.session_id.as_str());
@@ -45954,6 +45961,7 @@ impl VibexWorkbench {
         self.composer_attachments.clear();
         self.composer_command_entry = None;
         self.clear_suggestions();
+        self.reset_composer_rephrase();
         self.composer_queue_edit_in_composer = None;
         self.composer_drafts.consume(session_id.as_str());
         self.sync_composer_draft_to_runtime(session_id.as_str());
@@ -46038,6 +46046,7 @@ impl VibexWorkbench {
         self.composer_attachments.clear();
         self.composer_command_entry = None;
         self.clear_suggestions();
+        self.reset_composer_rephrase();
         // The message consumed the draft; the store must not hand it back when
         // the session is shown again.
         self.composer_drafts.consume(message.session_id.as_str());
@@ -46204,6 +46213,7 @@ impl VibexWorkbench {
                                 this.composer_drafts.consume(session_id.as_str());
                                 this.sync_composer_draft_to_runtime(session_id.as_str());
                                 this.clear_suggestions();
+                                this.reset_composer_rephrase();
                             }
                             this.agent_error = None;
                         }
@@ -47279,6 +47289,7 @@ impl VibexWorkbench {
                 );
                 input.focus(window, cx);
             });
+            self.reset_composer_rephrase();
             self.remember_composer_draft(cx);
             cx.notify();
             return;
@@ -63454,9 +63465,16 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Only where the session Composer is the one on screen: not over a
+        // terminal (the Composer's own terminal mode or a terminal session)
+        // and not in the bot space, whose composer has no wand.
         if self.onboarding.open
             || !self.conversation_context_active()
             || self.composer_terminal_mode
+            || self.bot_shell.bot_mode
+            || self
+                .selected_session()
+                .is_some_and(AgentSession::is_terminal)
         {
             return;
         }
@@ -131826,6 +131844,41 @@ fn helper_ai_test_request(state: &HelperAiUiState) -> Option<vibex_core::HelperC
         temperature: Some(state.temperature()),
         max_tokens: state.max_output_tokens,
         timeout: std::time::Duration::from_secs(u64::from(state.timeout_secs)),
+    })
+}
+
+/// A Helper AI failure in the reader's terms, for every helper that shows one,
+/// or `None` for a code that is not the Helper AI's own. `helper_unavailable`
+/// is left to each helper: what is unavailable on a remote runtime is the
+/// feature, and only the feature can name itself.
+fn helper_ai_error_copy(code: &str) -> Option<&'static str> {
+    Some(match code {
+        vibex_core::HELPER_NOT_CONFIGURED => locale::text(
+            "Choose a Helper AI model in Settings → Utility / Helper AI first.",
+            "请先在“设置 → 实用工具 / 辅助 AI”中选择模型。",
+            "請先在「設定 → 實用工具 / 輔助 AI」中選擇模型。",
+        ),
+        vibex_core::HELPER_GATEWAY_UNAVAILABLE => locale::text(
+            "The Model Gateway isn't running. Start it, or point the Helper AI at a Provider.",
+            "模型网关未运行。请启动它，或让辅助 AI 改用供应商。",
+            "模型閘道未執行。請啟動它，或讓輔助 AI 改用供應商。",
+        ),
+        vibex_core::HELPER_TIMEOUT => locale::text(
+            "The Helper AI took too long to answer. Try again.",
+            "辅助 AI 响应超时，请重试。",
+            "輔助 AI 回應逾時，請再試一次。",
+        ),
+        vibex_core::HELPER_UPSTREAM => locale::text(
+            "The model refused the request or couldn't be reached.",
+            "模型拒绝了请求或无法连接。",
+            "模型拒絕了請求或無法連線。",
+        ),
+        vibex_core::HELPER_EMPTY_REPLY => locale::text(
+            "The model returned an empty answer. Try again.",
+            "模型返回了空结果，请重试。",
+            "模型回傳了空白結果，請再試一次。",
+        ),
+        _ => return None,
     })
 }
 

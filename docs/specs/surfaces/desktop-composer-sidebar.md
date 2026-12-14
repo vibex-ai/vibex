@@ -456,11 +456,14 @@ instruction, **Improve with context**), a Run button, and then one of:
 **Token safety.** Mentions are inline tokens and attachments are marker text
 (`attachment_<n>…_vbx`) whose metadata lives beside the draft. Before a call
 `mask_composer_draft` replaces each token span and each marker with `⟦n⟧`,
-numbered in reading order; a draft that already contains `⟦`/`⟧` is refused.
+numbered in reading order; a draft that contains `⟦`/`⟧` is refused only when
+it also has something to mask (with no mentions or attachments it is sent, and
+read back, verbatim).
 `unmask_composer_reply` accepts a reply only if every `⟦1⟧…⟦N⟧` appears exactly
 once and no other placeholder or stray bracket appears, then rebuilds the text
 and re-attaches each token with `InputContent::with_token` at its new range
-(attachment markers are re-padded off their neighbours). Anything else is
+(attachment markers are re-padded off their neighbours, words and mentions
+alike). Anything else is
 refused as `rephrase_lost_attachment` — the rewrite is never applied with a
 mention or attachment missing. The reply is passed through `unwrap_reply` first.
 
@@ -472,14 +475,27 @@ command entry) is kept as the Undo, shown as a pill above the surface and its
 docked trays (queue, goal, phone strip) — a
 sibling row, so it never chooses the density. Undo restores the exact previous
 `InputContent`. The composer's `InputEvent::Change` handler calls
-`expire_composer_rephrase_undo`, so the first edit after Accept retires the
-Undo instead of letting it throw that edit away. `set_value` clears the
-textarea's own undo stack, which is why the pill exists.
+`composer_rephrase_draft_edited`, so the first edit after Accept retires the
+Undo instead of letting it throw that edit away, and an edit that empties the
+draft puts the rephraser back to rest. `set_value` clears the textarea's own
+undo stack, which is why the pill exists.
+
+**Reset.** `set_value` raises no change event, so every path that writes the
+composer wholesale — a send (`take_composer_message` and its remote twin), a
+queued message's in-composer edit and its submit, a delegation started from the
+composer, a history recall — calls `reset_composer_rephrase`: the panel closes,
+a run in flight is dropped, the preview or error is forgotten and the Undo is
+retired (the mode and the instruction stay). Without it a sent draft would
+leave its Undo above the empty composer, and the panel, only hidden while the
+draft is blank, would reopen on its old preview at the next keystroke.
 
 **State** lives on `SessionView::composer_rephrase`, so every pane of a group
 has its own panel, run and Undo; listeners and the async answer route through
 `with_live_composer_view`, which drops an answer for a view the cache already
-evicted rather than writing it into a fresh one.
+evicted rather than writing it into a fresh one. Every element id the
+rephraser draws (wand, popover, panel controls, diff, Undo pill) and the wand's
+fade key carry the pane's `composer_menu_scope`, so panes of a split never
+share element state.
 
 **Prompts.** One concise system prompt per mode, all sharing the rules: return
 only the rewritten prompt, keep every `⟦n⟧` verbatim exactly once, answer in the
@@ -487,12 +503,17 @@ input's language, never answer or execute the prompt. The masked draft is the
 user turn. Improve with context — and any mode when the Helper AI's
 `include_project_context` is on — reads `CLAUDE.md` and `AGENTS.md` from the
 session's workspace root through the file backend, capped at 8 KB each on a
-character boundary, and sends them inside the system prompt as reference only.
-They are never added to the message sent to the Agent.
+character boundary, and sends them inside the system prompt as reference only,
+each quoted in `<file name="…">…</file>` with any closing tag inside the file
+defused (`&lt;/file`), so a file cannot end its own quote. They are never added
+to the message sent to the Agent. The *Rephrase* mode's instruction runs the
+rewrite on Enter.
 
 **Shortcut.** `RephraseComposerDraft` (`rephrase_composer_draft`, default
 `cmd-shift-e`, remappable on the shortcuts page) opens the selected session's
-panel, or runs it when it is already open and ready.
+panel, or runs it when it is already open and ready. It does nothing over a
+terminal (the Composer's terminal mode or a terminal session) or in the bot
+space.
 
 The new-session (home) composer does not carry the wand yet.
 
