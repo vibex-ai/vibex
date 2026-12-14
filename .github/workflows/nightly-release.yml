@@ -51,7 +51,8 @@ jobs:
       reason: ${{ steps.plan.outputs.reason }}
       version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
-      commit_sha: ${{ steps.plan.outputs.commit_sha }}
+      # Verified ancestor of main (enforced by scripts/nightly-plan.mjs).
+      target_rev: ${{ steps.plan.outputs.target_rev }}
       previous_sha: ${{ steps.plan.outputs.previous_sha }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -118,7 +119,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.nightly-plan.outputs.commit_sha }}
+          ref: ${{ needs.nightly-plan.outputs.target_rev }}
       - uses: pnpm/action-setup@7088e561eb65bb68695d245aa206f005ef30921d # v4.1.0
         with:
           version: 11.3.0
@@ -250,7 +251,7 @@ jobs:
       - name: Upload Nightly desktop artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: nightly-desktop-${{ matrix.platform }}-${{ matrix.arch }}-${{ needs.nightly-plan.outputs.commit_sha }}
+          name: nightly-desktop-${{ matrix.platform }}-${{ matrix.arch }}-${{ needs.nightly-plan.outputs.target_rev }}
           path: target/release-artifacts/**
           if-no-files-found: error
           retention-days: 7
@@ -264,7 +265,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.nightly-plan.outputs.commit_sha }}
+          ref: ${{ needs.nightly-plan.outputs.target_rev }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
@@ -297,7 +298,7 @@ jobs:
       - name: Upload Nightly server artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: nightly-server-linux-${{ needs.nightly-plan.outputs.commit_sha }}
+          name: nightly-server-linux-${{ needs.nightly-plan.outputs.target_rev }}
           path: |
             target/server-artifacts/*.tar.gz
             target/server-artifacts/*.sha256
@@ -321,7 +322,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.nightly-plan.outputs.commit_sha }}
+          ref: ${{ needs.nightly-plan.outputs.target_rev }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
@@ -347,7 +348,7 @@ jobs:
       - name: Upload Nightly server artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: nightly-server-macos-${{ matrix.arch }}-${{ needs.nightly-plan.outputs.commit_sha }}
+          name: nightly-server-macos-${{ matrix.arch }}-${{ needs.nightly-plan.outputs.target_rev }}
           path: |
             target/server-artifacts/*.tar.gz
             target/server-artifacts/*.sha256
@@ -363,7 +364,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.nightly-plan.outputs.commit_sha }}
+          ref: ${{ needs.nightly-plan.outputs.target_rev }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
@@ -452,7 +453,7 @@ jobs:
       - name: Upload Nightly Android artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: nightly-mobile-android-${{ needs.nightly-plan.outputs.commit_sha }}
+          name: nightly-mobile-android-${{ needs.nightly-plan.outputs.target_rev }}
           path: target/mobile-android/**
           if-no-files-found: error
           retention-days: 7
@@ -466,7 +467,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.nightly-plan.outputs.commit_sha }}
+          ref: ${{ needs.nightly-plan.outputs.target_rev }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
@@ -508,7 +509,7 @@ jobs:
       - name: Upload Nightly iOS artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: nightly-mobile-ios-${{ needs.nightly-plan.outputs.commit_sha }}
+          name: nightly-mobile-ios-${{ needs.nightly-plan.outputs.target_rev }}
           path: target/mobile-ios-artifacts/**
           if-no-files-found: error
           retention-days: 7
@@ -531,14 +532,14 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
-          ref: ${{ needs.nightly-plan.outputs.commit_sha }}
+          ref: ${{ needs.nightly-plan.outputs.target_rev }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: "nightly-*-${{ needs.nightly-plan.outputs.commit_sha }}"
+          pattern: "nightly-*-${{ needs.nightly-plan.outputs.target_rev }}"
           path: target/release-downloads
           merge-multiple: false
       - name: Collect immutable Nightly assets
@@ -554,7 +555,7 @@ jobs:
           set -euo pipefail
           args=(
             --version "${{ needs.nightly-plan.outputs.version }}"
-            --to "${{ needs.nightly-plan.outputs.commit_sha }}"
+            --to "${{ needs.nightly-plan.outputs.target_rev }}"
             --repository "${GITHUB_REPOSITORY}"
             --output target/publish/vibex-release-notes.md
           )
@@ -672,7 +673,7 @@ jobs:
           set -euo pipefail
           mkdir -p target/release-body
           args=(
-            --tag "${{ needs.nightly-plan.outputs.commit_sha }}"
+            --tag "${{ needs.nightly-plan.outputs.target_rev }}"
             --repository "${GITHUB_REPOSITORY}"
             --output target/release-body/contributors.txt
           )
@@ -691,7 +692,7 @@ jobs:
             --tag "${{ needs.nightly-plan.outputs.tag }}"
             --repository "${NIGHTLY_REPOSITORY}"
             --source-repository "${GITHUB_REPOSITORY}"
-            --to-ref "${{ needs.nightly-plan.outputs.commit_sha }}"
+            --to-ref "${{ needs.nightly-plan.outputs.target_rev }}"
             --notes target/publish/vibex-release-notes.md
             --assets target/publish
             --contributors target/release-body/contributors.txt
@@ -701,7 +702,7 @@ jobs:
             args+=(--previous-tag "${{ needs.nightly-plan.outputs.previous_sha }}")
           fi
           node scripts/release-body.mjs "${args[@]}"
-          printf '\n<!-- vibex-source-sha: %s -->\n' "${{ needs.nightly-plan.outputs.commit_sha }}" >> "${body}"
+          printf '\n<!-- vibex-source-sha: %s -->\n' "${{ needs.nightly-plan.outputs.target_rev }}" >> "${body}"
           grep -qxF '## English' "${body}"
           grep -qxF '## Downloads' "${body}"
           grep -qF 'vibex-source-sha:' "${body}"
@@ -767,14 +768,14 @@ jobs:
           fi
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.nightly-plan.outputs.commit_sha }}
+          ref: ${{ needs.nightly-plan.outputs.target_rev }}
       - name: Download Nightly Linux deb payloads
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.VIBEX_NIGHTLY_RELEASE_TOKEN }}
           VERSION: ${{ needs.nightly-plan.outputs.version }}
           TAG: ${{ needs.nightly-plan.outputs.tag }}
-          COMMIT_SHA: ${{ needs.nightly-plan.outputs.commit_sha }}
+          COMMIT_SHA: ${{ needs.nightly-plan.outputs.target_rev }}
         run: |
           set -euo pipefail
           src="${RUNNER_TEMP}/aur-nightly-srcdest"
@@ -822,7 +823,7 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ needs.nightly-plan.outputs.version }}
-          COMMIT_SHA: ${{ needs.nightly-plan.outputs.commit_sha }}
+          COMMIT_SHA: ${{ needs.nightly-plan.outputs.target_rev }}
         run: |
           set -euo pipefail
           chown -R builder:builder "${GITHUB_WORKSPACE}" "${SRCDEST}"
@@ -861,7 +862,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.nightly-plan.outputs.commit_sha }}
+          ref: ${{ needs.nightly-plan.outputs.target_rev }}
           path: main-repo
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -973,7 +974,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.nightly-plan.outputs.commit_sha }}
+          ref: ${{ needs.nightly-plan.outputs.target_rev }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
@@ -994,7 +995,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ needs.nightly-plan.outputs.commit_sha }}
+            org.opencontainers.image.revision=${{ needs.nightly-plan.outputs.target_rev }}
             org.opencontainers.image.licenses=AGPL-3.0-or-later
             org.opencontainers.image.title=vibex-${{ matrix.service }}
           outputs: >-

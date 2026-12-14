@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -58,6 +58,7 @@ impl PhoneMcpEndpoint {
         })?;
         let router = Router::new()
             .route("/mcp", post(handle_post))
+            .layer(DefaultBodyLimit::max(MAX_MCP_BODY_BYTES))
             .with_state(EndpointState { handler, host });
         let task = tokio::spawn(async move {
             if let Err(err) = axum::serve(listener, router).await {
@@ -142,19 +143,37 @@ fn validate_perimeter(headers: &HeaderMap) -> Result<(), Response> {
     if let Some(origin) = headers
         .get(axum::http::header::ORIGIN)
         .and_then(|v| v.to_str().ok())
+        && !is_loopback_origin(origin)
     {
-        let origin = origin.to_ascii_lowercase();
-        let allowed = origin.starts_with("http://127.0.0.1")
-            || origin.starts_with("http://localhost")
-            || origin.starts_with("http://[::1]");
-        if !allowed {
-            return Err(json_error(
-                StatusCode::FORBIDDEN,
-                "phone_mcp_origin_rejected",
-            ));
-        }
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            "phone_mcp_origin_rejected",
+        ));
     }
     Ok(())
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let origin = origin.trim().to_ascii_lowercase();
+    let Some(authority) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix("[::1]") {
+        match after_bracket {
+            "" => ("[::1]", None),
+            rest => match rest.strip_prefix(':') {
+                Some(p) => ("[::1]", Some(p)),
+                None => return false,
+            },
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    let port_ok = port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    port_ok && matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<String> {
@@ -212,4 +231,54 @@ pub async fn forward_to_endpoint(
         .await
         .map_err(|err| PhoneError::internal(format!("phone MCP response decode failed: {err}")))?;
     Ok(Some(body))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::{HeaderMap, HeaderValue, StatusCode};
+
+    use super::{is_loopback_origin, validate_perimeter};
+
+    #[test]
+    fn loopback_origin_accepts_only_exact_loopback_authorities() {
+        assert!(is_loopback_origin("http://127.0.0.1"));
+        assert!(is_loopback_origin("http://127.0.0.1:4321"));
+        assert!(is_loopback_origin("http://localhost"));
+        assert!(is_loopback_origin("http://localhost:3000"));
+        assert!(is_loopback_origin("http://[::1]"));
+        assert!(is_loopback_origin("http://[::1]:8080"));
+
+        assert!(!is_loopback_origin("http://localhost.evil.com"));
+        assert!(!is_loopback_origin("http://127.0.0.1.evil.com"));
+        assert!(!is_loopback_origin("http://[::1].evil.com"));
+        assert!(!is_loopback_origin("http://localhost:notaport"));
+        assert!(!is_loopback_origin("http://localhost:"));
+        assert!(!is_loopback_origin("https://localhost"));
+    }
+
+    #[test]
+    fn perimeter_rejects_spoofed_origin_and_non_loopback_host() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::HOST,
+            HeaderValue::from_static("127.0.0.1:9999"),
+        );
+        headers.insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("http://localhost.evil.com"),
+        );
+        let resp = validate_perimeter(&headers).expect_err("spoofed origin must fail");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let mut ok_headers = HeaderMap::new();
+        ok_headers.insert(
+            axum::http::header::HOST,
+            HeaderValue::from_static("127.0.0.1:9999"),
+        );
+        ok_headers.insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("http://localhost:9999"),
+        );
+        assert!(validate_perimeter(&ok_headers).is_ok());
+    }
 }

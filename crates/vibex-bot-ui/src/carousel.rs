@@ -48,13 +48,13 @@ const ADOPTION_SLOT_STEP: f32 = 148.0;
 const ADOPTION_BASE_AVATAR_SIZE: f32 = 102.0;
 const ADOPTION_SCROLL_SPEED: f32 = 40.0;
 
-fn pick_next_cheer_seed(prev_seed: u32, salt: u32, now_secs: f32) -> u32 {
+fn pick_next_cheer_seed(prev_seed: u32, preset_seed: u32, now_secs: f32) -> u32 {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
     let mut mixed = prev_seed.wrapping_mul(0x9E37_79B9)
-        ^ salt.wrapping_mul(0x85EB_CA6B)
+        ^ preset_seed.wrapping_mul(0x85EB_CA6B)
         ^ now_secs.to_bits()
         ^ nanos;
     mixed ^= mixed >> 16;
@@ -238,12 +238,12 @@ impl AvatarCarouselSignals {
 
     /// Triggers a randomized, non-repeating celebratory reaction on a preset ID (on pick or pet).
     pub fn trigger_celebrate(&self, preset_id: &str, now_secs: f32, duration_secs: f32) {
-        let salt = hash_seed(preset_id);
+        let preset_seed = hash_seed(preset_id);
         self.runtime.with(|rt| {
             rt.celebrate_id = Some(preset_id.to_string());
             rt.celebrate_start = now_secs;
             rt.celebrate_until = now_secs + duration_secs;
-            rt.celebrate_seed = pick_next_cheer_seed(rt.celebrate_seed, salt, now_secs);
+            rt.celebrate_seed = pick_next_cheer_seed(rt.celebrate_seed, preset_seed, now_secs);
         });
         self.trigger_repaint();
     }
@@ -1380,11 +1380,11 @@ pub fn avatar_preset_carousel(
                 }
                 let idx = hit_test_slot(mx, rt.scroll_offset, slot_step, preset_count)?;
                 let preset = presets_press.get(idx)?.clone();
-                let salt = hash_seed(&preset.spec.id);
+                let preset_seed = hash_seed(&preset.spec.id);
                 rt.celebrate_id = Some(preset.spec.id.clone());
                 rt.celebrate_start = now;
                 rt.celebrate_until = now + 1.85;
-                rt.celebrate_seed = pick_next_cheer_seed(rt.celebrate_seed, salt, now);
+                rt.celebrate_seed = pick_next_cheer_seed(rt.celebrate_seed, preset_seed, now);
                 Some((idx, preset))
             });
             if let Some((idx, preset)) = chosen {

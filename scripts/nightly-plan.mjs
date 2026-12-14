@@ -205,22 +205,63 @@ async function githubJson(path, { token = "", allowNotFound = false } = {}) {
   return response.json();
 }
 
+export function isTrustedGreenRun(run, sourceRepo) {
+  if (!run || run.conclusion !== "success") return false;
+  if (typeof run.head_sha !== "string" || !/^[0-9a-f]{40}$/iu.test(run.head_sha)) return false;
+  if (run.event !== "push" && run.event !== "workflow_dispatch") return false;
+  const headRepo = run.head_repository?.full_name;
+  if (typeof headRepo !== "string" || headRepo.toLowerCase() !== sourceRepo.toLowerCase()) {
+    return false;
+  }
+  return true;
+}
+
+export function isCommitOnBranchComparison(comparison) {
+  if (!comparison || typeof comparison.status !== "string") return false;
+  const status = comparison.status.toLowerCase();
+  return (status === "ahead" || status === "identical") && comparison.behind_by === 0;
+}
+
 async function resolveLatestGreenSha({ sourceRepo, branch, workflow, token }) {
   const pushRuns = await githubJson(
     `/repos/${sourceRepo}/actions/workflows/${encodeURIComponent(workflow)}/runs?branch=${encodeURIComponent(branch)}&status=success&event=push&per_page=10`,
     { token }
   );
-  const pushRun = pushRuns?.workflow_runs?.find((run) => run.conclusion === "success" && run.head_sha);
+  const pushRun = pushRuns?.workflow_runs?.find((run) => isTrustedGreenRun(run, sourceRepo));
   if (pushRun?.head_sha) return pushRun.head_sha;
 
-  const anyRuns = await githubJson(
-    `/repos/${sourceRepo}/actions/workflows/${encodeURIComponent(workflow)}/runs?branch=${encodeURIComponent(branch)}&status=success&per_page=10`,
+  const dispatchRuns = await githubJson(
+    `/repos/${sourceRepo}/actions/workflows/${encodeURIComponent(workflow)}/runs?branch=${encodeURIComponent(branch)}&status=success&event=workflow_dispatch&per_page=10`,
     { token }
   );
-  const anyRun = anyRuns?.workflow_runs?.find((run) => run.conclusion === "success" && run.head_sha);
-  if (anyRun?.head_sha) return anyRun.head_sha;
+  const dispatchRun = dispatchRuns?.workflow_runs?.find((run) =>
+    isTrustedGreenRun(run, sourceRepo)
+  );
+  if (dispatchRun?.head_sha) return dispatchRun.head_sha;
 
   fail(`no successful ${workflow} run found on ${sourceRepo}@${branch}`);
+}
+
+async function assertCommitOnBranch({ sourceRepo, branch, targetSha, token }) {
+  if (!/^[0-9a-f]{7,40}$/iu.test(targetSha)) {
+    fail(`invalid target commit SHA: ${targetSha}`);
+  }
+  const comparison = await githubJson(
+    `/repos/${sourceRepo}/compare/${encodeURIComponent(targetSha)}...${encodeURIComponent(branch)}`,
+    { token, allowNotFound: true }
+  );
+  if (!isCommitOnBranchComparison(comparison)) {
+    const status = typeof comparison?.status === "string" ? comparison.status : "not_found";
+    const behindBy = typeof comparison?.behind_by === "number" ? comparison.behind_by : "unknown";
+    fail(
+      `target commit ${targetSha} is not an ancestor of ${sourceRepo}@${branch} (status=${status}, behind_by=${behindBy})`
+    );
+  }
+  const canonical = comparison?.base_commit?.sha;
+  if (typeof canonical === "string" && /^[0-9a-f]{40}$/iu.test(canonical)) {
+    return canonical.toLowerCase();
+  }
+  return targetSha.toLowerCase();
 }
 
 async function resolveCommitComparison({ sourceRepo, previousSha, targetSha, token }) {
@@ -276,6 +317,7 @@ function writeGithubOutput(outputPath, plan) {
     `reason=${plan.reason}`,
     `version=${plan.version}`,
     `tag=${plan.tag}`,
+    `target_rev=${plan.commitSha}`,
     `commit_sha=${plan.commitSha}`,
     `previous_sha=${plan.previousSha}`
   ];
@@ -374,6 +416,61 @@ function runSelfTest() {
     formatShanghaiDate(new Date("2026-12-12T19:05:00Z")) === "20261213",
     "19:05 UTC is next calendar day in Asia/Shanghai"
   );
+
+  const sampleSha = "0123456789abcdef0123456789abcdef01234567";
+  assert(
+    isTrustedGreenRun(
+      {
+        conclusion: "success",
+        head_sha: sampleSha,
+        event: "push",
+        head_repository: { full_name: "vibex-ai/vibex" }
+      },
+      "vibex-ai/vibex"
+    ),
+    "push run on source repo is trusted"
+  );
+  assert(
+    !isTrustedGreenRun(
+      {
+        conclusion: "success",
+        head_sha: sampleSha,
+        event: "pull_request",
+        head_repository: { full_name: "attacker/vibex" }
+      },
+      "vibex-ai/vibex"
+    ),
+    "fork pull_request run must be rejected"
+  );
+  assert(
+    !isTrustedGreenRun(
+      {
+        conclusion: "success",
+        head_sha: sampleSha,
+        event: "push",
+        head_repository: { full_name: "attacker/vibex" }
+      },
+      "vibex-ai/vibex"
+    ),
+    "run from foreign head_repository must be rejected"
+  );
+  assert(
+    isCommitOnBranchComparison({ status: "ahead", behind_by: 0 }),
+    "ancestor commit on branch is accepted"
+  );
+  assert(
+    isCommitOnBranchComparison({ status: "identical", behind_by: 0 }),
+    "branch HEAD commit is accepted"
+  );
+  assert(
+    !isCommitOnBranchComparison({ status: "diverged", behind_by: 1 }),
+    "diverged commit must be rejected"
+  );
+  assert(
+    !isCommitOnBranchComparison({ status: "behind", behind_by: 2 }),
+    "commit ahead of branch must be rejected"
+  );
+  assert(!isCommitOnBranchComparison(null), "missing comparison must be rejected");
   console.log("nightly-plan self-test passed");
 }
 
@@ -405,7 +502,7 @@ async function main() {
   const packageJson = JSON.parse(readFileSync(resolve(ROOT, "package.json"), "utf8"));
   const baseVersion = packageJson.version;
   const dateStamp = options.dateStamp || formatShanghaiDate();
-  const targetSha =
+  const rawTargetSha =
     options.commitSha.trim() ||
     (await resolveLatestGreenSha({
       sourceRepo: options.sourceRepo,
@@ -413,6 +510,12 @@ async function main() {
       workflow: options.workflow,
       token: sourceToken
     }));
+  const normalizedTarget = await assertCommitOnBranch({
+    sourceRepo: options.sourceRepo,
+    branch: options.branch,
+    targetSha: rawTargetSha,
+    token: sourceToken
+  });
   const previousSha = await resolvePreviousNightlySha({
     nightlyRepo: options.nightlyRepo,
     token: nightlyToken
@@ -422,7 +525,6 @@ async function main() {
     token: nightlyToken
   });
 
-  const normalizedTarget = targetSha.trim().toLowerCase();
   const normalizedPrevious = previousSha.trim().toLowerCase();
   const comparisonStatus =
     !options.force && normalizedPrevious && normalizedTarget !== normalizedPrevious

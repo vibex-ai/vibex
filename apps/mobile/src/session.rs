@@ -11026,8 +11026,7 @@ impl SessionService {
                         }
                         Ok(Err(error)) => {
                             log::warn!(
-                                "dropping unknown send reconcile for {} after permanent timeline error: {} ({})",
-                                entry.session_id,
+                                "dropping unknown send reconcile after permanent timeline error: {} ({})",
                                 error.code,
                                 error.message
                             );
@@ -11036,8 +11035,7 @@ impl SessionService {
                         }
                         Err(error) => {
                             log::warn!(
-                                "dropping unknown send reconcile for {} after timeline task join error: {error}",
-                                entry.session_id
+                                "dropping unknown send reconcile after timeline task join error: {error}"
                             );
                             self.finish_pending_turn(entry.pending_token);
                             self.publish();
@@ -11132,8 +11130,7 @@ impl SessionService {
                                     }
                                     Ok(Err(error)) => {
                                         log::warn!(
-                                            "dropping unknown sidebar send reconcile for {} after permanent timeline error: {} ({})",
-                                            entry.session_id,
+                                            "dropping unknown sidebar send reconcile after permanent timeline error: {} ({})",
                                             error.code,
                                             error.message
                                         );
@@ -11141,8 +11138,7 @@ impl SessionService {
                                     }
                                     Err(error) => {
                                         log::warn!(
-                                            "dropping unknown sidebar send reconcile for {} after timeline task join error: {error}",
-                                            entry.session_id
+                                            "dropping unknown sidebar send reconcile after timeline task join error: {error}"
                                         );
                                         continue;
                                     }
