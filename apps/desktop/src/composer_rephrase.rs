@@ -1,7 +1,7 @@
 //! The Composer's prompt rephraser (vibex-ai/vibex#48, PR2).
 //!
 //! A wand in the Composer's bottom-right controls opens a small panel that
-//! sends the draft through the shared Utility / Helper AI client
+//! sends the draft through the shared Helper AI client
 //! ([`ManagementBackend::helper_complete`]) and shows the answer as a
 //! word-level before/after diff. Nothing reaches the draft until the reader
 //! accepts it, and an accepted rewrite can be undone exactly — text, inline
@@ -1319,9 +1319,9 @@ impl VibexWorkbench {
                 .w_full()
                 .gap_2()
                 .child(div().text_xs().text_color(muted).child(locale::text(
-                    "The Helper AI is off. Choose where helper requests go in Settings → Utility / Helper AI.",
-                    "辅助 AI 尚未开启。请在“设置 → 实用工具 / 辅助 AI”中选择请求发送到哪里。",
-                    "輔助 AI 尚未開啟。請在「設定 → 實用工具 / 輔助 AI」中選擇請求傳送到哪裡。",
+                    "The Helper AI is off. Choose where helper requests go in Settings → Helper AI.",
+                    "辅助 AI 尚未开启。请在“设置 → 辅助 AI”中选择请求发送到哪里。",
+                    "輔助 AI 尚未開啟。請在「設定 → 輔助 AI」中選擇請求傳送到哪裡。",
                 )))
                 .child(
                     h_flex().w_full().justify_end().child(
@@ -1543,8 +1543,11 @@ impl VibexWorkbench {
 
     /// The pill that offers the draft an accepted rewrite replaced, until the
     /// next edit. It rides above the surface, so it never changes the density.
+    /// Like the rest of the composer, its buttons go inert while `enabled` is
+    /// false (an unfocused split pane).
     pub(super) fn render_composer_rephrase_undo(
         &mut self,
+        enabled: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         self.composer_rephrase
@@ -1587,6 +1590,7 @@ impl VibexWorkbench {
                                 .ghost()
                                 .icon(IconName::Undo2)
                                 .label(locale::text("Undo", "撤销", "復原"))
+                                .disabled(!enabled)
                                 .on_click({
                                     let session_id = session_id.clone();
                                     cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -1606,6 +1610,7 @@ impl VibexWorkbench {
                             .compact()
                             .icon(IconName::Close)
                             .tooltip(locale::text("Dismiss", "关闭", "關閉"))
+                            .disabled(!enabled)
                             .on_click(cx.listener(
                                 move |this, _: &ClickEvent, _, cx| {
                                     this.with_live_composer_view(session_id.as_ref(), |this| {
@@ -1974,7 +1979,7 @@ mod tests {
             .find(".children(runtime_controls_cascade.take())")
             .unwrap();
         assert!(slim_expand < slim_wand && slim_wand < slim_cascade);
-        assert!(composer.contains("self.render_composer_rephrase_undo(cx)"));
+        assert!(composer.contains("self.render_composer_rephrase_undo(enabled, cx)"));
 
         let control = include_str!("composer_rephrase.rs")
             .split_once("    pub(super) fn render_composer_rephrase_control(")
@@ -1995,6 +2000,23 @@ mod tests {
         );
         assert!(control[hover..].contains(".trigger(trigger)"));
         assert!(!control.contains("motion::hover_listener("));
+    }
+
+    /// The Undo pill follows the composer's `enabled`, so an unfocused split
+    /// pane cannot undo or dismiss a rewrite it is not showing as active.
+    #[test]
+    fn the_undo_pill_goes_inert_with_the_composer() {
+        let undo = include_str!("composer_rephrase.rs")
+            .split_once("    pub(super) fn render_composer_rephrase_undo(")
+            .and_then(|(_, tail)| tail.split_once("\n#[cfg(test)]"))
+            .map(|(body, _)| body)
+            .expect("the Undo pill should remain inspectable");
+        assert!(undo.contains("enabled: bool,"));
+        assert_eq!(
+            undo.matches(".disabled(!enabled)").count(),
+            2,
+            "Undo and Dismiss both go inert"
+        );
     }
 
     /// A workbench in a test window, with no runtime behind it.
@@ -2046,7 +2068,7 @@ mod tests {
                 let rephrase = this.composer_rephrase.as_ref().unwrap();
                 assert!(!rephrase.open, "Accept closes the panel");
                 assert!(rephrase.undo_snapshot.is_some(), "Accept offers Undo");
-                assert!(this.render_composer_rephrase_undo(cx).is_some());
+                assert!(this.render_composer_rephrase_undo(true, cx).is_some());
 
                 this.undo_composer_rephrase(window, cx);
                 assert_eq!(
@@ -2335,7 +2357,7 @@ mod tests {
                     diff: Rc::new(rephrase_diff("plz fix it", "Please fix it.")),
                 };
                 this.accept_composer_rephrase(window, cx);
-                assert!(this.render_composer_rephrase_undo(cx).is_some());
+                assert!(this.render_composer_rephrase_undo(true, cx).is_some());
 
                 // The panel is reopened on an error, and a run is in flight.
                 let rephrase = this.composer_rephrase.as_mut().unwrap();
@@ -2351,7 +2373,7 @@ mod tests {
                 let rephrase = this.composer_rephrase.as_ref().unwrap();
                 assert!(rephrase.at_rest());
                 assert!(rephrase.serial != serial, "a late answer is ignored");
-                assert!(this.render_composer_rephrase_undo(cx).is_none());
+                assert!(this.render_composer_rephrase_undo(true, cx).is_none());
 
                 // The next message does not reopen the old panel.
                 input.update(cx, |input, cx| input.set_value("next one", window, cx));

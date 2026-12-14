@@ -48412,6 +48412,9 @@ impl VibexWorkbench {
         self.composer_attachments = attachments;
         self.composer_command_entry = None;
         self.agent_error = None;
+        // The requeued message replaces the draft, so the rephraser's preview
+        // and Undo no longer describe what the composer holds.
+        self.reset_composer_rephrase();
         self.remember_composer_draft(cx);
         cx.notify();
     }
@@ -96915,7 +96918,7 @@ impl VibexWorkbench {
             enabled,
             cx,
         ));
-        let rephrase_undo = self.render_composer_rephrase_undo(cx);
+        let rephrase_undo = self.render_composer_rephrase_undo(enabled, cx);
         v_flex()
             .id("agent-composer")
             .relative()
@@ -131854,9 +131857,9 @@ fn helper_ai_test_request(state: &HelperAiUiState) -> Option<vibex_core::HelperC
 fn helper_ai_error_copy(code: &str) -> Option<&'static str> {
     Some(match code {
         vibex_core::HELPER_NOT_CONFIGURED => locale::text(
-            "Choose a Helper AI model in Settings → Utility / Helper AI first.",
-            "请先在“设置 → 实用工具 / 辅助 AI”中选择模型。",
-            "請先在「設定 → 實用工具 / 輔助 AI」中選擇模型。",
+            "Choose a Helper AI model in Settings → Helper AI first.",
+            "请先在“设置 → 辅助 AI”中选择模型。",
+            "請先在「設定 → 輔助 AI」中選擇模型。",
         ),
         vibex_core::HELPER_GATEWAY_UNAVAILABLE => locale::text(
             "The Model Gateway isn't running. Start it, or point the Helper AI at a Provider.",
