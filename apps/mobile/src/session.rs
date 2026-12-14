@@ -3751,8 +3751,24 @@ impl SessionService {
                     service.reload_full(&session_id);
                 }
                 Ok(Err(error)) => {
-                    if !service.has_authoritative_turn_after(session_id.as_str(), baseline_sequence)
+                    let has_authoritative_turn = service
+                        .has_authoritative_turn_after(session_id.as_str(), baseline_sequence);
+                    if is_unknown_mutation_error(&error)
+                        && (has_authoritative_turn
+                            || service.has_session_running_or_activity_after(
+                                session_id.as_str(),
+                                baseline_sequence,
+                            ))
                     {
+                        log::warn!(
+                            "ignoring uncertain replace_message error after turn started: {} ({})",
+                            error.code,
+                            error.message
+                        );
+                        service.publish();
+                        return;
+                    }
+                    if !has_authoritative_turn {
                         if is_active {
                             *service.edit_state.borrow_mut() = Some(edit);
                             service.editing.set(true);
@@ -4902,6 +4918,16 @@ impl SessionService {
             return;
         };
         self.clear_paused_turn_auto_continue(session_id.as_str());
+        let baseline_sequence = {
+            let model = self.model.borrow();
+            if model.session_id.as_ref() == Some(&session_id) {
+                model
+                    .authoritative_end_sequence
+                    .or_else(|| model.items.last().map(|item| item.sequence))
+            } else {
+                None
+            }
+        };
         let service = self.clone();
         let backend = self.backend.clone();
         spawn(async move {
@@ -4918,7 +4944,22 @@ impl SessionService {
                 .await;
             match result {
                 Ok(Ok(_)) => service.reload(&session_id),
-                Ok(Err(error)) => service.fail(&error),
+                Ok(Err(error)) => {
+                    if is_unknown_mutation_error(&error)
+                        && service.has_session_running_or_activity_after(
+                            session_id.as_str(),
+                            baseline_sequence,
+                        )
+                    {
+                        log::warn!(
+                            "ignoring uncertain continue_turn error after turn started: {} ({})",
+                            error.code,
+                            error.message
+                        );
+                    } else {
+                        service.fail(&error);
+                    }
+                }
                 Err(error) => service.fail(&BackendError::failed(
                     "session_task_failed",
                     format!("continuing the turn did not finish: {error}"),
@@ -5223,10 +5264,19 @@ impl SessionService {
                     service.reload(&session_id);
                 }
                 Ok(Err(error)) => {
-                    if is_unknown_mutation_error(&error)
-                        && !service
-                            .has_authoritative_turn_after(session_id.as_str(), baseline_sequence)
-                    {
+                    let has_authoritative_turn = service
+                        .has_authoritative_turn_after(session_id.as_str(), baseline_sequence);
+                    if is_unknown_mutation_error(&error) {
+                        if has_authoritative_turn {
+                            log::warn!(
+                                "ignoring uncertain command error after authoritative turn started: {} ({})",
+                                error.code,
+                                error.message
+                            );
+                            service.finish_pending_turn(pending_token);
+                            service.publish();
+                            return;
+                        }
                         // The slash command may already have reached the
                         // desktop before the link dropped. Keep the draft out
                         // of the composer until reconnect reconciles against
@@ -5242,8 +5292,7 @@ impl SessionService {
                     }
                     service.finish_pending_turn(pending_token);
                     if let Some((raw_draft, raw_attachments)) = composer_snapshot
-                        && !service
-                            .has_authoritative_turn_after(session_id.as_str(), baseline_sequence)
+                        && !has_authoritative_turn
                     {
                         service.restore_composer_after_failed_send(
                             session_id.as_str(),
@@ -5867,10 +5916,24 @@ impl SessionService {
                     error,
                     unknown_reconcile,
                 }) => {
-                    if let Some(reconcile_mode) = unknown_reconcile
-                        && !service
-                            .has_authoritative_turn_after(session_id.as_str(), baseline_sequence)
-                    {
+                    let has_authoritative_turn = service
+                        .has_authoritative_turn_after(session_id.as_str(), baseline_sequence);
+                    if let Some(reconcile_mode) = unknown_reconcile {
+                        if has_authoritative_turn {
+                            // The prompt already reached the desktop and the turn
+                            // is live on the authoritative timeline (for example,
+                            // a long-running turn outlived the RPC timeout against
+                            // an older desktop). Settle quietly instead of popping
+                            // a false error toast.
+                            log::warn!(
+                                "ignoring uncertain send error after authoritative turn started: {} ({})",
+                                error.code,
+                                error.message
+                            );
+                            service.finish_pending_turn(pending_token);
+                            service.publish();
+                            return;
+                        }
                         // The send may already have reached the desktop before
                         // the link dropped. Keep the draft out of the composer
                         // until reconnect reconciles the authoritative status.
@@ -5885,8 +5948,7 @@ impl SessionService {
                     }
                     service.finish_pending_turn(pending_token);
                     if let Some((raw_draft, raw_attachments)) = composer_snapshot
-                        && !service
-                            .has_authoritative_turn_after(session_id.as_str(), baseline_sequence)
+                        && !has_authoritative_turn
                     {
                         service.restore_composer_after_failed_send(
                             session_id.as_str(),
@@ -6644,6 +6706,16 @@ impl SessionService {
             match result {
                 Ok(Ok(Ok(page))) => {
                     service.apply_older_page(&session_id, before, page);
+                }
+                Ok(Ok(Err(error)))
+                    if error.kind == BackendErrorKind::Offline
+                        || is_transient_rpc_error(&error) =>
+                {
+                    log::warn!(
+                        "loading older messages failed transiently: {} ({})",
+                        error.code,
+                        error.message
+                    );
                 }
                 Ok(Ok(Err(error))) => service.fail(&error),
                 Ok(Err(_elapsed)) => service.fail_text(copy::text(
@@ -10602,6 +10674,25 @@ impl SessionService {
         self.model.borrow().items.iter().any(|item| {
             is_authoritative_turn_item(item)
                 && item.session_id.as_str() == session_id
+                && baseline_sequence.is_none_or(|baseline| item.sequence > baseline)
+        })
+    }
+
+    fn has_session_running_or_activity_after(
+        &self,
+        session_id: &str,
+        baseline_sequence: Option<i64>,
+    ) -> bool {
+        let is_running = self.session_records.with_untracked(|sessions| {
+            sessions.iter().any(|session| {
+                session.id.as_str() == session_id && session.state == AgentSessionState::Running
+            })
+        });
+        if is_running {
+            return true;
+        }
+        self.model.borrow().items.iter().any(|item| {
+            item.session_id.as_str() == session_id
                 && baseline_sequence.is_none_or(|baseline| item.sequence > baseline)
         })
     }
@@ -23624,6 +23715,9 @@ mod background_send_reconciliation_tests {
     struct FakeReconcileAgentState {
         list_sessions_results: Vec<BackendResult<Vec<AgentSession>>>,
         send_results: Vec<BackendResult<Vec<TimelineItem>>>,
+        send_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+        continue_results: Vec<BackendResult<Vec<TimelineItem>>>,
+        continue_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
         execute_command_results: Vec<BackendResult<AgentCommandExecuteResult>>,
         sent_texts: Vec<String>,
         fetch_results: Vec<BackendResult<TimelinePage>>,
@@ -23728,8 +23822,16 @@ mod background_send_reconciliation_tests {
         ) -> BackendFuture<'_, Vec<TimelineItem>> {
             let state = self.state.clone();
             Box::pin(async move {
+                let gate = {
+                    let mut guard = state.lock().unwrap();
+                    guard.sent_texts.push(request.payload.text.clone());
+                    guard.send_gate.take()
+                };
+                if let Some((entered, release)) = gate {
+                    entered.notify_one();
+                    release.notified().await;
+                }
                 let mut guard = state.lock().unwrap();
-                guard.sent_texts.push(request.payload.text.clone());
                 if !guard.send_results.is_empty() {
                     guard.send_results.remove(0)
                 } else {
@@ -23780,7 +23882,20 @@ mod background_send_reconciliation_tests {
             &self,
             _request: MutationRequest<ContinueAgentTurnRequest>,
         ) -> BackendFuture<'_, Vec<TimelineItem>> {
-            Box::pin(async { Err(BackendError::unsupported("unsupported", "unused")) })
+            let state = self.state.clone();
+            Box::pin(async move {
+                let gate = state.lock().unwrap().continue_gate.take();
+                if let Some((entered, release)) = gate {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                let mut guard = state.lock().unwrap();
+                if !guard.continue_results.is_empty() {
+                    guard.continue_results.remove(0)
+                } else {
+                    Err(BackendError::unsupported("unsupported", "unused"))
+                }
+            })
         }
 
         fn interrupt(&self, _request: MutationRequest<VibexSessionId>) -> BackendFuture<'_, bool> {
@@ -24183,6 +24298,221 @@ mod background_send_reconciliation_tests {
         ))
         .unwrap();
         app.wait_for("confirmed-send-refetch-ok").unwrap();
+    }
+
+    #[component]
+    fn SendTimeoutAfterAuthoritativeTurnView() -> impl IntoElement {
+        let status = signal("running".to_owned());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState {
+            send_results: vec![Err(BackendError::failed(
+                "remote_rpc_timeout",
+                "remote RPC timed out without changing socket state",
+            ))],
+            send_gate: Some((entered.clone(), release.clone())),
+            ..Default::default()
+        });
+        let (service, session_id, _) = build_service_with_session(Arc::new(backend));
+        service.connection.set(ConnectionState::Online);
+        service.draft.set("Long running prompt".to_owned());
+        service.deliver_with_selection(
+            "Long running prompt".to_owned(),
+            Vec::new(),
+            Vec::new(),
+            true,
+            Some(test_selection()),
+        );
+        let check_service = service.clone();
+        spawn(async move {
+            entered.notified().await;
+            // Simulate live events arriving while the prompt RPC is still in
+            // flight (for example, a >120s turn against an older desktop): the
+            // authoritative UserMessage is already on the timeline before the
+            // RPC times out.
+            {
+                let mut model = check_service.model.borrow_mut();
+                model.session_id = Some(session_id.clone());
+                model.items.push(TimelineItem {
+                    id: TimelineItemId::new(),
+                    session_id: session_id.clone(),
+                    sequence: 1,
+                    timestamp_ms: 2_000,
+                    source: TimelineSource::User,
+                    kind: vibex_core::TimelineItemKind::UserMessage,
+                    correlation_id: None,
+                    provider_correlation_id: None,
+                    redaction_state: vibex_core::TimelineRedactionState::None,
+                    execution_attribution: None,
+                    payload_depth: Default::default(),
+                    payload: TimelinePayload::UserMessage(UserMessagePayload {
+                        text: "Long running prompt".to_owned(),
+                        attachments: Vec::new(),
+                        mentions: Vec::new(),
+                        delivery: vibex_core::UserMessageDelivery::Prompt,
+                        provenance: vibex_core::MessageProvenance::HumanInput,
+                    }),
+                });
+                model.authoritative_end_sequence = Some(1);
+            }
+            release.notify_one();
+            for _ in 0..50 {
+                if !check_service.sending.get_untracked() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let ok = !check_service.sending.get_untracked()
+                && check_service.draft.get_untracked().is_empty()
+                && check_service.error.get_untracked().is_none()
+                && check_service.pending_unknown_sends.borrow().is_empty();
+            check_service.shutdown();
+            status.set(if ok {
+                "send-timeout-after-authoritative-ok".to_owned()
+            } else {
+                format!(
+                    "send-timeout-after-authoritative-failed: err={:?}",
+                    check_service.error.get_untracked()
+                )
+            });
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn send_timeout_after_authoritative_turn_arrives_suppresses_false_error_toast() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<
+            SendTimeoutAfterAuthoritativeTurnView,
+        >()))
+        .unwrap();
+        app.wait_for("send-timeout-after-authoritative-ok").unwrap();
+    }
+
+    #[component]
+    fn ContinueTurnTimeoutWhileRunningView() -> impl IntoElement {
+        let status = signal("running".to_owned());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState {
+            continue_results: vec![Err(BackendError::failed(
+                "remote_rpc_timeout",
+                "remote RPC timed out without changing socket state",
+            ))],
+            continue_gate: Some((entered.clone(), release.clone())),
+            ..Default::default()
+        });
+        let (service, session_id, _) = build_service_with_session(Arc::new(backend));
+        service.connection.set(ConnectionState::Online);
+        service.continue_turn();
+        let check_service = service.clone();
+        spawn(async move {
+            entered.notified().await;
+            check_service.session_records.update(|sessions| {
+                for session in sessions.iter_mut() {
+                    if session.id == session_id {
+                        session.state = AgentSessionState::Running;
+                    }
+                }
+            });
+            release.notify_one();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let ok = check_service.error.get_untracked().is_none();
+            check_service.shutdown();
+            status.set(if ok {
+                "continue-timeout-running-ok".to_owned()
+            } else {
+                format!(
+                    "continue-timeout-running-failed: err={:?}",
+                    check_service.error.get_untracked()
+                )
+            });
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn continue_turn_timeout_while_session_running_suppresses_false_error_toast() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<
+            ContinueTurnTimeoutWhileRunningView,
+        >()))
+        .unwrap();
+        app.wait_for("continue-timeout-running-ok").unwrap();
+    }
+
+    #[component]
+    fn LoadOlderTransientTimeoutView() -> impl IntoElement {
+        let status = signal("running".to_owned());
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState {
+            fetch_results: vec![Err(BackendError::failed(
+                "remote_rpc_timeout",
+                "remote RPC timed out without changing socket state",
+            ))],
+            ..Default::default()
+        });
+        let (service, session_id, _) = build_service_with_session(Arc::new(backend));
+        service.connection.set(ConnectionState::Online);
+        service.has_older.set(true);
+        {
+            let mut model = service.model.borrow_mut();
+            model.session_id = Some(session_id.clone());
+            model.items.push(TimelineItem {
+                id: TimelineItemId::new(),
+                session_id: session_id.clone(),
+                sequence: 5,
+                timestamp_ms: 5_000,
+                source: TimelineSource::User,
+                kind: vibex_core::TimelineItemKind::UserMessage,
+                correlation_id: None,
+                provider_correlation_id: None,
+                redaction_state: vibex_core::TimelineRedactionState::None,
+                execution_attribution: None,
+                payload_depth: Default::default(),
+                payload: TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "Existing turn".to_owned(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
+                    delivery: vibex_core::UserMessageDelivery::Prompt,
+                    provenance: vibex_core::MessageProvenance::HumanInput,
+                }),
+            });
+        }
+        service.load_older();
+        let check_service = service.clone();
+        spawn(async move {
+            for _ in 0..50 {
+                if !check_service.loading_older.get_untracked() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let ok = !check_service.loading_older.get_untracked()
+                && check_service.error.get_untracked().is_none();
+            check_service.shutdown();
+            status.set(if ok {
+                "load-older-transient-ok".to_owned()
+            } else {
+                format!(
+                    "load-older-transient-failed: err={:?}",
+                    check_service.error.get_untracked()
+                )
+            });
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn load_older_transient_rpc_timeout_suppresses_error_toast() {
+        let mut app = Headless::start(EngineConfig::new(
+            Root::of::<LoadOlderTransientTimeoutView>(),
+        ))
+        .unwrap();
+        app.wait_for("load-older-transient-ok").unwrap();
     }
 
     #[component]

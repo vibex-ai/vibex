@@ -264,6 +264,74 @@ impl BotHandle {
             .await
     }
 
+    /// Remote RPC entry point: returns once the Bot turn is durably admitted
+    /// while the spawned task continues running post-turn memory and expression
+    /// hooks to completion.
+    pub async fn send_bot_message_request_until_dispatched(
+        &self,
+        request: SendBotMessageRequest,
+        sender_label: &str,
+        source_kind: &str,
+        authority: BotInputAuthority,
+    ) -> VibexResult<Vec<TimelineItem>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let service = Arc::clone(&self.service);
+        let bot_id = request.bot_id;
+        let session_id = request.session_id;
+        let text = request.text;
+        let attachments = request.attachments;
+        let desired_runtime = request.desired_runtime;
+        let effective_sender_label = request
+            .sender_label
+            .unwrap_or_else(|| sender_label.to_string());
+        let source_kind = source_kind.to_string();
+        let log_bot_id = bot_id.clone();
+        let mut handle = tokio::spawn(async move {
+            let outcome = service
+                .send_bot_message_internal(
+                    &bot_id,
+                    session_id,
+                    text,
+                    attachments,
+                    desired_runtime,
+                    &effective_sender_label,
+                    &source_kind,
+                    authority,
+                    UserMessageDelivery::Prompt,
+                    None,
+                    None,
+                    Some(tx),
+                )
+                .await;
+            if let Err(ref error) = outcome {
+                tracing::debug!(
+                    target: "vibex_bot",
+                    bot_id = %log_bot_id.as_str(),
+                    error_code = %error.code,
+                    "background remote bot turn finished with error"
+                );
+            }
+            outcome
+        });
+        tokio::select! {
+            dispatched = rx => match dispatched {
+                Ok(items) => Ok(items),
+                Err(_) => handle.await.map_err(|error| {
+                    VibexError::process(
+                        "bot_send_message_task_failed",
+                        format!("remote bot send background task failed: {error}"),
+                    )
+                })?,
+            },
+            joined = &mut handle => joined.map_err(|error| {
+                VibexError::process(
+                    "bot_send_message_task_failed",
+                    format!("remote bot send background task failed: {error}"),
+                )
+            })?,
+        }
+    }
+
     pub async fn send_bot_message_from_agent_request(
         &self,
         bot_id: &BotId,
@@ -285,6 +353,7 @@ impl BotHandle {
                 request.delivery,
                 request.correlation_id,
                 Some(request.message_idempotency_key),
+                None,
             )
             .await
     }
@@ -867,7 +936,7 @@ impl BotHandle {
                 encode(serde_json::to_value(self.list_bot_sessions(&bot_id)?))
             }
             RemoteBotAction::SendBotMessage(request) => encode(serde_json::to_value(
-                self.send_bot_message_request(
+                self.send_bot_message_request_until_dispatched(
                     *request,
                     &sender_label,
                     "remote_chat",
@@ -2383,6 +2452,7 @@ impl BotService {
             delivery,
             None,
             None,
+            None,
         )
         .await
     }
@@ -2401,6 +2471,7 @@ impl BotService {
         delivery: UserMessageDelivery,
         correlation_id: Option<vibex_core::CorrelationId>,
         idempotency_key: Option<String>,
+        on_dispatched: Option<tokio::sync::oneshot::Sender<Vec<TimelineItem>>>,
     ) -> VibexResult<Vec<TimelineItem>> {
         let bot = self.get_bot(bot_id)?;
         if bot.archived_at_ms.is_some() {
@@ -2584,7 +2655,14 @@ impl BotService {
             prompt_context,
             provenance,
         };
-        let result = self.manager.send_message(request).await;
+        let result = match on_dispatched {
+            Some(tx) => {
+                self.manager
+                    .send_message_with_dispatch_signal(request, tx)
+                    .await
+            }
+            None => self.manager.send_message(request).await,
+        };
 
         let turn_ctx_snapshot = self.active_turn_contexts.lock().ok().and_then(|mut map| {
             let removed = map.get_mut(&target_session_id).and_then(|stack| {

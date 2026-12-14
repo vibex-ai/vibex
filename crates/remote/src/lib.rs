@@ -6368,7 +6368,9 @@ async fn dispatch_agent_request(
                 Some(request_id.clone()),
                 correlation_id.clone(),
             )?;
-            let result = manager.execute_command(request.request).await;
+            let result = manager
+                .execute_command_until_dispatched(request.request)
+                .await;
             audit_agent_mutation(
                 &manager,
                 Some(auth.device_id),
@@ -6929,7 +6931,7 @@ async fn dispatch_agent_request(
                 Some(result) => result,
                 None => {
                     coordinator
-                        .replace_user_message_with_mentions(
+                        .replace_user_message_with_mentions_until_dispatched(
                             vibex_agent::ReplaceUserMessageRequest {
                                 user_sequence: request.payload.user_sequence,
                                 expected_end_sequence: request.payload.expected_end_sequence,
@@ -6963,7 +6965,7 @@ async fn dispatch_agent_request(
                 correlation_id.clone(),
             )?;
             let session_id = request.request.session_id.clone();
-            let result = manager.send_message(request.request).await;
+            let result = manager.send_message_until_dispatched(request.request).await;
             audit_agent_mutation(
                 &manager,
                 Some(auth.device_id),
@@ -6987,7 +6989,9 @@ async fn dispatch_agent_request(
                 correlation_id.clone(),
             )?;
             let session_id = request.request.session_id.clone();
-            let result = manager.continue_turn(request.request).await;
+            let result = manager
+                .continue_turn_until_dispatched(request.request)
+                .await;
             audit_agent_mutation(
                 &manager,
                 Some(auth.device_id),

@@ -522,9 +522,35 @@ impl VibexUseService {
 
     pub async fn human_send_message_with_mentions(
         &self,
-        mut request: HumanAgentMessageRequest,
+        request: HumanAgentMessageRequest,
         granted_by: String,
     ) -> VibexResult<Vec<TimelineItem>> {
+        let (coordinator, submission_id) =
+            self.prepare_human_message_with_mentions(request, granted_by)?;
+        coordinator.wait_for_submission(&submission_id).await
+    }
+
+    /// Remote RPC entry point: returns as soon as the turn is durably admitted
+    /// (its `UserMessage` item is persisted and the turn is running) or fails
+    /// pre-dispatch validation/authorization/runtime checks.
+    pub async fn human_send_message_with_mentions_until_dispatched(
+        &self,
+        request: HumanAgentMessageRequest,
+        granted_by: String,
+    ) -> VibexResult<Vec<TimelineItem>> {
+        let (coordinator, submission_id) =
+            self.prepare_human_message_with_mentions(request, granted_by)?;
+        coordinator.wait_until_dispatched(&submission_id).await
+    }
+
+    fn prepare_human_message_with_mentions(
+        &self,
+        mut request: HumanAgentMessageRequest,
+        granted_by: String,
+    ) -> VibexResult<(
+        Arc<vibex_agent::MessageSubmissionCoordinator>,
+        MessageSubmissionId,
+    )> {
         human_identity(&granted_by)?;
         let conn = self.open()?;
         visible_session(&conn, &request.message.session_id)?;
@@ -552,7 +578,7 @@ impl VibexUseService {
             request.mentions,
             &granted_by,
         )?;
-        coordinator.wait_for_submission(&submission_id).await
+        Ok((coordinator, submission_id))
     }
 
     pub fn human_enqueue_message_with_mentions(
@@ -591,7 +617,41 @@ impl VibexUseService {
         request: vibex_core::ReplaceUserMessagePayload,
         granted_by: String,
     ) -> VibexResult<Vec<TimelineItem>> {
-        human_identity(&granted_by)?;
+        let (coordinator, replace_request, prompt_context) =
+            self.prepare_human_replace_user_message(request, &granted_by)?;
+        coordinator
+            .replace_user_message_with_prompt_context(replace_request, &granted_by, prompt_context)
+            .await
+    }
+
+    /// Remote RPC entry point: returns as soon as the replacement turn is
+    /// durably admitted or fails pre-dispatch validation/runtime checks.
+    pub async fn human_replace_user_message_until_dispatched(
+        &self,
+        request: vibex_core::ReplaceUserMessagePayload,
+        granted_by: String,
+    ) -> VibexResult<Vec<TimelineItem>> {
+        let (coordinator, replace_request, prompt_context) =
+            self.prepare_human_replace_user_message(request, &granted_by)?;
+        coordinator
+            .replace_user_message_with_prompt_context_until_dispatched(
+                replace_request,
+                &granted_by,
+                prompt_context,
+            )
+            .await
+    }
+
+    fn prepare_human_replace_user_message(
+        &self,
+        request: vibex_core::ReplaceUserMessagePayload,
+        granted_by: &str,
+    ) -> VibexResult<(
+        Arc<vibex_agent::MessageSubmissionCoordinator>,
+        vibex_agent::ReplaceUserMessageRequest,
+        Option<String>,
+    )> {
+        human_identity(granted_by)?;
         let conn = self.open()?;
         reject_isolated_bot_session_mentions(
             &conn,
@@ -600,17 +660,16 @@ impl VibexUseService {
         )?;
         let prompt_context = mention_prompt_context(&conn, &request.message.mentions);
         drop(conn);
-        self.require_coordinator()?
-            .replace_user_message_with_prompt_context(
-                vibex_agent::ReplaceUserMessageRequest {
-                    user_sequence: request.user_sequence,
-                    expected_end_sequence: request.expected_end_sequence,
-                    message: request.message,
-                },
-                &granted_by,
-                prompt_context,
-            )
-            .await
+        let coordinator = self.require_coordinator()?;
+        Ok((
+            coordinator,
+            vibex_agent::ReplaceUserMessageRequest {
+                user_sequence: request.user_sequence,
+                expected_end_sequence: request.expected_end_sequence,
+                message: request.message,
+            },
+            prompt_context,
+        ))
     }
 
     /// Uses the durable operation journal for the grant itself. The grant and
@@ -1216,7 +1275,7 @@ impl vibex_remote::RemoteTeamService for VibexUseService {
         request: HumanAgentMessageRequest,
         granted_by: String,
     ) -> VibexResult<Vec<TimelineItem>> {
-        self.human_send_message_with_mentions(request, granted_by)
+        self.human_send_message_with_mentions_until_dispatched(request, granted_by)
             .await
     }
     async fn replace_user_message_with_mentions(
@@ -1224,7 +1283,10 @@ impl vibex_remote::RemoteTeamService for VibexUseService {
         request: vibex_core::ReplaceUserMessagePayload,
         granted_by: String,
     ) -> Option<VibexResult<Vec<TimelineItem>>> {
-        Some(self.human_replace_user_message(request, granted_by).await)
+        Some(
+            self.human_replace_user_message_until_dispatched(request, granted_by)
+                .await,
+        )
     }
     async fn set_session_access(
         &self,

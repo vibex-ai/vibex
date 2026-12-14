@@ -669,6 +669,8 @@ struct AgentTurnDisplayPolicy {
     apply_provider_session_title: bool,
 }
 
+type TurnDispatchedCallback = Box<dyn FnOnce(Vec<TimelineItem>) + Send>;
+
 impl AgentTurnDisplayPolicy {
     /// The turn was authored by the user (composer message, slash command, or
     /// prompt): display it and let the provider refine the title.
@@ -3685,6 +3687,72 @@ impl AgentManager {
         coordinator.submit(request).await
     }
 
+    /// Submits a message and returns once the turn is durably admitted (its
+    /// `UserMessage` item is persisted and the turn is running) or fails
+    /// pre-dispatch validation/runtime checks.
+    pub async fn send_message_until_dispatched(
+        &self,
+        request: SendAgentMessageRequest,
+    ) -> VibexResult<Vec<TimelineItem>> {
+        self.reject_terminal_session(&request.session_id)?;
+        let _ =
+            self.dismiss_waiting_ui_surfaces_for_session(&request.session_id, "user_sent_message");
+        let coordinator = self
+            .message_submission
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| {
+                VibexError::process(
+                    "message_submission_coordinator_unavailable",
+                    "durable message submission coordinator is unavailable",
+                )
+            })?;
+        coordinator.submit_until_dispatched(request).await
+    }
+
+    /// Submits a message, signals `on_dispatched` as soon as the turn is
+    /// durably admitted, and continues awaiting full turn completion so callers
+    /// with post-turn hooks can finish their work in the background.
+    pub async fn send_message_with_dispatch_signal(
+        &self,
+        request: SendAgentMessageRequest,
+        on_dispatched: tokio::sync::oneshot::Sender<Vec<TimelineItem>>,
+    ) -> VibexResult<Vec<TimelineItem>> {
+        self.reject_terminal_session(&request.session_id)?;
+        let _ =
+            self.dismiss_waiting_ui_surfaces_for_session(&request.session_id, "user_sent_message");
+        let coordinator = self
+            .message_submission
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| {
+                VibexError::process(
+                    "message_submission_coordinator_unavailable",
+                    "durable message submission coordinator is unavailable",
+                )
+            })?;
+        let submission_id = coordinator.prepare_submission(request)?;
+        let dispatch_wait = coordinator.wait_until_dispatched(&submission_id);
+        let terminal_wait = coordinator.wait_for_submission(&submission_id);
+        tokio::pin!(dispatch_wait);
+        tokio::pin!(terminal_wait);
+        let mut on_dispatched = Some(on_dispatched);
+        loop {
+            tokio::select! {
+                result = &mut terminal_wait => return result,
+                dispatched = &mut dispatch_wait, if on_dispatched.is_some() => {
+                    if let Ok(items) = dispatched
+                        && let Some(tx) = on_dispatched.take()
+                    {
+                        let _ = tx.send(items);
+                    } else {
+                        on_dispatched = None;
+                    }
+                }
+            }
+        }
+    }
+
     /// Enqueues a message without waiting for its turn to finish.
     ///
     /// A chat transport has to stay free while a turn runs — its reader may be
@@ -4122,6 +4190,56 @@ impl AgentManager {
         &self,
         request: ContinueAgentTurnRequest,
     ) -> VibexResult<Vec<TimelineItem>> {
+        self.continue_turn_inner(request, None).await
+    }
+
+    /// Starts a continuation turn and returns as soon as the turn is admitted
+    /// (`SessionState::Running` claimed) while the provider turn finishes in
+    /// the background. Pre-dispatch validation/runtime failures still return
+    /// synchronously.
+    pub async fn continue_turn_until_dispatched(
+        self: &Arc<Self>,
+        request: ContinueAgentTurnRequest,
+    ) -> VibexResult<Vec<TimelineItem>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let manager = Arc::clone(self);
+        let session_id = request.session_id.clone();
+        let mut handle = tokio::spawn(async move {
+            let outcome = manager.continue_turn_inner(request, Some(tx)).await;
+            if let Err(ref error) = outcome {
+                tracing::debug!(
+                    target: "vibex_agent",
+                    session_id = %session_id,
+                    error_code = %error.code,
+                    "background continue_turn finished with error"
+                );
+            }
+            outcome
+        });
+        tokio::select! {
+            dispatched = rx => match dispatched {
+                Ok(items) => Ok(items),
+                Err(_) => handle.await.map_err(|error| {
+                    VibexError::process(
+                        "agent_continue_turn_task_failed",
+                        format!("continue_turn background task failed: {error}"),
+                    )
+                })?,
+            },
+            joined = &mut handle => joined.map_err(|error| {
+                VibexError::process(
+                    "agent_continue_turn_task_failed",
+                    format!("continue_turn background task failed: {error}"),
+                )
+            })?,
+        }
+    }
+
+    async fn continue_turn_inner(
+        &self,
+        request: ContinueAgentTurnRequest,
+        on_turn_dispatched: Option<tokio::sync::oneshot::Sender<Vec<TimelineItem>>>,
+    ) -> VibexResult<Vec<TimelineItem>> {
         let start_interrupt_epoch = self.session_interrupt_epoch(&request.session_id);
         // An immediately preceding `interrupt` may still be unwinding its
         // in-flight turn in the background; wait briefly for it to finish
@@ -4166,6 +4284,11 @@ impl AgentManager {
             return Err(Self::turn_interrupted_before_dispatch_error());
         }
 
+        let on_dispatched = on_turn_dispatched.map(|tx| {
+            Box::new(move |items| {
+                let _ = tx.send(items);
+            }) as TurnDispatchedCallback
+        });
         self.run_agent_turn_with_interrupt_epoch(
             AgentTurnRequest {
                 mentions: Vec::new(),
@@ -4192,6 +4315,7 @@ impl AgentManager {
             ContextBridgeTurnBehavior::ConsumePending,
             None,
             start_interrupt_epoch,
+            on_dispatched,
             |provider, handle, turn_request| async move {
                 provider.send_turn(handle, turn_request).await
             },
@@ -4748,12 +4872,69 @@ impl AgentManager {
         &self,
         request: AgentCommandExecuteRequest,
     ) -> VibexResult<AgentCommandExecuteResult> {
+        self.execute_command_inner(request, None).await
+    }
+
+    /// Executes a slash command and returns as soon as its turn is durably
+    /// admitted while the provider turn finishes in the background.
+    /// Pre-dispatch validation, discovery, and permission errors still return
+    /// synchronously.
+    pub async fn execute_command_until_dispatched(
+        self: &Arc<Self>,
+        request: AgentCommandExecuteRequest,
+    ) -> VibexResult<AgentCommandExecuteResult> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let manager = Arc::clone(self);
+        let session_id = request.session_id.clone();
+        let mut handle = tokio::spawn(async move {
+            let outcome = manager.execute_command_inner(request, Some(tx)).await;
+            if let Err(ref error) = outcome {
+                tracing::debug!(
+                    target: "vibex_agent",
+                    session_id = %session_id,
+                    error_code = %error.code,
+                    "background execute_command finished with error"
+                );
+            }
+            outcome
+        });
+        tokio::select! {
+            dispatched = rx => match dispatched {
+                Ok(result) => Ok(result),
+                Err(_) => handle.await.map_err(|error| {
+                    VibexError::process(
+                        "agent_execute_command_task_failed",
+                        format!("execute_command background task failed: {error}"),
+                    )
+                })?,
+            },
+            joined = &mut handle => joined.map_err(|error| {
+                VibexError::process(
+                    "agent_execute_command_task_failed",
+                    format!("execute_command background task failed: {error}"),
+                )
+            })?,
+        }
+    }
+
+    async fn execute_command_inner(
+        &self,
+        request: AgentCommandExecuteRequest,
+        on_turn_dispatched: Option<tokio::sync::oneshot::Sender<AgentCommandExecuteResult>>,
+    ) -> VibexResult<AgentCommandExecuteResult> {
         match request.source_kind {
             AgentCommandSourceKind::Provider => {
-                self.execute_provider_command(request, AgentTurnDisplayPolicy::USER_AUTHORED)
+                self.execute_provider_command(
+                    request,
+                    AgentTurnDisplayPolicy::USER_AUTHORED,
+                    on_turn_dispatched,
+                )
+                .await
+            }
+            AgentCommandSourceKind::Prompt => {
+                self.execute_prompt_command(request, on_turn_dispatched)
                     .await
             }
-            AgentCommandSourceKind::Prompt => self.execute_prompt_command(request).await,
             AgentCommandSourceKind::ClientBuiltin => Err(VibexError::capability(
                 "client_builtin_command_unregistered",
                 "no immediate client built-in commands are registered",
@@ -4771,6 +4952,7 @@ impl AgentManager {
         &self,
         request: AgentCommandExecuteRequest,
         display: AgentTurnDisplayPolicy,
+        on_turn_dispatched: Option<tokio::sync::oneshot::Sender<AgentCommandExecuteResult>>,
     ) -> VibexResult<AgentCommandExecuteResult> {
         if request.trigger != AgentCommandTrigger::Slash {
             return Err(VibexError::validation(
@@ -4851,12 +5033,24 @@ impl AgentManager {
             provider_command: true,
         };
         let command_request = request.clone();
+        let on_dispatched = on_turn_dispatched.map(|tx| {
+            Box::new(move |items| {
+                let _ = tx.send(AgentCommandExecuteResult {
+                    status: AgentCommandExecuteStatus::Completed,
+                    message: None,
+                    items,
+                });
+            }) as TurnDispatchedCallback
+        });
+        let start_interrupt_epoch = self.session_interrupt_epoch(&send_request.session_id);
         let items = self
-            .run_agent_turn(
+            .run_agent_turn_with_interrupt_epoch(
                 send_request,
                 display,
                 ContextBridgeTurnBehavior::PreservePending,
                 None,
+                start_interrupt_epoch,
+                on_dispatched,
                 move |provider, handle, turn_request| {
                     let command_request = command_request.clone();
                     async move {
@@ -4878,6 +5072,7 @@ impl AgentManager {
     async fn execute_prompt_command(
         &self,
         request: AgentCommandExecuteRequest,
+        on_turn_dispatched: Option<tokio::sync::oneshot::Sender<AgentCommandExecuteResult>>,
     ) -> VibexResult<AgentCommandExecuteResult> {
         if request.trigger != AgentCommandTrigger::Slash {
             return Err(VibexError::validation(
@@ -4921,8 +5116,20 @@ impl AgentManager {
 
         let arguments = request.arguments.as_deref().unwrap_or("").trim();
         let expanded_text = expand_prompt_body(&prompt.body, arguments);
+        let result_message = Some(format!("Expanded slash prompt {}", prompt.display_name));
+        let dispatched_message = result_message.clone();
+        let on_dispatched = on_turn_dispatched.map(|tx| {
+            Box::new(move |items| {
+                let _ = tx.send(AgentCommandExecuteResult {
+                    status: AgentCommandExecuteStatus::Completed,
+                    message: dispatched_message,
+                    items,
+                });
+            }) as TurnDispatchedCallback
+        });
+        let start_interrupt_epoch = self.session_interrupt_epoch(&request.session_id);
         let items = self
-            .run_agent_turn(
+            .run_agent_turn_with_interrupt_epoch(
                 AgentTurnRequest {
                     mentions: Vec::new(),
                     session_id: request.session_id,
@@ -4939,6 +5146,8 @@ impl AgentManager {
                 AgentTurnDisplayPolicy::USER_AUTHORED,
                 ContextBridgeTurnBehavior::ConsumePending,
                 None,
+                start_interrupt_epoch,
+                on_dispatched,
                 |provider, handle, turn_request| async move {
                     provider.send_turn(handle, turn_request).await
                 },
@@ -4947,7 +5156,7 @@ impl AgentManager {
 
         Ok(AgentCommandExecuteResult {
             status: AgentCommandExecuteStatus::Completed,
-            message: Some(format!("Expanded slash prompt {}", prompt.display_name)),
+            message: result_message,
             items,
         })
     }
@@ -4988,11 +5197,13 @@ impl AgentManager {
             context_bridge_behavior,
             message_submission_id,
             start_interrupt_epoch,
+            None,
             runner,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_agent_turn_with_interrupt_epoch<F, Fut>(
         &self,
         request: AgentTurnRequest,
@@ -5000,6 +5211,7 @@ impl AgentManager {
         context_bridge_behavior: ContextBridgeTurnBehavior,
         message_submission_id: Option<MessageSubmissionId>,
         start_interrupt_epoch: u64,
+        on_turn_dispatched: Option<TurnDispatchedCallback>,
         runner: F,
     ) -> VibexResult<Vec<TimelineItem>>
     where
@@ -5232,6 +5444,16 @@ impl AgentManager {
             .chain(startup_items)
             .collect::<Vec<_>>();
         let coalesce_after_sequence = appended.iter().map(|item| item.sequence).max().unwrap_or(0);
+
+        if let Some(submission_id) = message_submission_id.as_ref()
+            && !appended.is_empty()
+            && let Some(coordinator) = self.message_submission.get().and_then(Weak::upgrade)
+        {
+            coordinator.notify_prompt_persisted(submission_id, appended.clone());
+        }
+        if let Some(on_turn_dispatched) = on_turn_dispatched {
+            on_turn_dispatched(appended.clone());
+        }
 
         let provider_turn_text = prepared_context_bridge
             .as_ref()
@@ -6961,7 +7183,7 @@ impl AgentManager {
             reasoning_effort: None,
             correlation_id: None,
         };
-        self.execute_provider_command(request, AgentTurnDisplayPolicy::INTERNAL)
+        self.execute_provider_command(request, AgentTurnDisplayPolicy::INTERNAL, None)
             .await?;
         Ok(())
     }
@@ -18187,5 +18409,348 @@ mod tests {
 
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn send_message_and_continue_turn_until_dispatched_return_before_slow_provider_completes()
+    {
+        struct BlockedTurnProvider {
+            identity: ProviderTurnExecutionIdentity,
+            turn_started: Arc<tokio::sync::Notify>,
+            release_turn: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait]
+        impl AgentProvider for BlockedTurnProvider {
+            fn kind(&self) -> ProviderKind {
+                ProviderKind::Acp
+            }
+
+            fn capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities::conservative(ProviderKind::Acp, "blocked-turn-test")
+            }
+
+            async fn create_session(
+                &self,
+                _request: ProviderCreateRequest,
+            ) -> VibexResult<ProviderSessionHandle> {
+                unreachable!("binding is pre-seeded in test")
+            }
+
+            async fn resume_session(
+                &self,
+                binding: ProviderBinding,
+            ) -> VibexResult<ProviderSessionHandle> {
+                Ok(ProviderSessionHandle {
+                    binding,
+                    capabilities: self.capabilities(),
+                })
+            }
+
+            async fn prepare_turn_execution(
+                &self,
+                _handle: &ProviderSessionHandle,
+                _request: &ProviderTurnRequest,
+            ) -> VibexResult<Option<ProviderTurnExecutionIdentity>> {
+                Ok(Some(self.identity.clone()))
+            }
+
+            async fn send_turn(
+                &self,
+                _handle: ProviderSessionHandle,
+                request: ProviderTurnRequest,
+            ) -> VibexResult<ProviderTurnResult> {
+                self.turn_started.notify_one();
+                self.release_turn.notified().await;
+                Ok(ProviderTurnResult {
+                    stop_reason: None,
+                    events: vec![ProviderEvent::agent(TimelinePayload::AgentMessage(
+                        vibex_core::AgentMessagePayload {
+                            text: format!("done: {}", request.text),
+                            is_final: true,
+                        },
+                    ))],
+                    binding_update: None,
+                    completed: true,
+                })
+            }
+        }
+
+        let db_path = temp_db_path("until-dispatched-e2e");
+        let workspace_root = temp_workspace_path("until-dispatched-e2e");
+        fs::create_dir_all(&workspace_root).unwrap();
+        let mut manager = AgentManager::new(&db_path).unwrap();
+        let mut conn = manager.open_migrated().unwrap();
+        ProviderProfileRepository::ensure_local_defaults(&conn).unwrap();
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, &workspace_root, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let agent_id = AgentId::parse("slow-turn-test-agent").unwrap();
+        let adapter_id = AcpAdapterId::parse("slow-turn-test-acp").unwrap();
+        let provider_profile_id =
+            ProviderProfileId::parse(ProviderKind::Acp.local_default_profile_id().to_string())
+                .unwrap();
+        let session = insert_session(
+            &conn,
+            "Slow remote turn",
+            &project.id,
+            &workspace.id,
+            &workspace.root_path,
+            agent_id.clone(),
+            AgentSessionState::Idle,
+        );
+        let selection = SessionRuntimeSelection::provider(
+            agent_id.clone(),
+            provider_profile_id,
+            "slow-turn-model",
+        );
+        let mut runtime_config = SessionRuntimeConfigState {
+            preferred_model: selection.model_id().map(str::to_string),
+            effective_model: selection.model_id().map(str::to_string),
+            ..SessionRuntimeConfigState::default()
+        };
+        runtime_config.mark_generation_if_converged(0);
+        let now = unix_timestamp_ms();
+        let binding = RuntimeBinding {
+            binding_id: RuntimeBindingId::new(),
+            session_id: session.id.clone(),
+            agent_id: agent_id.clone(),
+            transport_kind: TransportKind::Acp,
+            auth_source: selection.auth_source.clone(),
+            auth_source_revision: 1,
+            adapter_id: adapter_id.clone(),
+            adapter_version: "1.0.0".to_string(),
+            adapter_compatibility_identity: "slow-turn-test-acp@1".to_string(),
+            native_session_id: Some("native-slow-turn".to_string()),
+            native_state_home_id: NativeStateHomeId::new(),
+            provider_resume_identity: None,
+            process_spawn_fingerprint: "slow-turn-test".to_string(),
+            session_runtime_config_state: runtime_config,
+            capability_snapshot: None,
+            restore_compatibility_key: None,
+            last_context_sequence: 0,
+            last_summary_sequence: 0,
+            context_bridge_version: 0,
+            activation_generation: 0,
+            binding_state: BindingState::Current,
+            created_by_switch_id: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        AgentSessionRuntimeRepository::initialize_runtime_selection(
+            &mut conn, &binding, &selection,
+        )
+        .unwrap();
+        drop(conn);
+
+        let turn_started = Arc::new(tokio::sync::Notify::new());
+        let release_turn = Arc::new(tokio::sync::Notify::new());
+        let provider = Arc::new(BlockedTurnProvider {
+            identity: ProviderTurnExecutionIdentity {
+                binding_id: binding.binding_id.clone(),
+                activation_generation: binding.activation_generation,
+                model_id: Some(selection.model_id().unwrap().to_string()),
+            },
+            turn_started: turn_started.clone(),
+            release_turn: release_turn.clone(),
+        });
+        manager
+            .register_runtime(
+                AgentRuntimeRouteKey {
+                    agent_id: agent_id.clone(),
+                    transport_kind: TransportKind::Acp,
+                    adapter_id,
+                },
+                provider,
+            )
+            .unwrap();
+        struct StaticRuntimeSelection {
+            selection: SessionRuntimeSelection,
+            binding_id: RuntimeBindingId,
+        }
+
+        #[async_trait]
+        impl crate::MessageRuntimeSelection for StaticRuntimeSelection {
+            fn get_selection_state(
+                &self,
+                _session_id: &VibexSessionId,
+            ) -> VibexResult<vibex_core::AgentSessionRuntimeSelectionState> {
+                Ok(vibex_core::AgentSessionRuntimeSelectionState {
+                    desired: self.selection.clone(),
+                    effective: self.selection.clone(),
+                    status: SessionRuntimeSelectionStatus::Ready,
+                    session_revision: 0,
+                    selection_revision: 0,
+                    current_binding_id: Some(self.binding_id.clone()),
+                    activation_generation: 0,
+                    pending_switch_id: None,
+                    actionable_error: None,
+                })
+            }
+
+            async fn resolve_desired_runtime(
+                &self,
+                _session_id: &VibexSessionId,
+                desired: &SessionRuntimeSelection,
+            ) -> VibexResult<SessionRuntimeSelection> {
+                Ok(desired.clone())
+            }
+
+            async fn set_desired_runtime(
+                &self,
+                _request: vibex_core::SetDesiredAgentSessionRuntimeRequest,
+            ) -> VibexResult<vibex_core::AgentSessionRuntimeSelectionState> {
+                unreachable!("runtime already ready")
+            }
+
+            async fn force_fresh_runtime(
+                &self,
+                _session_id: &VibexSessionId,
+                _idempotency_key: String,
+                _target: SessionRuntimeSelection,
+            ) -> VibexResult<vibex_core::SwitchAgentSessionRuntimeResponse> {
+                unreachable!("runtime already ready")
+            }
+
+            async fn initialize_session_runtime(
+                &self,
+                _session_id: &VibexSessionId,
+                _desired: SessionRuntimeSelection,
+            ) -> VibexResult<()> {
+                Ok(())
+            }
+        }
+
+        let manager = Arc::new(manager);
+        let runtime_selection: Arc<dyn crate::MessageRuntimeSelection> =
+            Arc::new(StaticRuntimeSelection {
+                selection: selection.clone(),
+                binding_id: binding.binding_id.clone(),
+            });
+        let coordinator = Arc::new(
+            crate::MessageSubmissionCoordinator::new(
+                &db_path,
+                runtime_selection,
+                crate::manager_message_dispatcher(&manager),
+                crate::MessageSubmissionCoordinatorConfig::default(),
+            )
+            .unwrap(),
+        );
+        manager
+            .install_message_submission_coordinator(&coordinator)
+            .unwrap();
+
+        // 1. `send_message_until_dispatched` returns immediately once the user
+        //    message is persisted, even though `send_turn` stays blocked.
+        let dispatched_items = tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.send_message_until_dispatched(SendAgentMessageRequest {
+                session_id: session.id.clone(),
+                message_idempotency_key: "slow-remote-send-1".to_string(),
+                desired_runtime: selection.clone(),
+                text: "Run long task".to_string(),
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+                reasoning_effort: None,
+                correlation_id: None,
+                delivery: UserMessageDelivery::Prompt,
+                prompt_context: None,
+                provenance: vibex_core::MessageProvenance::HumanInput,
+            }),
+        )
+        .await
+        .expect("send_message_until_dispatched must not block on provider completion")
+        .unwrap();
+        assert!(!dispatched_items.is_empty());
+        assert!(matches!(
+            dispatched_items[0].payload,
+            TimelinePayload::UserMessage(_)
+        ));
+        assert!(
+            !dispatched_items
+                .iter()
+                .any(|item| matches!(item.payload, TimelinePayload::AgentMessage(_))),
+            "dispatched response must arrive before provider assistant reply"
+        );
+        tokio::time::timeout(Duration::from_secs(2), turn_started.notified())
+            .await
+            .expect("provider send_turn should be executing in background");
+
+        // Release the slow provider turn and verify it completes cleanly.
+        release_turn.notify_one();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let conn = manager.open_migrated().unwrap();
+            let current = SessionRepository::get(&conn, &session.id).unwrap().unwrap();
+            if current.state == AgentSessionState::Idle {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "session should return to Idle once released turn finishes"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // 2. `continue_turn_until_dispatched` on an incomplete turn also
+        //    returns immediately while the continuation turn stays blocked.
+        {
+            let mut conn = manager.open_migrated().unwrap();
+            TimelineRepository::append(
+                &mut conn,
+                &session.id,
+                TimelineSource::User,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "Resume interrupted work".to_string(),
+                    attachments: Vec::new(),
+                    ..Default::default()
+                }),
+                None,
+                None,
+                TimelineRedactionState::None,
+            )
+            .unwrap();
+            SessionRepository::update_state(&conn, &session.id, AgentSessionState::Error).unwrap();
+        }
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.continue_turn_until_dispatched(ContinueAgentTurnRequest {
+                session_id: session.id.clone(),
+                correlation_id: None,
+            }),
+        )
+        .await
+        .expect("continue_turn_until_dispatched must not block on provider completion")
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), turn_started.notified())
+            .await
+            .expect("continued provider turn should be executing in background");
+        {
+            let conn = manager.open_migrated().unwrap();
+            assert_eq!(
+                SessionRepository::get(&conn, &session.id)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                AgentSessionState::Running
+            );
+        }
+        release_turn.notify_one();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let conn = manager.open_migrated().unwrap();
+            let current = SessionRepository::get(&conn, &session.id).unwrap().unwrap();
+            if current.state == AgentSessionState::Idle {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "continued session should return to Idle once released"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
     }
 }

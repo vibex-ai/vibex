@@ -1945,6 +1945,11 @@ pub(crate) fn error_text(error: &BackendError) -> SharedString {
             "中继服务不可用：已达最大限额",
             "中繼服務不可用：已達最大限額",
         ),
+        "remote_rpc_timeout" => copy::text(
+            "The request timed out. The connection is still active.",
+            "请求超时，连接仍保持在线。",
+            "請求逾時，連線仍保持在線。",
+        ),
         _ if error.kind == vibex_backend::BackendErrorKind::Offline => copy::text(
             "The runtime could not be reached.",
             "无法连接到运行时。",
@@ -2296,5 +2301,36 @@ mod tests {
         >());
         let mut app = nsh_testing::Headless::start(config).unwrap();
         app.wait_for("relay-traffic-limit-error-text-ok").unwrap();
+    }
+
+    #[component]
+    fn RemoteRpcTimeoutErrorTextProbe() -> impl IntoElement {
+        let timeout = BackendError::failed(
+            "remote_rpc_timeout",
+            "remote RPC timed out without changing socket state",
+        );
+        let rendered = error_text(&timeout);
+        assert!(
+            matches!(
+                rendered.as_ref(),
+                "The request timed out. The connection is still active."
+                    | "请求超时，连接仍保持在线。"
+                    | "請求逾時，連線仍保持在線。"
+            ),
+            "unexpected remote_rpc_timeout error text: {rendered}"
+        );
+        assert!(
+            !rendered.contains("without changing socket state"),
+            "internal transport message must not leak into toast text: {rendered}"
+        );
+        text("remote-rpc-timeout-error-text-ok")
+    }
+
+    #[test]
+    fn error_text_formats_remote_rpc_timeout_cleanly() {
+        let config =
+            nsh_engine::EngineConfig::new(nsh_engine::Root::of::<RemoteRpcTimeoutErrorTextProbe>());
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        app.wait_for("remote-rpc-timeout-error-text-ok").unwrap();
     }
 }
