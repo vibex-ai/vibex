@@ -10,9 +10,9 @@
 use std::time::Duration;
 
 use vibex_core::{
-    GitChangeKind, HELPER_EMPTY_REPLY, HELPER_GATEWAY_UNAVAILABLE, HELPER_NOT_CONFIGURED,
-    HELPER_TIMEOUT, HELPER_UNAVAILABLE, HELPER_UPSTREAM, HelperCompletionRequest, HelperTarget,
-    ModelProviderProfileId,
+    GitChange, GitChangeKind, HELPER_EMPTY_REPLY, HELPER_GATEWAY_UNAVAILABLE,
+    HELPER_NOT_CONFIGURED, HELPER_TIMEOUT, HELPER_UNAVAILABLE, HELPER_UPSTREAM,
+    HelperCompletionRequest, HelperTarget,
 };
 use vibex_desktop_model::{HelperAiSource, HelperAiUiState};
 
@@ -24,6 +24,8 @@ pub(crate) const COMMIT_PROMPT_MAX_BYTES: usize = 24 * 1024;
 pub(crate) const COMMIT_RECENT_SUBJECTS: u32 = 10;
 /// The most files whose diff is read; the rest are listed by name only.
 pub(crate) const COMMIT_DIFF_MAX_FILES: usize = 64;
+/// How many `git diff` reads run at once.
+pub(crate) const COMMIT_DIFF_CONCURRENCY: usize = 4;
 /// The most files named in the prompt's file list.
 const COMMIT_FILE_LIST_MAX: usize = 200;
 /// The longest recent subject kept, in characters.
@@ -79,6 +81,23 @@ impl CommitAssistBlocked {
         }
         .to_string()
     }
+
+    /// Whether the hint offers Settings → Utility / Helper AI. A remote
+    /// runtime is not fixed there: no setting makes helpers run remotely.
+    pub(crate) fn settings_link(self) -> bool {
+        match self {
+            Self::Off | Self::NotConfigured => true,
+            Self::Remote => false,
+        }
+    }
+
+    /// The dismissible hint the commit box shows instead of calling.
+    pub(crate) fn notice(self) -> CommitMessageAssist {
+        CommitMessageAssist::Notice {
+            text: self.text(),
+            settings_link: self.settings_link(),
+        }
+    }
 }
 
 /// What one Helper AI call is sent with, read from the preferences.
@@ -119,20 +138,12 @@ pub(crate) fn commit_assist_run(
     let Some(preferences) = preferences else {
         return Err(CommitAssistBlocked::Off);
     };
-    let target = match preferences.source {
-        HelperAiSource::Off => return Err(CommitAssistBlocked::Off),
-        HelperAiSource::Gateway => preferences
-            .gateway_model
-            .clone()
-            .map(|model| HelperTarget::Gateway { model }),
-        HelperAiSource::Provider => preferences
-            .provider_profile_id
-            .clone()
-            .and_then(|id| ModelProviderProfileId::parse(id).ok())
-            .zip(preferences.provider_model.clone())
-            .map(|(profile_id, model)| HelperTarget::Provider { profile_id, model }),
-    };
-    let target = target.ok_or(CommitAssistBlocked::NotConfigured)?;
+    if preferences.source == HelperAiSource::Off {
+        return Err(CommitAssistBlocked::Off);
+    }
+    let target = preferences
+        .target()
+        .ok_or(CommitAssistBlocked::NotConfigured)?;
     Ok(CommitAssistRun {
         target,
         temperature: preferences.temperature(),
@@ -151,6 +162,102 @@ pub(crate) struct CommitPromptFile {
     pub diff: Option<String>,
     /// The diff was already cut short where it was read.
     pub truncated: bool,
+}
+
+/// One `git diff` the prompt needs: a half (staged or unstaged) of one
+/// selected change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommitDiffRead {
+    /// The change's position in the selection.
+    pub file: usize,
+    pub path: String,
+    pub staged: bool,
+}
+
+/// What one [`CommitDiffRead`] returned: the diff text and whether git cut
+/// it short, or `None` when the read failed.
+pub(crate) type CommitDiffText = Option<(String, bool)>;
+
+/// The diffs to read for a selection: both halves of each of the first
+/// [`COMMIT_DIFF_MAX_FILES`] changes, since a selected path is committed as
+/// it stands in the working tree. An untracked file has only an unstaged half.
+pub(crate) fn commit_diff_reads(changes: &[GitChange]) -> Vec<CommitDiffRead> {
+    changes
+        .iter()
+        .take(COMMIT_DIFF_MAX_FILES)
+        .enumerate()
+        .flat_map(|(file, change)| {
+            let staged = change.staged.then_some(true);
+            let unstaged = (change.unstaged || !change.staged).then_some(false);
+            [staged, unstaged]
+                .into_iter()
+                .flatten()
+                .map(move |staged| CommitDiffRead {
+                    file,
+                    path: change.path.clone(),
+                    staged,
+                })
+        })
+        .collect()
+}
+
+/// The prompt's files: every selected change, with the diff halves that were
+/// read joined in read order. A file none of whose reads succeeded has no
+/// diff and is only counted.
+pub(crate) fn commit_prompt_files(
+    changes: Vec<GitChange>,
+    reads: &[CommitDiffRead],
+    texts: Vec<CommitDiffText>,
+) -> Vec<CommitPromptFile> {
+    let mut parts = vec![None::<Vec<String>>; changes.len()];
+    let mut truncated = vec![false; changes.len()];
+    for (read, text) in reads.iter().zip(texts) {
+        let (Some((diff, cut)), Some(slot)) = (text, parts.get_mut(read.file)) else {
+            continue;
+        };
+        let slot = slot.get_or_insert_with(Vec::new);
+        truncated[read.file] |= cut;
+        if !diff.trim().is_empty() {
+            slot.push(diff);
+        }
+    }
+    changes
+        .into_iter()
+        .zip(parts.into_iter().zip(truncated))
+        .map(|(change, (parts, truncated))| CommitPromptFile {
+            path: change.path,
+            original_path: change.original_path,
+            kind: change.kind,
+            diff: parts.map(|parts| parts.join("\n")),
+            truncated,
+        })
+        .collect()
+}
+
+/// Runs the blocking `read` on every job on Tokio's blocking pool, at most
+/// `limit` at a time, and returns the results in job order. A job whose
+/// thread panicked gives `None`. Must be awaited inside a Tokio runtime.
+///
+/// Git reads are synchronous `git` processes: run one after another on an
+/// async worker they would stall it for the whole selection.
+pub(crate) async fn read_bounded<J, T, F>(jobs: Vec<J>, limit: usize, read: F) -> Vec<Option<T>>
+where
+    J: Send + 'static,
+    T: Send + 'static,
+    F: Fn(J) -> T + Send + Sync + 'static,
+{
+    use futures_util::StreamExt as _;
+
+    let read = std::sync::Arc::new(read);
+    futures_util::stream::iter(jobs.into_iter().map(|job| {
+        let read = read.clone();
+        // `spawn_blocking` runs only once `buffered` polls this future, so
+        // no more than `limit` reads are ever in flight.
+        async move { tokio::task::spawn_blocking(move || read(job)).await.ok() }
+    }))
+    .buffered(limit.max(1))
+    .collect()
+    .await
 }
 
 /// The user turn for one generation: recent subjects, the file list and the
@@ -223,14 +330,14 @@ fn build_commit_prompt_within(
         .collect::<Vec<_>>();
     let unread = files.iter().filter(|file| file.diff.is_none()).count();
     let unread_line =
-        (unread > 0).then(|| format!("[diffs of {unread} more files not included]\n"));
+        |count: usize| (count > 0).then(|| format!("[diffs of {count} more files not included]\n"));
     let diff_heading = "\nDiff:\n";
-    let mut left = budget
-        .saturating_sub(prompt.len())
-        .saturating_sub(diff_heading.len())
-        .saturating_sub(unread_line.as_ref().map_or(0, String::len));
-    if sections.is_empty() {
-        if let Some(line) = unread_line
+    let reserved =
+        prompt.len() + diff_heading.len() + unread_line(unread).as_ref().map_or(0, String::len);
+    if sections.is_empty() || reserved > budget {
+        // No diff fits beside the file list: every diff is only counted, and
+        // even that line is left out when it does not fit.
+        if let Some(line) = unread_line(unread + sections.len())
             && prompt.len() + 1 + line.len() <= budget
         {
             prompt.push('\n');
@@ -238,6 +345,8 @@ fn build_commit_prompt_within(
         }
         return Ok(prompt);
     }
+    let unread_line = unread_line(unread);
+    let mut left = budget - reserved;
     prompt.push_str(diff_heading);
 
     // Every section's header comes first; the bodies share what is left.
@@ -360,20 +469,33 @@ fn kind_label(kind: GitChangeKind) -> &'static str {
 }
 
 /// The reply as a commit message: one wrapping fence or quote pair removed, a
-/// leading "Commit message:" label dropped, trailing spaces trimmed from every
-/// line. `None` when nothing is left.
+/// leading "Commit message:" label dropped — alone on the first line or in
+/// front of the subject — and trailing spaces trimmed from every line. `None`
+/// when nothing is left.
 pub(crate) fn clean_commit_reply(reply: &str) -> Option<String> {
     let text = vibex_desktop_runtime::helper_ai::unwrap_reply(reply);
     let mut lines = text.lines().map(str::trim_end).collect::<Vec<_>>();
-    if let Some(first) = lines.first() {
-        let label = first.trim().trim_end_matches(':').to_ascii_lowercase();
-        if first.trim().ends_with(':') && matches!(label.as_str(), "commit message" | "commit") {
+    if let Some(rest) = lines.first().and_then(|first| strip_reply_label(first)) {
+        if rest.is_empty() {
             lines.remove(0);
+        } else {
+            lines[0] = rest;
         }
     }
     let text = lines.join("\n");
     let text = vibex_desktop_runtime::helper_ai::unwrap_reply(text.trim());
     (!text.is_empty()).then(|| text.to_string())
+}
+
+/// What follows a leading "Commit message:" or "Commit:" label (any case),
+/// or `None` when the line does not start with one.
+fn strip_reply_label(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    ["commit message:", "commit:"].iter().find_map(|label| {
+        let head = line.get(..label.len())?;
+        head.eq_ignore_ascii_case(label)
+            .then(|| line[label.len()..].trim_start())
+    })
 }
 
 /// Where a finished suggestion goes.
@@ -469,7 +591,8 @@ pub(crate) fn commit_assist_failure(code: &str) -> CommitMessageAssist {
                 "辅助 AI 仅在本地运行时上可用。",
                 "輔助 AI 僅在本機執行階段上可用。",
             ),
-            true,
+            // No setting makes helpers run on a remote runtime.
+            false,
         ),
         _ => (
             locale::text(
@@ -489,6 +612,7 @@ pub(crate) fn commit_assist_failure(code: &str) -> CommitMessageAssist {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vibex_core::ModelProviderProfileId;
 
     fn file(path: &str, kind: GitChangeKind, diff: Option<&str>) -> CommitPromptFile {
         CommitPromptFile {
@@ -616,6 +740,58 @@ mod tests {
     }
 
     #[test]
+    fn no_budget_is_ever_overrun() {
+        // Every branch, swept across the budgets around the file list's own
+        // length: diffs plus unread files, diffs alone, only headers fitting,
+        // and only unread files.
+        let with_unread = (0..6)
+            .map(|index| {
+                let path = format!("crates/some_crate/src/module_{index}.rs");
+                let diff = (index % 2 == 0).then(|| diff_for(&path, 30));
+                file(&path, GitChangeKind::Modified, diff.as_deref())
+            })
+            .collect::<Vec<_>>();
+        let all_read = (0..6)
+            .map(|index| {
+                let path = format!("src/f{index}.rs");
+                file(&path, GitChangeKind::Added, Some(&diff_for(&path, 30)))
+            })
+            .collect::<Vec<_>>();
+        let none_read = (0..6)
+            .map(|index| file(&format!("src/u{index}.rs"), GitChangeKind::Deleted, None))
+            .collect::<Vec<_>>();
+        let subjects = ["feat: one".to_string(), "fix: two".to_string()];
+        for files in [&with_unread, &all_read, &none_read] {
+            let full = build_commit_prompt_within(files, &subjects, usize::MAX).unwrap();
+            for budget in 0..=full.len() {
+                let prompt = build_commit_prompt_within(files, &subjects, budget).unwrap();
+                assert!(
+                    prompt.len() <= budget,
+                    "budget {budget} overrun: {} bytes\n{prompt}",
+                    prompt.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_budget_with_no_room_for_diffs_counts_them_instead() {
+        let files = [
+            file("a.rs", GitChangeKind::Modified, Some("+a\n")),
+            file("b.rs", GitChangeKind::Modified, None),
+        ];
+        let list = "Files in this commit (2):\nmodified  a.rs\nmodified  b.rs\n";
+        let counted = "\n[diffs of 2 more files not included]\n";
+        // Just past the list and the count, but short of the diff heading.
+        let budget = list.len() + counted.len();
+        let prompt = build_commit_prompt_within(&files, &[], budget).unwrap();
+        assert_eq!(prompt, format!("{list}{counted}"));
+        // Without room for the count either, the list stands alone.
+        let prompt = build_commit_prompt_within(&files, &[], list.len() + 3).unwrap();
+        assert_eq!(prompt, list);
+    }
+
+    #[test]
     fn unread_diffs_are_named_in_the_list_and_counted() {
         let files = [
             file("read.rs", GitChangeKind::Modified, Some("+x\n")),
@@ -668,6 +844,25 @@ mod tests {
             clean_commit_reply("Commit message:\n```\nfeat: add x\n```").as_deref(),
             Some("feat: add x")
         );
+        // A label in front of the subject goes too, in any case.
+        assert_eq!(
+            clean_commit_reply("Commit message: feat: add x\n\nWhy.").as_deref(),
+            Some("feat: add x\n\nWhy.")
+        );
+        assert_eq!(
+            clean_commit_reply("commit: \"fix: y\"").as_deref(),
+            Some("fix: y")
+        );
+        assert_eq!(
+            clean_commit_reply("COMMIT MESSAGE:   docs: z").as_deref(),
+            Some("docs: z")
+        );
+        // A subject that merely starts with the word is left alone.
+        assert_eq!(
+            clean_commit_reply("Commits are now signed").as_deref(),
+            Some("Commits are now signed")
+        );
+        assert_eq!(clean_commit_reply("Commit message:"), None);
         assert_eq!(clean_commit_reply("  \n "), None);
         assert_eq!(clean_commit_reply("```\n```"), None);
     }
@@ -776,12 +971,138 @@ mod tests {
                 ..
             }
         ));
-        assert!(matches!(
-            commit_assist_failure(HELPER_UPSTREAM),
-            CommitMessageAssist::Notice {
-                settings_link: false,
-                ..
-            }
-        ));
+        for code in [HELPER_UPSTREAM, HELPER_UNAVAILABLE] {
+            assert!(
+                matches!(
+                    commit_assist_failure(code),
+                    CommitMessageAssist::Notice {
+                        settings_link: false,
+                        ..
+                    }
+                ),
+                "{code} is not fixed in Settings"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_fixable_block_links_to_settings() {
+        for (blocked, link) in [
+            (CommitAssistBlocked::Off, true),
+            (CommitAssistBlocked::NotConfigured, true),
+            (CommitAssistBlocked::Remote, false),
+        ] {
+            assert_eq!(
+                blocked.notice(),
+                CommitMessageAssist::Notice {
+                    text: blocked.text(),
+                    settings_link: link,
+                },
+                "{blocked:?}"
+            );
+        }
+    }
+
+    fn change(path: &str, staged: bool, unstaged: bool) -> GitChange {
+        GitChange {
+            path: path.to_string(),
+            original_path: None,
+            kind: GitChangeKind::Modified,
+            staged,
+            unstaged,
+            additions: 0,
+            deletions: 0,
+        }
+    }
+
+    #[test]
+    fn each_selected_change_reads_the_halves_it_has() {
+        let changes = [
+            change("both.rs", true, true),
+            change("staged.rs", true, false),
+            change("unstaged.rs", false, true),
+            // Untracked: neither flag, read from the working tree.
+            change("new.rs", false, false),
+        ];
+        let reads = commit_diff_reads(&changes);
+        let halves = reads
+            .iter()
+            .map(|read| (read.file, read.path.as_str(), read.staged))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            halves,
+            vec![
+                (0, "both.rs", true),
+                (0, "both.rs", false),
+                (1, "staged.rs", true),
+                (2, "unstaged.rs", false),
+                (3, "new.rs", false),
+            ]
+        );
+
+        let many = (0..COMMIT_DIFF_MAX_FILES + 5)
+            .map(|index| change(&format!("f{index}.rs"), false, true))
+            .collect::<Vec<_>>();
+        let reads = commit_diff_reads(&many);
+        assert_eq!(reads.len(), COMMIT_DIFF_MAX_FILES);
+        assert_eq!(reads.last().unwrap().file, COMMIT_DIFF_MAX_FILES - 1);
+    }
+
+    #[test]
+    fn read_diffs_are_joined_per_file() {
+        let changes = vec![
+            change("both.rs", true, true),
+            change("failed.rs", false, true),
+            change("blank.rs", true, false),
+            change("unread.rs", false, true),
+        ];
+        let reads = commit_diff_reads(&changes[..3]);
+        let texts = vec![
+            Some(("+staged\n".to_string(), false)),
+            Some(("+unstaged\n".to_string(), true)),
+            None,
+            Some(("  \n".to_string(), false)),
+        ];
+        let files = commit_prompt_files(changes, &reads, texts);
+        assert_eq!(files.len(), 4);
+        assert_eq!(files[0].diff.as_deref(), Some("+staged\n\n+unstaged\n"));
+        assert!(files[0].truncated);
+        assert_eq!(files[1].diff, None, "a failed read is only counted");
+        assert_eq!(
+            files[2].diff.as_deref(),
+            Some(""),
+            "a read with no text is still read"
+        );
+        assert!(!files[2].truncated);
+        assert_eq!(files[3].diff, None);
+        assert_eq!(files[3].path, "unread.rs");
+    }
+
+    #[test]
+    fn reads_run_in_parallel_within_the_limit_and_keep_their_order() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (counter, high) = (in_flight.clone(), peak.clone());
+        let results = runtime.block_on(read_bounded((0..12).collect(), 3, move |job: usize| {
+            let now = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            high.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(25));
+            counter.fetch_sub(1, Ordering::SeqCst);
+            job * 2
+        }));
+        assert_eq!(
+            results,
+            (0..12).map(|job| Some(job * 2)).collect::<Vec<_>>()
+        );
+        let peak = peak.load(Ordering::SeqCst);
+        assert!(peak <= 3, "at most three reads at once, saw {peak}");
+        assert!(peak >= 2, "reads overlap even on one async worker");
     }
 }

@@ -717,11 +717,16 @@ Helper AI and writes the answer into the box with `replace_all` (undoable).
 - Disabled with no selected change or while a Git mutation runs; a press while
   generating cancels.
 - Helper AI Off, incomplete, or a remote runtime: no call; a dismissible hint
-  under the box links to Settings → Utility / Helper AI.
+  under the box explains why. Off and incomplete link to Settings → Utility /
+  Helper AI; the remote hint has no link, since no setting fixes it.
 - If the box changed while the request ran, the message is offered under the
-  box (**Replace message** / dismiss) instead of overwriting it.
+  box (**Replace message** / dismiss) instead of overwriting it; a long
+  suggestion scrolls.
+- Committing (or amending) cancels a running request and clears any hint or
+  suggestion, both when the commit starts and when it lands, so a message for
+  changes already committed never fills the emptied box.
 - Prompt limits, reply cleanup and error mapping are specified in
   `docs/specs/runtime/helper-ai.md` (Consumers).
 - Tests: `code_workbench::commit_message` unit tests and the
-  `the_commit_message_button_*` / `a_generated_commit_message_*` tests in
-  `code_workbench.rs`.
+  `the_commit_message_button_*`, `a_generated_commit_message_*` and
+  `a_commit_*` tests in `code_workbench.rs`.

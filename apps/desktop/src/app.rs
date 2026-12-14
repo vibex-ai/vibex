@@ -130404,21 +130404,8 @@ fn helper_ai_saved_provider_missing(state: &HelperAiUiState, catalog: &HelperAiC
 
 /// The Test button's request, or `None` when the source is off or incomplete.
 fn helper_ai_test_request(state: &HelperAiUiState) -> Option<vibex_core::HelperCompletionRequest> {
-    let target = match state.source {
-        HelperAiSource::Off => return None,
-        HelperAiSource::Gateway => vibex_core::HelperTarget::Gateway {
-            model: state.gateway_model.clone()?,
-        },
-        HelperAiSource::Provider => vibex_core::HelperTarget::Provider {
-            profile_id: vibex_core::ModelProviderProfileId::parse(
-                state.provider_profile_id.clone()?,
-            )
-            .ok()?,
-            model: state.provider_model.clone()?,
-        },
-    };
     Some(vibex_core::HelperCompletionRequest {
-        target,
+        target: state.target()?,
         system: "You are a connectivity check. Reply with exactly: OK".to_string(),
         user: "Reply with OK".to_string(),
         temperature: Some(state.temperature()),

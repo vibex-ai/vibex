@@ -125,6 +125,24 @@ impl HelperAiUiState {
             }
         }
     }
+
+    /// Where a helper call goes, or `None` when the source is Off or misses
+    /// its model or a valid Provider id. Every helper reads its target here.
+    pub fn target(&self) -> Option<vibex_core::HelperTarget> {
+        Some(match self.source {
+            HelperAiSource::Off => return None,
+            HelperAiSource::Gateway => vibex_core::HelperTarget::Gateway {
+                model: self.gateway_model.clone()?,
+            },
+            HelperAiSource::Provider => vibex_core::HelperTarget::Provider {
+                profile_id: vibex_core::ModelProviderProfileId::parse(
+                    self.provider_profile_id.clone()?,
+                )
+                .ok()?,
+                model: self.provider_model.clone()?,
+            },
+        })
+    }
 }
 
 fn bounded_id(value: Option<String>) -> Option<String> {
@@ -194,5 +212,45 @@ mod tests {
             ..HelperAiUiState::default()
         };
         assert!(!provider.is_configured());
+    }
+
+    #[test]
+    fn the_target_follows_the_source() {
+        assert_eq!(HelperAiUiState::default().target(), None);
+        let gateway = HelperAiUiState {
+            source: HelperAiSource::Gateway,
+            gateway_model: Some("group/r1/m".to_string()),
+            ..HelperAiUiState::default()
+        };
+        assert_eq!(
+            gateway.target(),
+            Some(vibex_core::HelperTarget::Gateway {
+                model: "group/r1/m".to_string()
+            })
+        );
+        let profile_id = vibex_core::ModelProviderProfileId::new();
+        let provider = HelperAiUiState {
+            source: HelperAiSource::Provider,
+            provider_profile_id: Some(profile_id.as_str().to_string()),
+            provider_model: Some("m".to_string()),
+            ..HelperAiUiState::default()
+        };
+        assert_eq!(
+            provider.target(),
+            Some(vibex_core::HelperTarget::Provider {
+                profile_id,
+                model: "m".to_string()
+            })
+        );
+        let unparsable = HelperAiUiState {
+            provider_profile_id: Some("not a profile id".to_string()),
+            ..provider.clone()
+        };
+        assert_eq!(unparsable.target(), None);
+        let no_model = HelperAiUiState {
+            provider_model: None,
+            ..provider
+        };
+        assert_eq!(no_model.target(), None);
     }
 }

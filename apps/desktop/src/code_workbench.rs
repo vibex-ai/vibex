@@ -129,9 +129,10 @@ use crate::spinner::Spinner;
 use crate::terminal_surface::TerminalSurface;
 use crate::theme;
 use commit_message::{
-    COMMIT_DIFF_MAX_FILES, COMMIT_RECENT_SUBJECTS, CommitAssistRun, CommitMessageAssist,
-    CommitPromptFile, SuggestionPlacement, build_commit_prompt, clean_commit_reply,
-    commit_assist_failure, commit_assist_run, suggestion_placement,
+    COMMIT_DIFF_CONCURRENCY, COMMIT_RECENT_SUBJECTS, CommitAssistRun, CommitDiffRead,
+    CommitMessageAssist, SuggestionPlacement, build_commit_prompt, clean_commit_reply,
+    commit_assist_failure, commit_assist_run, commit_diff_reads, commit_prompt_files, read_bounded,
+    suggestion_placement,
 };
 
 const FILE_ROW_HEIGHT: f32 = 28.0;
@@ -4432,8 +4433,7 @@ impl CodeWorkbench {
         self.workspace_generation = self.workspace_generation.wrapping_add(1).max(1);
         // A commit message written for the previous workspace's changes is
         // not one for this workspace.
-        self.commit_assist_task = None;
-        self.commit_assist = CommitMessageAssist::Idle;
+        self.discard_commit_assist();
         self.workspace = None;
         self.pending_workspace = None;
         self.restored_workspace_id = None;
@@ -4584,8 +4584,7 @@ impl CodeWorkbench {
         self.workspace_generation = self.workspace_generation.saturating_add(1).max(1);
         // A commit message written for the previous workspace's changes is
         // not one for this workspace.
-        self.commit_assist_task = None;
-        self.commit_assist = CommitMessageAssist::Idle;
+        self.discard_commit_assist();
         self.mutation_task = None;
         self.file_mutation_pending = false;
         // The file browser reads the local disk, so a project that is not on
@@ -14061,10 +14060,7 @@ impl CodeWorkbench {
         let run = match commit_assist_run(preferences.as_ref(), self.is_local_authority) {
             Ok(run) => run,
             Err(blocked) => {
-                self.commit_assist = CommitMessageAssist::Notice {
-                    text: blocked.text(),
-                    settings_link: true,
-                };
+                self.commit_assist = blocked.notice();
                 cx.notify();
                 return;
             }
@@ -14146,6 +14142,34 @@ impl CodeWorkbench {
         self.commit_message
             .update(cx, |input, cx| input.replace_all(message, window, cx));
         cx.notify();
+    }
+
+    /// Drops everything the commit box holds from the Helper AI: a running
+    /// request is cancelled (dropping its task aborts the call, so no late
+    /// answer can land) and a notice or suggestion is cleared.
+    ///
+    /// Called whenever the changes a message was written for stop being the
+    /// ones the box will commit: a commit starting or finishing, a workspace
+    /// switch.
+    fn discard_commit_assist(&mut self) {
+        self.commit_assist_task = None;
+        self.commit_assist = CommitMessageAssist::Idle;
+    }
+
+    /// Empties the commit form after a commit or amend went through: the
+    /// amend toggle, the box and anything the Helper AI offered for it.
+    ///
+    /// The box is emptied only when `commit()` recorded the window to do it
+    /// in; the Helper AI state is cleared regardless.
+    fn reset_commit_form(&mut self, cx: &mut Context<Self>) {
+        self.amend_commit = false;
+        self.discard_commit_assist();
+        if let Some(window_handle) = self.commit_reset_window.take() {
+            let input = self.commit_message.clone();
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                input.update(cx, |input, cx| input.set_value("", window, cx));
+            });
+        }
     }
 
     /// Clears a notice or an offered suggestion. A running request stays.
@@ -14423,6 +14447,12 @@ impl CodeWorkbench {
             cx.notify();
             return;
         }
+        if reset_commit_form {
+            // The commit takes the box as it stands: a message still being
+            // generated, or one offered under the box, describes changes that
+            // are about to be committed and must not reach the emptied box.
+            self.discard_commit_assist();
+        }
         let notification_window = window.map(|window| window.window_handle());
         let workspace_generation = self.workspace_generation;
         let mutation_kind = scope.kind;
@@ -14518,13 +14548,7 @@ impl CodeWorkbench {
                         let status = outcome.status;
                         this.git.finish_mutation(&operation_id, status.clone());
                         if reset_commit_form {
-                            this.amend_commit = false;
-                            if let Some(window_handle) = this.commit_reset_window.take() {
-                                let input = this.commit_message.clone();
-                                let _ = cx.update_window(window_handle, |_, window, cx| {
-                                    input.update(cx, |input, cx| input.set_value("", window, cx));
-                                });
-                            }
+                            this.reset_commit_form(cx);
                         }
                         if let Some(status) = status {
                             this.file_tree.set_git_changes(&status.changes);
@@ -26878,13 +26902,18 @@ impl CodeRightRail {
                             .child(dismiss),
                     )
                     .child(
+                        // A long body scrolls, so the whole message can be
+                        // read before it replaces the box.
                         div()
                             .max_h(px(120.0))
-                            .overflow_hidden()
                             .text_xs()
                             .font_family(cx.theme().mono_font_family.clone())
                             .text_color(cx.theme().foreground)
-                            .child(message.clone()),
+                            .child(message.clone())
+                            .overflow_y_scrollbar()
+                            // Keep the bar off the message's line ends.
+                            .scroll_gutter()
+                            .id("commit-assist-suggestion"),
                     )
                     .child(
                         h_flex().child(
@@ -30557,9 +30586,6 @@ const COMMIT_FILE_ROW_HEIGHT: f32 = 36.0;
 /// additions and deletions are readable while scanning the gutter.
 const DIFF_CHANGE_RAIL_WIDTH: f32 = 3.0;
 
-/// The body lines worth drawing: the message without its subject line and
-/// without the blank separator git leaves between the two. A folded body that
-/// opened on a blank line would waste its first row on nothing.
 /// A status path spelled the way the panel's selection spells it.
 fn commit_change_path_key(path: &str) -> String {
     path.trim()
@@ -30572,15 +30598,22 @@ fn commit_change_path_key(path: &str) -> String {
 /// Reads what a commit-message request needs and runs it: the recent commit
 /// subjects, each selected file's diff, then the Helper AI call. Errors come
 /// back as their code.
+///
+/// Every Git read is a synchronous `git` process, so the reads run on Tokio's
+/// blocking pool — the history beside the diffs, the diffs
+/// [`COMMIT_DIFF_CONCURRENCY`] at a time — instead of one after another on an
+/// async worker.
 async fn generate_commit_message_text(
     backend: BackendFacade,
     workspace_id: WorkspaceId,
     changes: Vec<GitChange>,
     run: CommitAssistRun,
 ) -> Result<String, String> {
-    let git = backend.git();
-    let subjects = git
-        .git_history(GitHistoryRequest {
+    let runtime = tokio::runtime::Handle::current();
+    let history = {
+        let git = backend.git().clone();
+        let runtime = runtime.clone();
+        let request = GitHistoryRequest {
             workspace_id: workspace_id.clone(),
             limit: Some(COMMIT_RECENT_SUBJECTS),
             before_commit: None,
@@ -30589,8 +30622,36 @@ async fn generate_commit_message_text(
             query: None,
             authored_after_ms: None,
             authored_before_ms: None,
-        })
+        };
+        tokio::task::spawn_blocking(move || runtime.block_on(git.git_history(request)))
+    };
+    let reads = commit_diff_reads(&changes);
+    let texts = {
+        let git = backend.git().clone();
+        read_bounded(
+            reads.clone(),
+            COMMIT_DIFF_CONCURRENCY,
+            move |read: CommitDiffRead| {
+                let request = GitDiffRequest {
+                    workspace_id: workspace_id.clone(),
+                    path: read.path,
+                    staged: read.staged,
+                };
+                runtime
+                    .block_on(git.git_diff(request))
+                    .ok()
+                    .map(|diff| (diff.diff, diff.truncated))
+            },
+        )
         .await
+        .into_iter()
+        .map(Option::flatten)
+        .collect::<Vec<_>>()
+    };
+    let subjects = history
+        .await
+        .ok()
+        .and_then(Result::ok)
         .map(|history| {
             history
                 .commits
@@ -30599,42 +30660,7 @@ async fn generate_commit_message_text(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let mut files = Vec::with_capacity(changes.len());
-    for (index, change) in changes.into_iter().enumerate() {
-        let mut file = CommitPromptFile {
-            path: change.path.clone(),
-            original_path: change.original_path.clone(),
-            kind: change.kind,
-            diff: None,
-            truncated: false,
-        };
-        if index < COMMIT_DIFF_MAX_FILES {
-            // A selected path is committed as it stands in the working tree,
-            // so both its staged and its unstaged half are described.
-            let halves = [
-                change.staged.then_some(true),
-                (change.unstaged || !change.staged).then_some(false),
-            ];
-            let mut parts = Vec::new();
-            let mut read = false;
-            for staged in halves.into_iter().flatten() {
-                let request = GitDiffRequest {
-                    workspace_id: workspace_id.clone(),
-                    path: change.path.clone(),
-                    staged,
-                };
-                if let Ok(diff) = git.git_diff(request).await {
-                    read = true;
-                    file.truncated |= diff.truncated;
-                    if !diff.diff.trim().is_empty() {
-                        parts.push(diff.diff);
-                    }
-                }
-            }
-            file.diff = read.then(|| parts.join("\n"));
-        }
-        files.push(file);
-    }
+    let files = commit_prompt_files(changes, &reads, texts);
     let prompt = build_commit_prompt(&files, &subjects).map_err(str::to_string)?;
     let completion = backend
         .management()
@@ -30644,6 +30670,9 @@ async fn generate_commit_message_text(
     clean_commit_reply(&completion.text).ok_or_else(|| vibex_core::HELPER_EMPTY_REPLY.to_string())
 }
 
+/// The body lines worth drawing: the message without its subject line and
+/// without the blank separator git leaves between the two. A folded body that
+/// opened on a blank line would waste its first row on nothing.
 fn commit_body_content_lines(body: &str, subject: &str) -> Vec<String> {
     let subject = subject.trim();
     body.split('\n')
@@ -32890,7 +32919,7 @@ mod tests {
         // A generated message keeps the box's undo history.
         let place = source
             .split_once("    fn place_commit_suggestion(")
-            .and_then(|(_, tail)| tail.split_once("\n    pub(crate) fn dismiss_commit_assist("))
+            .and_then(|(_, tail)| tail.split_once("\n    pub(crate) fn accept_commit_suggestion("))
             .map(|(body, _)| body)
             .expect("the commit suggestion path should remain inspectable");
         assert!(place.contains("input.replace_all("));
@@ -32924,6 +32953,126 @@ mod tests {
         workbench.read_with(cx, |workbench, _| {
             assert_eq!(workbench.commit_assist, CommitMessageAssist::Idle);
         });
+    }
+
+    #[gpui::test]
+    fn the_commit_message_button_on_a_remote_runtime_offers_no_settings_link(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workbench, cx) = fixture_workbench(cx);
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.is_local_authority = false;
+            workbench.generate_commit_message(window, cx);
+        });
+        workbench.read_with(cx, |workbench, _| {
+            // No setting makes helpers run remotely, so the hint only explains.
+            assert!(workbench.commit_assist_task.is_none());
+            assert_eq!(
+                workbench.commit_assist,
+                commit_message::CommitAssistBlocked::Remote.notice()
+            );
+            assert!(matches!(
+                &workbench.commit_assist,
+                CommitMessageAssist::Notice {
+                    settings_link: false,
+                    ..
+                }
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn a_commit_drops_the_helper_ai_state_so_no_late_message_lands(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = fixture_workbench(cx);
+        let window = cx.update(|window, _| window.window_handle());
+        let input = workbench.read_with(cx, |workbench, _| workbench.commit_message.clone());
+        let box_text = |cx: &mut gpui::VisualTestContext| {
+            input.read_with(cx, |input, _| input.value().to_string())
+        };
+
+        // Generate was pressed on an empty box; the request is still out when
+        // the user types their own message and commits it.
+        let (answer, answered) = futures_channel::oneshot::channel::<String>();
+        workbench.update(cx, |workbench, cx| {
+            workbench.commit_assist = CommitMessageAssist::Running;
+            workbench.commit_assist_task = Some(cx.spawn(
+                async move |entity: WeakEntity<CodeWorkbench>, cx| {
+                    let Ok(message) = answered.await else {
+                        return;
+                    };
+                    let _ = entity.update(cx, |this, cx| {
+                        this.commit_assist_task = None;
+                        this.place_commit_suggestion("", message, window, cx);
+                    });
+                },
+            ));
+            workbench.amend_commit = true;
+        });
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.set_value("fix: typed by hand", window, cx)
+            })
+        });
+        workbench.update(cx, |workbench, cx| {
+            workbench.commit_reset_window = Some(window);
+            workbench.reset_commit_form(cx);
+        });
+        workbench.read_with(cx, |workbench, _| {
+            assert!(
+                workbench.commit_assist_task.is_none(),
+                "the request is cancelled"
+            );
+            assert_eq!(workbench.commit_assist, CommitMessageAssist::Idle);
+            assert!(!workbench.amend_commit);
+        });
+        assert_eq!(box_text(cx), "");
+
+        // The answer for the committed changes finds nobody listening, and the
+        // emptied box stays empty. A cancelled task's future, and with it the
+        // request's receiver, is dropped once the executor next runs.
+        cx.run_until_parked();
+        assert!(
+            answer.send("feat: stale".to_string()).is_err(),
+            "dropping the task drops the request's receiver"
+        );
+        cx.run_until_parked();
+        assert_eq!(box_text(cx), "");
+
+        // A suggestion still offered when the commit lands goes with it, even
+        // when there is no window left to empty the box in.
+        workbench.update(cx, |workbench, cx| {
+            workbench.commit_assist = CommitMessageAssist::Suggestion("feat: old".to_string());
+            workbench.reset_commit_form(cx);
+        });
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(workbench.commit_assist, CommitMessageAssist::Idle);
+        });
+    }
+
+    #[test]
+    fn a_commit_discards_the_helper_ai_state_when_it_starts_and_finishes() {
+        let source = include_str!("code_workbench.rs");
+        let mutation = source
+            .split_once("    fn run_git_mutation(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn "))
+            .map(|(body, _)| body)
+            .expect("run_git_mutation should remain inspectable");
+        let begun = mutation.find("self.git.begin_mutation(").unwrap();
+        let discard = mutation
+            .find("self.discard_commit_assist();")
+            .expect("starting a commit discards the Helper AI state");
+        let spawn = mutation.find("gpui_tokio::Tokio::spawn(").unwrap();
+        // Only once the commit really starts, before anything runs.
+        assert!(begun < discard && discard < spawn);
+        assert!(mutation[..discard].contains("if reset_commit_form {"));
+        assert!(mutation.contains("this.reset_commit_form(cx);"));
+
+        let reset = source
+            .split_once("    fn reset_commit_form(")
+            .and_then(|(_, tail)| tail.split_once("\n    pub(crate) fn dismiss_commit_assist("))
+            .map(|(body, _)| body)
+            .expect("reset_commit_form should remain inspectable");
+        assert!(reset.contains("self.discard_commit_assist();"));
     }
 
     #[gpui::test]
