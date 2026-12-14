@@ -87,6 +87,62 @@ pub enum RelayErrorCode {
 pub const OFFICIAL_RELAY_TRAFFIC_LIMIT_EXCEEDED_CODE: &str =
     "official_relay_traffic_limit_exceeded";
 
+/// What a Relay sends when it has temporarily banned the caller's address
+/// after repeated limit violations. The Relay carries no structured ban hint,
+/// so clients recognise the ban by this exact message.
+pub const RELAY_ADDRESS_BANNED_MESSAGE: &str =
+    "client address is temporarily banned due to repeated limit violations";
+/// What a Relay sends when a room has used up its daily traffic allowance.
+pub const RELAY_ROOM_DAILY_TRAFFIC_EXCEEDED_MESSAGE: &str =
+    "relay room daily traffic limit exceeded";
+/// What a Relay sends when an address has used up its daily traffic allowance.
+pub const RELAY_ADDRESS_DAILY_TRAFFIC_EXHAUSTED_MESSAGE: &str =
+    "relay daily traffic limit for this address is exhausted";
+
+/// Error code Vibex reports when the Relay has temporarily blocked this
+/// network (address ban). Retrying before the ban lifts cannot succeed.
+pub const RELAY_NETWORK_BLOCKED_CODE: &str = "relay_network_blocked";
+/// Error code Vibex reports when the Relay's daily traffic allowance for this
+/// room or address is used up. It resets at 00:00 UTC.
+pub const RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE: &str = "relay_daily_allowance_exhausted";
+
+/// Why a Relay refused a connection or a frame, as far as retrying goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayRefusal {
+    /// The caller's address is temporarily banned: wait for the ban window.
+    NetworkBlocked,
+    /// A daily traffic allowance is used up: wait for the 00:00 UTC reset.
+    /// Every early retry against a room's allowance also counts as a
+    /// violation towards an address ban.
+    DailyAllowanceExhausted,
+    /// Another rate, bandwidth, queue or connection limit: retry, but slowly.
+    Limited,
+    /// Not a limit.
+    Other,
+}
+
+impl RelayError {
+    /// Classifies this error for a client deciding when to retry.
+    pub fn refusal(&self) -> RelayRefusal {
+        match self.code {
+            RelayErrorCode::RateLimit if self.message == RELAY_ADDRESS_BANNED_MESSAGE => {
+                RelayRefusal::NetworkBlocked
+            }
+            RelayErrorCode::BandwidthLimit
+                if self.message == RELAY_ROOM_DAILY_TRAFFIC_EXCEEDED_MESSAGE
+                    || self.message == RELAY_ADDRESS_DAILY_TRAFFIC_EXHAUSTED_MESSAGE =>
+            {
+                RelayRefusal::DailyAllowanceExhausted
+            }
+            RelayErrorCode::RateLimit
+            | RelayErrorCode::BandwidthLimit
+            | RelayErrorCode::QueueLimit
+            | RelayErrorCode::ConnectionLimit => RelayRefusal::Limited,
+            _ => RelayRefusal::Other,
+        }
+    }
+}
+
 impl RelayErrorCode {
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -544,6 +600,48 @@ impl fmt::Debug for RelayRemoteHandshakeContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_refusals_are_classified_for_retry() {
+        let refusal = |code, message: &str| RelayError::new(code, message).refusal();
+        assert_eq!(
+            refusal(RelayErrorCode::RateLimit, RELAY_ADDRESS_BANNED_MESSAGE),
+            RelayRefusal::NetworkBlocked
+        );
+        assert_eq!(
+            refusal(
+                RelayErrorCode::BandwidthLimit,
+                RELAY_ROOM_DAILY_TRAFFIC_EXCEEDED_MESSAGE
+            ),
+            RelayRefusal::DailyAllowanceExhausted
+        );
+        assert_eq!(
+            refusal(
+                RelayErrorCode::BandwidthLimit,
+                RELAY_ADDRESS_DAILY_TRAFFIC_EXHAUSTED_MESSAGE
+            ),
+            RelayRefusal::DailyAllowanceExhausted
+        );
+        assert_eq!(
+            refusal(
+                RelayErrorCode::RateLimit,
+                "relay connection attempts from this address are rate limited"
+            ),
+            RelayRefusal::Limited
+        );
+        assert_eq!(
+            refusal(RelayErrorCode::QueueLimit, "queue full"),
+            RelayRefusal::Limited
+        );
+        assert_eq!(
+            refusal(RelayErrorCode::InvalidRoom, "relay room expired"),
+            RelayRefusal::Other
+        );
+        assert_eq!(
+            refusal(RelayErrorCode::TrafficLimitExceeded, "quota"),
+            RelayRefusal::Other
+        );
+    }
 
     #[test]
     fn relay_control_message_serializes_with_stable_tag() {

@@ -661,6 +661,35 @@ impl RemoteRpcRequestV2 {
             created_at_ms: unix_timestamp_ms(),
         }
     }
+
+    /// Whether this request may use the RPC slots a connection keeps in
+    /// reserve: interactive requests, and the catalogue reads a client needs
+    /// before it can show anything (info, sessions, workspaces, runtime
+    /// options). Both the gateway and the client gate use this, so a burst of
+    /// session reads cannot starve them on either side.
+    pub fn is_priority(&self) -> bool {
+        if self.timeout_class == RemoteTimeoutClass::Interactive {
+            return true;
+        }
+        if self.mutation.is_some() {
+            return false;
+        }
+        match self.operation.as_str() {
+            "handshake" | "health" | "info" | "catch_up" => true,
+            "agent_session" | "workspace_file" => self
+                .payload
+                .as_ref()
+                .and_then(|payload| payload.get("type"))
+                .and_then(JsonValue::as_str)
+                .is_some_and(|kind| {
+                    matches!(
+                        kind,
+                        "list_sessions" | "list_runtime_options" | "list_workspaces"
+                    )
+                }),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2376,6 +2405,34 @@ pub fn remote_permissions_for_device(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalogue_and_interactive_rpcs_are_priority() {
+        let read = |operation, kind: &str| {
+            RemoteRpcRequestV2::new(
+                operation,
+                Some(serde_json::json!({ "type": kind, "data": {} })),
+            )
+        };
+        assert!(read(RemoteOperationKind::AgentSession, "list_sessions").is_priority());
+        assert!(read(RemoteOperationKind::AgentSession, "list_runtime_options").is_priority());
+        assert!(read(RemoteOperationKind::WorkspaceFile, "list_workspaces").is_priority());
+        assert!(RemoteRpcRequestV2::new(RemoteOperationKind::Info, None).is_priority());
+        assert!(!read(RemoteOperationKind::AgentSession, "read_session").is_priority());
+
+        let mut interactive = read(RemoteOperationKind::Git, "status");
+        assert!(!interactive.is_priority());
+        interactive.timeout_class = RemoteTimeoutClass::Interactive;
+        assert!(interactive.is_priority());
+
+        let mut mutation = read(RemoteOperationKind::AgentSession, "list_sessions");
+        mutation.mutation = Some(RemoteMutationContract {
+            idempotency_key: "key".to_string(),
+            expected_revision: None,
+            expected_generation: None,
+        });
+        assert!(!mutation.is_priority());
+    }
 
     fn v2() -> crate::RemoteProtocolVersion {
         crate::RemoteProtocolVersion {

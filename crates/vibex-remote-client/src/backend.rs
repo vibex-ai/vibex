@@ -163,25 +163,37 @@ use crate::binary::{
     TerminalBinaryBuffer,
 };
 use crate::sync::SyncDecision;
+#[cfg(all(test, not(target_family = "wasm")))]
+use crate::transport::DEFAULT_CLIENT_MAX_IN_FLIGHT_RPCS;
 use crate::transport::{
     AutoRemoteTransport, DirectWebSocketTransport, RelayE2eeTransport, RemoteConnectionState,
     RemoteInboundEvent, RemoteLifecycleSignal, RemoteTransport, RemoteTransportEvent,
 };
-
-/// Client-side ceiling for simultaneously in-flight RPCs on one remote
-/// connection. Kept below the gateway's default 32-slot limit so authority
-/// switch bursts queue smoothly in memory instead of tripping
-/// `remote_rpc_concurrency_limit`.
 #[cfg(not(target_family = "wasm"))]
-const DEFAULT_CLIENT_MAX_IN_FLIGHT_RPCS: usize = 24;
+use crate::transport::{RemoteRpcGate, RemoteRpcPriority};
 
-/// Bounded retry backoff when the remote gateway still responds with
-/// `remote_rpc_concurrency_limit` (for instance when a server configures a
-/// lower per-connection ceiling). The gateway rejects concurrency-limit
-/// requests strictly before dispatching any handler, so retrying is safe for
-/// both reads and mutations.
+/// Retries after `remote_rpc_concurrency_limit` (for instance when a server
+/// configures a lower per-connection ceiling, or other clients share it). The
+/// gateway refuses such a request before dispatching any handler, so retrying
+/// is safe for both reads and mutations.
 #[cfg(not(target_family = "wasm"))]
-const REMOTE_RPC_CONCURRENCY_RETRY_BACKOFF_MS: [u64; 4] = [50, 120, 250, 500];
+const REMOTE_RPC_CONCURRENCY_RETRY_ATTEMPTS: u32 = 5;
+#[cfg(not(target_family = "wasm"))]
+const REMOTE_RPC_CONCURRENCY_RETRY_BASE_MS: u64 = 250;
+#[cfg(not(target_family = "wasm"))]
+const REMOTE_RPC_CONCURRENCY_RETRY_MAX_MS: u64 = 8_000;
+
+/// The wait before retry `attempt` (0-based): 250 ms doubling up to 8 s, then
+/// spread by ±50 % so clients refused together do not retry together.
+#[cfg(not(target_family = "wasm"))]
+fn concurrency_retry_delay(attempt: u32, jitter: u32) -> std::time::Duration {
+    let base = REMOTE_RPC_CONCURRENCY_RETRY_BASE_MS
+        .saturating_mul(1_u64 << attempt.min(16))
+        .min(REMOTE_RPC_CONCURRENCY_RETRY_MAX_MS);
+    // `jitter` maps uniformly onto [0.5, 1.5) of the base delay.
+    let spread = base * u64::from(jitter) / (u64::from(u32::MAX) + 1);
+    std::time::Duration::from_millis(base / 2 + spread)
+}
 
 /// Typed remote adapter over one transport.  It owns no domain authority; all
 /// mutations are delegated to the PC RemoteGateway through the shared v2 RPC
@@ -191,8 +203,10 @@ pub struct WebRemoteBackend {
     capabilities: Arc<Mutex<BackendCapabilitySnapshot>>,
     unknown_mutation_queries: Arc<Mutex<BTreeMap<String, UnknownMutationQuery>>>,
     disconnect_drain: Arc<Mutex<DisconnectDrainState>>,
+    /// The connection's RPC gate, shared with every backend on the same
+    /// transport (see `RemoteTransport::rpc_gate`).
     #[cfg(not(target_family = "wasm"))]
-    rpc_concurrency_slots: Arc<tokio::sync::Semaphore>,
+    rpc_gate: Arc<RemoteRpcGate>,
     auth: RemoteAuthProof,
 }
 
@@ -357,7 +371,7 @@ impl Clone for WebRemoteBackend {
             unknown_mutation_queries: self.unknown_mutation_queries.clone(),
             disconnect_drain: self.disconnect_drain.clone(),
             #[cfg(not(target_family = "wasm"))]
-            rpc_concurrency_slots: self.rpc_concurrency_slots.clone(),
+            rpc_gate: self.rpc_gate.clone(),
             auth: self.auth.clone(),
         }
     }
@@ -366,14 +380,12 @@ impl Clone for WebRemoteBackend {
 impl WebRemoteBackend {
     pub fn new(transport: Arc<dyn RemoteTransport>, auth: RemoteAuthProof) -> Self {
         Self {
+            #[cfg(not(target_family = "wasm"))]
+            rpc_gate: transport.rpc_gate().unwrap_or_default(),
             transport,
             capabilities: Arc::new(Mutex::new(remote_capabilities(None))),
             unknown_mutation_queries: Arc::new(Mutex::new(BTreeMap::new())),
             disconnect_drain: Arc::new(Mutex::new(DisconnectDrainState::default())),
-            #[cfg(not(target_family = "wasm"))]
-            rpc_concurrency_slots: Arc::new(tokio::sync::Semaphore::new(
-                DEFAULT_CLIENT_MAX_IN_FLIGHT_RPCS,
-            )),
             auth,
         }
     }
@@ -942,9 +954,14 @@ impl WebRemoteBackend {
         }
         #[cfg(not(target_family = "wasm"))]
         let response = {
-            let mut attempt = 0usize;
+            let priority = if request.is_priority() {
+                RemoteRpcPriority::Critical
+            } else {
+                RemoteRpcPriority::Normal
+            };
+            let mut attempt = 0_u32;
             loop {
-                let permit = self.rpc_concurrency_slots.acquire().await.map_err(|_| {
+                let permit = self.rpc_gate.acquire(priority).await.ok_or_else(|| {
                     BackendError::offline(
                         "remote_rpc_client_closed",
                         "remote RPC concurrency gate is closed",
@@ -956,11 +973,12 @@ impl WebRemoteBackend {
                     Ok(response) => break response,
                     Err(error)
                         if error.code == "remote_rpc_concurrency_limit"
-                            && attempt < REMOTE_RPC_CONCURRENCY_RETRY_BACKOFF_MS.len() =>
+                            && attempt < REMOTE_RPC_CONCURRENCY_RETRY_ATTEMPTS =>
                     {
-                        let delay_ms = REMOTE_RPC_CONCURRENCY_RETRY_BACKOFF_MS[attempt];
+                        use rand_core::RngCore as _;
+                        let delay = concurrency_retry_delay(attempt, rand_core::OsRng.next_u32());
                         attempt += 1;
-                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        tokio::time::sleep(delay).await;
                     }
                     Err(error) => return Err(error),
                 }
@@ -11886,7 +11904,7 @@ mod tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[tokio::test]
-    async fn rpc_burst_is_paced_below_gateway_concurrency_limit() {
+    async fn rpc_burst_from_backends_sharing_a_transport_stays_below_gateway_limit() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct ConcurrencyTrackingTransport {
@@ -11894,9 +11912,14 @@ mod tests {
             max_in_flight: Arc<AtomicUsize>,
             total_requests: Arc<AtomicUsize>,
             server_limit: usize,
+            gate: Arc<RemoteRpcGate>,
         }
 
         impl RemoteTransport for ConcurrencyTrackingTransport {
+            fn rpc_gate(&self) -> Option<Arc<RemoteRpcGate>> {
+                Some(self.gate.clone())
+            }
+
             fn state(&self) -> crate::transport::RemoteConnectionSnapshot {
                 crate::transport::RemoteConnectionSnapshot {
                     state: RemoteConnectionState::Online,
@@ -12002,18 +12025,23 @@ mod tests {
             max_in_flight: max_in_flight.clone(),
             total_requests: total_requests.clone(),
             server_limit: 32,
+            gate: Arc::new(RemoteRpcGate::default()),
         });
-        let backend = WebRemoteBackend::new(
-            transport,
-            RemoteAuthProof {
-                device_id: vibex_core::DeviceId::new(),
-                auth_token: "test-token".to_string(),
-            },
-        );
+        let auth = RemoteAuthProof {
+            device_id: vibex_core::DeviceId::new(),
+            auth_token: "test-token".to_string(),
+        };
+        // Two independent backends over one connection, as a desktop window
+        // and its sidebar would build them: one gate, not two.
+        let backends = [
+            WebRemoteBackend::new(transport.clone(), auth.clone()),
+            WebRemoteBackend::new(transport, auth),
+        ];
+        assert!(Arc::ptr_eq(&backends[0].rpc_gate, &backends[1].rpc_gate));
 
         let mut handles = Vec::new();
-        for _ in 0..48 {
-            let cloned = backend.clone();
+        for index in 0..48 {
+            let cloned = backends[index % 2].clone();
             handles.push(tokio::spawn(async move { cloned.list_profiles().await }));
         }
         for handle in handles {
@@ -12026,14 +12054,15 @@ mod tests {
         assert_eq!(total_requests.load(Ordering::SeqCst), 48);
         assert!(
             max_in_flight.load(Ordering::SeqCst) <= super::DEFAULT_CLIENT_MAX_IN_FLIGHT_RPCS,
-            "client semaphore should cap in-flight RPCs at {} (observed {})",
+            "the shared gate should cap in-flight RPCs at {} (observed {})",
             super::DEFAULT_CLIENT_MAX_IN_FLIGHT_RPCS,
             max_in_flight.load(Ordering::SeqCst)
         );
     }
 
     #[cfg(not(target_family = "wasm"))]
-    #[tokio::test]
+    // Paused clock: the jittered backoff runs to its cap without waiting.
+    #[tokio::test(start_paused = true)]
     async fn rpc_retries_transient_remote_rpc_concurrency_limit_and_succeeds() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -12176,7 +12205,22 @@ mod tests {
         assert_eq!(err.code, "remote_rpc_concurrency_limit");
         assert_eq!(
             exhausted_attempts.load(Ordering::SeqCst),
-            1 + super::REMOTE_RPC_CONCURRENCY_RETRY_BACKOFF_MS.len()
+            1 + super::REMOTE_RPC_CONCURRENCY_RETRY_ATTEMPTS as usize
         );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn concurrency_retry_delay_doubles_to_its_cap_with_bounded_jitter() {
+        use std::time::Duration;
+        assert_eq!(concurrency_retry_delay(0, 0), Duration::from_millis(125));
+        assert_eq!(
+            concurrency_retry_delay(0, u32::MAX / 2 + 1),
+            Duration::from_millis(250)
+        );
+        assert!(concurrency_retry_delay(0, u32::MAX) < Duration::from_millis(375));
+        assert_eq!(concurrency_retry_delay(2, 0), Duration::from_millis(500));
+        assert_eq!(concurrency_retry_delay(10, 0), Duration::from_millis(4_000));
+        assert!(concurrency_retry_delay(10, u32::MAX) < Duration::from_millis(12_000));
     }
 }
