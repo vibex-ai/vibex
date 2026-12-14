@@ -3938,7 +3938,7 @@ fn resolve_key_secret(
 /// A dynamic value names the conversation the gateway is serving; a request
 /// with no conversation identity simply omits it rather than sending the
 /// literal variable name.
-fn resolved_provider_headers(
+pub fn resolved_provider_headers(
     headers: &[vibex_core::ModelProviderHeaderReference],
     session: Option<&str>,
 ) -> Vec<(String, String)> {
@@ -3957,7 +3957,9 @@ fn resolved_provider_headers(
         .collect()
 }
 
-fn apply_provider_headers(
+/// Adds a Provider's resolved headers to a request, skipping any name or value
+/// the HTTP stack would refuse.
+pub fn apply_provider_headers(
     request: reqwest::RequestBuilder,
     headers: &[(String, String)],
 ) -> reqwest::RequestBuilder {
@@ -3974,7 +3976,12 @@ fn apply_provider_headers(
     request
 }
 
-fn apply_auth(
+/// Adds a Provider's Secret to a request the way its protocol expects.
+///
+/// `mode` is the Provider's `auth_header_mode` override; without one, the
+/// protocol decides. Public so the Helper AI's direct-Provider fallback
+/// authenticates exactly like the gateway does.
+pub fn apply_auth(
     request: reqwest::RequestBuilder,
     protocol: WireProtocol,
     secret: &str,
@@ -4009,7 +4016,7 @@ fn beta_header(protocol: &WireProtocol, body: &Value) -> Option<&'static str> {
 
 /// Joins an endpoint base with a protocol path without doubling a version
 /// prefix the user already typed into the address.
-fn endpoint_url(
+pub fn endpoint_url(
     base: &str,
     protocol: WireProtocol,
     model: &str,

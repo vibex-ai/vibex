@@ -43,6 +43,7 @@ pub use route::{
 pub use server::{GatewayRouterState, build_router};
 pub use service::{
     GatewayKeySummary, GatewayLimits, GatewayModelEntry, GatewayRuntime, GatewaySnapshot,
-    GatewayUpstream, ModelGatewayService, PreparedCall,
+    GatewayUpstream, ModelGatewayService, PreparedCall, apply_auth, apply_provider_headers,
+    endpoint_url, resolved_provider_headers,
 };
 pub use wire::{WireProtocol, build_upstream_request, parse_reply, parse_request, render_response};

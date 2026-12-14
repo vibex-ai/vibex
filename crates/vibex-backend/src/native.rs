@@ -3531,6 +3531,21 @@ impl ManagementBackend for NativeBackend {
         })
     }
 
+    fn helper_complete(
+        &self,
+        request: vibex_core::HelperCompletionRequest,
+    ) -> BackendFuture<'_, vibex_core::HelperCompletion> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let gateway = runtime.model_gateway();
+            let providers = runtime.providers().service();
+            vibex_desktop_runtime::helper_ai::complete(&gateway, &providers, request)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
     fn update_model_gateway_settings(
         &self,
         request: MutationRequest<GatewaySettingsUpdateRequest>,

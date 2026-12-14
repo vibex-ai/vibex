@@ -323,6 +323,24 @@ pub trait ManagementBackend: BackendBound {
     /// that group's members.
     fn model_gateway_snapshot(&self) -> BackendFuture<'_, GatewaySnapshot>;
 
+    /// Runs one Utility / Helper AI call: a one-shot, non-streaming completion
+    /// through the local Model Gateway or a saved Provider.
+    ///
+    /// Only a local runtime can answer it — the gateway listens on that
+    /// machine's loopback — so every other backend keeps this default and
+    /// answers with a capability error.
+    fn helper_complete(
+        &self,
+        _request: vibex_core::HelperCompletionRequest,
+    ) -> BackendFuture<'_, vibex_core::HelperCompletion> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                vibex_core::HELPER_UNAVAILABLE,
+                "helper unavailable on remote runtime: the Helper AI runs only on a local runtime",
+            ))
+        })
+    }
+
     /// Writes the gateway's Key-level policy.
     ///
     /// The member strategy and conversation pin belong to a route group, so

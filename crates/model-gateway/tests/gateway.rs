@@ -973,6 +973,90 @@ async fn a_non_streaming_client_gets_one_body() {
     cleanup(path);
 }
 
+/// The Utility / Helper AI's call shape: one non-streaming Chat request from
+/// loopback, no Origin, no gateway token, and `x-vibex-agent: vibex-helper`.
+/// It must be served like any Agent call and land in the ledger as `helper`,
+/// which is the identity usage statistics show for helper traffic.
+#[tokio::test]
+async fn a_helper_call_is_served_and_attributed_to_the_helper_identity() {
+    let path = database_path();
+    let (upstream_url, recorder, upstream_task) = mock_upstream(
+        200,
+        chat_stream(),
+        Some(json!({
+            "id": "c1",
+            "object": "chat.completion",
+            "model": "deepseek-chat",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "OK"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 9, "completion_tokens": 1}
+        })),
+    )
+    .await;
+    let config = ProviderConfigService::new(&path);
+    let upstream = seed_upstream(
+        &config,
+        &upstream_url,
+        WireProtocol::ChatCompletions,
+        &["deepseek-chat"],
+        "sk-test",
+    );
+    let group = point_gateway_at(&path, upstream, GatewayPolicy::default());
+    let (service, gateway_url, gateway_task) = gateway(&path).await;
+
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("{gateway_url}/v1/chat/completions"))
+        .header(header::HOST, "127.0.0.1")
+        .header("x-vibex-agent", "vibex-helper")
+        .json(&json!({
+            "model": group_model(&group, "deepseek-chat"),
+            "messages": [
+                {"role": "system", "content": "Reply with OK."},
+                {"role": "user", "content": "Reply with OK"}
+            ],
+            "max_tokens": 16,
+            "temperature": 0.2,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "OK");
+    {
+        let recorded = recorder.lock().await;
+        let sent = recorded.body.as_ref().expect("the upstream saw the call");
+        assert_eq!(sent["stream"], false);
+        // The gateway authenticates upstream with the Provider's Key; the
+        // helper itself never carries one.
+        assert_eq!(recorded.authorization.as_deref(), Some("Bearer sk-test"));
+    }
+
+    let mut logs = service.recent_requests(10).unwrap();
+    for _ in 0..40 {
+        if !logs.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        logs = service.recent_requests(10).unwrap();
+    }
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].agent_id.as_deref(), Some("helper"));
+    assert_eq!(logs[0].outcome, GatewayRequestOutcome::Ok);
+
+    gateway_task.abort();
+    upstream_task.abort();
+    service.shutdown().await;
+    cleanup(path);
+}
+
 #[tokio::test]
 async fn a_translated_non_streaming_client_gets_a_whole_body() {
     let path = database_path();

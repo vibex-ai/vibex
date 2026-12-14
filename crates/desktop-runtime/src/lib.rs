@@ -15,6 +15,7 @@ mod composer_drafts;
 mod computer;
 mod events;
 mod fixture;
+pub mod helper_ai;
 mod home_lock;
 mod home_owner;
 mod im_channel;
