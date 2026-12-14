@@ -18,6 +18,7 @@ pub enum RepoHubTab {
     Issues,
     CiRuns,
     Releases,
+    Projects,
 }
 
 /// Tab descriptor rendered by Desktop and Mobile Repo Hub headers.
@@ -58,6 +59,12 @@ pub fn visible_repo_hub_tabs(caps: &ForgeCapabilities) -> Vec<RepoHubTabDescript
         tabs.push(RepoHubTabDescriptor {
             tab: RepoHubTab::Releases,
             label: "Releases".to_string(),
+        });
+    }
+    if caps.project_boards {
+        tabs.push(RepoHubTabDescriptor {
+            tab: RepoHubTab::Projects,
+            label: "Projects".to_string(),
         });
     }
     tabs
@@ -504,6 +511,153 @@ pub fn build_quote_diff_snippet(
     )
 }
 
+/// Stacked PR relationship metadata computed from `base_ref == parent.head_ref` (§8.1 P3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrStackInfo {
+    pub pr_number: u64,
+    pub parent_pr: Option<u64>,
+    pub child_prs: Vec<u64>,
+    /// 1-based position inside the stack (`0` when standalone).
+    pub stack_position: usize,
+    /// Total PRs in this connected stack (`1` when standalone).
+    pub stack_size: usize,
+}
+
+impl PrStackInfo {
+    pub fn is_stacked(&self) -> bool {
+        self.parent_pr.is_some() || !self.child_prs.is_empty()
+    }
+}
+
+/// Detects stacked pull requests where `pr_b.base_ref == pr_a.head_ref` across open/draft PRs.
+pub fn compute_pr_stacks(prs: &[ChangeRequestSummary]) -> Vec<PrStackInfo> {
+    use std::collections::HashMap;
+    let mut head_to_num: HashMap<&str, u64> = HashMap::new();
+    for pr in prs {
+        if matches!(
+            pr.state,
+            ChangeRequestState::Open | ChangeRequestState::Draft
+        ) && !pr.head_ref.trim().is_empty()
+        {
+            head_to_num.entry(pr.head_ref.as_str()).or_insert(pr.number);
+        }
+    }
+
+    let mut parent_map: HashMap<u64, u64> = HashMap::new();
+    let mut children_map: HashMap<u64, Vec<u64>> = HashMap::new();
+    for pr in prs {
+        if !matches!(
+            pr.state,
+            ChangeRequestState::Open | ChangeRequestState::Draft
+        ) {
+            continue;
+        }
+        if let Some(&parent_num) = head_to_num.get(pr.base_ref.as_str())
+            && parent_num != pr.number
+        {
+            parent_map.insert(pr.number, parent_num);
+            children_map.entry(parent_num).or_default().push(pr.number);
+        }
+    }
+
+    let mut out = Vec::with_capacity(prs.len());
+    for pr in prs {
+        let parent_pr = parent_map.get(&pr.number).copied();
+        let child_prs = children_map.get(&pr.number).cloned().unwrap_or_default();
+        if parent_pr.is_none() && child_prs.is_empty() {
+            out.push(PrStackInfo {
+                pr_number: pr.number,
+                parent_pr: None,
+                child_prs: Vec::new(),
+                stack_position: 0,
+                stack_size: 1,
+            });
+            continue;
+        }
+        // Walk up to root (bounded to prevent cycle loops).
+        let mut root = pr.number;
+        let mut depth = 1usize;
+        let mut hops = 0usize;
+        while let Some(&p) = parent_map.get(&root) {
+            root = p;
+            depth += 1;
+            hops += 1;
+            if hops > prs.len() {
+                break;
+            }
+        }
+        // Count total reachable nodes in this stack from root.
+        let mut queue = vec![root];
+        let mut visited = std::collections::HashSet::new();
+        while let Some(node) = queue.pop() {
+            if visited.insert(node)
+                && let Some(kids) = children_map.get(&node)
+            {
+                queue.extend(kids.iter().copied());
+            }
+        }
+        out.push(PrStackInfo {
+            pr_number: pr.number,
+            parent_pr,
+            child_prs,
+            stack_position: depth,
+            stack_size: visited.len().max(1),
+        });
+    }
+    out
+}
+
+/// Corner status dot priority for Mobile's compact left-header Repo Hub entry (§6.2).
+/// Priority: `Danger` (failing CI) > `Warning` (review requested / changes requested) > `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RepoHubCornerStatus {
+    None,
+    Warning,
+    Danger,
+}
+
+/// Computes the highest-priority corner status dot for Repo Hub entry badges.
+/// Priority: `Danger` (failing CI) > `Warning` (review requested / changes requested) > `None`.
+pub fn compute_repo_hub_corner_status(
+    has_failing_ci: bool,
+    review_requested: bool,
+) -> RepoHubCornerStatus {
+    if has_failing_ci {
+        RepoHubCornerStatus::Danger
+    } else if review_requested {
+        RepoHubCornerStatus::Warning
+    } else {
+        RepoHubCornerStatus::None
+    }
+}
+
+/// Computes the corner status dot directly from open/draft PR summaries.
+pub fn compute_repo_hub_corner_status_from_prs(
+    prs: &[ChangeRequestSummary],
+) -> RepoHubCornerStatus {
+    let mut has_failing_ci = false;
+    let mut has_review_attention = false;
+    for pr in prs {
+        if !matches!(
+            pr.state,
+            ChangeRequestState::Open | ChangeRequestState::Draft
+        ) {
+            continue;
+        }
+        if pr.check_rollup == CheckRollupState::Failing {
+            has_failing_ci = true;
+            break;
+        }
+        let needs_review = pr.review_decision.as_deref().is_some_and(|d| {
+            d.eq_ignore_ascii_case("REVIEW_REQUIRED") || d.eq_ignore_ascii_case("CHANGES_REQUESTED")
+        });
+        if needs_review {
+            has_review_attention = true;
+        }
+    }
+    compute_repo_hub_corner_status(has_failing_ci, has_review_attention)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -514,10 +668,12 @@ mod tests {
         let gh = visible_repo_hub_tabs(&ForgeCapabilities::github());
         assert_eq!(gh[0].label, "Pull Requests");
         assert_eq!(gh[2].label, "Actions");
+        assert!(gh.iter().any(|t| t.tab == RepoHubTab::Projects));
 
         let gl = visible_repo_hub_tabs(&ForgeCapabilities::gitlab());
         assert_eq!(gl[0].label, "Merge Requests");
         assert_eq!(gl[2].label, "Pipelines");
+        assert!(!gl.iter().any(|t| t.tab == RepoHubTab::Projects));
     }
 
     #[test]
@@ -579,6 +735,71 @@ mod tests {
         assert_eq!(
             card.primary_action,
             BranchForgeCardAction::CreateChangeRequest
+        );
+    }
+
+    #[test]
+    fn pr_stacks_detect_base_head_chain() {
+        let repo = ForgeRepoRef {
+            kind: ForgeKind::GitHub,
+            host: "github.com".to_string(),
+            owner: "vibex-ai".to_string(),
+            name: "vibex".to_string(),
+            remote_name: "origin".to_string(),
+        };
+        let mk = |num: u64, head: &str, base: &str| ChangeRequestSummary {
+            repo: repo.clone(),
+            number: num,
+            title: format!("PR #{num}"),
+            state: ChangeRequestState::Open,
+            author_login: "dev".to_string(),
+            head_ref: head.to_string(),
+            head_sha: "abc1234".to_string(),
+            base_ref: base.to_string(),
+            is_cross_repository: false,
+            review_decision: None,
+            check_rollup: CheckRollupState::Passing,
+            mergeable: None,
+            comment_count: 0,
+            unresolved_thread_count: 0,
+            additions: 1,
+            deletions: 0,
+            changed_files: 1,
+            html_url: format!("https://github.com/vibex-ai/vibex/pull/{num}"),
+            updated_at_ms: 1,
+            linked_session_ids: Vec::new(),
+            linked_bot_item_ids: Vec::new(),
+            linked_issue_numbers: Vec::new(),
+        };
+        let stacks = compute_pr_stacks(&[
+            mk(10, "feat/part-1", "main"),
+            mk(11, "feat/part-2", "feat/part-1"),
+            mk(12, "fix/standalone", "main"),
+        ]);
+        assert_eq!(stacks[0].parent_pr, None);
+        assert_eq!(stacks[0].child_prs, vec![11]);
+        assert_eq!(stacks[0].stack_position, 1);
+        assert_eq!(stacks[0].stack_size, 2);
+        assert_eq!(stacks[1].parent_pr, Some(10));
+        assert_eq!(stacks[1].stack_position, 2);
+        assert_eq!(stacks[1].stack_size, 2);
+        assert!(!stacks[2].is_stacked());
+
+        let mut warn_pr = mk(13, "feat/warn", "main");
+        warn_pr.review_decision = Some("REVIEW_REQUIRED".to_string());
+        let mut fail_pr = mk(14, "feat/fail", "main");
+        fail_pr.check_rollup = CheckRollupState::Failing;
+        assert_eq!(
+            compute_repo_hub_corner_status_from_prs(&[mk(10, "a", "main")]),
+            RepoHubCornerStatus::None
+        );
+        assert_eq!(
+            compute_repo_hub_corner_status_from_prs(&[warn_pr.clone()]),
+            RepoHubCornerStatus::Warning
+        );
+        assert_eq!(
+            compute_repo_hub_corner_status_from_prs(&[warn_pr, fail_pr]),
+            RepoHubCornerStatus::Danger
         );
     }
 }

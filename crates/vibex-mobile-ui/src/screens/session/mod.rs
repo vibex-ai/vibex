@@ -1326,9 +1326,11 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
     // pane; disabling it in the pager blocks both left-swipe and programmatic
     // opens while a Bot chat is active.
     let bot_banner = host.bot.chat.banner;
+    let forge_open_for_pager = host.forge.open;
     effect(move || {
         let bot_active = !creating.get() && bot_banner.with(Option::is_some);
-        pager.set_workbench_enabled(!bot_active);
+        let repo_hub_active = forge_open_for_pager.get();
+        pager.set_workbench_enabled(!bot_active && !repo_hub_active);
     });
     let active = host.active;
     let session = active_session(&host);
@@ -11106,6 +11108,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                     .otherwise({
                         let root_menu = root_menu.clone();
                         let on_open_repo_hub = host.forge.on_open.clone();
+                        let corner_status_tone = host.forge.corner_status_tone;
                         move || {
                             let root_menu = root_menu.clone();
                             let on_open_repo_hub = on_open_repo_hub.clone();
@@ -11114,16 +11117,40 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                 .items_center()
                                 .gap(px(theme::SPACING_SM))
                                 .child(
-                                    surface::round_button(
-                                        icon!("git-branch"),
-                                        copy::text("Repo Hub", "仓库中心", "倉庫中心"),
-                                        move || {
-                                            dismiss_keyboard();
-                                            on_open_repo_hub();
-                                            pager.close();
-                                        },
-                                    )
-                                    .test_id("sessions-header-repo-hub"),
+                                    view()
+                                        .relative()
+                                        .child(
+                                            surface::round_button(
+                                                icon!("git-branch"),
+                                                copy::text("Repo Hub", "仓库中心", "倉庫中心"),
+                                                move || {
+                                                    dismiss_keyboard();
+                                                    on_open_repo_hub();
+                                                    pager.close();
+                                                },
+                                            )
+                                            .test_id("sessions-header-repo-hub"),
+                                        )
+                                        .child(when(
+                                            move || corner_status_tone.with(Option::is_some),
+                                            move || {
+                                                view()
+                                                    .absolute()
+                                                    .top(px(2.0))
+                                                    .right(px(2.0))
+                                                    .size(px(8.0))
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(theme::background)
+                                                    .bg(move || {
+                                                        corner_status_tone
+                                                            .get()
+                                                            .map(|t| t.color())
+                                                            .unwrap_or_else(theme::accent_red)
+                                                    })
+                                                    .test_id("sessions-header-repo-hub-dot")
+                                            },
+                                        )),
                                 )
                                 .child(surface::ghost_button(
                                     icon!("ellipsis"),

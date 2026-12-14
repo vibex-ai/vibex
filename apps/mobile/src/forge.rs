@@ -22,16 +22,20 @@ use vibex_mobile_ui::{
     screens::forge::{
         ForgeBranchCardView, ForgeCheckRowView, ForgeCiRowView, ForgeCommentRowView,
         ForgeDetailKind, ForgeDiffFileRowView, ForgeHost, ForgeIssueDetailView, ForgeIssueRowView,
-        ForgePrDetailView, ForgePrRowView, ForgeReleaseRowView, ForgeStateFilter, ForgeTabView,
-        ForgeTone,
+        ForgeMergeMethodView, ForgePrDetailView, ForgePrRowView, ForgeReleaseRowView,
+        ForgeReviewEventView, ForgeStateFilter, ForgeTabView, ForgeTone,
     },
 };
 use vibex_ui::{
-    BranchForgeCardAction, ForgeStatusTone, RepoHubTab, build_fix_ci_prompt,
-    build_work_on_issue_prompt, project_branch_forge_card, visible_repo_hub_tabs,
+    BranchForgeCardAction, ForgeStatusTone, RepoHubCornerStatus, RepoHubTab, build_fix_ci_prompt,
+    build_work_on_issue_prompt, compute_repo_hub_corner_status, project_branch_forge_card,
+    visible_repo_hub_tabs,
 };
 
 use crate::session::detach;
+
+const MOBILE_PAGE_LIMIT: u32 = 20;
+const MOBILE_LOG_TAIL_CAP_BYTES: usize = 32_768;
 
 /// Callback invoked when the user triggers an Agent prompt workflow from Repo Hub
 /// (e.g. `Fix CI` or `Work on Issue`).
@@ -49,6 +53,9 @@ struct ForgeCache {
     active_issue_detail: Option<ForgeIssueDetail>,
     primary_branch_action: Option<BranchForgeCardAction>,
     secondary_branch_action: Option<BranchForgeCardAction>,
+    pr_next_cursor: Option<String>,
+    issue_next_cursor: Option<String>,
+    ci_next_cursor: Option<String>,
 }
 
 /// Reactive state + `ForgeBackend` RPC controller owned by `SessionService`.
@@ -58,10 +65,12 @@ pub(crate) struct ForgeController {
     alive: Rc<Cell<bool>>,
     op_seq: Rc<Cell<u64>>,
     open: Signal<bool>,
+    corner_status_tone: Signal<Option<ForgeTone>>,
     repo_label: Signal<Option<SharedString>>,
     readiness_notice: Signal<Option<SharedString>>,
     stale: Signal<bool>,
     busy: Signal<bool>,
+    has_more: Signal<bool>,
     error: Signal<Option<SharedString>>,
     notice: Signal<Option<SharedString>>,
     available_tabs: Signal<Vec<ForgeTabView>>,
@@ -90,10 +99,12 @@ impl ForgeController {
             alive,
             op_seq: Rc::new(Cell::new(1)),
             open: signal(false),
+            corner_status_tone: signal(None),
             repo_label: signal(None),
             readiness_notice: signal(None),
             stale: signal(false),
             busy: signal(false),
+            has_more: signal(false),
             error: signal(None),
             notice: signal(None),
             available_tabs: signal(vec![
@@ -125,6 +136,22 @@ impl ForgeController {
         let n = self.op_seq.get();
         self.op_seq.set(n.saturating_add(1));
         format!("mobile-forge:{op}:{n}")
+    }
+
+    fn update_corner_status(&self, branch: Option<&BranchForgeStatus>, review_requested: bool) {
+        let has_failing_ci = branch
+            .and_then(|s| s.active_pr.as_ref())
+            .is_some_and(|pr| pr.check_rollup == CheckRollupState::Failing)
+            || self
+                .prs
+                .with_untracked(|rows| rows.iter().any(|r| r.check_tone == ForgeTone::Danger));
+        let status = compute_repo_hub_corner_status(has_failing_ci, review_requested);
+        let tone = match status {
+            RepoHubCornerStatus::None => None,
+            RepoHubCornerStatus::Warning => Some(ForgeTone::Warning),
+            RepoHubCornerStatus::Danger => Some(ForgeTone::Danger),
+        };
+        self.corner_status_tone.set(tone);
     }
 
     /// Updates the tracked workspace and refreshes the compact Changes branch PR/CI card.
@@ -188,6 +215,12 @@ impl ForgeController {
                 self.readiness_notice.set(None);
             }
         }
+        let review_requested = status
+            .active_pr
+            .as_ref()
+            .and_then(|pr| pr.review_decision.as_deref())
+            .is_some_and(|d| d.eq_ignore_ascii_case("REVIEW_REQUIRED"));
+        self.update_corner_status(Some(&status), review_requested);
         {
             let mut cache = self.cache.borrow_mut();
             cache.repo = status.repo.clone();
@@ -221,6 +254,26 @@ impl ForgeController {
     }
 
     pub(crate) fn refresh_active_tab(&self) {
+        self.load_active_tab_page(None, false);
+    }
+
+    pub(crate) fn load_more_active_tab(&self) {
+        let tab = self.active_tab.get_untracked();
+        let cursor = {
+            let cache = self.cache.borrow();
+            match tab {
+                ForgeTabView::PullRequests => cache.pr_next_cursor.clone(),
+                ForgeTabView::Issues => cache.issue_next_cursor.clone(),
+                ForgeTabView::CiRuns => cache.ci_next_cursor.clone(),
+                ForgeTabView::Releases => None,
+            }
+        };
+        if cursor.is_some() {
+            self.load_active_tab_page(cursor, true);
+        }
+    }
+
+    fn load_active_tab_page(&self, cursor: Option<String>, append: bool) {
         let Some(ws_id) = self.cache.borrow().workspace_id.clone() else {
             self.error.set(Some(
                 copy::text(
@@ -237,37 +290,42 @@ impl ForgeController {
         let repo = self.cache.borrow().repo.clone();
         self.busy.set(true);
         self.error.set(None);
-        self.failed_log_tail.set(None);
+        if !append {
+            self.failed_log_tail.set(None);
+            self.has_more.set(false);
+        }
 
         let ctrl = self.clone();
         let backend = self.backend.clone();
         detach(async move {
-            let probe = {
-                let backend = backend.clone();
-                let ws_id = ws_id.clone();
-                crate::runtime::handle()
-                    .spawn(async move { backend.probe_readiness(ws_id).await })
-                    .await
-            };
-            if !ctrl.alive.get() {
-                return;
-            }
-            if let Ok(Ok((readiness, caps, discovered_repo))) = probe {
-                let tabs = map_visible_tabs(&caps);
-                if !tabs.is_empty() {
-                    ctrl.available_tabs.set(tabs);
+            if !append {
+                let probe = {
+                    let backend = backend.clone();
+                    let ws_id = ws_id.clone();
+                    crate::runtime::handle()
+                        .spawn(async move { backend.probe_readiness(ws_id).await })
+                        .await
+                };
+                if !ctrl.alive.get() {
+                    return;
                 }
-                if !readiness.is_ready() {
-                    ctrl.readiness_notice
-                        .set(readiness.diagnostic.map(SharedString::from));
-                } else {
-                    ctrl.readiness_notice.set(None);
+                if let Ok(Ok((readiness, caps, discovered_repo))) = probe {
+                    let tabs = map_visible_tabs(&caps);
+                    if !tabs.is_empty() {
+                        ctrl.available_tabs.set(tabs);
+                    }
+                    if !readiness.is_ready() {
+                        ctrl.readiness_notice
+                            .set(readiness.diagnostic.map(SharedString::from));
+                    } else {
+                        ctrl.readiness_notice.set(None);
+                    }
+                    if let Some(r) = discovered_repo {
+                        ctrl.repo_label.set(Some(r.full_name().into()));
+                        ctrl.cache.borrow_mut().repo = Some(r);
+                    }
+                    ctrl.cache.borrow_mut().capabilities = Some(caps);
                 }
-                if let Some(r) = discovered_repo {
-                    ctrl.repo_label.set(Some(r.full_name().into()));
-                    ctrl.cache.borrow_mut().repo = Some(r);
-                }
-                ctrl.cache.borrow_mut().capabilities = Some(caps);
             }
 
             let effective_repo = ctrl.cache.borrow().repo.clone().or(repo);
@@ -280,8 +338,8 @@ impl ForgeController {
                         author: None,
                         review_requested: false,
                         search: None,
-                        limit: 30,
-                        cursor: None,
+                        limit: MOBILE_PAGE_LIMIT,
+                        cursor,
                     };
                     let res = crate::runtime::handle()
                         .spawn(async move { backend.list_change_requests(query).await })
@@ -293,27 +351,49 @@ impl ForgeController {
                     match res {
                         Ok(Ok(page)) => {
                             ctrl.stale.set(page.stale);
-                            ctrl.prs.set(
-                                page.items
-                                    .into_iter()
-                                    .map(|pr| ForgePrRowView {
-                                        number: pr.number,
-                                        title: pr.title,
-                                        author: pr.author_login,
-                                        head_branch: pr.head_ref,
-                                        base_branch: pr.base_ref,
-                                        state_label: pr_state_label(pr.state).to_string(),
-                                        state_tone: pr_state_tone(pr.state),
-                                        check_label: check_state_label(pr.check_rollup).to_string(),
-                                        check_tone: check_state_tone(pr.check_rollup),
-                                        review_label: pr.review_decision,
-                                        additions: pr.additions,
-                                        deletions: pr.deletions,
-                                        is_draft: pr.state == ChangeRequestState::Draft,
-                                        head_sha: pr.head_sha,
-                                    })
-                                    .collect(),
-                            );
+                            let next_cursor = page.next_cursor;
+                            ctrl.cache.borrow_mut().pr_next_cursor = next_cursor.clone();
+                            ctrl.has_more.set(next_cursor.is_some());
+                            let mapped: Vec<ForgePrRowView> = page
+                                .items
+                                .into_iter()
+                                .map(|pr| ForgePrRowView {
+                                    number: pr.number,
+                                    title: pr.title,
+                                    author: pr.author_login,
+                                    head_branch: pr.head_ref,
+                                    base_branch: pr.base_ref,
+                                    state_label: pr_state_label(pr.state).to_string(),
+                                    state_tone: pr_state_tone(pr.state),
+                                    check_label: check_state_label(pr.check_rollup).to_string(),
+                                    check_tone: check_state_tone(pr.check_rollup),
+                                    review_label: pr.review_decision,
+                                    additions: pr.additions,
+                                    deletions: pr.deletions,
+                                    is_draft: pr.state == ChangeRequestState::Draft,
+                                    head_sha: pr.head_sha,
+                                })
+                                .collect();
+                            if append {
+                                let mut existing = ctrl.prs.get_untracked();
+                                for row in mapped {
+                                    if !existing.iter().any(|r| r.number == row.number) {
+                                        existing.push(row);
+                                    }
+                                }
+                                ctrl.prs.set(existing);
+                            } else {
+                                ctrl.prs.set(mapped);
+                            }
+                            let review_req = ctrl.prs.with_untracked(|rows| {
+                                rows.iter().any(|r| {
+                                    r.review_label
+                                        .as_deref()
+                                        .is_some_and(|d| d.eq_ignore_ascii_case("REVIEW_REQUIRED"))
+                                })
+                            });
+                            let branch_status = ctrl.cache.borrow().branch_status.clone();
+                            ctrl.update_corner_status(branch_status.as_ref(), review_req);
                         }
                         Ok(Err(err)) => ctrl.error.set(Some(err.message.into())),
                         Err(err) => ctrl.error.set(Some(err.to_string().into())),
@@ -332,8 +412,8 @@ impl ForgeController {
                         assignee: None,
                         label: None,
                         search: None,
-                        limit: 30,
-                        cursor: None,
+                        limit: MOBILE_PAGE_LIMIT,
+                        cursor,
                     };
                     let res = crate::runtime::handle()
                         .spawn(async move { backend.list_issues(query).await })
@@ -345,32 +425,45 @@ impl ForgeController {
                     match res {
                         Ok(Ok(page)) => {
                             ctrl.stale.set(page.stale);
-                            ctrl.issues.set(
-                                page.items
-                                    .into_iter()
-                                    .map(|issue| {
-                                        let is_open = issue.state.eq_ignore_ascii_case("open");
-                                        ForgeIssueRowView {
-                                            number: issue.number,
-                                            title: issue.title,
-                                            author: issue.author_login,
-                                            state_label: if is_open {
-                                                copy::text("Open", "开放", "開放").to_string()
-                                            } else {
-                                                copy::text("Closed", "已关闭", "已關閉").to_string()
-                                            },
-                                            state_tone: if is_open {
-                                                ForgeTone::Success
-                                            } else {
-                                                ForgeTone::Neutral
-                                            },
-                                            labels: issue.labels,
-                                            comments_count: issue.comment_count,
-                                            linked_session_count: issue.linked_session_ids.len(),
-                                        }
-                                    })
-                                    .collect(),
-                            );
+                            let next_cursor = page.next_cursor;
+                            ctrl.cache.borrow_mut().issue_next_cursor = next_cursor.clone();
+                            ctrl.has_more.set(next_cursor.is_some());
+                            let mapped: Vec<ForgeIssueRowView> = page
+                                .items
+                                .into_iter()
+                                .map(|issue| {
+                                    let is_open = issue.state.eq_ignore_ascii_case("open");
+                                    ForgeIssueRowView {
+                                        number: issue.number,
+                                        title: issue.title,
+                                        author: issue.author_login,
+                                        state_label: if is_open {
+                                            copy::text("Open", "开放", "開放").to_string()
+                                        } else {
+                                            copy::text("Closed", "已关闭", "已關閉").to_string()
+                                        },
+                                        state_tone: if is_open {
+                                            ForgeTone::Success
+                                        } else {
+                                            ForgeTone::Neutral
+                                        },
+                                        labels: issue.labels,
+                                        comments_count: issue.comment_count,
+                                        linked_session_count: issue.linked_session_ids.len(),
+                                    }
+                                })
+                                .collect();
+                            if append {
+                                let mut existing = ctrl.issues.get_untracked();
+                                for row in mapped {
+                                    if !existing.iter().any(|r| r.number == row.number) {
+                                        existing.push(row);
+                                    }
+                                }
+                                ctrl.issues.set(existing);
+                            } else {
+                                ctrl.issues.set(mapped);
+                            }
                         }
                         Ok(Err(err)) => ctrl.error.set(Some(err.message.into())),
                         Err(err) => ctrl.error.set(Some(err.to_string().into())),
@@ -381,8 +474,8 @@ impl ForgeController {
                         workspace_id: Some(ws_id),
                         repo: effective_repo,
                         branch: None,
-                        limit: 25,
-                        cursor: None,
+                        limit: MOBILE_PAGE_LIMIT,
+                        cursor,
                     };
                     let res = crate::runtime::handle()
                         .spawn(async move { backend.list_ci_runs(query).await })
@@ -394,28 +487,44 @@ impl ForgeController {
                     match res {
                         Ok(Ok(page)) => {
                             ctrl.stale.set(page.stale);
-                            ctrl.ci_runs.set(
-                                page.items
-                                    .into_iter()
-                                    .map(|run| ForgeCiRowView {
-                                        run_id: run.run_id,
-                                        workflow_name: run.workflow_name,
-                                        head_branch: run.head_branch,
-                                        status_label: check_state_label(run.status).to_string(),
-                                        tone: check_state_tone(run.status),
-                                        is_failing: run.status == CheckRollupState::Failing,
-                                    })
-                                    .collect(),
-                            );
+                            let next_cursor = page.next_cursor;
+                            ctrl.cache.borrow_mut().ci_next_cursor = next_cursor.clone();
+                            ctrl.has_more.set(next_cursor.is_some());
+                            let mapped: Vec<ForgeCiRowView> = page
+                                .items
+                                .into_iter()
+                                .map(|run| ForgeCiRowView {
+                                    run_id: run.run_id,
+                                    workflow_name: run.workflow_name,
+                                    head_branch: run.head_branch,
+                                    status_label: check_state_label(run.status).to_string(),
+                                    tone: check_state_tone(run.status),
+                                    is_failing: run.status == CheckRollupState::Failing,
+                                })
+                                .collect();
+                            if append {
+                                let mut existing = ctrl.ci_runs.get_untracked();
+                                for row in mapped {
+                                    if !existing.iter().any(|r| r.run_id == row.run_id) {
+                                        existing.push(row);
+                                    }
+                                }
+                                ctrl.ci_runs.set(existing);
+                            } else {
+                                ctrl.ci_runs.set(mapped);
+                            }
                         }
                         Ok(Err(err)) => ctrl.error.set(Some(err.message.into())),
                         Err(err) => ctrl.error.set(Some(err.to_string().into())),
                     }
                 }
                 ForgeTabView::Releases => {
+                    ctrl.has_more.set(false);
                     let res = crate::runtime::handle()
                         .spawn(async move {
-                            backend.list_releases(Some(ws_id), effective_repo, 20).await
+                            backend
+                                .list_releases(Some(ws_id), effective_repo, MOBILE_PAGE_LIMIT)
+                                .await
                         })
                         .await;
                     if !ctrl.alive.get() {
@@ -582,10 +691,12 @@ impl ForgeController {
     ) -> ForgeHost {
         ForgeHost {
             open: self.open,
+            corner_status_tone: self.corner_status_tone,
             repo_label: self.repo_label,
             readiness_notice: self.readiness_notice,
             stale: self.stale,
             busy: self.busy,
+            has_more: self.has_more,
             error: self.error,
             notice: self.notice,
             available_tabs: self.available_tabs,
@@ -621,8 +732,16 @@ impl ForgeController {
                 Rc::new(move || match ctrl.detail.get_untracked() {
                     ForgeDetailKind::Pr(pr) => ctrl.open_pr_detail(pr.number),
                     ForgeDetailKind::Issue(issue) => ctrl.open_issue_detail(issue.number),
+                    ForgeDetailKind::ConfirmMerge { pr_number, .. }
+                    | ForgeDetailKind::SubmitReview { pr_number, .. } => {
+                        ctrl.open_pr_detail(pr_number);
+                    }
                     _ => ctrl.refresh_active_tab(),
                 })
+            },
+            on_load_more: {
+                let ctrl = self.clone();
+                Rc::new(move || ctrl.load_more_active_tab())
             },
             on_select_tab: {
                 let ctrl = self.clone();
@@ -649,8 +768,28 @@ impl ForgeController {
             on_back_detail: {
                 let ctrl = self.clone();
                 Rc::new(move || {
-                    ctrl.failed_log_tail.set(None);
-                    ctrl.detail.set(ForgeDetailKind::None);
+                    let current = ctrl.detail.get_untracked();
+                    match current {
+                        ForgeDetailKind::ConfirmMerge { .. }
+                        | ForgeDetailKind::SubmitReview { .. } => {
+                            let restored = {
+                                let cache = ctrl.cache.borrow();
+                                cache
+                                    .active_pr_detail
+                                    .as_ref()
+                                    .map(|d| build_pr_detail_view(d, &cache.active_pr_files))
+                            };
+                            if let Some(view) = restored {
+                                ctrl.detail.set(ForgeDetailKind::Pr(Box::new(view)));
+                            } else {
+                                ctrl.detail.set(ForgeDetailKind::None);
+                            }
+                        }
+                        _ => {
+                            ctrl.failed_log_tail.set(None);
+                            ctrl.detail.set(ForgeDetailKind::None);
+                        }
+                    }
                 })
             },
             on_open_create_pr: {
@@ -787,21 +926,37 @@ impl ForgeController {
                     });
                 })
             },
-            on_approve_pr: {
+            on_open_submit_review: {
                 let ctrl = self.clone();
-                Rc::new(move |pr_number| {
+                Rc::new(move |pr_number, title, can_approve| {
+                    ctrl.error.set(None);
+                    ctrl.detail.set(ForgeDetailKind::SubmitReview {
+                        pr_number,
+                        title,
+                        can_approve,
+                    });
+                })
+            },
+            on_submit_review: {
+                let ctrl = self.clone();
+                Rc::new(move |pr_number, event_view, body| {
                     let Some(repo) = ctrl.cache.borrow().repo.clone() else {
                         return;
+                    };
+                    let event = match event_view {
+                        ForgeReviewEventView::Comment => ReviewEvent::Comment,
+                        ForgeReviewEventView::Approve => ReviewEvent::Approve,
+                        ForgeReviewEventView::RequestChanges => ReviewEvent::RequestChanges,
                     };
                     let input = SubmitReviewInput {
                         repo,
                         pr_number,
-                        event: ReviewEvent::Approve,
-                        body: String::new(),
+                        event,
+                        body,
                         human_confirmed: true,
                         include_local_drafts: true,
                     };
-                    let key = ctrl.next_idempotency_key("approve");
+                    let key = ctrl.next_idempotency_key("review");
                     ctrl.busy.set(true);
                     let ctrl_clone = ctrl.clone();
                     let backend = ctrl.backend.clone();
@@ -815,9 +970,10 @@ impl ForgeController {
                         ctrl_clone.busy.set(false);
                         match res {
                             Ok(Ok(_)) => {
-                                ctrl_clone
-                                    .notice
-                                    .set(Some(copy::text("Approved", "已批准", "已批准").into()));
+                                ctrl_clone.notice.set(Some(
+                                    copy::text("Review submitted", "评审已提交", "評審已提交")
+                                        .into(),
+                                ));
                                 ctrl_clone.open_pr_detail(pr_number);
                             }
                             Ok(Err(err)) => ctrl_clone.error.set(Some(err.message.into())),
@@ -826,18 +982,34 @@ impl ForgeController {
                     });
                 })
             },
+            on_open_confirm_merge: {
+                let ctrl = self.clone();
+                Rc::new(move |pr_number, title, head_sha| {
+                    ctrl.error.set(None);
+                    ctrl.detail.set(ForgeDetailKind::ConfirmMerge {
+                        pr_number,
+                        title,
+                        head_sha,
+                    });
+                })
+            },
             on_merge_pr: {
                 let ctrl = self.clone();
-                Rc::new(move |pr_number, head_sha| {
+                Rc::new(move |pr_number, head_sha, method_view, delete_branch| {
                     let Some(repo) = ctrl.cache.borrow().repo.clone() else {
                         return;
+                    };
+                    let method = match method_view {
+                        ForgeMergeMethodView::Merge => MergeMethod::Merge,
+                        ForgeMergeMethodView::Squash => MergeMethod::Squash,
+                        ForgeMergeMethodView::Rebase => MergeMethod::Rebase,
                     };
                     let input = MergeChangeRequestInput {
                         repo,
                         pr_number,
                         expected_head_sha: head_sha,
-                        method: MergeMethod::Squash,
-                        delete_branch: true,
+                        method,
+                        delete_branch,
                         commit_title: None,
                         commit_message: None,
                     };
@@ -869,6 +1041,30 @@ impl ForgeController {
                             Err(err) => ctrl_clone.error.set(Some(err.to_string().into())),
                         }
                     });
+                })
+            },
+            on_quote_comment: {
+                let ctrl = self.clone();
+                let on_start_prompt = on_start_prompt.clone();
+                Rc::new(move |author, body| {
+                    let pr_num = ctrl
+                        .cache
+                        .borrow()
+                        .active_pr_detail
+                        .as_ref()
+                        .map(|d| d.summary.number)
+                        .unwrap_or(0);
+                    let title = if pr_num > 0 {
+                        format!("Address PR #{pr_num} review comment")
+                    } else {
+                        "Address review comment".to_string()
+                    };
+                    let prompt = format!(
+                        "Address this PR review comment from @{author}:\n\n> {}\n",
+                        body.replace('\n', "\n> ")
+                    );
+                    ctrl.open.set(false);
+                    on_start_prompt(title, prompt);
                 })
             },
             on_toggle_file_viewed: {
@@ -936,7 +1132,12 @@ impl ForgeController {
                         let res = crate::runtime::handle()
                             .spawn(async move {
                                 backend
-                                    .get_failed_log_tail(ws_id, repo, run_id, 12_288)
+                                    .get_failed_log_tail(
+                                        ws_id,
+                                        repo,
+                                        run_id,
+                                        MOBILE_LOG_TAIL_CAP_BYTES,
+                                    )
                                     .await
                             })
                             .await;
@@ -993,7 +1194,12 @@ impl ForgeController {
                             crate::runtime::handle()
                                 .spawn(async move {
                                     backend
-                                        .get_failed_log_tail(ws_id, repo, run_id, 12_288)
+                                        .get_failed_log_tail(
+                                            ws_id,
+                                            repo,
+                                            run_id,
+                                            MOBILE_LOG_TAIL_CAP_BYTES,
+                                        )
                                         .await
                                 })
                                 .await
@@ -1228,7 +1434,7 @@ fn build_pr_detail_view(
                 patch_preview: f
                     .patch
                     .as_deref()
-                    .map(|p| p.lines().take(12).collect::<Vec<_>>().join("\n")),
+                    .map(|p| p.lines().take(40).collect::<Vec<_>>().join("\n")),
             })
             .collect(),
     }
@@ -1247,11 +1453,12 @@ fn format_timestamp_ms(ms: i64) -> String {
 fn map_visible_tabs(caps: &ForgeCapabilities) -> Vec<ForgeTabView> {
     visible_repo_hub_tabs(caps)
         .into_iter()
-        .map(|d| match d.tab {
-            RepoHubTab::ChangeRequests => ForgeTabView::PullRequests,
-            RepoHubTab::Issues => ForgeTabView::Issues,
-            RepoHubTab::CiRuns => ForgeTabView::CiRuns,
-            RepoHubTab::Releases => ForgeTabView::Releases,
+        .filter_map(|d| match d.tab {
+            RepoHubTab::ChangeRequests => Some(ForgeTabView::PullRequests),
+            RepoHubTab::Issues => Some(ForgeTabView::Issues),
+            RepoHubTab::CiRuns => Some(ForgeTabView::CiRuns),
+            RepoHubTab::Releases => Some(ForgeTabView::Releases),
+            RepoHubTab::Projects => None,
         })
         .collect()
 }

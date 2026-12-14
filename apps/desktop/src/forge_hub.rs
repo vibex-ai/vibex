@@ -8,8 +8,9 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Context, ElementId, Entity, InteractiveElement as _, IntoElement, Render,
-    SharedString, Styled as _, Task, Window, div, prelude::*, px,
+    AnyElement, Context, ElementId, Entity, FocusHandle, Focusable, InteractiveElement as _,
+    IntoElement, KeyDownEvent, Render, SharedString, Styled as _, Task, Window, div, prelude::*,
+    px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
@@ -25,14 +26,15 @@ use vibex_core::{
     BranchForgeStatus, ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestState,
     ChangeRequestSummary, CheckRollupState, CiRunListQuery, CreateChangeRequestInput,
     CreateIssueInput, DispatchIssueToBotInput, ForgeCapabilities, ForgeDiffFile, ForgeEntityKind,
-    ForgeIssueDetail, ForgeIssueSummary, ForgeReadiness, ForgeReleaseSummary, ForgeRepoConventions,
-    ForgeRepoRef, ForgeReviewDraft, ForgeWorkflowRun, IssueListQuery, MergeChangeRequestInput,
-    MergeMethod, PostCommentInput, RedactedLogTail, RerunCiInput, ReviewEvent, SubmitReviewInput,
+    ForgeIssueDetail, ForgeIssueSummary, ForgeProjectBoard, ForgeReadiness, ForgeReleaseSummary,
+    ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeWorkflowRun, IssueListQuery,
+    MergeChangeRequestInput, MergeMethod, PostCommentInput, PreviewPrInput, PreviewPrOutcome,
+    RedactedLogTail, RerunCiInput, ReviewEvent, SubmitReviewInput, TeardownPrPreviewInput,
     WorkspaceId, unix_timestamp_ms,
 };
 use vibex_ui::{
     BranchForgeCardAction, BranchForgeCardModel, ForgeStatusTone, RepoHubTab, build_fix_ci_prompt,
-    build_quote_diff_snippet, build_work_on_issue_prompt, change_request_tone,
+    build_quote_diff_snippet, build_work_on_issue_prompt, change_request_tone, compute_pr_stacks,
     format_usage_attribution, project_branch_forge_card, repo_hub_title, visible_repo_hub_tabs,
 };
 
@@ -88,8 +90,10 @@ struct PendingForkPreviewConfirmation {
 }
 
 pub(crate) struct ForgeHubView {
+    focus_handle: FocusHandle,
     backend: Arc<BackendFacade>,
     workspace_id: Option<WorkspaceId>,
+    all_projects_scope: bool,
     readiness: Option<ForgeReadiness>,
     capabilities: ForgeCapabilities,
     repo: Option<ForgeRepoRef>,
@@ -108,6 +112,7 @@ pub(crate) struct ForgeHubView {
     selected_pr_diff: Vec<ForgeDiffFile>,
     selected_pr_drafts: Vec<ForgeReviewDraft>,
     pr_sub_tab: PrSubTab,
+    active_preview: Option<PreviewPrOutcome>,
 
     issues: Vec<ForgeIssueSummary>,
     selected_issue_number: Option<u64>,
@@ -118,6 +123,9 @@ pub(crate) struct ForgeHubView {
 
     releases: Vec<ForgeReleaseSummary>,
 
+    project_boards: Vec<ForgeProjectBoard>,
+    selected_board_id: Option<String>,
+
     create_mode: CreateComposerMode,
     pending_merge: Option<PendingMergeConfirmation>,
     pending_fork_preview: Option<PendingForkPreviewConfirmation>,
@@ -127,6 +135,8 @@ pub(crate) struct ForgeHubView {
     comment_input: Entity<InputState>,
     draft_comment_input: Entity<InputState>,
     draft_target_file: Option<String>,
+    draft_target_line: Option<u32>,
+    draft_target_side: Option<String>,
 
     _load_task: Option<Task<()>>,
     _detail_task: Option<Task<()>>,
@@ -135,8 +145,15 @@ pub(crate) struct ForgeHubView {
 
 impl gpui::EventEmitter<ForgeHubEvent> for ForgeHubView {}
 
+impl Focusable for ForgeHubView {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
 impl ForgeHubView {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
         let title_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale::text("Title", "标题", "標題"))
         });
@@ -163,8 +180,10 @@ impl ForgeHubView {
         });
 
         Self {
+            focus_handle,
             backend: Arc::new(DisconnectedBackend::facade()),
             workspace_id: None,
+            all_projects_scope: false,
             readiness: None,
             capabilities: ForgeCapabilities::github(),
             repo: None,
@@ -181,12 +200,15 @@ impl ForgeHubView {
             selected_pr_diff: Vec::new(),
             selected_pr_drafts: Vec::new(),
             pr_sub_tab: PrSubTab::Overview,
+            active_preview: None,
             issues: Vec::new(),
             selected_issue_number: None,
             selected_issue_detail: None,
             ci_runs: Vec::new(),
             selected_log_tail: None,
             releases: Vec::new(),
+            project_boards: Vec::new(),
+            selected_board_id: None,
             create_mode: CreateComposerMode::None,
             pending_merge: None,
             pending_fork_preview: None,
@@ -195,6 +217,8 @@ impl ForgeHubView {
             comment_input,
             draft_comment_input,
             draft_target_file: None,
+            draft_target_line: None,
+            draft_target_side: None,
             _load_task: None,
             _detail_task: None,
             _action_task: None,
@@ -216,6 +240,9 @@ impl ForgeHubView {
         self.issues.clear();
         self.ci_runs.clear();
         self.releases.clear();
+        self.project_boards.clear();
+        self.selected_board_id = None;
+        self.active_preview = None;
         self.selected_pr_detail = None;
         self.selected_pr_diff.clear();
         self.selected_pr_drafts.clear();
@@ -273,6 +300,49 @@ impl ForgeHubView {
         self.refresh_all(focus_pr_number, cx);
     }
 
+    pub(crate) fn cached_prs(&self) -> &[ChangeRequestSummary] {
+        &self.prs
+    }
+
+    pub(crate) fn cached_issues(&self) -> &[ForgeIssueSummary] {
+        &self.issues
+    }
+
+    pub(crate) fn cached_ci_runs(&self) -> &[ForgeWorkflowRun] {
+        &self.ci_runs
+    }
+
+    pub(crate) fn activate_issue(
+        &mut self,
+        workspace_id: Option<WorkspaceId>,
+        issue_number: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace_id = workspace_id;
+        self.error_message = None;
+        self.notice_message = None;
+        self.create_mode = CreateComposerMode::None;
+        self.active_tab = RepoHubTab::Issues;
+        self.selected_issue_number = Some(issue_number);
+        self.refresh_all(None, cx);
+        self.select_issue(issue_number, cx);
+    }
+
+    pub(crate) fn activate_ci_run(
+        &mut self,
+        workspace_id: Option<WorkspaceId>,
+        run_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace_id = workspace_id;
+        self.error_message = None;
+        self.notice_message = None;
+        self.create_mode = CreateComposerMode::None;
+        self.active_tab = RepoHubTab::CiRuns;
+        self.refresh_all(None, cx);
+        self.load_failed_ci_log(run_id, false, cx);
+    }
+
     pub(crate) fn refresh_all(&mut self, focus_pr_number: Option<u64>, cx: &mut Context<Self>) {
         let Some(ws_id) = self.workspace_id.clone() else {
             self.loading = false;
@@ -286,6 +356,7 @@ impl ForgeHubView {
         let backend = self.backend.clone();
         let active_tab = self.active_tab;
         let state_filter = self.state_filter.clone();
+        let all_projects_scope = self.all_projects_scope;
         self._load_task = Some(cx.spawn(async move |this, cx| {
             let probe = backend.forge().probe_readiness(ws_id.clone()).await;
             let conventions = backend
@@ -311,46 +382,115 @@ impl ForgeHubView {
             let mut issues = Vec::new();
             let mut ci_runs = Vec::new();
             let mut releases = Vec::new();
+            let mut project_boards = Vec::new();
             let mut fetch_error: Option<String> = None;
 
-            if is_ready && repo.is_some() {
+            if is_ready && (repo.is_some() || all_projects_scope) {
                 match active_tab {
                     RepoHubTab::ChangeRequests => {
-                        match backend
-                            .forge()
-                            .list_change_requests(ChangeRequestListQuery {
-                                workspace_id: Some(ws_id.clone()),
-                                repo: repo.clone(),
-                                state: Some(state_filter),
-                                author: None,
-                                review_requested: false,
-                                search: None,
-                                limit: 30,
-                                cursor: None,
-                            })
-                            .await
-                        {
-                            Ok(page) => prs = page.items,
-                            Err(err) => fetch_error = Some(err.message),
+                        if all_projects_scope {
+                            let workspaces = backend
+                                .workspace()
+                                .list_workspaces()
+                                .await
+                                .unwrap_or_default();
+                            let mut seen_repos = std::collections::HashSet::new();
+                            for ws in workspaces {
+                                if let Ok((r, _, Some(ws_repo))) = backend
+                                    .forge()
+                                    .probe_readiness(ws.workspace.id.clone())
+                                    .await
+                                    && r.is_ready()
+                                    && seen_repos.insert(ws_repo.repo_key())
+                                    && let Ok(page) = backend
+                                        .forge()
+                                        .list_change_requests(ChangeRequestListQuery {
+                                            workspace_id: Some(ws.workspace.id.clone()),
+                                            repo: Some(ws_repo),
+                                            state: Some(state_filter.clone()),
+                                            author: None,
+                                            review_requested: false,
+                                            search: None,
+                                            limit: 20,
+                                            cursor: None,
+                                        })
+                                        .await
+                                {
+                                    prs.extend(page.items);
+                                }
+                            }
+                            prs.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+                        } else if repo.is_some() {
+                            match backend
+                                .forge()
+                                .list_change_requests(ChangeRequestListQuery {
+                                    workspace_id: Some(ws_id.clone()),
+                                    repo: repo.clone(),
+                                    state: Some(state_filter),
+                                    author: None,
+                                    review_requested: false,
+                                    search: None,
+                                    limit: 30,
+                                    cursor: None,
+                                })
+                                .await
+                            {
+                                Ok(page) => prs = page.items,
+                                Err(err) => fetch_error = Some(err.message),
+                            }
                         }
                     }
                     RepoHubTab::Issues => {
-                        match backend
-                            .forge()
-                            .list_issues(IssueListQuery {
-                                workspace_id: Some(ws_id.clone()),
-                                repo: repo.clone(),
-                                state: Some(state_filter),
-                                assignee: None,
-                                label: None,
-                                search: None,
-                                limit: 30,
-                                cursor: None,
-                            })
-                            .await
-                        {
-                            Ok(page) => issues = page.items,
-                            Err(err) => fetch_error = Some(err.message),
+                        if all_projects_scope {
+                            let workspaces = backend
+                                .workspace()
+                                .list_workspaces()
+                                .await
+                                .unwrap_or_default();
+                            let mut seen_repos = std::collections::HashSet::new();
+                            for ws in workspaces {
+                                if let Ok((r, _, Some(ws_repo))) = backend
+                                    .forge()
+                                    .probe_readiness(ws.workspace.id.clone())
+                                    .await
+                                    && r.is_ready()
+                                    && seen_repos.insert(ws_repo.repo_key())
+                                    && let Ok(page) = backend
+                                        .forge()
+                                        .list_issues(IssueListQuery {
+                                            workspace_id: Some(ws.workspace.id.clone()),
+                                            repo: Some(ws_repo),
+                                            state: Some(state_filter.clone()),
+                                            assignee: None,
+                                            label: None,
+                                            search: None,
+                                            limit: 20,
+                                            cursor: None,
+                                        })
+                                        .await
+                                {
+                                    issues.extend(page.items);
+                                }
+                            }
+                            issues.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+                        } else if repo.is_some() {
+                            match backend
+                                .forge()
+                                .list_issues(IssueListQuery {
+                                    workspace_id: Some(ws_id.clone()),
+                                    repo: repo.clone(),
+                                    state: Some(state_filter),
+                                    assignee: None,
+                                    label: None,
+                                    search: None,
+                                    limit: 30,
+                                    cursor: None,
+                                })
+                                .await
+                            {
+                                Ok(page) => issues = page.items,
+                                Err(err) => fetch_error = Some(err.message),
+                            }
                         }
                     }
                     RepoHubTab::CiRuns => {
@@ -379,6 +519,16 @@ impl ForgeHubView {
                             Err(err) => fetch_error = Some(err.message),
                         }
                     }
+                    RepoHubTab::Projects => {
+                        match backend
+                            .forge()
+                            .list_project_boards(Some(ws_id.clone()), repo.clone(), 20)
+                            .await
+                        {
+                            Ok(boards) => project_boards = boards,
+                            Err(err) => fetch_error = Some(err.message),
+                        }
+                    }
                 }
             }
 
@@ -395,6 +545,7 @@ impl ForgeHubView {
                         view.prs = prs;
                         let target_num = focus_pr_number
                             .or(view.selected_pr_number)
+                            .filter(|n| view.prs.iter().any(|p| p.number == *n))
                             .or_else(|| view.prs.first().map(|p| p.number));
                         if let Some(num) = target_num {
                             view.select_pr(num, cx);
@@ -404,6 +555,7 @@ impl ForgeHubView {
                         view.issues = issues;
                         let target_num = view
                             .selected_issue_number
+                            .filter(|n| view.issues.iter().any(|i| i.number == *n))
                             .or_else(|| view.issues.first().map(|i| i.number));
                         if let Some(num) = target_num {
                             view.select_issue(num, cx);
@@ -415,10 +567,31 @@ impl ForgeHubView {
                     RepoHubTab::Releases => {
                         view.releases = releases;
                     }
+                    RepoHubTab::Projects => {
+                        view.project_boards = project_boards;
+                        if view
+                            .selected_board_id
+                            .as_ref()
+                            .is_none_or(|id| !view.project_boards.iter().any(|b| &b.id == id))
+                        {
+                            view.selected_board_id =
+                                view.project_boards.first().map(|b| b.id.clone());
+                        }
+                    }
                 }
                 cx.notify();
             });
         }));
+    }
+
+    fn toggle_all_projects_scope(&mut self, all_projects: bool, cx: &mut Context<Self>) {
+        if self.all_projects_scope == all_projects {
+            return;
+        }
+        self.all_projects_scope = all_projects;
+        self.selected_pr_number = None;
+        self.selected_issue_number = None;
+        self.refresh_all(None, cx);
     }
 
     fn select_tab(&mut self, tab: RepoHubTab, cx: &mut Context<Self>) {
@@ -446,7 +619,12 @@ impl ForgeHubView {
         self.pending_fork_preview = None;
         self.selected_log_tail = None;
         let ws_id = self.workspace_id.clone();
-        let repo = self.repo.clone();
+        let repo = self
+            .prs
+            .iter()
+            .find(|p| p.number == pr_number)
+            .map(|p| p.repo.clone())
+            .or_else(|| self.repo.clone());
         let backend = self.backend.clone();
         cx.notify();
 
@@ -499,7 +677,12 @@ impl ForgeHubView {
     fn select_issue(&mut self, issue_number: u64, cx: &mut Context<Self>) {
         self.selected_issue_number = Some(issue_number);
         let ws_id = self.workspace_id.clone();
-        let repo = self.repo.clone();
+        let repo = self
+            .issues
+            .iter()
+            .find(|i| i.number == issue_number)
+            .map(|i| i.repo.clone())
+            .or_else(|| self.repo.clone());
         let backend = self.backend.clone();
         cx.notify();
 
@@ -572,6 +755,8 @@ impl ForgeHubView {
         let repo_key = detail.summary.repo.repo_key();
         let pr_number = detail.summary.number;
         let head_sha = detail.summary.head_sha.clone();
+        let line_number = self.draft_target_line.take();
+        let side = self.draft_target_side.take();
         self.draft_comment_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.draft_target_file = None;
@@ -580,7 +765,15 @@ impl ForgeHubView {
         self._action_task = Some(cx.spawn(async move |this, cx| {
             if let Ok(draft) = backend
                 .forge()
-                .add_review_draft(repo_key, pr_number, head_sha, file_path, None, None, body)
+                .add_review_draft(
+                    repo_key,
+                    pr_number,
+                    head_sha,
+                    file_path,
+                    line_number,
+                    side,
+                    body,
+                )
                 .await
             {
                 let _ = this.update(cx, |view, cx| {
@@ -589,6 +782,225 @@ impl ForgeHubView {
                 });
             }
         }));
+    }
+
+    fn start_pr_preview(&mut self, confirmed_external_fork: bool, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.workspace_id.clone() else {
+            return;
+        };
+        let Some(detail) = self.selected_pr_detail.as_ref() else {
+            return;
+        };
+        let pr = &detail.summary;
+        if pr.is_cross_repository && !confirmed_external_fork {
+            self.pending_fork_preview = Some(PendingForkPreviewConfirmation {
+                pr_number: pr.number,
+                head_ref: pr.head_ref.clone(),
+                author_login: pr.author_login.clone(),
+            });
+            cx.notify();
+            return;
+        }
+        let input = PreviewPrInput {
+            workspace_id: ws_id,
+            repo: pr.repo.clone(),
+            pr_number: pr.number,
+            head_ref: pr.head_ref.clone(),
+            is_cross_repository: pr.is_cross_repository,
+            confirmed_external_fork,
+            preview_url: None,
+        };
+        self.pending_fork_preview = None;
+        self.busy_action = true;
+        self.error_message = None;
+        cx.notify();
+        let backend = self.backend.clone();
+        self._action_task = Some(cx.spawn(async move |this, cx| {
+            let res = backend.forge().preview_pr(input).await;
+            let _ = this.update(cx, |view, cx| {
+                view.busy_action = false;
+                match res {
+                    Ok(outcome) => {
+                        let msg = format!(
+                            "Preview worktree ready for PR #{} at {}",
+                            outcome.pr_number, outcome.worktree_path
+                        );
+                        view.active_preview = Some(outcome);
+                        view.notice_message = Some(msg.clone());
+                        cx.emit(ForgeHubEvent::StatusToast {
+                            message: msg,
+                            is_error: false,
+                        });
+                    }
+                    Err(err) => {
+                        view.error_message = Some(err.message);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn teardown_pr_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(preview) = self.active_preview.clone() else {
+            return;
+        };
+        let Some(ws_id) = self.workspace_id.clone() else {
+            return;
+        };
+        let input = TeardownPrPreviewInput {
+            workspace_id: ws_id,
+            worktree_path: preview.worktree_path.clone(),
+            force: true,
+        };
+        self.busy_action = true;
+        cx.notify();
+        let backend = self.backend.clone();
+        self._action_task = Some(cx.spawn(async move |this, cx| {
+            let res = backend.forge().teardown_pr_preview(input).await;
+            let _ = this.update(cx, |view, cx| {
+                view.busy_action = false;
+                match res {
+                    Ok(()) => {
+                        view.active_preview = None;
+                        view.notice_message = Some(
+                            locale::text(
+                                "PR preview worktree removed",
+                                "PR 预览工作树已清理",
+                                "PR 預覽工作樹已清理",
+                            )
+                            .to_string(),
+                        );
+                    }
+                    Err(err) => view.error_message = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+
+        if key == "escape" {
+            if self.pending_merge.is_some()
+                || self.pending_fork_preview.is_some()
+                || self.draft_target_file.is_some()
+                || self.create_mode != CreateComposerMode::None
+            {
+                self.pending_merge = None;
+                self.pending_fork_preview = None;
+                self.draft_target_file = None;
+                self.draft_target_line = None;
+                self.draft_target_side = None;
+                self.create_mode = CreateComposerMode::None;
+                cx.notify();
+            }
+            return;
+        }
+
+        if key == "enter" && (mods.platform || mods.control) {
+            if let Some(file) = self.draft_target_file.clone() {
+                self.add_local_review_draft(file, window, cx);
+            } else if self.active_tab == RepoHubTab::ChangeRequests {
+                self.submit_pr_review(ReviewEvent::Comment, window, cx);
+            } else if self.active_tab == RepoHubTab::Issues {
+                self.submit_issue_comment(window, cx);
+            }
+            return;
+        }
+
+        if mods.platform || mods.control || mods.alt {
+            return;
+        }
+        if self
+            .title_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+            || self.body_input.read(cx).focus_handle(cx).is_focused(window)
+            || self
+                .comment_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .draft_comment_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            return;
+        }
+
+        match key {
+            "j" | "down" => match self.active_tab {
+                RepoHubTab::ChangeRequests if !self.prs.is_empty() => {
+                    let next_idx = self
+                        .selected_pr_number
+                        .and_then(|n| self.prs.iter().position(|p| p.number == n))
+                        .map(|i| (i + 1).min(self.prs.len() - 1))
+                        .unwrap_or(0);
+                    let num = self.prs[next_idx].number;
+                    self.select_pr(num, cx);
+                }
+                RepoHubTab::Issues if !self.issues.is_empty() => {
+                    let next_idx = self
+                        .selected_issue_number
+                        .and_then(|n| self.issues.iter().position(|i| i.number == n))
+                        .map(|i| (i + 1).min(self.issues.len() - 1))
+                        .unwrap_or(0);
+                    let num = self.issues[next_idx].number;
+                    self.select_issue(num, cx);
+                }
+                _ => {}
+            },
+            "k" | "up" => match self.active_tab {
+                RepoHubTab::ChangeRequests if !self.prs.is_empty() => {
+                    let prev_idx = self
+                        .selected_pr_number
+                        .and_then(|n| self.prs.iter().position(|p| p.number == n))
+                        .map(|i| i.saturating_sub(1))
+                        .unwrap_or(0);
+                    let num = self.prs[prev_idx].number;
+                    self.select_pr(num, cx);
+                }
+                RepoHubTab::Issues if !self.issues.is_empty() => {
+                    let prev_idx = self
+                        .selected_issue_number
+                        .and_then(|n| self.issues.iter().position(|i| i.number == n))
+                        .map(|i| i.saturating_sub(1))
+                        .unwrap_or(0);
+                    let num = self.issues[prev_idx].number;
+                    self.select_issue(num, cx);
+                }
+                _ => {}
+            },
+            "r" => {
+                self.refresh(cx);
+            }
+            "v" if self.active_tab == RepoHubTab::ChangeRequests
+                && self.pr_sub_tab == PrSubTab::Files =>
+            {
+                if let Some(file) = self
+                    .selected_pr_diff
+                    .iter()
+                    .find(|f| !f.viewed)
+                    .or_else(|| self.selected_pr_diff.first())
+                {
+                    let path = file.path.clone();
+                    let viewed = file.viewed;
+                    self.toggle_file_viewed(path, viewed, cx);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn delete_local_review_draft(&mut self, draft_id: String, cx: &mut Context<Self>) {
@@ -1057,14 +1469,29 @@ impl ForgeHubView {
                             .child(title),
                     )
                     .child(
-                        div()
-                            .px_2()
-                            .py(px(2.0))
-                            .rounded(px(6.0))
-                            .bg(cx.theme().secondary)
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(repo_label),
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("forge-scope-this-repo")
+                                    .xsmall()
+                                    .ghost()
+                                    .selected(!self.all_projects_scope)
+                                    .label(repo_label)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_all_projects_scope(false, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("forge-scope-all-projects")
+                                    .xsmall()
+                                    .ghost()
+                                    .selected(self.all_projects_scope)
+                                    .label(locale::text("All Projects", "全部项目", "全部專案"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_all_projects_scope(true, cx);
+                                    })),
+                            ),
                     )
                     .when_some(account_badge, |this, badge| {
                         this.child(
@@ -1336,17 +1763,35 @@ impl ForgeHubView {
                             )),
                     );
                 }
-                for pr in &self.prs {
+                let stacks = compute_pr_stacks(&self.prs);
+                for (idx, pr) in self.prs.iter().enumerate() {
                     let num = pr.number;
                     let selected = self.selected_pr_number == Some(num);
                     let tone_color = tone_hsla(change_request_tone(pr), cx);
-                    let meta = format!(
-                        "#{} · {} · +{} -{}",
-                        pr.number, pr.author_login, pr.additions, pr.deletions
-                    );
+                    let stack_badge = stacks
+                        .get(idx)
+                        .filter(|s| s.is_stacked())
+                        .map(|s| format!("Stack {}/{}", s.stack_position, s.stack_size));
+                    let meta = if self.all_projects_scope {
+                        format!(
+                            "{} #{} · {} · +{} -{}",
+                            pr.repo.full_name(),
+                            pr.number,
+                            pr.author_login,
+                            pr.additions,
+                            pr.deletions
+                        )
+                    } else {
+                        format!(
+                            "#{} · {} · +{} -{}",
+                            pr.number, pr.author_login, pr.additions, pr.deletions
+                        )
+                    };
                     list = list.child(
                         div()
-                            .id(ElementId::Name(format!("forge-pr-row-{num}").into()))
+                            .id(ElementId::Name(
+                                format!("forge-pr-row-{}-{num}", pr.repo.name).into(),
+                            ))
                             .px_3()
                             .py_2()
                             .rounded(px(8.0))
@@ -1384,10 +1829,27 @@ impl ForgeHubView {
                                             ),
                                     )
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(meta),
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(meta),
+                                            )
+                                            .when_some(stack_badge, |this, badge| {
+                                                this.child(
+                                                    div()
+                                                        .px_1()
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(cx.theme().primary.opacity(0.15))
+                                                        .text_xs()
+                                                        .text_color(cx.theme().primary)
+                                                        .child(badge),
+                                                )
+                                            }),
                                     ),
                             ),
                     );
@@ -1406,13 +1868,25 @@ impl ForgeHubView {
                 for issue in &self.issues {
                     let num = issue.number;
                     let selected = self.selected_issue_number == Some(num);
-                    let meta = format!(
-                        "#{} · {} · {}",
-                        issue.number, issue.author_login, issue.state
-                    );
+                    let meta = if self.all_projects_scope {
+                        format!(
+                            "{} #{} · {} · {}",
+                            issue.repo.full_name(),
+                            issue.number,
+                            issue.author_login,
+                            issue.state
+                        )
+                    } else {
+                        format!(
+                            "#{} · {} · {}",
+                            issue.number, issue.author_login, issue.state
+                        )
+                    };
                     list = list.child(
                         div()
-                            .id(ElementId::Name(format!("forge-issue-row-{num}").into()))
+                            .id(ElementId::Name(
+                                format!("forge-issue-row-{}-{num}", issue.repo.name).into(),
+                            ))
                             .px_3()
                             .py_2()
                             .rounded(px(8.0))
@@ -1578,6 +2052,66 @@ impl ForgeHubView {
                         );
                 }
             }
+            RepoHubTab::Projects => {
+                if self.project_boards.is_empty() && !self.loading {
+                    list = list.child(
+                        div()
+                            .p_4()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(locale::text(
+                                "No linked Projects V2 boards",
+                                "暂无关联的 Projects V2 看板",
+                                "暫無關聯的 Projects V2 看板",
+                            )),
+                    );
+                }
+                for board in &self.project_boards {
+                    let board_id = board.id.clone();
+                    let selected = self.selected_board_id.as_deref() == Some(board.id.as_str());
+                    let item_count: usize = board.columns.iter().map(|c| c.items.len()).sum();
+                    list = list.child(
+                        div()
+                            .id(ElementId::Name(format!("forge-board-{board_id}").into()))
+                            .px_3()
+                            .py_2()
+                            .rounded(px(8.0))
+                            .cursor_pointer()
+                            .bg(if selected {
+                                cx.theme().secondary
+                            } else {
+                                cx.theme().transparent
+                            })
+                            .hover(|s| s.bg(cx.theme().secondary.opacity(0.65)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected_board_id = Some(board_id.clone());
+                                cx.notify();
+                            }))
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_medium()
+                                            .truncate()
+                                            .child(board.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!(
+                                                "#{} · {} columns · {} items",
+                                                board.number,
+                                                board.columns.len(),
+                                                item_count
+                                            )),
+                                    ),
+                            ),
+                    );
+                }
+            }
         }
 
         v_flex()
@@ -1667,6 +2201,20 @@ impl ForgeHubView {
                                         let sha = head_sha.clone();
                                         let title = pr.title.clone();
                                         this.child(
+                                            Button::new("forge-pr-preview-trigger")
+                                                .small()
+                                                .outline()
+                                                .disabled(self.busy_action)
+                                                .label(locale::text(
+                                                    "Preview PR",
+                                                    "预览 PR",
+                                                    "預覽 PR",
+                                                ))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.start_pr_preview(false, cx);
+                                                })),
+                                        )
+                                        .child(
                                             Button::new("forge-pr-merge-trigger")
                                                 .small()
                                                 .primary()
@@ -1702,7 +2250,10 @@ impl ForgeHubView {
                                     ),
                             ),
                     )
-                    .child(
+                    .child({
+                        let stack_info = compute_pr_stacks(&self.prs)
+                            .into_iter()
+                            .find(|s| s.pr_number == pr.number && s.is_stacked());
                         h_flex()
                             .gap_2()
                             .items_center()
@@ -1732,9 +2283,101 @@ impl ForgeHubView {
                                         .text_color(cx.theme().foreground)
                                         .child(badge),
                                 )
-                            }),
+                            })
+                            .when_some(stack_info, |this, stack| {
+                                let mut row = this.child(
+                                    div()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded(px(6.0))
+                                        .bg(cx.theme().primary.opacity(0.15))
+                                        .text_xs()
+                                        .text_color(cx.theme().primary)
+                                        .child(format!(
+                                            "Stack {}/{}",
+                                            stack.stack_position, stack.stack_size
+                                        )),
+                                );
+                                if let Some(parent) = stack.parent_pr {
+                                    row =
+                                        row.child(
+                                            Button::new(ElementId::Name(
+                                                format!("forge-stack-parent-{parent}").into(),
+                                            ))
+                                            .xsmall()
+                                            .ghost()
+                                            .label(format!("Base #{parent}"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.select_pr(parent, cx);
+                                            })),
+                                        );
+                                }
+                                for child in stack.child_prs {
+                                    row =
+                                        row.child(
+                                            Button::new(ElementId::Name(
+                                                format!("forge-stack-child-{child}").into(),
+                                            ))
+                                            .xsmall()
+                                            .ghost()
+                                            .label(format!("Child #{child}"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.select_pr(child, cx);
+                                            })),
+                                        );
+                                }
+                                row
+                            })
+                    }),
+            );
+
+        // Active ephemeral PR preview worktree banner
+        if let Some(preview) = self
+            .active_preview
+            .as_ref()
+            .filter(|p| p.pr_number == pr_num)
+        {
+            content = content.child(
+                h_flex()
+                    .p_3()
+                    .gap_3()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(cx.theme().success.opacity(0.6))
+                    .bg(cx.theme().success.opacity(0.08))
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        v_flex()
+                            .gap(px(2.0))
+                            .child(div().text_xs().font_semibold().child(format!(
+                                "Preview worktree active · {}",
+                                preview.branch_name
+                            )))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(preview.worktree_path.clone()),
+                            ),
+                    )
+                    .child(
+                        Button::new("forge-pr-preview-teardown")
+                            .xsmall()
+                            .outline()
+                            .disabled(self.busy_action)
+                            .label(locale::text(
+                                "Teardown Preview",
+                                "清理预览工作树",
+                                "清理預覽工作樹",
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.teardown_pr_preview(cx);
+                            })),
                     ),
             );
+        }
 
         // Pinned-SHA Merge Confirmation Card
         if let Some(confirm) = self.pending_merge.as_ref() {
@@ -1825,14 +2468,32 @@ impl ForgeHubView {
                             )),
                     )
                     .child(
-                        Button::new("forge-fork-dismiss")
-                            .xsmall()
-                            .outline()
-                            .label(locale::text("Dismiss", "关闭", "關閉"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.pending_fork_preview = None;
-                                cx.notify();
-                            })),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("forge-fork-confirm-preview")
+                                    .xsmall()
+                                    .primary()
+                                    .disabled(self.busy_action)
+                                    .label(locale::text(
+                                        "Confirm Preview",
+                                        "确认并创建预览",
+                                        "確認並建立預覽",
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_pr_preview(true, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("forge-fork-dismiss")
+                                    .xsmall()
+                                    .outline()
+                                    .label(locale::text("Dismiss", "关闭", "關閉"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pending_fork_preview = None;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             );
         }
@@ -2242,6 +2903,8 @@ impl ForgeHubView {
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.draft_target_file =
                                                         Some(draft_path.clone());
+                                                    this.draft_target_line = None;
+                                                    this.draft_target_side = None;
                                                     cx.notify();
                                                 })),
                                             ),
@@ -2249,10 +2912,30 @@ impl ForgeHubView {
                             )
                             .when(is_drafting, |this| {
                                 let target = file.path.clone();
+                                let anchor_badge = self.draft_target_line.map(|ln| {
+                                    let side = self.draft_target_side.as_deref().unwrap_or("RIGHT");
+                                    format!("L{ln} ({side})")
+                                });
                                 this.child(
                                     h_flex()
                                         .p_2()
                                         .gap_2()
+                                        .items_center()
+                                        .when_some(anchor_badge, |row, badge| {
+                                            row.child(
+                                                div()
+                                                    .px_2()
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(cx.theme().primary.opacity(0.15))
+                                                    .text_xs()
+                                                    .font_family(
+                                                        cx.theme().mono_font_family.clone(),
+                                                    )
+                                                    .text_color(cx.theme().primary)
+                                                    .child(badge),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .flex_1()
@@ -2280,13 +2963,81 @@ impl ForgeHubView {
                                 )
                             })
                             .when(!viewed, |this| {
+                                let lines = parse_diff_lines_for_ui(
+                                    file.patch.as_deref().unwrap_or(""),
+                                    160,
+                                );
+                                let file_path_for_lines = file.path.clone();
                                 this.child(
-                                    div()
-                                        .p_3()
-                                        .text_xs()
+                                    v_flex()
+                                        .py_1()
                                         .font_family(cx.theme().mono_font_family.clone())
-                                        .text_color(cx.theme().foreground)
-                                        .child(patch_preview),
+                                        .text_xs()
+                                        .children(lines.into_iter().enumerate().map(
+                                            |(line_idx, dl)| {
+                                                let fp = file_path_for_lines.clone();
+                                                let ln = dl.line_number;
+                                                let side = dl.side;
+                                                let bg = match dl.kind {
+                                                    DiffLineKind::Added => {
+                                                        cx.theme().success.opacity(0.10)
+                                                    }
+                                                    DiffLineKind::Removed => {
+                                                        cx.theme().danger.opacity(0.10)
+                                                    }
+                                                    DiffLineKind::Hunk => {
+                                                        cx.theme().secondary.opacity(0.55)
+                                                    }
+                                                    DiffLineKind::Context => cx.theme().transparent,
+                                                };
+                                                let fg = match dl.kind {
+                                                    DiffLineKind::Hunk => {
+                                                        cx.theme().muted_foreground
+                                                    }
+                                                    _ => cx.theme().foreground,
+                                                };
+                                                let num_label = ln
+                                                    .map(|n| format!("{n:>4}"))
+                                                    .unwrap_or_else(|| "    ".to_string());
+                                                let row = h_flex()
+                                                    .id(ElementId::Name(
+                                                        format!("forge-diff-line-{fp}-{line_idx}")
+                                                            .into(),
+                                                    ))
+                                                    .px_2()
+                                                    .gap_2()
+                                                    .bg(bg)
+                                                    .text_color(fg)
+                                                    .child(
+                                                        div()
+                                                            .w(px(36.0))
+                                                            .flex_none()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child(num_label),
+                                                    )
+                                                    .child(div().flex_1().child(dl.text));
+                                                if let Some(target_line) = ln {
+                                                    row.cursor_pointer()
+                                                        .hover(|s| {
+                                                            s.bg(cx.theme().primary.opacity(0.14))
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.draft_target_file =
+                                                                    Some(fp.clone());
+                                                                this.draft_target_line =
+                                                                    Some(target_line);
+                                                                this.draft_target_side =
+                                                                    Some(side.to_string());
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .into_any_element()
+                                                } else {
+                                                    row.into_any_element()
+                                                }
+                                            },
+                                        )),
                                 )
                             }),
                     );
@@ -2441,12 +3192,300 @@ impl ForgeHubView {
             )
             .into_any_element()
     }
+
+    fn render_projects_board_detail(&self, cx: &mut Context<Self>) -> AnyElement {
+        let board = self
+            .selected_board_id
+            .as_deref()
+            .and_then(|id| self.project_boards.iter().find(|b| b.id == id))
+            .or_else(|| self.project_boards.first());
+
+        let Some(board) = board else {
+            return v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(locale::text(
+                            "No Projects V2 boards found for this repository",
+                            "当前仓库暂无 Projects V2 看板",
+                            "目前倉庫暫無 Projects V2 看板",
+                        )),
+                )
+                .into_any_element();
+        };
+
+        let board_url = board.html_url.clone();
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .p_5()
+            .gap_4()
+            .overflow_y_scrollbar()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child(format!("#{} {}", board.number, board.title)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "{} columns",
+                                        board.columns.len()
+                                    )),
+                            ),
+                    )
+                    .when(!board_url.is_empty(), |this| {
+                        this.child(
+                            Button::new("forge-board-browser")
+                                .small()
+                                .ghost()
+                                .label(locale::text("Browser", "浏览器", "瀏覽器"))
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(ForgeHubEvent::OpenExternalUrl {
+                                        url: board_url.clone(),
+                                    });
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_start()
+                    .overflow_x_scrollbar()
+                    .children(board.columns.iter().enumerate().map(|(col_idx, col)| {
+                        v_flex()
+                            .id(ElementId::Name(format!("forge-board-col-{col_idx}").into()))
+                            .w(px(260.0))
+                            .flex_none()
+                            .p_2()
+                            .gap_2()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(cx.theme().border.opacity(0.65))
+                            .bg(cx.theme().secondary.opacity(0.28))
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .px_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(cx.theme().foreground)
+                                            .child(col.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(col.items.len().to_string()),
+                                    ),
+                            )
+                            .children(col.items.iter().enumerate().map(|(item_idx, item)| {
+                                let item_num = item.entity_number;
+                                let item_kind = item.entity_kind;
+                                let item_title = item.title.clone();
+                                let item_url = item.html_url.clone();
+                                let ws_for_work = self.workspace_id.clone();
+                                let repo_for_bot = self.repo.clone();
+                                v_flex()
+                                    .id(ElementId::Name(
+                                        format!("forge-board-item-{col_idx}-{item_idx}").into(),
+                                    ))
+                                    .p_2()
+                                    .gap_1()
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(cx.theme().border.opacity(0.55))
+                                    .bg(cx.theme().background)
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(cx.theme().foreground)
+                                            .child(match item_num {
+                                                Some(n) => format!("#{n} {item_title}"),
+                                                None => item_title.clone(),
+                                            }),
+                                    )
+                                    .when(!item.assignees.is_empty(), |card| {
+                                        card.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(
+                                                    item.assignees
+                                                        .iter()
+                                                        .map(|a| format!("@{a}"))
+                                                        .collect::<Vec<_>>()
+                                                        .join(", "),
+                                                ),
+                                        )
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .pt_1()
+                                            .gap_1()
+                                            .when(
+                                                item_kind == Some(ForgeEntityKind::Issue)
+                                                    && item_num.is_some()
+                                                    && ws_for_work.is_some(),
+                                                |row| {
+                                                    let ws_id = ws_for_work.clone().unwrap();
+                                                    let num = item_num.unwrap();
+                                                    let title_for_prompt = item_title.clone();
+                                                    let repo_for_dispatch = repo_for_bot.clone();
+                                                    let ws_for_dispatch = ws_id.clone();
+                                                    row.child(
+                                                        Button::new(ElementId::Name(
+                                                            format!(
+                                                                "forge-board-work-{col_idx}-{item_idx}"
+                                                            )
+                                                            .into(),
+                                                        ))
+                                                        .xsmall()
+                                                        .primary()
+                                                        .label(locale::text(
+                                                            "Work",
+                                                            "处理",
+                                                            "處理",
+                                                        ))
+                                                        .on_click(cx.listener(
+                                                            move |_, _, _, cx| {
+                                                                cx.emit(
+                                                                    ForgeHubEvent::StartSessionWithPrompt {
+                                                                        workspace_id: ws_id.clone(),
+                                                                        prompt: format!(
+                                                                            "Work on issue #{num}: {title_for_prompt}"
+                                                                        ),
+                                                                    },
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                    .when_some(repo_for_dispatch, |row, repo| {
+                                                        row.child(
+                                                            Button::new(ElementId::Name(
+                                                                format!(
+                                                                    "forge-board-bot-{col_idx}-{item_idx}"
+                                                                )
+                                                                .into(),
+                                                            ))
+                                                            .xsmall()
+                                                            .outline()
+                                                            .label(locale::text(
+                                                                "Bot",
+                                                                "交 Bot",
+                                                                "交 Bot",
+                                                            ))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let input =
+                                                                        DispatchIssueToBotInput {
+                                                                            workspace_id:
+                                                                                ws_for_dispatch
+                                                                                    .clone(),
+                                                                            repo: repo.clone(),
+                                                                            issue_number: num,
+                                                                            bot_id: None,
+                                                                            instruction: None,
+                                                                        };
+                                                                    this.busy_action = true;
+                                                                    cx.notify();
+                                                                    let backend =
+                                                                        this.backend.clone();
+                                                                    this._action_task =
+                                                                        Some(cx.spawn(
+                                                                            async move |this, cx| {
+                                                                                let res = backend
+                                                                                    .forge()
+                                                                                    .dispatch_issue_to_bot(
+                                                                                        input,
+                                                                                    )
+                                                                                    .await;
+                                                                                let _ = this.update(
+                                                                                    cx,
+                                                                                    |view, cx| {
+                                                                                        view.busy_action =
+                                                                                            false;
+                                                                                        match res {
+                                                                                            Ok(item) => {
+                                                                                                view.notice_message = Some(format!(
+                                                                                                    "Dispatched issue #{num} to Bot ({})",
+                                                                                                    item.item_id
+                                                                                                ));
+                                                                                            }
+                                                                                            Err(err) => {
+                                                                                                view.error_message = Some(
+                                                                                                    err.to_string(),
+                                                                                                );
+                                                                                            }
+                                                                                        }
+                                                                                        cx.notify();
+                                                                                    },
+                                                                                );
+                                                                            },
+                                                                        ));
+                                                                },
+                                                            )),
+                                                        )
+                                                    })
+                                                },
+                                            )
+                                            .when_some(item_url, |row, url| {
+                                                row.child(
+                                                    Button::new(ElementId::Name(
+                                                        format!(
+                                                            "forge-board-open-{col_idx}-{item_idx}"
+                                                        )
+                                                        .into(),
+                                                    ))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label(locale::text("Open", "打开", "開啟"))
+                                                    .on_click(cx.listener(
+                                                        move |_, _, _, cx| {
+                                                            cx.emit(
+                                                                ForgeHubEvent::OpenExternalUrl {
+                                                                    url: url.clone(),
+                                                                },
+                                                            );
+                                                        },
+                                                    )),
+                                                )
+                                            }),
+                                    )
+                            }))
+                    })),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for ForgeHubView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut root = v_flex()
             .id("forge-hub-view")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
             .min_h_0()
             .bg(cx.theme().background)
@@ -2621,6 +3660,7 @@ impl Render for ForgeHubView {
                             )),
                     )
                     .into_any_element(),
+                RepoHubTab::Projects => self.render_projects_board_detail(cx),
             }
         };
 
@@ -2738,4 +3778,104 @@ pub(crate) fn render_compact_branch_forge_card<V: 'static>(
                 ),
         )
         .into_any_element()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffLineKind {
+    Hunk,
+    Added,
+    Removed,
+    Context,
+}
+
+struct ParsedDiffLine {
+    kind: DiffLineKind,
+    line_number: Option<u32>,
+    side: &'static str,
+    text: String,
+}
+
+fn parse_hunk_start(token: &str, prefix: char) -> Option<u32> {
+    let rest = token.strip_prefix(prefix)?;
+    let num_str = rest.split(',').next().unwrap_or(rest);
+    num_str.parse::<u32>().ok()
+}
+
+fn parse_diff_lines_for_ui(patch: &str, max_lines: usize) -> Vec<ParsedDiffLine> {
+    let mut out = Vec::new();
+    let mut old_line: u32 = 0;
+    let mut new_line: u32 = 0;
+
+    for raw in patch.lines() {
+        if out.len() >= max_lines {
+            out.push(ParsedDiffLine {
+                kind: DiffLineKind::Hunk,
+                line_number: None,
+                side: "RIGHT",
+                text: format!("[diff truncated at {max_lines} lines]"),
+            });
+            break;
+        }
+        if raw.starts_with("@@") {
+            for tok in raw.split_whitespace() {
+                if let Some(n) = parse_hunk_start(tok, '-') {
+                    old_line = n;
+                } else if let Some(n) = parse_hunk_start(tok, '+') {
+                    new_line = n;
+                }
+            }
+            out.push(ParsedDiffLine {
+                kind: DiffLineKind::Hunk,
+                line_number: None,
+                side: "RIGHT",
+                text: raw.to_string(),
+            });
+        } else if raw.starts_with('+') && !raw.starts_with("+++") {
+            let ln = if new_line > 0 { Some(new_line) } else { None };
+            if new_line > 0 {
+                new_line = new_line.saturating_add(1);
+            }
+            out.push(ParsedDiffLine {
+                kind: DiffLineKind::Added,
+                line_number: ln,
+                side: "RIGHT",
+                text: raw.to_string(),
+            });
+        } else if raw.starts_with('-') && !raw.starts_with("---") {
+            let ln = if old_line > 0 { Some(old_line) } else { None };
+            if old_line > 0 {
+                old_line = old_line.saturating_add(1);
+            }
+            out.push(ParsedDiffLine {
+                kind: DiffLineKind::Removed,
+                line_number: ln,
+                side: "LEFT",
+                text: raw.to_string(),
+            });
+        } else {
+            let ln = if new_line > 0 { Some(new_line) } else { None };
+            if old_line > 0 {
+                old_line = old_line.saturating_add(1);
+            }
+            if new_line > 0 {
+                new_line = new_line.saturating_add(1);
+            }
+            out.push(ParsedDiffLine {
+                kind: DiffLineKind::Context,
+                line_number: ln,
+                side: "RIGHT",
+                text: raw.to_string(),
+            });
+        }
+    }
+
+    if out.is_empty() {
+        out.push(ParsedDiffLine {
+            kind: DiffLineKind::Context,
+            line_number: None,
+            side: "RIGHT",
+            text: "(no text diff available)".to_string(),
+        });
+    }
+    out
 }

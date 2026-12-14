@@ -62498,6 +62498,384 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    fn open_forge_token(&mut self, token: vibex_ui::ForgeComposerToken, cx: &mut Context<Self>) {
+        let resolved_ws = self.resolve_active_forge_workspace_id();
+        match token {
+            vibex_ui::ForgeComposerToken::Pr(num) => {
+                self.open_forge_hub(resolved_ws, Some(num), false, cx);
+            }
+            vibex_ui::ForgeComposerToken::Issue(num) => {
+                self.open_forge_hub(resolved_ws.clone(), None, false, cx);
+                self.forge_hub_view.update(cx, |hub, cx| {
+                    hub.activate_issue(resolved_ws, num, cx);
+                });
+            }
+            vibex_ui::ForgeComposerToken::CiRun(run_id) => {
+                self.open_forge_hub(resolved_ws.clone(), None, false, cx);
+                self.forge_hub_view.update(cx, |hub, cx| {
+                    hub.activate_ci_run(resolved_ws, run_id, cx);
+                });
+            }
+            vibex_ui::ForgeComposerToken::GenericNumber(num) => {
+                let is_known_issue = {
+                    let hub = self.forge_hub_view.read(cx);
+                    !hub.cached_prs().iter().any(|pr| pr.number == num)
+                        && hub.cached_issues().iter().any(|issue| issue.number == num)
+                };
+                if is_known_issue {
+                    self.open_forge_hub(resolved_ws.clone(), None, false, cx);
+                    self.forge_hub_view.update(cx, |hub, cx| {
+                        hub.activate_issue(resolved_ws, num, cx);
+                    });
+                } else {
+                    self.open_forge_hub(resolved_ws, Some(num), false, cx);
+                }
+            }
+        }
+    }
+
+    fn render_composer_forge_strip(
+        &self,
+        composer_input: &Entity<TextareaState>,
+        composer_draft: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let tokens = vibex_ui::parse_composer_forge_tokens(composer_draft);
+        let trailing_word = composer_draft
+            .split_whitespace()
+            .last()
+            .filter(|_| !composer_draft.ends_with(char::is_whitespace))
+            .unwrap_or("");
+        let trailing_lower = trailing_word.to_ascii_lowercase();
+        let trigger_pr = trailing_lower.starts_with("@pr") || trailing_word.starts_with('#');
+        let trigger_issue = trailing_lower.starts_with("@issue") || trailing_word.starts_with('#');
+        let trigger_ci = trailing_lower.starts_with("@ci");
+
+        if tokens.is_empty() && !trigger_pr && !trigger_issue && !trigger_ci {
+            return None;
+        }
+
+        let hub = self.forge_hub_view.read(cx);
+        let prs = hub.cached_prs();
+        let issues = hub.cached_issues();
+        let ci_runs = hub.cached_ci_runs();
+
+        let mut suggestions: Vec<(String, String)> = Vec::new();
+        if trigger_pr || trigger_issue || trigger_ci {
+            let filter_digits: String = trailing_word
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .collect();
+            if trigger_pr {
+                for pr in prs
+                    .iter()
+                    .filter(|pr| {
+                        filter_digits.is_empty()
+                            || pr.number.to_string().starts_with(&filter_digits)
+                    })
+                    .take(3)
+                {
+                    let label = format!("@pr:{} {}", pr.number, pr.title);
+                    let snippet = format!(
+                        "@pr:{} ({} | {} -> {}) ",
+                        pr.number, pr.title, pr.head_ref, pr.base_ref
+                    );
+                    suggestions.push((label, snippet));
+                }
+            }
+            if trigger_issue && suggestions.len() < 4 {
+                for issue in issues
+                    .iter()
+                    .filter(|i| {
+                        filter_digits.is_empty() || i.number.to_string().starts_with(&filter_digits)
+                    })
+                    .take(4usize.saturating_sub(suggestions.len()))
+                {
+                    let label = format!("@issue:{} {}", issue.number, issue.title);
+                    let snippet = format!("@issue:{} ({}) ", issue.number, issue.title);
+                    suggestions.push((label, snippet));
+                }
+            }
+            if trigger_ci && suggestions.len() < 4 {
+                for run in ci_runs
+                    .iter()
+                    .filter(|r| {
+                        filter_digits.is_empty() || r.run_id.to_string().starts_with(&filter_digits)
+                    })
+                    .take(4usize.saturating_sub(suggestions.len()))
+                {
+                    let label = format!("@ci:{} {}", run.run_id, run.workflow_name);
+                    let snippet = format!(
+                        "@ci:{} ({} | {:?}) ",
+                        run.run_id, run.workflow_name, run.status
+                    );
+                    suggestions.push((label, snippet));
+                }
+            }
+        }
+
+        let mut unique_tokens = Vec::new();
+        for tok in tokens {
+            if !unique_tokens.contains(&tok) && unique_tokens.len() < 4 {
+                unique_tokens.push(tok);
+            }
+        }
+
+        if suggestions.is_empty() && unique_tokens.is_empty() {
+            return None;
+        }
+
+        let token_chips: Vec<AnyElement> = unique_tokens
+            .into_iter()
+            .enumerate()
+            .map(|(idx, tok)| {
+                let (label, dot_color) = match tok {
+                    vibex_ui::ForgeComposerToken::Pr(n) => {
+                        let matched = prs.iter().find(|pr| pr.number == n);
+                        let color = match matched.map(|p| p.check_rollup) {
+                            Some(vibex_core::CheckRollupState::Failing) => cx.theme().danger,
+                            Some(vibex_core::CheckRollupState::Passing) => cx.theme().success,
+                            Some(vibex_core::CheckRollupState::Pending) => cx.theme().warning,
+                            _ => cx.theme().primary,
+                        };
+                        let text = match matched {
+                            Some(p) => format!("PR #{} · {}", p.number, p.title),
+                            None => format!("PR #{n}"),
+                        };
+                        (text, color)
+                    }
+                    vibex_ui::ForgeComposerToken::Issue(n) => {
+                        let matched = issues.iter().find(|i| i.number == n);
+                        let text = match matched {
+                            Some(i) => format!("Issue #{} · {}", i.number, i.title),
+                            None => format!("Issue #{n}"),
+                        };
+                        (text, cx.theme().info)
+                    }
+                    vibex_ui::ForgeComposerToken::CiRun(id) => {
+                        let matched = ci_runs.iter().find(|r| r.run_id == id);
+                        let color = match matched.map(|r| r.status) {
+                            Some(vibex_core::CheckRollupState::Failing) => cx.theme().danger,
+                            Some(vibex_core::CheckRollupState::Passing) => cx.theme().success,
+                            _ => cx.theme().warning,
+                        };
+                        let text = match matched {
+                            Some(r) => format!("CI #{} · {}", r.run_id, r.workflow_name),
+                            None => format!("CI #{id}"),
+                        };
+                        (text, color)
+                    }
+                    vibex_ui::ForgeComposerToken::GenericNumber(n) => {
+                        if let Some(p) = prs.iter().find(|pr| pr.number == n) {
+                            let color = match p.check_rollup {
+                                vibex_core::CheckRollupState::Failing => cx.theme().danger,
+                                vibex_core::CheckRollupState::Passing => cx.theme().success,
+                                vibex_core::CheckRollupState::Pending => cx.theme().warning,
+                                _ => cx.theme().primary,
+                            };
+                            (format!("#{} · {}", p.number, p.title), color)
+                        } else if let Some(i) = issues.iter().find(|i| i.number == n) {
+                            (format!("#{} · {}", i.number, i.title), cx.theme().info)
+                        } else {
+                            (format!("#{n}"), cx.theme().muted_foreground)
+                        }
+                    }
+                };
+                h_flex()
+                    .id(ElementId::Name(format!("composer-forge-chip-{idx}").into()))
+                    .px_2()
+                    .py(px(2.0))
+                    .gap_1()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.7))
+                    .bg(cx.theme().secondary.opacity(0.4))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().secondary.opacity(0.75)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_forge_token(tok.clone(), cx);
+                    }))
+                    .child(div().size(px(6.0)).rounded_full().bg(dot_color))
+                    .child(
+                        div()
+                            .max_w(px(200.0))
+                            .truncate()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child(label),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let trigger_len = trailing_word.len();
+        let input_for_suggestions = composer_input.clone();
+        let suggestion_chips: Vec<AnyElement> = suggestions
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (label, snippet))| {
+                let input_entity = input_for_suggestions.clone();
+                h_flex()
+                    .id(ElementId::Name(format!("composer-forge-pick-{idx}").into()))
+                    .px_2()
+                    .py(px(2.0))
+                    .gap_1()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(cx.theme().primary.opacity(0.45))
+                    .bg(cx.theme().primary.opacity(0.1))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().primary.opacity(0.2)))
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        let snippet = snippet.clone();
+                        input_entity.update(cx, |input, cx| {
+                            let current = input.value().to_string();
+                            let prefix_len = current.len().saturating_sub(trigger_len);
+                            let mut next = current[..prefix_len].to_string();
+                            next.push_str(&snippet);
+                            input.set_value(next, window, cx);
+                        });
+                    }))
+                    .child(
+                        div()
+                            .max_w(px(220.0))
+                            .truncate()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(cx.theme().primary)
+                            .child(label),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        Some(
+            h_flex()
+                .flex_wrap()
+                .gap_1()
+                .items_center()
+                .children(suggestion_chips)
+                .children(token_chips)
+                .into_any_element(),
+        )
+    }
+
+    fn render_user_message_forge_chips(
+        &self,
+        row_id: &str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let mut outside_code = String::new();
+        let mut in_fence = false;
+        for line in text.lines() {
+            if line.trim_start().starts_with("```") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if !in_fence {
+                outside_code.push_str(line);
+                outside_code.push(' ');
+            }
+        }
+        let tokens = vibex_ui::parse_composer_forge_tokens(&outside_code);
+        if tokens.is_empty() {
+            return None;
+        }
+        let mut unique = Vec::new();
+        for tok in tokens {
+            if !unique.contains(&tok) && unique.len() < 4 {
+                unique.push(tok);
+            }
+        }
+        let hub = self.forge_hub_view.read(cx);
+        let prs = hub.cached_prs();
+        let issues = hub.cached_issues();
+        let ci_runs = hub.cached_ci_runs();
+
+        let chips: Vec<AnyElement> = unique
+            .into_iter()
+            .enumerate()
+            .map(|(idx, tok)| {
+                let (label, dot_color) = match tok {
+                    vibex_ui::ForgeComposerToken::Pr(n) => {
+                        let matched = prs.iter().find(|pr| pr.number == n);
+                        let color = match matched.map(|p| p.check_rollup) {
+                            Some(vibex_core::CheckRollupState::Failing) => cx.theme().danger,
+                            Some(vibex_core::CheckRollupState::Passing) => cx.theme().success,
+                            Some(vibex_core::CheckRollupState::Pending) => cx.theme().warning,
+                            _ => cx.theme().primary,
+                        };
+                        (format!("PR #{n}"), color)
+                    }
+                    vibex_ui::ForgeComposerToken::Issue(n) => {
+                        (format!("Issue #{n}"), cx.theme().info)
+                    }
+                    vibex_ui::ForgeComposerToken::CiRun(id) => {
+                        let matched = ci_runs.iter().find(|r| r.run_id == id);
+                        let color = match matched.map(|r| r.status) {
+                            Some(vibex_core::CheckRollupState::Failing) => cx.theme().danger,
+                            Some(vibex_core::CheckRollupState::Passing) => cx.theme().success,
+                            _ => cx.theme().warning,
+                        };
+                        (format!("CI #{id}"), color)
+                    }
+                    vibex_ui::ForgeComposerToken::GenericNumber(n) => {
+                        if let Some(p) = prs.iter().find(|pr| pr.number == n) {
+                            let color = match p.check_rollup {
+                                vibex_core::CheckRollupState::Failing => cx.theme().danger,
+                                vibex_core::CheckRollupState::Passing => cx.theme().success,
+                                vibex_core::CheckRollupState::Pending => cx.theme().warning,
+                                _ => cx.theme().primary,
+                            };
+                            (format!("#{n} · PR"), color)
+                        } else if issues.iter().any(|i| i.number == n) {
+                            (format!("#{n} · Issue"), cx.theme().info)
+                        } else {
+                            (format!("#{n}"), cx.theme().muted_foreground)
+                        }
+                    }
+                };
+                h_flex()
+                    .id(ElementId::Name(
+                        format!("user-msg-forge-chip-{row_id}-{idx}").into(),
+                    ))
+                    .px_2()
+                    .py(px(1.0))
+                    .gap_1()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.65))
+                    .bg(cx.theme().secondary.opacity(0.35))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().secondary.opacity(0.75)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_forge_token(tok.clone(), cx);
+                    }))
+                    .child(div().size(px(6.0)).rounded_full().bg(dot_color))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child(label),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        Some(
+            h_flex()
+                .flex_wrap()
+                .justify_end()
+                .gap_1()
+                .children(chips)
+                .into_any_element(),
+        )
+    }
+
     fn request_agent_subscription_quota(
         &mut self,
         agent_id_raw: &str,
@@ -88993,6 +89371,7 @@ impl VibexWorkbench {
             )
             .into_any_element()
         };
+        let forge_chips = self.render_user_message_forge_chips(&row.id, &row.body, cx);
         let content = v_flex()
             .id(row.id.clone())
             .min_w_0()
@@ -89001,6 +89380,7 @@ impl VibexWorkbench {
             .gap_1()
             .when_some(attachment_strip, |this, strip| this.child(strip))
             .child(user_bubble)
+            .when_some(forge_chips, |this, chips| this.child(chips))
             .when(!editing, |this| {
                 this.child(
                     h_flex()
@@ -89152,6 +89532,7 @@ impl VibexWorkbench {
             mentions,
             timestamp,
         };
+        let forge_chips = self.render_user_message_forge_chips(&row.id, &row.body, cx);
         let content = v_flex()
             .id(row.id.clone())
             .min_w_0()
@@ -89165,7 +89546,8 @@ impl VibexWorkbench {
                 cx.theme().muted,
                 cx.theme().foreground,
                 false,
-            ));
+            ))
+            .when_some(forge_chips, |this, chips| this.child(chips));
         div()
             .flex()
             .w_full()
@@ -95152,6 +95534,8 @@ impl VibexWorkbench {
         let composer_input_focused = composer_input.read(cx).focus_handle(cx).is_focused(window);
         let composer_collaboration = self.render_composer_collaboration(cx);
         let composer_plan = self.render_composer_plan(cx);
+        let composer_forge_strip =
+            self.render_composer_forge_strip(&composer_input, composer_draft.as_str(), cx);
         // The goal row rides the queued-message surface whenever that panel is
         // up; on its own it wears the same shell as the panel.
         let composer_queue_visible = self.view_session_id.as_ref().is_some_and(|session_id| {
@@ -95880,6 +96264,16 @@ impl VibexWorkbench {
                                 .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
                                 .pb_2()
                                 .child(plan),
+                        )
+                    })
+                    .when_some(composer_forge_strip, |this, strip| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
+                                .pb_2()
+                                .child(strip),
                         )
                     })
                     .when_some(composer_queue, |this, queue| {
