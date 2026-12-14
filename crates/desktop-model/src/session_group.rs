@@ -1602,6 +1602,17 @@ impl PaneLayout {
         true
     }
 
+    /// Whether a layout without a member list has nothing left to split.
+    ///
+    /// That is a layout holding no session at all — whatever panes it has
+    /// left, they are empty ones nothing can be selected into — or one pane
+    /// showing at most one session, which is the plain session view with extra
+    /// chrome. One pane holding several tabs still has something to split.
+    pub fn has_nothing_to_split(&self) -> bool {
+        let sessions = self.tree.ordered_session_ids().len();
+        sessions == 0 || (self.tree.pane_count() <= 1 && sessions <= 1)
+    }
+
     fn preferred_first_pane_id(&self) -> String {
         if self.focused_pane_id.is_empty() {
             SESSION_GROUP_MAIN_PANE_ID.to_string()
@@ -3004,6 +3015,40 @@ mod tests {
         assert_eq!(layout.tree.pane_ids(), [SESSION_GROUP_MAIN_PANE_ID]);
         assert!(!layout.remove_session("c"));
         assert_eq!(layout.tree.ordered_session_ids(), members(&["a", "b"]));
+    }
+
+    #[test]
+    fn a_layout_has_nothing_to_split_once_it_is_one_session_or_none() {
+        // Two panes, or two tabs in one pane, still split something.
+        assert!(!split_layout().has_nothing_to_split());
+        let mut tabs = PaneLayout::single_pane(SESSION_GROUP_MAIN_PANE_ID, &members(&["a", "b"]));
+        assert!(!tabs.has_nothing_to_split());
+        assert!(tabs.remove_session("b"));
+        assert!(tabs.has_nothing_to_split(), "one pane, one session");
+
+        // Panes the reader opened empty survive the last session leaving, so
+        // the layout keeps several panes but holds nothing to select.
+        let mut layout = PaneLayout::single_pane(SESSION_GROUP_MAIN_PANE_ID, &members(&["a"]));
+        for (from, pane, split) in [
+            (SESSION_GROUP_MAIN_PANE_ID, "pane-2", "split-1"),
+            ("pane-2", "pane-3", "split-2"),
+        ] {
+            layout
+                .tree
+                .split_open_pane(
+                    from,
+                    SplitDirection::Horizontal,
+                    pane,
+                    split,
+                    SessionGroupSplitPosition::After,
+                )
+                .expect("an empty pane should open");
+        }
+        assert!(!layout.has_nothing_to_split(), "empty panes beside `a`");
+        assert!(layout.remove_session("a"));
+        assert_eq!(layout.tree.pane_ids(), ["pane-2", "pane-3"]);
+        assert!(layout.tree.ordered_session_ids().is_empty());
+        assert!(layout.has_nothing_to_split());
     }
 
     #[test]
