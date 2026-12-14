@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
-use vibex_core::AgentId;
+use vibex_core::{AgentId, AgentUsageTokenValues};
 
 pub(crate) const ANTIGRAVITY_AGENT_ID: &str = "antigravity";
 
@@ -96,10 +96,16 @@ const MAX_ORPHANED_TASK_DESCRIPTION_CHARS: usize = 140;
 /// - `turn_max_step_idx` is the highest step index observed right before the
 ///   active turn's `session/prompt` was dispatched. Steps with
 ///   `idx > turn_max_step_idx` belong to the active turn.
+/// - `turn_max_gen_idx` is the highest `gen_metadata.idx` observed right before
+///   the active turn's `session/prompt` was dispatched. Rows with
+///   `idx > turn_max_gen_idx` belong to LLM calls executed during this turn and
+///   serve as a read-only fallback when the turn finishes or aborts without a
+///   `session/prompt` `usage` payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AntigravityTurnBaseline {
     pub process_max_step_idx: i64,
     pub turn_max_step_idx: i64,
+    pub turn_max_gen_idx: i64,
 }
 
 impl Default for AntigravityTurnBaseline {
@@ -107,6 +113,7 @@ impl Default for AntigravityTurnBaseline {
         Self {
             process_max_step_idx: -1,
             turn_max_step_idx: -1,
+            turn_max_gen_idx: -1,
         }
     }
 }
@@ -185,6 +192,7 @@ pub(crate) fn prepare_antigravity_turn_guard(
             AntigravityTurnBaseline {
                 process_max_step_idx,
                 turn_max_step_idx: process_max_step_idx,
+                turn_max_gen_idx: -1,
             },
             Vec::new(),
         );
@@ -195,6 +203,7 @@ pub(crate) fn prepare_antigravity_turn_guard(
             AntigravityTurnBaseline {
                 process_max_step_idx,
                 turn_max_step_idx: process_max_step_idx,
+                turn_max_gen_idx: -1,
             },
             Vec::new(),
         );
@@ -206,10 +215,18 @@ pub(crate) fn prepare_antigravity_turn_guard(
         .ok()
         .flatten()
         .unwrap_or(-1);
+    let turn_max_gen_idx = conn
+        .query_row("SELECT MAX(idx) FROM gen_metadata", [], |row| {
+            row.get::<_, Option<i64>>(0)
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(-1);
     let process_max_step_idx = cached_process_max_step_idx.unwrap_or(turn_max_step_idx);
     let baseline = AntigravityTurnBaseline {
         process_max_step_idx,
         turn_max_step_idx,
+        turn_max_gen_idx,
     };
     let transcript_path = transcript_jsonl_path(gemini_home, native_session_id);
     let prompt_orphaned_tasks = detect_relevant_orphaned_tasks_for_prompt(
@@ -408,6 +425,190 @@ pub(crate) fn lookup_antigravity_step_description(
         }
     }
     command_fallback
+}
+
+/// Sums per-LLM-call token usage persisted in Antigravity's native trajectory
+/// `gen_metadata` table for all rows recorded after `baseline_max_gen_idx`.
+///
+/// Used strictly as a read-only fallback when an Antigravity turn finishes or
+/// aborts without a `session/prompt` `usage` payload (for example after
+/// orphaned-task settlement, user cancellation, or transport failure).
+///
+/// Leaves `api_requests` as `None` to match normal Antigravity `session/prompt`
+/// usage reporting so aggregate request-count completeness stays uniform.
+pub(crate) fn read_antigravity_turn_usage_since(
+    gemini_home: &Path,
+    native_session_id: &str,
+    baseline_max_gen_idx: i64,
+) -> Option<AgentUsageTokenValues> {
+    let db_path = trajectory_db_path(gemini_home, native_session_id)?;
+    let conn = open_trajectory_readonly(&db_path).ok()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT data FROM gen_metadata WHERE idx > ?1 AND data IS NOT NULL ORDER BY idx ASC",
+        )
+        .ok()?;
+    let mut rows = stmt.query(rusqlite::params![baseline_max_gen_idx]).ok()?;
+
+    let mut found_any = false;
+    let mut input_tokens = 0_u64;
+    let mut output_tokens = 0_u64;
+    let mut cached_read_tokens = 0_u64;
+    let mut cached_write_tokens = 0_u64;
+    let mut thought_tokens = 0_u64;
+
+    while let Ok(Some(row)) = rows.next() {
+        let Some(blob) = row.get_ref(0).ok().and_then(|value| value.as_blob().ok()) else {
+            continue;
+        };
+        let Some(row_usage) = decode_gen_metadata_usage(blob) else {
+            continue;
+        };
+        found_any = true;
+        input_tokens = input_tokens.saturating_add(row_usage.input_tokens);
+        output_tokens = output_tokens.saturating_add(row_usage.output_tokens);
+        cached_read_tokens = cached_read_tokens.saturating_add(row_usage.cached_read_tokens);
+        cached_write_tokens = cached_write_tokens.saturating_add(row_usage.cached_write_tokens);
+        thought_tokens = thought_tokens.saturating_add(row_usage.thought_tokens);
+    }
+
+    if !found_any {
+        return None;
+    }
+
+    let total_tokens = input_tokens
+        .saturating_add(output_tokens)
+        .saturating_add(cached_read_tokens)
+        .saturating_add(cached_write_tokens);
+    if total_tokens == 0 && thought_tokens == 0 {
+        return None;
+    }
+
+    let values = AgentUsageTokenValues {
+        total_tokens: Some(total_tokens),
+        input_tokens: Some(input_tokens),
+        output_tokens: Some(output_tokens),
+        cached_read_tokens: Some(cached_read_tokens),
+        cached_write_tokens: (cached_write_tokens > 0).then_some(cached_write_tokens),
+        thought_tokens: (thought_tokens > 0).then_some(thought_tokens),
+    };
+    values.validate().then_some(values)
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DecodedGenMetadataUsage {
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_read_tokens: u64,
+    cached_write_tokens: u64,
+    thought_tokens: u64,
+}
+
+/// Decodes `gen_metadata.data` protobuf blobs:
+/// - top-level field 1 (bytes): generation envelope
+///   - inner field 4 (bytes): usage summary (appears before large prompt fields)
+///     - field 2 (varint): uncached `input_tokens`
+///     - field 3 (varint): `output_tokens` (includes `thought_tokens`)
+///     - field 5 (varint): `cached_read_tokens`
+///     - field 6 (varint): `cached_write_tokens`
+///     - field 10 (varint): `thought_tokens`
+///
+/// Returns immediately once field 1 -> field 4 is parsed so multi-megabyte
+/// trailing prompt payloads do not need to be scanned.
+fn decode_gen_metadata_usage(bytes: &[u8]) -> Option<DecodedGenMetadataUsage> {
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        let tag = read_proto_varint(bytes, &mut cursor)?;
+        let field_number = tag >> 3;
+        let wire_type = tag & 0x07;
+        if field_number == 1 && wire_type == 2 {
+            let inner = read_proto_bytes(bytes, &mut cursor)?;
+            return decode_gen_metadata_inner_usage(inner);
+        }
+        if !skip_proto_field(bytes, &mut cursor, wire_type) {
+            return None;
+        }
+    }
+    None
+}
+
+fn decode_gen_metadata_inner_usage(bytes: &[u8]) -> Option<DecodedGenMetadataUsage> {
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        let tag = read_proto_varint(bytes, &mut cursor)?;
+        let field_number = tag >> 3;
+        let wire_type = tag & 0x07;
+        if field_number == 4 && wire_type == 2 {
+            let usage_bytes = read_proto_bytes(bytes, &mut cursor)?;
+            return decode_gen_metadata_usage_fields(usage_bytes);
+        }
+        if !skip_proto_field(bytes, &mut cursor, wire_type) {
+            return None;
+        }
+    }
+    None
+}
+
+fn decode_gen_metadata_usage_fields(bytes: &[u8]) -> Option<DecodedGenMetadataUsage> {
+    let mut usage = DecodedGenMetadataUsage::default();
+    let mut saw_any = false;
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        let tag = read_proto_varint(bytes, &mut cursor)?;
+        let field_number = tag >> 3;
+        let wire_type = tag & 0x07;
+        if wire_type == 0 {
+            let value = read_proto_varint(bytes, &mut cursor)?;
+            match field_number {
+                2 => {
+                    usage.input_tokens = value;
+                    saw_any = true;
+                }
+                3 => {
+                    usage.output_tokens = value;
+                    saw_any = true;
+                }
+                5 => {
+                    usage.cached_read_tokens = value;
+                    saw_any = true;
+                }
+                6 => {
+                    usage.cached_write_tokens = value;
+                    saw_any = true;
+                }
+                10 => {
+                    usage.thought_tokens = value;
+                    saw_any = true;
+                }
+                _ => {}
+            }
+        } else if !skip_proto_field(bytes, &mut cursor, wire_type) {
+            break;
+        }
+    }
+    saw_any.then_some(usage)
+}
+
+fn skip_proto_field(bytes: &[u8], cursor: &mut usize, wire_type: u64) -> bool {
+    match wire_type {
+        0 => read_proto_varint(bytes, cursor).is_some(),
+        1 => {
+            if cursor.saturating_add(8) > bytes.len() {
+                return false;
+            }
+            *cursor += 8;
+            true
+        }
+        2 => read_proto_bytes(bytes, cursor).is_some(),
+        5 => {
+            if cursor.saturating_add(4) > bytes.len() {
+                return false;
+            }
+            *cursor += 4;
+            true
+        }
+        _ => false,
+    }
 }
 
 fn parse_step_call_id(raw_tool_call_id: &str) -> Option<(&str, i64)> {
@@ -1314,6 +1515,7 @@ mod tests {
         AntigravityTurnBaseline {
             process_max_step_idx: max_step_idx,
             turn_max_step_idx: max_step_idx,
+            turn_max_gen_idx: -1,
         }
     }
 
@@ -1431,6 +1633,7 @@ mod tests {
             AntigravityTurnBaseline {
                 process_max_step_idx: 989,
                 turn_max_step_idx: 1013,
+                turn_max_gen_idx: -1,
             }
         );
         // Step 1010 belongs to this live process so it must not be reported as dead.
@@ -1442,6 +1645,7 @@ mod tests {
                 AntigravityTurnBaseline {
                     process_max_step_idx: 989,
                     turn_max_step_idx: 1011,
+                    turn_max_gen_idx: -1,
                 },
             ),
             None
@@ -2122,5 +2326,137 @@ mod tests {
         let codex = AgentId::parse("codex").unwrap();
         assert_eq!(session_request_meta(&claude), None);
         assert_eq!(session_request_meta(&codex), None);
+    }
+
+    fn encode_proto_varint_field(buf: &mut Vec<u8>, field_number: u64, value: u64) {
+        encode_proto_varint(buf, field_number << 3);
+        encode_proto_varint(buf, value);
+    }
+
+    fn encode_gen_metadata_blob(
+        input_tokens: u64,
+        output_tokens: u64,
+        cached_read_tokens: u64,
+        cached_write_tokens: u64,
+        thought_tokens: u64,
+    ) -> Vec<u8> {
+        let mut usage = Vec::new();
+        if input_tokens > 0 {
+            encode_proto_varint_field(&mut usage, 2, input_tokens);
+        }
+        if output_tokens > 0 {
+            encode_proto_varint_field(&mut usage, 3, output_tokens);
+        }
+        if cached_read_tokens > 0 {
+            encode_proto_varint_field(&mut usage, 5, cached_read_tokens);
+        }
+        if cached_write_tokens > 0 {
+            encode_proto_varint_field(&mut usage, 6, cached_write_tokens);
+        }
+        if thought_tokens > 0 {
+            encode_proto_varint_field(&mut usage, 10, thought_tokens);
+        }
+
+        let mut inner = Vec::new();
+        encode_proto_bytes_field(&mut inner, 1, b"model-placeholder");
+        encode_proto_bytes_field(&mut inner, 4, &usage);
+        // Trailing large payload after field 4 should be ignored without error.
+        encode_proto_bytes_field(&mut inner, 16, &[0xab; 256]);
+
+        let mut outer = Vec::new();
+        encode_proto_bytes_field(&mut outer, 1, &inner);
+        outer
+    }
+
+    #[test]
+    fn reads_antigravity_turn_usage_from_gen_metadata_after_baseline() {
+        let dir = TempDir::new().unwrap();
+        let session_id = "c9f30e21-8b42-4d3e-9a4b-6f5d2c1b0a9e";
+        let db_path = trajectory_db_path(dir.path(), session_id).unwrap();
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE steps (
+                 idx INTEGER PRIMARY KEY,
+                 step_type INTEGER NOT NULL DEFAULT 0,
+                 status INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE gen_metadata (
+                 idx INTEGER PRIMARY KEY,
+                 data BLOB,
+                 size INTEGER
+             );",
+        )
+        .unwrap();
+
+        // Pre-turn rows that must be excluded by the baseline.
+        let prior_blob = encode_gen_metadata_blob(90_000, 4_000, 500_000, 0, 1_500);
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (1, 15, 3)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data, size) VALUES (0, ?1, ?2)",
+            rusqlite::params![prior_blob, prior_blob.len() as i64],
+        )
+        .unwrap();
+
+        let (baseline, _) = prepare_antigravity_turn_guard(dir.path(), session_id, None);
+        assert_eq!(baseline.turn_max_step_idx, 1);
+        assert_eq!(baseline.turn_max_gen_idx, 0);
+        assert_eq!(
+            read_antigravity_turn_usage_since(dir.path(), session_id, baseline.turn_max_gen_idx),
+            None
+        );
+
+        // Two in-turn LLM calls plus one empty/malformed row.
+        let call_1 = encode_gen_metadata_blob(12_000, 1_500, 200_000, 0, 800);
+        let call_2 = encode_gen_metadata_blob(8_000, 900, 210_000, 1_000, 400);
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data, size) VALUES (1, ?1, ?2)",
+            rusqlite::params![call_1, call_1.len() as i64],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data, size) VALUES (2, ?1, 3)",
+            rusqlite::params![vec![0xff_u8, 0xff, 0xff]],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data, size) VALUES (3, ?1, ?2)",
+            rusqlite::params![call_2, call_2.len() as i64],
+        )
+        .unwrap();
+
+        let usage =
+            read_antigravity_turn_usage_since(dir.path(), session_id, baseline.turn_max_gen_idx)
+                .expect("should sum in-turn gen_metadata usage");
+        assert_eq!(usage.input_tokens, Some(20_000));
+        assert_eq!(usage.output_tokens, Some(2_400));
+        assert_eq!(usage.cached_read_tokens, Some(410_000));
+        assert_eq!(usage.cached_write_tokens, Some(1_000));
+        assert_eq!(usage.thought_tokens, Some(1_200));
+        assert_eq!(usage.total_tokens, Some(433_400));
+    }
+
+    #[test]
+    fn gen_metadata_usage_reader_handles_missing_table_gracefully() {
+        let dir = TempDir::new().unwrap();
+        let session_id = "missing-gen-metadata-session";
+        create_test_trajectory(
+            dir.path(),
+            session_id,
+            &[(1, 15, ANTIGRAVITY_STEP_STATUS_DONE)],
+            &[],
+        );
+
+        let (baseline, _) = prepare_antigravity_turn_guard(dir.path(), session_id, None);
+        assert_eq!(baseline.turn_max_gen_idx, -1);
+        assert_eq!(
+            read_antigravity_turn_usage_since(dir.path(), session_id, baseline.turn_max_gen_idx),
+            None
+        );
     }
 }

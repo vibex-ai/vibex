@@ -2706,14 +2706,48 @@ fn render_agent_quota_card(
     card.into_any_element()
 }
 
+/// Partitions `output` into visible output and thought tokens without
+/// double-counting adapters whose `output_tokens` already includes
+/// `thought_tokens` (such as Antigravity and Codex).
+pub(crate) fn visible_output_tokens_without_thought_double_count(
+    uncached_input: u64,
+    cache_read: u64,
+    cache_write: u64,
+    output: u64,
+    thought: u64,
+    total_reported: Option<u64>,
+) -> u64 {
+    let base_sum = uncached_input
+        .saturating_add(cache_read)
+        .saturating_add(cache_write)
+        .saturating_add(output);
+    if thought > 0
+        && output >= thought
+        && total_reported.is_some_and(|total| {
+            base_sum == total || (base_sum <= total && base_sum.saturating_add(thought) > total)
+        })
+    {
+        output.saturating_sub(thought)
+    } else {
+        output
+    }
+}
+
 fn render_token_composition_card(aggregate: &AgentUsageAggregate, cx: &App) -> AnyElement {
     let is_dark = cx.theme().is_dark();
-    let input_total = aggregate.input_tokens.value.unwrap_or(0);
+    let uncached_input = aggregate.input_tokens.value.unwrap_or(0);
     let cache_read = aggregate.cached_tokens.value.unwrap_or(0);
     let cache_write = aggregate.cached_write_tokens.value.unwrap_or(0);
     let output = aggregate.output_tokens.value.unwrap_or(0);
     let thought = aggregate.thought_tokens.value.unwrap_or(0);
-    let uncached_input = input_total.saturating_sub(cache_read);
+    let visible_output = visible_output_tokens_without_thought_double_count(
+        uncached_input,
+        cache_read,
+        cache_write,
+        output,
+        thought,
+        aggregate.total_tokens.value,
+    );
 
     let c_uncached = theme::semantic_color("chart-3", is_dark);
     let c_cache_read = cx.theme().success;
@@ -2737,7 +2771,11 @@ fn render_token_composition_card(aggregate: &AgentUsageAggregate, cx: &App) -> A
             cache_write,
             c_cache_write,
         ),
-        (locale::text("Output", "输出", "輸出"), output, c_output),
+        (
+            locale::text("Output", "输出", "輸出"),
+            visible_output,
+            c_output,
+        ),
         (locale::text("Thought", "思考", "思考"), thought, c_thought),
     ];
 
@@ -4898,5 +4936,41 @@ mod tests {
         assert_eq!(quota_grid_columns(1280.0), 3);
         assert_eq!(quota_grid_columns(900.0), 2);
         assert_eq!(quota_grid_columns(600.0), 1);
+    }
+
+    #[test]
+    fn visible_output_avoids_double_counting_inclusive_thought_tokens() {
+        // Antigravity / Codex: output_tokens already includes thought_tokens,
+        // so input + cache_read + output == total.
+        assert_eq!(
+            visible_output_tokens_without_thought_double_count(
+                39_903,
+                1_017_401,
+                0,
+                12_000,
+                9_500,
+                Some(1_069_304),
+            ),
+            2_500
+        );
+
+        // Exclusive-thought adapter: total == input + output + thought.
+        assert_eq!(
+            visible_output_tokens_without_thought_double_count(
+                10_000,
+                0,
+                0,
+                3_000,
+                1_500,
+                Some(14_500),
+            ),
+            3_000
+        );
+
+        // Missing total_reported leaves output untouched.
+        assert_eq!(
+            visible_output_tokens_without_thought_double_count(10_000, 0, 0, 3_000, 1_500, None),
+            3_000
+        );
     }
 }

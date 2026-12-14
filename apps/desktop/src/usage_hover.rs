@@ -401,16 +401,23 @@ fn render_session_tab(
 
     // 2. Token Composition & Prompt Cache Diagnostics
     if let Some(u) = usage {
-        let raw_input = u.input_tokens.unwrap_or(0);
+        let uncached_input = u.input_tokens.unwrap_or(0);
         let cache_read = u.cached_read_tokens.unwrap_or(0);
         let cache_write = u.cached_write_tokens.unwrap_or(0);
         let output = u.output_tokens.unwrap_or(0);
         let thought = u.thought_tokens.unwrap_or(0);
-        let uncached_input = raw_input.saturating_sub(cache_read);
+        let visible_output = crate::usage::visible_output_tokens_without_thought_double_count(
+            uncached_input,
+            cache_read,
+            cache_write,
+            output,
+            thought,
+            u.total_tokens,
+        );
         let total_parts = uncached_input
             .saturating_add(cache_read)
             .saturating_add(cache_write)
-            .saturating_add(output)
+            .saturating_add(visible_output)
             .saturating_add(thought);
 
         if total_parts > 0 || u.total_tokens.unwrap_or(0) > 0 {
@@ -432,7 +439,7 @@ fn render_session_tab(
                 ),
                 (
                     locale::text_for(locale, "Output", "输出", "輸出"),
-                    output,
+                    visible_output,
                     theme.chart_3,
                 ),
                 (
@@ -519,7 +526,7 @@ fn render_session_tab(
             }
 
             // Prompt cache hit rate strip when input + cache data exists
-            let denom = raw_input.max(cache_read);
+            let denom = uncached_input.saturating_add(cache_read);
             if u.cached_read_tokens.is_some() && denom > 0 {
                 let hit_pct = ((cache_read as f64 / denom as f64) * 100.0).clamp(0.0, 100.0);
                 let hit_color = if hit_pct >= 50.0 {

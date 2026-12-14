@@ -125,6 +125,9 @@ pub enum AgentUsageObservationSource {
 /// adapters disagree with the schema in two different directions, and accounting
 /// is wrong by orders of magnitude when the difference is ignored:
 ///
+/// - `antigravity` (`agy_acp_server`) sums every LLM generation of a turn
+///   (including compaction calls) and resets on the next turn, so its prompt
+///   result is [`Turn`](Self::Turn)-scoped.
 /// - `claude-agent-acp` sums every API request of a turn but resets the tally on
 ///   each turn activation, so its numbers are [`Turn`](Self::Turn)-scoped.
 /// - `codex-acp` forwards Codex's `last_token_usage` and never its
@@ -185,6 +188,15 @@ pub struct AgentUsageReportingContract {
 /// from its own reading rather than dropped.
 pub fn agent_usage_reporting_contract(agent_id: &AgentId) -> AgentUsageReportingContract {
     match agent_id.as_str() {
+        // agy_acp_server (Google Antigravity ACP): `session/prompt` returns
+        // turn-scoped absolute totals summed across every LLM generation of the
+        // turn (including compaction calls) and resets on the next turn. Its
+        // `usage_update.used` is current context-window occupancy, per the
+        // schema.
+        "antigravity" => AgentUsageReportingContract {
+            counter_scope: AgentUsageCounterScope::Turn,
+            usage_update_is_request_total: false,
+        },
         // claude-agent-acp: `session.accumulatedUsage` is reset on turn
         // activation and summed across the turn's API requests. Its
         // `usage_update.used` is context occupancy, per the schema.

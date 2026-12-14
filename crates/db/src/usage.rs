@@ -1399,8 +1399,16 @@ fn decode_raw_fact(raw: RawUsageFact) -> VibexResult<AgentTurnUsageFact> {
         total_tokens: token_from_db(raw.cumulative_after[5])?,
     };
     let stored_scope: AgentUsageCounterScope = enum_from_db(raw.counter_scope)?;
-    let (counter_scope, delta) =
-        reproject_legacy_delta(&agent_id, stored_scope, delta, &cumulative_after);
+    let stored_coverage: AgentUsageCoverage = enum_from_db(raw.coverage)?;
+    let reported_fields = reported_fields_from_mask(raw.reported_fields);
+    let (counter_scope, delta, coverage) = reproject_legacy_delta(
+        &agent_id,
+        stored_scope,
+        stored_coverage,
+        reported_fields,
+        delta,
+        &cumulative_after,
+    );
     Ok(AgentTurnUsageFact {
         usage_execution_id: UsageExecutionId::parse(raw.usage_execution_id)?,
         message_submission_id: raw
@@ -1428,8 +1436,8 @@ fn decode_raw_fact(raw: RawUsageFact) -> VibexResult<AgentTurnUsageFact> {
         api_requests: token_from_db(raw.api_requests)?,
         context_window_used_tokens: token_from_db(raw.context_window_used_tokens)?,
         context_window_size_tokens: token_from_db(raw.context_window_size_tokens)?,
-        reported_fields: reported_fields_from_mask(raw.reported_fields),
-        coverage: enum_from_db(raw.coverage)?,
+        reported_fields,
+        coverage,
         last_source: raw.last_source.map(enum_from_db).transpose()?,
         reset_reason: raw.reset_reason,
         dispatched_at_ms: raw.dispatched_at_ms,
@@ -1444,26 +1452,46 @@ fn decode_raw_fact(raw: RawUsageFact) -> VibexResult<AgentTurnUsageFact> {
 /// tracked.
 ///
 /// Rows stored under the schema-mandated session contract hold a delta that was
-/// differenced against the stream checkpoint. When the agent is now known to
-/// report absolute per-turn or per-request readings, that delta cancelled out
-/// most of the turn's usage — or was dropped entirely when the reading fell and
-/// looked like a counter reset. `cumulative_after` still holds the raw reading,
-/// so the correct delta can be recovered from it without touching stored raw
-/// data. Rewriting is idempotent: re-derived rows already equal their reading.
+/// differenced against the stream checkpoint (or left `NULL` as `baseline_only`
+/// when no zero baseline was proven). When the agent is now known to report
+/// absolute per-turn or per-request readings, that delta cancelled out most of
+/// the turn's usage — or was dropped entirely when the reading fell and looked
+/// like a counter reset. `cumulative_after` still holds the raw reading, so the
+/// correct delta and coverage can be recovered from it without touching stored
+/// raw data. Rewriting is idempotent: re-derived rows already equal their
+/// reading.
 fn reproject_legacy_delta(
     agent_id: &AgentId,
     stored_scope: AgentUsageCounterScope,
+    stored_coverage: AgentUsageCoverage,
+    reported_fields: AgentUsageReportedFields,
     delta: AgentUsageTokenValues,
     cumulative_after: &AgentUsageTokenValues,
-) -> (AgentUsageCounterScope, AgentUsageTokenValues) {
+) -> (
+    AgentUsageCounterScope,
+    AgentUsageTokenValues,
+    AgentUsageCoverage,
+) {
     if !stored_scope.is_cumulative() {
-        return (stored_scope, delta);
+        return (stored_scope, delta, stored_coverage);
     }
     let resolved = agent_usage_counter_scope(agent_id);
     if resolved.is_cumulative() {
-        return (stored_scope, delta);
+        return (stored_scope, delta, stored_coverage);
     }
-    (resolved, merge_cumulative(&delta, cumulative_after))
+    let recovered = merge_cumulative(&delta, cumulative_after);
+    let coverage = if stored_coverage == AgentUsageCoverage::BaselineOnly
+        && recovered.any_reported()
+    {
+        if reported_fields.all() && recovered.values().into_iter().all(|value| value.is_some()) {
+            AgentUsageCoverage::Complete
+        } else {
+            AgentUsageCoverage::Partial
+        }
+    } else {
+        stored_coverage
+    };
+    (resolved, recovered, coverage)
 }
 
 fn token_to_db(value: Option<u64>) -> VibexResult<Option<i64>> {
@@ -1848,6 +1876,7 @@ mod tests {
         // Every adapter registered as an absolute per-turn or per-request
         // reading, paired with the scope that registration resolves to.
         for (agent_id, expected_scope) in [
+            ("antigravity", AgentUsageCounterScope::Turn),
             ("codex", AgentUsageCounterScope::Request),
             ("deepseek-harness", AgentUsageCounterScope::Turn),
         ] {
@@ -1891,6 +1920,90 @@ mod tests {
             assert_eq!(fact.delta.input_tokens, fact.cumulative_after.input_tokens);
             cleanup(&path);
         }
+    }
+
+    #[test]
+    fn legacy_antigravity_baseline_only_row_reprojects_coverage_and_delta() {
+        let path = temp_db("legacy-antigravity-baseline-only");
+        let mut conn = open_database(&path).unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let execution = seeded(&conn, "legacy-antigravity-baseline-only").dispatched_at(2_000);
+        AgentUsageRepository::apply_observation(
+            &mut conn,
+            &observation(
+                execution.clone(),
+                1,
+                5_000,
+                AgentUsageCounterOrigin::Resumed,
+            ),
+        )
+        .unwrap();
+
+        // Simulate a legacy resumed Antigravity turn stored under `session`
+        // scope as `baseline_only` with all delta columns NULL.
+        conn.execute(
+            "
+            UPDATE agent_turn_usage_facts
+            SET agent_id = 'antigravity',
+                counter_scope = 'session',
+                coverage = 'baseline_only',
+                total_delta = NULL,
+                input_delta = NULL,
+                output_delta = NULL,
+                cached_read_delta = NULL,
+                cached_write_delta = NULL,
+                thought_delta = NULL,
+                api_requests = NULL
+            WHERE usage_execution_id = ?1
+            ",
+            params![execution.usage_execution_id.as_str()],
+        )
+        .unwrap();
+
+        let fact = AgentUsageRepository::get_fact(&conn, &execution.usage_execution_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fact.counter_scope, AgentUsageCounterScope::Turn);
+        assert_eq!(fact.coverage, AgentUsageCoverage::Partial);
+        assert_eq!(fact.delta.total_tokens, Some(5_000));
+        assert_eq!(fact.delta.input_tokens, fact.cumulative_after.input_tokens);
+        assert_eq!(
+            fact.delta.output_tokens,
+            fact.cumulative_after.output_tokens
+        );
+
+        // When all 6 token fields were reported on the legacy baseline_only row,
+        // reprojection promotes coverage to Complete.
+        conn.execute(
+            "
+            UPDATE agent_turn_usage_facts
+            SET cumulative_thought_after = 300,
+                cumulative_cached_write_after = 100,
+                reported_fields = ?2
+            WHERE usage_execution_id = ?1
+            ",
+            params![
+                execution.usage_execution_id.as_str(),
+                reported_fields_to_mask(AgentUsageReportedFields {
+                    input_tokens: true,
+                    output_tokens: true,
+                    thought_tokens: true,
+                    cached_read_tokens: true,
+                    cached_write_tokens: true,
+                    total_tokens: true,
+                }),
+            ],
+        )
+        .unwrap();
+
+        let complete_fact = AgentUsageRepository::get_fact(&conn, &execution.usage_execution_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(complete_fact.counter_scope, AgentUsageCounterScope::Turn);
+        assert_eq!(complete_fact.coverage, AgentUsageCoverage::Complete);
+        assert_eq!(complete_fact.delta.thought_tokens, Some(300));
+        assert_eq!(complete_fact.delta.cached_write_tokens, Some(100));
+        cleanup(&path);
     }
 
     #[test]

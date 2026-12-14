@@ -118,7 +118,8 @@ use crate::antigravity::{
     ANTIGRAVITY_AGENT_ID, AntigravityOrphanedTaskOutcome, AntigravityOrphanedTaskSettlement,
     AntigravityTurnBaseline, antigravity_gemini_home, detect_antigravity_orphaned_task_completion,
     format_antigravity_orphaned_tasks_prompt_notice, lookup_antigravity_step_description,
-    prepare_antigravity_turn_guard, session_request_meta as antigravity_session_request_meta,
+    prepare_antigravity_turn_guard, read_antigravity_turn_usage_since,
+    session_request_meta as antigravity_session_request_meta,
 };
 use crate::auth::{append_known_terminal_auth_fallback, parse_initialize_auth_catalog};
 use crate::claude::{claude_config_home, find_claude_transcript};
@@ -5198,12 +5199,31 @@ impl AcpSessionAttachment {
             .is_some_and(|usage| self.merge_and_publish_usage(usage, true))
     }
 
-    fn merge_prompt_response_usage(&self, response: &Value) -> bool {
+    fn merge_prompt_response_usage_with_presence(&self, response: &Value) -> (bool, bool) {
         let decoded = decode_prompt_response_usage(response);
         emit_usage_decode_diagnostics(&decoded.diagnostics);
-        decoded
-            .usage
-            .is_some_and(|usage| self.merge_and_publish_usage(usage, false))
+        match decoded.usage {
+            Some(usage) => (true, self.merge_and_publish_usage(usage, false)),
+            None => (false, false),
+        }
+    }
+
+    #[cfg(test)]
+    fn merge_prompt_response_usage(&self, response: &Value) -> bool {
+        self.merge_prompt_response_usage_with_presence(response).1
+    }
+
+    fn merge_antigravity_fallback_usage(&self, cumulative: AgentUsageTokenValues) -> bool {
+        self.merge_and_publish_usage(
+            DecodedAcpUsage {
+                cumulative,
+                context_window_used_tokens: None,
+                context_window_size_tokens: None,
+                declared_scope: Some(AgentUsageCounterScope::Turn),
+                source: AgentUsageObservationSource::PromptResponse,
+            },
+            false,
+        )
     }
 
     fn runtime_attachment_snapshot(
@@ -21631,6 +21651,16 @@ impl AcpClient for AcpRuntimeClient {
         } else {
             None
         };
+        let antigravity_usage_fallback =
+            antigravity_orphan_guard
+                .as_ref()
+                .map(|(gemini_home, native_session_id, baseline)| {
+                    (
+                        gemini_home.clone(),
+                        native_session_id.clone(),
+                        baseline.turn_max_gen_idx,
+                    )
+                });
         let sink = match request.event_sender.clone() {
             Some(sender) => TurnSink::Channel(sender),
             None => TurnSink::Buffer(Vec::new()),
@@ -21843,6 +21873,20 @@ impl AcpClient for AcpRuntimeClient {
                 });
             }
             Err(err) => {
+                if let Some((gemini_home, native_session_id, baseline_max_gen_idx)) =
+                    antigravity_usage_fallback
+                    && let Ok(Some(fallback_usage)) = tokio::task::spawn_blocking(move || {
+                        read_antigravity_turn_usage_since(
+                            &gemini_home,
+                            &native_session_id,
+                            baseline_max_gen_idx,
+                        )
+                    })
+                    .await
+                    && payload.merge_antigravity_fallback_usage(fallback_usage)
+                {
+                    process.publish_attachment_payload(&payload);
+                }
                 let status = usage_status_for_error(&err);
                 let emit_final = err.code != OPENCODE_MODEL_API_ERROR_CODE
                     && err.code != ANTIGRAVITY_ORPHANED_TASK_WAIT_ERROR_CODE;
@@ -21867,7 +21911,22 @@ impl AcpClient for AcpRuntimeClient {
             payload.exhaust_active_retries(Some(error.message.clone()));
             payload.record_provider_terminal_error(error.clone());
         }
-        let usage_changed = payload.merge_prompt_response_usage(&response);
+        let (had_prompt_usage, mut usage_changed) =
+            payload.merge_prompt_response_usage_with_presence(&response);
+        if !had_prompt_usage
+            && let Some((gemini_home, native_session_id, baseline_max_gen_idx)) =
+                antigravity_usage_fallback
+            && let Ok(Some(fallback_usage)) = tokio::task::spawn_blocking(move || {
+                read_antigravity_turn_usage_since(
+                    &gemini_home,
+                    &native_session_id,
+                    baseline_max_gen_idx,
+                )
+            })
+            .await
+        {
+            usage_changed |= payload.merge_antigravity_fallback_usage(fallback_usage);
+        }
         let has_pending_permissions = payload.has_pending_permissions();
         let stop_reason = response
             .get("stopReason")
@@ -25404,6 +25463,12 @@ mod tests {
         let zcode = agent_usage_reporting_contract(&AgentId::parse("zcode").unwrap());
         assert_eq!(zcode.counter_scope, AgentUsageCounterScope::Turn);
         assert!(!zcode.usage_update_is_request_total);
+
+        // agy_acp_server sums per-turn usage on `session/prompt` results while
+        // `usage_update.used` reports current context-window occupancy.
+        let antigravity = agent_usage_reporting_contract(&AgentId::parse("antigravity").unwrap());
+        assert_eq!(antigravity.counter_scope, AgentUsageCounterScope::Turn);
+        assert!(!antigravity.usage_update_is_request_total);
 
         let unknown = agent_usage_reporting_contract(&AgentId::parse("gemini").unwrap());
         assert_eq!(unknown.counter_scope, AgentUsageCounterScope::Session);

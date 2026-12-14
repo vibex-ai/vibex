@@ -799,11 +799,10 @@ pub fn build_session_context_map(
 
     // Cache hit diagnostics from live usage snapshot.
     let (cache_read_tokens, uncached_input_tokens, cache_hit_ratio) = if let Some(u) = token_usage {
-        let raw_in = u.input_tokens.unwrap_or(0);
+        let uncached = u.input_tokens.unwrap_or(0);
         let cache_read = u.cached_read_tokens.unwrap_or(0);
-        let denom = raw_in.max(cache_read);
+        let denom = uncached.saturating_add(cache_read);
         if u.cached_read_tokens.is_some() && denom > 0 {
-            let uncached = raw_in.saturating_sub(cache_read);
             let ratio = (cache_read as f64 / denom as f64).clamp(0.0, 1.0);
             (Some(cache_read), Some(uncached), Some(ratio))
         } else {
@@ -1527,7 +1526,7 @@ mod tests {
         ];
 
         let usage = AgentTokenUsage {
-            input_tokens: Some(40_000),
+            input_tokens: Some(4_000),
             cached_read_tokens: Some(36_000),
             context_window_used_tokens: Some(50_000),
             context_window_size_tokens: Some(1_000_000),
@@ -1542,6 +1541,8 @@ mod tests {
         assert_eq!(map.free_tokens, Some(950_000));
         assert_eq!(map.turn_count, 1);
         assert_eq!(map.tool_call_count, 3); // deduplicated tool + command + file op
+        assert_eq!(map.uncached_input_tokens, Some(4_000));
+        assert_eq!(map.cache_read_tokens, Some(36_000));
         assert!((map.cache_hit_ratio.unwrap() - 0.9).abs() < 0.001);
 
         let sum_parts: u64 = map.parts.iter().map(|p| p.tokens).sum();
@@ -1556,6 +1557,21 @@ mod tests {
                 .any(|i| i.tag == ContextItemTag::Compacted)
         );
         assert!(system.items.iter().any(|i| i.key == "prompt_baseline"));
+
+        // High cache hit where cached_read >> uncached input (typical Antigravity turn)
+        // must preserve uncached_input_tokens instead of saturating to 0 / 100%.
+        let high_cache_usage = AgentTokenUsage {
+            input_tokens: Some(39_903),
+            cached_read_tokens: Some(1_017_401),
+            context_window_used_tokens: Some(50_000),
+            context_window_size_tokens: Some(1_000_000),
+            ..Default::default()
+        };
+        let high_cache_map = build_session_context_map(&items, Some(&high_cache_usage));
+        assert_eq!(high_cache_map.uncached_input_tokens, Some(39_903));
+        assert_eq!(high_cache_map.cache_read_tokens, Some(1_017_401));
+        let expected_ratio = 1_017_401.0 / (39_903.0 + 1_017_401.0);
+        assert!((high_cache_map.cache_hit_ratio.unwrap() - expected_ratio).abs() < 0.0001);
     }
 
     #[test]
