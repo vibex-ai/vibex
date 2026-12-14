@@ -19,10 +19,15 @@
 //! - Windows sources match case-insensitively and accept both separators. When
 //!   source and target styles differ, separators inside the matched path token
 //!   are converted (`C:\u\app\src\a.rs` → `/home/u/app/src/a.rs`).
-//! - `file://` URIs are percent-decoded for matching and re-encoded.
+//!   An embedded path that follows a quote extends to the closing quote, so
+//!   quoted paths with spaces convert completely.
+//! - `file://` URIs are percent-decoded for matching and re-encoded; a
+//!   `?query` or `#fragment` is kept verbatim.
 //! - String values that parse as JSON objects or arrays are rewritten
 //!   recursively and re-serialised (JSON-in-JSON, for example Codex
-//!   `function_call.arguments`).
+//!   `function_call.arguments`). Other string leaves and object keys that
+//!   look like a single path are rewritten as a whole path first, so
+//!   `C:\u\app\my folder\a.rs` converts past the space.
 
 use std::borrow::Cow;
 
@@ -259,11 +264,25 @@ impl PathRewriter {
     /// Whole-string rewrite of an absolute path (or `file://` URI); `None`
     /// when no root covers it.
     pub fn rewrite_path(&self, raw: &str) -> Option<String> {
-        if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("file://") {
+        if starts_with_ignore_ascii_case(raw, "file://") {
             let (consumed, rewritten) = self.rewrite_file_uri_at(raw, 0)?;
-            return (consumed == raw.len()).then_some(rewritten);
+            let suffix = &raw[consumed..];
+            return (suffix.is_empty() || suffix.starts_with(['?', '#']))
+                .then(|| format!("{rewritten}{suffix}"));
         }
         self.rewrite_plain_path(raw)
+    }
+
+    /// Rewrites a string that may be one whole path (a JSON leaf or key):
+    /// as a whole path when it plausibly is one, otherwise every embedded
+    /// occurrence.
+    fn rewrite_leaf_text<'a>(&self, raw: &'a str) -> Cow<'a, str> {
+        if looks_like_single_path(raw)
+            && let Some(rewritten) = self.rewrite_path(raw)
+        {
+            return Cow::Owned(rewritten);
+        }
+        self.rewrite_text(raw)
     }
 
     fn rewrite_plain_path(&self, raw: &str) -> Option<String> {
@@ -327,7 +346,17 @@ impl PathRewriter {
             if pair.source_style == pair.target_style {
                 return Some((len, pair.target.clone()));
             }
-            let token_end = len + token_len(&tail[len..]);
+            let rest = &tail[len..];
+            // A quoted path runs to the closing quote on the same line.
+            let quoted_len = text[..pos]
+                .chars()
+                .next_back()
+                .filter(|quote| matches!(quote, '"' | '\''))
+                .and_then(|quote| {
+                    rest.find([quote, '\n'])
+                        .filter(|&end| rest[end..].starts_with(quote))
+                });
+            let token_end = len + quoted_len.unwrap_or_else(|| token_len(rest));
             let rest = &tail[len..token_end];
             return Some((
                 token_end,
@@ -339,14 +368,13 @@ impl PathRewriter {
 
     fn rewrite_file_uri_at(&self, text: &str, pos: usize) -> Option<(usize, String)> {
         let tail = &text[pos..];
-        if tail.len() < 7 || !tail[..7].eq_ignore_ascii_case("file://") {
+        if !starts_with_ignore_ascii_case(tail, "file://") {
             return None;
         }
         let after_scheme = &tail[7..];
         let host_len = if after_scheme.starts_with('/') {
             0
-        } else if after_scheme.len() >= 10 && after_scheme[..10].eq_ignore_ascii_case("localhost/")
-        {
+        } else if starts_with_ignore_ascii_case(after_scheme, "localhost/") {
             9
         } else {
             return None;
@@ -378,8 +406,9 @@ impl PathRewriter {
     }
 
     /// Rewrites one JSON string leaf: JSON objects/arrays encoded inside the
-    /// string are rewritten recursively and re-serialised, anything else is
-    /// rewritten as text. `None` when nothing changed.
+    /// string are rewritten recursively and re-serialised, a string that
+    /// looks like a single path is rewritten as a whole path, anything else
+    /// as text. `None` when nothing changed.
     pub fn rewrite_string_leaf(&self, raw: &str) -> Option<String> {
         let trimmed = raw.trim_start();
         if (trimmed.starts_with('{') || trimmed.starts_with('['))
@@ -391,7 +420,7 @@ impl PathRewriter {
                 .then(|| serde_json::to_string(&nested).ok())
                 .flatten();
         }
-        match self.rewrite_text(raw) {
+        match self.rewrite_leaf_text(raw) {
             Cow::Borrowed(_) => None,
             Cow::Owned(changed) => Some(changed),
         }
@@ -425,7 +454,7 @@ impl PathRewriter {
                 }
                 let renamed: Vec<(String, String)> = map
                     .keys()
-                    .filter_map(|key| match self.rewrite_text(key) {
+                    .filter_map(|key| match self.rewrite_leaf_text(key) {
                         Cow::Owned(new_key) if !map.contains_key(&new_key) => {
                             Some((key.clone(), new_key))
                         }
@@ -506,6 +535,31 @@ fn is_separator(ch: char) -> bool {
     ch == '/' || ch == '\\'
 }
 
+/// ASCII case-insensitive prefix test that never slices inside a character.
+fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+    text.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+/// Whether a whole string plausibly is one path (possibly with spaces in
+/// its components) rather than a command line or prose: no shell
+/// metacharacters or control characters, and no later word that starts an
+/// option, another absolute path, or a URI.
+fn looks_like_single_path(raw: &str) -> bool {
+    if raw
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '"' | '\'' | '`' | '|' | '&' | ';' | '<' | '>'))
+    {
+        return false;
+    }
+    !raw.split(' ').skip(1).any(|word| {
+        word.starts_with(['-', '/', '\\'])
+            || PathStyle::detect(word) == PathStyle::Windows
+            || starts_with_ignore_ascii_case(word, "file:")
+    })
+}
+
 /// Strips trailing separators. `/` becomes empty and is therefore never used
 /// as a root; a bare drive stays `C:`.
 fn trim_root(root: &str) -> &str {
@@ -579,9 +633,14 @@ fn token_len(rest: &str) -> usize {
     rest.find(is_token_terminator).unwrap_or(rest.len())
 }
 
+/// Length of a `file://` URI path; a `?query` or `#fragment` ends it.
 fn uri_token_len(rest: &str) -> usize {
     rest.find(|ch: char| {
-        ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | '<' | '>' | ')' | ']' | '}')
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '"' | '\'' | '`' | '<' | '>' | ')' | ']' | '}' | '?' | '#'
+            )
     })
     .unwrap_or(rest.len())
 }
@@ -714,6 +773,82 @@ mod tests {
         assert_eq!(
             map.rewrite_text("file://server/src/my%20app/a.rs"),
             "file://server/src/my%20app/a.rs"
+        );
+    }
+
+    #[test]
+    fn file_uri_query_and_fragment_are_kept_verbatim() {
+        let map = PathRewriteMap::single("/src/app", "/dst/app").compile();
+        assert_eq!(
+            map.rewrite_path("file:///src/app/a.rs#L10").as_deref(),
+            Some("file:///dst/app/a.rs#L10")
+        );
+        assert_eq!(
+            map.rewrite_path("file:///src/app/a.rs?line=3#L3")
+                .as_deref(),
+            Some("file:///dst/app/a.rs?line=3#L3")
+        );
+        assert_eq!(
+            map.rewrite_text("open file:///src/app/a.rs#L10-L12 and file:///src/app?x=1."),
+            "open file:///dst/app/a.rs#L10-L12 and file:///dst/app?x=1."
+        );
+        assert_eq!(map.rewrite_path("file:///src/app/a.rs junk"), None);
+        let to_windows = PathRewriteMap::single("/src/app", r"C:\w\app").compile();
+        assert_eq!(
+            to_windows.rewrite_text("file:///src/app/a.rs#L1"),
+            "file:///C:/w/app/a.rs#L1"
+        );
+        // Non-ASCII text right after an `f` never panics on a char boundary.
+        assert_eq!(map.rewrite_text("f€€ file€"), "f€€ file€");
+        assert_eq!(map.rewrite_path("fi€"), None);
+    }
+
+    #[test]
+    fn paths_with_spaces_convert_completely_across_styles() {
+        let map = PathRewriteMap::single(r"C:\Users\me\app", "/home/me/app").compile();
+        assert_eq!(
+            map.rewrite_string_leaf(r"C:\Users\me\app\my folder\a.rs")
+                .as_deref(),
+            Some("/home/me/app/my folder/a.rs")
+        );
+        assert_eq!(
+            map.rewrite_text(r#"type "C:\Users\me\app\my folder\a.rs" now"#),
+            r#"type "/home/me/app/my folder/a.rs" now"#
+        );
+        assert_eq!(
+            map.rewrite_text(r"open 'C:\Users\me\app\a b\c.rs' C:\Users\me\app\d e"),
+            r"open '/home/me/app/a b/c.rs' /home/me/app/d e"
+        );
+        // A command line is not one path: only the root token converts.
+        assert_eq!(
+            map.rewrite_string_leaf(r"C:\Users\me\app\run.bat --out C:\tmp\x")
+                .as_deref(),
+            Some(r"/home/me/app/run.bat --out C:\tmp\x")
+        );
+        let mut value = json!({
+            "file_path": r"C:\Users\me\app\my folder\a.rs",
+            "changes": { r"C:\Users\me\app\my folder\b.rs": {"type": "add"} }
+        });
+        assert!(map.rewrite_json(&mut value));
+        assert_eq!(value["file_path"], "/home/me/app/my folder/a.rs");
+        assert!(
+            value["changes"]
+                .get("/home/me/app/my folder/b.rs")
+                .is_some()
+        );
+
+        let reverse = PathRewriteMap::single("/home/me/app", r"D:\w\app").compile();
+        assert_eq!(
+            reverse
+                .rewrite_string_leaf("/home/me/app/my folder/a.rs")
+                .as_deref(),
+            Some(r"D:\w\app\my folder\a.rs")
+        );
+        assert_eq!(
+            reverse
+                .rewrite_string_leaf("/home/me/app/x.sh /etc/hosts")
+                .as_deref(),
+            Some(r"D:\w\app\x.sh /etc/hosts")
         );
     }
 

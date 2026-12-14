@@ -112,7 +112,7 @@ WorkspaceSnapshotManifest {
   exclusions: SnapshotExclusionSummary, secretFindings: [SecretFinding], limits: SnapshotLimits }
 SnapshotRoot { rootId, kind: primary | managed_worktree | external_worktree,
   path, branch?, head?, managedWorktreeName? }
-SnapshotGit { mode: none | head | all, bundlePart?: partId, refs: [{name, oid}],
+SnapshotGit { mode: none | head | all, objectFormat: sha1 | sha256, bundlePart?: partId, refs: [{name, oid}],
   prerequisites: [oid], stashes: [{index, oid, message}],
   indexTrees: [{rootId, treeOid}], worktrees: [{rootId, path, branch?, head, detached, locked}] }
 SnapshotRootFiles { rootId, entries: [FileEntry], deletions: [relPath] }
@@ -727,8 +727,10 @@ in move mode; importing sessions before files commit.
 - **Secrets.** Scan before send; findings carry no values; ignored secret-bearing files
   need human approval for workers; `Debug` redacts `dataBase64`, env values, and commands
   (as `SessionCloneUploadArtifactChunkRequest` does **[V]**).
-- **Path safety.** Reject absolute/`..`/NUL paths and case collisions; never follow
-  symlinks when packing, materialising, collecting artifacts, or wiping.
+- **Path safety.** Reject absolute/`..`/NUL paths, any `.git` segment (case-insensitive,
+  including NTFS/HFS+ aliases such as `.git.`, `GIT~1`, `.git::$DATA`) and case
+  collisions; never follow symlinks when packing, materialising, collecting artifacts,
+  or wiping. Restore bounds every manifest-declared size by the hard limits.
 - **Relay.** All payloads stay inside the existing E2EE envelope; chunk sizing
   respects the 2 MiB frame and 16 MiB/s room bandwidth defaults **[V]**; the Relay
   sees only ciphertext sizes (a size side channel — documented, not mitigated in v1).

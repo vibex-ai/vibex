@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 use vibex_core::VibexResult;
 
 use crate::fsutil::{io_error, remove_tree};
-use crate::git::Git;
+use crate::git::{Git, ObjectFormat};
 
 pub const STAGING_REPO_PREFIX: &str = "vibex-snapshot-";
 pub const STAGING_REPO_SUFFIX: &str = ".git";
@@ -29,6 +29,7 @@ impl StagingRepo {
         staging_root: &Path,
         snapshot_id: &str,
         source_objects: &Path,
+        object_format: ObjectFormat,
     ) -> VibexResult<Self> {
         fs::create_dir_all(staging_root)
             .map_err(|error| io_error("snapshot_staging_failed", staging_root, &error))?;
@@ -37,15 +38,13 @@ impl StagingRepo {
         ));
         let _ = remove_tree(&path);
         let repo = Self { path };
-        Git::new(staging_root, "snapshot_staging_failed").run(
-            "init_staging",
-            &[
-                "init".as_ref(),
-                "--bare".as_ref(),
-                "-q".as_ref(),
-                repo.path.as_os_str(),
-            ],
-        )?;
+        // The alternates only resolve when both stores use one object format.
+        let mut init: Vec<std::ffi::OsString> = vec!["init".into(), "--bare".into(), "-q".into()];
+        if let Some(flag) = object_format.init_flag() {
+            init.push(flag.into());
+        }
+        init.push(repo.path.clone().into_os_string());
+        Git::new(staging_root, "snapshot_staging_failed").run("init_staging", &init)?;
         let info = repo.path.join("objects").join("info");
         fs::create_dir_all(&info)
             .map_err(|error| io_error("snapshot_staging_failed", &info, &error))?;
@@ -96,14 +95,42 @@ pub fn sweep_stale_staging_repos(staging_root: &Path, min_age: Duration) -> usiz
         if !metadata.is_dir() {
             continue;
         }
-        let old_enough = metadata
-            .modified()
-            .ok()
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_none_or(|age| age >= min_age);
-        if old_enough && remove_tree(&entry.path()).is_ok() {
+        if is_stale(metadata.modified().ok(), now, min_age) && remove_tree(&entry.path()).is_ok() {
             removed += 1;
         }
     }
     removed
+}
+
+/// Whether a staging repository last modified at `modified` is at least
+/// `min_age` old. A modification time after `now` (a pack that started after
+/// the sweep read the clock, or clock skew) is never stale; an unknown one is
+/// stale only for an unconditional (`min_age == 0`) sweep.
+fn is_stale(modified: Option<SystemTime>, now: SystemTime, min_age: Duration) -> bool {
+    match modified {
+        Some(modified) => now.duration_since(modified).is_ok_and(|age| age >= min_age),
+        None => min_age.is_zero(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn future_modification_times_are_never_stale() {
+        let now = SystemTime::now();
+        let hour = Duration::from_secs(3600);
+        assert!(!is_stale(
+            Some(now + Duration::from_secs(5)),
+            now,
+            Duration::ZERO
+        ));
+        assert!(!is_stale(Some(now + hour), now, hour));
+        assert!(is_stale(Some(now), now, Duration::ZERO));
+        assert!(is_stale(Some(now - hour), now, hour));
+        assert!(!is_stale(Some(now - Duration::from_secs(5)), now, hour));
+        assert!(is_stale(None, now, Duration::ZERO));
+        assert!(!is_stale(None, now, hour));
+    }
 }

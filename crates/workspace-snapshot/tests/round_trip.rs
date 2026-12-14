@@ -7,9 +7,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use vibex_core::PathStyle;
 use vibex_core::workspace_snapshot::{
     SnapshotExclusionReason, SnapshotFileEntry, SnapshotFileKind, SnapshotFileOrigin,
-    SnapshotGitMode, SnapshotRootKind, SnapshotSelection, SnapshotSymlinkPolicy,
+    SnapshotGitMode, SnapshotObjectFormat, SnapshotPartKind, SnapshotRootKind, SnapshotSelection,
+    SnapshotSymlinkPolicy, WorkspaceSnapshotManifest,
 };
 use vibex_workspace_snapshot::{
     MANIFEST_FILE_NAME, ManagedWorktreeHint, PackOptions, RestoreOptions, STAGING_REPO_PREFIX,
@@ -338,6 +340,10 @@ fn all_mode_round_trip_restores_refs_stashes_index_overlay_and_worktrees() {
     // Restore onto a fresh location.
     let target_base = fx.base.parent().unwrap().join("dst-machine");
     let primary_target = target_base.join("app");
+    // Existing empty targets are accepted for the primary and every worktree.
+    fs::create_dir_all(&primary_target).unwrap();
+    fs::create_dir_all(target_base.join("worktrees").join("app-feature-a")).unwrap();
+    fs::create_dir_all(target_base.join("app-hotfix")).unwrap();
     let mut options = RestoreOptions::new(&primary_target);
     options.worktree_targets = BTreeMap::from([(
         managed_root.root_id.clone(),
@@ -484,6 +490,109 @@ fn restore_refuses_existing_targets_and_corrupt_or_unsafe_manifests() {
         assert!(!fresh.exists());
     }
 
+    // Crafted manifests are rejected before anything is created.
+    let expect_rejected =
+        |label: &str, code: &str, mutate: &dyn Fn(&mut WorkspaceSnapshotManifest)| {
+            let mut manifest: WorkspaceSnapshotManifest = serde_json::from_str(&original).unwrap();
+            mutate(&mut manifest);
+            fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            let error = restore_workspace_snapshot(&snapshot_dir, &RestoreOptions::new(&fresh))
+                .expect_err(label);
+            assert_eq!(error.code, code, "{label}: {error:?}");
+            assert!(!fresh.exists(), "{label}: nothing is created");
+        };
+    // `.git` overlay entries would rewrite git config/hooks (command
+    // execution during read-tree/stash/worktree add), in any spelling a
+    // filesystem resolves to `.git`.
+    for bad in [
+        ".git/config",
+        ".GIT/config",
+        ".Git/hooks/post-checkout",
+        "GIT~1/config",
+        ".git./config",
+        ".git /config",
+        ".git::$INDEX_ALLOCATION/config",
+        ".g\u{200c}it/config",
+        "sub/.git",
+    ] {
+        expect_rejected(bad, "snapshot_path_invalid", &|manifest| {
+            manifest.files[0].entries[0].rel_path = bad.to_string();
+        });
+    }
+    // Deleting a worktree's `.git` pointer file.
+    expect_rejected(
+        "worktree .git deletion",
+        "snapshot_path_invalid",
+        &|manifest| {
+            let worktree = manifest
+                .files
+                .iter_mut()
+                .find(|files| files.root_id != "primary")
+                .unwrap();
+            worktree.deletions.push(".git".to_string());
+        },
+    );
+    // Sizes the manifest declares are bounded before any allocation.
+    let blob_pack_index = |manifest: &WorkspaceSnapshotManifest| {
+        manifest
+            .parts
+            .iter()
+            .position(|part| part.kind == SnapshotPartKind::BlobPack)
+            .unwrap()
+    };
+    expect_rejected("huge blob size", "snapshot_limit_exceeded", &|manifest| {
+        let index = blob_pack_index(manifest);
+        manifest.parts[index].blob_index[0].size = 64 << 30;
+    });
+    expect_rejected(
+        "manifest limits above the ceilings are capped",
+        "snapshot_limit_exceeded",
+        &|manifest| {
+            manifest.limits.max_file_bytes = u64::MAX;
+            let index = blob_pack_index(manifest);
+            manifest.parts[index].blob_index[0].size = u64::MAX / 2;
+        },
+    );
+    expect_rejected("file count", "snapshot_limit_exceeded", &|manifest| {
+        manifest.limits.max_file_count = 1;
+    });
+    expect_rejected("bundle bytes", "snapshot_limit_exceeded", &|manifest| {
+        manifest.limits.max_bundle_bytes = 1;
+    });
+    expect_rejected("total bytes", "snapshot_limit_exceeded", &|manifest| {
+        manifest.limits.max_total_bytes = 1;
+    });
+    // A blob that decodes to fewer bytes than its (bounded) claimed size is
+    // corrupt; the claim is never preallocated.
+    expect_rejected("lying blob size", "snapshot_part_corrupt", &|manifest| {
+        let index = blob_pack_index(manifest);
+        manifest.parts[index].blob_index[0].size = 200 << 20;
+    });
+    // The bundle must be a verified, listed git bundle part.
+    expect_rejected(
+        "bundle part kind",
+        "snapshot_manifest_invalid",
+        &|manifest| {
+            let index = blob_pack_index(manifest);
+            let blob_pack_id = manifest.parts[index].part_id.clone();
+            manifest.git.as_mut().unwrap().bundle_part = Some(blob_pack_id);
+        },
+    );
+    // A default worktree target derived from a crafted POSIX source path must
+    // stay next to the primary (`C:evil` would be drive-relative on Windows).
+    for bad in ["/src/C:evil", "/src/..", "/src/.GIT"] {
+        expect_rejected(bad, "snapshot_manifest_invalid", &|manifest| {
+            manifest.source.path_style = PathStyle::Posix;
+            let root = manifest
+                .source
+                .roots
+                .iter_mut()
+                .find(|root| root.kind == SnapshotRootKind::ExternalWorktree)
+                .unwrap();
+            root.path = bad.to_string();
+        });
+    }
+
     // Corrupt part.
     fs::write(&manifest_path, &original).unwrap();
     let manifest = read_manifest(&snapshot_dir).unwrap();
@@ -538,6 +647,17 @@ fn symlink_entries_restore_or_fail_actionably_unless_skipped() {
         origin: SnapshotFileOrigin::Untracked,
         link_target: Some("README.md".to_string()),
     });
+    // On POSIX `\` is an ordinary byte of a link target and must verify.
+    if cfg!(unix) {
+        primary.entries.push(SnapshotFileEntry {
+            rel_path: "backslash-link".to_string(),
+            kind: SnapshotFileKind::Symlink,
+            size: 8,
+            sha256: sha256_hex(b"odd\\name"),
+            origin: SnapshotFileOrigin::Untracked,
+            link_target: Some("odd\\name".to_string()),
+        });
+    }
     fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
 
     let target_base = fx.base.parent().unwrap().join("dst");
@@ -681,6 +801,158 @@ fn stale_staging_repositories_are_swept_by_prefix() {
     );
     assert_eq!(sweep_stale_staging_repos(temp.path(), Duration::ZERO), 1);
     assert!(temp.path().join("unrelated.git").exists());
+}
+
+fn tiny_repo(base: &Path, extra_init: &[&str]) -> Option<PathBuf> {
+    let repo = base.join("src").join("tiny");
+    fs::create_dir_all(&repo).unwrap();
+    let init = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["init", "-q", "-b", "main"])
+        .args(extra_init)
+        .output()
+        .expect("spawn git");
+    if !init.status.success() {
+        return None;
+    }
+    git(&repo, &["config", "core.autocrlf", "false"]);
+    Some(repo)
+}
+
+#[test]
+fn tracked_directory_replaced_by_a_file_restores_and_clean_large_files_stay_out() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = tiny_repo(temp.path(), &[]).expect("git init");
+    write(&repo.join("dir/file.txt"), b"inside\n");
+    write(&repo.join("big.txt"), &[b'a'; 100]);
+    write(&repo.join("big-modified.txt"), &[b'b'; 100]);
+    write(&repo.join("skip/tracked.txt"), b"tracked and clean\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "initial"]);
+    fs::remove_dir_all(repo.join("dir")).unwrap();
+    write(&repo.join("dir"), b"now a file\n");
+    write(&repo.join("big-modified.txt"), &[b'c'; 100]);
+    write(&repo.join("skip/huge.bin"), &[0u8; 100]);
+
+    let mut options = PackOptions::new(temp.path().join("runtime-tmp"));
+    options.selection.exclude_globs = vec!["skip/**".to_string()];
+    options.selection.max_file_bytes = Some(32);
+    let snapshot_dir = temp.path().join("snapshot");
+    let packed = pack_workspace_snapshot(&repo, &snapshot_dir, &options).expect("pack");
+    let exclusions: Vec<(&str, SnapshotExclusionReason)> = packed
+        .manifest
+        .exclusions
+        .entries
+        .iter()
+        .map(|exclusion| (exclusion.rel_path.as_str(), exclusion.reason))
+        .collect();
+    // Clean tracked files are never read, sized or reported; an excluded
+    // file is reported as excluded, not as too large.
+    assert_eq!(
+        exclusions,
+        [
+            ("big-modified.txt", SnapshotExclusionReason::TooLarge),
+            ("skip/huge.bin", SnapshotExclusionReason::ExcludeGlob),
+        ]
+    );
+    let files = packed.manifest.root_files("primary").unwrap();
+    assert_eq!(files.deletions, ["dir/file.txt"]);
+    assert!(files.entries.iter().any(|entry| entry.rel_path == "dir"));
+
+    let target = temp.path().join("dst").join("tiny");
+    let report =
+        restore_workspace_snapshot(&snapshot_dir, &RestoreOptions::new(&target)).expect("restore");
+    assert!(report.verified, "{:?}", report.verify_failures);
+    assert_eq!(fs::read(target.join("dir")).unwrap(), b"now a file\n");
+    assert_eq!(fs::read(target.join("big.txt")).unwrap(), [b'a'; 100]);
+    let without_excluded = |dir: &Path| -> String {
+        status(dir)
+            .lines()
+            .filter(|line| !line.contains("big-modified.txt") && !line.contains("skip/"))
+            .map(|line| format!("{line}\n"))
+            .collect()
+    };
+    assert_eq!(without_excluded(&target), without_excluded(&repo));
+    assert!(status(&target).contains("?? dir"));
+}
+
+#[test]
+fn sha256_repositories_record_their_object_format_and_round_trip() {
+    let temp = tempfile::tempdir().unwrap();
+    let Some(repo) = tiny_repo(temp.path(), &["--object-format=sha256"]) else {
+        eprintln!("skipping: this git cannot create SHA-256 repositories");
+        return;
+    };
+    write(&repo.join("a.txt"), b"one\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "initial"]);
+    write(&repo.join("a.txt"), b"stashed\n");
+    git(&repo, &["stash", "push", "-q", "-m", "sha stash"]);
+    write(&repo.join("a.txt"), b"staged\n");
+    git(&repo, &["add", "a.txt"]);
+    write(&repo.join("a.txt"), b"unstaged\n");
+    write(&repo.join("new.txt"), b"untracked\n");
+    let worktree = temp.path().join("src").join("tiny-feat");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    write(&worktree.join("wt.txt"), b"worktree\n");
+
+    let snapshot_dir = temp.path().join("snapshot");
+    let packed = pack_workspace_snapshot(
+        &repo,
+        &snapshot_dir,
+        &PackOptions::new(temp.path().join("runtime-tmp")),
+    )
+    .expect("pack");
+    let git_section = packed.manifest.git.as_ref().unwrap();
+    assert_eq!(git_section.object_format, SnapshotObjectFormat::Sha256);
+    assert!(
+        git_section
+            .refs
+            .iter()
+            .all(|reference| reference.oid.len() == 64)
+    );
+
+    let target = temp.path().join("dst").join("tiny");
+    let report =
+        restore_workspace_snapshot(&snapshot_dir, &RestoreOptions::new(&target)).expect("restore");
+    assert!(report.verified, "{:?}", report.verify_failures);
+    assert_eq!(
+        git(&target, &["rev-parse", "--show-object-format"]).trim(),
+        "sha256"
+    );
+    assert_eq!(refs_without_stash(&target), refs_without_stash(&repo));
+    assert_eq!(stash_list(&target), stash_list(&repo));
+    assert_eq!(index_tree(&target), index_tree(&repo));
+    assert_eq!(status(&target), status(&repo));
+    let target_worktree = temp.path().join("dst").join("tiny-feat");
+    assert_eq!(status(&target_worktree), status(&worktree));
+    assert_eq!(
+        fs::read(target_worktree.join("wt.txt")).unwrap(),
+        b"worktree\n"
+    );
+
+    // A SHA-1-length oid in a SHA-256 manifest is rejected.
+    let manifest_path = snapshot_dir.join(MANIFEST_FILE_NAME);
+    let mut manifest = read_manifest(&snapshot_dir).unwrap();
+    manifest.git.as_mut().unwrap().refs[0].oid = "a".repeat(40);
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let error = restore_workspace_snapshot(
+        &snapshot_dir,
+        &RestoreOptions::new(temp.path().join("dst2").join("tiny")),
+    )
+    .expect_err("oid length");
+    assert_eq!(error.code, "snapshot_manifest_invalid");
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

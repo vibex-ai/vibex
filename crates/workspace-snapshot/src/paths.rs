@@ -56,8 +56,44 @@ fn invalid_path(path: &str, reason: &'static str) -> VibexError {
     .with_diagnostic("reason", reason)
 }
 
-/// Rejects absolute paths, `..`/`.`/empty segments, NUL, backslash-free
-/// drive prefixes and non-NFC paths. Manifest paths are `/`-separated.
+/// Code points HFS+ ignores when comparing names (git's `is_hfs_dotgit`).
+fn is_hfs_ignorable(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'
+    )
+}
+
+/// Whether `segment` names a git directory on some filesystem: `.git`
+/// case-insensitively, including the forms NTFS and HFS+ resolve to it —
+/// trailing dots/spaces (`.git.`, `.git `), an alternate data stream suffix
+/// (`.git::$INDEX_ALLOCATION`), the 8.3 short name (`GIT~1`) and ignorable
+/// code points (`.g\u{200c}it`). Restoring such a path would let a manifest
+/// write `.git/config` or hooks and run commands during restore.
+pub(crate) fn is_git_dir_segment(segment: &str) -> bool {
+    let name: String = segment
+        .chars()
+        .filter(|ch| !is_hfs_ignorable(*ch))
+        .collect();
+    let name = name.split(':').next().unwrap_or_default();
+    let name = name.trim_end_matches(['.', ' ']);
+    if name.eq_ignore_ascii_case(".git") {
+        return true;
+    }
+    name.get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("git~"))
+        && name.len() > 4
+        && name[4..].bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Whether any segment of the `/`-separated `path` names a git directory.
+pub(crate) fn is_git_path(path: &str) -> bool {
+    path.split('/').any(is_git_dir_segment)
+}
+
+/// Rejects absolute paths, `..`/`.`/empty segments, `.git` segments (see
+/// [`is_git_dir_segment`]), NUL, backslash-free drive prefixes and non-NFC
+/// paths. Manifest paths are `/`-separated.
 pub fn validate_relative_path(path: &str) -> VibexResult<()> {
     if path.is_empty() {
         return Err(invalid_path(path, "empty"));
@@ -80,6 +116,7 @@ pub fn validate_relative_path(path: &str) -> VibexResult<()> {
         match segment {
             "" => return Err(invalid_path(path, "empty_segment")),
             "." | ".." => return Err(invalid_path(path, "dot_segment")),
+            _ if is_git_dir_segment(segment) => return Err(invalid_path(path, "git_dir")),
             _ => {}
         }
     }
@@ -106,8 +143,9 @@ fn unrepresentable(path: &str, os: TargetOs, reason: &'static str) -> VibexError
 
 /// Rejects names the target OS cannot store: on Windows `< > : " | ? * \`,
 /// control characters, trailing dots/spaces and reserved device names (with
-/// or without an extension). Long paths are fine: Windows restore uses
-/// verbatim (`\\?\`) paths and `core.longpaths`.
+/// or without an extension). Long paths are fine: Rust's standard library
+/// switches to verbatim (`\\?\`) paths internally once a path exceeds
+/// `MAX_PATH`, and git runs with `core.longpaths`.
 pub fn validate_representable(path: &str, os: TargetOs) -> VibexResult<()> {
     if os != TargetOs::Windows {
         return Ok(());
@@ -194,6 +232,7 @@ pub fn validate_manifest_paths(
         }
         for deletion in &root.deletions {
             validate_relative_path(deletion)?;
+            validate_representable(deletion, os)?;
         }
     }
     Ok(())
@@ -276,6 +315,79 @@ mod tests {
             "snapshot_path_invalid"
         );
         assert_eq!(nfc_normalize("e\u{301}.txt"), "\u{e9}.txt");
+    }
+
+    #[test]
+    fn git_directory_segments_and_their_filesystem_aliases_are_invalid() {
+        for bad in [
+            ".git",
+            ".git/config",
+            ".git/hooks/post-checkout",
+            ".GIT/config",
+            ".Git/HEAD",
+            "sub/.git",
+            "sub/.git/config",
+            "a/b/.gIt/hooks/pre-commit",
+            // NTFS drops trailing dots and spaces.
+            ".git./config",
+            ".git /config",
+            ".git. ./config",
+            // NTFS alternate data stream / attribute suffixes.
+            ".git::$INDEX_ALLOCATION/config",
+            ".git:stream",
+            // NTFS 8.3 short names.
+            "GIT~1/config",
+            "git~1",
+            "sub/Git~12/hooks",
+            // HFS+ ignorable code points.
+            ".g\u{200c}it/config",
+            "\u{feff}.git/config",
+            ".GI\u{200d}T",
+        ] {
+            let error = validate_relative_path(bad).unwrap_err();
+            assert_eq!(error.code, "snapshot_path_invalid", "{bad:?}");
+            assert!(
+                error
+                    .diagnostics
+                    .iter()
+                    .any(|diag| diag.key == "reason" && diag.value == "git_dir"),
+                "{bad:?}"
+            );
+            assert!(is_git_path(bad), "{bad:?}");
+        }
+        for good in [
+            ".gitignore",
+            ".gitattributes",
+            ".gitmodules",
+            ".github/workflows/ci.yml",
+            "git",
+            "my.git",
+            ".git-hooks/x",
+            "git~",
+            "git~a",
+            "agit~1",
+            "docs/.git-blame-ignore-revs",
+        ] {
+            assert!(validate_relative_path(good).is_ok(), "{good:?}");
+            assert!(!is_git_path(good), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn manifest_with_git_dir_entry_or_deletion_is_rejected_on_every_target() {
+        for os in [TargetOs::Windows, TargetOs::MacOs, TargetOs::Linux] {
+            let entry = manifest_with(&["ok.txt", ".GIT/config"]);
+            assert_eq!(
+                validate_manifest_paths(&entry, os).unwrap_err().code,
+                "snapshot_path_invalid"
+            );
+            let mut deletion = manifest_with(&["ok.txt"]);
+            deletion.files[0].deletions.push(".git".to_string());
+            assert_eq!(
+                validate_manifest_paths(&deletion, os).unwrap_err().code,
+                "snapshot_path_invalid"
+            );
+        }
     }
 
     #[test]

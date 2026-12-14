@@ -11750,7 +11750,7 @@ dependencies = [
 
 [[package]]
 name = "vibex-workspace-snapshot"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "globset",
  "icu_normalizer",

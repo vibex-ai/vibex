@@ -7,9 +7,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use vibex_core::workspace_snapshot::{
-    SnapshotFileKind, SnapshotGitMode, SnapshotRoot, SnapshotRootFiles, SnapshotRootKind,
-    SnapshotSymlinkPolicy, WORKSPACE_SNAPSHOT_MAX_MANIFEST_BYTES, WORKSPACE_SNAPSHOT_REF_NAMESPACE,
-    WorkspaceSnapshotManifest,
+    SnapshotFileKind, SnapshotGitMode, SnapshotObjectFormat, SnapshotRoot, SnapshotRootFiles,
+    SnapshotRootKind, SnapshotSymlinkPolicy, WORKSPACE_SNAPSHOT_MAX_MANIFEST_BYTES,
+    WORKSPACE_SNAPSHOT_REF_NAMESPACE, WorkspaceSnapshotManifest,
 };
 use vibex_core::{PathRewriteMap, PathStyle, VibexError, VibexResult};
 
@@ -18,7 +18,10 @@ use crate::fsutil::{
     absolute, io_error, is_missing_or_empty_dir, join_relative, remove_tree, sha256_hex,
 };
 use crate::git::{Git, RAW_ATTRIBUTES, is_oid, needs_fallback_identity};
-use crate::paths::{TargetOs, validate_manifest_paths};
+use crate::paths::{
+    TargetOs, nfc_normalize, validate_manifest_paths, validate_relative_path,
+    validate_representable,
+};
 use crate::{MANIFEST_FILE_NAME, PARTS_DIR_NAME, RESTORE_STAGING_PREFIX};
 
 const RESTORE_ERROR: &str = "port_git_restore_failed";
@@ -150,6 +153,7 @@ fn validate_ids(manifest: &WorkspaceSnapshotManifest) -> VibexResult<()> {
         }
     }
     if let Some(git) = manifest.git.as_ref() {
+        let oid_len = git.object_format.hex_len();
         let oids = git
             .refs
             .iter()
@@ -165,7 +169,7 @@ fn validate_ids(manifest: &WorkspaceSnapshotManifest) -> VibexResult<()> {
                     .filter_map(|root| root.head.as_deref()),
             );
         for oid in oids {
-            if !is_oid(oid) {
+            if oid.len() != oid_len || !is_oid(oid) {
                 return Err(manifest_invalid(
                     "workspace snapshot object id is invalid",
                     "oid",
@@ -262,7 +266,7 @@ pub fn restore_workspace_snapshot(
     {
         let target = match options.worktree_targets.get(&root.root_id) {
             Some(target) => absolute(target)?,
-            None => parent.join(source_basename(&root.path, manifest.source.path_style)),
+            None => parent.join(default_worktree_name(&root.path)?),
         };
         plans.push(Plan { root, target });
     }
@@ -319,10 +323,7 @@ pub fn restore_workspace_snapshot(
     }
 
     // Rename the fully built primary into place (same filesystem).
-    if primary_target.exists() {
-        fs::remove_dir(&primary_target)
-            .map_err(|error| io_error("port_target_unwritable", &primary_target, &error))?;
-    }
+    remove_empty_target(&primary_target)?;
     fs::rename(&staging, &primary_target)
         .map_err(|error| io_error("port_target_unwritable", &primary_target, &error))?;
     rollback.paths.pop();
@@ -335,6 +336,8 @@ pub fn restore_workspace_snapshot(
         }
         rollback.paths.push(plan.target.clone());
         if git_mode == SnapshotGitMode::All {
+            // `git worktree add` refuses an existing directory, even an empty one.
+            remove_empty_target(&plan.target)?;
             context.restore_worktree(plan.root, &primary_target, &plan.target)?;
         } else {
             fs::create_dir_all(&plan.target)
@@ -376,17 +379,46 @@ pub fn restore_workspace_snapshot(
     })
 }
 
-fn source_basename(path: &str, style: PathStyle) -> String {
-    let separators: &[char] = match style {
-        PathStyle::Windows => &['/', '\\'],
-        PathStyle::Posix => &['/'],
-    };
-    path.trim_end_matches(separators)
-        .rsplit(separators)
+/// Removes `target` if it is an (already validated) empty directory, so the
+/// restored root can be renamed or added in its place.
+fn remove_empty_target(target: &Path) -> VibexResult<()> {
+    match fs::symlink_metadata(target) {
+        Ok(metadata) if metadata.is_dir() => fs::remove_dir(target)
+            .map_err(|error| io_error("port_target_unwritable", target, &error)),
+        Ok(_) => Err(VibexError::validation(
+            "port_target_conflict",
+            "restore target exists and is not a directory",
+        )
+        .with_diagnostic("path", target.display().to_string())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error("port_target_unwritable", target, &error)),
+    }
+}
+
+/// Directory name for a worktree restored next to the primary: the last
+/// component of its source path. The source path is untrusted, so it is split
+/// on both separators whatever the source style and the name must be one safe
+/// segment on this OS (no `.`/`..`/`.git`, drive prefix, `:` or reserved
+/// name); otherwise `parent.join(name)` could leave `parent`.
+fn default_worktree_name(source_path: &str) -> VibexResult<String> {
+    let name = source_path
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
         .next()
-        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
-        .unwrap_or("worktree")
-        .to_string()
+        .filter(|name| !name.is_empty())
+        .unwrap_or("worktree");
+    let name = nfc_normalize(name).into_owned();
+    let safe = !name.contains(':')
+        && validate_relative_path(&name).is_ok()
+        && validate_representable(&name, TargetOs::current()).is_ok();
+    if !safe {
+        return Err(VibexError::validation(
+            "snapshot_manifest_invalid",
+            "workspace snapshot worktree path has no safe default restore target; pass an explicit worktree target",
+        )
+        .with_diagnostic("path", source_path.to_string()));
+    }
+    Ok(name)
 }
 
 struct RestoreContext<'a> {
@@ -403,10 +435,17 @@ impl RestoreContext<'_> {
 
     fn restore_primary_repo(&mut self, primary: &SnapshotRoot, dir: &Path) -> VibexResult<()> {
         let git = self.git(dir);
-        git.run(
-            "init",
-            &["-c", "init.defaultBranch=vibex-restore", "init", "-q"],
-        )?;
+        let object_format = self
+            .manifest
+            .git
+            .as_ref()
+            .map_or(SnapshotObjectFormat::Sha1, |git| git.object_format);
+        let format_flag = format!("--object-format={}", object_format.as_str());
+        let mut init = vec!["-c", "init.defaultBranch=vibex-restore", "init", "-q"];
+        if object_format != SnapshotObjectFormat::Sha1 {
+            init.push(&format_flag);
+        }
+        git.run("init", &init)?;
         let info = dir.join(".git").join("info");
         fs::create_dir_all(&info).map_err(|error| io_error(RESTORE_ERROR, &info, &error))?;
         let attributes = info.join("attributes");
@@ -416,7 +455,7 @@ impl RestoreContext<'_> {
         let manifest_git = self.manifest.git.as_ref();
         let bundle = manifest_git
             .and_then(|git| git.bundle_part.as_deref())
-            .map(|part| self.store.part_path(part))
+            .map(|part| self.store.bundle_path(part))
             .transpose()?;
         if let Some(bundle) = bundle.as_ref() {
             git.run(
@@ -586,8 +625,13 @@ impl RestoreContext<'_> {
             ensure_inside(dir, rel_path)?;
             match fs::symlink_metadata(&path) {
                 Ok(metadata) if metadata.is_dir() => {}
-                Ok(_) => fs::remove_file(&path)
-                    .map_err(|error| io_error(RESTORE_ERROR, &path, &error))?,
+                Ok(_) => {
+                    fs::remove_file(&path)
+                        .map_err(|error| io_error(RESTORE_ERROR, &path, &error))?;
+                    // A tracked directory may have become a file (`dir/a` ->
+                    // `dir`); drop the directories the deletions emptied.
+                    prune_empty_parents(dir, &path);
+                }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(io_error(RESTORE_ERROR, &path, &error)),
             }
@@ -628,6 +672,17 @@ impl RestoreContext<'_> {
     }
 }
 
+/// Removes the now-empty directories between `path` and `root` (exclusive).
+fn prune_empty_parents(root: &Path, path: &Path) {
+    let mut current = path.parent();
+    while let Some(parent) = current {
+        if parent == root || !parent.starts_with(root) || fs::remove_dir(parent).is_err() {
+            break;
+        }
+        current = parent.parent();
+    }
+}
+
 fn ensure_inside(dir: &Path, rel_path: &str) -> VibexResult<()> {
     if crate::fsutil::has_unsafe_ancestor(dir, rel_path) {
         return Err(VibexError::validation(
@@ -649,6 +704,8 @@ fn prepare_entry_path(dir: &Path, rel_path: &str) -> VibexResult<PathBuf> {
     }
     ensure_inside(dir, rel_path)?;
     match fs::symlink_metadata(&path) {
+        // An empty directory (left by deletions) is simply replaced.
+        Ok(metadata) if metadata.is_dir() && fs::remove_dir(&path).is_ok() => {}
         Ok(metadata) if metadata.is_dir() => {
             return Err(VibexError::validation(
                 "snapshot_path_invalid",
@@ -717,7 +774,14 @@ fn verify_root(
             SnapshotFileKind::Symlink => {
                 skipped.contains(&label)
                     || fs::read_link(&path).is_ok_and(|target| {
-                        let target = target.to_string_lossy().replace('\\', "/");
+                        // Mirror the packer: only Windows link targets use `\`
+                        // as a separator; on POSIX it is an ordinary byte.
+                        let target = target.to_string_lossy();
+                        let target = if cfg!(windows) {
+                            target.replace('\\', "/")
+                        } else {
+                            target.into_owned()
+                        };
                         sha256_hex(target.as_bytes()) == entry.sha256
                     })
             }
@@ -756,11 +820,56 @@ mod tests {
 
     #[test]
     fn worktree_default_target_uses_source_basename() {
-        assert_eq!(source_basename("/src/app-wt/", PathStyle::Posix), "app-wt");
-        assert_eq!(
-            source_basename(r"C:\src\feature", PathStyle::Windows),
-            "feature"
-        );
-        assert_eq!(source_basename("/", PathStyle::Posix), "worktree");
+        assert_eq!(default_worktree_name("/src/app-wt/").unwrap(), "app-wt");
+        assert_eq!(default_worktree_name(r"C:\src\feature").unwrap(), "feature");
+        assert_eq!(default_worktree_name("/").unwrap(), "worktree");
+    }
+
+    #[test]
+    fn worktree_default_target_never_escapes_the_parent() {
+        let parent = Path::new("restore-parent");
+        // Backslashes split as separators whatever the source style.
+        for (source, expected) in [
+            (r"/src/..\..\evil", "evil"),
+            (r"/src/C:\evil", "evil"),
+            (r"/src/x\..", ""),
+        ] {
+            match default_worktree_name(source) {
+                Ok(name) => {
+                    assert_eq!(name, expected, "{source:?}");
+                    assert_eq!(parent.join(&name).parent(), Some(parent), "{source:?}");
+                }
+                Err(error) => {
+                    assert!(expected.is_empty(), "{source:?}");
+                    assert_eq!(error.code, "snapshot_manifest_invalid");
+                }
+            }
+        }
+        for bad in [
+            "/src/..",
+            "/src/.",
+            "/src/C:evil",
+            "/src/a:b",
+            "C:",
+            "/src/.git",
+            "/src/.GIT.",
+            "/src/GIT~1",
+            "/src/nul\0byte",
+        ] {
+            assert_eq!(
+                default_worktree_name(bad).unwrap_err().code,
+                "snapshot_manifest_invalid",
+                "{bad:?}"
+            );
+        }
+        if cfg!(windows) {
+            for bad in ["/src/CON", "/src/aux.txt", "/src/trailing."] {
+                assert_eq!(
+                    default_worktree_name(bad).unwrap_err().code,
+                    "snapshot_manifest_invalid",
+                    "{bad:?}"
+                );
+            }
+        }
     }
 }

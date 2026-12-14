@@ -177,18 +177,66 @@ struct BlobLocation {
 /// Verified, read-only view of a snapshot's parts.
 pub(crate) struct PartStore {
     parts_dir: PathBuf,
+    parts: HashMap<String, SnapshotPartKind>,
     blobs: HashMap<String, BlobLocation>,
 }
 
+fn restore_limit_exceeded(limit: &'static str) -> VibexError {
+    VibexError::validation(
+        "snapshot_limit_exceeded",
+        "workspace snapshot exceeds a restore limit",
+    )
+    .with_diagnostic("limit", limit)
+}
+
+/// Largest zstd frame a blob of `size` bytes can compress to.
+fn max_frame_len(size: u64) -> u64 {
+    usize::try_from(size)
+        .map(|size| zstd::zstd_safe::compress_bound(size) as u64)
+        .unwrap_or(u64::MAX)
+}
+
 impl PartStore {
-    /// Verifies every part's size and SHA-256 before anything is restored.
+    /// Verifies every part's size and SHA-256 before anything is restored,
+    /// and bounds every size the manifest declares (file count, part, bundle,
+    /// blob and total overlay bytes) by the capped limits, so a crafted
+    /// manifest cannot make restore allocate or read unbounded amounts.
     pub(crate) fn open(
         parts_dir: &Path,
         manifest: &WorkspaceSnapshotManifest,
     ) -> VibexResult<Self> {
+        let limits = manifest.limits.capped();
+        let file_count: usize = manifest.files.iter().map(|root| root.entries.len()).sum();
+        if file_count as u64 > limits.max_file_count {
+            return Err(restore_limit_exceeded("file_count"));
+        }
+        // A single blob larger than `blob_pack_max_bytes` gets a part of its own.
+        let max_blob_pack_bytes = limits
+            .blob_pack_max_bytes
+            .max(max_frame_len(limits.max_file_bytes));
+        let mut parts = HashMap::new();
         let mut blobs = HashMap::new();
+        let mut total_bytes = 0u64;
         for part in &manifest.parts {
             validate_part_id(&part.part_id)?;
+            let max_part_bytes = match part.kind {
+                SnapshotPartKind::GitBundle => limits.max_bundle_bytes,
+                SnapshotPartKind::BlobPack => max_blob_pack_bytes,
+            };
+            if part.size > max_part_bytes {
+                return Err(restore_limit_exceeded(match part.kind {
+                    SnapshotPartKind::GitBundle => "bundle_bytes",
+                    SnapshotPartKind::BlobPack => "blob_pack_bytes",
+                })
+                .with_diagnostic("partId", part.part_id.clone()));
+            }
+            if parts.insert(part.part_id.clone(), part.kind).is_some() {
+                return Err(VibexError::validation(
+                    "snapshot_manifest_invalid",
+                    "workspace snapshot part id is duplicated",
+                )
+                .with_diagnostic("partId", part.part_id.clone()));
+            }
             let path = parts_dir.join(&part.part_id);
             let (sha256, size) = hash_file(&path)?;
             if sha256 != part.sha256 || size != part.size {
@@ -211,6 +259,21 @@ impl PartStore {
                         )
                         .with_diagnostic("partId", part.part_id.clone()));
                     }
+                    if entry.size > limits.max_file_bytes {
+                        return Err(restore_limit_exceeded("file_bytes")
+                            .with_diagnostic("sha256", entry.sha256.clone()));
+                    }
+                    if entry.len > max_frame_len(entry.size) {
+                        return Err(VibexError::validation(
+                            "snapshot_part_corrupt",
+                            "workspace snapshot blob frame is larger than its content allows",
+                        )
+                        .with_diagnostic("partId", part.part_id.clone()));
+                    }
+                    total_bytes = total_bytes.saturating_add(entry.size);
+                    if total_bytes > limits.max_total_bytes {
+                        return Err(restore_limit_exceeded("total_bytes"));
+                    }
                     blobs.insert(
                         entry.sha256.clone(),
                         BlobLocation {
@@ -225,12 +288,21 @@ impl PartStore {
         }
         Ok(Self {
             parts_dir: parts_dir.to_path_buf(),
+            parts,
             blobs,
         })
     }
 
-    pub(crate) fn part_path(&self, part_id: &str) -> VibexResult<PathBuf> {
+    /// Path of a git bundle part that [`PartStore::open`] verified.
+    pub(crate) fn bundle_path(&self, part_id: &str) -> VibexResult<PathBuf> {
         validate_part_id(part_id)?;
+        if self.parts.get(part_id) != Some(&SnapshotPartKind::GitBundle) {
+            return Err(VibexError::validation(
+                "snapshot_manifest_invalid",
+                "workspace snapshot bundle part is not a listed git bundle",
+            )
+            .with_diagnostic("partId", part_id.to_string()));
+        }
         let path = self.parts_dir.join(part_id);
         if !path.is_file() {
             return Err(VibexError::validation(
@@ -258,15 +330,23 @@ impl PartStore {
         let mut frame = vec![0u8; usize::try_from(location.len).unwrap_or(usize::MAX)];
         file.read_exact(&mut frame)
             .map_err(|error| io_error("snapshot_part_corrupt", &location.part_path, &error))?;
-        let capacity = usize::try_from(location.size).unwrap_or(usize::MAX);
-        let content = zstd::bulk::decompress(&frame, capacity).map_err(|error| {
+        // Stream-decode at most `size + 1` bytes: the buffer grows with the
+        // real output instead of being preallocated from the manifest claim.
+        let corrupt = |error: std::io::Error| {
             VibexError::validation(
                 "snapshot_part_corrupt",
                 "workspace snapshot blob is corrupt",
             )
             .with_diagnostic("sha256", sha256.to_string())
             .with_diagnostic("error", error.to_string())
-        })?;
+        };
+        let decoder =
+            zstd::stream::read::Decoder::with_buffer(frame.as_slice()).map_err(corrupt)?;
+        let mut content = Vec::new();
+        decoder
+            .take(location.size.saturating_add(1))
+            .read_to_end(&mut content)
+            .map_err(corrupt)?;
         if content.len() as u64 != location.size || sha256_hex(&content) != sha256 {
             return Err(VibexError::validation(
                 "snapshot_part_corrupt",
@@ -281,4 +361,94 @@ impl PartStore {
 /// Removes a partially written snapshot output directory.
 pub(crate) fn discard_output(dir: &Path) {
     let _ = fs::remove_dir_all(dir);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vibex_core::PathStyle;
+    use vibex_core::workspace_snapshot::{
+        SnapshotExclusionSummary, SnapshotLimits, SnapshotSource, WORKSPACE_SNAPSHOT_SCHEMA_V1,
+    };
+
+    fn packed(dir: &Path, content: &[u8]) -> (WorkspaceSnapshotManifest, String) {
+        let sha256 = sha256_hex(content);
+        let mut writer = BlobPackWriter::new(dir, 1024, 512);
+        writer.add(&sha256, content).unwrap();
+        let manifest = WorkspaceSnapshotManifest {
+            schema: WORKSPACE_SNAPSHOT_SCHEMA_V1.to_string(),
+            snapshot_id: "00000000-0000-4000-8000-000000000000".to_string(),
+            created_at_ms: 0,
+            source: SnapshotSource {
+                runtime_identity_key: None,
+                project_id: None,
+                path_style: PathStyle::Posix,
+                roots: Vec::new(),
+            },
+            git: None,
+            files: Vec::new(),
+            parts: writer.finish().unwrap(),
+            exclusions: SnapshotExclusionSummary::default(),
+            secret_findings: Vec::new(),
+            limits: SnapshotLimits::port(),
+        };
+        (manifest, sha256)
+    }
+
+    #[test]
+    fn declared_blob_sizes_are_bounded_and_never_trusted_for_allocation() {
+        let temp = tempfile::tempdir().unwrap();
+        // Incompressible bytes, so the frame is longer than any compression
+        // of a much smaller claimed size.
+        let mut state = 0x2545_f491_u32;
+        let content: Vec<u8> = (0..4096)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state.to_le_bytes()[0]
+            })
+            .collect();
+        let (manifest, sha256) = packed(temp.path(), &content);
+        let store = PartStore::open(temp.path(), &manifest).unwrap();
+        assert_eq!(store.read_blob(&sha256).unwrap(), content);
+
+        // Above the hard per-file ceiling: refused when the store opens.
+        let mut huge = manifest.clone();
+        huge.limits.max_file_bytes = u64::MAX;
+        huge.parts[0].blob_index[0].size = u64::MAX;
+        let error = PartStore::open(temp.path(), &huge).err().unwrap();
+        assert_eq!(error.code, "snapshot_limit_exceeded");
+
+        // Within the ceiling but wrong either way: corrupt, decoded output
+        // is bounded by the claim plus one byte.
+        for claimed in [content.len() as u64 - 1, 200 << 20] {
+            let mut lying = manifest.clone();
+            lying.parts[0].blob_index[0].size = claimed;
+            let store = PartStore::open(temp.path(), &lying).unwrap();
+            assert_eq!(
+                store.read_blob(&sha256).unwrap_err().code,
+                "snapshot_part_corrupt",
+                "{claimed}"
+            );
+        }
+
+        // A frame longer than any compression of the claimed size is corrupt.
+        let mut long_frame = manifest.clone();
+        long_frame.parts[0].blob_index[0].size = 0;
+        assert_eq!(
+            PartStore::open(temp.path(), &long_frame)
+                .err()
+                .unwrap()
+                .code,
+            "snapshot_part_corrupt"
+        );
+
+        // A blob pack can never serve as the git bundle.
+        let part_id = manifest.parts[0].part_id.clone();
+        assert_eq!(
+            store.bundle_path(&part_id).unwrap_err().code,
+            "snapshot_manifest_invalid"
+        );
+    }
 }

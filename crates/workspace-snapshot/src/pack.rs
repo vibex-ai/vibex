@@ -22,7 +22,7 @@ use crate::fsutil::{
     has_unsafe_ancestor, io_error, join_relative, native_path_string, same_path, sha256_hex,
 };
 use crate::git::{Git, ObjectFormat, split_z};
-use crate::paths::{nfc_normalize, validate_relative_path};
+use crate::paths::{is_git_path, nfc_normalize, validate_relative_path};
 use crate::secrets::{filename_secret_rule, scan_content_for_secrets};
 use crate::staging::StagingRepo;
 use crate::{MANIFEST_FILE_NAME, PARTS_DIR_NAME};
@@ -172,10 +172,16 @@ fn pack_into(
     let git_section = match selection.git_mode {
         SnapshotGitMode::None => None,
         SnapshotGitMode::Head => Some(pack_git_head(
-            &git, &roots, &parts_dir, options, &mut parts,
+            &git,
+            object_format,
+            &roots,
+            &parts_dir,
+            options,
+            &mut parts,
         )?),
         SnapshotGitMode::All => Some(pack_git_all(
             &git,
+            object_format,
             &common_dir.join("objects"),
             &roots,
             &snapshot_id,
@@ -185,7 +191,8 @@ fn pack_into(
         )?),
     };
 
-    let mut limits = options.limits;
+    // Restore enforces the capped limits, so never pack beyond them.
+    let mut limits = options.limits.capped();
     if let Some(max) = selection.max_file_bytes {
         limits.max_file_bytes = limits.max_file_bytes.min(max);
     }
@@ -313,7 +320,7 @@ fn parse_worktree_porcelain(output: &str) -> Vec<PorcelainWorktree> {
         if let Some(head) = line.strip_prefix("HEAD ") {
             worktree.head = Some(head.to_string());
         } else if let Some(branch) = line.strip_prefix("branch ") {
-            worktree.branch = Some(branch.trim_start_matches("refs/heads/").to_string());
+            worktree.branch = branch.strip_prefix("refs/heads/").map(str::to_string);
         } else if line == "detached" {
             worktree.detached = true;
         } else if line == "bare" {
@@ -382,8 +389,8 @@ fn discover_roots(git: &Git, toplevel: &Path, options: &PackOptions) -> VibexRes
                 .filter(|oid| crate::git::is_oid(oid) && !oid.bytes().all(|b| b == b'0')));
         let branch = root_git
             .run_optional(&["symbolic-ref", "-q", "HEAD"])?
-            .filter(|value| !value.is_empty())
-            .map(|value| value.trim_start_matches("refs/heads/").to_string())
+            .and_then(|value| value.strip_prefix("refs/heads/").map(str::to_string))
+            .filter(|branch| !branch.is_empty())
             .or(worktree.branch)
             .filter(|_| !worktree.detached);
         roots.push(RootInfo {
@@ -424,7 +431,7 @@ fn git_worktrees(roots: &[RootInfo]) -> Vec<SnapshotWorktree> {
 
 fn bundle_part(bundle_path: &Path, options: &PackOptions) -> VibexResult<SnapshotPartRef> {
     let (sha256, size) = hash_file(bundle_path)?;
-    if size > options.limits.max_bundle_bytes {
+    if size > options.limits.capped().max_bundle_bytes {
         return Err(limit_exceeded("bundle_bytes"));
     }
     Ok(SnapshotPartRef {
@@ -438,12 +445,15 @@ fn bundle_part(bundle_path: &Path, options: &PackOptions) -> VibexResult<Snapsho
     })
 }
 
-fn validated_prerequisites(options: &PackOptions) -> VibexResult<Vec<String>> {
+fn validated_prerequisites(
+    options: &PackOptions,
+    object_format: ObjectFormat,
+) -> VibexResult<Vec<String>> {
     options
         .prerequisites
         .iter()
         .map(|oid| {
-            if crate::git::is_oid(oid) {
+            if object_format.is_oid(oid) {
                 Ok(oid.to_ascii_lowercase())
             } else {
                 Err(VibexError::validation(
@@ -458,13 +468,14 @@ fn validated_prerequisites(options: &PackOptions) -> VibexResult<Vec<String>> {
 
 fn pack_git_head(
     git: &Git,
+    object_format: ObjectFormat,
     roots: &[RootInfo],
     parts_dir: &Path,
     options: &PackOptions,
     parts: &mut Vec<SnapshotPartRef>,
 ) -> VibexResult<SnapshotGit> {
     let primary = &roots[0].root;
-    let prerequisites = validated_prerequisites(options)?;
+    let prerequisites = validated_prerequisites(options, object_format)?;
     let mut refs = Vec::new();
     let mut bundle = None;
     if let Some(head) = primary.head.clone() {
@@ -496,6 +507,7 @@ fn pack_git_head(
     }
     Ok(SnapshotGit {
         mode: SnapshotGitMode::Head,
+        object_format: object_format.manifest(),
         bundle_part: bundle,
         refs,
         prerequisites,
@@ -505,8 +517,10 @@ fn pack_git_head(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pack_git_all(
     git: &Git,
+    object_format: ObjectFormat,
     source_objects: &Path,
     roots: &[RootInfo],
     snapshot_id: &str,
@@ -514,8 +528,13 @@ fn pack_git_all(
     options: &PackOptions,
     parts: &mut Vec<SnapshotPartRef>,
 ) -> VibexResult<SnapshotGit> {
-    let prerequisites = validated_prerequisites(options)?;
-    let staging = StagingRepo::create(&options.staging_root, snapshot_id, source_objects)?;
+    let prerequisites = validated_prerequisites(options, object_format)?;
+    let staging = StagingRepo::create(
+        &options.staging_root,
+        snapshot_id,
+        source_objects,
+        object_format,
+    )?;
     let staging_git = staging.git();
     let namespace = format!("{WORKSPACE_SNAPSHOT_REF_NAMESPACE}/{snapshot_id}");
 
@@ -627,6 +646,7 @@ fn pack_git_all(
 
     Ok(SnapshotGit {
         mode: SnapshotGitMode::All,
+        object_format: object_format.manifest(),
         bundle_part: Some(GIT_BUNDLE_PART_ID.to_string()),
         refs,
         prerequisites,
@@ -758,6 +778,15 @@ fn inspect(path: &Path) -> VibexResult<Disk> {
     Ok(Disk::Special)
 }
 
+/// The `HEAD` tree mode of a clean entry of `kind`.
+fn expected_mode(kind: SnapshotFileKind) -> &'static str {
+    match kind {
+        SnapshotFileKind::Symlink => SYMLINK_MODE,
+        SnapshotFileKind::Exec => EXEC_MODE,
+        SnapshotFileKind::File => "100644",
+    }
+}
+
 impl OverlayCollector<'_> {
     fn exclude(&mut self, root_id: &str, rel_path: &str, reason: SnapshotExclusionReason) {
         self.exclusions.push(SnapshotExclusion {
@@ -856,6 +885,16 @@ impl OverlayCollector<'_> {
                 continue;
             }
             let rel_path = nfc_normalize(&raw_path).into_owned();
+            // A `.git` segment (a nested repository's git dir or an NTFS/HFS+
+            // alias of one) never enters a manifest: restore rejects it.
+            if is_git_path(&rel_path) {
+                self.exclude(
+                    &root_id,
+                    &rel_path,
+                    SnapshotExclusionReason::NestedRepository,
+                );
+                continue;
+            }
             validate_relative_path(&rel_path)?;
             let head_entry = head.get(&raw_path);
             let index_mode = index.get(&raw_path).map(|entry| entry.mode.as_str());
@@ -872,6 +911,7 @@ impl OverlayCollector<'_> {
                 inspect(&disk_path)?
             };
             let is_tracked = origin == SnapshotFileOrigin::TrackedModified;
+            let mut clean_checked = false;
             let (kind, content, link_target) = match disk {
                 Disk::Missing | Disk::Directory => {
                     if is_tracked && head_entry.is_some() && git_mode != SnapshotGitMode::None {
@@ -885,31 +925,53 @@ impl OverlayCollector<'_> {
                 }
                 Disk::Symlink { target } => (SnapshotFileKind::Symlink, None, Some(target)),
                 Disk::File { size, unix_exec } => {
+                    // A symlink checked out as a plain file (core.symlinks=false).
+                    let stored_as_link = unix_exec.is_none()
+                        && (index_mode == Some(SYMLINK_MODE)
+                            || (index_mode.is_none()
+                                && head_entry.is_some_and(|entry| entry.mode == SYMLINK_MODE)));
+                    let kind = if stored_as_link {
+                        SnapshotFileKind::Symlink
+                    } else if unix_exec.unwrap_or_else(|| {
+                        index_mode
+                            .or(head_entry.map(|entry| entry.mode.as_str()))
+                            .is_some_and(|mode| mode == EXEC_MODE)
+                    }) {
+                        SnapshotFileKind::Exec
+                    } else {
+                        SnapshotFileKind::File
+                    };
+                    // With git history, a clean tracked file is skipped on a
+                    // streamed hash before its size or exclusion matters and
+                    // before it is read into memory.
+                    if is_tracked
+                        && git_mode != SnapshotGitMode::None
+                        && let Some(entry) = head_entry
+                    {
+                        clean_checked = true;
+                        if entry.mode == expected_mode(kind)
+                            && self
+                                .object_format
+                                .blob_oid_of_file(&disk_path, size)
+                                .is_ok_and(|oid| oid == entry.oid)
+                        {
+                            continue;
+                        }
+                    }
+                    if self.excludes.is_match(&rel_path) {
+                        self.exclude(&root_id, &rel_path, SnapshotExclusionReason::ExcludeGlob);
+                        continue;
+                    }
                     if size > self.limits.max_file_bytes {
                         self.exclude(&root_id, &rel_path, SnapshotExclusionReason::TooLarge);
                         continue;
                     }
                     let bytes = fs::read(&disk_path)
                         .map_err(|error| io_error("snapshot_read_failed", &disk_path, &error))?;
-                    // A symlink checked out as a plain file (core.symlinks=false).
-                    let stored_as_link = unix_exec.is_none()
-                        && (index_mode == Some(SYMLINK_MODE)
-                            || (index_mode.is_none()
-                                && head_entry.is_some_and(|entry| entry.mode == SYMLINK_MODE)));
                     if stored_as_link {
                         let target = String::from_utf8_lossy(&bytes).into_owned();
-                        (SnapshotFileKind::Symlink, None, Some(target))
+                        (kind, None, Some(target))
                     } else {
-                        let exec = unix_exec.unwrap_or_else(|| {
-                            index_mode
-                                .or(head_entry.map(|entry| entry.mode.as_str()))
-                                .is_some_and(|mode| mode == EXEC_MODE)
-                        });
-                        let kind = if exec {
-                            SnapshotFileKind::Exec
-                        } else {
-                            SnapshotFileKind::File
-                        };
                         (kind, Some(bytes), None)
                     }
                 }
@@ -923,14 +985,9 @@ impl OverlayCollector<'_> {
                 (None, None) => &[],
             };
             let mut origin = origin;
-            if is_tracked {
+            if is_tracked && !clean_checked {
                 let clean = head_entry.is_some_and(|entry| {
-                    let expected_mode = match kind {
-                        SnapshotFileKind::Symlink => SYMLINK_MODE,
-                        SnapshotFileKind::Exec => EXEC_MODE,
-                        SnapshotFileKind::File => "100644",
-                    };
-                    entry.mode == expected_mode
+                    entry.mode == expected_mode(kind)
                         && entry.oid == self.object_format.blob_oid(raw_bytes)
                 });
                 if clean {

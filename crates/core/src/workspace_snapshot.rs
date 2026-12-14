@@ -145,10 +145,41 @@ pub enum SnapshotGitMode {
     All,
 }
 
+/// Object id format of the snapshotted repository.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotObjectFormat {
+    #[default]
+    Sha1,
+    Sha256,
+}
+
+impl SnapshotObjectFormat {
+    /// The value git expects for `--object-format`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sha1 => "sha1",
+            Self::Sha256 => "sha256",
+        }
+    }
+
+    /// Hex length of an object id in this format.
+    pub const fn hex_len(self) -> usize {
+        match self {
+            Self::Sha1 => 40,
+            Self::Sha256 => 64,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotGit {
     pub mode: SnapshotGitMode,
+    /// Object format of every oid in this section (absent in older
+    /// manifests, which were always SHA-1).
+    #[serde(default)]
+    pub object_format: SnapshotObjectFormat,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_part: Option<String>,
     #[serde(default)]
@@ -345,6 +376,21 @@ impl SnapshotLimits {
             ..Self::port()
         }
     }
+
+    /// These limits with every cap lowered to the hard ceilings of
+    /// [`SnapshotLimits::port`]. A manifest is untrusted input, so restore
+    /// enforces the capped form of the limits it declares.
+    pub fn capped(self) -> Self {
+        let ceiling = Self::port();
+        Self {
+            chunk_bytes: self.chunk_bytes,
+            blob_pack_max_bytes: self.blob_pack_max_bytes.min(ceiling.blob_pack_max_bytes),
+            max_file_bytes: self.max_file_bytes.min(ceiling.max_file_bytes),
+            max_total_bytes: self.max_total_bytes.min(ceiling.max_total_bytes),
+            max_file_count: self.max_file_count.min(ceiling.max_file_count),
+            max_bundle_bytes: self.max_bundle_bytes.min(ceiling.max_bundle_bytes),
+        }
+    }
 }
 
 impl Default for SnapshotLimits {
@@ -473,6 +519,40 @@ mod tests {
         let selection: SnapshotSelection = serde_json::from_str("{}").unwrap();
         assert!(selection.include_untracked);
         assert_eq!(selection.git_mode, SnapshotGitMode::All);
+    }
+
+    #[test]
+    fn git_object_format_defaults_to_sha1_for_older_manifests() {
+        let git: SnapshotGit = serde_json::from_str(r#"{"mode":"all"}"#).unwrap();
+        assert_eq!(git.object_format, SnapshotObjectFormat::Sha1);
+        let json = serde_json::to_value(SnapshotGit {
+            object_format: SnapshotObjectFormat::Sha256,
+            ..git
+        })
+        .unwrap();
+        assert_eq!(json["objectFormat"], "sha256");
+        assert_eq!(SnapshotObjectFormat::Sha256.hex_len(), 64);
+    }
+
+    #[test]
+    fn capped_limits_never_exceed_the_port_ceilings() {
+        let huge = SnapshotLimits {
+            chunk_bytes: 7,
+            blob_pack_max_bytes: u64::MAX,
+            max_file_bytes: u64::MAX,
+            max_total_bytes: u64::MAX,
+            max_file_count: u64::MAX,
+            max_bundle_bytes: u64::MAX,
+        }
+        .capped();
+        assert_eq!(
+            huge,
+            SnapshotLimits {
+                chunk_bytes: 7,
+                ..SnapshotLimits::port()
+            }
+        );
+        assert_eq!(SnapshotLimits::worker().capped(), SnapshotLimits::worker());
     }
 
     #[test]

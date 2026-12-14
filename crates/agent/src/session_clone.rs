@@ -519,7 +519,9 @@ fn import_bundle_blocking(
 
 /// Builds the rewrite map for one imported session: every pair of the
 /// request's root map, then the session's own source root and the bundle
-/// root mapped to the target workspace when the map does not cover them.
+/// root mapped to the target workspace when no root pair of the map covers
+/// them. The home fallback does not count as covering a root: it must never
+/// shadow the explicit target workspace mapping.
 fn session_root_rewriter(
     base: &PathRewriteMap,
     session_source_root: &str,
@@ -528,7 +530,14 @@ fn session_root_rewriter(
 ) -> PathRewriter {
     let mut map = base.clone();
     for source in [session_source_root, bundle_source_root] {
-        if !source.is_empty() && map.rewrite_path(source).is_none() {
+        let covered_by_root = PathRewriteMap {
+            source_home: None,
+            target_home: None,
+            ..map.clone()
+        }
+        .rewrite_path(source)
+        .is_some();
+        if !source.is_empty() && !covered_by_root {
             map.push_pair(source, target_workspace_root);
         }
     }
@@ -1658,18 +1667,17 @@ fn sanitize_relative_date_dir(relative_date_dir: &str) -> PathBuf {
     out
 }
 
-fn import_codex_rollout(
-    db_path: &Path,
-    relative_date_dir: &str,
+/// Rewrites every record of a Codex rollout for import: paths through the
+/// root map, `session_meta.id` to the new id. `session_meta.cwd` is rewritten
+/// like `turn_context.cwd` when the root map covers it (a worktree or a
+/// subdirectory) and only falls back to the target workspace root when it is
+/// unmapped or missing.
+fn rewrite_codex_rollout_lines(
     rollout_jsonl_utf8: &str,
-    thread_title: Option<&str>,
+    new_session_id: &str,
     paths: &NativeImportPaths<'_>,
-    target_profile: Option<&ProviderProfile>,
-) -> VibexResult<String> {
-    let target_workspace_root = paths.target_workspace_root;
-    let new_session_id = Uuid::new_v4().to_string();
+) -> String {
     let mut rewritten = String::with_capacity(rollout_jsonl_utf8.len() + 256);
-
     for line in rollout_jsonl_utf8.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -1682,13 +1690,19 @@ fn import_codex_rollout(
                 .unwrap_or_default()
                 .to_string();
             if let Some(payload) = value.get_mut("payload").and_then(Value::as_object_mut) {
+                let cwd_mapped = payload
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .is_some_and(|cwd| paths.rewriter.rewrite_path(cwd).is_some());
                 rewrite_codex_payload(&record_type, payload, paths.rewriter, paths.rewrite_prose);
                 if record_type == "session_meta" {
-                    payload.insert("id".to_string(), Value::String(new_session_id.clone()));
-                    payload.insert(
-                        "cwd".to_string(),
-                        Value::String(target_workspace_root.to_string()),
-                    );
+                    payload.insert("id".to_string(), Value::String(new_session_id.to_string()));
+                    if !cwd_mapped {
+                        payload.insert(
+                            "cwd".to_string(),
+                            Value::String(paths.target_workspace_root.to_string()),
+                        );
+                    }
                 }
             }
             if let Ok(serialized) = serde_json::to_string(&value) {
@@ -1700,6 +1714,20 @@ fn import_codex_rollout(
         rewritten.push_str(trimmed);
         rewritten.push('\n');
     }
+    rewritten
+}
+
+fn import_codex_rollout(
+    db_path: &Path,
+    relative_date_dir: &str,
+    rollout_jsonl_utf8: &str,
+    thread_title: Option<&str>,
+    paths: &NativeImportPaths<'_>,
+    target_profile: Option<&ProviderProfile>,
+) -> VibexResult<String> {
+    let target_workspace_root = paths.target_workspace_root;
+    let new_session_id = Uuid::new_v4().to_string();
+    let rewritten = rewrite_codex_rollout_lines(rollout_jsonl_utf8, &new_session_id, paths);
 
     let mut target_homes = Vec::new();
     if let Some(profile) = target_profile
@@ -2881,6 +2909,77 @@ mod tests {
         TimelineRedactionState, TimelineSource, UserMessagePayload, WorkspaceMode,
     };
     use vibex_db::TimelineRepository;
+
+    #[test]
+    fn session_root_rewriter_is_not_shadowed_by_the_home_fallback() {
+        let base = PathRewriteMap::default().with_home("/home/u", "/home/t");
+        let rewriter = session_root_rewriter(&base, "/home/u/app-wt", "/home/u/app", "/dst/app");
+        assert_eq!(
+            rewriter.rewrite_path("/home/u/app/src/lib.rs").as_deref(),
+            Some("/dst/app/src/lib.rs")
+        );
+        assert_eq!(
+            rewriter.rewrite_path("/home/u/app-wt/a.rs").as_deref(),
+            Some("/dst/app/a.rs")
+        );
+        assert_eq!(
+            rewriter.rewrite_path("/home/u/.gitconfig").as_deref(),
+            Some("/home/t/.gitconfig")
+        );
+
+        // An explicit root pair still wins over the target workspace.
+        let base = PathRewriteMap::default()
+            .with_pair("/home/u/app-wt", "/dst/worktrees/app-wt")
+            .with_home("/home/u", "/home/t");
+        let rewriter = session_root_rewriter(&base, "/home/u/app-wt", "/home/u/app", "/dst/app");
+        assert_eq!(
+            rewriter.rewrite_path("/home/u/app-wt/a.rs").as_deref(),
+            Some("/dst/worktrees/app-wt/a.rs")
+        );
+        assert_eq!(
+            rewriter.rewrite_path("/home/u/app/a.rs").as_deref(),
+            Some("/dst/app/a.rs")
+        );
+    }
+
+    #[test]
+    fn codex_session_meta_cwd_keeps_the_mapped_worktree_root() {
+        let map = PathRewriteMap::default()
+            .with_pair("/src/app", "/dst/app")
+            .with_pair("/src/app-feat", "/dst/worktrees/app-feat");
+        let rewriter = session_root_rewriter(&map, "/src/app-feat", "/src/app", "/dst/app");
+        let paths = NativeImportPaths {
+            source_workspace_root: "/src/app-feat",
+            target_workspace_root: "/dst/app",
+            rewriter: &rewriter,
+            rewrite_prose: false,
+        };
+        let rollout = format!(
+            "{}\n{}\n",
+            json!({"type": "session_meta", "payload": {"id": "old", "cwd": "/src/app-feat"}}),
+            json!({"type": "turn_context", "payload": {"cwd": "/src/app-feat/sub"}}),
+        );
+        let lines: Vec<Value> = rewrite_codex_rollout_lines(&rollout, "new", &paths)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines[0]["payload"]["id"], "new");
+        assert_eq!(lines[0]["payload"]["cwd"], "/dst/worktrees/app-feat");
+        assert_eq!(lines[1]["payload"]["cwd"], "/dst/worktrees/app-feat/sub");
+
+        // An unmapped or missing cwd falls back to the target workspace root.
+        let rollout = format!(
+            "{}\n{}\n",
+            json!({"type": "session_meta", "payload": {"id": "old", "cwd": "/elsewhere"}}),
+            json!({"type": "session_meta", "payload": {"id": "old"}}),
+        );
+        let lines: Vec<Value> = rewrite_codex_rollout_lines(&rollout, "new", &paths)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines[0]["payload"]["cwd"], "/dst/app");
+        assert_eq!(lines[1]["payload"]["cwd"], "/dst/app");
+    }
 
     #[test]
     fn workspace_path_remapping_rewrites_matching_prefixes_safely() {
