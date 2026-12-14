@@ -25,9 +25,9 @@ const STATUS_POLL: Duration = Duration::from_millis(100);
 pub const DEFAULT_REMOTE_PORT: u16 = 8765;
 pub const MAX_PORT_ATTEMPTS: u16 = 10;
 pub const STATUS_SCHEMA_VERSION: &str = "vibex-server-status.v1";
-pub const HOME_INSPECT_SCHEMA_VERSION: &str = "vibex-server-home-inspect.v1";
-pub const HOME_YIELD_SCHEMA_VERSION: &str = "vibex-server-home-yield.v1";
-pub const HOME_GATEWAY_SCHEMA_VERSION: &str = "vibex-server-home-gateway.v1";
+pub const HOME_INSPECT_SCHEMA_VERSION: &str = "vibex-home-inspect.v1";
+pub const HOME_YIELD_SCHEMA_VERSION: &str = "vibex-home-yield.v1";
+pub const HOME_GATEWAY_SCHEMA_VERSION: &str = "vibex-home-gateway.v1";
 
 /// How SSH provisioning / restore handles a remote `VIBEX_HOME` currently
 /// locked by another Vibex host (such as the host's own desktop app or TUI).
@@ -51,6 +51,7 @@ pub struct RemoteHomeGateway {
     pub endpoint: String,
     pub port: u16,
     pub tls_mode: String,
+    #[serde(default)]
     pub pinned_certificate: bool,
 }
 
@@ -99,7 +100,7 @@ pub struct RemoteHomeYieldOutcome {
 #[serde(rename_all = "camelCase")]
 struct RemoteHomeGatewayEnvelope {
     schema_version: String,
-    gateway: RemoteHomeGateway,
+    local_gateway: RemoteHomeGateway,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -607,13 +608,13 @@ pub fn ensure_remote_local_gateway(
             "the remote runtime returned an unsupported local gateway schema",
         ));
     }
-    if envelope.gateway.port == 0 {
+    if envelope.local_gateway.port == 0 {
         return Err(SupervisorError::new(
             "ssh_runtime_home_gateway_port_invalid",
             "the remote home owner reported an invalid local gateway port",
         ));
     }
-    Ok(envelope.gateway)
+    Ok(envelope.local_gateway)
 }
 
 pub const STATUS_SCRIPT: &str = r#"set -eu
@@ -1158,5 +1159,116 @@ mod tests {
             takeover_remote_home(&command, &config, "vibex-ssh-remote", true, 5_000).unwrap_err();
         assert_eq!(yield_err.code, "ssh_runtime_upgrade_required");
         assert!(yield_err.is_legacy_home_command_unsupported());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_remote_home_parses_vibex_server_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = fake_ssh(
+            dir.path(),
+            "cat >/dev/null\n\
+             echo '{\"schemaVersion\":\"vibex-home-inspect.v1\",\"home\":\"/home/dev/.vibex/desktop-preview\",\"locked\":true,\"ownerKind\":\"desktop\",\"version\":\"0.1.15\",\"processId\":4066650,\"activeAgentTurns\":1,\"activeTerminals\":2,\"connectedClients\":1,\"isParked\":false,\"canAttach\":true,\"canYield\":true,\"controllable\":true,\"localGateway\":{\"endpoint\":\"https://127.0.0.1:1429\",\"port\":1429,\"tlsMode\":\"pinned_certificate\",\"pinnedCertificate\":true}}'",
+        );
+        let command = SshCommand::new(&ssh);
+        let inspection = inspect_remote_home(&command, &config()).unwrap();
+        assert_eq!(inspection.schema_version, HOME_INSPECT_SCHEMA_VERSION);
+        assert_eq!(inspection.home, "/home/dev/.vibex/desktop-preview");
+        assert!(inspection.locked);
+        assert_eq!(inspection.owner_kind.as_deref(), Some("desktop"));
+        assert_eq!(inspection.version.as_deref(), Some("0.1.15"));
+        assert_eq!(inspection.process_id, Some(4066650));
+        assert_eq!(inspection.active_agent_turns, 1);
+        assert_eq!(inspection.active_terminals, 2);
+        assert_eq!(inspection.connected_clients, 1);
+        assert!(inspection.can_attach);
+        assert!(inspection.can_yield);
+        assert!(inspection.controllable);
+        assert_eq!(
+            inspection.local_gateway,
+            Some(RemoteHomeGateway {
+                endpoint: "https://127.0.0.1:1429".to_string(),
+                port: 1429,
+                tls_mode: "pinned_certificate".to_string(),
+                pinned_certificate: true,
+            })
+        );
+
+        let wrong_schema_ssh = fake_ssh(
+            dir.path(),
+            "cat >/dev/null\n\
+             echo '{\"schemaVersion\":\"vibex-server-home-inspect.v1\",\"home\":\"/home/dev\",\"locked\":true}'",
+        );
+        let err = inspect_remote_home(&SshCommand::new(&wrong_schema_ssh), &config()).unwrap_err();
+        assert_eq!(err.code, "ssh_runtime_home_inspect_schema_invalid");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_remote_local_gateway_parses_vibex_server_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = fake_ssh(
+            dir.path(),
+            "cat >/dev/null\n\
+             echo '{\"schemaVersion\":\"vibex-home-gateway.v1\",\"ownerKind\":\"desktop\",\"localGateway\":{\"endpoint\":\"https://127.0.0.1:1429\",\"port\":1429,\"tlsMode\":\"pinned_certificate\",\"pinnedCertificate\":true}}'",
+        );
+        let gateway = ensure_remote_local_gateway(&SshCommand::new(&ssh), &config()).unwrap();
+        assert_eq!(
+            gateway,
+            RemoteHomeGateway {
+                endpoint: "https://127.0.0.1:1429".to_string(),
+                port: 1429,
+                tls_mode: "pinned_certificate".to_string(),
+                pinned_certificate: true,
+            }
+        );
+
+        let zero_port_ssh = fake_ssh(
+            dir.path(),
+            "cat >/dev/null\n\
+             echo '{\"schemaVersion\":\"vibex-home-gateway.v1\",\"ownerKind\":\"desktop\",\"localGateway\":{\"endpoint\":\"https://127.0.0.1:0\",\"port\":0,\"tlsMode\":\"pinned_certificate\",\"pinnedCertificate\":true}}'",
+        );
+        let err =
+            ensure_remote_local_gateway(&SshCommand::new(&zero_port_ssh), &config()).unwrap_err();
+        assert_eq!(err.code, "ssh_runtime_home_gateway_port_invalid");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn takeover_remote_home_parses_vibex_server_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let yielded_ssh = fake_ssh(
+            dir.path(),
+            "cat >/dev/null\n\
+             echo '{\"schemaVersion\":\"vibex-home-yield.v1\",\"status\":\"yielded\"}'",
+        );
+        let yielded = takeover_remote_home(
+            &SshCommand::new(&yielded_ssh),
+            &config(),
+            "ssh",
+            true,
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(yielded.schema_version, HOME_YIELD_SCHEMA_VERSION);
+        assert_eq!(yielded.status, "yielded");
+        assert!(yielded.inspection.is_none());
+
+        let busy_ssh = fake_ssh(
+            dir.path(),
+            "cat >/dev/null\n\
+             echo '{\"schemaVersion\":\"vibex-home-yield.v1\",\"status\":\"busy\",\"reason\":\"active work\",\"inspection\":{\"schemaVersion\":\"vibex-home-inspect.v1\",\"home\":\"/home/dev\",\"locked\":true,\"ownerKind\":\"server\",\"activeAgentTurns\":1,\"activeTerminals\":0,\"connectedClients\":1,\"isParked\":false,\"canAttach\":true,\"canYield\":true,\"controllable\":true}}'",
+        );
+        let busy =
+            takeover_remote_home(&SshCommand::new(&busy_ssh), &config(), "ssh", false, 5_000)
+                .unwrap();
+        assert_eq!(busy.status, "busy");
+        assert_eq!(busy.reason.as_deref(), Some("active work"));
+        assert_eq!(
+            busy.inspection
+                .as_ref()
+                .and_then(|item| item.owner_kind.as_deref()),
+            Some("server")
+        );
     }
 }
