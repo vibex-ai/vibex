@@ -1,0 +1,215 @@
+//! Trait-based Forge provider abstraction and registry.
+//!
+//! Capabilities are decomposed into focused traits (`ChangeRequestProvider`,
+//! `IssueProvider`, `CiRunProvider`, `ReleaseProvider`) behind `ForgeProvider`
+//! so GitHub (`gh`), GitLab (`glab`), and Forgejo/Gitea (`tea`/`fj`) can plug in
+//! without coupling desktop or mobile layers to any specific hosting platform.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use vibex_core::{
+    ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestPage, ChangeRequestSummary,
+    CiRunListQuery, CiRunPage, CreateChangeRequestInput, CreateIssueInput, ForgeCapabilities,
+    ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeKind, ForgeReadiness,
+    ForgeReleaseSummary, ForgeRepoRef, IssueListQuery, IssuePage, MergeChangeRequestInput,
+    PostCommentInput, RedactedLogTail, RerunCiInput, SubmitReviewInput,
+};
+
+use crate::error::{ForgeError, ForgeResult};
+
+/// Context passed to provider calls for host/account routing and idempotency.
+#[derive(Debug, Clone, Default)]
+pub struct ForgeCallContext {
+    pub account_login: Option<String>,
+    pub op_marker: Option<String>,
+}
+
+/// Returned by write operations after remote execution succeeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteWriteOutcome {
+    pub entity_number: Option<u64>,
+    pub html_url: Option<String>,
+    pub message: Option<String>,
+}
+
+/// Top-level Forge provider trait implemented per hosting platform.
+#[async_trait]
+pub trait ForgeProvider: Send + Sync {
+    fn kind(&self) -> ForgeKind;
+    fn capabilities(&self) -> ForgeCapabilities;
+    async fn probe_readiness(
+        &self,
+        host: &str,
+        account_login: Option<&str>,
+    ) -> ForgeResult<ForgeReadiness>;
+
+    fn change_requests(&self) -> Option<&dyn ChangeRequestProvider> {
+        None
+    }
+    fn issues(&self) -> Option<&dyn IssueProvider> {
+        None
+    }
+    fn ci_runs(&self) -> Option<&dyn CiRunProvider> {
+        None
+    }
+    fn releases(&self) -> Option<&dyn ReleaseProvider> {
+        None
+    }
+}
+
+/// Pull Request / Merge Request operations.
+#[async_trait]
+pub trait ChangeRequestProvider: Send + Sync {
+    async fn list_change_requests(
+        &self,
+        repo: &ForgeRepoRef,
+        query: &ChangeRequestListQuery,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<ChangeRequestPage>;
+
+    async fn get_change_request_detail(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u64,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<ChangeRequestDetail>;
+
+    async fn get_change_request_for_branch(
+        &self,
+        repo: &ForgeRepoRef,
+        branch: &str,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<Option<ChangeRequestSummary>>;
+
+    async fn get_change_request_diff(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u64,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<Vec<ForgeDiffFile>>;
+
+    async fn create_change_request(
+        &self,
+        input: &CreateChangeRequestInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome>;
+
+    async fn submit_review(
+        &self,
+        input: &SubmitReviewInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome>;
+
+    async fn merge_change_request(
+        &self,
+        input: &MergeChangeRequestInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome>;
+
+    async fn post_comment(
+        &self,
+        input: &PostCommentInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome>;
+
+    /// Reconciles an `Unknown` ledger operation by searching for `op_marker` or checking state.
+    async fn reconcile_marker(
+        &self,
+        repo: &ForgeRepoRef,
+        entity_kind: ForgeEntityKind,
+        entity_number: Option<u64>,
+        op_marker: &str,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<Option<RemoteWriteOutcome>>;
+}
+
+/// Issue operations.
+#[async_trait]
+pub trait IssueProvider: Send + Sync {
+    async fn list_issues(
+        &self,
+        repo: &ForgeRepoRef,
+        query: &IssueListQuery,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<IssuePage>;
+
+    async fn get_issue_detail(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u64,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<ForgeIssueDetail>;
+
+    async fn create_issue(
+        &self,
+        input: &CreateIssueInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome>;
+}
+
+/// CI Workflow / Pipeline operations.
+#[async_trait]
+pub trait CiRunProvider: Send + Sync {
+    async fn list_ci_runs(
+        &self,
+        repo: &ForgeRepoRef,
+        query: &CiRunListQuery,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<CiRunPage>;
+
+    async fn get_failed_log_tail(
+        &self,
+        repo: &ForgeRepoRef,
+        run_id: u64,
+        max_bytes: usize,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RedactedLogTail>;
+
+    async fn rerun_ci(
+        &self,
+        input: &RerunCiInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome>;
+}
+
+/// Release operations.
+#[async_trait]
+pub trait ReleaseProvider: Send + Sync {
+    async fn list_releases(
+        &self,
+        repo: &ForgeRepoRef,
+        limit: u32,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<Vec<ForgeReleaseSummary>>;
+}
+
+/// Registry mapping `ForgeKind` to concrete `ForgeProvider` implementations.
+#[derive(Default)]
+pub struct ForgeRegistry {
+    providers: HashMap<ForgeKind, Arc<dyn ForgeProvider>>,
+}
+
+impl ForgeRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&mut self, provider: Arc<dyn ForgeProvider>) {
+        self.providers.insert(provider.kind(), provider);
+    }
+
+    pub fn get(&self, kind: ForgeKind) -> ForgeResult<Arc<dyn ForgeProvider>> {
+        self.providers.get(&kind).cloned().ok_or_else(|| {
+            ForgeError::Unsupported(format!(
+                "no forge provider registered for {}",
+                kind.display_name()
+            ))
+        })
+    }
+
+    pub fn supported_kinds(&self) -> Vec<ForgeKind> {
+        self.providers.keys().copied().collect()
+    }
+}

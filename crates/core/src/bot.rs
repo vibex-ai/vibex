@@ -876,6 +876,18 @@ pub struct BotPrRef {
     pub state: Option<String>,
 }
 
+/// External issue reference attached to a `BotItem`, symmetric to `BotPrRef`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotIssueRef {
+    pub repo: String,
+    pub number: u64,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
 /// Structured question or approval prompt surfaced when an item enters `NeedsYou`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -908,6 +920,8 @@ pub struct BotItem {
     pub linked_delegation_ids: Vec<AgentDelegationId>,
     #[serde(default)]
     pub linked_pr_refs: Vec<BotPrRef>,
+    #[serde(default)]
+    pub linked_issue_refs: Vec<BotIssueRef>,
     #[serde(default)]
     pub question: Option<BotItemQuestion>,
     #[serde(default)]

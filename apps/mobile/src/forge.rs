@@ -1,0 +1,1303 @@
+//! Mobile Repo Hub (Forge) controller bridging `ForgeBackend` (over `WebRemoteBackend`)
+//! and `vibex_ui` shared projections to the native mobile UI (`vibex_mobile_ui::screens::forge`).
+
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
+
+use chrono::{DateTime, Local, Utc};
+use nsh_core::prelude::*;
+use vibex_backend::ForgeBackend;
+use vibex_core::{
+    BranchForgeStatus, ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestState,
+    CheckRollupState, CiRunListQuery, CreateChangeRequestInput, DispatchIssueToBotInput,
+    ForgeCapabilities, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeRepoRef,
+    IssueListQuery, MergeChangeRequestInput, MergeCleanupDecisionInput, MergeCleanupStatus,
+    MergeMethod, PostCommentInput, RedactedLogTail, ReviewEvent, SubmitReviewInput, WorkspaceId,
+};
+use vibex_mobile_ui::{
+    copy,
+    screens::forge::{
+        ForgeBranchCardView, ForgeCheckRowView, ForgeCiRowView, ForgeCommentRowView,
+        ForgeDetailKind, ForgeDiffFileRowView, ForgeHost, ForgeIssueDetailView, ForgeIssueRowView,
+        ForgePrDetailView, ForgePrRowView, ForgeReleaseRowView, ForgeStateFilter, ForgeTabView,
+        ForgeTone,
+    },
+};
+use vibex_ui::{
+    BranchForgeCardAction, ForgeStatusTone, RepoHubTab, build_fix_ci_prompt,
+    build_work_on_issue_prompt, project_branch_forge_card, visible_repo_hub_tabs,
+};
+
+use crate::session::detach;
+
+/// Callback invoked when the user triggers an Agent prompt workflow from Repo Hub
+/// (e.g. `Fix CI` or `Work on Issue`).
+pub(crate) type StartForgePromptCallback = Rc<dyn Fn(String, String)>;
+
+#[derive(Default)]
+struct ForgeCache {
+    workspace_id: Option<WorkspaceId>,
+    branch_name: Option<String>,
+    repo: Option<ForgeRepoRef>,
+    capabilities: Option<ForgeCapabilities>,
+    branch_status: Option<BranchForgeStatus>,
+    active_pr_detail: Option<ChangeRequestDetail>,
+    active_pr_files: Vec<ForgeDiffFile>,
+    active_issue_detail: Option<ForgeIssueDetail>,
+    primary_branch_action: Option<BranchForgeCardAction>,
+    secondary_branch_action: Option<BranchForgeCardAction>,
+}
+
+/// Reactive state + `ForgeBackend` RPC controller owned by `SessionService`.
+#[derive(Clone)]
+pub(crate) struct ForgeController {
+    backend: Arc<dyn ForgeBackend>,
+    alive: Rc<Cell<bool>>,
+    op_seq: Rc<Cell<u64>>,
+    open: Signal<bool>,
+    repo_label: Signal<Option<SharedString>>,
+    readiness_notice: Signal<Option<SharedString>>,
+    stale: Signal<bool>,
+    busy: Signal<bool>,
+    error: Signal<Option<SharedString>>,
+    notice: Signal<Option<SharedString>>,
+    available_tabs: Signal<Vec<ForgeTabView>>,
+    active_tab: Signal<ForgeTabView>,
+    state_filter: Signal<ForgeStateFilter>,
+    prs: Signal<Vec<ForgePrRowView>>,
+    issues: Signal<Vec<ForgeIssueRowView>>,
+    ci_runs: Signal<Vec<ForgeCiRowView>>,
+    releases: Signal<Vec<ForgeReleaseRowView>>,
+    detail: Signal<ForgeDetailKind>,
+    failed_log_tail: Signal<Option<SharedString>>,
+    branch_card: Signal<Option<ForgeBranchCardView>>,
+    comment_draft: Signal<String>,
+    create_pr_title: Signal<String>,
+    create_pr_body: Signal<String>,
+    create_pr_base: Signal<String>,
+    create_pr_head: Signal<String>,
+    create_pr_draft: Signal<bool>,
+    cache: Rc<RefCell<ForgeCache>>,
+}
+
+impl ForgeController {
+    pub(crate) fn new(backend: Arc<dyn ForgeBackend>, alive: Rc<Cell<bool>>) -> Self {
+        Self {
+            backend,
+            alive,
+            op_seq: Rc::new(Cell::new(1)),
+            open: signal(false),
+            repo_label: signal(None),
+            readiness_notice: signal(None),
+            stale: signal(false),
+            busy: signal(false),
+            error: signal(None),
+            notice: signal(None),
+            available_tabs: signal(vec![
+                ForgeTabView::PullRequests,
+                ForgeTabView::Issues,
+                ForgeTabView::CiRuns,
+                ForgeTabView::Releases,
+            ]),
+            active_tab: signal(ForgeTabView::PullRequests),
+            state_filter: signal(ForgeStateFilter::Open),
+            prs: signal(Vec::new()),
+            issues: signal(Vec::new()),
+            ci_runs: signal(Vec::new()),
+            releases: signal(Vec::new()),
+            detail: signal(ForgeDetailKind::None),
+            failed_log_tail: signal(None),
+            branch_card: signal(None),
+            comment_draft: signal(String::new()),
+            create_pr_title: signal(String::new()),
+            create_pr_body: signal(String::new()),
+            create_pr_base: signal("main".to_string()),
+            create_pr_head: signal(String::new()),
+            create_pr_draft: signal(false),
+            cache: Rc::new(RefCell::new(ForgeCache::default())),
+        }
+    }
+
+    fn next_idempotency_key(&self, op: &str) -> String {
+        let n = self.op_seq.get();
+        self.op_seq.set(n.saturating_add(1));
+        format!("mobile-forge:{op}:{n}")
+    }
+
+    /// Updates the tracked workspace and refreshes the compact Changes branch PR/CI card.
+    pub(crate) fn refresh_branch_status(&self, workspace_id: WorkspaceId, branch: Option<String>) {
+        {
+            let mut cache = self.cache.borrow_mut();
+            cache.workspace_id = Some(workspace_id.clone());
+            cache.branch_name = branch.clone();
+        }
+        let ctrl = self.clone();
+        let backend = self.backend.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move { backend.get_branch_status(workspace_id, branch).await })
+                .await;
+            if !ctrl.alive.get() {
+                return;
+            }
+            if let Ok(Ok(status)) = result {
+                ctrl.apply_branch_status(status);
+            }
+        });
+    }
+
+    fn apply_branch_status(&self, status: BranchForgeStatus) {
+        let locale = copy::language().locale();
+        let projected = project_branch_forge_card(&status, locale);
+        let card = ForgeBranchCardView {
+            title: projected.title,
+            subtitle: projected.subtitle,
+            tone: map_tone(projected.tone),
+            primary_action_id: "primary".to_string(),
+            primary_label: projected.primary_label,
+            secondary_action_id: projected
+                .secondary_action
+                .as_ref()
+                .map(|_| "secondary".to_string()),
+            secondary_label: projected.secondary_label,
+        };
+        if let Some(repo) = status.repo.as_ref() {
+            self.repo_label.set(Some(repo.full_name().into()));
+        }
+        if let Some(caps) = status.capabilities.as_ref() {
+            let tabs = map_visible_tabs(caps);
+            if !tabs.is_empty() {
+                if !tabs.contains(&self.active_tab.get_untracked()) {
+                    self.active_tab.set(tabs[0]);
+                }
+                self.available_tabs.set(tabs);
+            }
+        }
+        if !status.branch.is_empty() {
+            self.create_pr_head.set(status.branch.clone());
+        }
+        self.stale.set(status.stale);
+        if let Some(readiness) = status.readiness.as_ref() {
+            if !readiness.is_ready() {
+                self.readiness_notice
+                    .set(readiness.diagnostic.clone().map(SharedString::from));
+            } else {
+                self.readiness_notice.set(None);
+            }
+        }
+        {
+            let mut cache = self.cache.borrow_mut();
+            cache.repo = status.repo.clone();
+            cache.capabilities = status.capabilities.clone();
+            cache.primary_branch_action = Some(projected.primary_action);
+            cache.secondary_branch_action = projected.secondary_action;
+            cache.branch_status = Some(status);
+        }
+        self.branch_card.set(Some(card));
+    }
+
+    pub(crate) fn open_repo_hub(&self, workspace_id: Option<WorkspaceId>) {
+        if let Some(ws) = workspace_id {
+            self.cache.borrow_mut().workspace_id = Some(ws);
+        }
+        self.error.set(None);
+        self.notice.set(None);
+        self.detail.set(ForgeDetailKind::None);
+        self.open.set(true);
+        self.refresh_active_tab();
+    }
+
+    pub(crate) fn open_create_pr(&self, workspace_id: Option<WorkspaceId>) {
+        if let Some(ws) = workspace_id {
+            self.cache.borrow_mut().workspace_id = Some(ws);
+        }
+        self.error.set(None);
+        self.notice.set(None);
+        self.open.set(true);
+        self.detail.set(ForgeDetailKind::CreatePr);
+    }
+
+    pub(crate) fn refresh_active_tab(&self) {
+        let Some(ws_id) = self.cache.borrow().workspace_id.clone() else {
+            self.error.set(Some(
+                copy::text(
+                    "Open a session in a git repository first.",
+                    "请先在 Git 仓库中打开一个会话。",
+                    "請先在 Git 儲存庫中開啟一個工作階段。",
+                )
+                .into(),
+            ));
+            return;
+        };
+        let tab = self.active_tab.get_untracked();
+        let filter = self.state_filter.get_untracked();
+        let repo = self.cache.borrow().repo.clone();
+        self.busy.set(true);
+        self.error.set(None);
+        self.failed_log_tail.set(None);
+
+        let ctrl = self.clone();
+        let backend = self.backend.clone();
+        detach(async move {
+            let probe = {
+                let backend = backend.clone();
+                let ws_id = ws_id.clone();
+                crate::runtime::handle()
+                    .spawn(async move { backend.probe_readiness(ws_id).await })
+                    .await
+            };
+            if !ctrl.alive.get() {
+                return;
+            }
+            if let Ok(Ok((readiness, caps, discovered_repo))) = probe {
+                let tabs = map_visible_tabs(&caps);
+                if !tabs.is_empty() {
+                    ctrl.available_tabs.set(tabs);
+                }
+                if !readiness.is_ready() {
+                    ctrl.readiness_notice
+                        .set(readiness.diagnostic.map(SharedString::from));
+                } else {
+                    ctrl.readiness_notice.set(None);
+                }
+                if let Some(r) = discovered_repo {
+                    ctrl.repo_label.set(Some(r.full_name().into()));
+                    ctrl.cache.borrow_mut().repo = Some(r);
+                }
+                ctrl.cache.borrow_mut().capabilities = Some(caps);
+            }
+
+            let effective_repo = ctrl.cache.borrow().repo.clone().or(repo);
+            match tab {
+                ForgeTabView::PullRequests => {
+                    let query = ChangeRequestListQuery {
+                        workspace_id: Some(ws_id),
+                        repo: effective_repo,
+                        state: Some(filter.as_query_str().to_string()),
+                        author: None,
+                        review_requested: false,
+                        search: None,
+                        limit: 30,
+                        cursor: None,
+                    };
+                    let res = crate::runtime::handle()
+                        .spawn(async move { backend.list_change_requests(query).await })
+                        .await;
+                    if !ctrl.alive.get() {
+                        return;
+                    }
+                    ctrl.busy.set(false);
+                    match res {
+                        Ok(Ok(page)) => {
+                            ctrl.stale.set(page.stale);
+                            ctrl.prs.set(
+                                page.items
+                                    .into_iter()
+                                    .map(|pr| ForgePrRowView {
+                                        number: pr.number,
+                                        title: pr.title,
+                                        author: pr.author_login,
+                                        head_branch: pr.head_ref,
+                                        base_branch: pr.base_ref,
+                                        state_label: pr_state_label(pr.state).to_string(),
+                                        state_tone: pr_state_tone(pr.state),
+                                        check_label: check_state_label(pr.check_rollup).to_string(),
+                                        check_tone: check_state_tone(pr.check_rollup),
+                                        review_label: pr.review_decision,
+                                        additions: pr.additions,
+                                        deletions: pr.deletions,
+                                        is_draft: pr.state == ChangeRequestState::Draft,
+                                        head_sha: pr.head_sha,
+                                    })
+                                    .collect(),
+                            );
+                        }
+                        Ok(Err(err)) => ctrl.error.set(Some(err.message.into())),
+                        Err(err) => ctrl.error.set(Some(err.to_string().into())),
+                    }
+                }
+                ForgeTabView::Issues => {
+                    let issue_state = match filter {
+                        ForgeStateFilter::Closed => "closed",
+                        ForgeStateFilter::All => "all",
+                        _ => "open",
+                    };
+                    let query = IssueListQuery {
+                        workspace_id: Some(ws_id),
+                        repo: effective_repo,
+                        state: Some(issue_state.to_string()),
+                        assignee: None,
+                        label: None,
+                        search: None,
+                        limit: 30,
+                        cursor: None,
+                    };
+                    let res = crate::runtime::handle()
+                        .spawn(async move { backend.list_issues(query).await })
+                        .await;
+                    if !ctrl.alive.get() {
+                        return;
+                    }
+                    ctrl.busy.set(false);
+                    match res {
+                        Ok(Ok(page)) => {
+                            ctrl.stale.set(page.stale);
+                            ctrl.issues.set(
+                                page.items
+                                    .into_iter()
+                                    .map(|issue| {
+                                        let is_open = issue.state.eq_ignore_ascii_case("open");
+                                        ForgeIssueRowView {
+                                            number: issue.number,
+                                            title: issue.title,
+                                            author: issue.author_login,
+                                            state_label: if is_open {
+                                                copy::text("Open", "开放", "開放").to_string()
+                                            } else {
+                                                copy::text("Closed", "已关闭", "已關閉").to_string()
+                                            },
+                                            state_tone: if is_open {
+                                                ForgeTone::Success
+                                            } else {
+                                                ForgeTone::Neutral
+                                            },
+                                            labels: issue.labels,
+                                            comments_count: issue.comment_count,
+                                            linked_session_count: issue.linked_session_ids.len(),
+                                        }
+                                    })
+                                    .collect(),
+                            );
+                        }
+                        Ok(Err(err)) => ctrl.error.set(Some(err.message.into())),
+                        Err(err) => ctrl.error.set(Some(err.to_string().into())),
+                    }
+                }
+                ForgeTabView::CiRuns => {
+                    let query = CiRunListQuery {
+                        workspace_id: Some(ws_id),
+                        repo: effective_repo,
+                        branch: None,
+                        limit: 25,
+                        cursor: None,
+                    };
+                    let res = crate::runtime::handle()
+                        .spawn(async move { backend.list_ci_runs(query).await })
+                        .await;
+                    if !ctrl.alive.get() {
+                        return;
+                    }
+                    ctrl.busy.set(false);
+                    match res {
+                        Ok(Ok(page)) => {
+                            ctrl.stale.set(page.stale);
+                            ctrl.ci_runs.set(
+                                page.items
+                                    .into_iter()
+                                    .map(|run| ForgeCiRowView {
+                                        run_id: run.run_id,
+                                        workflow_name: run.workflow_name,
+                                        head_branch: run.head_branch,
+                                        status_label: check_state_label(run.status).to_string(),
+                                        tone: check_state_tone(run.status),
+                                        is_failing: run.status == CheckRollupState::Failing,
+                                    })
+                                    .collect(),
+                            );
+                        }
+                        Ok(Err(err)) => ctrl.error.set(Some(err.message.into())),
+                        Err(err) => ctrl.error.set(Some(err.to_string().into())),
+                    }
+                }
+                ForgeTabView::Releases => {
+                    let res = crate::runtime::handle()
+                        .spawn(async move {
+                            backend.list_releases(Some(ws_id), effective_repo, 20).await
+                        })
+                        .await;
+                    if !ctrl.alive.get() {
+                        return;
+                    }
+                    ctrl.busy.set(false);
+                    match res {
+                        Ok(Ok(items)) => {
+                            ctrl.releases.set(
+                                items
+                                    .into_iter()
+                                    .map(|r| ForgeReleaseRowView {
+                                        tag_name: r.tag_name,
+                                        name: r.name,
+                                        is_prerelease: r.is_prerelease,
+                                        published_at: r
+                                            .published_at_ms
+                                            .map(format_timestamp_ms)
+                                            .unwrap_or_default(),
+                                    })
+                                    .collect(),
+                            );
+                        }
+                        Ok(Err(err)) => ctrl.error.set(Some(err.message.into())),
+                        Err(err) => ctrl.error.set(Some(err.to_string().into())),
+                    }
+                }
+            }
+        });
+    }
+
+    pub(crate) fn open_pr_detail(&self, number: u64) {
+        let ws_id = self.cache.borrow().workspace_id.clone();
+        let repo = self.cache.borrow().repo.clone();
+        self.open.set(true);
+        self.busy.set(true);
+        self.error.set(None);
+        self.failed_log_tail.set(None);
+
+        let ctrl = self.clone();
+        let backend = self.backend.clone();
+        detach(async move {
+            let detail_res = {
+                let backend = backend.clone();
+                let ws_id = ws_id.clone();
+                let repo = repo.clone();
+                crate::runtime::handle()
+                    .spawn(
+                        async move { backend.get_change_request_detail(ws_id, repo, number).await },
+                    )
+                    .await
+            };
+            if !ctrl.alive.get() {
+                return;
+            }
+            match detail_res {
+                Ok(Ok(detail)) => {
+                    let head_sha = detail.summary.head_sha.clone();
+                    let files_res = {
+                        let backend = backend.clone();
+                        let ws_id = ws_id.clone();
+                        let repo = Some(detail.summary.repo.clone());
+                        crate::runtime::handle()
+                            .spawn(async move {
+                                backend
+                                    .get_change_request_diff(ws_id, repo, number, Some(head_sha))
+                                    .await
+                            })
+                            .await
+                    };
+                    if !ctrl.alive.get() {
+                        return;
+                    }
+                    let files = match files_res {
+                        Ok(Ok(f)) => f,
+                        _ => Vec::new(),
+                    };
+                    let view = build_pr_detail_view(&detail, &files);
+                    {
+                        let mut cache = ctrl.cache.borrow_mut();
+                        cache.repo = Some(detail.summary.repo.clone());
+                        cache.active_pr_detail = Some(detail);
+                        cache.active_pr_files = files;
+                    }
+                    ctrl.detail.set(ForgeDetailKind::Pr(Box::new(view)));
+                    ctrl.busy.set(false);
+                }
+                Ok(Err(err)) => {
+                    ctrl.busy.set(false);
+                    ctrl.error.set(Some(err.message.into()));
+                }
+                Err(err) => {
+                    ctrl.busy.set(false);
+                    ctrl.error.set(Some(err.to_string().into()));
+                }
+            }
+        });
+    }
+
+    fn open_issue_detail(&self, number: u64) {
+        let ws_id = self.cache.borrow().workspace_id.clone();
+        let repo = self.cache.borrow().repo.clone();
+        self.busy.set(true);
+        self.error.set(None);
+
+        let ctrl = self.clone();
+        let backend = self.backend.clone();
+        detach(async move {
+            let res = crate::runtime::handle()
+                .spawn(async move { backend.get_issue_detail(ws_id, repo, number).await })
+                .await;
+            if !ctrl.alive.get() {
+                return;
+            }
+            ctrl.busy.set(false);
+            match res {
+                Ok(Ok(detail)) => {
+                    let is_open = detail.summary.state.eq_ignore_ascii_case("open");
+                    let view = ForgeIssueDetailView {
+                        number: detail.summary.number,
+                        title: detail.summary.title.clone(),
+                        author: detail.summary.author_login.clone(),
+                        body: detail.body.clone(),
+                        state_label: if is_open {
+                            copy::text("Open", "开放", "開放").to_string()
+                        } else {
+                            copy::text("Closed", "已关闭", "已關閉").to_string()
+                        },
+                        state_tone: if is_open {
+                            ForgeTone::Success
+                        } else {
+                            ForgeTone::Neutral
+                        },
+                        labels: detail.summary.labels.clone(),
+                        comments: detail
+                            .comments
+                            .iter()
+                            .map(|c| ForgeCommentRowView {
+                                id: c.id.clone(),
+                                author: c.author_login.clone(),
+                                body: c.body.clone(),
+                                created_at: format_timestamp_ms(c.created_at_ms),
+                            })
+                            .collect(),
+                        linked_session_count: detail.summary.linked_session_ids.len(),
+                    };
+                    {
+                        let mut cache = ctrl.cache.borrow_mut();
+                        cache.repo = Some(detail.summary.repo.clone());
+                        cache.active_issue_detail = Some(detail);
+                    }
+                    ctrl.detail.set(ForgeDetailKind::Issue(Box::new(view)));
+                }
+                Ok(Err(err)) => ctrl.error.set(Some(err.message.into())),
+                Err(err) => ctrl.error.set(Some(err.to_string().into())),
+            }
+        });
+    }
+
+    pub(crate) fn host(
+        &self,
+        resolve_workspace: Rc<dyn Fn() -> Option<WorkspaceId>>,
+        on_start_prompt: StartForgePromptCallback,
+    ) -> ForgeHost {
+        ForgeHost {
+            open: self.open,
+            repo_label: self.repo_label,
+            readiness_notice: self.readiness_notice,
+            stale: self.stale,
+            busy: self.busy,
+            error: self.error,
+            notice: self.notice,
+            available_tabs: self.available_tabs,
+            active_tab: self.active_tab,
+            state_filter: self.state_filter,
+            prs: self.prs,
+            issues: self.issues,
+            ci_runs: self.ci_runs,
+            releases: self.releases,
+            detail: self.detail,
+            failed_log_tail: self.failed_log_tail,
+            branch_card: self.branch_card,
+            comment_draft: self.comment_draft,
+            create_pr_title: self.create_pr_title,
+            create_pr_body: self.create_pr_body,
+            create_pr_base: self.create_pr_base,
+            create_pr_head: self.create_pr_head,
+            create_pr_draft: self.create_pr_draft,
+            on_open: {
+                let ctrl = self.clone();
+                let resolve_workspace = resolve_workspace.clone();
+                Rc::new(move || ctrl.open_repo_hub(resolve_workspace()))
+            },
+            on_close: {
+                let ctrl = self.clone();
+                Rc::new(move || {
+                    ctrl.detail.set(ForgeDetailKind::None);
+                    ctrl.open.set(false);
+                })
+            },
+            on_refresh: {
+                let ctrl = self.clone();
+                Rc::new(move || match ctrl.detail.get_untracked() {
+                    ForgeDetailKind::Pr(pr) => ctrl.open_pr_detail(pr.number),
+                    ForgeDetailKind::Issue(issue) => ctrl.open_issue_detail(issue.number),
+                    _ => ctrl.refresh_active_tab(),
+                })
+            },
+            on_select_tab: {
+                let ctrl = self.clone();
+                Rc::new(move |tab| {
+                    ctrl.active_tab.set(tab);
+                    ctrl.refresh_active_tab();
+                })
+            },
+            on_select_filter: {
+                let ctrl = self.clone();
+                Rc::new(move |filter| {
+                    ctrl.state_filter.set(filter);
+                    ctrl.refresh_active_tab();
+                })
+            },
+            on_open_pr: {
+                let ctrl = self.clone();
+                Rc::new(move |number| ctrl.open_pr_detail(number))
+            },
+            on_open_issue: {
+                let ctrl = self.clone();
+                Rc::new(move |number| ctrl.open_issue_detail(number))
+            },
+            on_back_detail: {
+                let ctrl = self.clone();
+                Rc::new(move || {
+                    ctrl.failed_log_tail.set(None);
+                    ctrl.detail.set(ForgeDetailKind::None);
+                })
+            },
+            on_open_create_pr: {
+                let ctrl = self.clone();
+                let resolve_workspace = resolve_workspace.clone();
+                Rc::new(move || ctrl.open_create_pr(resolve_workspace()))
+            },
+            on_submit_create_pr: {
+                let ctrl = self.clone();
+                let resolve_workspace = resolve_workspace.clone();
+                Rc::new(move || {
+                    let Some(ws_id) = ctrl
+                        .cache
+                        .borrow()
+                        .workspace_id
+                        .clone()
+                        .or_else(|| resolve_workspace())
+                    else {
+                        return;
+                    };
+                    let Some(repo) = ctrl.cache.borrow().repo.clone() else {
+                        ctrl.error.set(Some(
+                            copy::text(
+                                "Repository metadata is not loaded yet.",
+                                "仓库信息尚未加载完成。",
+                                "儲存庫資訊尚未載入完成。",
+                            )
+                            .into(),
+                        ));
+                        return;
+                    };
+                    let title = ctrl.create_pr_title.get_untracked().trim().to_string();
+                    if title.is_empty() {
+                        return;
+                    }
+                    let input = CreateChangeRequestInput {
+                        workspace_id: ws_id,
+                        repo,
+                        title,
+                        body: ctrl.create_pr_body.get_untracked(),
+                        head_ref: ctrl.create_pr_head.get_untracked().trim().to_string(),
+                        base_ref: ctrl.create_pr_base.get_untracked().trim().to_string(),
+                        draft: ctrl.create_pr_draft.get_untracked(),
+                        reviewers: Vec::new(),
+                        labels: Vec::new(),
+                        session_id: None,
+                        linked_issue_number: None,
+                    };
+                    let key = ctrl.next_idempotency_key("create_pr");
+                    ctrl.busy.set(true);
+                    ctrl.error.set(None);
+                    let ctrl_clone = ctrl.clone();
+                    let backend = ctrl.backend.clone();
+                    detach(async move {
+                        let res = crate::runtime::handle()
+                            .spawn(async move { backend.create_change_request(key, input).await })
+                            .await;
+                        if !ctrl_clone.alive.get() {
+                            return;
+                        }
+                        ctrl_clone.busy.set(false);
+                        match res {
+                            Ok(Ok(receipt)) => {
+                                ctrl_clone.create_pr_title.set(String::new());
+                                ctrl_clone.create_pr_body.set(String::new());
+                                ctrl_clone.notice.set(Some(
+                                    copy::text(
+                                        "Pull request created",
+                                        "合并请求已创建",
+                                        "合併請求已建立",
+                                    )
+                                    .into(),
+                                ));
+                                if let Some(num) = receipt.entity_number {
+                                    ctrl_clone.open_pr_detail(num);
+                                } else {
+                                    ctrl_clone.detail.set(ForgeDetailKind::None);
+                                    ctrl_clone.refresh_active_tab();
+                                }
+                            }
+                            Ok(Err(err)) => ctrl_clone.error.set(Some(err.message.into())),
+                            Err(err) => ctrl_clone.error.set(Some(err.to_string().into())),
+                        }
+                    });
+                })
+            },
+            on_post_comment: {
+                let ctrl = self.clone();
+                Rc::new(move |is_pr, number| {
+                    let body = ctrl.comment_draft.get_untracked().trim().to_string();
+                    if body.is_empty() {
+                        return;
+                    }
+                    let Some(repo) = ctrl.cache.borrow().repo.clone() else {
+                        return;
+                    };
+                    let input = PostCommentInput {
+                        repo,
+                        entity_kind: if is_pr {
+                            ForgeEntityKind::Pr
+                        } else {
+                            ForgeEntityKind::Issue
+                        },
+                        entity_number: number,
+                        body,
+                    };
+                    let key = ctrl.next_idempotency_key("comment");
+                    ctrl.busy.set(true);
+                    let ctrl_clone = ctrl.clone();
+                    let backend = ctrl.backend.clone();
+                    detach(async move {
+                        let res = crate::runtime::handle()
+                            .spawn(async move { backend.post_comment(key, input).await })
+                            .await;
+                        if !ctrl_clone.alive.get() {
+                            return;
+                        }
+                        ctrl_clone.busy.set(false);
+                        match res {
+                            Ok(Ok(_)) => {
+                                ctrl_clone.comment_draft.set(String::new());
+                                ctrl_clone.notice.set(Some(
+                                    copy::text("Comment posted", "评论已发送", "評論已傳送").into(),
+                                ));
+                                if is_pr {
+                                    ctrl_clone.open_pr_detail(number);
+                                } else {
+                                    ctrl_clone.open_issue_detail(number);
+                                }
+                            }
+                            Ok(Err(err)) => ctrl_clone.error.set(Some(err.message.into())),
+                            Err(err) => ctrl_clone.error.set(Some(err.to_string().into())),
+                        }
+                    });
+                })
+            },
+            on_approve_pr: {
+                let ctrl = self.clone();
+                Rc::new(move |pr_number| {
+                    let Some(repo) = ctrl.cache.borrow().repo.clone() else {
+                        return;
+                    };
+                    let input = SubmitReviewInput {
+                        repo,
+                        pr_number,
+                        event: ReviewEvent::Approve,
+                        body: String::new(),
+                        human_confirmed: true,
+                        include_local_drafts: true,
+                    };
+                    let key = ctrl.next_idempotency_key("approve");
+                    ctrl.busy.set(true);
+                    let ctrl_clone = ctrl.clone();
+                    let backend = ctrl.backend.clone();
+                    detach(async move {
+                        let res = crate::runtime::handle()
+                            .spawn(async move { backend.submit_review(key, input).await })
+                            .await;
+                        if !ctrl_clone.alive.get() {
+                            return;
+                        }
+                        ctrl_clone.busy.set(false);
+                        match res {
+                            Ok(Ok(_)) => {
+                                ctrl_clone
+                                    .notice
+                                    .set(Some(copy::text("Approved", "已批准", "已批准").into()));
+                                ctrl_clone.open_pr_detail(pr_number);
+                            }
+                            Ok(Err(err)) => ctrl_clone.error.set(Some(err.message.into())),
+                            Err(err) => ctrl_clone.error.set(Some(err.to_string().into())),
+                        }
+                    });
+                })
+            },
+            on_merge_pr: {
+                let ctrl = self.clone();
+                Rc::new(move |pr_number, head_sha| {
+                    let Some(repo) = ctrl.cache.borrow().repo.clone() else {
+                        return;
+                    };
+                    let input = MergeChangeRequestInput {
+                        repo,
+                        pr_number,
+                        expected_head_sha: head_sha,
+                        method: MergeMethod::Squash,
+                        delete_branch: true,
+                        commit_title: None,
+                        commit_message: None,
+                    };
+                    let key = ctrl.next_idempotency_key("merge");
+                    ctrl.busy.set(true);
+                    let ctrl_clone = ctrl.clone();
+                    let backend = ctrl.backend.clone();
+                    detach(async move {
+                        let res = crate::runtime::handle()
+                            .spawn(async move { backend.merge_change_request(key, input).await })
+                            .await;
+                        if !ctrl_clone.alive.get() {
+                            return;
+                        }
+                        ctrl_clone.busy.set(false);
+                        match res {
+                            Ok(Ok(_)) => {
+                                ctrl_clone.notice.set(Some(
+                                    copy::text(
+                                        "Pull request merged",
+                                        "合并请求已合并",
+                                        "合併請求已合併",
+                                    )
+                                    .into(),
+                                ));
+                                ctrl_clone.open_pr_detail(pr_number);
+                            }
+                            Ok(Err(err)) => ctrl_clone.error.set(Some(err.message.into())),
+                            Err(err) => ctrl_clone.error.set(Some(err.to_string().into())),
+                        }
+                    });
+                })
+            },
+            on_toggle_file_viewed: {
+                let ctrl = self.clone();
+                Rc::new(move |pr_number, file_path, viewed| {
+                    let (repo_key, head_sha) = {
+                        let cache = ctrl.cache.borrow();
+                        let Some(detail) = cache.active_pr_detail.as_ref() else {
+                            return;
+                        };
+                        (
+                            detail.summary.repo.repo_key(),
+                            detail.summary.head_sha.clone(),
+                        )
+                    };
+                    let ctrl_clone = ctrl.clone();
+                    let backend = ctrl.backend.clone();
+                    let file_path_for_rpc = file_path.clone();
+                    detach(async move {
+                        let res = crate::runtime::handle()
+                            .spawn(async move {
+                                backend
+                                    .set_file_viewed(
+                                        repo_key,
+                                        pr_number,
+                                        head_sha,
+                                        file_path_for_rpc,
+                                        viewed,
+                                    )
+                                    .await
+                            })
+                            .await;
+                        if !ctrl_clone.alive.get() {
+                            return;
+                        }
+                        if matches!(res, Ok(Ok(()))) {
+                            let updated_view = {
+                                let mut cache = ctrl_clone.cache.borrow_mut();
+                                for file in &mut cache.active_pr_files {
+                                    if file.path == file_path {
+                                        file.viewed = viewed;
+                                    }
+                                }
+                                cache
+                                    .active_pr_detail
+                                    .as_ref()
+                                    .map(|d| build_pr_detail_view(d, &cache.active_pr_files))
+                            };
+                            if let Some(view) = updated_view {
+                                ctrl_clone.detail.set(ForgeDetailKind::Pr(Box::new(view)));
+                            }
+                        }
+                    });
+                })
+            },
+            on_load_failed_log: {
+                let ctrl = self.clone();
+                Rc::new(move |run_id| {
+                    let ws_id = ctrl.cache.borrow().workspace_id.clone();
+                    let repo = ctrl.cache.borrow().repo.clone();
+                    ctrl.busy.set(true);
+                    let ctrl_clone = ctrl.clone();
+                    let backend = ctrl.backend.clone();
+                    detach(async move {
+                        let res = crate::runtime::handle()
+                            .spawn(async move {
+                                backend
+                                    .get_failed_log_tail(ws_id, repo, run_id, 12_288)
+                                    .await
+                            })
+                            .await;
+                        if !ctrl_clone.alive.get() {
+                            return;
+                        }
+                        ctrl_clone.busy.set(false);
+                        match res {
+                            Ok(Ok(tail)) => {
+                                ctrl_clone.failed_log_tail.set(Some(tail.content.into()))
+                            }
+                            Ok(Err(err)) => ctrl_clone.error.set(Some(err.message.into())),
+                            Err(err) => ctrl_clone.error.set(Some(err.to_string().into())),
+                        }
+                    });
+                })
+            },
+            on_fix_ci: {
+                let ctrl = self.clone();
+                let on_start_prompt = on_start_prompt.clone();
+                Rc::new(move |pr_number| {
+                    let ws_id = ctrl.cache.borrow().workspace_id.clone();
+                    let repo = ctrl.cache.borrow().repo.clone();
+                    let ctrl_clone = ctrl.clone();
+                    let backend = ctrl.backend.clone();
+                    let on_start_prompt = on_start_prompt.clone();
+                    detach(async move {
+                        let detail_res = {
+                            let backend = backend.clone();
+                            let ws_id = ws_id.clone();
+                            let repo = repo.clone();
+                            crate::runtime::handle()
+                                .spawn(async move {
+                                    backend
+                                        .get_change_request_detail(ws_id, repo, pr_number)
+                                        .await
+                                })
+                                .await
+                        };
+                        if !ctrl_clone.alive.get() {
+                            return;
+                        }
+                        let Ok(Ok(detail)) = detail_res else {
+                            return;
+                        };
+                        let failed_run_id = detail
+                            .checks
+                            .iter()
+                            .find(|c| c.status == CheckRollupState::Failing)
+                            .and_then(|c| c.run_id);
+                        let tail = if let Some(run_id) = failed_run_id {
+                            let backend = backend.clone();
+                            let repo = Some(detail.summary.repo.clone());
+                            crate::runtime::handle()
+                                .spawn(async move {
+                                    backend
+                                        .get_failed_log_tail(ws_id, repo, run_id, 12_288)
+                                        .await
+                                })
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                        } else {
+                            None
+                        };
+                        let fallback_tail = RedactedLogTail {
+                            repo: detail.summary.repo.clone(),
+                            run_id: failed_run_id.unwrap_or(0),
+                            failure_categories: Vec::new(),
+                            content: String::new(),
+                            truncated: false,
+                            redacted_secrets_count: 0,
+                        };
+                        let prompt = build_fix_ci_prompt(
+                            &detail.summary,
+                            tail.as_ref().unwrap_or(&fallback_tail),
+                        );
+                        ctrl_clone.open.set(false);
+                        on_start_prompt(format!("Fix CI PR #{}", detail.summary.number), prompt);
+                    });
+                })
+            },
+            on_work_on_issue: {
+                let ctrl = self.clone();
+                let on_start_prompt = on_start_prompt.clone();
+                Rc::new(move |_issue_number| {
+                    let issue = ctrl.cache.borrow().active_issue_detail.clone();
+                    if let Some(detail) = issue {
+                        let prompt = build_work_on_issue_prompt(&detail.summary, &detail.body);
+                        ctrl.open.set(false);
+                        on_start_prompt(
+                            format!("Issue #{}: {}", detail.summary.number, detail.summary.title),
+                            prompt,
+                        );
+                    }
+                })
+            },
+            on_handoff_issue_to_bot: {
+                let ctrl = self.clone();
+                let resolve_workspace = resolve_workspace.clone();
+                Rc::new(move |issue_number| {
+                    let (ws_id, repo) = {
+                        let cache = ctrl.cache.borrow();
+                        let ws = cache.workspace_id.clone().or_else(|| resolve_workspace());
+                        (ws, cache.repo.clone())
+                    };
+                    let (Some(workspace_id), Some(repo)) = (ws_id, repo) else {
+                        return;
+                    };
+                    let input = DispatchIssueToBotInput {
+                        workspace_id,
+                        repo,
+                        issue_number,
+                        bot_id: None,
+                        instruction: None,
+                    };
+                    ctrl.busy.set(true);
+                    let ctrl_clone = ctrl.clone();
+                    let backend = ctrl.backend.clone();
+                    detach(async move {
+                        let res = crate::runtime::handle()
+                            .spawn(async move { backend.dispatch_issue_to_bot(input).await })
+                            .await;
+                        if !ctrl_clone.alive.get() {
+                            return;
+                        }
+                        ctrl_clone.busy.set(false);
+                        match res {
+                            Ok(Ok(_)) => ctrl_clone.notice.set(Some(
+                                copy::text("Handed off to Bot", "已交由助手处理", "已交由助手處理")
+                                    .into(),
+                            )),
+                            Ok(Err(err)) => ctrl_clone.error.set(Some(err.message.into())),
+                            Err(err) => ctrl_clone.error.set(Some(err.to_string().into())),
+                        }
+                    });
+                })
+            },
+            on_branch_card_action: {
+                let ctrl = self.clone();
+                let resolve_workspace = resolve_workspace.clone();
+                let on_start_prompt = on_start_prompt.clone();
+                Rc::new(move |slot| {
+                    let action = {
+                        let cache = ctrl.cache.borrow();
+                        if slot == "secondary" {
+                            cache.secondary_branch_action.clone()
+                        } else {
+                            cache.primary_branch_action.clone()
+                        }
+                    };
+                    let Some(action) = action else {
+                        return;
+                    };
+                    match action {
+                        BranchForgeCardAction::OpenSetupGuide
+                        | BranchForgeCardAction::OpenRepoHub => {
+                            ctrl.open_repo_hub(resolve_workspace());
+                        }
+                        BranchForgeCardAction::CreateChangeRequest => {
+                            ctrl.open_create_pr(resolve_workspace());
+                        }
+                        BranchForgeCardAction::OpenChangeRequest { pr_number }
+                        | BranchForgeCardAction::ConfirmMerge { pr_number, .. } => {
+                            ctrl.open_pr_detail(pr_number);
+                        }
+                        BranchForgeCardAction::FixCiWithAgent { pr_number } => {
+                            let ws_id = ctrl.cache.borrow().workspace_id.clone();
+                            let repo = ctrl.cache.borrow().repo.clone();
+                            let ctrl_clone = ctrl.clone();
+                            let backend = ctrl.backend.clone();
+                            let on_start_prompt = on_start_prompt.clone();
+                            detach(async move {
+                                let Ok(Ok(detail)) = crate::runtime::handle()
+                                    .spawn(async move {
+                                        backend
+                                            .get_change_request_detail(ws_id, repo, pr_number)
+                                            .await
+                                    })
+                                    .await
+                                else {
+                                    return;
+                                };
+                                if !ctrl_clone.alive.get() {
+                                    return;
+                                }
+                                let fallback = RedactedLogTail {
+                                    repo: detail.summary.repo.clone(),
+                                    run_id: 0,
+                                    failure_categories: Vec::new(),
+                                    content: String::new(),
+                                    truncated: false,
+                                    redacted_secrets_count: 0,
+                                };
+                                let prompt = build_fix_ci_prompt(&detail.summary, &fallback);
+                                on_start_prompt(
+                                    format!("Fix CI PR #{}", detail.summary.number),
+                                    prompt,
+                                );
+                            });
+                        }
+                        BranchForgeCardAction::CleanupWorktree {
+                            pr_number,
+                            worktree_path,
+                        } => {
+                            let Some(repo_key) = ctrl
+                                .cache
+                                .borrow()
+                                .repo
+                                .as_ref()
+                                .map(ForgeRepoRef::repo_key)
+                            else {
+                                return;
+                            };
+                            let backend = ctrl.backend.clone();
+                            let ctrl_clone = ctrl.clone();
+                            detach(async move {
+                                let input = MergeCleanupDecisionInput {
+                                    repo_key,
+                                    pr_number,
+                                    worktree_path,
+                                    decision: MergeCleanupStatus::Cleaned,
+                                    client_id: Some("mobile".to_string()),
+                                };
+                                let _ = crate::runtime::handle()
+                                    .spawn(async move { backend.decide_cleanup_offer(input).await })
+                                    .await;
+                                if let Some(ws) = ctrl_clone.cache.borrow().workspace_id.clone() {
+                                    let branch = ctrl_clone.cache.borrow().branch_name.clone();
+                                    ctrl_clone.refresh_branch_status(ws, branch);
+                                }
+                            });
+                        }
+                    }
+                })
+            },
+        }
+    }
+}
+
+fn build_pr_detail_view(
+    detail: &ChangeRequestDetail,
+    files: &[ForgeDiffFile],
+) -> ForgePrDetailView {
+    let is_open = detail.summary.state == ChangeRequestState::Open;
+    let is_draft = detail.summary.state == ChangeRequestState::Draft;
+    ForgePrDetailView {
+        number: detail.summary.number,
+        title: detail.summary.title.clone(),
+        author: detail.summary.author_login.clone(),
+        body: detail.body.clone(),
+        state_label: pr_state_label(detail.summary.state).to_string(),
+        state_tone: pr_state_tone(detail.summary.state),
+        head_branch: detail.summary.head_ref.clone(),
+        base_branch: detail.summary.base_ref.clone(),
+        head_sha: detail.summary.head_sha.clone(),
+        is_draft,
+        is_failing_ci: detail.summary.check_rollup == CheckRollupState::Failing,
+        can_merge: is_open && !is_draft,
+        can_approve: is_open,
+        checks: detail
+            .checks
+            .iter()
+            .map(|c| ForgeCheckRowView {
+                name: c.name.clone(),
+                status_label: check_state_label(c.status).to_string(),
+                tone: check_state_tone(c.status),
+                run_id: c.run_id,
+            })
+            .collect(),
+        comments: detail
+            .timeline_comments
+            .iter()
+            .map(|c| ForgeCommentRowView {
+                id: c.id.clone(),
+                author: c.author_login.clone(),
+                body: c.body.clone(),
+                created_at: format_timestamp_ms(c.created_at_ms),
+            })
+            .collect(),
+        files: files
+            .iter()
+            .map(|f| ForgeDiffFileRowView {
+                path: f.path.clone(),
+                status: f.status.clone(),
+                additions: f.additions,
+                deletions: f.deletions,
+                viewed: f.viewed,
+                patch_preview: f
+                    .patch
+                    .as_deref()
+                    .map(|p| p.lines().take(12).collect::<Vec<_>>().join("\n")),
+            })
+            .collect(),
+    }
+}
+
+fn format_timestamp_ms(ms: i64) -> String {
+    DateTime::<Utc>::from_timestamp_millis(ms)
+        .map(|dt| {
+            dt.with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+fn map_visible_tabs(caps: &ForgeCapabilities) -> Vec<ForgeTabView> {
+    visible_repo_hub_tabs(caps)
+        .into_iter()
+        .map(|d| match d.tab {
+            RepoHubTab::ChangeRequests => ForgeTabView::PullRequests,
+            RepoHubTab::Issues => ForgeTabView::Issues,
+            RepoHubTab::CiRuns => ForgeTabView::CiRuns,
+            RepoHubTab::Releases => ForgeTabView::Releases,
+        })
+        .collect()
+}
+
+fn map_tone(tone: ForgeStatusTone) -> ForgeTone {
+    match tone {
+        ForgeStatusTone::Neutral => ForgeTone::Neutral,
+        ForgeStatusTone::Info | ForgeStatusTone::Merged => ForgeTone::Accent,
+        ForgeStatusTone::Success => ForgeTone::Success,
+        ForgeStatusTone::Warning => ForgeTone::Warning,
+        ForgeStatusTone::Danger => ForgeTone::Danger,
+    }
+}
+
+fn pr_state_label(state: ChangeRequestState) -> &'static str {
+    match state {
+        ChangeRequestState::Open => copy::text("Open", "开放", "開放"),
+        ChangeRequestState::Draft => copy::text("Draft", "草稿", "草稿"),
+        ChangeRequestState::Merged => copy::text("Merged", "已合并", "已合併"),
+        ChangeRequestState::Closed => copy::text("Closed", "已关闭", "已關閉"),
+    }
+}
+
+fn pr_state_tone(state: ChangeRequestState) -> ForgeTone {
+    match state {
+        ChangeRequestState::Open => ForgeTone::Success,
+        ChangeRequestState::Draft => ForgeTone::Neutral,
+        ChangeRequestState::Merged => ForgeTone::Accent,
+        ChangeRequestState::Closed => ForgeTone::Danger,
+    }
+}
+
+fn check_state_label(state: CheckRollupState) -> &'static str {
+    match state {
+        CheckRollupState::Passing => copy::text("Passing", "通过", "通過"),
+        CheckRollupState::Failing => copy::text("Failing", "失败", "失敗"),
+        CheckRollupState::Pending => copy::text("Pending", "运行中", "執行中"),
+        _ => copy::text("None", "无检查", "無檢查"),
+    }
+}
+
+fn check_state_tone(state: CheckRollupState) -> ForgeTone {
+    match state {
+        CheckRollupState::Passing => ForgeTone::Success,
+        CheckRollupState::Failing => ForgeTone::Danger,
+        CheckRollupState::Pending => ForgeTone::Warning,
+        _ => ForgeTone::Neutral,
+    }
+}

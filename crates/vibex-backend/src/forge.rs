@@ -1,0 +1,172 @@
+//! Platform-neutral Forge & Repository Hub backend trait consumed by Desktop
+//! and Mobile clients.
+
+use vibex_core::{
+    BranchForgeStatus, ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestPage,
+    CiRunListQuery, CiRunPage, CreateChangeRequestInput, CreateIssueInput, DispatchIssueToBotInput,
+    DispatchedBotItemSummary, ForgeActionReceipt, ForgeCapabilities, ForgeDiffFile,
+    ForgeIssueDetail, ForgeReadiness, ForgeReleaseSummary, ForgeRepoConventions, ForgeRepoRef,
+    ForgeReviewDraft, ForgeWorkspaceBinding, IssueListQuery, IssuePage, LinkSessionForgeInput,
+    MergeChangeRequestInput, MergeCleanupDecisionInput, MergeCleanupOffer, PostCommentInput,
+    RedactedLogTail, RerunCiInput, SessionForgeLink, SubmitReviewInput, VibexSessionId,
+    WorkspaceId,
+};
+
+use crate::{BackendBound, BackendFuture};
+
+pub trait ForgeBackend: BackendBound {
+    fn probe_readiness(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> BackendFuture<'_, (ForgeReadiness, ForgeCapabilities, Option<ForgeRepoRef>)>;
+
+    fn bind_workspace_account(
+        &self,
+        workspace_id: WorkspaceId,
+        account_login: Option<String>,
+    ) -> BackendFuture<'_, ForgeWorkspaceBinding>;
+
+    fn discover_conventions(
+        &self,
+        workspace_id: WorkspaceId,
+        changed_paths: Vec<String>,
+    ) -> BackendFuture<'_, ForgeRepoConventions>;
+
+    fn get_branch_status(
+        &self,
+        workspace_id: WorkspaceId,
+        branch_override: Option<String>,
+    ) -> BackendFuture<'_, BranchForgeStatus>;
+
+    fn list_change_requests(
+        &self,
+        query: ChangeRequestListQuery,
+    ) -> BackendFuture<'_, ChangeRequestPage>;
+
+    fn get_change_request_detail(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        number: u64,
+    ) -> BackendFuture<'_, ChangeRequestDetail>;
+
+    fn get_change_request_diff(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        number: u64,
+        head_sha: Option<String>,
+    ) -> BackendFuture<'_, Vec<ForgeDiffFile>>;
+
+    fn list_issues(&self, query: IssueListQuery) -> BackendFuture<'_, IssuePage>;
+
+    fn get_issue_detail(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        number: u64,
+    ) -> BackendFuture<'_, ForgeIssueDetail>;
+
+    fn list_ci_runs(&self, query: CiRunListQuery) -> BackendFuture<'_, CiRunPage>;
+
+    fn get_failed_log_tail(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        run_id: u64,
+        max_bytes: usize,
+    ) -> BackendFuture<'_, RedactedLogTail>;
+
+    fn list_releases(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        limit: u32,
+    ) -> BackendFuture<'_, Vec<ForgeReleaseSummary>>;
+
+    fn create_change_request(
+        &self,
+        idempotency_key: String,
+        input: CreateChangeRequestInput,
+    ) -> BackendFuture<'_, ForgeActionReceipt>;
+
+    fn submit_review(
+        &self,
+        idempotency_key: String,
+        input: SubmitReviewInput,
+    ) -> BackendFuture<'_, ForgeActionReceipt>;
+
+    fn merge_change_request(
+        &self,
+        idempotency_key: String,
+        input: MergeChangeRequestInput,
+    ) -> BackendFuture<'_, ForgeActionReceipt>;
+
+    fn post_comment(
+        &self,
+        idempotency_key: String,
+        input: PostCommentInput,
+    ) -> BackendFuture<'_, ForgeActionReceipt>;
+
+    fn create_issue(
+        &self,
+        idempotency_key: String,
+        input: CreateIssueInput,
+    ) -> BackendFuture<'_, ForgeActionReceipt>;
+
+    fn rerun_ci(
+        &self,
+        idempotency_key: String,
+        input: RerunCiInput,
+    ) -> BackendFuture<'_, ForgeActionReceipt>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_review_draft(
+        &self,
+        repo_key: String,
+        pr_number: u64,
+        head_sha: String,
+        file_path: String,
+        line_number: Option<u32>,
+        side: Option<String>,
+        body: String,
+    ) -> BackendFuture<'_, ForgeReviewDraft>;
+
+    fn list_review_drafts(
+        &self,
+        repo_key: String,
+        pr_number: u64,
+    ) -> BackendFuture<'_, Vec<ForgeReviewDraft>>;
+
+    fn delete_review_draft(&self, draft_id: String) -> BackendFuture<'_, bool>;
+
+    fn set_file_viewed(
+        &self,
+        repo_key: String,
+        pr_number: u64,
+        head_sha: String,
+        file_path: String,
+        viewed: bool,
+    ) -> BackendFuture<'_, ()>;
+
+    fn link_session(&self, input: LinkSessionForgeInput) -> BackendFuture<'_, SessionForgeLink>;
+
+    fn list_session_links(
+        &self,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, Vec<SessionForgeLink>>;
+
+    fn dismiss_session_link(&self, link_id: String) -> BackendFuture<'_, bool>;
+
+    fn list_pending_cleanup_offers(&self) -> BackendFuture<'_, Vec<MergeCleanupOffer>>;
+
+    fn decide_cleanup_offer(
+        &self,
+        input: MergeCleanupDecisionInput,
+    ) -> BackendFuture<'_, MergeCleanupOffer>;
+
+    fn dispatch_issue_to_bot(
+        &self,
+        input: DispatchIssueToBotInput,
+    ) -> BackendFuture<'_, DispatchedBotItemSummary>;
+}

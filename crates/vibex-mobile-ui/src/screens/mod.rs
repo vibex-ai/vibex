@@ -4,6 +4,7 @@ pub mod bot_activity;
 pub mod bot_chat;
 pub mod connecting;
 pub mod files;
+pub mod forge;
 pub mod git;
 pub mod git_diff;
 pub mod needs_you_inbox;

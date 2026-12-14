@@ -1008,6 +1008,8 @@ pub struct SessionHost {
     pub voice: Option<VoiceComposerHost>,
     /// Persistent Vibex Bot host bindings (sidebar list, chat banner, activity, and Needs you inbox).
     pub bot: BotSessionHost,
+    /// Native mobile Repo Hub (Forge) host bindings and compact Changes branch PR/CI card.
+    pub forge: crate::screens::forge::ForgeHost,
 }
 
 /// Active Android virtual-screen banner controls rendered below the session top bar.
@@ -1276,6 +1278,19 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
                 true
             }
             ShellPage::Workbench => tab.get_untracked().back(&host),
+            ShellPage::Home if host.forge.open.get_untracked() => {
+                dismiss_keyboard();
+                if host
+                    .forge
+                    .detail
+                    .with_untracked(|d| !matches!(d, crate::screens::forge::ForgeDetailKind::None))
+                {
+                    (host.forge.on_back_detail)();
+                } else {
+                    (host.forge.on_close)();
+                }
+                true
+            }
             // Backing out of a session being written puts its Agent settings
             // sheet away first, then returns to the open session.
             ShellPage::Home if creating.get_untracked() => {
@@ -1299,10 +1314,11 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
             _ => false,
         }
     });
-    // A session is written on the conversation page, whichever page asked
+    // A session is written (or Repo Hub opened) on the conversation page, whichever page asked
     // for it.
+    let forge_open = host.forge.open;
     effect(move || {
-        if creating.get() && pager.page_untracked() != ShellPage::Home {
+        if (creating.get() || forge_open.get()) && pager.page_untracked() != ShellPage::Home {
             pager.close();
         }
     });
@@ -1489,6 +1505,8 @@ fn workbench_surfaces(
         on_search_history: host.on_search_git_history.clone(),
         on_back: host.on_git_back.clone(),
         on_refresh: host.on_refresh_git.clone(),
+        branch_forge_card: host.forge.branch_card,
+        on_branch_forge_action: host.forge.on_branch_card_action.clone(),
     };
     let git_open = host.git_open;
     let files_open = host.files_open;
@@ -1625,6 +1643,9 @@ fn shell(
         on_create_worktree: host.on_create_worktree_session.clone(),
     };
 
+    let forge_host = host.forge.clone();
+    let repo_hub_open = forge_host.open;
+
     view()
         .flex_1()
         .relative()
@@ -1634,26 +1655,36 @@ fn shell(
         .bg(theme::block_page_adaptive())
         .flex_col()
         .test_id("conversation-page")
-        .child(header(host.clone(), pager, overlays, session_terminal_find))
-        .child(when(move || bot_chat_active.get(), {
-            let bot_chat_host = bot_chat_host.clone();
-            let active = host.active;
-            move || {
-                crate::screens::bot_chat::bot_chat_identity_overlay(
-                    bot_chat_host.clone(),
-                    active,
-                    bot_empty_hero,
-                    transcript_bounds,
-                )
-            }
+        .child(when(move || !repo_hub_open.get(), {
+            let host = host.clone();
+            move || header(host.clone(), pager, overlays, session_terminal_find)
         }))
         .child(when(
-            move || creating.get(),
+            move || !repo_hub_open.get() && bot_chat_active.get(),
+            {
+                let bot_chat_host = bot_chat_host.clone();
+                let active = host.active;
+                move || {
+                    crate::screens::bot_chat::bot_chat_identity_overlay(
+                        bot_chat_host.clone(),
+                        active,
+                        bot_empty_hero,
+                        transcript_bounds,
+                    )
+                }
+            },
+        ))
+        .child(when(
+            move || repo_hub_open.get(),
+            move || crate::screens::forge::repo_hub_page(forge_host.clone()),
+        ))
+        .child(when(
+            move || !repo_hub_open.get() && creating.get(),
             move || new_session_page(create_host.clone()),
         ))
         .child({
-            // The conversation stays mounted under a session being written,
-            // so backing out finds it where it was left.
+            // The conversation stays mounted under a session being written or
+            // Repo Hub being browsed, so backing out finds it where it was left.
             let column = view()
                 .flex_1()
                 .min_h(px(0.0))
@@ -1674,7 +1705,10 @@ fn shell(
                 // bar takes is the list's own content padding (see
                 // `timeline_view`), so a message scrolled up keeps showing
                 // through the glass instead of stopping at a hard edge.
-                .style_when(move || creating.get(), |style| style.hidden())
+                .style_when(
+                    move || creating.get() || repo_hub_open.get(),
+                    |style| style.hidden(),
+                )
                 .child(group_tabs(&host))
                 // The connection strip belongs under the bar, not on the page's
                 // top edge: the status bar and the system's own chrome live
@@ -11071,12 +11105,26 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                     )
                     .otherwise({
                         let root_menu = root_menu.clone();
+                        let on_open_repo_hub = host.forge.on_open.clone();
                         move || {
                             let root_menu = root_menu.clone();
+                            let on_open_repo_hub = on_open_repo_hub.clone();
                             view()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(theme::SPACING_SM))
+                                .child(
+                                    surface::round_button(
+                                        icon!("git-branch"),
+                                        copy::text("Repo Hub", "仓库中心", "倉庫中心"),
+                                        move || {
+                                            dismiss_keyboard();
+                                            on_open_repo_hub();
+                                            pager.close();
+                                        },
+                                    )
+                                    .test_id("sessions-header-repo-hub"),
+                                )
                                 .child(surface::ghost_button(
                                     icon!("ellipsis"),
                                     copy::text("Sidebar options", "侧栏选项", "側欄選項"),

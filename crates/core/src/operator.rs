@@ -797,6 +797,16 @@ pub mod tool_names {
     pub const GIT_REBASE: &str = "vibex_git_rebase";
     pub const GIT_STASH: &str = "vibex_git_stash";
 
+    // Forge / Repo Hub (read-first, write-gated; approve/merge are intentionally excluded)
+    pub const FORGE_LIST_PRS: &str = "vibex_forge_list_prs";
+    pub const FORGE_GET_PR: &str = "vibex_forge_get_pr";
+    pub const FORGE_LIST_ISSUES: &str = "vibex_forge_list_issues";
+    pub const FORGE_GET_ISSUE: &str = "vibex_forge_get_issue";
+    pub const FORGE_LIST_CI_RUNS: &str = "vibex_forge_list_ci_runs";
+    pub const FORGE_GET_FAILED_LOG: &str = "vibex_forge_get_failed_log";
+    pub const FORGE_POST_COMMENT: &str = "vibex_forge_post_comment";
+    pub const FORGE_CREATE_PR: &str = "vibex_forge_create_pr";
+
     // Automation graphs
     pub const LIST_AUTOMATIONS: &str = "vibex_list_automations";
     pub const CREATE_AUTOMATION: &str = "vibex_create_automation";
@@ -5312,6 +5322,153 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                     "message": { "type": ["string", "null"], "description": "Optional stash message when action is `push`." },
                     "includeUntracked": { "type": "boolean", "description": "Include untracked files when action is `push`." },
                     "stashRef": { "type": ["string", "null"], "description": "Optional stash ref such as `stash@{0}` for apply/pop/drop." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: FORGE_LIST_PRS,
+            description: "List pull requests / merge requests for an allowed workspace or repository.",
+            required_scope: OperatorScope::WorkbenchRead,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspaceId": { "type": ["string", "null"], "description": "Workspace ID from vibex_list_workspaces." },
+                    "repo": { "type": ["object", "null"], "description": "Optional explicit ForgeRepoRef override." },
+                    "state": { "type": "string", "enum": ["open", "closed", "merged", "all"] },
+                    "author": { "type": ["string", "null"] },
+                    "label": { "type": ["string", "null"] },
+                    "search": { "type": ["string", "null"] },
+                    "limit": { "type": ["integer", "null"], "minimum": 1, "maximum": 100 },
+                    "cursor": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: FORGE_GET_PR,
+            description: "Get pull request / merge request detail, checks, and timeline comments for an allowed workspace or repository.",
+            required_scope: OperatorScope::WorkbenchRead,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["number"],
+                "properties": {
+                    "workspaceId": { "type": ["string", "null"], "description": "Workspace ID from vibex_list_workspaces." },
+                    "repo": { "type": ["object", "null"], "description": "Optional explicit ForgeRepoRef override." },
+                    "number": { "type": "integer", "minimum": 1 }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: FORGE_LIST_ISSUES,
+            description: "List repository issues for an allowed workspace or repository.",
+            required_scope: OperatorScope::WorkbenchRead,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspaceId": { "type": ["string", "null"], "description": "Workspace ID from vibex_list_workspaces." },
+                    "repo": { "type": ["object", "null"], "description": "Optional explicit ForgeRepoRef override." },
+                    "state": { "type": "string", "enum": ["open", "closed", "all"] },
+                    "assignee": { "type": ["string", "null"] },
+                    "label": { "type": ["string", "null"] },
+                    "search": { "type": ["string", "null"] },
+                    "limit": { "type": ["integer", "null"], "minimum": 1, "maximum": 100 },
+                    "cursor": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: FORGE_GET_ISSUE,
+            description: "Get issue detail and timeline comments for an allowed workspace or repository.",
+            required_scope: OperatorScope::WorkbenchRead,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["number"],
+                "properties": {
+                    "workspaceId": { "type": ["string", "null"], "description": "Workspace ID from vibex_list_workspaces." },
+                    "repo": { "type": ["object", "null"], "description": "Optional explicit ForgeRepoRef override." },
+                    "number": { "type": "integer", "minimum": 1 }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: FORGE_LIST_CI_RUNS,
+            description: "List recent CI workflow / pipeline runs for an allowed workspace or repository.",
+            required_scope: OperatorScope::WorkbenchRead,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspaceId": { "type": ["string", "null"], "description": "Workspace ID from vibex_list_workspaces." },
+                    "repo": { "type": ["object", "null"], "description": "Optional explicit ForgeRepoRef override." },
+                    "branch": { "type": ["string", "null"] },
+                    "limit": { "type": ["integer", "null"], "minimum": 1, "maximum": 100 }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: FORGE_GET_FAILED_LOG,
+            description: "Fetch the secret-redacted tail of failed CI logs for a workflow / pipeline run.",
+            required_scope: OperatorScope::WorkbenchRead,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["runId"],
+                "properties": {
+                    "workspaceId": { "type": ["string", "null"], "description": "Workspace ID from vibex_list_workspaces." },
+                    "repo": { "type": ["object", "null"], "description": "Optional explicit ForgeRepoRef override." },
+                    "runId": { "type": "integer", "minimum": 1 },
+                    "maxBytes": { "type": ["integer", "null"], "minimum": 256, "maximum": 65536 }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: FORGE_POST_COMMENT,
+            description: "Post a comment to a pull request or issue (requires `git.write`; approval/merge actions are intentionally excluded from Operator MCP).",
+            required_scope: OperatorScope::GitWrite,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["repo", "entityKind", "number", "body"],
+                "properties": {
+                    "workspaceId": { "type": ["string", "null"], "description": "Optional workspace ID for allowlist checks." },
+                    "repo": { "type": "object", "description": "Target ForgeRepoRef." },
+                    "entityKind": { "type": "string", "enum": ["pr", "issue"] },
+                    "number": { "type": "integer", "minimum": 1 },
+                    "body": { "type": "string", "minLength": 1 },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: FORGE_CREATE_PR,
+            description: "Create a pull request / merge request for an allowed workspace (requires `git.write`; approval/merge actions are intentionally excluded from Operator MCP).",
+            required_scope: OperatorScope::GitWrite,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["workspaceId", "repo", "title", "baseRef", "headRef"],
+                "properties": {
+                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                    "repo": { "type": "object", "description": "Target ForgeRepoRef." },
+                    "title": { "type": "string", "minLength": 1 },
+                    "body": { "type": "string" },
+                    "baseRef": { "type": "string", "minLength": 1 },
+                    "headRef": { "type": "string", "minLength": 1 },
+                    "draft": { "type": "boolean" },
+                    "labels": { "type": "array", "items": { "type": "string" } },
+                    "sessionId": { "type": ["string", "null"] },
                     "idempotencyKey": { "type": ["string", "null"] }
                 }
             }),

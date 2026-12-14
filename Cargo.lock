@@ -11237,6 +11237,7 @@ dependencies = [
  "vibex-db",
  "vibex-desktop-model",
  "vibex-diagnostics",
+ "vibex-forge",
  "vibex-fs",
  "vibex-git",
  "vibex-im-channel",
@@ -11268,6 +11269,24 @@ dependencies = [
  "vibex-git",
  "vibex-remote",
  "vibex-terminal",
+]
+
+[[package]]
+name = "vibex-forge"
+version = "0.1.15"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "regex",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "url",
+ "vibex-core",
 ]
 
 [[package]]

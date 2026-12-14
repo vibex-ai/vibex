@@ -508,6 +508,7 @@ pub struct SessionService {
     workspace_backend: Arc<dyn WorkspaceBackend>,
     sidebar_backend: Arc<dyn SidebarBackend>,
     bots: crate::bot::BotController,
+    forge: crate::forge::ForgeController,
     sidebar_sync: Rc<futures_util::lock::Mutex<()>>,
     sidebar_snapshot: Rc<RefCell<RemoteSidebarOrganizationSnapshot>>,
     sidebar_collapsed: Rc<RefCell<sidebar::LocalSidebarCollapseState>>,
@@ -951,6 +952,7 @@ impl SessionService {
             session_records,
             unread,
         );
+        let forge = crate::forge::ForgeController::new(web.clone(), alive.clone());
         let service = Self {
             bundle_host_id: Rc::new(host_id),
             web,
@@ -961,6 +963,7 @@ impl SessionService {
             workspace_backend,
             sidebar_backend,
             bots,
+            forge,
             sidebar_sync: Rc::new(futures_util::lock::Mutex::new(())),
             sidebar_snapshot: Rc::new(RefCell::new(Default::default())),
             sidebar_collapsed: Rc::new(RefCell::new(sidebar_collapsed)),
@@ -2269,6 +2272,44 @@ impl SessionService {
                     })
                 },
             }),
+            forge: self.forge.host(
+                {
+                    let service = self.clone();
+                    Rc::new(move || {
+                        service
+                            .session_records
+                            .with_untracked(|sessions| {
+                                let active = service.active.get_untracked()?;
+                                sessions
+                                    .iter()
+                                    .find(|s| s.id.as_str() == active)
+                                    .map(|s| s.workspace_id.clone())
+                            })
+                            .or_else(|| service.files_workspace.borrow().clone())
+                            .or_else(|| {
+                                service.workspace_records.with_untracked(|workspaces| {
+                                    workspaces
+                                        .iter()
+                                        .find(|w| {
+                                            !vibex_core::is_bot_home_root_path(
+                                                &w.workspace.root_path,
+                                                None,
+                                            )
+                                        })
+                                        .map(|w| w.workspace.id.clone())
+                                })
+                            })
+                    })
+                },
+                {
+                    let service = self.clone();
+                    Rc::new(move |title: String, prompt: String| {
+                        service.open_new_session();
+                        service.new_title.set(title);
+                        service.new_prompt.set(prompt);
+                    })
+                },
+            ),
         }
     }
 
@@ -13459,10 +13500,14 @@ impl SessionService {
                 .map(Some)
                 .unwrap_or(None),
         );
+        let forge_workspace_id = status.workspace_id.clone();
+        let forge_branch = status.branch.clone();
         model.apply_status(&ticket, status);
         drop(model);
         self.git_status_stale.set(false);
         self.publish_git_changes();
+        self.forge
+            .refresh_branch_status(forge_workspace_id, forge_branch);
     }
 
     fn publish_git_changes(&self) {

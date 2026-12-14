@@ -15,6 +15,7 @@ pub mod computer_surface;
 mod context_map;
 pub mod directory_picker;
 pub mod file_watch;
+pub mod forge_hub;
 pub mod gpui_ext;
 pub mod hint_layer;
 pub mod im_channels;

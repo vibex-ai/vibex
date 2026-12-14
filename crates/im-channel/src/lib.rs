@@ -25,6 +25,9 @@ pub use error::{ImError, ImResult};
 pub use i18n::ImLocale;
 pub use lark::LarkAdapter;
 pub use markdown::to_telegram_html;
+pub use render::{
+    forge_ci_watch_notice, forge_issue_comment_approval_card, forge_pr_merge_approval_card,
+};
 pub use service::{ImChannelService, ImChannelServiceConfig};
 pub use telegram::TelegramAdapter;
 pub use types::{

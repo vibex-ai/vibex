@@ -508,6 +508,12 @@ pub(crate) enum CodeWorkbenchEvent {
         workspace_id: Option<WorkspaceId>,
         prompt: String,
     },
+    /// Open the center Repo Hub view for `workspace_id`, optionally focusing a PR or Create PR drawer.
+    OpenForgeHub {
+        workspace_id: Option<WorkspaceId>,
+        pr_number: Option<u64>,
+        open_create_pr: bool,
+    },
 }
 
 const MAX_INLINE_UI_BROWSER_SURFACES: usize = 3;
@@ -1430,6 +1436,7 @@ struct CodeRightRailRevision {
     lifecycle_loading: bool,
     lifecycle_action_pending: bool,
     lifecycle_mutations_available: bool,
+    branch_forge_revision: u64,
     mode: RightRailMode,
     amend_commit: bool,
     selected_git_path: Option<String>,
@@ -1548,6 +1555,7 @@ struct CodeRightRailProjection {
     lifecycle_loading: bool,
     lifecycle_action_pending: bool,
     lifecycle_mutations_available: bool,
+    branch_forge_status: Option<vibex_core::BranchForgeStatus>,
 }
 
 fn right_rail_git_projection(
@@ -2051,6 +2059,9 @@ pub struct CodeWorkbench {
     lifecycle_loading: bool,
     lifecycle_reload_requested: bool,
     lifecycle_action_pending: bool,
+    branch_forge_task: Option<Task<()>>,
+    branch_forge_status: Option<vibex_core::BranchForgeStatus>,
+    branch_forge_revision: u64,
     file_scroll: UniformListScrollHandle,
     git_scroll: UniformListScrollHandle,
     preview_diff_lists: BTreeMap<String, PatchListState>,
@@ -2315,6 +2326,9 @@ impl CodeWorkbench {
             lifecycle_loading: false,
             lifecycle_reload_requested: false,
             lifecycle_action_pending: false,
+            branch_forge_task: None,
+            branch_forge_status: None,
+            branch_forge_revision: 0,
             file_scroll: UniformListScrollHandle::new(),
             git_scroll: UniformListScrollHandle::new(),
             preview_diff_lists: BTreeMap::new(),
@@ -2697,6 +2711,7 @@ impl CodeWorkbench {
                     .git
                     .supports(BackendOperation::GitWorktreeLifecycleMutate)
             }),
+            branch_forge_revision: self.branch_forge_revision,
             mode: self.right_rail_mode,
             amend_commit: self.amend_commit,
             selected_git_path: self.selected_git_path.clone(),
@@ -2768,6 +2783,7 @@ impl CodeWorkbench {
                     .git
                     .supports(BackendOperation::GitWorktreeLifecycleMutate)
             }),
+            branch_forge_status: self.branch_forge_status.clone(),
         }
     }
 
@@ -4456,6 +4472,9 @@ impl CodeWorkbench {
         self.lifecycle_reload_requested = false;
         self.lifecycle_action_pending = false;
         self.set_lifecycle_confirmation(None);
+        self.branch_forge_task = None;
+        self.branch_forge_status = None;
+        self.branch_forge_revision = self.branch_forge_revision.wrapping_add(1);
         self.recovery_persist_generation = self.recovery_persist_generation.wrapping_add(1);
         self.recovery_persist_task = None;
         self.autosave_generation = self.autosave_generation.wrapping_add(1);
@@ -4604,6 +4623,9 @@ impl CodeWorkbench {
         self.lifecycle_loading = false;
         self.lifecycle_reload_requested = false;
         self.lifecycle_action_pending = false;
+        self.branch_forge_task = None;
+        self.branch_forge_status = None;
+        self.branch_forge_revision = self.branch_forge_revision.wrapping_add(1);
         self.diff_tasks.clear();
         self.commit_detail_tasks.clear();
         self.file_tree.reset_workspace(workspace_id.clone());
@@ -5716,6 +5738,9 @@ impl CodeWorkbench {
         self.lifecycle_task = None;
         self.lifecycle_snapshot = None;
         self.set_lifecycle_confirmation(None);
+        self.branch_forge_task = None;
+        self.branch_forge_status = None;
+        self.branch_forge_revision = self.branch_forge_revision.wrapping_add(1);
         if self.right_rail_mode == RightRailMode::Git {
             self.right_rail_mode = RightRailMode::Files;
             if let Some(parent) = self.parent.clone() {
@@ -5847,6 +5872,7 @@ impl CodeWorkbench {
                             {
                                 this.load_history(false, cx);
                             }
+                            this.load_branch_forge_status(false, cx);
                         }
                     }
                     Ok(Err(error)) if Self::is_missing_workspace(&error) => {
@@ -5879,6 +5905,123 @@ impl CodeWorkbench {
                 cx.notify();
             });
         }));
+    }
+
+    fn load_branch_forge_status(&mut self, force: bool, cx: &mut Context<Self>) {
+        if !self.workspace_root_available || !self.git_repository_available {
+            return;
+        }
+        let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+        else {
+            return;
+        };
+        let current_branch = self
+            .git
+            .status
+            .as_ref()
+            .and_then(|s| s.branch.clone())
+            .filter(|b| !b.is_empty());
+        if !force
+            && let Some(existing) = self.branch_forge_status.as_ref()
+            && Some(existing.branch.as_str()) == current_branch.as_deref()
+        {
+            return;
+        }
+        let workspace_fence = WorkspaceGenerationFence::capture(&workspace);
+        let workspace_id = workspace.id.clone();
+        let branch_arg = current_branch.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .forge()
+                .get_branch_status(workspace_id, branch_arg)
+                .await
+        });
+        self.branch_forge_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                if !workspace_fence.matches(this.workspace.as_ref()) {
+                    return;
+                }
+                if let Ok(Ok(status)) = outcome {
+                    if this.branch_forge_status.as_ref() != Some(&status) {
+                        this.branch_forge_status = Some(status);
+                        this.branch_forge_revision = this.branch_forge_revision.wrapping_add(1);
+                        cx.notify();
+                    }
+                }
+            });
+        }));
+    }
+
+    fn handle_branch_forge_card_action(
+        &mut self,
+        action: vibex_ui::BranchForgeCardAction,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace_id = self.workspace.as_ref().map(|w| w.id.clone());
+        match action {
+            vibex_ui::BranchForgeCardAction::OpenSetupGuide
+            | vibex_ui::BranchForgeCardAction::OpenRepoHub => {
+                cx.emit(CodeWorkbenchEvent::OpenForgeHub {
+                    workspace_id,
+                    pr_number: None,
+                    open_create_pr: false,
+                });
+            }
+            vibex_ui::BranchForgeCardAction::CreateChangeRequest => {
+                cx.emit(CodeWorkbenchEvent::OpenForgeHub {
+                    workspace_id,
+                    pr_number: None,
+                    open_create_pr: true,
+                });
+            }
+            vibex_ui::BranchForgeCardAction::OpenChangeRequest { pr_number }
+            | vibex_ui::BranchForgeCardAction::ConfirmMerge { pr_number, .. } => {
+                cx.emit(CodeWorkbenchEvent::OpenForgeHub {
+                    workspace_id,
+                    pr_number: Some(pr_number),
+                    open_create_pr: false,
+                });
+            }
+            vibex_ui::BranchForgeCardAction::FixCiWithAgent { pr_number } => {
+                let Some(status) = self.branch_forge_status.as_ref() else {
+                    return;
+                };
+                let Some(pr) = status.active_pr.as_ref() else {
+                    cx.emit(CodeWorkbenchEvent::OpenForgeHub {
+                        workspace_id,
+                        pr_number: Some(pr_number),
+                        open_create_pr: false,
+                    });
+                    return;
+                };
+                let prompt = vibex_ui::build_fix_ci_prompt(
+                    pr,
+                    &vibex_core::RedactedLogTail {
+                        repo: pr.repo.clone(),
+                        run_id: 0,
+                        failure_categories: Vec::new(),
+                        content: "Inspect failing checks via Repo Hub or local test suite."
+                            .to_string(),
+                        truncated: false,
+                        redacted_secrets_count: 0,
+                    },
+                );
+                cx.emit(CodeWorkbenchEvent::OpenNewSessionWithPrompt {
+                    workspace_id,
+                    prompt,
+                });
+            }
+            vibex_ui::BranchForgeCardAction::CleanupWorktree { pr_number, .. } => {
+                self.load_worktree_lifecycle(cx);
+                self.load_branch_forge_status(true, cx);
+                cx.emit(CodeWorkbenchEvent::OpenForgeHub {
+                    workspace_id,
+                    pr_number: Some(pr_number),
+                    open_create_pr: false,
+                });
+            }
+        }
     }
 
     fn worktree_lifecycle_view(&self) -> Option<WorktreeLifecycleView> {
@@ -25746,7 +25889,19 @@ impl CodeRightRail {
                     ),
             )
             .when(changes_active, |this| {
-                this.when_some(lifecycle_view, |this, view| {
+                let branch_forge_status = self.projection.branch_forge_status.clone();
+                this.when_some(branch_forge_status, |this, status| {
+                    this.child(crate::forge_hub::render_compact_branch_forge_card(
+                        &status,
+                        |action, rail: &mut Self, _, cx| {
+                            rail.update_workbench(cx, |workbench, cx| {
+                                workbench.handle_branch_forge_card_action(action, cx);
+                            });
+                        },
+                        cx,
+                    ))
+                })
+                .when_some(lifecycle_view, |this, view| {
                     this.child(self.render_worktree_lifecycle(
                         view,
                         lifecycle_confirmation,

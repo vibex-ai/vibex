@@ -20,6 +20,7 @@
 mod bot;
 mod bot_avatar;
 mod discovery;
+mod forge;
 mod host;
 mod migration;
 mod pairing;

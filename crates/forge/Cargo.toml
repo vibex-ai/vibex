@@ -1,0 +1,21 @@
+[package]
+name = "vibex-forge"
+version = "0.1.15"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+regex = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "process", "sync", "time", "macros", "rt"] }
+tracing = { workspace = true }
+url = { workspace = true }
+vibex-core = { path = "../core" }

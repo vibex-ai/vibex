@@ -37,6 +37,7 @@ pub struct BotItemDetail {
     pub is_snoozed: bool,
     pub linked_worker_count: usize,
     pub linked_pr_count: usize,
+    pub linked_issue_count: usize,
     pub age_days: i64,
 }
 
@@ -126,6 +127,7 @@ pub fn build_item_detail(item: &BotItem, now_ms: i64) -> BotItemDetail {
         is_snoozed,
         linked_worker_count: item.linked_delegation_ids.len(),
         linked_pr_count: item.linked_pr_refs.len(),
+        linked_issue_count: item.linked_issue_refs.len(),
         age_days,
     }
 }
@@ -158,6 +160,7 @@ mod tests {
             origin_session_id: None,
             linked_delegation_ids: Vec::new(),
             linked_pr_refs: Vec::new(),
+            linked_issue_refs: Vec::new(),
             question: None,
             snoozed_until_ms: None,
             dismissed_at_ms: None,

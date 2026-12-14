@@ -1025,6 +1025,7 @@ impl WebRemoteBackend {
             self.clone(),
         )
         .with_bot(self.clone())
+        .with_forge(self.clone())
     }
 }
 
@@ -9929,6 +9930,325 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
             bot_id,
             apply_immediately,
         })
+    }
+}
+
+impl WebRemoteBackend {
+    fn forge_rpc<T: DeserializeOwned + Send + 'static>(
+        &self,
+        action: vibex_core::RemoteForgeAction,
+    ) -> BackendFuture<'_, T> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteAgentRequest::ForgeRpc(vibex_core::RemoteForgeRpcRequest {
+                auth: this.auth(),
+                request: action,
+            });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            decode::<T>(value)
+        })
+    }
+}
+
+impl vibex_backend::ForgeBackend for WebRemoteBackend {
+    fn probe_readiness(
+        &self,
+        workspace_id: vibex_core::WorkspaceId,
+    ) -> BackendFuture<
+        '_,
+        (
+            vibex_core::ForgeReadiness,
+            vibex_core::ForgeCapabilities,
+            Option<vibex_core::ForgeRepoRef>,
+        ),
+    > {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ProbeReadiness { workspace_id })
+    }
+
+    fn bind_workspace_account(
+        &self,
+        workspace_id: vibex_core::WorkspaceId,
+        account_login: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::ForgeWorkspaceBinding> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::BindWorkspaceAccount {
+            workspace_id,
+            account_login,
+        })
+    }
+
+    fn discover_conventions(
+        &self,
+        workspace_id: vibex_core::WorkspaceId,
+        changed_paths: Vec<String>,
+    ) -> BackendFuture<'_, vibex_core::ForgeRepoConventions> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::DiscoverConventions {
+            workspace_id,
+            changed_paths,
+        })
+    }
+
+    fn get_branch_status(
+        &self,
+        workspace_id: vibex_core::WorkspaceId,
+        branch_override: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BranchForgeStatus> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::GetBranchStatus {
+            workspace_id,
+            branch_override,
+        })
+    }
+
+    fn list_change_requests(
+        &self,
+        query: vibex_core::ChangeRequestListQuery,
+    ) -> BackendFuture<'_, vibex_core::ChangeRequestPage> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ListChangeRequests { query })
+    }
+
+    fn get_change_request_detail(
+        &self,
+        workspace_id: Option<vibex_core::WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+        number: u64,
+    ) -> BackendFuture<'_, vibex_core::ChangeRequestDetail> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::GetChangeRequestDetail {
+            workspace_id,
+            repo,
+            number,
+        })
+    }
+
+    fn get_change_request_diff(
+        &self,
+        workspace_id: Option<vibex_core::WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+        number: u64,
+        head_sha: Option<String>,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeDiffFile>> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::GetChangeRequestDiff {
+            workspace_id,
+            repo,
+            number,
+            head_sha,
+        })
+    }
+
+    fn list_issues(
+        &self,
+        query: vibex_core::IssueListQuery,
+    ) -> BackendFuture<'_, vibex_core::IssuePage> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ListIssues { query })
+    }
+
+    fn get_issue_detail(
+        &self,
+        workspace_id: Option<vibex_core::WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+        number: u64,
+    ) -> BackendFuture<'_, vibex_core::ForgeIssueDetail> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::GetIssueDetail {
+            workspace_id,
+            repo,
+            number,
+        })
+    }
+
+    fn list_ci_runs(
+        &self,
+        query: vibex_core::CiRunListQuery,
+    ) -> BackendFuture<'_, vibex_core::CiRunPage> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ListCiRuns { query })
+    }
+
+    fn get_failed_log_tail(
+        &self,
+        workspace_id: Option<vibex_core::WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+        run_id: u64,
+        max_bytes: usize,
+    ) -> BackendFuture<'_, vibex_core::RedactedLogTail> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::GetFailedLogTail {
+            workspace_id,
+            repo,
+            run_id,
+            max_bytes,
+        })
+    }
+
+    fn list_releases(
+        &self,
+        workspace_id: Option<vibex_core::WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+        limit: u32,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeReleaseSummary>> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ListReleases {
+            workspace_id,
+            repo,
+            limit,
+        })
+    }
+
+    fn create_change_request(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::CreateChangeRequestInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::CreateChangeRequest {
+            idempotency_key,
+            input,
+        })
+    }
+
+    fn submit_review(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::SubmitReviewInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::SubmitReview {
+            idempotency_key,
+            input,
+        })
+    }
+
+    fn merge_change_request(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::MergeChangeRequestInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::MergeChangeRequest {
+            idempotency_key,
+            input,
+        })
+    }
+
+    fn post_comment(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::PostCommentInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::PostComment {
+            idempotency_key,
+            input,
+        })
+    }
+
+    fn create_issue(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::CreateIssueInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::CreateIssue {
+            idempotency_key,
+            input,
+        })
+    }
+
+    fn rerun_ci(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::RerunCiInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::RerunCi {
+            idempotency_key,
+            input,
+        })
+    }
+
+    fn add_review_draft(
+        &self,
+        repo_key: String,
+        pr_number: u64,
+        head_sha: String,
+        file_path: String,
+        line_number: Option<u32>,
+        side: Option<String>,
+        body: String,
+    ) -> BackendFuture<'_, vibex_core::ForgeReviewDraft> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::AddReviewDraft {
+            repo_key,
+            pr_number,
+            head_sha,
+            file_path,
+            line_number,
+            side,
+            body,
+        })
+    }
+
+    fn list_review_drafts(
+        &self,
+        repo_key: String,
+        pr_number: u64,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeReviewDraft>> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ListReviewDrafts {
+            repo_key,
+            pr_number,
+        })
+    }
+
+    fn delete_review_draft(&self, draft_id: String) -> BackendFuture<'_, bool> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::DeleteReviewDraft { draft_id })
+    }
+
+    fn set_file_viewed(
+        &self,
+        repo_key: String,
+        pr_number: u64,
+        head_sha: String,
+        file_path: String,
+        viewed: bool,
+    ) -> BackendFuture<'_, ()> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::SetFileViewed {
+            repo_key,
+            pr_number,
+            head_sha,
+            file_path,
+            viewed,
+        })
+    }
+
+    fn link_session(
+        &self,
+        input: vibex_core::LinkSessionForgeInput,
+    ) -> BackendFuture<'_, vibex_core::SessionForgeLink> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::LinkSession { input })
+    }
+
+    fn list_session_links(
+        &self,
+        session_id: vibex_core::VibexSessionId,
+    ) -> BackendFuture<'_, Vec<vibex_core::SessionForgeLink>> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ListSessionLinks { session_id })
+    }
+
+    fn dismiss_session_link(&self, link_id: String) -> BackendFuture<'_, bool> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::DismissSessionLink { link_id })
+    }
+
+    fn list_pending_cleanup_offers(&self) -> BackendFuture<'_, Vec<vibex_core::MergeCleanupOffer>> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ListPendingCleanupOffers)
+    }
+
+    fn decide_cleanup_offer(
+        &self,
+        input: vibex_core::MergeCleanupDecisionInput,
+    ) -> BackendFuture<'_, vibex_core::MergeCleanupOffer> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::DecideCleanupOffer { input })
+    }
+
+    fn dispatch_issue_to_bot(
+        &self,
+        input: vibex_core::DispatchIssueToBotInput,
+    ) -> BackendFuture<'_, vibex_core::DispatchedBotItemSummary> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::DispatchIssueToBot { input })
     }
 }
 

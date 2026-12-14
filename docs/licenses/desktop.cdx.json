@@ -34649,6 +34649,42 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:vibex-forge@0.1.15:2f902aaff8452f4b",
+      "name": "vibex-forge",
+      "version": "0.1.15",
+      "licenses": [
+        {
+          "expression": "AGPL-3.0-or-later"
+        }
+      ],
+      "purl": "pkg:cargo/vibex-forge@0.1.15",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "path:crates/forge"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "AGPL-3.0-or-later"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/vibex-ai/vibex"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:vibex-fs@0.1.15:9fbf48bd55955db3",
       "name": "vibex-fs",
       "version": "0.1.15",
@@ -50515,6 +50551,7 @@
         "cargo:vibex-db@0.1.15:b0d5d96e1f6cacc2",
         "cargo:vibex-desktop-model@0.1.15:3eccb8226f5ee757",
         "cargo:vibex-diagnostics@0.1.15:f071779acd132fc6",
+        "cargo:vibex-forge@0.1.15:2f902aaff8452f4b",
         "cargo:vibex-fs@0.1.15:9fbf48bd55955db3",
         "cargo:vibex-git@0.1.15:b6ca7a78bc73d037",
         "cargo:vibex-im-channel@0.1.15:d789618ce93dd90b",
@@ -50626,6 +50663,23 @@
         "cargo:vibex-git@0.1.15:b6ca7a78bc73d037",
         "cargo:vibex-remote@0.1.15:b2402acf3d0333d8",
         "cargo:vibex-terminal@0.1.15:73363de7836b4dd0"
+      ]
+    },
+    {
+      "ref": "cargo:vibex-forge@0.1.15:2f902aaff8452f4b",
+      "dependsOn": [
+        "cargo:async-trait@0.1.92:c19b7c6f923b580a",
+        "cargo:chrono@0.4.45:c19b7c6f923b580a",
+        "cargo:regex@1.12.4:c19b7c6f923b580a",
+        "cargo:semver@1.0.28:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:sha2@0.10.9:c19b7c6f923b580a",
+        "cargo:thiserror@2.0.18:c19b7c6f923b580a",
+        "cargo:tokio@1.52.3:c19b7c6f923b580a",
+        "cargo:tracing@0.1.44:c19b7c6f923b580a",
+        "cargo:url@2.5.8:c19b7c6f923b580a",
+        "cargo:vibex-core@0.1.15:a1f32ad3e304847a"
       ]
     },
     {

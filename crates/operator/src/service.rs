@@ -2193,6 +2193,153 @@ impl OperatorService {
                     .await?;
                 to_json(self.port.git_stash(ctx, req.stash).await?)
             }
+            FORGE_LIST_PRS => {
+                let query: vibex_core::ChangeRequestListQuery = parse_args(args)?;
+                if let Some(ref ws_id) = query.workspace_id {
+                    self.ensure_workspace_id_allowed(p, ws_id).await?;
+                }
+                to_json(self.port.forge_list_prs(query).await?)
+            }
+            FORGE_GET_PR => {
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct ForgeEntityReq {
+                    #[serde(default)]
+                    workspace_id: Option<WorkspaceId>,
+                    #[serde(default)]
+                    repo: Option<vibex_core::ForgeRepoRef>,
+                    number: u64,
+                }
+                let req: ForgeEntityReq = parse_args(args)?;
+                if req.number == 0 {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "number must be >= 1",
+                    ));
+                }
+                if let Some(ref ws_id) = req.workspace_id {
+                    self.ensure_workspace_id_allowed(p, ws_id).await?;
+                }
+                to_json(
+                    self.port
+                        .forge_get_pr(req.workspace_id, req.repo, req.number)
+                        .await?,
+                )
+            }
+            FORGE_LIST_ISSUES => {
+                let query: vibex_core::IssueListQuery = parse_args(args)?;
+                if let Some(ref ws_id) = query.workspace_id {
+                    self.ensure_workspace_id_allowed(p, ws_id).await?;
+                }
+                to_json(self.port.forge_list_issues(query).await?)
+            }
+            FORGE_GET_ISSUE => {
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct ForgeEntityReq {
+                    #[serde(default)]
+                    workspace_id: Option<WorkspaceId>,
+                    #[serde(default)]
+                    repo: Option<vibex_core::ForgeRepoRef>,
+                    number: u64,
+                }
+                let req: ForgeEntityReq = parse_args(args)?;
+                if req.number == 0 {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "number must be >= 1",
+                    ));
+                }
+                if let Some(ref ws_id) = req.workspace_id {
+                    self.ensure_workspace_id_allowed(p, ws_id).await?;
+                }
+                to_json(
+                    self.port
+                        .forge_get_issue(req.workspace_id, req.repo, req.number)
+                        .await?,
+                )
+            }
+            FORGE_LIST_CI_RUNS => {
+                let query: vibex_core::CiRunListQuery = parse_args(args)?;
+                if let Some(ref ws_id) = query.workspace_id {
+                    self.ensure_workspace_id_allowed(p, ws_id).await?;
+                }
+                to_json(self.port.forge_list_ci_runs(query).await?)
+            }
+            FORGE_GET_FAILED_LOG => {
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct ForgeFailedLogReq {
+                    #[serde(default)]
+                    workspace_id: Option<WorkspaceId>,
+                    #[serde(default)]
+                    repo: Option<vibex_core::ForgeRepoRef>,
+                    run_id: u64,
+                    #[serde(default)]
+                    max_bytes: Option<usize>,
+                }
+                let req: ForgeFailedLogReq = parse_args(args)?;
+                if req.run_id == 0 {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "runId must be >= 1",
+                    ));
+                }
+                if let Some(ref ws_id) = req.workspace_id {
+                    self.ensure_workspace_id_allowed(p, ws_id).await?;
+                }
+                let max_bytes = req.max_bytes.unwrap_or(16_384).clamp(256, 65_536);
+                to_json(
+                    self.port
+                        .forge_get_failed_log(req.workspace_id, req.repo, req.run_id, max_bytes)
+                        .await?,
+                )
+            }
+            FORGE_POST_COMMENT => {
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct ForgePostCommentReq {
+                    #[serde(default)]
+                    workspace_id: Option<WorkspaceId>,
+                    repo: vibex_core::ForgeRepoRef,
+                    entity_kind: vibex_core::ForgeEntityKind,
+                    #[serde(alias = "entityNumber")]
+                    number: u64,
+                    body: String,
+                }
+                let req: ForgePostCommentReq = parse_args(args)?;
+                if req.number == 0 || req.body.trim().is_empty() {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "number must be >= 1 and body must not be empty",
+                    ));
+                }
+                if let Some(ref ws_id) = req.workspace_id {
+                    self.ensure_workspace_id_allowed(p, ws_id).await?;
+                }
+                let input = vibex_core::PostCommentInput {
+                    repo: req.repo,
+                    entity_kind: req.entity_kind,
+                    entity_number: req.number,
+                    body: req.body,
+                };
+                to_json(self.port.forge_post_comment(ctx, input).await?)
+            }
+            FORGE_CREATE_PR => {
+                let input: vibex_core::CreateChangeRequestInput = parse_args(args)?;
+                if input.title.trim().is_empty()
+                    || input.base_ref.trim().is_empty()
+                    || input.head_ref.trim().is_empty()
+                {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "title, baseRef, and headRef must not be empty",
+                    ));
+                }
+                self.ensure_workspace_id_allowed(p, &input.workspace_id)
+                    .await?;
+                to_json(self.port.forge_create_pr(ctx, input).await?)
+            }
             LIST_AUTOMATIONS => {
                 let req: OperatorListAutomationsToolRequest = parse_args(args)?;
                 if req.list.limit == Some(0) {

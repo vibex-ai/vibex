@@ -1177,6 +1177,86 @@ impl OperatorPort for RuntimeOperatorPort {
         self.git.stash(&request)
     }
 
+    async fn forge_list_prs(
+        &self,
+        query: vibex_core::ChangeRequestListQuery,
+    ) -> VibexResult<vibex_core::ChangeRequestPage> {
+        self.runtime()?.forge().list_change_requests(query).await
+    }
+
+    async fn forge_get_pr(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+        number: u64,
+    ) -> VibexResult<vibex_core::ChangeRequestDetail> {
+        self.runtime()?
+            .forge()
+            .get_change_request_detail(workspace_id.as_ref(), repo, number)
+            .await
+    }
+
+    async fn forge_list_issues(
+        &self,
+        query: vibex_core::IssueListQuery,
+    ) -> VibexResult<vibex_core::IssuePage> {
+        self.runtime()?.forge().list_issues(query).await
+    }
+
+    async fn forge_get_issue(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+        number: u64,
+    ) -> VibexResult<vibex_core::ForgeIssueDetail> {
+        self.runtime()?
+            .forge()
+            .get_issue_detail(workspace_id.as_ref(), repo, number)
+            .await
+    }
+
+    async fn forge_list_ci_runs(
+        &self,
+        query: vibex_core::CiRunListQuery,
+    ) -> VibexResult<vibex_core::CiRunPage> {
+        self.runtime()?.forge().list_ci_runs(query).await
+    }
+
+    async fn forge_get_failed_log(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+        run_id: u64,
+        max_bytes: usize,
+    ) -> VibexResult<vibex_core::RedactedLogTail> {
+        self.runtime()?
+            .forge()
+            .get_failed_log_tail(workspace_id.as_ref(), repo, run_id, max_bytes)
+            .await
+    }
+
+    async fn forge_post_comment(
+        &self,
+        ctx: &OperatorCallContext,
+        input: vibex_core::PostCommentInput,
+    ) -> VibexResult<vibex_core::ForgeActionReceipt> {
+        self.runtime()?
+            .forge()
+            .post_comment(&ctx.effective_idempotency_key(), input)
+            .await
+    }
+
+    async fn forge_create_pr(
+        &self,
+        ctx: &OperatorCallContext,
+        input: vibex_core::CreateChangeRequestInput,
+    ) -> VibexResult<vibex_core::ForgeActionReceipt> {
+        self.runtime()?
+            .forge()
+            .create_change_request(&ctx.effective_idempotency_key(), input)
+            .await
+    }
+
     async fn list_automations(
         &self,
         request: AutomationGraphListRequest,

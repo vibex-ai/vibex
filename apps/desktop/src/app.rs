@@ -14151,6 +14151,8 @@ pub struct VibexWorkbench {
     usage_view: Entity<UsageView>,
     usage_session_filter: Option<VibexSessionId>,
     usage_refresh_in_flight: bool,
+    forge_hub_view: Entity<crate::forge_hub::ForgeHubView>,
+    forge_refresh_in_flight: bool,
     agent_subscription_quotas: BTreeMap<String, AgentSubscriptionQuota>,
     agent_quota_loading: BTreeSet<String>,
     composer_usage_hover_tab: ComposerUsageHoverTab,
@@ -16143,6 +16145,7 @@ impl VibexWorkbench {
         let code_right_rail = cx.new(|cx| CodeRightRail::new(code_workbench.clone(), window, cx));
         let management_view = cx.new(|cx| ManagementCenter::new(window, cx));
         let usage_view = cx.new(|_| UsageView::new());
+        let forge_hub_view = cx.new(|cx| crate::forge_hub::ForgeHubView::new(window, cx));
         agent_subscriptions.push(cx.observe_in(
             &code_workbench,
             window,
@@ -16220,6 +16223,13 @@ impl VibexWorkbench {
                         cx,
                     );
                 }
+                CodeWorkbenchEvent::OpenForgeHub {
+                    workspace_id,
+                    pr_number,
+                    open_create_pr,
+                } => {
+                    this.open_forge_hub(workspace_id.clone(), *pr_number, *open_create_pr, cx);
+                }
             },
         ));
         agent_subscriptions.push(cx.subscribe(
@@ -16281,6 +16291,49 @@ impl VibexWorkbench {
             this.usage_refresh_in_flight = next_in_flight;
             cx.notify();
         }));
+        agent_subscriptions.push(cx.observe_in(&forge_hub_view, window, |this, hub, _, cx| {
+            let next_in_flight = hub.read(cx).is_loading();
+            if this.forge_refresh_in_flight == next_in_flight {
+                return;
+            }
+            this.forge_refresh_in_flight = next_in_flight;
+            cx.notify();
+        }));
+        agent_subscriptions.push(cx.subscribe_in(
+            &forge_hub_view,
+            window,
+            |this, _, event: &crate::forge_hub::ForgeHubEvent, window, cx| match event {
+                crate::forge_hub::ForgeHubEvent::StartSessionWithPrompt {
+                    workspace_id,
+                    prompt,
+                } => {
+                    this.open_new_session_with_prompt(
+                        Some(workspace_id.clone()),
+                        prompt.clone(),
+                        window,
+                        cx,
+                    );
+                }
+                crate::forge_hub::ForgeHubEvent::InsertComposerSnippet { text } => {
+                    this.insert_composer_text_reference(text.clone(), true, window, cx);
+                }
+                crate::forge_hub::ForgeHubEvent::OpenExternalUrl { url } => {
+                    cx.open_url(url);
+                }
+                crate::forge_hub::ForgeHubEvent::StatusToast { message, is_error } => {
+                    let msg = message.clone();
+                    let kind = if *is_error {
+                        NotificationType::Error
+                    } else {
+                        NotificationType::Success
+                    };
+                    window.defer(cx, move |window, cx| {
+                        Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+                        hint_layer::push(window, hint_notification(kind, msg).autohide(true), cx);
+                    });
+                }
+            },
+        ));
         let sidebar_state = SidebarState {
             row_order: ui_state.sidebar.session_order.clone(),
             pinned_ids: ui_state.sidebar.pinned_session_ids.clone(),
@@ -16541,6 +16594,8 @@ impl VibexWorkbench {
             usage_view,
             usage_session_filter: None,
             usage_refresh_in_flight: false,
+            forge_hub_view,
+            forge_refresh_in_flight: false,
             agent_subscription_quotas: BTreeMap::new(),
             agent_quota_loading: BTreeSet::new(),
             composer_usage_hover_tab: ComposerUsageHoverTab::Session,
@@ -23972,6 +24027,8 @@ impl VibexWorkbench {
         ));
         self.usage_view
             .update(cx, |usage, cx| usage.set_backend(facade.clone(), cx));
+        self.forge_hub_view
+            .update(cx, |hub, cx| hub.set_backend(Arc::new(facade.clone()), cx));
         let tokio_runtime = gpui_tokio::Tokio::handle(cx);
         let remote_terminal_transport = crate::code_workbench::remote_terminal_surface_transport(
             facade.terminal().clone(),
@@ -25482,6 +25539,8 @@ impl VibexWorkbench {
         ));
         self.usage_view
             .update(cx, |usage, cx| usage.set_backend(facade.clone(), cx));
+        self.forge_hub_view
+            .update(cx, |hub, cx| hub.set_backend(Arc::new(facade.clone()), cx));
         let terminal_manager = runtime.terminals().manager();
         self.code_workbench.update(cx, |workbench, cx| {
             workbench.set_local_authority(true, cx);
@@ -25916,6 +25975,8 @@ impl VibexWorkbench {
             .update(cx, |management, cx| management.clear_runtime(cx));
         self.usage_view
             .update(cx, |usage, cx| usage.clear_backend(cx));
+        self.forge_hub_view
+            .update(cx, |hub, cx| hub.clear_backend(cx));
         self.reset_authority_state(cx);
     }
 
@@ -26246,6 +26307,8 @@ impl VibexWorkbench {
         ));
         self.usage_view
             .update(cx, |usage, cx| usage.set_backend(facade.clone(), cx));
+        self.forge_hub_view
+            .update(cx, |hub, cx| hub.set_backend(Arc::new(facade.clone()), cx));
         let tokio_runtime = gpui_tokio::Tokio::handle(cx);
         let remote_terminal_transport = crate::code_workbench::remote_terminal_surface_transport(
             facade.terminal().clone(),
@@ -26497,6 +26560,8 @@ impl VibexWorkbench {
                 .update(cx, |management, cx| management.clear_runtime(cx));
             self.usage_view
                 .update(cx, |usage, cx| usage.clear_backend(cx));
+            self.forge_hub_view
+                .update(cx, |hub, cx| hub.clear_backend(cx));
             self.reset_authority_state(cx);
         }
         self.activate_sidebar_authority(SidebarUiState::LOCAL_AUTHORITY, cx);
@@ -60793,6 +60858,7 @@ impl VibexWorkbench {
         self.ui_state.workbench.active_tab = match route.primary_tab.as_str() {
             "management" => "management".to_string(),
             "usage" => "usage".to_string(),
+            "forge" => "forge".to_string(),
             _ => "agent".to_string(),
         };
         self.sync_agent_streaming_surface_visibility();
@@ -60859,6 +60925,10 @@ impl VibexWorkbench {
             let session_filter = self.usage_session_filter.clone();
             self.usage_view
                 .update(cx, |usage, cx| usage.activate(session_filter, cx));
+        } else if self.ui_state.workbench.active_tab == "forge" {
+            let workspace_id = self.resolve_active_forge_workspace_id();
+            self.forge_hub_view
+                .update(cx, |hub, cx| hub.activate(workspace_id, None, false, cx));
         }
         self.queue_ui_state();
         cx.notify();
@@ -60948,6 +61018,7 @@ impl VibexWorkbench {
         let agent_workbench_active = self.ui_state.workbench.active_tab == "agent";
         let management_open = self.ui_state.workbench.active_tab == "management";
         let usage_open = self.ui_state.workbench.active_tab == "usage";
+        let forge_open = self.ui_state.workbench.active_tab == "forge";
         let preview_side_open = agent_workbench_active
             && visibility.preview_docked
             && self.ui_state.workbench.preview_visible
@@ -60959,7 +61030,7 @@ impl VibexWorkbench {
             && visibility.right_rail_docked
             && self.ui_state.workbench.right_rail_visible
             && !new_session_open;
-        let sidebar_open = (agent_workbench_active || management_open || usage_open)
+        let sidebar_open = (agent_workbench_active || management_open || usage_open || forge_open)
             && visibility.sidebar_docked
             && self.ui_state.workbench.sidebar_visible;
 
@@ -62356,6 +62427,73 @@ impl VibexWorkbench {
         self.queue_ui_state();
         self.usage_view
             .update(cx, |usage, cx| usage.activate(session_filter, cx));
+        self.push_current_navigation_entry();
+        cx.notify();
+    }
+
+    fn resolve_active_forge_workspace_id(&self) -> Option<vibex_core::WorkspaceId> {
+        self.selected_session()
+            .filter(|session| !self.is_bot_session_record(session))
+            .map(|session| session.workspace_id.clone())
+            .or_else(|| {
+                let selected_id = self.ui_state.workbench.selected_workspace_id.as_deref()?;
+                self.workspaces
+                    .iter()
+                    .find(|(_, ws)| {
+                        ws.id.as_str() == selected_id && !self.is_bot_home_workspace_record(ws)
+                    })
+                    .map(|(_, ws)| ws.id.clone())
+            })
+            .or_else(|| {
+                self.workspaces
+                    .iter()
+                    .find(|(_, ws)| !self.is_bot_home_workspace_record(ws))
+                    .map(|(_, ws)| ws.id.clone())
+            })
+    }
+
+    fn open_forge_hub(
+        &mut self,
+        workspace_id: Option<vibex_core::WorkspaceId>,
+        focus_pr_number: Option<u64>,
+        open_create_pr: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let exited_bot_mode = self.bot_shell.bot_mode;
+        if exited_bot_mode {
+            self.bot_shell.bot_mode = false;
+            self.bot_shell.nsh_subview = None;
+            self.bot_shell.nsh_file_preview = None;
+            self.bot_shell.nsh_idle_review_open = false;
+            self.stop_bot_nsh_host(cx);
+        }
+        let sidebar_was_open = self.sidebar_overlay_open || self.sidebar_hover_preview_open;
+        self.dismiss_sidebar_for_navigation();
+        self.home_arena.update(cx, |arena, cx| arena.close(cx));
+        self.new_session_open = false;
+        self.new_session_error = None;
+        self.clear_suggestions();
+        let resolved_ws = workspace_id.or_else(|| self.resolve_active_forge_workspace_id());
+        if self.ui_state.workbench.active_tab == "forge"
+            && focus_pr_number.is_none()
+            && !open_create_pr
+            && resolved_ws.is_some()
+        {
+            self.forge_hub_view.update(cx, |hub, cx| {
+                hub.activate(resolved_ws, None, false, cx);
+            });
+            if sidebar_was_open || exited_bot_mode {
+                cx.notify();
+            }
+            return;
+        }
+        self.sync_current_navigation_entry();
+        self.ui_state.workbench.active_tab = "forge".to_string();
+        self.sync_agent_streaming_surface_visibility();
+        self.queue_ui_state();
+        self.forge_hub_view.update(cx, |hub, cx| {
+            hub.activate(resolved_ws, focus_pr_number, open_create_pr, cx);
+        });
         self.push_current_navigation_entry();
         cx.notify();
     }
@@ -65491,6 +65629,8 @@ impl VibexWorkbench {
         let management_open = !bot_mode && self.ui_state.workbench.active_tab == "management";
         let usage_open = !bot_mode && self.ui_state.workbench.active_tab == "usage";
         let usage_loading = usage_open && self.usage_refresh_in_flight;
+        let forge_open = !bot_mode && self.ui_state.workbench.active_tab == "forge";
+        let forge_loading = forge_open && self.forge_refresh_in_flight;
         let active_session_id = selected_session
             .as_ref()
             .filter(|_| show_session_context)
@@ -65899,6 +66039,82 @@ impl VibexWorkbench {
                                                             this.usage_view
                                                                 .update(cx, |usage, cx| {
                                                                     usage.refresh(cx)
+                                                                });
+                                                        })),
+                                                ),
+                                        ),
+                                )
+                            })
+                            .when(forge_open, |this| {
+                                this.child(
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .child(
+                                            h_flex()
+                                                .id("title-forge-heading")
+                                                .min_w_0()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    h_flex()
+                                                        .size(px(24.0))
+                                                        .flex_none()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .rounded(px(6.0))
+                                                        .bg(cx.theme().primary.opacity(0.08))
+                                                        .child(
+                                                            Icon::default()
+                                                                .path("icons/vibex/git-branch.svg")
+                                                                .size(px(15.0))
+                                                                .text_color(cx.theme().primary),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_sm()
+                                                        .font_semibold()
+                                                        .child(locale::text(
+                                                            "Repo Hub",
+                                                            "仓库中心",
+                                                            "倉庫中心",
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("title-forge-refresh")
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .child(
+                                                    Button::new("forge-refresh")
+                                                        .small()
+                                                        .ghost()
+                                                        .compact()
+                                                        .size(px(28.0))
+                                                        .px_0()
+                                                        .loading(forge_loading)
+                                                        .tooltip(locale::text(
+                                                            "Refresh",
+                                                            "刷新",
+                                                            "重新整理",
+                                                        ))
+                                                        .child(
+                                                            Icon::default()
+                                                                .path("icons/vibex/rotate-ccw.svg")
+                                                                .size(px(15.0)),
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.forge_hub_view
+                                                                .update(cx, |hub, cx| {
+                                                                    hub.refresh(cx)
                                                                 });
                                                         })),
                                                 ),
@@ -66511,6 +66727,7 @@ impl VibexWorkbench {
         let bot_mode = vibex_bot_beta && self.bot_shell.bot_mode;
         let management_selected = !bot_mode && self.ui_state.workbench.active_tab == "management";
         let usage_selected = !bot_mode && self.ui_state.workbench.active_tab == "usage";
+        let forge_selected = !bot_mode && self.ui_state.workbench.active_tab == "forge";
         let top_action_label = if bot_mode {
             locale::text("New Bot", "新建 Bot", "新建 Bot")
         } else {
@@ -66572,6 +66789,27 @@ impl VibexWorkbench {
                     .label(locale::text("Usage Statistics", "用量统计", "用量統計"))
                     .child(div().flex_1())
                     .on_click(cx.listener(|this, _, _, cx| this.open_usage(None, cx))),
+            )
+            .child(
+                Button::new("sidebar-repo-hub")
+                    .small()
+                    .ghost()
+                    .w_full()
+                    .h(px(32.0))
+                    .justify_start()
+                    .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                    .selected(forge_selected)
+                    .icon(
+                        Icon::default()
+                            .path("icons/vibex/git-branch.svg")
+                            .size(px(16.0))
+                            .mr_2(),
+                    )
+                    .label(locale::text("Repo Hub", "仓库中心", "倉庫中心"))
+                    .child(div().flex_1())
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.open_forge_hub(None, None, false, cx)),
+                    ),
             );
         let mode_tabs = vibex_bot_beta.then(|| {
             div()
@@ -98461,6 +98699,7 @@ impl VibexWorkbench {
         }
         let management_open = !bot_mode && self.ui_state.workbench.active_tab == "management";
         let usage_open = !bot_mode && self.ui_state.workbench.active_tab == "usage";
+        let forge_open = !bot_mode && self.ui_state.workbench.active_tab == "forge";
         let agent_open = !bot_mode && self.ui_state.workbench.active_tab == "agent";
         let sidebar_docked = visibility.sidebar_docked && self.ui_state.workbench.sidebar_visible;
         let new_session_open = !bot_mode && self.new_session_open;
@@ -98579,7 +98818,7 @@ impl VibexWorkbench {
         // the panel is over it.
         let page_in_panel_slot = preview_fullscreen && preview_docked;
         let mut swept_page: Option<AnyElement> = None;
-        if management_open || usage_open || !new_session_open {
+        if management_open || usage_open || forge_open || !new_session_open {
             self.new_session_agent_tabs_revealed = None;
         }
         let center_content: AnyElement = if bot_mode {
@@ -98604,6 +98843,18 @@ impl VibexWorkbench {
                 .min_h_0()
                 .child(
                     self.usage_view
+                        .clone()
+                        .cached(StyleRefinement::default().size_full()),
+                )
+                .into_any_element()
+        } else if forge_open {
+            div()
+                .id("forge-hub-shell")
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .child(
+                    self.forge_hub_view
                         .clone()
                         .cached(StyleRefinement::default().size_full()),
                 )

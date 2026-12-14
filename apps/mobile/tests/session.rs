@@ -1714,6 +1714,7 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
         phone_control: None,
         voice: None,
         bot: vibex_mobile_ui::screens::session::BotSessionHost::inert(),
+        forge: vibex_mobile_ui::screens::forge::ForgeHost::empty(),
         session_actions,
         session_rename,
         session_busy,

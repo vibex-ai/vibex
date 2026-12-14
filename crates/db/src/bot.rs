@@ -9,14 +9,14 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use vibex_core::{
     AgentDelegationId, AgentSessionSafety, BotAutonomyPreset, BotExecutionPolicy, BotId,
-    BotInboxMark, BotInboxMarkState, BotItem, BotItemId, BotItemQuestion, BotItemStatus,
-    BotLookAroundConfig, BotManagedSessionOrigin, BotManagedSessionRecord, BotManagedSessionState,
-    BotMemoryConfig, BotPrRef, BotRecord, BotRoomMessage, BotRoomRecord, BotRoomReplyMode,
-    BotRoomSenderKind, BotSessionKind, BotSessionLink, BotTemplateId, BotWait, BotWaitId,
-    BotWaitStatus, DelegationCollaborationKind, DelegationWakeMode, ImBindingId, ProjectId,
-    ScheduledTask, ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskTarget, SessionGroupId,
-    SessionRuntimeSelection, SessionToolSettings, VibexError, VibexResult, VibexSessionId,
-    WorkspaceId, unix_timestamp_ms,
+    BotInboxMark, BotInboxMarkState, BotIssueRef, BotItem, BotItemId, BotItemQuestion,
+    BotItemStatus, BotLookAroundConfig, BotManagedSessionOrigin, BotManagedSessionRecord,
+    BotManagedSessionState, BotMemoryConfig, BotPrRef, BotRecord, BotRoomMessage, BotRoomRecord,
+    BotRoomReplyMode, BotRoomSenderKind, BotSessionKind, BotSessionLink, BotTemplateId, BotWait,
+    BotWaitId, BotWaitStatus, DelegationCollaborationKind, DelegationWakeMode, ImBindingId,
+    ProjectId, ScheduledTask, ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskTarget,
+    SessionGroupId, SessionRuntimeSelection, SessionToolSettings, VibexError, VibexResult,
+    VibexSessionId, WorkspaceId, unix_timestamp_ms,
 };
 
 use crate::{
@@ -86,6 +86,7 @@ CREATE TABLE IF NOT EXISTS bot_items (
     origin_session_id TEXT,
     linked_delegation_ids_json TEXT NOT NULL DEFAULT '[]',
     linked_pr_refs_json TEXT NOT NULL DEFAULT '[]',
+    linked_issue_refs_json TEXT NOT NULL DEFAULT '[]',
     question_json TEXT,
     snoozed_until_ms INTEGER,
     dismissed_at_ms INTEGER,
@@ -850,6 +851,11 @@ impl BotSessionRepository {
 
 fn map_bot_item_row(row: &Row<'_>) -> rusqlite::Result<BotItem> {
     let number: i64 = row.get("number")?;
+    let linked_issue_refs_json: String = row
+        .get::<_, Option<String>>("linked_issue_refs_json")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "[]".to_string());
     Ok(BotItem {
         id: parse_id_sql(row.get("id")?, BotItemId::parse)?,
         bot_id: parse_id_sql(row.get("bot_id")?, BotId::parse)?,
@@ -863,6 +869,7 @@ fn map_bot_item_row(row: &Row<'_>) -> rusqlite::Result<BotItem> {
         )?,
         linked_delegation_ids: json_from_db_sql(row.get("linked_delegation_ids_json")?)?,
         linked_pr_refs: json_from_db_sql(row.get("linked_pr_refs_json")?)?,
+        linked_issue_refs: json_from_db_sql(linked_issue_refs_json)?,
         question: optional_json_from_db_sql(row.get("question_json")?)?,
         snoozed_until_ms: row.get("snoozed_until_ms")?,
         dismissed_at_ms: row.get("dismissed_at_ms")?,
@@ -884,6 +891,33 @@ impl BotItemRepository {
         origin_session_id: Option<VibexSessionId>,
         linked_delegation_ids: Vec<AgentDelegationId>,
         linked_pr_refs: Vec<BotPrRef>,
+        question: Option<BotItemQuestion>,
+    ) -> VibexResult<BotItem> {
+        Self::create_with_issues(
+            conn,
+            bot_id,
+            title,
+            summary,
+            status,
+            origin_session_id,
+            linked_delegation_ids,
+            linked_pr_refs,
+            Vec::new(),
+            question,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_issues(
+        conn: &mut Connection,
+        bot_id: &BotId,
+        title: impl Into<String>,
+        summary: Option<String>,
+        status: BotItemStatus,
+        origin_session_id: Option<VibexSessionId>,
+        linked_delegation_ids: Vec<AgentDelegationId>,
+        linked_pr_refs: Vec<BotPrRef>,
+        linked_issue_refs: Vec<BotIssueRef>,
         question: Option<BotItemQuestion>,
     ) -> VibexResult<BotItem> {
         let tx = conn
@@ -913,6 +947,7 @@ impl BotItemRepository {
             origin_session_id,
             linked_delegation_ids,
             linked_pr_refs,
+            linked_issue_refs,
             question,
             snoozed_until_ms: None,
             dismissed_at_ms: None,
@@ -922,9 +957,9 @@ impl BotItemRepository {
         tx.execute(
             "INSERT INTO bot_items (
                 id, bot_id, number, title, summary, status, origin_session_id,
-                linked_delegation_ids_json, linked_pr_refs_json, question_json,
-                snoozed_until_ms, dismissed_at_ms, created_at_ms, updated_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                linked_delegation_ids_json, linked_pr_refs_json, linked_issue_refs_json,
+                question_json, snoozed_until_ms, dismissed_at_ms, created_at_ms, updated_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 item.id.as_str(),
                 item.bot_id.as_str(),
@@ -935,6 +970,7 @@ impl BotItemRepository {
                 item.origin_session_id.as_ref().map(VibexSessionId::as_str),
                 json_to_db(&item.linked_delegation_ids)?,
                 json_to_db(&item.linked_pr_refs)?,
+                json_to_db(&item.linked_issue_refs)?,
                 item.question.as_ref().map(json_to_db).transpose()?,
                 item.snoozed_until_ms,
                 item.dismissed_at_ms,
@@ -962,10 +998,11 @@ impl BotItemRepository {
                     status = ?4,
                     linked_delegation_ids_json = ?5,
                     linked_pr_refs_json = ?6,
-                    question_json = ?7,
-                    snoozed_until_ms = ?8,
-                    dismissed_at_ms = ?9,
-                    updated_at_ms = ?10
+                    linked_issue_refs_json = ?7,
+                    question_json = ?8,
+                    snoozed_until_ms = ?9,
+                    dismissed_at_ms = ?10,
+                    updated_at_ms = ?11
                  WHERE id = ?1",
                 params![
                     item.id.as_str(),
@@ -974,6 +1011,7 @@ impl BotItemRepository {
                     enum_to_db(&item.status)?,
                     json_to_db(&item.linked_delegation_ids)?,
                     json_to_db(&item.linked_pr_refs)?,
+                    json_to_db(&item.linked_issue_refs)?,
                     item.question.as_ref().map(json_to_db).transpose()?,
                     item.snoozed_until_ms,
                     item.dismissed_at_ms,
@@ -1057,6 +1095,20 @@ impl BotItemRepository {
             ))?);
         }
         Ok(out)
+    }
+
+    pub fn find_open_by_issue(
+        conn: &Connection,
+        bot_id: &BotId,
+        repo: &str,
+        number: u64,
+    ) -> VibexResult<Option<BotItem>> {
+        let items = Self::list_by_bot(conn, bot_id, false)?;
+        Ok(items.into_iter().find(|item| {
+            item.linked_issue_refs
+                .iter()
+                .any(|issue| issue.repo.eq_ignore_ascii_case(repo) && issue.number == number)
+        }))
     }
 }
 

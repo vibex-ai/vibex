@@ -165,6 +165,7 @@ impl NativeBackend {
             self.clone(),
         )
         .with_bot(self.clone())
+        .with_forge(self.clone())
     }
 }
 
@@ -7008,6 +7009,357 @@ impl crate::BotBackend for NativeBackend {
                 .run_dream_distillation(&bot_id, apply_immediately)
                 .map_err(Into::into)
         })
+    }
+}
+
+impl crate::ForgeBackend for NativeBackend {
+    fn probe_readiness(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> BackendFuture<
+        '_,
+        (
+            vibex_core::ForgeReadiness,
+            vibex_core::ForgeCapabilities,
+            Option<vibex_core::ForgeRepoRef>,
+        ),
+    > {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .probe_readiness(&workspace_id)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn bind_workspace_account(
+        &self,
+        workspace_id: WorkspaceId,
+        account_login: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::ForgeWorkspaceBinding> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .bind_workspace_account(&workspace_id, account_login)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn discover_conventions(
+        &self,
+        workspace_id: WorkspaceId,
+        changed_paths: Vec<String>,
+    ) -> BackendFuture<'_, vibex_core::ForgeRepoConventions> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .discover_conventions(&workspace_id, &changed_paths)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn get_branch_status(
+        &self,
+        workspace_id: WorkspaceId,
+        branch_override: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BranchForgeStatus> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .get_branch_status(&workspace_id, branch_override)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_change_requests(
+        &self,
+        query: vibex_core::ChangeRequestListQuery,
+    ) -> BackendFuture<'_, vibex_core::ChangeRequestPage> {
+        let forge = self.runtime.forge();
+        Box::pin(async move { forge.list_change_requests(query).await.map_err(Into::into) })
+    }
+
+    fn get_change_request_detail(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+        number: u64,
+    ) -> BackendFuture<'_, vibex_core::ChangeRequestDetail> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .get_change_request_detail(workspace_id.as_ref(), repo, number)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn get_change_request_diff(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+        number: u64,
+        head_sha: Option<String>,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeDiffFile>> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .get_change_request_diff(workspace_id.as_ref(), repo, number, head_sha)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_issues(
+        &self,
+        query: vibex_core::IssueListQuery,
+    ) -> BackendFuture<'_, vibex_core::IssuePage> {
+        let forge = self.runtime.forge();
+        Box::pin(async move { forge.list_issues(query).await.map_err(Into::into) })
+    }
+
+    fn get_issue_detail(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+        number: u64,
+    ) -> BackendFuture<'_, vibex_core::ForgeIssueDetail> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .get_issue_detail(workspace_id.as_ref(), repo, number)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_ci_runs(
+        &self,
+        query: vibex_core::CiRunListQuery,
+    ) -> BackendFuture<'_, vibex_core::CiRunPage> {
+        let forge = self.runtime.forge();
+        Box::pin(async move { forge.list_ci_runs(query).await.map_err(Into::into) })
+    }
+
+    fn get_failed_log_tail(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+        run_id: u64,
+        max_bytes: usize,
+    ) -> BackendFuture<'_, vibex_core::RedactedLogTail> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .get_failed_log_tail(workspace_id.as_ref(), repo, run_id, max_bytes)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_releases(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+        limit: u32,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeReleaseSummary>> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .list_releases(workspace_id.as_ref(), repo, limit)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn create_change_request(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::CreateChangeRequestInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .create_change_request(&idempotency_key, input)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn submit_review(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::SubmitReviewInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .submit_review(&idempotency_key, input)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn merge_change_request(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::MergeChangeRequestInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .merge_change_request(&idempotency_key, input)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn post_comment(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::PostCommentInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .post_comment(&idempotency_key, input)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn create_issue(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::CreateIssueInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .create_issue(&idempotency_key, input)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn rerun_ci(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::RerunCiInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .rerun_ci(&idempotency_key, input)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn add_review_draft(
+        &self,
+        repo_key: String,
+        pr_number: u64,
+        head_sha: String,
+        file_path: String,
+        line_number: Option<u32>,
+        side: Option<String>,
+        body: String,
+    ) -> BackendFuture<'_, vibex_core::ForgeReviewDraft> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .add_review_draft(
+                    &repo_key,
+                    pr_number,
+                    &head_sha,
+                    &file_path,
+                    line_number,
+                    side.as_deref(),
+                    &body,
+                )
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_review_drafts(
+        &self,
+        repo_key: String,
+        pr_number: u64,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeReviewDraft>> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .list_review_drafts(&repo_key, pr_number)
+                .map_err(Into::into)
+        })
+    }
+
+    fn delete_review_draft(&self, draft_id: String) -> BackendFuture<'_, bool> {
+        let forge = self.runtime.forge();
+        Box::pin(async move { forge.delete_review_draft(&draft_id).map_err(Into::into) })
+    }
+
+    fn set_file_viewed(
+        &self,
+        repo_key: String,
+        pr_number: u64,
+        head_sha: String,
+        file_path: String,
+        viewed: bool,
+    ) -> BackendFuture<'_, ()> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .set_file_viewed(&repo_key, pr_number, &head_sha, &file_path, viewed)
+                .map_err(Into::into)
+        })
+    }
+
+    fn link_session(
+        &self,
+        input: vibex_core::LinkSessionForgeInput,
+    ) -> BackendFuture<'_, vibex_core::SessionForgeLink> {
+        let forge = self.runtime.forge();
+        Box::pin(async move { forge.link_session(input).map_err(Into::into) })
+    }
+
+    fn list_session_links(
+        &self,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, Vec<vibex_core::SessionForgeLink>> {
+        let forge = self.runtime.forge();
+        Box::pin(async move { forge.list_session_links(&session_id).map_err(Into::into) })
+    }
+
+    fn dismiss_session_link(&self, link_id: String) -> BackendFuture<'_, bool> {
+        let forge = self.runtime.forge();
+        Box::pin(async move { forge.dismiss_session_link(&link_id).map_err(Into::into) })
+    }
+
+    fn list_pending_cleanup_offers(&self) -> BackendFuture<'_, Vec<vibex_core::MergeCleanupOffer>> {
+        let forge = self.runtime.forge();
+        Box::pin(async move { forge.list_pending_cleanup_offers().map_err(Into::into) })
+    }
+
+    fn decide_cleanup_offer(
+        &self,
+        input: vibex_core::MergeCleanupDecisionInput,
+    ) -> BackendFuture<'_, vibex_core::MergeCleanupOffer> {
+        let forge = self.runtime.forge();
+        Box::pin(async move { forge.decide_cleanup_offer(input).map_err(Into::into) })
+    }
+
+    fn dispatch_issue_to_bot(
+        &self,
+        input: vibex_core::DispatchIssueToBotInput,
+    ) -> BackendFuture<'_, vibex_core::DispatchedBotItemSummary> {
+        let forge = self.runtime.forge();
+        Box::pin(async move { forge.dispatch_issue_to_bot(input).await.map_err(Into::into) })
     }
 }
 

@@ -48,6 +48,7 @@ vibex-core = { path = "../core" }
 vibex-db = { path = "../db" }
 vibex-desktop-model = { path = "../desktop-model" }
 vibex-diagnostics = { path = "../diagnostics" }
+vibex-forge = { path = "../forge" }
 vibex-fs = { path = "../fs" }
 vibex-git = { path = "../git" }
 vibex-im-channel = { path = "../im-channel" }

@@ -15,6 +15,7 @@ mod composer_drafts;
 mod computer;
 mod events;
 mod fixture;
+mod forge;
 pub mod helper_ai;
 mod home_lock;
 mod home_owner;
@@ -99,6 +100,7 @@ pub use browser::BrowserRuntime;
 pub use computer::{
     ComputerRuntime, DriverInstallCommand, DriverState, HelperSpawnPolicy, driver_install_command,
 };
+pub use forge::ForgeHandle;
 
 pub use agent_install::{AgentInstallService, AgentNodeRuntimeOptions, AgentUvRuntimeOptions};
 pub use agent_quota::AgentSubscriptionQuotaService;
@@ -3205,6 +3207,7 @@ pub struct DesktopRuntime {
     app_update: AppUpdateService,
     agent: AgentHandle,
     bots: BotHandle,
+    forge: ForgeHandle,
     /// Computer-use service, its engine helper and its loopback MCP endpoint.
     /// The helper owns the OS grants, so this runtime is the only thing that
     /// may start it.
@@ -3575,6 +3578,8 @@ impl DesktopRuntime {
             config.remote_gateway.service.service_name.clone(),
             config.mode == DesktopRuntimeMode::Headless,
         );
+        let forge = ForgeHandle::new(db_path.clone());
+        bots.attach_forge(forge.clone());
         vibex_use.attach_git(git.clone());
         vibex_use.attach_bots(bots.clone());
         let files = FileHandle::new(db_path.clone());
@@ -3653,6 +3658,7 @@ impl DesktopRuntime {
             .with_sidebar_organization_source(sidebar_organization.clone())
             .with_team_service(vibex_use.clone())
             .with_bot_service(Arc::new(bots.clone()))
+            .with_forge_service(Arc::new(forge.clone()))
             .with_timeline_display_settings_source(timeline_display_settings.clone())
             .with_composer_draft_source(composer_drafts.clone());
         // The broker is started here, after the service it forwards to. A
@@ -3826,6 +3832,7 @@ impl DesktopRuntime {
             app_update,
             agent,
             bots,
+            forge,
             providers,
             workspace: workspace_handle,
             files,
@@ -5123,6 +5130,12 @@ impl DesktopRuntime {
     /// service owned by this authoritative runtime.
     pub fn bots(&self) -> BotHandle {
         self.bots.clone()
+    }
+
+    /// Forge & Repository Hub runtime service (PR/Issue/CI/Release CLI integration,
+    /// idempotent write ledger, two-tier session links, and Bot handoff).
+    pub fn forge(&self) -> ForgeHandle {
+        self.forge.clone()
     }
 
     /// Starts serving Vibex-use tool calls for one shell.

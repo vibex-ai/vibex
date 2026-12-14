@@ -216,6 +216,9 @@ pub struct GitHost {
     pub on_unstage: Rc<dyn Fn(&str)>,
     pub on_back: Rc<dyn Fn()>,
     pub on_refresh: Rc<dyn Fn()>,
+    /// Compact 5-state PR/CI summary card rendered above the changes list.
+    pub branch_forge_card: Signal<Option<crate::screens::forge::ForgeBranchCardView>>,
+    pub on_branch_forge_action: Rc<dyn Fn(&str)>,
 }
 
 /// The Git surface.
@@ -623,6 +626,10 @@ fn git_overview(host: GitHost) -> impl IntoElement {
                 view()
                     .flex_1()
                     .min_h(px(0.0))
+                    .child(crate::screens::forge::branch_forge_card(
+                        change_host.branch_forge_card,
+                        change_host.on_branch_forge_action.clone(),
+                    ))
                     .child(change_list(change_host.clone()))
                     .child(commit_bar(change_host.clone()))
             }),

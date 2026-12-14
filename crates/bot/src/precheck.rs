@@ -166,6 +166,7 @@ mod tests {
             origin_session_id: None,
             linked_delegation_ids: Vec::new(),
             linked_pr_refs: Vec::new(),
+            linked_issue_refs: Vec::new(),
             question: None,
             snoozed_until_ms: None,
             dismissed_at_ms: None,

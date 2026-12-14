@@ -362,6 +362,98 @@ pub trait OperatorPort: Send + Sync {
     ) -> VibexResult<GitStashResult>;
 
     // -----------------------------------------------------------------------
+    // Forge / Repo Hub (read-first, write-gated; approve/merge excluded)
+    // -----------------------------------------------------------------------
+    async fn forge_list_prs(
+        &self,
+        _query: vibex_core::ChangeRequestListQuery,
+    ) -> VibexResult<vibex_core::ChangeRequestPage> {
+        Err(vibex_core::VibexError::capability(
+            "operator_forge_unsupported",
+            "Forge tools are not enabled on this operator port",
+        ))
+    }
+
+    async fn forge_get_pr(
+        &self,
+        _workspace_id: Option<WorkspaceId>,
+        _repo: Option<vibex_core::ForgeRepoRef>,
+        _number: u64,
+    ) -> VibexResult<vibex_core::ChangeRequestDetail> {
+        Err(vibex_core::VibexError::capability(
+            "operator_forge_unsupported",
+            "Forge tools are not enabled on this operator port",
+        ))
+    }
+
+    async fn forge_list_issues(
+        &self,
+        _query: vibex_core::IssueListQuery,
+    ) -> VibexResult<vibex_core::IssuePage> {
+        Err(vibex_core::VibexError::capability(
+            "operator_forge_unsupported",
+            "Forge tools are not enabled on this operator port",
+        ))
+    }
+
+    async fn forge_get_issue(
+        &self,
+        _workspace_id: Option<WorkspaceId>,
+        _repo: Option<vibex_core::ForgeRepoRef>,
+        _number: u64,
+    ) -> VibexResult<vibex_core::ForgeIssueDetail> {
+        Err(vibex_core::VibexError::capability(
+            "operator_forge_unsupported",
+            "Forge tools are not enabled on this operator port",
+        ))
+    }
+
+    async fn forge_list_ci_runs(
+        &self,
+        _query: vibex_core::CiRunListQuery,
+    ) -> VibexResult<vibex_core::CiRunPage> {
+        Err(vibex_core::VibexError::capability(
+            "operator_forge_unsupported",
+            "Forge tools are not enabled on this operator port",
+        ))
+    }
+
+    async fn forge_get_failed_log(
+        &self,
+        _workspace_id: Option<WorkspaceId>,
+        _repo: Option<vibex_core::ForgeRepoRef>,
+        _run_id: u64,
+        _max_bytes: usize,
+    ) -> VibexResult<vibex_core::RedactedLogTail> {
+        Err(vibex_core::VibexError::capability(
+            "operator_forge_unsupported",
+            "Forge tools are not enabled on this operator port",
+        ))
+    }
+
+    async fn forge_post_comment(
+        &self,
+        _ctx: &OperatorCallContext,
+        _input: vibex_core::PostCommentInput,
+    ) -> VibexResult<vibex_core::ForgeActionReceipt> {
+        Err(vibex_core::VibexError::capability(
+            "operator_forge_unsupported",
+            "Forge tools are not enabled on this operator port",
+        ))
+    }
+
+    async fn forge_create_pr(
+        &self,
+        _ctx: &OperatorCallContext,
+        _input: vibex_core::CreateChangeRequestInput,
+    ) -> VibexResult<vibex_core::ForgeActionReceipt> {
+        Err(vibex_core::VibexError::capability(
+            "operator_forge_unsupported",
+            "Forge tools are not enabled on this operator port",
+        ))
+    }
+
+    // -----------------------------------------------------------------------
     // Automation graphs & runs
     // -----------------------------------------------------------------------
     async fn list_automations(

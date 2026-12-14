@@ -89,6 +89,8 @@ use vibex_terminal::TerminalManager;
 
 mod bot;
 pub use bot::RemoteBotService;
+mod forge;
+pub use forge::RemoteForgeService;
 mod team;
 pub use team::RemoteTeamService;
 
@@ -167,6 +169,7 @@ struct RemoteRouterState {
     sidebar_organization: Option<Arc<dyn RemoteSidebarOrganizationSource>>,
     team_service: Option<Arc<dyn RemoteTeamService>>,
     bot_service: Option<Arc<dyn RemoteBotService>>,
+    forge_service: Option<Arc<dyn RemoteForgeService>>,
     workbench: Option<RemoteWorkbenchRuntime>,
     provider: Option<RemoteProviderRuntime>,
 }
@@ -1039,6 +1042,7 @@ impl RemoteRouterState {
             sidebar_organization: None,
             team_service: None,
             bot_service: None,
+            forge_service: None,
             workbench: None,
             provider: None,
         }
@@ -1070,6 +1074,7 @@ impl RemoteRouterState {
             sidebar_organization: None,
             team_service: None,
             bot_service: None,
+            forge_service: None,
             workbench: None,
             provider: None,
         }
@@ -1106,6 +1111,7 @@ impl RemoteRouterState {
             sidebar_organization: None,
             team_service: None,
             bot_service: None,
+            forge_service: None,
             workbench: Some(workbench),
             provider: Some(provider),
         }
@@ -1144,6 +1150,7 @@ impl RemoteRouterState {
             sidebar_organization: None,
             team_service: None,
             bot_service: None,
+            forge_service: None,
             workbench: Some(workbench),
             provider: Some(provider),
         }
@@ -1311,6 +1318,15 @@ impl RemoteDispatcher {
 
     pub fn supports_bots(&self) -> bool {
         self.state.bot_service.is_some()
+    }
+
+    pub fn with_forge_service(mut self, service: Arc<dyn RemoteForgeService>) -> Self {
+        self.state.forge_service = Some(service);
+        self
+    }
+
+    pub fn supports_forge(&self) -> bool {
+        self.state.forge_service.is_some()
     }
 
     pub fn supports_timeline_display_settings(&self) -> bool {
@@ -5696,6 +5712,43 @@ async fn dispatch_agent_request(
                     RemoteAuditTargetKind::AgentSession,
                     "bot",
                     "Bot request from a paired device",
+                    result.is_ok(),
+                    Some(request_id),
+                    correlation_id,
+                )?;
+            }
+            result
+        }
+        RemoteAgentRequest::ForgeRpc(request) => {
+            let is_mutation = request.request.is_mutation();
+            let action_class = if is_mutation {
+                RemoteActionClass::MutateAgentSession
+            } else {
+                RemoteActionClass::ReadAgentSession
+            };
+            let auth = authorize_agent_action(
+                &manager,
+                request.auth,
+                action_class,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let service = state.forge_service.as_ref().ok_or_else(|| {
+                VibexError::capability(
+                    "forge_service_unavailable",
+                    "Repo Hub capabilities are unavailable on this runtime",
+                )
+            })?;
+            let result = service
+                .execute_forge_action(request.request, format!("human:device:{}", auth.device_id))
+                .await;
+            if is_mutation {
+                audit_agent_mutation(
+                    &manager,
+                    Some(auth.device_id),
+                    RemoteAuditTargetKind::AgentSession,
+                    "forge",
+                    "Forge request from a paired device",
                     result.is_ok(),
                     Some(request_id),
                     correlation_id,
@@ -12074,6 +12127,7 @@ mod tests {
                 sidebar_organization: None,
                 team_service: None,
                 bot_service: None,
+                forge_service: None,
                 workbench: None,
                 provider: None,
             },

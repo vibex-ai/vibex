@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::{
     AgentBackend, BackendCapabilitySnapshot, BotBackend, BrowserBackend, DeviceBackend,
-    DisconnectedBackend, FileBackend, GitBackend, ManagementBackend, SidebarBackend,
+    DisconnectedBackend, FileBackend, ForgeBackend, GitBackend, ManagementBackend, SidebarBackend,
     TerminalBackend, WorkspaceBackend,
 };
 
@@ -19,6 +19,7 @@ pub struct BackendFacade {
     device: Arc<dyn DeviceBackend>,
     sidebar: Arc<dyn SidebarBackend>,
     bot: Arc<dyn BotBackend>,
+    forge: Arc<dyn ForgeBackend>,
 }
 
 impl BackendFacade {
@@ -74,11 +75,17 @@ impl BackendFacade {
             device,
             sidebar,
             bot: Arc::new(DisconnectedBackend),
+            forge: Arc::new(DisconnectedBackend),
         }
     }
 
     pub fn with_bot(mut self, bot: Arc<dyn BotBackend>) -> Self {
         self.bot = bot;
+        self
+    }
+
+    pub fn with_forge(mut self, forge: Arc<dyn ForgeBackend>) -> Self {
+        self.forge = forge;
         self
     }
 
@@ -134,5 +141,9 @@ impl BackendFacade {
 
     pub fn bot(&self) -> &Arc<dyn BotBackend> {
         &self.bot
+    }
+
+    pub fn forge(&self) -> &Arc<dyn ForgeBackend> {
+        &self.forge
     }
 }

@@ -42,6 +42,7 @@ Authoritative backend, protocol, storage, and host-integration contracts:
 - [Database](runtime/database.md) — SQLite WAL, migrations, transactional boundaries, repositories
 - [Worktree Coordinator](runtime/worktree-coordinator.md) — managed Git worktree lifecycle and destructive preflights
 - [Local Workbench Services](runtime/local-workbench-services.md) — workspace files, Git, diagnostics, backup, local services
+- [Forge & Repository Hub](runtime/forge.md) — proposal: `gh` CLI-first multi-forge backend, Repo Hub & Git Rail PR/CI surfaces, write ledger, Session/Bot/IM linkages
 - [Native Content](runtime/native-content.md) — native PDF, Office, and rich content adapters
 - [Vibex Use](runtime/vibex-use.md) — phone virtual-screen control and cross-device action contracts
 - [Embedded Browser](runtime/embedded-browser.md) — CDP browser tool panel, tabs, refs, screencast frames, policy

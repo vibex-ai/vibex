@@ -25,6 +25,22 @@ pub enum BotOfferSpec {
         template_id: BotTemplateId,
         reason: String,
     },
+    ApproveIssueComment {
+        repo: String,
+        issue_number: u64,
+        preview: String,
+    },
+    ApprovePrMerge {
+        repo: String,
+        pr_number: u64,
+        expected_head_sha: String,
+        title: String,
+    },
+    CleanupMergedWorktree {
+        repo: String,
+        pr_number: u64,
+        worktree_path: String,
+    },
 }
 
 impl BotOfferSpec {
@@ -45,6 +61,28 @@ impl BotOfferSpec {
                 let slug = crate::home_fs::slugify_bot_name(suggested_name);
                 format!("split_bot:{:?}:{slug}", template_id).to_lowercase()
             }
+            Self::ApproveIssueComment {
+                repo, issue_number, ..
+            } => format!(
+                "forge_approve_issue_comment:{}#{issue_number}",
+                repo.trim().to_lowercase()
+            ),
+            Self::ApprovePrMerge {
+                repo,
+                pr_number,
+                expected_head_sha,
+                ..
+            } => format!(
+                "forge_approve_pr_merge:{}#{pr_number}:{}",
+                repo.trim().to_lowercase(),
+                expected_head_sha.trim()
+            ),
+            Self::CleanupMergedWorktree {
+                repo, pr_number, ..
+            } => format!(
+                "forge_cleanup_worktree:{}#{pr_number}",
+                repo.trim().to_lowercase()
+            ),
         }
     }
 
@@ -113,6 +151,73 @@ impl BotOfferSpec {
                 payload: serde_json::json!({
                     "suggestedName": suggested_name,
                     "templateId": template_id,
+                }),
+                accepted,
+            },
+            Self::ApproveIssueComment {
+                repo,
+                issue_number,
+                preview,
+            } => BotOfferCard {
+                offer_id,
+                kind: "forge_approve_issue_comment".to_string(),
+                title: format!("Approve comment on {repo}#{issue_number}"),
+                description: preview.clone(),
+                action_label: if accepted {
+                    "Posted".to_string()
+                } else {
+                    "Post Comment".to_string()
+                },
+                payload: serde_json::json!({
+                    "repo": repo,
+                    "issueNumber": issue_number,
+                    "preview": preview,
+                }),
+                accepted,
+            },
+            Self::ApprovePrMerge {
+                repo,
+                pr_number,
+                expected_head_sha,
+                title,
+            } => BotOfferCard {
+                offer_id,
+                kind: "forge_approve_pr_merge".to_string(),
+                title: format!("Merge {repo}#{pr_number}: {title}"),
+                description: format!(
+                    "Pinned head commit: {}",
+                    &expected_head_sha[..expected_head_sha.len().min(8)]
+                ),
+                action_label: if accepted {
+                    "Merged".to_string()
+                } else {
+                    "Merge PR".to_string()
+                },
+                payload: serde_json::json!({
+                    "repo": repo,
+                    "prNumber": pr_number,
+                    "expectedHeadSha": expected_head_sha,
+                }),
+                accepted,
+            },
+            Self::CleanupMergedWorktree {
+                repo,
+                pr_number,
+                worktree_path,
+            } => BotOfferCard {
+                offer_id,
+                kind: "forge_cleanup_worktree".to_string(),
+                title: format!("Clean up worktree for merged PR {repo}#{pr_number}"),
+                description: worktree_path.clone(),
+                action_label: if accepted {
+                    "Cleaned".to_string()
+                } else {
+                    "Clean Up Worktree".to_string()
+                },
+                payload: serde_json::json!({
+                    "repo": repo,
+                    "prNumber": pr_number,
+                    "worktreePath": worktree_path,
                 }),
                 accepted,
             },

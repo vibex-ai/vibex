@@ -766,6 +766,127 @@ pub fn selection_line(locale: ImLocale, selection: &vibex_core::SessionRuntimeSe
     parts.join(" · ")
 }
 
+/// Renders an IM approval card for a Forge PR merge action pinned to a specific head SHA.
+pub fn forge_pr_merge_approval_card(
+    locale: ImLocale,
+    repo_full_name: &str,
+    pr_number: u64,
+    title: &str,
+    head_sha: &str,
+    method: vibex_core::MergeMethod,
+) -> String {
+    let short_sha: String = head_sha.chars().take(7).collect();
+    let method_label = match (locale, method) {
+        (ImLocale::En, vibex_core::MergeMethod::Squash) => "Squash & merge",
+        (ImLocale::En, vibex_core::MergeMethod::Merge) => "Merge commit",
+        (ImLocale::En, vibex_core::MergeMethod::Rebase) => "Rebase & merge",
+        (ImLocale::ZhCn, vibex_core::MergeMethod::Squash) => "压缩并合并",
+        (ImLocale::ZhCn, vibex_core::MergeMethod::Merge) => "合并提交",
+        (ImLocale::ZhCn, vibex_core::MergeMethod::Rebase) => "变基并合并",
+        (ImLocale::ZhTw, vibex_core::MergeMethod::Squash) => "壓縮並合併",
+        (ImLocale::ZhTw, vibex_core::MergeMethod::Merge) => "合併提交",
+        (ImLocale::ZhTw, vibex_core::MergeMethod::Rebase) => "變基並合併",
+    };
+    let (heading, rows, footer) = match locale {
+        ImLocale::En => (
+            format!(
+                "🔀 Merge approval · {} #{}",
+                escape_markdown(repo_full_name),
+                pr_number
+            ),
+            vec![
+                ("PR", truncate(title, 90)),
+                ("Head SHA", short_sha),
+                ("Method", method_label.to_string()),
+            ],
+            "Approve only if checks pass and the pinned head SHA matches what you reviewed.",
+        ),
+        ImLocale::ZhCn => (
+            format!(
+                "🔀 合并审批 · {} #{}",
+                escape_markdown(repo_full_name),
+                pr_number
+            ),
+            vec![
+                ("PR", truncate(title, 90)),
+                ("提交 SHA", short_sha),
+                ("合并方式", method_label.to_string()),
+            ],
+            "仅在检查通过且固定 SHA 与审阅一致时批准合并。",
+        ),
+        ImLocale::ZhTw => (
+            format!(
+                "🔀 合併審批 · {} #{}",
+                escape_markdown(repo_full_name),
+                pr_number
+            ),
+            vec![
+                ("PR", truncate(title, 90)),
+                ("提交 SHA", short_sha),
+                ("合併方式", method_label.to_string()),
+            ],
+            "僅在檢查通過且固定 SHA 與審閱一致時批准合併。",
+        ),
+    };
+    format!("{heading}\n{}\n{footer}", table(&rows))
+}
+
+/// Renders an IM approval card for posting a Bot-drafted comment on a Forge issue or PR.
+pub fn forge_issue_comment_approval_card(
+    locale: ImLocale,
+    repo_full_name: &str,
+    issue_number: u64,
+    title: &str,
+    preview: &str,
+) -> String {
+    let body_preview = escape_markdown(&truncate(preview.trim(), 240));
+    match locale {
+        ImLocale::En => format!(
+            "💬 Comment approval · {} #{}\n{}\n\n{}",
+            escape_markdown(repo_full_name),
+            issue_number,
+            escape_markdown(&truncate(title, 90)),
+            body_preview,
+        ),
+        ImLocale::ZhCn => format!(
+            "💬 评论审批 · {} #{}\n{}\n\n{}",
+            escape_markdown(repo_full_name),
+            issue_number,
+            escape_markdown(&truncate(title, 90)),
+            body_preview,
+        ),
+        ImLocale::ZhTw => format!(
+            "💬 評論審批 · {} #{}\n{}\n\n{}",
+            escape_markdown(repo_full_name),
+            issue_number,
+            escape_markdown(&truncate(title, 90)),
+            body_preview,
+        ),
+    }
+}
+
+/// Renders a concise IM notice when a watched PR's CI or review state changes.
+pub fn forge_ci_watch_notice(
+    locale: ImLocale,
+    repo_full_name: &str,
+    pr_number: u64,
+    title: &str,
+    summary: &str,
+) -> String {
+    let prefix = match locale {
+        ImLocale::En => "Repo Hub update",
+        ImLocale::ZhCn => "仓库中心动态",
+        ImLocale::ZhTw => "倉庫中心動態",
+    };
+    format!(
+        "🔔 {prefix} · {} #{}\n{}\n{}",
+        escape_markdown(repo_full_name),
+        pr_number,
+        escape_markdown(&truncate(title, 90)),
+        escape_markdown(&truncate(summary.trim(), 280)),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -956,5 +1077,69 @@ mod tests {
         let with_cards = lag_notice(ImLocale::ZhCn, 2);
         assert!(with_cards.contains("待处理的审批"), "{with_cards}");
         assert!(with_cards.starts_with(&alone), "{with_cards}");
+    }
+
+    #[test]
+    fn forge_pr_merge_approval_card_renders_short_sha_and_escapes_markdown() {
+        let en = forge_pr_merge_approval_card(
+            ImLocale::En,
+            "acme/my_repo",
+            42,
+            "Fix *critical* [bug]",
+            "abcdef1234567890",
+            vibex_core::MergeMethod::Squash,
+        );
+        assert!(en.contains(r"acme/my\_repo #42"), "{en}");
+        assert!(en.contains("abcdef1"), "{en}");
+        assert!(en.contains("Squash & merge"), "{en}");
+        assert!(en.contains(r"\*critical\*"), "{en}");
+
+        let zh = forge_pr_merge_approval_card(
+            ImLocale::ZhCn,
+            "acme/repo",
+            7,
+            "修复构建",
+            "1234567890abcdef",
+            vibex_core::MergeMethod::Rebase,
+        );
+        assert!(zh.contains("合并审批"), "{zh}");
+        assert!(zh.contains("变基并合并"), "{zh}");
+        assert!(zh.contains("1234567"), "{zh}");
+
+        let tw = forge_pr_merge_approval_card(
+            ImLocale::ZhTw,
+            "acme/repo",
+            7,
+            "修復建置",
+            "1234567890abcdef",
+            vibex_core::MergeMethod::Merge,
+        );
+        assert!(tw.contains("合併審批"), "{tw}");
+        assert!(tw.contains("合併提交"), "{tw}");
+    }
+
+    #[test]
+    fn forge_comment_approval_and_ci_watch_notice_localize_and_escape() {
+        let comment = forge_issue_comment_approval_card(
+            ImLocale::En,
+            "acme/repo",
+            19,
+            "Issue_title",
+            "Root cause is `foo_bar`.",
+        );
+        assert!(comment.contains("Comment approval"), "{comment}");
+        assert!(comment.contains(r"Issue\_title"), "{comment}");
+        assert!(comment.contains(r"\`foo\_bar\`"), "{comment}");
+
+        let notice = forge_ci_watch_notice(
+            ImLocale::ZhCn,
+            "acme/repo",
+            19,
+            "修复测试",
+            "CI failed on `cargo test`",
+        );
+        assert!(notice.contains("仓库中心动态"), "{notice}");
+        assert!(notice.contains("#19"), "{notice}");
+        assert!(notice.contains(r"\`cargo test\`"), "{notice}");
     }
 }

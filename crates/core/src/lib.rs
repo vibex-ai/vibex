@@ -21,6 +21,7 @@ pub mod elicitation;
 pub mod error;
 pub mod event;
 pub mod file;
+pub mod forge;
 pub mod git;
 pub mod goal;
 pub mod helper_ai;
@@ -219,6 +220,7 @@ pub use file::{
     FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry,
     FileTreeRequest, FileWriteRequest,
 };
+pub use forge::*;
 pub use git::{
     GitBlameLine, GitBlameRequest, GitBlameResponse, GitBranchCheckoutRequest,
     GitBranchCreateRequest, GitBranchListResponse, GitBranchSummary, GitChange, GitChangeKind,

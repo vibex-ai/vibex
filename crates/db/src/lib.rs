@@ -95,6 +95,8 @@ mod ui_surface;
 pub use ui_surface::*;
 mod bot;
 pub use bot::*;
+mod forge;
+pub use forge::*;
 
 pub type DbConnection = Connection;
 
@@ -109,7 +111,7 @@ pub use runtime::{
     SwitchOperationJournalRepository, SwitchOperationRecord,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 97;
+pub const CURRENT_SCHEMA_VERSION: i64 = 98;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
@@ -13283,6 +13285,7 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     // ascending version list. It touches only the two runtime-option snapshot
     // tables, which no later step in this list reads.
     apply_runtime_option_snapshot_adapter_identity(conn, &mut applied)?;
+    apply_forge_foundation(conn, &mut applied)?;
     Ok(applied)
 }
 

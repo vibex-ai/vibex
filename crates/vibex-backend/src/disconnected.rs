@@ -2270,6 +2270,234 @@ impl crate::BotBackend for DisconnectedBackend {
     }
 }
 
+impl crate::ForgeBackend for DisconnectedBackend {
+    fn probe_readiness(
+        &self,
+        _workspace_id: vibex_core::WorkspaceId,
+    ) -> BackendFuture<
+        '_,
+        (
+            vibex_core::ForgeReadiness,
+            vibex_core::ForgeCapabilities,
+            Option<vibex_core::ForgeRepoRef>,
+        ),
+    > {
+        disconnected_future!()
+    }
+
+    fn bind_workspace_account(
+        &self,
+        _workspace_id: vibex_core::WorkspaceId,
+        _account_login: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::ForgeWorkspaceBinding> {
+        disconnected_future!()
+    }
+
+    fn discover_conventions(
+        &self,
+        _workspace_id: vibex_core::WorkspaceId,
+        _changed_paths: Vec<String>,
+    ) -> BackendFuture<'_, vibex_core::ForgeRepoConventions> {
+        disconnected_future!()
+    }
+
+    fn get_branch_status(
+        &self,
+        _workspace_id: vibex_core::WorkspaceId,
+        _branch_override: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BranchForgeStatus> {
+        disconnected_future!()
+    }
+
+    fn list_change_requests(
+        &self,
+        _query: vibex_core::ChangeRequestListQuery,
+    ) -> BackendFuture<'_, vibex_core::ChangeRequestPage> {
+        disconnected_future!()
+    }
+
+    fn get_change_request_detail(
+        &self,
+        _workspace_id: Option<vibex_core::WorkspaceId>,
+        _repo: Option<vibex_core::ForgeRepoRef>,
+        _number: u64,
+    ) -> BackendFuture<'_, vibex_core::ChangeRequestDetail> {
+        disconnected_future!()
+    }
+
+    fn get_change_request_diff(
+        &self,
+        _workspace_id: Option<vibex_core::WorkspaceId>,
+        _repo: Option<vibex_core::ForgeRepoRef>,
+        _number: u64,
+        _head_sha: Option<String>,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeDiffFile>> {
+        disconnected_future!()
+    }
+
+    fn list_issues(
+        &self,
+        _query: vibex_core::IssueListQuery,
+    ) -> BackendFuture<'_, vibex_core::IssuePage> {
+        disconnected_future!()
+    }
+
+    fn get_issue_detail(
+        &self,
+        _workspace_id: Option<vibex_core::WorkspaceId>,
+        _repo: Option<vibex_core::ForgeRepoRef>,
+        _number: u64,
+    ) -> BackendFuture<'_, vibex_core::ForgeIssueDetail> {
+        disconnected_future!()
+    }
+
+    fn list_ci_runs(
+        &self,
+        _query: vibex_core::CiRunListQuery,
+    ) -> BackendFuture<'_, vibex_core::CiRunPage> {
+        disconnected_future!()
+    }
+
+    fn get_failed_log_tail(
+        &self,
+        _workspace_id: Option<vibex_core::WorkspaceId>,
+        _repo: Option<vibex_core::ForgeRepoRef>,
+        _run_id: u64,
+        _max_bytes: usize,
+    ) -> BackendFuture<'_, vibex_core::RedactedLogTail> {
+        disconnected_future!()
+    }
+
+    fn list_releases(
+        &self,
+        _workspace_id: Option<vibex_core::WorkspaceId>,
+        _repo: Option<vibex_core::ForgeRepoRef>,
+        _limit: u32,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeReleaseSummary>> {
+        disconnected_future!()
+    }
+
+    fn create_change_request(
+        &self,
+        _idempotency_key: String,
+        _input: vibex_core::CreateChangeRequestInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        disconnected_future!()
+    }
+
+    fn submit_review(
+        &self,
+        _idempotency_key: String,
+        _input: vibex_core::SubmitReviewInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        disconnected_future!()
+    }
+
+    fn merge_change_request(
+        &self,
+        _idempotency_key: String,
+        _input: vibex_core::MergeChangeRequestInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        disconnected_future!()
+    }
+
+    fn post_comment(
+        &self,
+        _idempotency_key: String,
+        _input: vibex_core::PostCommentInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        disconnected_future!()
+    }
+
+    fn create_issue(
+        &self,
+        _idempotency_key: String,
+        _input: vibex_core::CreateIssueInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        disconnected_future!()
+    }
+
+    fn rerun_ci(
+        &self,
+        _idempotency_key: String,
+        _input: vibex_core::RerunCiInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        disconnected_future!()
+    }
+
+    fn add_review_draft(
+        &self,
+        _repo_key: String,
+        _pr_number: u64,
+        _head_sha: String,
+        _file_path: String,
+        _line_number: Option<u32>,
+        _side: Option<String>,
+        _body: String,
+    ) -> BackendFuture<'_, vibex_core::ForgeReviewDraft> {
+        disconnected_future!()
+    }
+
+    fn list_review_drafts(
+        &self,
+        _repo_key: String,
+        _pr_number: u64,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeReviewDraft>> {
+        disconnected_future!()
+    }
+
+    fn delete_review_draft(&self, _draft_id: String) -> BackendFuture<'_, bool> {
+        disconnected_future!()
+    }
+
+    fn set_file_viewed(
+        &self,
+        _repo_key: String,
+        _pr_number: u64,
+        _head_sha: String,
+        _file_path: String,
+        _viewed: bool,
+    ) -> BackendFuture<'_, ()> {
+        disconnected_future!()
+    }
+
+    fn link_session(
+        &self,
+        _input: vibex_core::LinkSessionForgeInput,
+    ) -> BackendFuture<'_, vibex_core::SessionForgeLink> {
+        disconnected_future!()
+    }
+
+    fn list_session_links(
+        &self,
+        _session_id: vibex_core::VibexSessionId,
+    ) -> BackendFuture<'_, Vec<vibex_core::SessionForgeLink>> {
+        disconnected_future!()
+    }
+
+    fn dismiss_session_link(&self, _link_id: String) -> BackendFuture<'_, bool> {
+        disconnected_future!()
+    }
+
+    fn list_pending_cleanup_offers(&self) -> BackendFuture<'_, Vec<vibex_core::MergeCleanupOffer>> {
+        disconnected_future!()
+    }
+
+    fn decide_cleanup_offer(
+        &self,
+        _input: vibex_core::MergeCleanupDecisionInput,
+    ) -> BackendFuture<'_, vibex_core::MergeCleanupOffer> {
+        disconnected_future!()
+    }
+
+    fn dispatch_issue_to_bot(
+        &self,
+        _input: vibex_core::DispatchIssueToBotInput,
+    ) -> BackendFuture<'_, vibex_core::DispatchedBotItemSummary> {
+        disconnected_future!()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
