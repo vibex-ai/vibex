@@ -722,6 +722,19 @@ impl BotHandle {
         self.service.list_offers(bot_id)
     }
 
+    /// Runs the opt-in scheduled Forge pre-review triage routine (§7.2.6) across
+    /// the bot's allowed repositories, staging local review drafts only (never
+    /// approving or posting externally) and surfacing idempotent triage cards.
+    pub async fn run_forge_pre_review_triage_routine(
+        &self,
+        bot_id: &BotId,
+        max_prs_per_workspace: usize,
+    ) -> VibexResult<Vec<crate::PreReviewTriageReport>> {
+        self.service
+            .run_forge_pre_review_triage_routine(bot_id, max_prs_per_workspace)
+            .await
+    }
+
     pub fn get_bot_session_link(
         &self,
         session_id: &VibexSessionId,
@@ -4907,6 +4920,7 @@ impl BotService {
         };
         let prompt = format!(
             "Perform a read-only Look Around scan of your allowed repositories and open work items.\n\
+             When triaging review-requested pull requests, strictly skip external forks, honor rate-limit budgets, and stage local review drafts or --comment notes only — never auto-approve or auto-merge.\n\
              {weekday_note}\
              {history_section}"
         );
@@ -5065,6 +5079,82 @@ impl BotService {
             }
         }
         Ok(offers)
+    }
+
+    async fn run_forge_pre_review_triage_routine(
+        &self,
+        bot_id: &BotId,
+        max_prs_per_workspace: usize,
+    ) -> VibexResult<Vec<crate::PreReviewTriageReport>> {
+        let Some(forge) = self.forge_handle() else {
+            return Ok(Vec::new());
+        };
+        let bot = self.get_bot(bot_id)?;
+        if bot.paused {
+            return Ok(Vec::new());
+        }
+
+        let workspaces: Vec<vibex_core::WorkspaceId> = {
+            let conn = self.open()?;
+            let allowed: HashSet<ProjectId> = bot.allowed_project_ids.iter().cloned().collect();
+            WorkspaceRepository::list(&conn)?
+                .into_iter()
+                .filter(|(project, ws)| {
+                    ws.id != bot.home_workspace_id
+                        && (allowed.is_empty() || allowed.contains(&project.id))
+                })
+                .map(|(_, ws)| ws.id)
+                .collect()
+        };
+
+        let mut seen_repos: HashSet<String> = HashSet::new();
+        let mut reports = Vec::new();
+
+        for ws_id in workspaces {
+            if let Ok((readiness, _, Some(repo))) = forge.probe_readiness(&ws_id).await {
+                if !readiness.is_ready() || !seen_repos.insert(repo.repo_key()) {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+
+            let report = forge
+                .run_pre_review_triage(&ws_id, max_prs_per_workspace)
+                .await?;
+            for item in &report.triaged {
+                let offer = BotOfferCard {
+                    offer_id: format!(
+                        "forge:pre-review-triage:{}:{}:{}",
+                        report.repo_key, item.pr_number, item.head_sha
+                    ),
+                    kind: "forge_pre_review_triage".to_string(),
+                    title: format!("Pre-Review Draft Ready: PR #{}", item.pr_number),
+                    description: format!(
+                        "{} ({} changed files). Local review draft staged — inspect in Repo Hub before commenting or approving.",
+                        item.title, item.changed_files
+                    ),
+                    action_label: "Open PR".to_string(),
+                    payload: serde_json::json!({
+                        "repo": report.repo_full_name,
+                        "repoKey": report.repo_key,
+                        "prNumber": item.pr_number,
+                        "headSha": item.head_sha,
+                        "draftId": item.draft_id,
+                        "htmlUrl": item.html_url,
+                    }),
+                    accepted: false,
+                };
+                let _ = self.record_offer(bot_id, offer);
+            }
+            let rate_limited = report.rate_limited;
+            reports.push(report);
+            if rate_limited {
+                break;
+            }
+        }
+
+        Ok(reports)
     }
 
     fn active_turn_context(

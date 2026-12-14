@@ -100,7 +100,7 @@ pub use browser::BrowserRuntime;
 pub use computer::{
     ComputerRuntime, DriverInstallCommand, DriverState, HelperSpawnPolicy, driver_install_command,
 };
-pub use forge::ForgeHandle;
+pub use forge::{ForgeHandle, PreReviewTriageItem, PreReviewTriageReport};
 
 pub use agent_install::{AgentInstallService, AgentNodeRuntimeOptions, AgentUvRuntimeOptions};
 pub use agent_quota::AgentSubscriptionQuotaService;

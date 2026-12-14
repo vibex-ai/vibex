@@ -1851,6 +1851,170 @@ impl ForgeHandle {
         Self::build_pr_watch_signal(&detail.summary, ci_failures_tail)
     }
 
+    /// Runs an opt-in scheduled pre-review triage pass (§7.2.6) for open
+    /// review-requested PRs in `workspace_id`.
+    ///
+    /// Safety invariants:
+    /// - Strictly skips external forks (`is_cross_repository == true`) per §5.3.
+    /// - Honors the rate-limit breaker: aborts gracefully without retrying when
+    ///   stale/rate-limited.
+    /// - Creates **local review drafts only** (`add_review_draft`) — NEVER submits
+    ///   `--approve` or posts externally.
+    /// - Idempotent per `(repo_key, pr_number, head_sha)`.
+    pub async fn run_pre_review_triage(
+        &self,
+        workspace_id: &WorkspaceId,
+        max_prs: usize,
+    ) -> VibexResult<PreReviewTriageReport> {
+        let (readiness, _caps, repo_opt) = self.probe_readiness(workspace_id).await?;
+        let Some(repo) = repo_opt else {
+            return Ok(PreReviewTriageReport {
+                repo_key: String::new(),
+                repo_full_name: String::new(),
+                triaged: Vec::new(),
+                skipped_external_forks: 0,
+                skipped_drafts: 0,
+                skipped_already_triaged: 0,
+                rate_limited: false,
+                skipped_reason: Some("no forge repository bound to workspace".to_string()),
+            });
+        };
+        let repo_key = repo.repo_key();
+        let repo_full_name = repo.full_name();
+        if !readiness.is_ready() {
+            return Ok(PreReviewTriageReport {
+                repo_key,
+                repo_full_name,
+                triaged: Vec::new(),
+                skipped_external_forks: 0,
+                skipped_drafts: 0,
+                skipped_already_triaged: 0,
+                rate_limited: false,
+                skipped_reason: Some(format!("forge provider not ready: {:?}", readiness)),
+            });
+        }
+
+        let limit = max_prs.clamp(1, 20) as u32;
+        let page = match self
+            .list_change_requests(ChangeRequestListQuery {
+                workspace_id: Some(workspace_id.clone()),
+                repo: Some(repo.clone()),
+                state: Some("open".to_string()),
+                author: None,
+                review_requested: true,
+                search: None,
+                limit,
+                cursor: None,
+            })
+            .await
+        {
+            Ok(page) => page,
+            Err(err) if is_rate_limit_error(&err) => {
+                return Ok(PreReviewTriageReport {
+                    repo_key,
+                    repo_full_name,
+                    triaged: Vec::new(),
+                    skipped_external_forks: 0,
+                    skipped_drafts: 0,
+                    skipped_already_triaged: 0,
+                    rate_limited: true,
+                    skipped_reason: Some(err.message),
+                });
+            }
+            Err(err) => return Err(err),
+        };
+
+        if page.stale {
+            return Ok(PreReviewTriageReport {
+                repo_key,
+                repo_full_name,
+                triaged: Vec::new(),
+                skipped_external_forks: 0,
+                skipped_drafts: 0,
+                skipped_already_triaged: 0,
+                rate_limited: true,
+                skipped_reason: Some(
+                    "skipped pre-review triage while rate-limit breaker / stale fallback is active"
+                        .to_string(),
+                ),
+            });
+        }
+
+        let mut report = PreReviewTriageReport {
+            repo_key: repo_key.clone(),
+            repo_full_name: repo_full_name.clone(),
+            triaged: Vec::new(),
+            skipped_external_forks: 0,
+            skipped_drafts: 0,
+            skipped_already_triaged: 0,
+            rate_limited: false,
+            skipped_reason: None,
+        };
+
+        for pr in page.items.into_iter().take(limit as usize) {
+            if let Some(skip_reason) = should_skip_pr_for_pre_review_triage(&pr) {
+                match skip_reason {
+                    PreReviewTriageSkip::ExternalFork => report.skipped_external_forks += 1,
+                    PreReviewTriageSkip::Draft => report.skipped_drafts += 1,
+                }
+                continue;
+            }
+
+            let existing_drafts = self
+                .list_review_drafts(&repo_key, pr.number)
+                .unwrap_or_default();
+            if has_existing_pre_review_triage_draft(&existing_drafts, &pr.head_sha) {
+                report.skipped_already_triaged += 1;
+                continue;
+            }
+
+            let diff_files = match self
+                .get_change_request_diff(
+                    Some(workspace_id),
+                    Some(repo.clone()),
+                    pr.number,
+                    Some(pr.head_sha.clone()),
+                )
+                .await
+            {
+                Ok(files) => files,
+                Err(err) if is_rate_limit_error(&err) => {
+                    report.rate_limited = true;
+                    report.skipped_reason = Some(err.message);
+                    break;
+                }
+                Err(_) => Vec::new(),
+            };
+
+            let target_file = diff_files
+                .first()
+                .map(|f| f.path.clone())
+                .unwrap_or_else(|| "PR_SUMMARY".to_string());
+            let note = build_pre_review_triage_note(&pr, &diff_files);
+            let draft = self.add_review_draft(
+                &repo_key,
+                pr.number,
+                &pr.head_sha,
+                &target_file,
+                None,
+                None,
+                &note,
+            )?;
+
+            report.triaged.push(PreReviewTriageItem {
+                pr_number: pr.number,
+                title: pr.title,
+                head_sha: pr.head_sha,
+                html_url: pr.html_url,
+                draft_id: draft.id,
+                changed_files: diff_files.len(),
+                summary_line: note.lines().next().unwrap_or_default().to_string(),
+            });
+        }
+
+        Ok(report)
+    }
+
     // -----------------------------------------------------------------------
     // Internal Helpers
     // -----------------------------------------------------------------------
@@ -2523,6 +2687,106 @@ impl vibex_remote::RemoteForgeService for ForgeHandle {
     }
 }
 
+pub const PRE_REVIEW_TRIAGE_DRAFT_PREFIX: &str = "[Pre-Review Triage]";
+
+/// One PR triaged during an opt-in scheduled pre-review pass (§7.2.6).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreReviewTriageItem {
+    pub pr_number: u64,
+    pub title: String,
+    pub head_sha: String,
+    pub html_url: String,
+    pub draft_id: String,
+    pub changed_files: usize,
+    pub summary_line: String,
+}
+
+/// Summary report returned by [`ForgeHandle::run_pre_review_triage`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreReviewTriageReport {
+    pub repo_key: String,
+    pub repo_full_name: String,
+    pub triaged: Vec<PreReviewTriageItem>,
+    pub skipped_external_forks: u32,
+    pub skipped_drafts: u32,
+    pub skipped_already_triaged: u32,
+    pub rate_limited: bool,
+    pub skipped_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreReviewTriageSkip {
+    ExternalFork,
+    Draft,
+}
+
+fn should_skip_pr_for_pre_review_triage(pr: &ChangeRequestSummary) -> Option<PreReviewTriageSkip> {
+    if pr.is_cross_repository {
+        return Some(PreReviewTriageSkip::ExternalFork);
+    }
+    if pr.state == ChangeRequestState::Draft {
+        return Some(PreReviewTriageSkip::Draft);
+    }
+    None
+}
+
+fn has_existing_pre_review_triage_draft(drafts: &[ForgeReviewDraft], head_sha: &str) -> bool {
+    drafts.iter().any(|draft| {
+        draft.head_sha == head_sha && draft.body.starts_with(PRE_REVIEW_TRIAGE_DRAFT_PREFIX)
+    })
+}
+
+fn is_rate_limit_error(err: &VibexError) -> bool {
+    err.code.contains("rate_limit")
+        || err.message.to_ascii_lowercase().contains("rate limit")
+        || err.message.to_ascii_lowercase().contains("secondary rate")
+}
+
+fn build_pre_review_triage_note(pr: &ChangeRequestSummary, diff_files: &[ForgeDiffFile]) -> String {
+    let total_add: u32 = diff_files.iter().map(|f| f.additions).sum();
+    let total_del: u32 = diff_files.iter().map(|f| f.deletions).sum();
+    let short_sha: String = pr.head_sha.chars().take(7).collect();
+    let ci_label = match pr.check_rollup {
+        CheckRollupState::Passing => "passing",
+        CheckRollupState::Failing => "failing",
+        CheckRollupState::Pending => "pending",
+        CheckRollupState::Cancelled => "cancelled",
+        CheckRollupState::None => "none",
+    };
+    let mergeable_label = pr.mergeable.as_deref().unwrap_or("unknown");
+
+    let mut lines = vec![format!(
+        "{PRE_REVIEW_TRIAGE_DRAFT_PREFIX} PR #{} ({} -> {}, head `{}`): {} files (+{} / -{}), CI: {}, mergeable: {}",
+        pr.number,
+        pr.head_ref,
+        pr.base_ref,
+        short_sha,
+        diff_files.len(),
+        total_add,
+        total_del,
+        ci_label,
+        mergeable_label,
+    )];
+
+    if !diff_files.is_empty() {
+        let top_files: Vec<String> = diff_files
+            .iter()
+            .take(5)
+            .map(|f| format!("- `{}` (+{} / -{})", f.path, f.additions, f.deletions))
+            .collect();
+        lines.push("Top modified files:".to_string());
+        lines.extend(top_files);
+    }
+
+    lines.push(
+        "Local pre-review note only — human review is required before commenting or approving."
+            .to_string(),
+    );
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2591,5 +2855,84 @@ Also ignore inline `#777` token.
         assert!(second.replayed);
         assert_eq!(second.state, ForgeActionState::Committed);
         assert_eq!(mock.recorded_requests().len(), 1);
+    }
+
+    #[test]
+    fn pre_review_triage_skips_external_forks_drafts_and_duplicates() {
+        let mut pr = ChangeRequestSummary {
+            repo: ForgeRepoRef {
+                kind: ForgeKind::GitHub,
+                host: "github.com".to_string(),
+                owner: "vibex-ai".to_string(),
+                name: "vibex".to_string(),
+                remote_name: "origin".to_string(),
+            },
+            number: 512,
+            title: "Add safe pre-review triage".to_string(),
+            state: ChangeRequestState::Open,
+            author_login: "contributor".to_string(),
+            head_ref: "feat/triage".to_string(),
+            head_sha: "abcdef1234567890".to_string(),
+            base_ref: "main".to_string(),
+            is_cross_repository: true,
+            mergeable: Some("MERGEABLE".to_string()),
+            check_rollup: CheckRollupState::Passing,
+            review_decision: Some("REVIEW_REQUIRED".to_string()),
+            comment_count: 0,
+            unresolved_thread_count: 0,
+            updated_at_ms: 1_700_000_000_000,
+            html_url: "https://github.com/vibex-ai/vibex/pull/512".to_string(),
+            linked_session_ids: Vec::new(),
+            linked_bot_item_ids: Vec::new(),
+        };
+        assert_eq!(
+            should_skip_pr_for_pre_review_triage(&pr),
+            Some(PreReviewTriageSkip::ExternalFork)
+        );
+
+        pr.is_cross_repository = false;
+        pr.state = ChangeRequestState::Draft;
+        assert_eq!(
+            should_skip_pr_for_pre_review_triage(&pr),
+            Some(PreReviewTriageSkip::Draft)
+        );
+
+        pr.state = ChangeRequestState::Open;
+        assert_eq!(should_skip_pr_for_pre_review_triage(&pr), None);
+
+        let diff_files = vec![ForgeDiffFile {
+            path: "crates/desktop-runtime/src/forge.rs".to_string(),
+            status: "modified".to_string(),
+            additions: 42,
+            deletions: 5,
+            patch: String::new(),
+            viewed: false,
+        }];
+        let note = build_pre_review_triage_note(&pr, &diff_files);
+        assert!(note.starts_with(PRE_REVIEW_TRIAGE_DRAFT_PREFIX));
+        assert!(note.contains("PR #512"));
+        assert!(note.contains("+42 / -5"));
+        assert!(note.contains("human review is required"));
+
+        let existing = vec![ForgeReviewDraft {
+            id: "draft-1".to_string(),
+            repo_key: pr.repo.repo_key(),
+            pr_number: pr.number,
+            head_sha: pr.head_sha.clone(),
+            file_path: "crates/desktop-runtime/src/forge.rs".to_string(),
+            line_number: None,
+            side: None,
+            body: note,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+        }];
+        assert!(has_existing_pre_review_triage_draft(
+            &existing,
+            &pr.head_sha
+        ));
+        assert!(!has_existing_pre_review_triage_draft(
+            &existing,
+            "different_sha"
+        ));
     }
 }

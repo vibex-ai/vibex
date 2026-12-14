@@ -43,6 +43,7 @@
     "smoke:db": "cargo run -p vibex-db --bin vibex-db-smoke",
     "smoke:diagnostics": "cargo run -p vibex-diagnostics --bin vibex-diagnostic-bundle-smoke",
     "smoke:files": "cargo run -p vibex-fs --bin vibex-files-smoke",
+    "smoke:forge": "node scripts/smoke-forge.mjs",
     "smoke:git": "cargo run -p vibex-git --bin vibex-git-smoke -- .",
     "smoke:first-frame": "cargo run -p vibex-desktop --locked -- --probe",
     "smoke:pty": "cargo run -p vibex-terminal --bin vibex-pty-smoke",
