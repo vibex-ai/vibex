@@ -50550,6 +50550,7 @@
       "dependsOn": [
         "cargo:base64@0.22.1:c19b7c6f923b580a",
         "cargo:js-sys@0.3.106:c19b7c6f923b580a",
+        "cargo:percent-encoding@2.3.2:c19b7c6f923b580a",
         "cargo:semver@1.0.28:c19b7c6f923b580a",
         "cargo:serde@1.0.228:c19b7c6f923b580a",
         "cargo:serde_json@1.0.150:c19b7c6f923b580a",

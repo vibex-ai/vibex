@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use vibex_core::workspace_snapshot::{
-    SnapshotBlobIndexEntry, SnapshotPartKind, SnapshotPartRef, WorkspaceSnapshotManifest,
+    SnapshotBlobIndexEntry, SnapshotFileKind, SnapshotPartKind, SnapshotPartRef,
+    WorkspaceSnapshotManifest,
 };
 use vibex_core::{VibexError, VibexResult};
 
@@ -189,6 +190,14 @@ fn restore_limit_exceeded(limit: &'static str) -> VibexError {
     .with_diagnostic("limit", limit)
 }
 
+fn blob_missing(sha256: &str) -> VibexError {
+    VibexError::validation(
+        "snapshot_blob_missing",
+        "workspace snapshot blob is missing from every blob pack",
+    )
+    .with_diagnostic("sha256", sha256.to_string())
+}
+
 /// Largest zstd frame a blob of `size` bytes can compress to.
 fn max_frame_len(size: u64) -> u64 {
     usize::try_from(size)
@@ -199,7 +208,8 @@ fn max_frame_len(size: u64) -> u64 {
 impl PartStore {
     /// Verifies every part's size and SHA-256 before anything is restored,
     /// and bounds every size the manifest declares (file count, part, bundle,
-    /// blob and total overlay bytes) by the capped limits, so a crafted
+    /// blob and total restored bytes, counting every entry that shares a
+    /// deduplicated blob) by the capped limits, so a crafted
     /// manifest cannot make restore allocate or read unbounded amounts.
     pub(crate) fn open(
         parts_dir: &Path,
@@ -216,7 +226,6 @@ impl PartStore {
             .max(max_frame_len(limits.max_file_bytes));
         let mut parts = HashMap::new();
         let mut blobs = HashMap::new();
-        let mut total_bytes = 0u64;
         for part in &manifest.parts {
             validate_part_id(&part.part_id)?;
             let max_part_bytes = match part.kind {
@@ -238,6 +247,17 @@ impl PartStore {
                 .with_diagnostic("partId", part.part_id.clone()));
             }
             let path = parts_dir.join(&part.part_id);
+            // Cheap pre-check before streaming the hash: a part must be a
+            // regular file (never a symlink) of exactly its declared size.
+            let metadata = fs::symlink_metadata(&path)
+                .map_err(|error| io_error("snapshot_part_missing", &path, &error))?;
+            if !metadata.is_file() || metadata.len() != part.size {
+                return Err(VibexError::validation(
+                    "snapshot_part_corrupt",
+                    "workspace snapshot part is not a regular file of its manifest size",
+                )
+                .with_diagnostic("partId", part.part_id.clone()));
+            }
             let (sha256, size) = hash_file(&path)?;
             if sha256 != part.sha256 || size != part.size {
                 return Err(VibexError::validation(
@@ -270,10 +290,6 @@ impl PartStore {
                         )
                         .with_diagnostic("partId", part.part_id.clone()));
                     }
-                    total_bytes = total_bytes.saturating_add(entry.size);
-                    if total_bytes > limits.max_total_bytes {
-                        return Err(restore_limit_exceeded("total_bytes"));
-                    }
                     blobs.insert(
                         entry.sha256.clone(),
                         BlobLocation {
@@ -284,6 +300,25 @@ impl PartStore {
                         },
                     );
                 }
+            }
+        }
+        // Bound what restore writes, not what it stores: blobs are
+        // deduplicated, so sum every file entry that references one (as the
+        // packer does before deduplication). Every blob must exist before
+        // anything touches the target.
+        let mut total_bytes = 0u64;
+        for entry in manifest
+            .files
+            .iter()
+            .flat_map(|root| &root.entries)
+            .filter(|entry| entry.kind != SnapshotFileKind::Symlink)
+        {
+            let location = blobs
+                .get(&entry.sha256)
+                .ok_or_else(|| blob_missing(&entry.sha256))?;
+            total_bytes = total_bytes.saturating_add(location.size);
+            if total_bytes > limits.max_total_bytes {
+                return Err(restore_limit_exceeded("total_bytes"));
             }
         }
         Ok(Self {
@@ -316,13 +351,7 @@ impl PartStore {
 
     /// Reads and verifies one blob.
     pub(crate) fn read_blob(&self, sha256: &str) -> VibexResult<Vec<u8>> {
-        let location = self.blobs.get(sha256).ok_or_else(|| {
-            VibexError::validation(
-                "snapshot_blob_missing",
-                "workspace snapshot blob is missing from every blob pack",
-            )
-            .with_diagnostic("sha256", sha256.to_string())
-        })?;
+        let location = self.blobs.get(sha256).ok_or_else(|| blob_missing(sha256))?;
         let mut file = File::open(&location.part_path)
             .map_err(|error| io_error("snapshot_part_missing", &location.part_path, &error))?;
         file.seek(SeekFrom::Start(location.offset))
@@ -368,7 +397,8 @@ mod tests {
     use super::*;
     use vibex_core::PathStyle;
     use vibex_core::workspace_snapshot::{
-        SnapshotExclusionSummary, SnapshotLimits, SnapshotSource, WORKSPACE_SNAPSHOT_SCHEMA_V1,
+        SnapshotExclusionSummary, SnapshotFileEntry, SnapshotFileOrigin, SnapshotLimits,
+        SnapshotRootFiles, SnapshotSource, WORKSPACE_SNAPSHOT_SCHEMA_V1,
     };
 
     fn packed(dir: &Path, content: &[u8]) -> (WorkspaceSnapshotManifest, String) {
@@ -450,5 +480,122 @@ mod tests {
             store.bundle_path(&part_id).unwrap_err().code,
             "snapshot_manifest_invalid"
         );
+    }
+
+    fn entry(rel_path: &str, kind: SnapshotFileKind, sha256: &str, size: u64) -> SnapshotFileEntry {
+        SnapshotFileEntry {
+            rel_path: rel_path.to_string(),
+            kind,
+            size,
+            sha256: sha256.to_string(),
+            origin: SnapshotFileOrigin::Untracked,
+            link_target: (kind == SnapshotFileKind::Symlink).then(|| "target".to_string()),
+        }
+    }
+
+    #[test]
+    fn total_bytes_count_every_entry_sharing_a_deduplicated_blob() {
+        let temp = tempfile::tempdir().unwrap();
+        let content = vec![0u8; 4096];
+        let (mut manifest, sha256) = packed(temp.path(), &content);
+        manifest.limits.max_total_bytes = 3 * 4096;
+        let size = content.len() as u64;
+        let root = |count: usize| SnapshotRootFiles {
+            root_id: "primary".to_string(),
+            entries: (0..count)
+                .map(|index| {
+                    entry(
+                        &format!("copy-{index}"),
+                        SnapshotFileKind::File,
+                        &sha256,
+                        size,
+                    )
+                })
+                // Symlinks are written from their target, never from a blob.
+                .chain([entry(
+                    "link",
+                    SnapshotFileKind::Symlink,
+                    "0".repeat(64).as_str(),
+                    6,
+                )])
+                .collect(),
+            deletions: Vec::new(),
+        };
+
+        // One stored blob written three times fits the cap exactly.
+        manifest.files = vec![root(3)];
+        PartStore::open(temp.path(), &manifest).unwrap();
+
+        // A fourth reference writes past it although only one blob is stored.
+        manifest.files = vec![root(4)];
+        let error = PartStore::open(temp.path(), &manifest).err().unwrap();
+        assert_eq!(error.code, "snapshot_limit_exceeded");
+        assert!(
+            error
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.key == "limit" && diagnostic.value == "total_bytes")
+        );
+
+        // Many references spread across roots are summed together.
+        manifest.files = vec![
+            root(2),
+            SnapshotRootFiles {
+                root_id: "wt".to_string(),
+                ..root(2)
+            },
+        ];
+        assert_eq!(
+            PartStore::open(temp.path(), &manifest).err().unwrap().code,
+            "snapshot_limit_exceeded"
+        );
+
+        // A file entry whose blob is in no pack fails before any write.
+        manifest.files = vec![SnapshotRootFiles {
+            root_id: "primary".to_string(),
+            entries: vec![entry("missing", SnapshotFileKind::Exec, &"f".repeat(64), 1)],
+            deletions: Vec::new(),
+        }];
+        assert_eq!(
+            PartStore::open(temp.path(), &manifest).err().unwrap().code,
+            "snapshot_blob_missing"
+        );
+    }
+
+    #[test]
+    fn parts_must_be_regular_files_of_their_declared_size() {
+        let temp = tempfile::tempdir().unwrap();
+        let (manifest, _) = packed(temp.path(), b"hello");
+        let part_path = temp.path().join(&manifest.parts[0].part_id);
+        PartStore::open(temp.path(), &manifest).unwrap();
+
+        let original = fs::read(&part_path).unwrap();
+        let mut grown = original.clone();
+        grown.push(0);
+        fs::write(&part_path, &grown).unwrap();
+        assert_eq!(
+            PartStore::open(temp.path(), &manifest).err().unwrap().code,
+            "snapshot_part_corrupt"
+        );
+
+        fs::remove_file(&part_path).unwrap();
+        assert_eq!(
+            PartStore::open(temp.path(), &manifest).err().unwrap().code,
+            "snapshot_part_missing"
+        );
+
+        // A symlink to a byte-identical part is still refused.
+        let real = temp.path().join("elsewhere");
+        fs::write(&real, &original).unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&real, &part_path).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&real, &part_path).is_ok();
+        if linked {
+            assert_eq!(
+                PartStore::open(temp.path(), &manifest).err().unwrap().code,
+                "snapshot_part_corrupt"
+            );
+        }
     }
 }

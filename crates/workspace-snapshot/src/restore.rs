@@ -272,7 +272,7 @@ pub fn restore_workspace_snapshot(
     }
     let mut seen_targets = HashSet::new();
     for plan in &plans {
-        if !seen_targets.insert(plan.target.clone()) {
+        if !seen_targets.insert(target_key(&plan.target)) {
             return Err(VibexError::validation(
                 "port_target_conflict",
                 "two workspace roots would be restored to the same path",
@@ -334,14 +334,16 @@ pub fn restore_workspace_snapshot(
             fs::create_dir_all(target_parent)
                 .map_err(|error| io_error("port_target_unwritable", target_parent, &error))?;
         }
-        rollback.paths.push(plan.target.clone());
+        // `git worktree add` refuses an existing directory, even an empty one,
+        // so it gets a missing target; an overlay gets a freshly created one.
+        claim_target(
+            &plan.target,
+            git_mode != SnapshotGitMode::All,
+            &mut rollback,
+        )?;
         if git_mode == SnapshotGitMode::All {
-            // `git worktree add` refuses an existing directory, even an empty one.
-            remove_empty_target(&plan.target)?;
             context.restore_worktree(plan.root, &primary_target, &plan.target)?;
         } else {
-            fs::create_dir_all(&plan.target)
-                .map_err(|error| io_error("port_target_unwritable", &plan.target, &error))?;
             context.apply_root(plan.root, &plan.target)?;
         }
     }
@@ -392,6 +394,44 @@ fn remove_empty_target(target: &Path) -> VibexResult<()> {
         .with_diagnostic("path", target.display().to_string())),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(io_error("port_target_unwritable", target, &error)),
+    }
+}
+
+/// Takes ownership of a validated missing-or-empty restore target: removes
+/// the empty directory, recreates it exclusively when `create` is set, and
+/// only then registers it for rollback. A target that changed since the
+/// pre-check fails the restore without ever being deleted by the rollback.
+fn claim_target(target: &Path, create: bool, rollback: &mut Rollback) -> VibexResult<()> {
+    remove_empty_target(target)?;
+    if create {
+        fs::create_dir(target).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                VibexError::validation(
+                    "port_target_conflict",
+                    "restore target appeared while restoring",
+                )
+                .with_diagnostic("path", target.display().to_string())
+            } else {
+                io_error("port_target_unwritable", target, &error)
+            }
+        })?;
+    }
+    rollback.paths.push(target.to_path_buf());
+    Ok(())
+}
+
+/// Key under which two restore targets name the same directory. The default
+/// filesystems of macOS and Windows are case-insensitive (and APFS/HFS+ are
+/// normalisation-insensitive), so there components are NFC-normalised and
+/// lowercased; elsewhere the path is compared as is.
+fn target_key(target: &Path) -> PathBuf {
+    if cfg!(any(windows, target_os = "macos")) {
+        target
+            .components()
+            .map(|component| nfc_normalize(&component.as_os_str().to_string_lossy()).to_lowercase())
+            .collect()
+    } else {
+        target.to_path_buf()
     }
 }
 
@@ -626,8 +666,9 @@ impl RestoreContext<'_> {
             match fs::symlink_metadata(&path) {
                 Ok(metadata) if metadata.is_dir() => {}
                 Ok(_) => {
-                    fs::remove_file(&path)
-                        .map_err(|error| io_error(RESTORE_ERROR, &path, &error))?;
+                    // Not a directory, so this removes exactly one entry, but
+                    // also a Windows directory symlink or a read-only file.
+                    remove_tree(&path).map_err(|error| io_error(RESTORE_ERROR, &path, &error))?;
                     // A tracked directory may have become a file (`dir/a` ->
                     // `dir`); drop the directories the deletions emptied.
                     prune_empty_parents(dir, &path);
@@ -871,5 +912,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rollback_never_deletes_a_target_that_changed_after_the_pre_check() {
+        let temp = tempfile::tempdir().unwrap();
+        for create in [true, false] {
+            // The target became non-empty, or a file, after validation.
+            let non_empty = temp.path().join(format!("non-empty-{create}"));
+            fs::create_dir(&non_empty).unwrap();
+            fs::write(non_empty.join("keep.txt"), b"user data").unwrap();
+            let file = temp.path().join(format!("file-{create}"));
+            fs::write(&file, b"user file").unwrap();
+            for target in [&non_empty, &file] {
+                let mut rollback = Rollback {
+                    paths: Vec::new(),
+                    armed: true,
+                };
+                assert!(claim_target(target, create, &mut rollback).is_err());
+                assert!(rollback.paths.is_empty(), "{target:?}");
+                drop(rollback);
+                assert!(target.exists(), "{target:?}");
+            }
+            assert_eq!(fs::read(non_empty.join("keep.txt")).unwrap(), b"user data");
+
+            // A missing or empty target is claimed and rolled back.
+            let empty = temp.path().join(format!("empty-{create}"));
+            fs::create_dir(&empty).unwrap();
+            for target in [&empty, &temp.path().join(format!("missing-{create}"))] {
+                let mut rollback = Rollback {
+                    paths: Vec::new(),
+                    armed: true,
+                };
+                claim_target(target, create, &mut rollback).unwrap();
+                assert_eq!(rollback.paths, vec![target.clone()]);
+                assert_eq!(target.is_dir(), create, "{target:?}");
+                fs::create_dir_all(target).unwrap();
+                drop(rollback);
+                assert!(!target.exists(), "{target:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn target_keys_fold_case_on_case_insensitive_platforms() {
+        let upper = target_key(Path::new("/restore/App-WT"));
+        let lower = target_key(Path::new("/restore/app-wt/"));
+        assert_eq!(upper == lower, cfg!(any(windows, target_os = "macos")));
+        assert_eq!(
+            target_key(Path::new("/restore/a")),
+            target_key(Path::new("/restore/a/"))
+        );
+        assert_ne!(
+            target_key(Path::new("/restore/a")),
+            target_key(Path::new("/restore/b"))
+        );
     }
 }
