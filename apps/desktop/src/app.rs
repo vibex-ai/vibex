@@ -753,6 +753,13 @@ struct ForkSessionNotification;
 
 struct AdHocSplitPaneLimitNotification;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarPaneDropOutcome {
+    Applied,
+    PaneLimitReached,
+    Ignored,
+}
+
 /// Why an Alt-click left the reader on a split that is already full.
 fn ad_hoc_split_pane_limit_notice() -> String {
     let limit = vibex_desktop_model::SESSION_GROUP_PANE_LIMIT;
@@ -35487,17 +35494,32 @@ impl VibexWorkbench {
     fn sidebar_organization_drop_position(
         &self,
         target: &SidebarOrganizationItem,
+        cx: &App,
     ) -> Option<SidebarOrganizationDropPosition> {
-        self.sidebar_organization_drop_target
-            .as_ref()
+        cx.has_active_drag()
+            .then_some(self.sidebar_organization_drop_target.as_ref())
+            .flatten()
             .filter(|drop_target| &drop_target.target == target)
             .map(|drop_target| drop_target.position)
     }
 
-    fn sidebar_organization_root_drop_active(&self, scope: &SidebarOrganizationScope) -> bool {
-        self.sidebar_organization_root_drop_target
-            .as_ref()
-            .is_some_and(|(_, target_scope)| target_scope == scope)
+    fn sidebar_organization_root_drop_active(
+        &self,
+        scope: &SidebarOrganizationScope,
+        cx: &App,
+    ) -> bool {
+        cx.has_active_drag()
+            && self
+                .sidebar_organization_root_drop_target
+                .as_ref()
+                .is_some_and(|(_, target_scope)| target_scope == scope)
+    }
+
+    fn clear_sidebar_drag_targets(&mut self) -> bool {
+        self.sidebar_organization_drop_target.take().is_some()
+            | self.sidebar_organization_root_drop_target.take().is_some()
+            | self.sidebar_session_drop_target.take().is_some()
+            | self.sidebar_project_drop_target.take().is_some()
     }
 
     fn start_sidebar_workspace_drag(
@@ -66044,6 +66066,7 @@ impl VibexWorkbench {
                     self.has_clone_target_instances() && !session.is_terminal();
                 div()
                     .id("title-session-actions")
+                    .flex_none()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         Button::new("title-session-menu")
@@ -66082,6 +66105,45 @@ impl VibexWorkbench {
             .as_ref()
             .filter(|_| show_session_context)
             .map(|session| self.render_session_capability_pill(session, cx));
+        // The ad-hoc split's own controls ride beside the focused session's
+        // heading: merging returns the plain view, and closing drops the
+        // focused pane.
+        let title_ad_hoc_split_controls = ad_hoc_split_active.then(|| {
+            h_flex()
+                .id("title-ad-hoc-split-controls")
+                .debug_selector(|| "title-ad-hoc-split-controls".to_string())
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    Button::new("title-ad-hoc-split-merge")
+                        .xsmall()
+                        .ghost()
+                        .compact()
+                        .size(px(24.0))
+                        .px_0()
+                        .icon(sidebar_icon("icons/vibex/columns-2.svg"))
+                        .tooltip(strings.sidebar_group_merge_panes)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.merge_session_group_panes(&PaneHostKey::AdHoc, cx)
+                        })),
+                )
+                .child(
+                    Button::new("title-ad-hoc-split-close-pane")
+                        .xsmall()
+                        .ghost()
+                        .compact()
+                        .size(px(24.0))
+                        .px_0()
+                        .icon(Icon::new(IconName::Close).size(px(14.0)))
+                        .tooltip(locale::text("Close pane", "关闭面板", "關閉面板"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_focused_ad_hoc_pane(cx);
+                        })),
+                )
+                .into_any_element()
+        });
         let sidebar_selected = if self.last_visibility.sidebar_docked {
             self.ui_state.workbench.sidebar_visible
         } else {
@@ -66502,115 +66564,146 @@ impl VibexWorkbench {
                             // An ad-hoc split has no name of its own, so the
                             // band keeps naming the session whose pane holds
                             // the keyboard; only a group replaces the heading.
+                            // `title-bar-main` is a `v_flex`, so the heading
+                            // and the ad-hoc split's controls must share one
+                            // horizontal row to stay on a single line.
                             .when(
                                 show_session_context && active_session_group.is_none(),
                                 |this| {
                                     let rename_session_id = active_session_id.clone();
                                     this.child(
                                         h_flex()
-                                            .id("title-session-heading")
-                                            .w_auto()
-                                            .max_w(px(TITLE_BAR_SESSION_TITLE_MAX_WIDTH
-                                                + TITLE_BAR_SESSION_HEADING_EXTRA_WIDTH))
-                                            .flex_none()
+                                            .id("title-session-row")
+                                            .min_w_0()
                                             .items_center()
-                                            .gap(px(1.0))
-                                            .when(!title_session_renaming, |this| {
-                                                this.child(
-                                                    div()
-                                                        .id("title-session-title")
-                                                        .debug_selector(|| {
-                                                            "title-session-title".to_string()
-                                                        })
-                                                        .min_w_0()
-                                                        .max_w(px(TITLE_BAR_SESSION_TITLE_MAX_WIDTH))
-                                                        .truncate()
-                                                        .text_sm()
-                                                        .font_medium()
-                                                        .when(rename_session_id.is_some(), |this| {
-                                                            this.cursor_pointer()
-                                                                .on_mouse_down(
-                                                                    MouseButton::Left,
-                                                                    |_, _, cx| {
-                                                                        cx.stop_propagation()
-                                                                    },
-                                                                )
-                                                                .on_click(cx.listener(
-                                                                    move |this,
-                                                                          event: &ClickEvent,
-                                                                          window,
-                                                                          cx| {
-                                                                        if event.click_count() >= 2
-                                                                            && let Some(session_id) =
-                                                                                rename_session_id
-                                                                                    .clone()
-                                                                        {
-                                                                            cx.stop_propagation();
-                                                                            this.begin_title_session_rename(
-                                                                                session_id,
-                                                                                window,
-                                                                                cx,
-                                                                            );
-                                                                        }
-                                                                    },
-                                                                ))
-                                                        })
-                                                        .child(session_title),
-                                                )
-                                            })
-                                            .when(title_session_renaming, |this| {
-                                                this.child(
-                                                    h_flex()
-                                                        .id("title-session-rename")
-                                                        .debug_selector(|| {
-                                                            "title-session-rename".to_string()
-                                                        })
-                                                        .items_center()
-                                                        .gap_1()
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            |_, _, cx| cx.stop_propagation(),
-                                                        )
-                                                        .on_key_down(cx.listener(
-                                                            Self::on_sidebar_rename_key_down,
-                                                        ))
-                                                        .child(
-                                                            Input::new(&self.sidebar_rename_input)
-                                                                .small()
-                                                                .h(px(24.0))
-                                                                .w(px(
+                                            .gap_2()
+                                            .child(
+                                                h_flex()
+                                                    .id("title-session-heading")
+                                                    .debug_selector(|| {
+                                                        "title-session-heading".to_string()
+                                                    })
+                                                    .w_auto()
+                                                    .min_w_0()
+                                                    .max_w(px(TITLE_BAR_SESSION_TITLE_MAX_WIDTH
+                                                        + TITLE_BAR_SESSION_HEADING_EXTRA_WIDTH))
+                                                    .items_center()
+                                                    .gap(px(1.0))
+                                                    .when(!title_session_renaming, |this| {
+                                                        this.child(
+                                                            div()
+                                                                .id("title-session-title")
+                                                                .debug_selector(|| {
+                                                                    "title-session-title"
+                                                                        .to_string()
+                                                                })
+                                                                .min_w_0()
+                                                                .max_w(px(
                                                                     TITLE_BAR_SESSION_TITLE_MAX_WIDTH,
                                                                 ))
-                                                                .min_w(px(160.0))
-                                                                .disabled(
-                                                                    self.agent_action_pending,
+                                                                .truncate()
+                                                                .text_sm()
+                                                                .font_medium()
+                                                                .when(
+                                                                    rename_session_id.is_some(),
+                                                                    |this| {
+                                                                        this.cursor_pointer()
+                                                                            .on_mouse_down(
+                                                                                MouseButton::Left,
+                                                                                |_, _, cx| {
+                                                                                    cx.stop_propagation()
+                                                                                },
+                                                                            )
+                                                                            .on_click(cx.listener(
+                                                                                move |this,
+                                                                                      event: &ClickEvent,
+                                                                                      window,
+                                                                                      cx| {
+                                                                                    if event.click_count()
+                                                                                        >= 2
+                                                                                        && let Some(
+                                                                                            session_id,
+                                                                                        ) =
+                                                                                            rename_session_id
+                                                                                                .clone()
+                                                                                    {
+                                                                                        cx.stop_propagation();
+                                                                                        this.begin_title_session_rename(
+                                                                                            session_id,
+                                                                                            window,
+                                                                                            cx,
+                                                                                        );
+                                                                                    }
+                                                                                },
+                                                                            ))
+                                                                    },
+                                                                )
+                                                                .child(session_title),
+                                                        )
+                                                    })
+                                                    .when(title_session_renaming, |this| {
+                                                        this.child(
+                                                            h_flex()
+                                                                .id("title-session-rename")
+                                                                .debug_selector(|| {
+                                                                    "title-session-rename"
+                                                                        .to_string()
+                                                                })
+                                                                .items_center()
+                                                                .gap_1()
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    |_, _, cx| cx.stop_propagation(),
+                                                                )
+                                                                .on_key_down(cx.listener(
+                                                                    Self::on_sidebar_rename_key_down,
+                                                                ))
+                                                                .child(
+                                                                    Input::new(
+                                                                        &self.sidebar_rename_input,
+                                                                    )
+                                                                    .small()
+                                                                    .h(px(24.0))
+                                                                    .w(px(
+                                                                        TITLE_BAR_SESSION_TITLE_MAX_WIDTH,
+                                                                    ))
+                                                                    .min_w(px(160.0))
+                                                                    .disabled(
+                                                                        self.agent_action_pending,
+                                                                    ),
+                                                                )
+                                                                .when_some(
+                                                                    title_session_rename_error,
+                                                                    |this, error| {
+                                                                        this.child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .text_color(
+                                                                                    cx.theme()
+                                                                                        .danger,
+                                                                                )
+                                                                                .child(
+                                                                                    locale::localize_error_message(
+                                                                                        &error,
+                                                                                    ),
+                                                                                ),
+                                                                        )
+                                                                    },
                                                                 ),
                                                         )
-                                                        .when_some(
-                                                            title_session_rename_error,
-                                                            |this, error| {
-                                                                this.child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .text_color(
-                                                                            cx.theme().danger,
-                                                                        )
-                                                                        .child(
-                                                                            locale::localize_error_message(
-                                                                                &error,
-                                                                            ),
-                                                                        ),
-                                                                )
-                                                            },
-                                                        ),
-                                                )
-                                            })
-                                            .when_some(title_session_capabilities, |this, pill| {
-                                                this.child(pill)
-                                            })
-                                            .when_some(title_session_menu, |this, menu| {
-                                                this.child(menu)
-                                            }),
+                                                    })
+                                                    .when_some(
+                                                        title_session_capabilities,
+                                                        |this, pill| this.child(pill),
+                                                    )
+                                                    .when_some(title_session_menu, |this, menu| {
+                                                        this.child(menu)
+                                                    }),
+                                            )
+                                            .when_some(
+                                                title_ad_hoc_split_controls,
+                                                |this, controls| this.child(controls),
+                                            ),
                                     )
                                 },
                             )
@@ -66644,63 +66737,32 @@ impl VibexWorkbench {
                                         )
                                         .children(self.render_session_group_team_status(&group, cx))
                                         .child(
-                                            Button::new("title-session-group-merge")
-                                                .xsmall()
-                                                .ghost()
-                                                .compact()
-                                                .size(px(24.0))
-                                                .px_0()
-                                                .icon(sidebar_icon("icons/vibex/columns-2.svg"))
-                                                .tooltip(strings.sidebar_group_merge_panes)
-                                                .disabled(!can_merge)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.merge_session_group_panes(&merge_host, cx)
-                                                })),
-                                        ),
-                                )
-                            })
-                            // The ad-hoc split's own controls ride beside the
-                            // focused session's heading: merging returns the
-                            // plain view, and closing drops the focused pane.
-                            .when(ad_hoc_split_active, |this| {
-                                this.child(
-                                    h_flex()
-                                        .id("title-ad-hoc-split-controls")
-                                        .flex_none()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            Button::new("title-ad-hoc-split-merge")
-                                                .xsmall()
-                                                .ghost()
-                                                .compact()
-                                                .size(px(24.0))
-                                                .px_0()
-                                                .icon(sidebar_icon("icons/vibex/columns-2.svg"))
-                                                .tooltip(strings.sidebar_group_merge_panes)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.merge_session_group_panes(
-                                                        &PaneHostKey::AdHoc,
-                                                        cx,
-                                                    )
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("title-ad-hoc-split-close-pane")
-                                                .xsmall()
-                                                .ghost()
-                                                .compact()
-                                                .size(px(24.0))
-                                                .px_0()
-                                                .icon(Icon::new(IconName::Close).size(px(14.0)))
-                                                .tooltip(locale::text(
-                                                    "Close pane",
-                                                    "关闭面板",
-                                                    "關閉面板",
-                                                ))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.close_focused_ad_hoc_pane(cx);
-                                                })),
+                                            div()
+                                                .flex_none()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .child(
+                                                    Button::new("title-session-group-merge")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .compact()
+                                                        .size(px(24.0))
+                                                        .px_0()
+                                                        .icon(sidebar_icon(
+                                                            "icons/vibex/columns-2.svg",
+                                                        ))
+                                                        .tooltip(strings.sidebar_group_merge_panes)
+                                                        .disabled(!can_merge)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.merge_session_group_panes(
+                                                                    &merge_host,
+                                                                    cx,
+                                                                )
+                                                            },
+                                                        )),
+                                                ),
                                         ),
                                 )
                             }),
@@ -67277,7 +67339,7 @@ impl VibexWorkbench {
             strings.sidebar_collapse_all
         };
         let root_drop_active =
-            self.sidebar_organization_root_drop_active(&SidebarOrganizationScope::Root);
+            self.sidebar_organization_root_drop_active(&SidebarOrganizationScope::Root, cx);
         // Only a live drag may light the sidebar up: the flag outlives a drag
         // that ended somewhere the sidebar never heard about.
         let session_group_tab_removal_active =
@@ -69066,10 +69128,16 @@ impl VibexWorkbench {
     /// This mirrors what `open_session_in_ad_hoc_split` refuses for a split
     /// region, so a disabled menu item and a refused gesture never disagree.
     fn open_in_split_availability(&self, session_id: &str) -> OpenInSplitAvailability {
+        if self.new_session_open {
+            return OpenInSplitAvailability::NothingToSplitBeside;
+        }
         let Some(selected) = self.selected_session_id.as_ref() else {
             return OpenInSplitAvailability::NothingToSplitBeside;
         };
-        if selected.as_str() == session_id || !self.session_can_join_ad_hoc_split(session_id) {
+        if selected.as_str() == session_id
+            || !self.session_can_join_ad_hoc_split(selected.as_str())
+            || !self.session_can_join_ad_hoc_split(session_id)
+        {
             return OpenInSplitAvailability::NothingToSplitBeside;
         }
         // A fresh split starts from one pane; only a split already in front
@@ -69104,10 +69172,16 @@ impl VibexWorkbench {
         region: SessionGroupPaneDropRegion,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.new_session_open {
+            return false;
+        }
         let Some(selected) = self.selected_session_id.clone() else {
             return false;
         };
-        if selected.as_str() == session_id || !self.session_can_join_ad_hoc_split(session_id) {
+        if selected.as_str() == session_id
+            || !self.session_can_join_ad_hoc_split(selected.as_str())
+            || !self.session_can_join_ad_hoc_split(session_id)
+        {
             return false;
         }
         let Ok(opened_id) = VibexSessionId::parse(session_id) else {
@@ -69209,7 +69283,11 @@ impl VibexWorkbench {
             cx.notify();
             return true;
         }
-        let pane_id = layout.focused_pane_id.clone();
+        let pane_id = self
+            .selected_session_id
+            .as_ref()
+            .and_then(|selected| layout.tree.pane_containing_session(selected.as_str()))
+            .unwrap_or_else(|| layout.focused_pane_id.clone());
         let Some(removed) = layout.close_pane(&pane_id) else {
             return false;
         };
@@ -69239,10 +69317,11 @@ impl VibexWorkbench {
         if !removed {
             return;
         }
-        let next_session = self
-            .ad_hoc_pane_layout
-            .as_ref()
-            .and_then(PaneLayout::focused_session_id);
+        let next_session = self.ad_hoc_pane_layout.as_ref().and_then(|layout| {
+            layout
+                .focused_session_id()
+                .or_else(|| layout.painted_session_ids().into_iter().next())
+        });
         self.commit_pane_layout_change(&PaneHostKey::AdHoc);
         self.release_group_session_views(&[session_id.to_string()]);
         if self
@@ -69552,9 +69631,11 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.pane_layout(host).is_none() {
+        let Some(layout) = self.pane_layout(host) else {
             return Empty.into_any_element();
-        }
+        };
+        let at_pane_limit =
+            layout.tree.pane_count() >= vibex_desktop_model::SESSION_GROUP_PANE_LIMIT;
         // The focused pane is the one whose *active* session the sidebar
         // selected. Deriving it from the pane's whole tab list would light up a
         // pane whose visible conversation is a different tab.
@@ -69874,7 +69955,14 @@ impl VibexWorkbench {
                             let menu_pane_id = pane_id.clone();
                             let menu_session_id = session_id.clone();
                             move |menu, _window, cx| {
-                                let _ = cx;
+                                let at_pane_limit = menu_entity
+                                    .read_with(cx, |this, _| {
+                                        this.pane_layout(&menu_host).is_some_and(|layout| {
+                                            layout.tree.pane_count()
+                                                >= vibex_desktop_model::SESSION_GROUP_PANE_LIMIT
+                                        })
+                                    })
+                                    .unwrap_or(false);
                                 let split_entity = menu_entity.clone();
                                 let split_host = menu_host.clone();
                                 let split_pane_id = menu_pane_id.clone();
@@ -69907,7 +69995,7 @@ impl VibexWorkbench {
                                         "向右分割",
                                     ))
                                     .icon(sidebar_icon("icons/vibex/chevrons-right.svg"))
-                                    .disabled(false)
+                                    .disabled(at_pane_limit)
                                     .on_click(
                                         move |_, _, cx| {
                                             let _ = split_entity.update(cx, |this, cx| {
@@ -69929,7 +70017,7 @@ impl VibexWorkbench {
                                         "向下分割",
                                     ))
                                     .icon(sidebar_icon("icons/vibex/chevrons-down-up.svg"))
-                                    .disabled(false)
+                                    .disabled(at_pane_limit)
                                     .on_click(
                                         move |_, _, cx| {
                                             let _ = down_entity.update(cx, |this, cx| {
@@ -70102,20 +70190,32 @@ impl VibexWorkbench {
             .on_drop(cx.listener({
                 let host = host.clone();
                 let pane_id = pane_id.clone();
-                move |this, drag: &SidebarSessionDrag, _, cx| {
+                move |this, drag: &SidebarSessionDrag, window, cx| {
                     let target = this.session_group_pane_drop_target.take();
                     let region = target
                         .filter(|target| target.pane_id == pane_id)
                         .map(|target| target.region)
                         .unwrap_or(SessionGroupPaneDropRegion::TabGroup);
-                    this.drop_sidebar_session_on_group_pane(
+                    if this.drop_sidebar_session_on_group_pane(
                         &host,
                         &pane_id,
                         drag.session_id.as_str(),
                         &drag.session_ids,
                         region,
                         cx,
-                    );
+                    ) == SidebarPaneDropOutcome::PaneLimitReached
+                    {
+                        hint_layer::push_if_mounted(
+                            window,
+                            hint_notification(
+                                NotificationType::Info,
+                                ad_hoc_split_pane_limit_notice(),
+                            )
+                            .id::<AdHocSplitPaneLimitNotification>()
+                            .autohide(true),
+                            cx,
+                        );
+                    }
                     cx.stop_propagation();
                 }
             }))
@@ -70131,8 +70231,14 @@ impl VibexWorkbench {
             }))
             .child(tab_strip)
             .child(content);
+        let suppress_split_overlay = at_pane_limit
+            && matches!(
+                drop_region,
+                Some(SessionGroupPaneDropRegion::Right | SessionGroupPaneDropRegion::Bottom)
+            );
         if let Some(region) = drop_region
             && region != SessionGroupPaneDropRegion::TabGroup
+            && !suppress_split_overlay
         {
             pane_element = pane_element.child(session_group_drop_overlay(region, cx));
         }
@@ -70460,11 +70566,16 @@ impl VibexWorkbench {
     /// and its load bookkeeping is cleared so rejoining can fetch again.
     fn release_group_session_views(&mut self, session_ids: &[String]) {
         let grouped = self.ui_state.sidebar.organization.grouped_session_ids();
+        let ad_hoc: BTreeSet<String> = self
+            .ad_hoc_pane_layout
+            .as_ref()
+            .map(|layout| layout.tree.ordered_session_ids().into_iter().collect())
+            .unwrap_or_default();
         for session_id in session_ids {
-            self.session_group_view_loads.remove(session_id);
-            if grouped.contains(session_id) {
+            if grouped.contains(session_id) || ad_hoc.contains(session_id) {
                 continue;
             }
+            self.session_group_view_loads.remove(session_id);
             if self.view_session_id.as_ref().map(VibexSessionId::as_str)
                 == Some(session_id.as_str())
             {
@@ -70537,7 +70648,9 @@ impl VibexWorkbench {
         if layout.maximized_pane_id.is_some() {
             layout.maximized_pane_id = Some(pane_id);
         }
-        self.queue_ui_state();
+        if host != PaneHostKey::AdHoc {
+            self.queue_ui_state();
+        }
     }
 
     /// Asks the pane that just took the keyboard to hand it to its content.
@@ -70570,7 +70683,7 @@ impl VibexWorkbench {
         let changed = self
             .pane_layout_mut(host)
             .is_some_and(|layout| layout.focus_pane(pane_id));
-        if changed {
+        if changed && *host != PaneHostKey::AdHoc {
             self.queue_ui_state();
         }
         if changed && let Some(session_id) = active.as_deref() {
@@ -70606,7 +70719,7 @@ impl VibexWorkbench {
         let changed = self.pane_layout_mut(host).is_some_and(|layout| {
             layout.focus_pane(pane_id) | layout.tree.focus_session(pane_id, session_id)
         });
-        if changed {
+        if changed && *host != PaneHostKey::AdHoc {
             self.queue_ui_state();
         }
         if changed {
@@ -70637,13 +70750,21 @@ impl VibexWorkbench {
         after: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        let selected_session = self
+            .selected_session_id
+            .as_ref()
+            .map(|id| id.as_str().to_string());
         let changed = self.pane_layout_mut(host).is_some_and(|layout| {
-            layout.tree.move_session_to_pane(session_id, pane_id)
+            let moved = layout.tree.move_session_to_pane(session_id, pane_id)
                 | layout
                     .tree
                     .reorder_pane_session(pane_id, session_id, anchor_session_id, after)
-                | layout.tree.focus_session(pane_id, session_id)
-                | layout.focus_pane(pane_id)
+                | layout.tree.focus_session(pane_id, session_id);
+            let focus_target = selected_session
+                .as_deref()
+                .and_then(|selected| layout.tree.pane_containing_session(selected))
+                .unwrap_or_else(|| pane_id.to_string());
+            moved | layout.focus_pane(&focus_target)
         });
         self.session_group_tab_drop_target = None;
         self.session_group_pane_drop_target = None;
@@ -70706,11 +70827,12 @@ impl VibexWorkbench {
         {
             self.session_group_tab_drop_target = None;
         }
+        let cleared_sidebar = self.clear_sidebar_drag_targets();
         let next = SessionGroupPaneDropTarget {
             pane_id: pane_id.to_string(),
             region,
         };
-        if self.session_group_pane_drop_target.as_ref() != Some(&next) {
+        if self.session_group_pane_drop_target.as_ref() != Some(&next) || cleared_sidebar {
             self.session_group_pane_drop_target = Some(next);
             cx.notify();
         }
@@ -70727,13 +70849,14 @@ impl VibexWorkbench {
         dragged_session_ids: &[String],
         region: SessionGroupPaneDropRegion,
         cx: &mut Context<Self>,
-    ) {
+    ) -> SidebarPaneDropOutcome {
+        self.clear_sidebar_drag_targets();
+        self.sidebar_session_drag_state = None;
         // Joining is a group's gesture. An ad-hoc split has no membership: the
         // session is placed in the pane it was dropped on — and nothing else
         // about it changes, so sessions of any project can sit side by side.
         let Some(group_id) = host.group_id() else {
-            self.place_session_in_ad_hoc_pane(pane_id, session_id, region, cx);
-            return;
+            return self.place_session_in_ad_hoc_pane(pane_id, session_id, region, cx);
         };
         let already_member = self
             .ui_state
@@ -70752,7 +70875,7 @@ impl VibexWorkbench {
                 &joining,
                 &session_workspaces,
             ) {
-                return;
+                return SidebarPaneDropOutcome::Ignored;
             }
             self.ui_state
                 .sidebar
@@ -70761,6 +70884,7 @@ impl VibexWorkbench {
                 .remove(group_id);
         }
         self.drop_session_group_tab(host, pane_id, session_id, region, cx);
+        SidebarPaneDropOutcome::Applied
     }
 
     /// Places a session dropped from the sidebar in one pane of the ad-hoc
@@ -70775,11 +70899,26 @@ impl VibexWorkbench {
         session_id: &str,
         region: SessionGroupPaneDropRegion,
         cx: &mut Context<Self>,
-    ) {
+    ) -> SidebarPaneDropOutcome {
+        self.clear_sidebar_drag_targets();
+        self.sidebar_session_drag_state = None;
         if !self.session_can_join_ad_hoc_split(session_id) {
             self.session_group_pane_drop_target = None;
             cx.notify();
-            return;
+            return SidebarPaneDropOutcome::Ignored;
+        }
+        let is_split_region = matches!(
+            region,
+            SessionGroupPaneDropRegion::Right | SessionGroupPaneDropRegion::Bottom
+        );
+        if is_split_region
+            && self.ad_hoc_pane_layout.as_ref().is_some_and(|layout| {
+                layout.tree.pane_count() >= vibex_desktop_model::SESSION_GROUP_PANE_LIMIT
+            })
+        {
+            self.session_group_pane_drop_target = None;
+            cx.notify();
+            return SidebarPaneDropOutcome::PaneLimitReached;
         }
         let changed = self.ad_hoc_pane_layout.as_mut().is_some_and(|layout| {
             let direction = match region {
@@ -70812,8 +70951,12 @@ impl VibexWorkbench {
             {
                 self.select_session(session_id, cx);
             }
+            cx.notify();
+            SidebarPaneDropOutcome::Applied
+        } else {
+            cx.notify();
+            SidebarPaneDropOutcome::Ignored
         }
-        cx.notify();
     }
 
     /// Refuses a tab drag that a pane of `host` must not take, clearing the
@@ -70888,11 +71031,23 @@ impl VibexWorkbench {
         } else {
             vibex_desktop_model::SplitDirection::Vertical
         };
+        let selected_session = self
+            .selected_session_id
+            .as_ref()
+            .map(|id| id.as_str().to_string());
         let changed = match region {
             SessionGroupPaneDropRegion::TabGroup | SessionGroupPaneDropRegion::Content => {
                 self.pane_layout_mut(host).is_some_and(|layout| {
-                    layout.tree.move_session_to_pane(session_id, pane_id)
-                        | layout.tree.focus_session(pane_id, session_id)
+                    let moved = layout.tree.move_session_to_pane(session_id, pane_id)
+                        | layout.tree.focus_session(pane_id, session_id);
+                    if moved {
+                        let focus_target = selected_session
+                            .as_deref()
+                            .and_then(|selected| layout.tree.pane_containing_session(selected))
+                            .unwrap_or_else(|| pane_id.to_string());
+                        layout.focus_pane(&focus_target);
+                    }
+                    moved
                 })
             }
             SessionGroupPaneDropRegion::Right | SessionGroupPaneDropRegion::Bottom => {
@@ -70901,7 +71056,7 @@ impl VibexWorkbench {
                     // split. A pane whose only tab is the dragged one has
                     // nothing to leave behind, so the split opens an empty
                     // pane that the next drag fills.
-                    layout
+                    let target_pane = layout
                         .tree
                         .split_with_session(
                             pane_id,
@@ -70912,15 +71067,27 @@ impl VibexWorkbench {
                             SessionGroupSplitPosition::After,
                         )
                         .or_else(|| {
-                            layout.tree.split_open_pane(
-                                pane_id,
-                                direction,
-                                new_pane_id.clone(),
-                                new_split_id.clone(),
-                                SessionGroupSplitPosition::After,
-                            )
-                        })
-                        .is_some()
+                            layout
+                                .tree
+                                .split_open_pane(
+                                    pane_id,
+                                    direction,
+                                    new_pane_id.clone(),
+                                    new_split_id.clone(),
+                                    SessionGroupSplitPosition::After,
+                                )
+                                .map(|_| pane_id.to_string())
+                        });
+                    if let Some(target_pane) = target_pane {
+                        let focus_target = selected_session
+                            .as_deref()
+                            .and_then(|selected| layout.tree.pane_containing_session(selected))
+                            .unwrap_or(target_pane);
+                        layout.focus_pane(&focus_target);
+                        true
+                    } else {
+                        false
+                    }
                 })
             }
         };
@@ -70996,7 +71163,7 @@ impl VibexWorkbench {
         let hover_group: SharedString = format!("sidebar-group-{group_id}").into();
         let click_group_id = group_id.clone();
         let item = SidebarOrganizationItem::Group(group_id.clone());
-        let drop_position = self.sidebar_organization_drop_position(&item);
+        let drop_position = self.sidebar_organization_drop_position(&item, cx);
         let active_session_drag = self
             .sidebar_session_drag_state
             .as_ref()
@@ -71626,7 +71793,7 @@ impl VibexWorkbench {
         // folders instead share the session column.
         let root_level_folder = folder_scope == SidebarOrganizationScope::Root;
         let folder_item = SidebarOrganizationItem::Folder(folder_id.clone());
-        let drop_position = self.sidebar_organization_drop_position(&folder_item);
+        let drop_position = self.sidebar_organization_drop_position(&folder_item, cx);
         let active_folder_drag = self
             .sidebar_folder_drag_state
             .as_ref()
@@ -72445,9 +72612,10 @@ impl VibexWorkbench {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let organization_drop_position = self.sidebar_organization_drop_position(&project_item);
+        let organization_drop_position = self.sidebar_organization_drop_position(&project_item, cx);
         let project_scope_drop_active = self.sidebar_organization_root_drop_active(
             &SidebarOrganizationScope::Project(project_id_string.clone()),
+            cx,
         );
         let active_drop_after = organization_drop_position
             .and_then(|position| match position {
@@ -74274,7 +74442,7 @@ impl VibexWorkbench {
             .sidebar_session_drag_state
             .clone()
             .filter(|state| cx.has_active_drag() && state.project_id == project_scope_id);
-        let organization_drop_position = self.sidebar_organization_drop_position(&session_item);
+        let organization_drop_position = self.sidebar_organization_drop_position(&session_item, cx);
         let active_drop_after = organization_drop_position
             .and_then(|position| match position {
                 SidebarOrganizationDropPosition::Before => Some(false),
@@ -99055,7 +99223,8 @@ impl VibexWorkbench {
             pane_id: SINGLE_SESSION_DROP_PANE_ID.to_string(),
             region,
         });
-        if self.session_group_pane_drop_target != next {
+        let cleared_sidebar = region.is_some() && self.clear_sidebar_drag_targets();
+        if self.session_group_pane_drop_target != next || cleared_sidebar {
             self.session_group_pane_drop_target = next;
             cx.notify();
         }
@@ -99064,6 +99233,8 @@ impl VibexWorkbench {
     /// Lands a session dropped on the plain session view where the overlay
     /// said it would, opening the ad-hoc split around the selected session.
     fn drop_on_single_session_view(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        self.clear_sidebar_drag_targets();
+        self.sidebar_session_drag_state = None;
         let region = self
             .session_group_pane_drop_target
             .take()
