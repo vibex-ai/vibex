@@ -438,4 +438,74 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn helper_ai_copy_rows_cover_all_shipped_languages() {
+        let added_locales = [
+            Locale::Ja,
+            Locale::Ko,
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::PtBr,
+            Locale::Ru,
+        ];
+        let helper_ai_keys = [
+            "Helper AI",
+            "One model configuration shared by small built-in AI helpers.",
+            "Helper AI source",
+            "Where small built-in AI helpers send their one-shot requests: the Model Gateway or a saved Provider.",
+            "Test the Helper AI",
+            "Send a short test request with the current Helper AI settings.",
+            "Off",
+            "Model Gateway",
+            "Provider",
+            "Source",
+            "Where helper requests go. The Model Gateway applies your routes, limits and usage statistics, where helper calls appear as \"helper\"; a Provider is called directly.",
+            "Choose a model",
+            "Gateway model",
+            "A model one of your enabled route groups serves.",
+            "The Model Gateway is not running. Turn it on in the Config Center, or choose a Provider instead.",
+            "The Model Gateway serves no models yet. Create a route group in the Config Center first.",
+            "Choose a Provider",
+            "A saved Provider, called directly with its own Key.",
+            "Model",
+            "One of the Provider's enabled models.",
+            "The Provider chosen for the Helper AI was deleted or disabled. Choose a Provider again, or enable it in the Config Center.",
+            "No Provider is configured yet. Add one in the Config Center first.",
+            "Run options",
+            "Temperature",
+            "Lower is steadier; higher is more varied.",
+            "Max output tokens",
+            "The longest reply a helper may ask for.",
+            "Timeout",
+            "How long one helper request may take before it is abandoned.",
+            "Shorter timeout",
+            "Longer timeout",
+            "Include project context",
+            "Let helpers that support it also send the project's CLAUDE.md and AGENTS.md.",
+            "Check",
+            "Test",
+            "Sends \"Reply with OK\" with the settings above.",
+            "Connected:",
+            "Privacy: drafts are sent to the selected provider. Helper requests carry only the text a helper works on, and nothing is sent while the source is Off.",
+            "Choose a source and a model first.",
+            "The runtime has no active backend.",
+        ];
+
+        for key in helper_ai_keys {
+            let row = crate::locale_copy::row_for(key)
+                .unwrap_or_else(|| panic!("missing locale_copy row for Helper AI key {key:?}"));
+            for locale in added_locales {
+                let translated = row.get(locale);
+                assert!(
+                    !translated.trim().is_empty(),
+                    "{key:?} must not be empty for {locale:?}"
+                );
+                if !(key == "Source" && locale == Locale::Fr) {
+                    assert_ne!(translated, key, "{key:?} must be translated for {locale:?}");
+                }
+            }
+        }
+    }
 }

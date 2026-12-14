@@ -15,7 +15,7 @@ prompt rephraser and commit-message generation build on it).
 | Wire contracts (`HelperTarget`, `HelperCompletionRequest`, `HelperCompletion`, `helper_*` codes) | `crates/core/src/helper_ai.rs` |
 | The one-shot client (`helper_ai::complete`) | `crates/desktop-runtime/src/helper_ai.rs` |
 | The backend entry point (`ManagementBackend::helper_complete`) | `crates/vibex-backend` (native implementation only) |
-| Settings → Utility / Helper AI page and its Test button | `apps/desktop/src/app.rs` (`render_helper_ai_page`) |
+| Settings → Helper AI page and its Test button | `apps/desktop/src/app.rs` (`render_helper_ai_page`) |
 
 A client never builds an upstream request itself. It sends a
 `HelperCompletionRequest` through the backend and renders the answer or the

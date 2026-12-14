@@ -110350,11 +110350,7 @@ fn settings_section_label(section: SettingsSection) -> &'static str {
         SettingsSection::Channels => locale::text("IM channels", "IM 频道", "IM 頻道"),
         SettingsSection::Session => locale::text("Session", "会话", "會話"),
         SettingsSection::Archived => locale::text("Archived sessions", "已归档会话", "已封存會話"),
-        SettingsSection::HelperAi => locale::text(
-            "Utility / Helper AI",
-            "实用工具 / 辅助 AI",
-            "實用工具 / 輔助 AI",
-        ),
+        SettingsSection::HelperAi => locale::text("Helper AI", "辅助 AI", "輔助 AI"),
         SettingsSection::Terminal => locale::text("Terminal", "终端", "終端機"),
         SettingsSection::Browser => locale::text("Browser", "浏览器", "瀏覽器"),
         SettingsSection::Computer => locale::text("Computer use", "电脑操作", "電腦操作"),
@@ -125811,11 +125807,7 @@ impl FoundationSettings {
         ));
 
         settings_page(
-            locale::text(
-                "Utility / Helper AI",
-                "实用工具 / 辅助 AI",
-                "實用工具 / 輔助 AI",
-            ),
+            locale::text("Helper AI", "辅助 AI", "輔助 AI"),
             locale::text(
                 "One model configuration shared by small built-in AI helpers.",
                 "内置小型 AI 辅助功能共用的模型配置。",
@@ -159281,11 +159273,7 @@ mod tests {
         assert!(page.matches("locale::text(").count() >= 20);
         assert_eq!(
             settings_section_label(SettingsSection::HelperAi),
-            locale::text(
-                "Utility / Helper AI",
-                "实用工具 / 辅助 AI",
-                "實用工具 / 輔助 AI"
-            )
+            locale::text("Helper AI", "辅助 AI", "輔助 AI")
         );
 
         let navigation = source
