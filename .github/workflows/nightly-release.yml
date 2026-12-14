@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: "Publish even when main has no new commits since the last Nightly"
+        description: "Publish even when main has no new commits or today's Nightly was already published"
         required: false
         default: false
         type: boolean

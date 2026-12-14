@@ -589,12 +589,15 @@ writes an automatic SQLite backup snapshot under
    Android builds require the official release keystore so they upgrade Stable
    installs in place.
 
-Each Nightly release body carries `<!-- vibex-source-sha: <sha> -->`; scheduled
+Each Nightly release body carries `<!-- vibex-source-sha: <sha> -->`; non-forced
 runs skip automatically when `main` has no new green commit since the previous
-Nightly, and `scripts/prune-nightly-releases.mjs` prunes releases older than 30
-days while retaining at least the 10 newest builds. External Nightly surfaces
-(`vibex-nightly-bin` on AUR, `github:vibex-ai/vibex-nightly` Nix flake, and
-`ghcr.io/vibex-ai/vibex-{server,relay}:nightly`) run with
+Nightly or when a Nightly release has already been published for the current
+`Asia/Shanghai` calendar day (so an external cron hitting `workflow_dispatch`
+at `03:05` CST and GitHub's native `schedule` fallback will never double-publish
+on the same day). `scripts/prune-nightly-releases.mjs` prunes releases older
+than 30 days while retaining at least the 10 newest builds. External Nightly
+surfaces (`vibex-nightly-bin` on AUR, `github:vibex-ai/vibex-nightly` Nix
+flake, and `ghcr.io/vibex-ai/vibex-{server,relay}:nightly`) run with
 `continue-on-error: true` so a downstream outage never blocks the Nightly
 release.
 

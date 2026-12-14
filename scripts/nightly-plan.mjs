@@ -81,10 +81,25 @@ export function nextNightlySequence(existingTags, nextBase) {
   return next;
 }
 
+export function findNightlyTagForDate(tags, dateStamp) {
+  if (!/^\d{8}$/u.test(dateStamp)) return "";
+  const pattern = new RegExp(
+    `^v\\d+\\.\\d+\\.\\d+-nightly\\.[1-9]\\d?\\.${escapeRegExp(dateStamp)}$`,
+    "u"
+  );
+  for (const tag of tags) {
+    if (typeof tag !== "string") continue;
+    const trimmed = tag.trim();
+    if (pattern.test(trimmed)) return trimmed;
+  }
+  return "";
+}
+
 export function computeNightlyPlan({
   baseVersion,
   dateStamp,
   existingTags = [],
+  publishedTags = existingTags,
   targetSha,
   previousSha = "",
   comparisonStatus = "",
@@ -126,6 +141,21 @@ export function computeNightlyPlan({
     return {
       shouldRelease: false,
       reason: `target commit (${normalizedTarget.slice(0, 12)}) is behind last nightly release (${normalizedPrevious.slice(0, 12)})`,
+      version,
+      tag,
+      commitSha: normalizedTarget,
+      previousSha: normalizedPrevious,
+      baseVersion,
+      nextBase,
+      sequence
+    };
+  }
+
+  const sameDayTag = findNightlyTagForDate(publishedTags, dateStamp);
+  if (!force && sameDayTag) {
+    return {
+      shouldRelease: false,
+      reason: `nightly release already published for ${dateStamp} (${sameDayTag})`,
       version,
       tag,
       commitSha: normalizedTarget,
@@ -272,27 +302,44 @@ async function resolveCommitComparison({ sourceRepo, previousSha, targetSha, tok
   return typeof comparison?.status === "string" ? comparison.status.toLowerCase() : "";
 }
 
-async function resolvePreviousNightlySha({ nightlyRepo, token }) {
+async function resolveRecentNightlyState({ nightlyRepo, token }) {
   const latest = await githubJson(`/repos/${nightlyRepo}/releases/latest`, {
     token,
     allowNotFound: true
   });
-  if (latest?.body) {
-    const sha = extractSourceSha(latest.body);
-    if (sha) return sha;
+  const publishedTags = new Set();
+  let previousSha = "";
+
+  if (latest && !latest.draft) {
+    if (typeof latest.tag_name === "string" && latest.tag_name.trim()) {
+      publishedTags.add(latest.tag_name.trim());
+    }
+    if (latest.body) {
+      previousSha = extractSourceSha(latest.body);
+    }
   }
-  const releases = await githubJson(`/repos/${nightlyRepo}/releases?per_page=10`, {
+
+  const releases = await githubJson(`/repos/${nightlyRepo}/releases?per_page=20`, {
     token,
     allowNotFound: true
   });
   if (Array.isArray(releases)) {
     for (const release of releases) {
       if (release.draft) continue;
-      const sha = extractSourceSha(release.body);
-      if (sha) return sha;
+      if (typeof release.tag_name === "string" && release.tag_name.trim()) {
+        publishedTags.add(release.tag_name.trim());
+      }
+      if (!previousSha && release.body) {
+        const sha = extractSourceSha(release.body);
+        if (sha) previousSha = sha;
+      }
     }
   }
-  return "";
+
+  return {
+    previousSha,
+    publishedTags: [...publishedTags]
+  };
 }
 
 async function fetchNightlyTags({ nightlyRepo, token }) {
@@ -382,6 +429,17 @@ function runSelfTest() {
 
   const ahead = computeNightlyPlan({
     baseVersion: "0.1.14",
+    dateStamp: "20261214",
+    existingTags: existing,
+    targetSha: "cccccccccccccccccccccccccccccccccccccccc",
+    previousSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    comparisonStatus: "ahead",
+    force: false
+  });
+  assert(ahead.shouldRelease === true, "ahead commit on a new day releases normally");
+
+  const skippedSameDay = computeNightlyPlan({
+    baseVersion: "0.1.14",
     dateStamp: "20261213",
     existingTags: existing,
     targetSha: "cccccccccccccccccccccccccccccccccccccccc",
@@ -389,7 +447,52 @@ function runSelfTest() {
     comparisonStatus: "ahead",
     force: false
   });
-  assert(ahead.shouldRelease === true, "ahead commit releases normally");
+  assert(skippedSameDay.shouldRelease === false, "same-day published nightly skips release");
+  assert(
+    skippedSameDay.reason.includes("20261213") &&
+      skippedSameDay.reason.includes("v0.1.15-nightly.2.20261213"),
+    `unexpected same-day skip reason: ${skippedSameDay.reason}`
+  );
+
+  const skippedSameDayAfterBump = computeNightlyPlan({
+    baseVersion: "0.1.15",
+    dateStamp: "20261213",
+    existingTags: existing,
+    targetSha: "cccccccccccccccccccccccccccccccccccccccc",
+    previousSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    comparisonStatus: "ahead",
+    force: false
+  });
+  assert(
+    skippedSameDayAfterBump.shouldRelease === false,
+    "same-day guard holds across base version bumps"
+  );
+
+  const orphanTagAllowed = computeNightlyPlan({
+    baseVersion: "0.1.14",
+    dateStamp: "20261213",
+    existingTags: existing,
+    publishedTags: ["v0.1.15-nightly.1.20261212"],
+    targetSha: "cccccccccccccccccccccccccccccccccccccccc",
+    previousSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    comparisonStatus: "ahead",
+    force: false
+  });
+  assert(
+    orphanTagAllowed.shouldRelease === true && orphanTagAllowed.sequence === 13,
+    "orphan tag without published release does not block same-day retry while preserving sequence"
+  );
+
+  const forcedSameDay = computeNightlyPlan({
+    baseVersion: "0.1.14",
+    dateStamp: "20261213",
+    existingTags: existing,
+    targetSha: "cccccccccccccccccccccccccccccccccccccccc",
+    previousSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    comparisonStatus: "ahead",
+    force: true
+  });
+  assert(forcedSameDay.shouldRelease === true, "force overrides same-day guard");
 
   const forced = computeNightlyPlan({
     baseVersion: "0.1.14",
@@ -485,7 +588,7 @@ async function main() {
   --workflow <file>            CI workflow file (default: ${DEFAULT_WORKFLOW})
   --commit-sha <sha>           Explicit commit SHA override
   --date <YYYYMMDD>            Explicit date stamp override (default: Asia/Shanghai date)
-  --force                      Release even when commit SHA matches previous nightly
+  --force                      Release even when unchanged or already published today
   --github-output <path>       Append key=value outputs to GITHUB_OUTPUT
   --self-test                  Run unit tests and exit`);
     return;
@@ -516,7 +619,7 @@ async function main() {
     targetSha: rawTargetSha,
     token: sourceToken
   });
-  const previousSha = await resolvePreviousNightlySha({
+  const { previousSha, publishedTags } = await resolveRecentNightlyState({
     nightlyRepo: options.nightlyRepo,
     token: nightlyToken
   });
@@ -540,6 +643,7 @@ async function main() {
     baseVersion,
     dateStamp,
     existingTags,
+    publishedTags,
     targetSha: normalizedTarget,
     previousSha: normalizedPrevious,
     comparisonStatus,
