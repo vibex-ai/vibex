@@ -1804,10 +1804,10 @@ fn parse_comments(val: &Value) -> Vec<ForgeComment> {
     val.as_array()
         .map(|arr| {
             arr.iter()
-                .filter_map(|c| {
+                .map(|c| {
                     let body = c["body"].as_str().unwrap_or_default().to_string();
                     let op_marker = extract_op_marker(&body);
-                    Some(ForgeComment {
+                    ForgeComment {
                         id: c["id"].as_str().unwrap_or_default().to_string(),
                         author_login: c["author"]["login"].as_str().unwrap_or("ghost").to_string(),
                         body,
@@ -1815,7 +1815,7 @@ fn parse_comments(val: &Value) -> Vec<ForgeComment> {
                         created_at_ms: parse_iso_ms(c["createdAt"].as_str()),
                         updated_at_ms: parse_iso_ms(c["updatedAt"].as_str()),
                         op_marker,
-                    })
+                    }
                 })
                 .collect()
         })

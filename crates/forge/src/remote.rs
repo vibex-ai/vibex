@@ -117,10 +117,11 @@ pub fn resolve_ssh_hostname(ssh_config: &str, alias: &str) -> Option<String> {
                     && !pattern.contains('?')
                     && pattern.eq_ignore_ascii_case(&alias_lower)
             });
-        } else if in_matching_block && key.eq_ignore_ascii_case("hostname") {
-            if let Some(value) = parts.next() {
-                return Some(value.to_string());
-            }
+        } else if in_matching_block
+            && key.eq_ignore_ascii_case("hostname")
+            && let Some(value) = parts.next()
+        {
+            return Some(value.to_string());
         }
     }
     None
@@ -153,10 +154,10 @@ pub fn select_preferred_remote(
     };
 
     for target in ordered_names {
-        if let Some((name, url)) = remotes.iter().find(|(n, _)| n == target) {
-            if let Ok(parsed) = parse_remote_url(url, name, ssh_config_text, None) {
-                return Ok(parsed);
-            }
+        if let Some((name, url)) = remotes.iter().find(|(n, _)| n == target)
+            && let Ok(parsed) = parse_remote_url(url, name, ssh_config_text, None)
+        {
+            return Ok(parsed);
         }
     }
 
@@ -183,11 +184,16 @@ pub fn parse_git_remote_v(stdout: &str) -> Vec<(String, String)> {
         let name = parts[0].to_string();
         let url = parts[1].to_string();
         let is_fetch = parts.get(2).is_none_or(|kind| *kind == "(fetch)");
-        if !map.contains_key(&name) {
-            order.push(name.clone());
-            map.insert(name, url);
-        } else if is_fetch {
-            map.insert(name, url);
+        match map.entry(name) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                order.push(slot.key().clone());
+                slot.insert(url);
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if is_fetch {
+                    slot.insert(url);
+                }
+            }
         }
     }
     order
@@ -219,12 +225,11 @@ pub fn discover_repo_conventions(
     if let Ok(entries) = std::fs::read_dir(&issue_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_file() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if name.ends_with(".md") || name.ends_with(".yml") || name.ends_with(".yaml") {
-                        issue_templates.push(name.to_string());
-                    }
-                }
+            if path.is_file()
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && (name.ends_with(".md") || name.ends_with(".yml") || name.ends_with(".yaml"))
+            {
+                issue_templates.push(name.to_string());
             }
         }
         issue_templates.sort();

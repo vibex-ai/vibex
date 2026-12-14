@@ -419,7 +419,7 @@ impl ForgeHubView {
                                     prs.extend(page.items);
                                 }
                             }
-                            prs.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+                            prs.sort_by_key(|a| std::cmp::Reverse(a.updated_at_ms));
                         } else if repo.is_some() {
                             match backend
                                 .forge()
@@ -472,7 +472,7 @@ impl ForgeHubView {
                                     issues.extend(page.items);
                                 }
                             }
-                            issues.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+                            issues.sort_by_key(|a| std::cmp::Reverse(a.updated_at_ms));
                         } else if repo.is_some() {
                             match backend
                                 .forge()

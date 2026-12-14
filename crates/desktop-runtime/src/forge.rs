@@ -2880,10 +2880,14 @@ Also ignore inline `#777` token.
             review_decision: Some("REVIEW_REQUIRED".to_string()),
             comment_count: 0,
             unresolved_thread_count: 0,
+            additions: 42,
+            deletions: 5,
+            changed_files: 1,
             updated_at_ms: 1_700_000_000_000,
             html_url: "https://github.com/vibex-ai/vibex/pull/512".to_string(),
             linked_session_ids: Vec::new(),
             linked_bot_item_ids: Vec::new(),
+            linked_issue_numbers: Vec::new(),
         };
         assert_eq!(
             should_skip_pr_for_pre_review_triage(&pr),
@@ -2902,10 +2906,12 @@ Also ignore inline `#777` token.
 
         let diff_files = vec![ForgeDiffFile {
             path: "crates/desktop-runtime/src/forge.rs".to_string(),
+            previous_path: None,
             status: "modified".to_string(),
             additions: 42,
             deletions: 5,
-            patch: String::new(),
+            patch: Some(String::new()),
+            truncated: false,
             viewed: false,
         }];
         let note = build_pre_review_triage_note(&pr, &diff_files);
@@ -2924,7 +2930,6 @@ Also ignore inline `#777` token.
             side: None,
             body: note,
             created_at_ms: 1_700_000_000_000,
-            updated_at_ms: 1_700_000_000_000,
         }];
         assert!(has_existing_pre_review_triage_draft(
             &existing,

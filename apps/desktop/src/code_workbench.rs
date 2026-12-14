@@ -5942,12 +5942,12 @@ impl CodeWorkbench {
                 if !workspace_fence.matches(this.workspace.as_ref()) {
                     return;
                 }
-                if let Ok(Ok(status)) = outcome {
-                    if this.branch_forge_status.as_ref() != Some(&status) {
-                        this.branch_forge_status = Some(status);
-                        this.branch_forge_revision = this.branch_forge_revision.wrapping_add(1);
-                        cx.notify();
-                    }
+                if let Ok(Ok(status)) = outcome
+                    && this.branch_forge_status.as_ref() != Some(&status)
+                {
+                    this.branch_forge_status = Some(status);
+                    this.branch_forge_revision = this.branch_forge_revision.wrapping_add(1);
+                    cx.notify();
                 }
             });
         }));

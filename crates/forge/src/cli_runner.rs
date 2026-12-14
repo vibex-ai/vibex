@@ -352,15 +352,13 @@ impl CliRunner for TokioCliRunner {
     }
 }
 
+type MockCliMatcher = Box<dyn Fn(&CliRequest) -> bool + Send>;
+type MockCliResponse = (MockCliMatcher, ForgeResult<CliOutput>);
+
 /// Deterministic mock CLI runner for unit and integration tests.
 #[derive(Default)]
 pub struct MockCliRunner {
-    responses: Mutex<
-        Vec<(
-            Box<dyn Fn(&CliRequest) -> bool + Send>,
-            ForgeResult<CliOutput>,
-        )>,
-    >,
+    responses: Mutex<Vec<MockCliResponse>>,
     recorded: Mutex<Vec<CliRequest>>,
 }
 
