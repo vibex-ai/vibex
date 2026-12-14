@@ -66,6 +66,11 @@ use vibex_desktop_model::{
     SidebarProjectLogoColor, TimelineConversationTurn, TimelineModel, TimelineRow, TimelineRowKind,
 };
 use vibex_mobile_pairing::MobileCredentialBundle;
+
+use crate::refresh_policy::{
+    LAG_BATCH_WINDOW, LagPlan, LiveScope, RefreshScheduler, RefreshStep, RefreshUrgency,
+    ResumeAction, ResumeGate, ScopeTransition,
+};
 use vibex_mobile_ui::screens::terminal::{Terminal, TerminalApi, TerminalSessionStopped};
 use vibex_mobile_ui::{
     copy,
@@ -301,12 +306,9 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 /// whether a backgrounded TCP mapping silently died and must fail over fast.
 const RESUME_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// Coalescing window for bursty session-list refreshes triggered by projection
-/// invalidation or lag events.
-const REFRESH_COALESCE_DELAY: Duration = Duration::from_millis(200);
-
-/// Backoff before retrying a session-list refresh after a transient RPC timeout
-/// or concurrency limit on an otherwise open WebSocket.
+/// Backoff before retrying a reconciliation read after a transient RPC timeout
+/// or concurrency limit on an otherwise open WebSocket. (Catalog reads use the
+/// capped exponential backoff in `refresh_policy`.)
 const REFRESH_TRANSIENT_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 /// Whether a backend error leaves a mutation's outcome uncertain (the request
@@ -735,10 +737,28 @@ pub struct SessionService {
     probe_now: Rc<Cell<bool>>,
     /// Wakes `connection_loop` promptly on manual retry, foreground resume, or shutdown.
     connection_wake: Arc<Notify>,
-    /// Single-flight + dirty flags coalescing bursty `refresh()` calls.
-    refresh_in_flight: Rc<Cell<bool>>,
-    refresh_dirty: Rc<Cell<bool>>,
-    refresh_retry_scheduled: Rc<Cell<bool>>,
+    /// Single-flight, debounced, paced catalog reads (`refresh()` and
+    /// sidebar invalidations), including the retry backoff.
+    refresh: Rc<RefCell<RefreshScheduler>>,
+    /// Wakes the refresh worker when a request moves its deadline earlier.
+    refresh_wake: Arc<Notify>,
+    /// Merges resume, screen-on, and user-present wakes.
+    resume_gate: Rc<RefCell<ResumeGate>>,
+    /// Whether the app is in the foreground (drives pacing and live scope).
+    foreground: Rc<Cell<bool>>,
+    /// Bumped on every successful (re)connect, so a resume can tell whether
+    /// the socket dropped since the catalog was last read.
+    connection_generation: Rc<Cell<u64>>,
+    /// Lag notices merged until the next flush, and whether one is scheduled.
+    lag_plan: Rc<RefCell<LagPlan>>,
+    lag_flush_scheduled: Rc<Cell<bool>>,
+    /// Set after a reconnect's own catalog and transcript reads, until the
+    /// first event that is not a handshake resync: those resyncs are answered.
+    connect_resync_covered: Rc<Cell<bool>>,
+    /// The live-event scope the runtime last accepted (`None` right after a
+    /// connect, when the handshake subscribed to everything).
+    live_scope_applied: Rc<RefCell<Option<LiveScope>>>,
+    live_scope_sync_running: Rc<Cell<bool>>,
     /// Single-flight + dirty flags coalescing duplicate `reload(session_id)` calls.
     reload_in_flight: Rc<RefCell<Option<String>>>,
     reload_dirty: Rc<Cell<bool>>,
@@ -776,8 +796,6 @@ pub struct SessionService {
     runtime_catalog_in_flight: Rc<Cell<bool>>,
     /// Whether `workspace_records` must be re-read before use.
     workspaces_stale: Rc<Cell<bool>>,
-    /// Whether the next coalesced `refresh()` pass should also fetch workspaces.
-    refresh_workspaces_pending: Rc<Cell<bool>>,
     /// Staleness flags for the current workspace's Files and Git surfaces.
     files_tree_stale: Rc<Cell<bool>>,
     git_status_stale: Rc<Cell<bool>>,
@@ -1143,9 +1161,16 @@ impl SessionService {
             retry_now: Rc::new(Cell::new(false)),
             probe_now: Rc::new(Cell::new(false)),
             connection_wake: Arc::new(Notify::new()),
-            refresh_in_flight: Rc::new(Cell::new(false)),
-            refresh_dirty: Rc::new(Cell::new(false)),
-            refresh_retry_scheduled: Rc::new(Cell::new(false)),
+            refresh: Rc::new(RefCell::new(RefreshScheduler::default())),
+            refresh_wake: Arc::new(Notify::new()),
+            resume_gate: Rc::new(RefCell::new(ResumeGate::default())),
+            foreground: Rc::new(Cell::new(true)),
+            connection_generation: Rc::new(Cell::new(0)),
+            lag_plan: Rc::new(RefCell::new(LagPlan::default())),
+            lag_flush_scheduled: Rc::new(Cell::new(false)),
+            connect_resync_covered: Rc::new(Cell::new(false)),
+            live_scope_applied: Rc::new(RefCell::new(None)),
+            live_scope_sync_running: Rc::new(Cell::new(false)),
             reload_in_flight: Rc::new(RefCell::new(None)),
             reload_dirty: Rc::new(Cell::new(false)),
             reload_full_pending: Rc::new(Cell::new(false)),
@@ -1160,7 +1185,6 @@ impl SessionService {
             runtime_catalog_stale: Rc::new(Cell::new(true)),
             runtime_catalog_in_flight: Rc::new(Cell::new(false)),
             workspaces_stale: Rc::new(Cell::new(true)),
-            refresh_workspaces_pending: Rc::new(Cell::new(true)),
             files_tree_stale: Rc::new(Cell::new(true)),
             git_status_stale: Rc::new(Cell::new(true)),
             git_branches_stale: Rc::new(Cell::new(true)),
@@ -1273,19 +1297,58 @@ impl SessionService {
         }
     }
 
-    /// Reconnects when the app comes back to the foreground.
+    /// Reconnects when the app comes back to the foreground, the screen turns
+    /// on, or the user unlocks the phone.
+    ///
+    /// Those triggers fire together, so they are merged into one wake per
+    /// `RESUME_DEDUP_WINDOW`. A healthy socket gets a liveness probe (a proxy
+    /// or VPN handoff may have silently broken the TCP mapping); the catalog is
+    /// read only when the app is visible and the socket dropped or the last
+    /// read is stale.
     pub fn resume(&self) {
-        // A stream that survived the background may still have missed events,
-        // or a proxy/VPN handoff may have silently broken the underlying TCP
-        // mapping. Keep a healthy socket alive while immediately running a
-        // liveness heartbeat probe and refreshing the session list.
-        if self.connection.get_untracked() == ConnectionState::Online {
-            self.probe_now.set(true);
-            self.connection_wake.notify_one();
-            self.refresh();
-        } else {
-            self.retry();
+        if !self.alive.get() {
+            return;
         }
+        let now = std::time::Instant::now();
+        let online = self.connection.get_untracked() == ConnectionState::Online;
+        let catalog_fresh = self
+            .refresh
+            .borrow()
+            .catalog_fresh(now, self.connection_generation.get());
+        let action =
+            self.resume_gate
+                .borrow_mut()
+                .decide(now, online, self.foreground.get(), catalog_fresh);
+        match action {
+            ResumeAction::Ignore => {}
+            ResumeAction::Reconnect => self.retry(),
+            ResumeAction::ProbeOnly => {
+                self.probe_now.set(true);
+                self.connection_wake.notify_one();
+            }
+            ResumeAction::ProbeAndRefresh => {
+                self.probe_now.set(true);
+                self.connection_wake.notify_one();
+                self.request_refresh(RefreshUrgency::Prompt, false);
+            }
+        }
+    }
+
+    /// Records whether the app is visible.
+    ///
+    /// Going to the background narrows the live subscription to notifications,
+    /// the catalog, and management (no timeline, Runtime, Terminal, Files, or
+    /// Git events) and slows invalidation-driven catalog reads. Coming back
+    /// restores the foreground scope, re-reads what the narrower scope may
+    /// have missed, and runs any catalog read deferred meanwhile.
+    pub fn set_foreground(&self, foreground: bool) {
+        if !self.alive.get() || self.foreground.replace(foreground) == foreground {
+            return;
+        }
+        if foreground && self.refresh.borrow_mut().promote_queued() {
+            self.refresh_wake.notify_one();
+        }
+        self.sync_live_subscription();
     }
 
     /// Asks the connection loop to tear down any stale socket and try again now.
@@ -2337,82 +2400,124 @@ impl SessionService {
         }
     }
 
-    /// Reloads the session list without disturbing the live stream.
-    ///
-    /// Bursts of projection invalidations or lag notices collapse into a single
-    /// in-flight reload plus at most one trailing pass so the mobile client
-    /// never saturates the gateway's per-connection RPC slot limit.
+    /// Reloads the session list (and the workspace list) without disturbing
+    /// the live stream, for something the user is waiting on: a mutation they
+    /// just made, or the link coming back. Coalesced, not debounced.
     fn refresh(&self) {
-        self.refresh_workspaces_pending.set(true);
-        self.schedule_refresh();
+        self.request_refresh(RefreshUrgency::Prompt, true);
     }
 
-    /// Refreshes sessions and sidebar layout without unconditionally re-reading
-    /// the workspace list when it is already populated and fresh.
+    /// Refreshes sessions and sidebar layout after a payload-less invalidation,
+    /// without unconditionally re-reading the workspace list.
+    ///
+    /// The runtime invalidates up to four times a second while an agent works.
+    /// Requests are debounced on the trailing edge, paced to one pass per
+    /// `REFRESH_MIN_INTERVAL` (longer in the background), and single-flight
+    /// with at most one pass queued, so a burst of N invalidations costs at
+    /// most two catalog reads.
     fn refresh_sidebar_sessions(&self) {
-        self.schedule_refresh();
+        self.request_refresh(RefreshUrgency::Invalidation, false);
     }
 
-    fn schedule_refresh(&self) {
-        self.refresh_dirty.set(true);
-        if self.refresh_in_flight.get() {
+    fn request_refresh(&self, urgency: RefreshUrgency, include_workspaces: bool) {
+        if !self.alive.get() {
             return;
         }
-        self.refresh_in_flight.set(true);
+        let start = self.refresh.borrow_mut().request(
+            std::time::Instant::now(),
+            urgency,
+            include_workspaces,
+        );
+        if start {
+            self.start_refresh_worker();
+        } else {
+            self.refresh_wake.notify_one();
+        }
+    }
+
+    fn start_refresh_worker(&self) {
         let service = self.clone();
         detach(async move {
-            struct ClearInFlight(Rc<Cell<bool>>);
-            impl Drop for ClearInFlight {
+            struct AbandonWorker(Rc<RefCell<RefreshScheduler>>);
+            impl Drop for AbandonWorker {
                 fn drop(&mut self) {
-                    self.0.set(false);
+                    if let Ok(mut scheduler) = self.0.try_borrow_mut() {
+                        scheduler.abandon_worker();
+                    }
                 }
             }
-            let _guard = ClearInFlight(service.refresh_in_flight.clone());
-            while service.alive.get() && service.refresh_dirty.get() {
-                timer(REFRESH_COALESCE_DELAY).await;
-                if !service.alive.get() {
-                    break;
+            let _guard = AbandonWorker(service.refresh.clone());
+            while service.alive.get() {
+                let step = service
+                    .refresh
+                    .borrow_mut()
+                    .next_step(std::time::Instant::now(), service.foreground.get());
+                match step {
+                    RefreshStep::Exit => break,
+                    RefreshStep::Wait(wait) => {
+                        tokio::select! {
+                            () = timer(wait) => {}
+                            () = service.refresh_wake.notified() => {}
+                        }
+                    }
+                    RefreshStep::Run { include_workspaces } => {
+                        service
+                            .reload_sessions_with_options(include_workspaces)
+                            .await;
+                        service
+                            .refresh
+                            .borrow_mut()
+                            .finish_pass(std::time::Instant::now());
+                    }
                 }
-                service.refresh_dirty.set(false);
-                let include_workspaces = service.refresh_workspaces_pending.replace(false);
-                service
-                    .reload_sessions_with_options(include_workspaces)
-                    .await;
             }
         });
     }
 
-    fn schedule_transient_refresh_retry(&self) {
-        if !self.alive.get() || self.refresh_retry_scheduled.replace(true) {
-            return;
-        }
-        let service = self.clone();
-        detach(async move {
-            struct ClearRetry(Rc<Cell<bool>>);
-            impl Drop for ClearRetry {
-                fn drop(&mut self) {
-                    self.0.set(false);
-                }
-            }
-            let _guard = ClearRetry(service.refresh_retry_scheduled.clone());
-            timer(REFRESH_TRANSIENT_RETRY_DELAY).await;
-            if service.alive.get() {
-                service.refresh();
-            }
-        });
+    /// Records a catalog read that succeeded on the current connection.
+    fn note_catalog_read_succeeded(&self) {
+        self.refresh
+            .borrow_mut()
+            .note_success(std::time::Instant::now(), self.connection_generation.get());
     }
 
-    fn handle_reload_sessions_error(&self, error: &BackendError) {
-        if is_transient_rpc_error(error) {
-            // Transient RPC timeouts ("without changing socket state") and
-            // concurrency limits leave the WebSocket open: keep the live
-            // connection status intact and retry once after a short backoff.
+    /// Feeds a catalog read failure into the retry backoff. Timeouts and the
+    /// gateway's concurrency limit queue a capped, jittered retry; rate limits
+    /// only hold later reads back.
+    fn note_catalog_read_failed(&self, error: &BackendError) -> bool {
+        let Some(signal) = crate::refresh_policy::backoff_signal(error) else {
+            return false;
+        };
+        let retry = self.refresh.borrow_mut().note_failure(
+            std::time::Instant::now(),
+            signal,
+            crate::refresh_policy::clock_jitter(),
+        );
+        let failures = self.refresh.borrow().backoff().failures();
+        if retry {
             log::warn!(
-                "session refresh deferred: {} ({})",
+                "session refresh deferred: {} ({}); retry {failures} after backoff",
                 error.code,
                 error.message
             );
-            self.schedule_transient_refresh_retry();
+            self.request_refresh(RefreshUrgency::Prompt, false);
+        } else {
+            log::warn!(
+                "session refresh backing off: {} ({}); {failures} consecutive failures",
+                error.code,
+                error.message
+            );
+        }
+        true
+    }
+
+    fn handle_reload_sessions_error(&self, error: &BackendError) {
+        let backed_off = self.note_catalog_read_failed(error);
+        if is_transient_rpc_error(error) {
+            // Transient RPC timeouts ("without changing socket state") and
+            // concurrency limits leave the WebSocket open: keep the live
+            // connection status intact; the backoff above schedules the retry.
+            debug_assert!(backed_off);
         } else {
             log::warn!("session connect failed: {} ({})", error.code, error.message);
             self.connection.set(ConnectionState::Offline);
@@ -2529,6 +2634,13 @@ impl SessionService {
                     continue;
                 }
             };
+            // A new socket: the handshake subscribed to every topic and every
+            // session, and any catalog read from the old socket is no longer
+            // proof that nothing was missed.
+            self.connection_generation
+                .set(self.connection_generation.get().wrapping_add(1));
+            *self.live_scope_applied.borrow_mut() = None;
+            self.connect_resync_covered.set(false);
             let had_active = self.active.get_untracked();
             let is_reconnect = self.workspace_records.with_untracked(|w| !w.is_empty());
             let mut kicked_active_reload = false;
@@ -2599,6 +2711,13 @@ impl SessionService {
                 self.probe_now.set(false);
                 self.connection.set(ConnectionState::Online);
                 self.connection_error.set(None);
+                // The handshake queued one `ResyncRequired` per topic it had a
+                // cursor for before the catalog read above started; that read
+                // and the transcript reload below answer them.
+                self.connect_resync_covered.set(true);
+                // Narrow the handshake's all-sessions subscription to what is
+                // on screen.
+                self.sync_live_subscription();
                 // On reconnect, incrementally catch up the open session if it
                 // remained active across the disconnect and was not already
                 // queued above.
@@ -2644,7 +2763,10 @@ impl SessionService {
                     }
                 };
                 let heartbeat_mode = match next {
-                    ConnectionWake::Heartbeat => Some(HeartbeatMode::Periodic),
+                    ConnectionWake::Heartbeat => {
+                        self.connect_resync_covered.set(false);
+                        Some(HeartbeatMode::Periodic)
+                    }
                     ConnectionWake::Control => {
                         if !self.alive.get() {
                             break;
@@ -2660,6 +2782,18 @@ impl SessionService {
                     ConnectionWake::Event(event) => match *event {
                         Ok(Some(event)) => {
                             got_event = true;
+                            if !matches!(
+                                event,
+                                BackendEvent::Lagged {
+                                    observed_live: false,
+                                    ..
+                                }
+                            ) {
+                                // The handshake's resyncs are queued ahead of
+                                // everything else; past the first other event,
+                                // a resync is a new lag.
+                                self.connect_resync_covered.set(false);
+                            }
                             let lost = matches!(event, BackendEvent::Disconnected);
                             self.apply_event(event);
                             if lost {
@@ -2955,6 +3089,7 @@ impl SessionService {
                         self.refresh_runtime(&session_id);
                     }
                 }
+                self.note_catalog_read_succeeded();
                 self.bots.refresh_overview(self.active.get_untracked());
                 let was_online = self.connection.get_untracked() == ConnectionState::Online;
                 self.connection.set(ConnectionState::Online);
@@ -3314,62 +3449,25 @@ impl SessionService {
                     self.clear_active_session();
                 }
             }
-            // A gap in the stream is not a reason to trust what is on screen:
-            // the projection has moved on without this phone, so both the list
-            // and the open transcript are read again.
-            BackendEvent::Lagged { refetch, .. } => {
-                self.connection.set(ConnectionState::Connecting);
-                self.mark_caches_stale_after_lag();
-                let target_session = refetch.session_id.clone().or_else(|| {
-                    self.active
-                        .get_untracked()
-                        .and_then(|active| VibexSessionId::parse(active).ok())
-                });
-                if let Some(session_id) = target_session {
-                    if self.is_terminal_session(session_id.as_str()) {
-                        self.open_session_terminal(&session_id);
-                    } else {
-                        self.reload(&session_id);
-                        self.refresh_runtime_forced(&session_id, true);
-                    }
-                }
-                self.refresh();
+            // A gap in the stream is not a reason to trust what is on screen,
+            // but only the streams that lagged are read again: a `git` lag
+            // stales Git, a `sidebar` lag re-reads the catalog, an
+            // `agent_session` lag re-reads the open transcript. Notices that
+            // arrive together (one per topic after a re-subscribe) are merged
+            // into one refetch.
+            BackendEvent::Lagged {
+                stream,
+                refetch,
+                observed_live,
+                ..
+            } => {
+                let covered = !observed_live && self.connect_resync_covered.get();
+                self.lag_plan.borrow_mut().absorb(stream, &refetch, covered);
+                self.schedule_lag_flush();
             }
-            BackendEvent::ProjectionInvalidated(projection) => match projection {
-                BackendProjection::Files => {
-                    self.invalidate_file_caches(None);
-                    if self.files_open.get_untracked() {
-                        self.load_tree(String::new());
-                    }
-                }
-                BackendProjection::Git => {
-                    self.invalidate_git_caches(None);
-                    if self.git_open.get_untracked() {
-                        self.refresh_git();
-                    }
-                }
-                BackendProjection::Sidebar => {
-                    self.refresh_sidebar_sessions();
-                }
-                BackendProjection::Management => {
-                    // Provider/model availability changed: mark the catalogue
-                    // stale and only fetch now if a runtime picker or the
-                    // new-session sheet is currently visible.
-                    self.runtime_catalog_stale.set(true);
-                    if self.runtime_open.get_untracked()
-                        && let Some(active) = self.active.get_untracked()
-                        && let Ok(session_id) = VibexSessionId::parse(active)
-                    {
-                        self.refresh_runtime(&session_id);
-                    } else if self.new_session_open.get_untracked() {
-                        self.refresh_runtime_catalog_only();
-                    }
-                }
-                BackendProjection::Usage => {
-                    // Mobile does not render the usage-analytics screen; avoid
-                    // triggering a full session/workspace reload after every turn.
-                }
-            },
+            BackendEvent::ProjectionInvalidated(projection) => {
+                self.apply_projection_invalidation(projection);
+            }
             BackendEvent::RuntimeRenamed(renamed) => {
                 let name = renamed.display_name.clone();
                 self.runtime.set(Some(name.clone().into()));
@@ -3394,6 +3492,237 @@ impl SessionService {
                 self.connection.set(ConnectionState::Connecting);
             }
             _ => {}
+        }
+    }
+
+    /// Answers a payload-less projection invalidation with the narrowest read:
+    /// a visible panel reloads, a hidden one is only marked stale.
+    fn apply_projection_invalidation(&self, projection: BackendProjection) {
+        match projection {
+            BackendProjection::Files => {
+                self.invalidate_file_caches(None);
+                if self.files_open.get_untracked() {
+                    self.load_tree(String::new());
+                }
+            }
+            BackendProjection::Git => {
+                self.invalidate_git_caches(None);
+                if self.git_open.get_untracked() {
+                    self.refresh_git();
+                }
+            }
+            BackendProjection::Sidebar => {
+                self.refresh_sidebar_sessions();
+            }
+            BackendProjection::Management => {
+                // Provider/model availability changed: mark the catalogue
+                // stale and only fetch now if a runtime picker or the
+                // new-session sheet is currently visible.
+                self.runtime_catalog_stale.set(true);
+                if self.runtime_open.get_untracked()
+                    && let Some(active) = self.active.get_untracked()
+                    && let Ok(session_id) = VibexSessionId::parse(active)
+                {
+                    self.refresh_runtime(&session_id);
+                } else if self.new_session_open.get_untracked() {
+                    self.refresh_runtime_catalog_only();
+                }
+            }
+            BackendProjection::Usage => {
+                // Mobile does not render the usage-analytics screen; avoid
+                // triggering a full session/workspace reload after every turn.
+            }
+        }
+    }
+
+    /// Runs the merged lag plan after `LAG_BATCH_WINDOW`, so the burst of
+    /// resyncs one re-subscribe or one server-side queue overflow produces is
+    /// answered by one refetch per stream.
+    fn schedule_lag_flush(&self) {
+        if !self.alive.get() || self.lag_flush_scheduled.replace(true) {
+            return;
+        }
+        let service = self.clone();
+        detach(async move {
+            timer(LAG_BATCH_WINDOW).await;
+            service.lag_flush_scheduled.set(false);
+            if service.alive.get() {
+                service.flush_lag_plan();
+            }
+        });
+    }
+
+    fn flush_lag_plan(&self) {
+        let plan = std::mem::take(&mut *self.lag_plan.borrow_mut());
+        if plan.is_empty() {
+            return;
+        }
+        let active = self
+            .active
+            .get_untracked()
+            .and_then(|active| VibexSessionId::parse(active).ok());
+        if plan.timeline {
+            self.mark_timeline_caches_stale_after_lag();
+            let target = plan
+                .timeline_session
+                .as_deref()
+                .and_then(|id| VibexSessionId::parse(id).ok())
+                .or_else(|| active.clone());
+            if let Some(session_id) = target
+                && !self.is_terminal_session(session_id.as_str())
+            {
+                // An incremental reload: the lag flag makes it re-read from the
+                // trailing turn's boundary instead of the whole window.
+                self.reload(&session_id);
+            }
+        }
+        if plan.unscoped
+            && let Some(session_id) = active.as_ref()
+            && self.is_terminal_session(session_id.as_str())
+        {
+            self.open_session_terminal(session_id);
+        }
+        if plan.runtime {
+            for entry in self.session_cache.borrow_mut().values_mut() {
+                entry.runtime_stale = true;
+            }
+            if let Some(session_id) = active.as_ref()
+                && !self.is_terminal_session(session_id.as_str())
+            {
+                self.refresh_runtime_forced(session_id, true);
+            }
+        }
+        if plan.files {
+            self.apply_projection_invalidation(BackendProjection::Files);
+        }
+        if plan.git {
+            self.apply_projection_invalidation(BackendProjection::Git);
+        }
+        if plan.management {
+            self.apply_projection_invalidation(BackendProjection::Management);
+        }
+        if plan.catalog {
+            self.refresh_sidebar_sessions();
+        }
+    }
+
+    /// Asks the runtime for the live-event scope the screen needs now: every
+    /// topic but only the open session's timeline in the foreground, and
+    /// neither timelines nor panel topics in the background.
+    ///
+    /// Single-flight: a change made while an update is in flight is applied
+    /// by the same task once the first is accepted. Older runtimes ignore
+    /// `session_ids` and keep streaming every session, which is still correct.
+    fn sync_live_subscription(&self) {
+        if !self.alive.get()
+            || self.connection.get_untracked() != ConnectionState::Online
+            || self.live_scope_sync_running.replace(true)
+        {
+            return;
+        }
+        let service = self.clone();
+        detach(async move {
+            struct ClearRunning(Rc<Cell<bool>>);
+            impl Drop for ClearRunning {
+                fn drop(&mut self) {
+                    self.0.set(false);
+                }
+            }
+            let _guard = ClearRunning(service.live_scope_sync_running.clone());
+            while service.alive.get()
+                && service.connection.get_untracked() == ConnectionState::Online
+            {
+                let generation = service.connection_generation.get();
+                let active = service.active.get_untracked();
+                let next = LiveScope::for_state(service.foreground.get(), active.as_deref());
+                if service.live_scope_applied.borrow().as_ref() == Some(&next) {
+                    break;
+                }
+                let web = service.web.clone();
+                let topics = next.topics.clone();
+                let session_ids = next
+                    .session_ids
+                    .iter()
+                    .filter_map(|id| VibexSessionId::parse(id).ok())
+                    .collect::<Vec<_>>();
+                let result = crate::runtime::handle()
+                    .spawn(async move {
+                        // Only an established socket can be re-scoped; never
+                        // let this select a route of its own.
+                        if web.transport().state().state
+                            != vibex_remote_client::RemoteConnectionState::Online
+                        {
+                            return Err(BackendError::offline(
+                                "remote_socket_down",
+                                "remote WebSocket is not connected",
+                            ));
+                        }
+                        web.update_live_subscription(topics, Some(session_ids))
+                            .await
+                    })
+                    .await;
+                if service.connection_generation.get() != generation {
+                    // The socket was replaced meanwhile and its handshake
+                    // subscribed to everything again: whatever this attempt
+                    // did, start over on the new socket (the loop stops while
+                    // it is not online yet; the connection loop asks again
+                    // once it is listed).
+                    continue;
+                }
+                match result {
+                    Ok(Ok(())) => service.apply_live_scope(next),
+                    Ok(Err(error)) => {
+                        log::warn!(
+                            "live subscription update failed: {} ({})",
+                            error.code,
+                            error.message
+                        );
+                        break;
+                    }
+                    Err(error) => {
+                        log::warn!("live subscription update did not finish: {error}");
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Records a scope the runtime accepted and re-reads what the previous,
+    /// narrower scope may have kept from this phone.
+    fn apply_live_scope(&self, next: LiveScope) {
+        let active = self.active.get_untracked();
+        let previous = self.live_scope_applied.borrow_mut().replace(next.clone());
+        let transition = ScopeTransition::between(previous.as_ref(), &next, active.as_deref());
+        if transition.panels_stale {
+            self.invalidate_file_caches(None);
+            self.invalidate_git_caches(None);
+            for entry in self.session_cache.borrow_mut().values_mut() {
+                entry.runtime_stale = true;
+            }
+            if self.files_open.get_untracked() {
+                self.load_tree(String::new());
+            }
+            if self.git_open.get_untracked() {
+                self.refresh_git();
+            }
+        }
+        if transition.reload_active
+            && let Some(active) = active
+            && !self.has_pending_unknown_session_create(&active)
+            && !self.is_terminal_session(&active)
+            && self.session_states.borrow().contains_key(&active)
+            && let Ok(session_id) = VibexSessionId::parse(&active)
+        {
+            // Live items published before the runtime accepted the new scope
+            // never reached this phone: re-read the trailing turn.
+            {
+                let mut model = self.model.borrow_mut();
+                if model.session_id.as_ref() == Some(&session_id) {
+                    model.mark_lagged();
+                }
+            }
+            self.reload(&session_id);
         }
     }
 
@@ -3502,6 +3831,7 @@ impl SessionService {
 
         self.reset_session_terminal();
         self.active.set(Some(session_id.as_str().to_owned()));
+        self.sync_live_subscription();
         self.bots.sync_active_session(Some(session_id.as_str()));
         self.clear_active_session_chrome();
         if self.is_terminal_session(session_id.as_str()) {
@@ -3556,6 +3886,7 @@ impl SessionService {
     fn clear_active_session(&self) {
         self.reset_session_terminal();
         self.active.set(None);
+        self.sync_live_subscription();
         self.bots.sync_active_session(None);
         self.draft.set(String::new());
         self.attachments.set(Vec::new());
@@ -6427,8 +6758,9 @@ impl SessionService {
         }
     }
 
-    fn mark_caches_stale_after_lag(&self) {
-        self.mark_caches_stale_after_reconnect();
+    /// A lagged timeline stream: the open transcript and every cached one may
+    /// have missed live items (Files, Git, and Runtime lag on their own topics).
+    fn mark_timeline_caches_stale_after_lag(&self) {
         self.model.borrow_mut().mark_lagged();
         for entry in self.session_cache.borrow_mut().values_mut() {
             entry.needs_authoritative_refetch = true;
@@ -20602,7 +20934,10 @@ mod terminal_lifecycle_tests {
             super::ConnectionState::Online
         );
         assert_eq!(service.connection_error.get_untracked(), None);
-        assert!(service.refresh_retry_scheduled.get());
+        // The timeout queued a retry behind the capped backoff.
+        assert!(service.refresh.borrow().is_queued());
+        assert_eq!(service.refresh.borrow().backoff().failures(), 1);
+        assert!(service.refresh.borrow().backoff().blocked_until().is_some());
 
         let limit = BackendError::failed(
             "remote_rpc_concurrency_limit",
@@ -20614,6 +20949,7 @@ mod terminal_lifecycle_tests {
             super::ConnectionState::Online
         );
         assert_eq!(service.connection_error.get_untracked(), None);
+        assert_eq!(service.refresh.borrow().backoff().failures(), 2);
 
         let offline =
             BackendError::offline("remote_socket_down", "remote WebSocket is not connected");
@@ -20643,15 +20979,17 @@ mod terminal_lifecycle_tests {
         )
         .unwrap();
         // Simulate an in-flight refresh worker; a burst of 25 invalidations
-        // must only flip `refresh_dirty` without launching new tasks.
-        service.refresh_in_flight.set(true);
+        // must only queue one pass without launching new tasks.
+        service.refresh.borrow_mut().simulate_running_worker();
         for _ in 0..25 {
             service.apply_event(vibex_backend::BackendEvent::ProjectionInvalidated(
                 vibex_backend::BackendProjection::Sidebar,
             ));
         }
-        assert!(service.refresh_in_flight.get());
-        assert!(service.refresh_dirty.get());
+        assert!(service.refresh.borrow().is_worker_running());
+        assert!(service.refresh.borrow().is_queued());
+        // Invalidation-driven passes never force a workspace re-read.
+        assert!(!service.refresh.borrow().include_workspaces_queued());
 
         // Similarly, duplicate reloads for the active session coalesce via `reload_dirty`.
         let session_id = vibex_core::VibexSessionId::new();
@@ -22753,23 +23091,22 @@ mod terminal_lifecycle_tests {
 
         // 6. Invalidation routing: Usage refreshes nothing, Management only
         //    marks the catalogue stale, Sidebar only schedules the refresh.
-        service.refresh_in_flight.set(true);
-        service.refresh_dirty.set(false);
-        service.refresh_workspaces_pending.set(false);
+        *service.refresh.borrow_mut() = super::RefreshScheduler::default();
+        service.refresh.borrow_mut().simulate_running_worker();
         service.apply_event(BackendEvent::ProjectionInvalidated(
             BackendProjection::Usage,
         ));
-        assert!(!service.refresh_dirty.get());
+        assert!(!service.refresh.borrow().is_queued());
         service.apply_event(BackendEvent::ProjectionInvalidated(
             BackendProjection::Management,
         ));
-        assert!(!service.refresh_dirty.get());
+        assert!(!service.refresh.borrow().is_queued());
         assert!(service.runtime_catalog_stale.get());
         service.apply_event(BackendEvent::ProjectionInvalidated(
             BackendProjection::Sidebar,
         ));
-        assert!(service.refresh_dirty.get());
-        assert!(!service.refresh_workspaces_pending.get());
+        assert!(service.refresh.borrow().is_queued());
+        assert!(!service.refresh.borrow().include_workspaces_queued());
 
         // 7. The new-session sheet reuses fresh workspaces and a fresh
         //    catalogue without a request.
@@ -23382,10 +23719,12 @@ mod terminal_lifecycle_tests {
             && service.retry_now.get()
             && !service.probe_now.get();
 
-        // When offline, resume() falls through to retry().
+        // When offline, resume() falls through to retry(). (A wake right after
+        // another one is merged into it, so start a fresh dedup window.)
         service.retry_now.set(false);
         service.probe_now.set(true);
         service.connection.set(ConnectionState::Offline);
+        service.resume_gate.borrow_mut().reset();
         service.resume();
         let offline_resume_ok = service.connection.get_untracked() == ConnectionState::Connecting
             && service.retry_now.get()
@@ -23726,6 +24065,7 @@ mod background_send_reconciliation_tests {
         create_results: Vec<BackendResult<AgentSession>>,
         create_keys: Vec<Option<String>>,
         open_results: Vec<BackendResult<AgentSession>>,
+        list_sessions_calls: usize,
     }
 
     #[derive(Clone)]
@@ -23750,6 +24090,7 @@ mod background_send_reconciliation_tests {
             let state = self.state.clone();
             Box::pin(async move {
                 let mut guard = state.lock().unwrap();
+                guard.list_sessions_calls += 1;
                 if !guard.list_sessions_results.is_empty() {
                     guard.list_sessions_results.remove(0)
                 } else {
@@ -25872,5 +26213,308 @@ mod background_send_reconciliation_tests {
         assert_eq!(streaming_entries[2].kind, EntryKind::Agent);
         assert_eq!(streaming_entries[2].body, "Part 2");
         assert!(streaming_entries[2].streaming);
+    }
+
+    fn lag_event(domain: &str, observed_live: bool) -> BackendEvent {
+        use vibex_backend::{BackendEventStream, BackendProjection, BackendRefetch};
+        let projection = match domain {
+            "file" => Some(BackendProjection::Files),
+            "git" => Some(BackendProjection::Git),
+            "sidebar" => Some(BackendProjection::Sidebar),
+            "provider" | "device" | "scheduled" | "automation" => {
+                Some(BackendProjection::Management)
+            }
+            _ => None,
+        };
+        let stream = match domain {
+            "agent_session" => BackendEventStream::Timeline,
+            "runtime" => BackendEventStream::Runtime,
+            _ => BackendEventStream::Fanout,
+        };
+        BackendEvent::Lagged {
+            stream,
+            skipped: 0,
+            refetch: BackendRefetch {
+                session_id: None,
+                timeline: domain == "agent_session",
+                runtime: domain == "runtime",
+                runtime_selection: domain == "runtime",
+                projection,
+            },
+            observed_live,
+        }
+    }
+
+    /// A burst of sidebar invalidations (the runtime publishes up to four a
+    /// second while an agent works) costs one catalog read, never one each,
+    /// and never re-reads the workspace list.
+    #[component]
+    fn SidebarInvalidationBurstView() -> impl IntoElement {
+        let status = signal("running".to_owned());
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState::default());
+        let backend_state = backend.state.clone();
+        let (mut service, session_id, workspace) = build_service_with_session(Arc::new(backend));
+        let workspace_calls = Arc::new(AtomicUsize::new(0));
+        service.workspace_backend = Arc::new(FakeReconcileWorkspaceBackend {
+            workspaces: Arc::new(Mutex::new(vec![workspace.clone()])),
+            list_calls: workspace_calls.clone(),
+            temp_root: "/tmp/vibex-temp".to_owned(),
+        });
+        service.sidebar_backend = Arc::new(FakeReconcileSidebarBackend {
+            snapshot: Arc::new(Mutex::new(RemoteSidebarOrganizationSnapshot::default())),
+            snapshot_error: None,
+            mutate_error: None,
+        });
+        let session = make_session(
+            session_id.clone(),
+            workspace.workspace.id.clone(),
+            workspace.project.id.clone(),
+        );
+        {
+            let mut guard = backend_state.lock().unwrap();
+            for _ in 0..8 {
+                guard.list_sessions_results.push(Ok(vec![session.clone()]));
+            }
+        }
+        service.connection.set(ConnectionState::Online);
+        // The connect listing already read the workspaces.
+        service.workspaces_stale.set(false);
+        // Keep the open transcript's own reload out of the count.
+        *service.reload_in_flight.borrow_mut() = Some(session_id.as_str().to_owned());
+
+        let check_service = service.clone();
+        spawn(async move {
+            for _ in 0..25 {
+                check_service.apply_event(BackendEvent::ProjectionInvalidated(
+                    vibex_backend::BackendProjection::Sidebar,
+                ));
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let reads = || backend_state.lock().unwrap().list_sessions_calls;
+            // Nothing runs during the burst: the read waits for the trailing
+            // edge.
+            let during_burst = reads();
+            for _ in 0..400 {
+                if reads() >= 1 && !check_service.refresh.borrow().is_worker_running() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let burst_reads = reads();
+            let workspace_reads = workspace_calls.load(Ordering::SeqCst);
+            check_service.shutdown();
+            status.set(
+                if during_burst == 0 && burst_reads == 1 && workspace_reads == 0 {
+                    "burst-ok".to_owned()
+                } else {
+                    format!(
+                        "burst-failed during={during_burst} reads={burst_reads} workspaces={workspace_reads}"
+                    )
+                },
+            );
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn sidebar_invalidation_burst_costs_one_catalog_read() {
+        let mut app =
+            Headless::start(EngineConfig::new(Root::of::<SidebarInvalidationBurstView>())).unwrap();
+        app.wait_for("burst-ok").unwrap();
+    }
+
+    /// A reconnect re-sends cursors and earns one resync per topic. Those are
+    /// merged into one refetch per stream, a `git` lag only stales Git, and
+    /// resyncs the reconnect's own reads already answered cost nothing.
+    #[component]
+    fn LagStormMergesView() -> impl IntoElement {
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState::default());
+        let (service, session_id, _) = build_service_with_session(Arc::new(backend));
+        service.connection.set(ConnectionState::Online);
+        service.model.borrow_mut().session_id = Some(session_id.clone());
+        let reset = |service: &SessionService| {
+            *service.refresh.borrow_mut() = super::RefreshScheduler::default();
+            service.refresh.borrow_mut().simulate_running_worker();
+            *service.reload_in_flight.borrow_mut() = Some(session_id.as_str().to_owned());
+            service.reload_dirty.set(false);
+            service.model.borrow_mut().needs_authoritative_refetch = false;
+        };
+
+        // 1. A storm of eleven resyncs becomes one plan; nothing runs until
+        //    the batch flushes.
+        reset(&service);
+        for domain in crate::refresh_policy::FOREGROUND_TOPICS {
+            service.apply_event(lag_event(domain, false));
+        }
+        {
+            let plan = service.lag_plan.borrow();
+            assert!(plan.catalog && plan.timeline && plan.runtime);
+            assert!(plan.files && plan.git && plan.management);
+        }
+        assert!(!service.refresh.borrow().is_queued());
+        service.flush_lag_plan();
+        assert!(service.lag_plan.borrow().is_empty());
+        assert!(service.refresh.borrow().is_queued());
+        assert!(!service.refresh.borrow().include_workspaces_queued());
+        assert!(service.reload_dirty.get());
+        assert!(service.model.borrow().needs_authoritative_refetch);
+        // A lag is not a disconnect: the banner does not flip to connecting.
+        assert_eq!(service.connection.get_untracked(), ConnectionState::Online);
+
+        // 2. A Git lag re-reads neither the catalog nor the transcript.
+        reset(&service);
+        service.apply_event(lag_event("git", false));
+        service.flush_lag_plan();
+        assert!(!service.refresh.borrow().is_queued());
+        assert!(!service.reload_dirty.get());
+        assert!(!service.model.borrow().needs_authoritative_refetch);
+
+        // 3. The handshake's resyncs, answered by the reconnect's own reads.
+        reset(&service);
+        service.connect_resync_covered.set(true);
+        for domain in crate::refresh_policy::FOREGROUND_TOPICS {
+            service.apply_event(lag_event(domain, false));
+        }
+        {
+            let plan = service.lag_plan.borrow();
+            assert!(!plan.catalog && !plan.timeline);
+            assert!(plan.runtime && plan.files && plan.git);
+        }
+        service.flush_lag_plan();
+        assert!(!service.refresh.borrow().is_queued());
+        assert!(!service.reload_dirty.get());
+
+        // 4. A lag observed on the live stream is never "covered".
+        service.apply_event(lag_event("sidebar", true));
+        assert!(service.lag_plan.borrow().catalog);
+        service.shutdown();
+        view().child(text("lag-storm-ok"))
+    }
+
+    #[test]
+    fn lag_storm_merges_into_one_refetch_per_stream() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<LagStormMergesView>())).unwrap();
+        app.wait_for("lag-storm-ok").unwrap();
+    }
+
+    /// Lifecycle-active, screen-on, and user-present fire together: one probe
+    /// and at most one catalog read, none when the catalog is fresh on the
+    /// same socket or the app is not visible.
+    #[component]
+    fn ResumeTriggersMergeView() -> impl IntoElement {
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState::default());
+        let (service, _, _) = build_service_with_session(Arc::new(backend));
+        service.connection.set(ConnectionState::Online);
+        let reset = |service: &SessionService| {
+            *service.refresh.borrow_mut() = super::RefreshScheduler::default();
+            service.refresh.borrow_mut().simulate_running_worker();
+            service.probe_now.set(false);
+        };
+
+        reset(&service);
+        service.resume();
+        assert!(service.probe_now.get());
+        assert!(service.refresh.borrow().is_queued());
+        // Workspaces are not force-read on resume.
+        assert!(!service.refresh.borrow().include_workspaces_queued());
+
+        reset(&service);
+        service.resume();
+        service.resume();
+        assert!(!service.probe_now.get(), "merged into the first wake");
+        assert!(!service.refresh.borrow().is_queued());
+
+        // A fresh catalog on the same socket: probe only.
+        reset(&service);
+        service.resume_gate.borrow_mut().reset();
+        service.refresh.borrow_mut().note_success(
+            std::time::Instant::now(),
+            service.connection_generation.get(),
+        );
+        service.resume();
+        assert!(service.probe_now.get());
+        assert!(!service.refresh.borrow().is_queued());
+
+        // A backgrounded screen-on wake keeps the socket alive, reads nothing.
+        reset(&service);
+        service.resume_gate.borrow_mut().reset();
+        service.set_foreground(false);
+        service.resume();
+        assert!(service.probe_now.get());
+        assert!(!service.refresh.borrow().is_queued());
+
+        // An invalidation deferred in the background runs promptly on return.
+        service.refresh_sidebar_sessions();
+        let background_due = service.refresh.borrow().due_at(false).unwrap();
+        service.set_foreground(true);
+        let foreground_due = service.refresh.borrow().due_at(true).unwrap();
+        assert!(foreground_due <= background_due);
+        assert!(
+            foreground_due
+                <= std::time::Instant::now() + crate::refresh_policy::PROMPT_REFRESH_DELAY
+        );
+        service.shutdown();
+        view().child(text("resume-merge-ok"))
+    }
+
+    #[test]
+    fn resume_triggers_merge_into_one_refresh() {
+        let mut app =
+            Headless::start(EngineConfig::new(Root::of::<ResumeTriggersMergeView>())).unwrap();
+        app.wait_for("resume-merge-ok").unwrap();
+    }
+
+    /// Narrowing the live scope to the open session re-reads only what the
+    /// narrower scope may have kept from the phone.
+    #[component]
+    fn LiveScopeTransitionsView() -> impl IntoElement {
+        use super::LiveScope;
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState::default());
+        let (service, session_id, _) = build_service_with_session(Arc::new(backend));
+        let active = session_id.as_str().to_owned();
+        service.model.borrow_mut().session_id = Some(session_id.clone());
+        *service.reload_in_flight.borrow_mut() = Some(active.clone());
+        service.reload_dirty.set(false);
+
+        // The desired scope: the open session in the foreground, nothing in
+        // the background.
+        let desired = |service: &SessionService| {
+            LiveScope::for_state(
+                service.foreground.get(),
+                service.active.get_untracked().as_deref(),
+            )
+        };
+        assert_eq!(desired(&service).session_ids, vec![active.clone()]);
+
+        // Narrowing the handshake's all-sessions scope loses nothing.
+        service.apply_live_scope(desired(&service));
+        assert!(!service.reload_dirty.get());
+        assert!(!service.model.borrow().needs_authoritative_refetch);
+
+        // Background: no timeline, no panels; nothing to re-read yet.
+        service.foreground.set(false);
+        assert!(desired(&service).session_ids.is_empty());
+        assert!(!desired(&service).includes_topic("git"));
+        service.apply_live_scope(desired(&service));
+        assert!(!service.reload_dirty.get());
+
+        // Foreground again: the trailing turn and the panels are re-read.
+        service.foreground.set(true);
+        service.files_tree_stale.set(false);
+        service.apply_live_scope(desired(&service));
+        assert!(service.reload_dirty.get());
+        assert!(service.model.borrow().needs_authoritative_refetch);
+        assert!(service.files_tree_stale.get());
+        service.shutdown();
+        view().child(text("live-scope-ok"))
+    }
+
+    #[test]
+    fn live_scope_narrows_and_rereads_only_what_was_missed() {
+        let mut app =
+            Headless::start(EngineConfig::new(Root::of::<LiveScopeTransitionsView>())).unwrap();
+        app.wait_for("live-scope-ok").unwrap();
     }
 }

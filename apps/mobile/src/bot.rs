@@ -106,6 +106,11 @@ pub(crate) struct BotController {
     agent_backend: Arc<dyn AgentBackend>,
     alive: Rc<Cell<bool>>,
     generation: Rc<Cell<u64>>,
+    /// Single-flight overview fetch: whether one is running, whether another
+    /// was asked for meanwhile, and how to cancel the running one.
+    overview_in_flight: Rc<Cell<bool>>,
+    overview_dirty: Rc<Cell<bool>>,
+    overview_abort: Rc<RefCell<Option<tokio::task::AbortHandle>>>,
     feature_enabled: Signal<bool>,
     excluded_ids: Signal<BotExcludedIds>,
     workspaces: Signal<Vec<WorkspaceSummary>>,
@@ -176,6 +181,9 @@ impl BotController {
             agent_backend,
             alive,
             generation: Rc::new(Cell::new(0)),
+            overview_in_flight: Rc::new(Cell::new(false)),
+            overview_dirty: Rc::new(Cell::new(false)),
+            overview_abort: Rc::new(RefCell::new(None)),
             feature_enabled: signal(false),
             excluded_ids: signal(BotExcludedIds::default()),
             workspaces,
@@ -258,6 +266,7 @@ impl BotController {
         self.feature_enabled.set(enabled);
         if !enabled {
             self.generation.set(self.generation.get().wrapping_add(1));
+            self.cancel_overview();
             self.avatar_clock.set_active(false);
             self.sidebar_bots.set(Vec::new());
             self.needs_you_count.set(0);
@@ -298,6 +307,7 @@ impl BotController {
     /// Resets all cached Bot projections and closes transient Bot sheets on disconnect/reset.
     pub(crate) fn reset(&self) {
         self.generation.set(self.generation.get().wrapping_add(1));
+        self.cancel_overview();
         self.feature_enabled.set(false);
         self.excluded_ids.set(BotExcludedIds::default());
         self.seen_bot_activity_ms.borrow_mut().clear();
@@ -414,46 +424,58 @@ impl BotController {
         if !self.feature_enabled.get_untracked() {
             return;
         }
+        // One overview fetch at a time (it is 3 + N serial reads); a request
+        // made while one runs is answered by one trailing fetch.
+        if self.overview_in_flight.get() {
+            self.overview_dirty.set(true);
+            return;
+        }
+        self.overview_in_flight.set(true);
+        self.overview_dirty.set(false);
         let generation = self.generation.get().wrapping_add(1);
         self.generation.set(generation);
         let controller = self.clone();
         let backend = self.bot_backend.clone();
-        detach(async move {
-            let fetched = crate::runtime::handle()
-                .spawn(async move {
-                    let statuses = match backend.list_bot_statuses().await {
-                        Ok(statuses) => statuses,
-                        Err(err) if is_bot_unsupported(&err) => {
-                            return Ok(OverviewFetch::Unsupported);
-                        }
-                        Err(err) => return Err(err),
-                    };
-                    let needs_you = backend.list_needs_you(None).await.unwrap_or_default();
-                    let rooms = backend.list_bot_rooms().await.unwrap_or_default();
+        let task = crate::runtime::handle().spawn(async move {
+            let statuses = match backend.list_bot_statuses().await {
+                Ok(statuses) => statuses,
+                Err(err) if is_bot_unsupported(&err) => {
+                    return Ok(OverviewFetch::Unsupported);
+                }
+                Err(err) => return Err(err),
+            };
+            let needs_you = backend.list_needs_you(None).await.unwrap_or_default();
+            let rooms = backend.list_bot_rooms().await.unwrap_or_default();
 
-                    let mut session_to_bot = BTreeMap::new();
-                    for status in &statuses {
-                        if let Some(home) = status.bot.home_session_id.as_ref() {
-                            session_to_bot.insert(home.as_str().to_owned(), status.bot.id.clone());
-                        }
-                        if let Ok(links) = backend.list_bot_sessions(status.bot.id.clone()).await {
-                            for link in links {
-                                session_to_bot
-                                    .insert(link.session_id.as_str().to_owned(), link.bot_id);
-                            }
-                        }
+            let mut session_to_bot = BTreeMap::new();
+            for status in &statuses {
+                if let Some(home) = status.bot.home_session_id.as_ref() {
+                    session_to_bot.insert(home.as_str().to_owned(), status.bot.id.clone());
+                }
+                if let Ok(links) = backend.list_bot_sessions(status.bot.id.clone()).await {
+                    for link in links {
+                        session_to_bot.insert(link.session_id.as_str().to_owned(), link.bot_id);
                     }
+                }
+            }
 
-                    Ok(OverviewFetch::Loaded {
-                        statuses,
-                        needs_you,
-                        rooms,
-                        session_to_bot,
-                    })
-                })
-                .await;
-
-            if !controller.alive.get() || controller.generation.get() != generation {
+            Ok(OverviewFetch::Loaded {
+                statuses,
+                needs_you,
+                rooms,
+                session_to_bot,
+            })
+        });
+        *self.overview_abort.borrow_mut() = Some(task.abort_handle());
+        detach(async move {
+            let fetched = task.await;
+            if controller.generation.get() != generation {
+                // Cancelled by a reset; the reset already cleared the flags.
+                return;
+            }
+            controller.overview_in_flight.set(false);
+            controller.overview_abort.borrow_mut().take();
+            if !controller.alive.get() {
                 return;
             }
             match fetched {
@@ -498,7 +520,19 @@ impl BotController {
                     // Keep last known good snapshot on transient network hiccups.
                 }
             }
+            if controller.overview_dirty.replace(false) {
+                controller.refresh_overview(None);
+            }
         });
+    }
+
+    /// Stops a running overview fetch and forgets any queued one.
+    fn cancel_overview(&self) {
+        if let Some(abort) = self.overview_abort.borrow_mut().take() {
+            abort.abort();
+        }
+        self.overview_in_flight.set(false);
+        self.overview_dirty.set(false);
     }
 
     fn reproject_overview(&self) {

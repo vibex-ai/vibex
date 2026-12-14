@@ -27,6 +27,7 @@ mod pairing;
 #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 mod phone_control;
 mod platform;
+mod refresh_policy;
 mod runtime;
 mod runtime_prefs;
 mod session;
@@ -843,6 +844,7 @@ fn install_service_effect(
             .is_some_and(|service| service.host_id() == runtime.bundle.host_id() && same_connection)
         {
             if let Some(service) = existing {
+                service.set_foreground(lifecycle_now == Lifecycle::Active);
                 if rebuilt {
                     service.retry();
                 } else if lifecycle_now == Lifecycle::Active {
@@ -917,6 +919,7 @@ fn install_service_effect(
         match built {
             Ok(service) => {
                 service.set_runtime_label(&runtime.label);
+                service.set_foreground(lifecycle_now == Lifecycle::Active);
                 active_connection.replace(Some(next_connection));
                 services.set(Some(Rc::new(service)));
                 host::set_connection_service(true);
