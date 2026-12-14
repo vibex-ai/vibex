@@ -2272,8 +2272,8 @@ impl SessionService {
                     })
                 },
             }),
-            forge: self.forge.host(
-                {
+            forge: self.forge.host(crate::forge::ForgeNavigationCallbacks {
+                resolve_workspace: {
                     let service = self.clone();
                     Rc::new(move || {
                         service
@@ -2301,7 +2301,27 @@ impl SessionService {
                             })
                     })
                 },
-                {
+                list_workspaces: {
+                    let service = self.clone();
+                    Rc::new(move || {
+                        service.workspace_records.with_untracked(|workspaces| {
+                            workspaces
+                                .iter()
+                                .filter(|w| {
+                                    !vibex_core::is_bot_home_root_path(&w.workspace.root_path, None)
+                                })
+                                .map(|w| {
+                                    vibex_mobile_ui::screens::forge::ForgeWorkspaceOptionView {
+                                        id: w.workspace.id.as_str().to_string(),
+                                        label: w.project.name.clone(),
+                                        detail: w.git_branch.clone().unwrap_or_default(),
+                                    }
+                                })
+                                .collect()
+                        })
+                    })
+                },
+                on_start_prompt: {
                     let service = self.clone();
                     Rc::new(move |title: String, prompt: String| {
                         service.open_new_session();
@@ -2309,7 +2329,11 @@ impl SessionService {
                         service.new_prompt.set(prompt);
                     })
                 },
-            ),
+                on_open_session: {
+                    let service = self.clone();
+                    Rc::new(move |id: String| service.open(&id))
+                },
+            }),
         }
     }
 

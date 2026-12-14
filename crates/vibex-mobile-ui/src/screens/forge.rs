@@ -204,13 +204,31 @@ pub struct ForgeCheckRowView {
     pub run_id: Option<u64>,
 }
 
-/// One timeline comment row inside L2 PR / Issue detail.
+/// One workspace scope option presented in the L1 workspace switcher sheet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForgeWorkspaceOptionView {
+    pub id: String,
+    pub label: String,
+    pub detail: String,
+}
+
+/// One timeline or review comment row inside L2 PR / Issue detail.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForgeCommentRowView {
     pub id: String,
     pub author: String,
     pub body: String,
     pub created_at: String,
+}
+
+/// One file/line-anchored code review thread inside L2 PR detail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForgeReviewThreadView {
+    pub id: String,
+    pub path: String,
+    pub line: Option<u32>,
+    pub is_resolved: bool,
+    pub comments: Vec<ForgeCommentRowView>,
 }
 
 /// One changed file row inside L2 PR detail with server-persisted `Viewed` state.
@@ -242,7 +260,9 @@ pub struct ForgePrDetailView {
     pub can_approve: bool,
     pub checks: Vec<ForgeCheckRowView>,
     pub comments: Vec<ForgeCommentRowView>,
+    pub review_threads: Vec<ForgeReviewThreadView>,
     pub files: Vec<ForgeDiffFileRowView>,
+    pub linked_session_ids: Vec<String>,
 }
 
 /// Full L2 Issue detail view model.
@@ -257,6 +277,9 @@ pub struct ForgeIssueDetailView {
     pub labels: Vec<String>,
     pub comments: Vec<ForgeCommentRowView>,
     pub linked_session_count: usize,
+    pub linked_session_ids: Vec<String>,
+    pub linked_pr_numbers: Vec<u64>,
+    pub linked_bot_item_ids: Vec<String>,
 }
 
 /// Which detail or action-sheet layer is currently pushed above the L1 Repo Hub list.
@@ -267,6 +290,7 @@ pub enum ForgeDetailKind {
     Pr(Box<ForgePrDetailView>),
     Issue(Box<ForgeIssueDetailView>),
     CreatePr,
+    CreateIssue,
     ConfirmMerge {
         pr_number: u64,
         title: String,
@@ -293,6 +317,8 @@ pub struct ForgeHost {
     pub open: Signal<bool>,
     pub corner_status_tone: Signal<Option<ForgeTone>>,
     pub repo_label: Signal<Option<SharedString>>,
+    pub workspaces: Signal<Vec<ForgeWorkspaceOptionView>>,
+    pub active_workspace_id: Signal<Option<String>>,
     pub readiness_notice: Signal<Option<SharedString>>,
     pub stale: Signal<bool>,
     pub busy: Signal<bool>,
@@ -302,6 +328,8 @@ pub struct ForgeHost {
     pub available_tabs: Signal<Vec<ForgeTabView>>,
     pub active_tab: Signal<ForgeTabView>,
     pub state_filter: Signal<ForgeStateFilter>,
+    pub search_query: Signal<String>,
+    pub review_requested_only: Signal<bool>,
     pub prs: Signal<Vec<ForgePrRowView>>,
     pub issues: Signal<Vec<ForgeIssueRowView>>,
     pub ci_runs: Signal<Vec<ForgeCiRowView>>,
@@ -315,17 +343,25 @@ pub struct ForgeHost {
     pub create_pr_base: Signal<String>,
     pub create_pr_head: Signal<String>,
     pub create_pr_draft: Signal<bool>,
+    pub create_issue_title: Signal<String>,
+    pub create_issue_body: Signal<String>,
     pub on_open: Rc<dyn Fn()>,
     pub on_close: Rc<dyn Fn()>,
     pub on_refresh: Rc<dyn Fn()>,
     pub on_load_more: Rc<dyn Fn()>,
+    pub on_select_workspace: Rc<dyn Fn(String)>,
     pub on_select_tab: Rc<dyn Fn(ForgeTabView)>,
     pub on_select_filter: Rc<dyn Fn(ForgeStateFilter)>,
+    pub on_submit_search: Rc<dyn Fn()>,
+    pub on_toggle_review_requested: Rc<dyn Fn()>,
     pub on_open_pr: Rc<dyn Fn(u64)>,
     pub on_open_issue: Rc<dyn Fn(u64)>,
+    pub on_open_session: Rc<dyn Fn(String)>,
     pub on_back_detail: Rc<dyn Fn()>,
     pub on_open_create_pr: Rc<dyn Fn()>,
     pub on_submit_create_pr: Rc<dyn Fn()>,
+    pub on_open_create_issue: Rc<dyn Fn()>,
+    pub on_submit_create_issue: Rc<dyn Fn()>,
     pub on_post_comment: PostCommentCallback,
     pub on_open_submit_review: OpenSubmitReviewCallback,
     pub on_submit_review: SubmitReviewCallback,
@@ -334,6 +370,7 @@ pub struct ForgeHost {
     pub on_quote_comment: QuoteCommentCallback,
     pub on_toggle_file_viewed: ToggleFileViewedCallback,
     pub on_load_failed_log: Rc<dyn Fn(u64)>,
+    pub on_rerun_ci: Rc<dyn Fn(u64)>,
     pub on_fix_ci: Rc<dyn Fn(u64)>,
     pub on_work_on_issue: Rc<dyn Fn(u64)>,
     pub on_handoff_issue_to_bot: Rc<dyn Fn(u64)>,
@@ -346,6 +383,8 @@ impl ForgeHost {
             open: signal(false),
             corner_status_tone: signal(None),
             repo_label: signal(None),
+            workspaces: signal(Vec::new()),
+            active_workspace_id: signal(None),
             readiness_notice: signal(None),
             stale: signal(false),
             busy: signal(false),
@@ -360,6 +399,8 @@ impl ForgeHost {
             ]),
             active_tab: signal(ForgeTabView::PullRequests),
             state_filter: signal(ForgeStateFilter::Open),
+            search_query: signal(String::new()),
+            review_requested_only: signal(false),
             prs: signal(Vec::new()),
             issues: signal(Vec::new()),
             ci_runs: signal(Vec::new()),
@@ -373,17 +414,25 @@ impl ForgeHost {
             create_pr_base: signal(String::new()),
             create_pr_head: signal(String::new()),
             create_pr_draft: signal(false),
+            create_issue_title: signal(String::new()),
+            create_issue_body: signal(String::new()),
             on_open: Rc::new(|| {}),
             on_close: Rc::new(|| {}),
             on_refresh: Rc::new(|| {}),
             on_load_more: Rc::new(|| {}),
+            on_select_workspace: Rc::new(|_| {}),
             on_select_tab: Rc::new(|_| {}),
             on_select_filter: Rc::new(|_| {}),
+            on_submit_search: Rc::new(|| {}),
+            on_toggle_review_requested: Rc::new(|| {}),
             on_open_pr: Rc::new(|_| {}),
             on_open_issue: Rc::new(|_| {}),
+            on_open_session: Rc::new(|_| {}),
             on_back_detail: Rc::new(|| {}),
             on_open_create_pr: Rc::new(|| {}),
             on_submit_create_pr: Rc::new(|| {}),
+            on_open_create_issue: Rc::new(|| {}),
+            on_submit_create_issue: Rc::new(|| {}),
             on_post_comment: Rc::new(|_, _| {}),
             on_open_submit_review: Rc::new(|_, _, _| {}),
             on_submit_review: Rc::new(|_, _, _| {}),
@@ -392,6 +441,7 @@ impl ForgeHost {
             on_quote_comment: Rc::new(|_, _| {}),
             on_toggle_file_viewed: Rc::new(|_, _, _| {}),
             on_load_failed_log: Rc::new(|_| {}),
+            on_rerun_ci: Rc::new(|_| {}),
             on_fix_ci: Rc::new(|_| {}),
             on_work_on_issue: Rc::new(|_| {}),
             on_handoff_issue_to_bot: Rc::new(|_| {}),
@@ -496,6 +546,8 @@ pub fn repo_hub_page(host: ForgeHost) -> impl IntoElement {
     let detail = host.detail;
     let busy = host.busy;
     let repo_label = host.repo_label;
+    let workspaces = host.workspaces;
+    let active_workspace_id = host.active_workspace_id;
     let stale = host.stale;
     let error = host.error;
     let notice = host.notice;
@@ -506,7 +558,9 @@ pub fn repo_hub_page(host: ForgeHost) -> impl IntoElement {
     let on_close = host.on_close.clone();
     let on_back_detail = host.on_back_detail.clone();
     let on_refresh = host.on_refresh.clone();
+    let on_select_workspace = host.on_select_workspace.clone();
     let on_open_create_pr = host.on_open_create_pr.clone();
+    let on_open_create_issue = host.on_open_create_issue.clone();
     let on_select_tab = host.on_select_tab.clone();
 
     view()
@@ -557,6 +611,9 @@ pub fn repo_hub_page(host: ForgeHost) -> impl IntoElement {
                                     "建立合併請求",
                                 )
                                 .to_string(),
+                                ForgeDetailKind::CreateIssue => {
+                                    copy::text("Create Issue", "创建议题", "建立議題").to_string()
+                                }
                                 ForgeDetailKind::ConfirmMerge { pr_number, .. } => {
                                     format!(
                                         "{} #{pr_number}",
@@ -576,19 +633,98 @@ pub fn repo_hub_page(host: ForgeHost) -> impl IntoElement {
                             .text_color(theme::foreground),
                         )
                         .child(when(
-                            move || repo_label.with(Option::is_some) || stale.get(),
                             move || {
-                                text(move || {
-                                    let base = repo_label.get().unwrap_or_default();
-                                    if stale.get() {
-                                        format!("{base} · {}", copy::text("Cached", "缓存", "快取"))
-                                    } else {
-                                        base.to_string()
-                                    }
-                                })
-                                .truncate()
-                                .text_size(px(theme::font_hint()))
-                                .text_color(theme::text_muted)
+                                repo_label.with(Option::is_some)
+                                    || stale.get()
+                                    || workspaces.with(|w| w.len() > 1)
+                            },
+                            {
+                                let on_select_workspace = on_select_workspace.clone();
+                                move || {
+                                    let on_select_workspace = on_select_workspace.clone();
+                                    button()
+                                        .on_press(move || {
+                                            if !matches!(
+                                                detail.get_untracked(),
+                                                ForgeDetailKind::None
+                                            ) {
+                                                return;
+                                            }
+                                            let options = workspaces.get_untracked();
+                                            if options.len() <= 1 {
+                                                return;
+                                            }
+                                            let current_id = active_workspace_id.get_untracked();
+                                            let on_select_workspace = on_select_workspace.clone();
+                                            spawn(async move {
+                                                let mut dlg = nsh_base::alert_dialog()
+                                                    .title(copy::text(
+                                                        "Select Workspace",
+                                                        "选择工作区",
+                                                        "選擇工作區",
+                                                    ))
+                                                    .cancel(
+                                                        "cancel",
+                                                        copy::text("Cancel", "取消", "取消"),
+                                                    );
+                                                for ws in &options {
+                                                    let marker = if current_id.as_deref()
+                                                        == Some(ws.id.as_str())
+                                                    {
+                                                        "✓ "
+                                                    } else {
+                                                        ""
+                                                    };
+                                                    let label = if ws.detail.is_empty() {
+                                                        format!("{marker}{}", ws.label)
+                                                    } else {
+                                                        format!(
+                                                            "{marker}{} · {}",
+                                                            ws.label, ws.detail
+                                                        )
+                                                    };
+                                                    dlg = dlg.action(ws.id.clone(), label);
+                                                }
+                                                if let Ok(ans) = dlg.show().await
+                                                    && let Some(selected) = ans.action
+                                                    && selected != "cancel"
+                                                {
+                                                    on_select_workspace(selected.to_string());
+                                                }
+                                            });
+                                        })
+                                        .child(
+                                            text(move || {
+                                                let base = repo_label.get().unwrap_or_else(|| {
+                                                    copy::text(
+                                                        "Switch workspace",
+                                                        "切换工作区",
+                                                        "切換工作區",
+                                                    )
+                                                    .into()
+                                                });
+                                                let suffix = if workspaces.with(|w| w.len() > 1)
+                                                    && detail
+                                                        .with(|d| matches!(d, ForgeDetailKind::None))
+                                                {
+                                                    " ▾"
+                                                } else {
+                                                    ""
+                                                };
+                                                if stale.get() {
+                                                    format!(
+                                                        "{base}{suffix} · {}",
+                                                        copy::text("Cached", "缓存", "快取")
+                                                    )
+                                                } else {
+                                                    format!("{base}{suffix}")
+                                                }
+                                            })
+                                            .truncate()
+                                            .text_size(px(theme::font_hint()))
+                                            .text_color(theme::text_muted),
+                                        )
+                                }
                             },
                         )),
                 )
@@ -596,50 +732,89 @@ pub fn repo_hub_page(host: ForgeHost) -> impl IntoElement {
                     move || detail.with(|d| matches!(d, ForgeDetailKind::None)),
                     {
                         let on_open_create_pr = on_open_create_pr.clone();
+                        let on_open_create_issue = on_open_create_issue.clone();
                         move || {
                             let on_open_create_pr = on_open_create_pr.clone();
+                            let on_open_create_issue = on_open_create_issue.clone();
                             surface::ghost_button(
                                 icon!("plus"),
-                                copy::text("Create Pull Request", "创建合并请求", "建立合併請求"),
-                                move || on_open_create_pr(),
+                                copy::text("Create", "新建", "新增"),
+                                move || {
+                                    if active_tab.get_untracked() == ForgeTabView::Issues {
+                                        on_open_create_issue();
+                                    } else {
+                                        on_open_create_pr();
+                                    }
+                                },
                             )
+                            .disabled(move || stale.get())
                         }
                     },
                 ))
                 .child(when(
-                    move || {
-                        detail.with(|d| matches!(d, ForgeDetailKind::None))
-                            && available_tabs.with(|tabs| tabs.contains(&ForgeTabView::Releases))
-                    },
+                    move || detail.with(|d| matches!(d, ForgeDetailKind::None)),
                     {
                         let on_select_tab = on_select_tab.clone();
+                        let on_open_create_pr = on_open_create_pr.clone();
+                        let on_open_create_issue = on_open_create_issue.clone();
                         move || {
                             let on_select_tab = on_select_tab.clone();
+                            let on_open_create_pr = on_open_create_pr.clone();
+                            let on_open_create_issue = on_open_create_issue.clone();
                             surface::ghost_button(
                                 icon!("ellipsis"),
-                                copy::text("More sections", "更多分区", "更多分區"),
+                                copy::text("More", "更多", "更多"),
                                 move || {
                                     let on_select_tab = on_select_tab.clone();
+                                    let on_open_create_pr = on_open_create_pr.clone();
+                                    let on_open_create_issue = on_open_create_issue.clone();
                                     let viewing_releases =
                                         active_tab.get_untracked() == ForgeTabView::Releases;
+                                    let has_releases = available_tabs
+                                        .with_untracked(|tabs| tabs.contains(&ForgeTabView::Releases));
+                                    let has_issues = available_tabs
+                                        .with_untracked(|tabs| tabs.contains(&ForgeTabView::Issues));
+                                    let is_stale = stale.get_untracked();
                                     spawn(async move {
                                         let mut dlg = nsh_base::alert_dialog()
                                             .title(copy::text(
-                                                "Repo Hub Sections",
-                                                "仓库中心分区",
-                                                "倉庫中心分區",
+                                                "Repo Hub",
+                                                "仓库中心",
+                                                "倉庫中心",
                                             ))
                                             .cancel("cancel", copy::text("Cancel", "取消", "取消"));
-                                        if viewing_releases {
+                                        if has_releases {
+                                            if viewing_releases {
+                                                dlg = dlg.action(
+                                                    "prs",
+                                                    copy::text(
+                                                        "Pull Requests",
+                                                        "合并请求",
+                                                        "合併請求",
+                                                    ),
+                                                );
+                                            } else {
+                                                dlg = dlg.action(
+                                                    "releases",
+                                                    copy::text("Releases", "发布", "發布"),
+                                                );
+                                            }
+                                        }
+                                        if !is_stale {
                                             dlg = dlg.action(
-                                                "prs",
-                                                copy::text("Pull Requests", "合并请求", "合併請求"),
+                                                "create_pr",
+                                                copy::text(
+                                                    "New Pull Request",
+                                                    "新建合并请求",
+                                                    "新增合併請求",
+                                                ),
                                             );
-                                        } else {
-                                            dlg = dlg.action(
-                                                "releases",
-                                                copy::text("Releases", "发布", "發布"),
-                                            );
+                                            if has_issues {
+                                                dlg = dlg.action(
+                                                    "create_issue",
+                                                    copy::text("New Issue", "新建议题", "新增議題"),
+                                                );
+                                            }
                                         }
                                         if let Ok(ans) = dlg.show().await {
                                             match ans.action.as_deref() {
@@ -649,6 +824,8 @@ pub fn repo_hub_page(host: ForgeHost) -> impl IntoElement {
                                                 Some("prs") => {
                                                     on_select_tab(ForgeTabView::PullRequests);
                                                 }
+                                                Some("create_pr") => on_open_create_pr(),
+                                                Some("create_issue") => on_open_create_issue(),
                                                 _ => {}
                                             }
                                         }
@@ -667,6 +844,28 @@ pub fn repo_hub_page(host: ForgeHost) -> impl IntoElement {
                     .disabled(move || busy.get()),
                 ),
         )
+        // Offline / rate-limit cached read-only banner
+        .child(when(
+            move || stale.get(),
+            move || {
+                view()
+                    .flex_shrink_0()
+                    .mx(px(theme::SPACING_MD))
+                    .mb(px(theme::SPACING_SM))
+                    .p(px(theme::SPACING_SM))
+                    .rounded(px(theme::RADIUS_CHIP))
+                    .bg(move || theme::tint(theme::accent_yellow()))
+                    .child(
+                        text(copy::text(
+                            "Showing cached data (offline or rate-limited). Write actions are disabled until refreshed.",
+                            "当前展示缓存数据（离线或触发限流），刷新恢复前写操作已禁用。",
+                            "目前顯示快取資料（離線或觸發限流），重新整理恢復前寫入操作已停用。",
+                        ))
+                        .text_size(px(theme::font_hint()))
+                        .text_color(theme::accent_yellow),
+                    )
+            },
+        ))
         // Readiness / error / status banners
         .child(when(
             move || readiness_notice.with(Option::is_some),
@@ -719,7 +918,7 @@ pub fn repo_hub_page(host: ForgeHost) -> impl IntoElement {
                     )
             },
         ))
-        // Body: L1 list vs L2 PR/Issue detail vs L3 Create PR / Merge / Review sheets
+        // Body: L1 list vs L2 PR/Issue detail vs L3 Create PR / Issue / Merge / Review sheets
         .child(
             view()
                 .flex_1()
@@ -754,6 +953,13 @@ pub fn repo_hub_page(host: ForgeHost) -> impl IntoElement {
                     },
                 ))
                 .child(when(
+                    move || detail.with(|d| matches!(d, ForgeDetailKind::CreateIssue)),
+                    {
+                        let host = host.clone();
+                        move || l3_create_issue_view(host.clone())
+                    },
+                ))
+                .child(when(
                     move || detail.with(|d| matches!(d, ForgeDetailKind::ConfirmMerge { .. })),
                     {
                         let host = host.clone();
@@ -778,19 +984,25 @@ fn l1_list_view(host: ForgeHost) -> impl IntoElement {
     let available_tabs = host.available_tabs;
     let active_tab = host.active_tab;
     let state_filter = host.state_filter;
+    let search_query = host.search_query;
+    let review_requested_only = host.review_requested_only;
     let prs = host.prs;
     let issues = host.issues;
     let ci_runs = host.ci_runs;
     let releases = host.releases;
+    let stale = host.stale;
     let busy = host.busy;
     let has_more = host.has_more;
     let failed_log_tail = host.failed_log_tail;
 
     let on_select_tab = host.on_select_tab.clone();
     let on_select_filter = host.on_select_filter.clone();
+    let on_submit_search = host.on_submit_search.clone();
+    let on_toggle_review_requested = host.on_toggle_review_requested.clone();
     let on_open_pr = host.on_open_pr.clone();
     let on_open_issue = host.on_open_issue.clone();
     let on_load_failed_log = host.on_load_failed_log.clone();
+    let on_rerun_ci = host.on_rerun_ci.clone();
     let on_load_more = host.on_load_more.clone();
 
     view()
@@ -851,6 +1063,43 @@ fn l1_list_view(host: ForgeHost) -> impl IntoElement {
                     ))
             }
         }))
+        // Search bar (PRs & Issues only)
+        .child(when(
+            move || {
+                matches!(
+                    active_tab.get(),
+                    ForgeTabView::PullRequests | ForgeTabView::Issues
+                )
+            },
+            {
+                let on_submit_search = on_submit_search.clone();
+                move || {
+                    let on_submit_search = on_submit_search.clone();
+                    view()
+                        .flex_shrink_0()
+                        .px(px(theme::SPACING_MD))
+                        .pb(px(theme::SPACING_SM))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(theme::SPACING_SM))
+                        .child(
+                            field::text_field_well(
+                                search_query,
+                                copy::text("Search…", "搜索…", "搜尋…"),
+                            )
+                            .flex_1(),
+                        )
+                        .child(
+                            action::tonal(copy::text("Search", "搜索", "搜尋"), move || {
+                                dismiss_keyboard();
+                                on_submit_search();
+                            })
+                            .h(px(theme::SEGMENT_HEIGHT))
+                            .disabled(move || busy.get()),
+                        )
+                }
+            },
+        ))
         // Filter chips (PRs & Issues only)
         .child(when(
             move || {
@@ -861,9 +1110,12 @@ fn l1_list_view(host: ForgeHost) -> impl IntoElement {
             },
             {
                 let on_select_filter = on_select_filter.clone();
+                let on_toggle_review_requested = on_toggle_review_requested.clone();
                 move || {
                     let on_select_filter = on_select_filter.clone();
-                    let filters = if active_tab.get() == ForgeTabView::PullRequests {
+                    let on_toggle_review_requested = on_toggle_review_requested.clone();
+                    let is_prs = active_tab.get() == ForgeTabView::PullRequests;
+                    let filters = if is_prs {
                         vec![
                             ForgeStateFilter::Open,
                             ForgeStateFilter::Merged,
@@ -882,6 +1134,7 @@ fn l1_list_view(host: ForgeHost) -> impl IntoElement {
                         .px(px(theme::SPACING_MD))
                         .pb(px(theme::SPACING_SM))
                         .flex_row()
+                        .flex_wrap()
                         .gap(px(theme::SPACING_XS))
                         .children(filters.into_iter().map(move |filter| {
                             let on_select_filter = on_select_filter.clone();
@@ -911,6 +1164,38 @@ fn l1_list_view(host: ForgeHost) -> impl IntoElement {
                                             }
                                         }),
                                 )
+                        }))
+                        .child(when(move || is_prs, {
+                            let on_toggle_review_requested = on_toggle_review_requested.clone();
+                            move || {
+                                let on_toggle_review_requested = on_toggle_review_requested.clone();
+                                button()
+                                    .on_press(move || on_toggle_review_requested())
+                                    .h(px(30.0))
+                                    .px(px(theme::SPACING_MD))
+                                    .rounded_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(move || {
+                                        if review_requested_only.get() {
+                                            theme::action_primary()
+                                        } else {
+                                            theme::fill()
+                                        }
+                                    })
+                                    .child(
+                                        text(copy::text("Review Req", "待审阅", "待審閱"))
+                                            .text_size(px(theme::font_caption()))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || {
+                                                if review_requested_only.get() {
+                                                    theme::action_primary_label()
+                                                } else {
+                                                    theme::foreground()
+                                                }
+                                            }),
+                                    )
+                            }
                         }))
                 }
             },
@@ -992,8 +1277,10 @@ fn l1_list_view(host: ForgeHost) -> impl IntoElement {
                     // CI Runs list
                     .child(when(move || active_tab.get() == ForgeTabView::CiRuns, {
                         let on_load_failed_log = on_load_failed_log.clone();
+                        let on_rerun_ci = on_rerun_ci.clone();
                         move || {
                             let on_load_failed_log = on_load_failed_log.clone();
+                            let on_rerun_ci = on_rerun_ci.clone();
                             view()
                                 .flex_col()
                                 .gap(px(theme::SPACING_SM))
@@ -1015,7 +1302,14 @@ fn l1_list_view(host: ForgeHost) -> impl IntoElement {
                                     |run| run.run_id,
                                     move |run, _| {
                                         let on_load_failed_log = on_load_failed_log.clone();
-                                        ci_row_card(run.get(), on_load_failed_log)
+                                        let on_rerun_ci = on_rerun_ci.clone();
+                                        ci_row_card(
+                                            run.get(),
+                                            stale,
+                                            busy,
+                                            on_load_failed_log,
+                                            on_rerun_ci,
+                                        )
                                     },
                                 ))
                                 .child(when(
@@ -1096,6 +1390,7 @@ fn l1_list_view(host: ForgeHost) -> impl IntoElement {
 fn l2_pr_detail_view(host: ForgeHost) -> impl IntoElement {
     let detail = host.detail;
     let busy = host.busy;
+    let stale = host.stale;
     let comment_draft = host.comment_draft;
     let failed_log_tail = host.failed_log_tail;
     let sub_tab = signal(0_u8); // 0 = Overview, 1 = Checks, 2 = Files
@@ -1106,7 +1401,9 @@ fn l2_pr_detail_view(host: ForgeHost) -> impl IntoElement {
     let on_quote_comment = host.on_quote_comment.clone();
     let on_toggle_file_viewed = host.on_toggle_file_viewed.clone();
     let on_load_failed_log = host.on_load_failed_log.clone();
+    let on_rerun_ci = host.on_rerun_ci.clone();
     let on_fix_ci = host.on_fix_ci.clone();
+    let on_open_session = host.on_open_session.clone();
 
     let pr = match detail.get() {
         ForgeDetailKind::Pr(pr) => *pr,
@@ -1117,6 +1414,7 @@ fn l2_pr_detail_view(host: ForgeHost) -> impl IntoElement {
     let short_sha: String = head_sha.chars().take(7).collect();
     let pr_title = pr.title.clone();
     let can_approve = pr.can_approve;
+    let linked_session_ids = pr.linked_session_ids.clone();
 
     view()
         .flex_1()
@@ -1184,6 +1482,42 @@ fn l2_pr_detail_view(host: ForgeHost) -> impl IntoElement {
                                 .text_size(px(theme::font_caption()))
                                 .text_color(theme::text_muted),
                             )
+                            .child(when(
+                                {
+                                    let linked_session_ids = linked_session_ids.clone();
+                                    move || !linked_session_ids.is_empty()
+                                },
+                                {
+                                    let linked_session_ids = linked_session_ids.clone();
+                                    let on_open_session = on_open_session.clone();
+                                    move || {
+                                        let on_open_session = on_open_session.clone();
+                                        view()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap(px(theme::SPACING_XS))
+                                            .children(linked_session_ids.clone().into_iter().map(
+                                                move |sid| {
+                                                    let on_open_session = on_open_session.clone();
+                                                    let short_id: String =
+                                                        sid.chars().take(8).collect();
+                                                    action::tonal(
+                                                        format!(
+                                                            "{} {short_id}",
+                                                            copy::text(
+                                                                "Session",
+                                                                "会话",
+                                                                "工作階段"
+                                                            )
+                                                        ),
+                                                        move || on_open_session(sid.clone()),
+                                                    )
+                                                    .h(px(28.0))
+                                                },
+                                            ))
+                                    }
+                                },
+                            ))
                             // Primary action strip: Fix CI / Review (L3 Sheet) / Merge (L3 Sheet)
                             .child(
                                 view()
@@ -1215,6 +1549,7 @@ fn l2_pr_detail_view(host: ForgeHost) -> impl IntoElement {
                                             },
                                         )
                                         .h(px(theme::SEGMENT_HEIGHT))
+                                        .disabled(move || busy.get() || stale.get())
                                     })
                                     .child(when(move || pr.can_merge, {
                                         let on_open_confirm_merge = on_open_confirm_merge.clone();
@@ -1236,6 +1571,7 @@ fn l2_pr_detail_view(host: ForgeHost) -> impl IntoElement {
                                                 },
                                             )
                                             .h(px(theme::SEGMENT_HEIGHT))
+                                            .disabled(move || busy.get() || stale.get())
                                         }
                                     })),
                             ),
@@ -1243,10 +1579,12 @@ fn l2_pr_detail_view(host: ForgeHost) -> impl IntoElement {
                     // Overview sub-tab
                     .child(when(move || sub_tab.get() == 0, {
                         let body = pr.body.clone();
+                        let review_threads = pr.review_threads.clone();
                         let comments = pr.comments.clone();
                         let on_quote_comment = on_quote_comment.clone();
                         move || {
                             let on_quote_comment = on_quote_comment.clone();
+                            let on_quote_thread = on_quote_comment.clone();
                             view()
                                 .flex_col()
                                 .gap(px(theme::SPACING_SM))
@@ -1266,6 +1604,9 @@ fn l2_pr_detail_view(host: ForgeHost) -> impl IntoElement {
                                         }
                                     },
                                 ))
+                                .children(review_threads.clone().into_iter().map(move |thread| {
+                                    review_thread_card(thread, on_quote_thread.clone())
+                                }))
                                 .children(
                                     comments
                                         .clone()
@@ -1278,13 +1619,18 @@ fn l2_pr_detail_view(host: ForgeHost) -> impl IntoElement {
                     .child(when(move || sub_tab.get() == 1, {
                         let checks = pr.checks.clone();
                         let on_load_failed_log = on_load_failed_log.clone();
+                        let on_rerun_ci = on_rerun_ci.clone();
+                        let on_fix_ci = on_fix_ci.clone();
                         move || {
                             let on_load_failed_log = on_load_failed_log.clone();
+                            let on_rerun_ci = on_rerun_ci.clone();
+                            let on_fix_ci = on_fix_ci.clone();
                             view()
                                 .flex_col()
                                 .gap(px(theme::SPACING_SM))
                                 .children(checks.clone().into_iter().map(move |chk| {
                                     let on_load_failed_log = on_load_failed_log.clone();
+                                    let on_rerun_ci = on_rerun_ci.clone();
                                     let tone = chk.tone;
                                     let run_id = chk.run_id;
                                     surface::card()
@@ -1319,22 +1665,69 @@ fn l2_pr_detail_view(host: ForgeHost) -> impl IntoElement {
                                             move || tone == ForgeTone::Danger && run_id.is_some(),
                                             move || {
                                                 let on_load_failed_log = on_load_failed_log.clone();
+                                                let on_rerun_ci = on_rerun_ci.clone();
                                                 let rid = run_id.unwrap_or(0);
-                                                action::link(
-                                                    copy::text("Logs", "日志", "日誌"),
-                                                    move || on_load_failed_log(rid),
-                                                )
+                                                view()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(theme::SPACING_SM))
+                                                        .child(action::link(
+                                                            copy::text("Logs", "日志", "日誌"),
+                                                            move || on_load_failed_log(rid),
+                                                        ))
+                                                        .child(
+                                                            action::link(
+                                                                copy::text("Rerun", "重跑", "重跑"),
+                                                                move || on_rerun_ci(rid),
+                                                            )
+                                                            .disabled(move || {
+                                                                busy.get() || stale.get()
+                                                            }),
+                                                        )
                                             },
                                         ))
                                 }))
                                 .child(when(
                                     move || failed_log_tail.with(Option::is_some),
                                     move || {
-                                        surface::card().p(px(theme::SPACING_MD)).child(
-                                            text(move || failed_log_tail.get().unwrap_or_default())
+                                        let on_fix_ci = on_fix_ci.clone();
+                                        surface::card()
+                                            .p(px(theme::SPACING_MD))
+                                            .gap(px(theme::SPACING_SM))
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        text(copy::text(
+                                                            "Failed CI Log Tail",
+                                                            "失败 CI 日志尾部",
+                                                            "失敗 CI 日誌尾部",
+                                                        ))
+                                                        .text_size(px(theme::font_caption()))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme::accent_red),
+                                                    )
+                                                    .child(
+                                                        action::tonal_danger(
+                                                            copy::text(
+                                                                "Fix CI",
+                                                                "修复 CI",
+                                                                "修復 CI",
+                                                            ),
+                                                            move || on_fix_ci(pr_number),
+                                                        )
+                                                        .h(px(30.0)),
+                                                    ),
+                                            )
+                                            .child(
+                                                text(move || {
+                                                    failed_log_tail.get().unwrap_or_default()
+                                                })
                                                 .text_size(px(theme::font_hint()))
                                                 .text_color(theme::foreground),
-                                        )
+                                            )
                                     },
                                 ))
                         }
@@ -1479,25 +1872,37 @@ fn l2_pr_detail_view(host: ForgeHost) -> impl IntoElement {
             ),
         )
         // Sticky comment composer
-        .child(comment_composer_bar(comment_draft, busy, move || {
-            on_post_comment(true, pr_number);
-        }))
+        .child(comment_composer_bar(
+            comment_draft,
+            busy,
+            stale,
+            move || {
+                on_post_comment(true, pr_number);
+            },
+        ))
         .into_element()
 }
 
 fn l2_issue_detail_view(host: ForgeHost) -> impl IntoElement {
     let detail = host.detail;
     let busy = host.busy;
+    let stale = host.stale;
     let comment_draft = host.comment_draft;
     let on_post_comment = host.on_post_comment.clone();
     let on_work_on_issue = host.on_work_on_issue.clone();
     let on_handoff_issue_to_bot = host.on_handoff_issue_to_bot.clone();
+    let on_open_session = host.on_open_session.clone();
+    let on_open_pr = host.on_open_pr.clone();
 
     let issue = match detail.get() {
         ForgeDetailKind::Issue(issue) => *issue,
         _ => return view().flex_1().into_element(),
     };
     let issue_number = issue.number;
+    let labels = issue.labels.clone();
+    let linked_session_ids = issue.linked_session_ids.clone();
+    let linked_pr_numbers = issue.linked_pr_numbers.clone();
+    let linked_bot_count = issue.linked_bot_item_ids.len();
 
     view()
         .flex_1()
@@ -1526,6 +1931,107 @@ fn l2_issue_detail_view(host: ForgeHost) -> impl IntoElement {
                                     .text_size(px(theme::font_caption()))
                                     .text_color(theme::text_muted),
                             )
+                            .child(when(
+                                {
+                                    let labels = labels.clone();
+                                    move || !labels.is_empty()
+                                },
+                                {
+                                    let labels = labels.clone();
+                                    move || {
+                                        view()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap(px(theme::SPACING_XS))
+                                            .children(labels.clone().into_iter().map(|lbl| {
+                                                view()
+                                                    .px(px(theme::SPACING_SM))
+                                                    .py(px(2.0))
+                                                    .rounded(px(theme::RADIUS_CHIP))
+                                                    .bg(theme::fill)
+                                                    .child(
+                                                        text(lbl)
+                                                            .text_size(px(theme::font_hint()))
+                                                            .text_color(theme::text_secondary),
+                                                    )
+                                            }))
+                                    }
+                                },
+                            ))
+                            .child(when(
+                                {
+                                    let has_links = !linked_session_ids.is_empty()
+                                        || !linked_pr_numbers.is_empty()
+                                        || linked_bot_count > 0;
+                                    move || has_links
+                                },
+                                {
+                                    let linked_session_ids = linked_session_ids.clone();
+                                    let linked_pr_numbers = linked_pr_numbers.clone();
+                                    let on_open_session = on_open_session.clone();
+                                    let on_open_pr = on_open_pr.clone();
+                                    move || {
+                                        let on_open_session = on_open_session.clone();
+                                        let on_open_pr = on_open_pr.clone();
+                                        view()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(theme::SPACING_XS))
+                                            .children(linked_pr_numbers.clone().into_iter().map(
+                                                move |pr_num| {
+                                                    let on_open_pr = on_open_pr.clone();
+                                                    action::tonal(
+                                                        format!("PR #{pr_num}"),
+                                                        move || on_open_pr(pr_num),
+                                                    )
+                                                    .h(px(28.0))
+                                                },
+                                            ))
+                                            .children(linked_session_ids.clone().into_iter().map(
+                                                move |sid| {
+                                                    let on_open_session = on_open_session.clone();
+                                                    let short_id: String =
+                                                        sid.chars().take(8).collect();
+                                                    action::tonal(
+                                                        format!(
+                                                            "{} {short_id}",
+                                                            copy::text(
+                                                                "Session",
+                                                                "会话",
+                                                                "工作階段"
+                                                            )
+                                                        ),
+                                                        move || on_open_session(sid.clone()),
+                                                    )
+                                                    .h(px(28.0))
+                                                },
+                                            ))
+                                            .child(when(
+                                                move || linked_bot_count > 0,
+                                                move || {
+                                                    view()
+                                                        .px(px(theme::SPACING_SM))
+                                                        .py(px(4.0))
+                                                        .rounded(px(theme::RADIUS_CHIP))
+                                                        .bg(theme::fill)
+                                                        .child(
+                                                            text(format!(
+                                                                "{} ({linked_bot_count})",
+                                                                copy::text(
+                                                                    "Bot Tasks",
+                                                                    "助手任务",
+                                                                    "助手任務"
+                                                                )
+                                                            ))
+                                                            .text_size(px(theme::font_hint()))
+                                                            .text_color(theme::text_muted),
+                                                        )
+                                                },
+                                            ))
+                                    }
+                                },
+                            ))
                             .child(
                                 view()
                                     .flex_row()
@@ -1543,7 +2049,8 @@ fn l2_issue_detail_view(host: ForgeHost) -> impl IntoElement {
                                             copy::text("Hand Off to Bot", "交给助手", "交給助手"),
                                             move || on_handoff_issue_to_bot(issue_number),
                                         )
-                                        .h(px(theme::SEGMENT_HEIGHT)),
+                                        .h(px(theme::SEGMENT_HEIGHT))
+                                        .disabled(move || busy.get() || stale.get()),
                                     ),
                             ),
                     )
@@ -1566,9 +2073,14 @@ fn l2_issue_detail_view(host: ForgeHost) -> impl IntoElement {
                     .children(issue.comments.into_iter().map(comment_card)),
             ),
         )
-        .child(comment_composer_bar(comment_draft, busy, move || {
-            on_post_comment(false, issue_number);
-        }))
+        .child(comment_composer_bar(
+            comment_draft,
+            busy,
+            stale,
+            move || {
+                on_post_comment(false, issue_number);
+            },
+        ))
         .into_element()
 }
 
@@ -1579,6 +2091,7 @@ fn l3_create_pr_view(host: ForgeHost) -> impl IntoElement {
     let head = host.create_pr_head;
     let draft = host.create_pr_draft;
     let busy = host.busy;
+    let stale = host.stale;
     let on_submit = host.on_submit_create_pr.clone();
 
     scroll().flex_1().min_h(px(0.0)).child(
@@ -1650,8 +2163,47 @@ fn l3_create_pr_view(host: ForgeHost) -> impl IntoElement {
                             },
                         )
                         .h(px(theme::TOUCH_TARGET))
-                        .disabled(move || busy.get() || title.with(|t| t.trim().is_empty())),
+                        .disabled(move || {
+                            busy.get() || stale.get() || title.with(|t| t.trim().is_empty())
+                        }),
                     ),
+            ),
+    )
+}
+
+fn l3_create_issue_view(host: ForgeHost) -> impl IntoElement {
+    let title = host.create_issue_title;
+    let body = host.create_issue_body;
+    let busy = host.busy;
+    let stale = host.stale;
+    let on_submit = host.on_submit_create_issue.clone();
+
+    scroll().flex_1().min_h(px(0.0)).child(
+        view()
+            .w_full()
+            .px(px(theme::SPACING_MD))
+            .pb(px(theme::SPACING_XL))
+            .flex_col()
+            .gap(px(theme::SPACING_MD))
+            .child(field::text_field_well(
+                title,
+                copy::text("Issue title", "议题标题", "議題標題"),
+            ))
+            .child(field::text_field_well(
+                body,
+                copy::text("Description", "描述", "描述"),
+            ))
+            .child(
+                action::solid(
+                    copy::text("Create Issue", "创建议题", "建立議題"),
+                    move || {
+                        dismiss_keyboard();
+                        on_submit();
+                    },
+                )
+                .w_full()
+                .h(px(theme::TOUCH_TARGET))
+                .disabled(move || busy.get() || stale.get() || title.with(|t| t.trim().is_empty())),
             ),
     )
 }
@@ -1659,6 +2211,7 @@ fn l3_create_pr_view(host: ForgeHost) -> impl IntoElement {
 fn l3_confirm_merge_sheet(host: ForgeHost) -> impl IntoElement {
     let detail = host.detail;
     let busy = host.busy;
+    let stale = host.stale;
     let on_merge_pr = host.on_merge_pr.clone();
     let on_back_detail = host.on_back_detail.clone();
 
@@ -1779,7 +2332,7 @@ fn l3_confirm_merge_sheet(host: ForgeHost) -> impl IntoElement {
                             )
                             .h(px(theme::TOUCH_TARGET))
                             .flex_1()
-                            .disabled(move || busy.get())
+                            .disabled(move || busy.get() || stale.get())
                         }),
                 ),
         )
@@ -1789,6 +2342,7 @@ fn l3_confirm_merge_sheet(host: ForgeHost) -> impl IntoElement {
 fn l3_submit_review_sheet(host: ForgeHost) -> impl IntoElement {
     let detail = host.detail;
     let busy = host.busy;
+    let stale = host.stale;
     let on_submit_review = host.on_submit_review.clone();
     let on_back_detail = host.on_back_detail.clone();
 
@@ -1887,6 +2441,7 @@ fn l3_submit_review_sheet(host: ForgeHost) -> impl IntoElement {
                             .flex_1()
                             .disabled(move || {
                                 busy.get()
+                                    || stale.get()
                                     || (event.get() == ForgeReviewEventView::RequestChanges
                                         && review_body.with(|b| b.trim().is_empty()))
                             }),
@@ -2006,7 +2561,13 @@ fn issue_row_card(issue: ForgeIssueRowView, on_open: Rc<dyn Fn(u64)>) -> impl In
         )
 }
 
-fn ci_row_card(run: ForgeCiRowView, on_load_log: Rc<dyn Fn(u64)>) -> impl IntoElement {
+fn ci_row_card(
+    run: ForgeCiRowView,
+    stale: Signal<bool>,
+    busy: Signal<bool>,
+    on_load_log: Rc<dyn Fn(u64)>,
+    on_rerun_ci: Rc<dyn Fn(u64)>,
+) -> impl IntoElement {
     let tone = run.tone;
     let run_id = run.run_id;
     let failing = run.is_failing;
@@ -2045,9 +2606,23 @@ fn ci_row_card(run: ForgeCiRowView, on_load_log: Rc<dyn Fn(u64)>) -> impl IntoEl
             move || failing,
             move || {
                 let on_load_log = on_load_log.clone();
-                action::link(copy::text("Logs", "日志", "日誌"), move || {
-                    on_load_log(run_id);
-                })
+                let on_rerun_ci = on_rerun_ci.clone();
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(theme::SPACING_SM))
+                    .child(action::link(
+                        copy::text("Logs", "日志", "日誌"),
+                        move || {
+                            on_load_log(run_id);
+                        },
+                    ))
+                    .child(
+                        action::link(copy::text("Rerun", "重跑", "重跑"), move || {
+                            on_rerun_ci(run_id);
+                        })
+                        .disabled(move || busy.get() || stale.get()),
+                    )
             },
         ))
 }
@@ -2091,6 +2666,89 @@ fn comment_card(comment: ForgeCommentRowView) -> impl IntoElement {
         )
 }
 
+fn review_thread_card(
+    thread: ForgeReviewThreadView,
+    on_quote: QuoteCommentCallback,
+) -> impl IntoElement {
+    let location = match thread.line {
+        Some(line) => format!("{}:{line}", thread.path),
+        None => thread.path.clone(),
+    };
+    let status_label = if thread.is_resolved {
+        copy::text("Resolved", "已解决", "已解決")
+    } else {
+        copy::text("Open Thread", "评审讨论", "評審討論")
+    };
+    let resolved = thread.is_resolved;
+    surface::card()
+        .p(px(theme::SPACING_MD))
+        .gap(px(theme::SPACING_SM))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(theme::SPACING_SM))
+                .child(
+                    text(location)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(theme::font_hint()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::foreground),
+                )
+                .child(
+                    text(status_label)
+                        .text_size(px(theme::font_hint()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if resolved {
+                                theme::accent_success()
+                            } else {
+                                theme::accent_yellow()
+                            }
+                        }),
+                ),
+        )
+        .children(thread.comments.into_iter().map(move |comment| {
+            let on_quote = on_quote.clone();
+            let author = comment.author.clone();
+            let body = comment.body.clone();
+            view()
+                .flex_col()
+                .gap(px(theme::SPACING_XS))
+                .pt(px(theme::SPACING_XS))
+                .border_t_1()
+                .border_color(theme::hairline)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(theme::SPACING_SM))
+                        .child(
+                            text(format!("{} · {}", comment.author, comment.created_at))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(theme::font_hint()))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_muted),
+                        )
+                        .child(action::link(
+                            copy::text("Quote to Session", "引用到会话", "引用到工作階段"),
+                            move || on_quote(author.clone(), body.clone()),
+                        )),
+                )
+                .child(
+                    text(comment.body)
+                        .text_size(px(theme::font_detail()))
+                        .text_color(theme::foreground),
+                )
+        }))
+}
+
 fn pr_comment_card(
     comment: ForgeCommentRowView,
     on_quote: QuoteCommentCallback,
@@ -2130,6 +2788,7 @@ fn pr_comment_card(
 fn comment_composer_bar(
     draft: Signal<String>,
     busy: Signal<bool>,
+    stale: Signal<bool>,
     on_send: impl Fn() + 'static,
 ) -> impl IntoElement {
     view()
@@ -2152,7 +2811,7 @@ fn comment_composer_bar(
                 on_send();
             })
             .h(px(theme::TOUCH_TARGET))
-            .disabled(move || busy.get() || draft.with(|d| d.trim().is_empty())),
+            .disabled(move || busy.get() || stale.get() || draft.with(|d| d.trim().is_empty())),
         )
 }
 
