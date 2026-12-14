@@ -160,7 +160,7 @@ impl SpaceTheme {
                 warning: rgb(0xFBBF24).into(),
                 danger: rgb(0xF87171).into(),
                 danger_fg: rgb(0xFFFFFF).into(),
-                bot_bubble_bg: rgb(0x181A20).into(),
+                bot_bubble_bg: rgb(0x1E2028).into(),
                 bot_bubble_border: rgba(0xFFFFFF14).into(),
                 user_bubble_bg: rgb(0x27272A).into(),
                 user_bubble_fg: rgb(0xF5F6F8).into(),

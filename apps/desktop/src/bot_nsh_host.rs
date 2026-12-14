@@ -3408,6 +3408,19 @@ fn hsla_to_theme_rgba(color: gpui::Hsla) -> ThemeRgba {
     ThemeRgba((r << 24) | (g << 16) | (b << 8) | a)
 }
 
+fn resolve_bot_bubble_bg(is_dark: bool, card: gpui::Hsla, muted: gpui::Hsla) -> gpui::Hsla {
+    if is_dark {
+        // `module_surface(true)` only blends 35% from `background` toward `card`
+        // so nested tiles can sit above it, which leaves borderless dark-mode
+        // bot bubbles nearly indistinguishable from the canvas. Step halfway
+        // from `card` to `muted` so bot bubbles stand out cleanly against the
+        // dark canvas while staying slightly quieter than `user_bubble_bg`.
+        crate::motion::mix(card, muted, 0.50)
+    } else {
+        crate::theme::module_surface(false)
+    }
+}
+
 fn build_bot_theme_palette<T>(cx: &Context<T>) -> BotSpaceThemePalette {
     let t = cx.theme();
     let is_dark = t.is_dark();
@@ -3419,6 +3432,8 @@ fn build_bot_theme_palette<T>(cx: &Context<T>) -> BotSpaceThemePalette {
     } else {
         hsla_to_theme_rgba(t.sidebar)
     };
+    let card_surface = crate::theme::semantic_color("card", is_dark);
+    let bot_bubble_bg = resolve_bot_bubble_bg(is_dark, card_surface, t.muted);
     let composer_surface = crate::theme::semantic_color("composer-surface", is_dark);
     let composer_input_bg = if is_dark {
         crate::motion::mix(
@@ -3444,7 +3459,7 @@ fn build_bot_theme_palette<T>(cx: &Context<T>) -> BotSpaceThemePalette {
             is_dark,
         )),
         glass_header_bg: hsla_to_theme_rgba(t.background.opacity(0.92)),
-        surface_card: hsla_to_theme_rgba(crate::theme::semantic_color("card", is_dark)),
+        surface_card: hsla_to_theme_rgba(card_surface),
         surface_elevated: hsla_to_theme_rgba(t.popover),
         surface_subtle: hsla_to_theme_rgba(t.muted.opacity(if is_dark { 0.45 } else { 0.55 })),
         surface_hover: hsla_to_theme_rgba(crate::theme::hover_wash(is_dark)),
@@ -3466,7 +3481,7 @@ fn build_bot_theme_palette<T>(cx: &Context<T>) -> BotSpaceThemePalette {
         warning: hsla_to_theme_rgba(t.warning),
         danger: hsla_to_theme_rgba(t.danger),
         danger_fg: hsla_to_theme_rgba(t.danger_foreground),
-        bot_bubble_bg: hsla_to_theme_rgba(crate::theme::module_surface(is_dark)),
+        bot_bubble_bg: hsla_to_theme_rgba(bot_bubble_bg),
         bot_bubble_border: hsla_to_theme_rgba(t.border.opacity(0.75)),
         user_bubble_bg: hsla_to_theme_rgba(t.muted),
         user_bubble_fg: hsla_to_theme_rgba(t.foreground),
@@ -3826,6 +3841,29 @@ mod tests {
         assert_eq!(
             default_parsed.font("font-mono").map(AsRef::as_ref),
             Some("JetBrains Mono")
+        );
+    }
+
+    #[test]
+    fn dark_bot_bubble_bg_lifts_clearly_above_canvas_and_below_user_bubble() {
+        let dark = vibex_ui::default_theme(vibex_ui::GpuiThemeMode::Dark);
+        let bg = crate::theme::semantic_color_for(dark, "background");
+        let card = crate::theme::semantic_color_for(dark, "card");
+        let muted = crate::theme::semantic_color_for(dark, "muted");
+        let bubble = resolve_bot_bubble_bg(true, card, muted);
+
+        assert!(
+            bubble.l - bg.l > 0.05,
+            "dark bot bubble ({}) should separate clearly from canvas ({})",
+            bubble.l,
+            bg.l
+        );
+        assert!(
+            bubble.l > card.l && bubble.l < muted.l,
+            "dark bot bubble ({}) should sit between card ({}) and user muted ({})",
+            bubble.l,
+            card.l,
+            muted.l
         );
     }
 }
