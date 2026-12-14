@@ -243,7 +243,7 @@ impl Pager {
             self.gate_workbench.set(0.0);
             self.workbench_shown.set(false);
             if self.page_untracked() == ShellPage::Workbench {
-                self.settle(ShellPage::Home);
+                self.settle_with(ShellPage::Home, true);
             }
         }
     }
@@ -339,6 +339,12 @@ impl Pager {
 
     /// Animates to `target` and tidies up when the page lands.
     fn settle(self, target: ShellPage) {
+        self.settle_with(target, motion::reduce_motion());
+    }
+
+    /// Moves to `target` (immediately when `immediate` is true, otherwise with
+    /// the drawer timing curve) and tidies up the hidden side pages once landed.
+    fn settle_with(self, target: ShellPage, immediate: bool) {
         let target = if target == ShellPage::Workbench && !self.workbench_enabled.get_untracked() {
             ShellPage::Home
         } else {
@@ -369,7 +375,7 @@ impl Pager {
                 self.workbench_shown.set(false);
             }
         };
-        if motion::reduce_motion() {
+        if immediate {
             self.drag.set(to);
             landed();
             return;
@@ -442,13 +448,10 @@ impl Pager {
             }
         });
         if moved == ShellPage::Home || (moved == ShellPage::Workbench && !workbench_enabled) {
-            if from == ShellPage::Home {
-                self.drag.set(0.0);
-                self.sessions_shown.set(false);
-                self.workbench_shown.set(false);
-            } else {
-                self.settle(ShellPage::Home);
-            }
+            self.settle_with(
+                ShellPage::Home,
+                from == ShellPage::Home || motion::reduce_motion(),
+            );
             return;
         }
         let direction = moved.open_offset();
@@ -468,7 +471,8 @@ impl Pager {
         if target != from && target != ShellPage::Home {
             motion::tick();
         }
-        self.settle(target);
+        let already_landed = pan_end_already_landed(target, moved, reveal);
+        self.settle_with(target, already_landed || motion::reduce_motion());
     }
 }
 
@@ -489,6 +493,21 @@ fn pan_start_target(from: ShellPage, delta: f32, workbench_enabled: bool) -> Pan
         ShellPage::Home if !workbench_enabled => PanStartTarget::Page(ShellPage::Sessions),
         ShellPage::Home => PanStartTarget::Either,
         page => PanStartTarget::Page(page),
+    }
+}
+
+/// Whether the released drag is already visually at `target`'s resting pose.
+///
+/// The page transforms clamp reveal to `0.0..=1.0`, so settling across a dead
+/// zone (for example after swiping left from Home when Workbench is disabled
+/// and `PanStart` arrived with zero translation and zero velocity, arming
+/// `Sessions` while keeping `reveal == 0.0`) moves zero pixels; landing
+/// immediately avoids an invisible close animation that keeps an off-screen
+/// side page mounted until the timer callback fires.
+fn pan_end_already_landed(target: ShellPage, moved: ShellPage, reveal: f32) -> bool {
+    match target {
+        ShellPage::Home => reveal <= 0.0,
+        page => page == moved && reveal >= 1.0,
     }
 }
 
@@ -673,5 +692,49 @@ mod tests {
             pan_start_target(ShellPage::Home, 0.0, true),
             PanStartTarget::Either
         );
+    }
+
+    #[test]
+    fn dead_zone_release_lands_without_animation() {
+        // Swiping left from Home with Workbench disabled and zero-delta PanStart
+        // arms Sessions, keeps reveal clamped at 0.0, and targets Home: must land
+        // immediately so Sessions does not remain mounted during a dead-zone timer.
+        assert!(pan_end_already_landed(
+            ShellPage::Home,
+            ShellPage::Sessions,
+            0.0
+        ));
+        assert!(pan_end_already_landed(
+            ShellPage::Home,
+            ShellPage::Workbench,
+            0.0
+        ));
+        // A partially revealed side page returning to Home still animates shut.
+        assert!(!pan_end_already_landed(
+            ShellPage::Home,
+            ShellPage::Sessions,
+            0.12
+        ));
+        // An opening or cancelled side-page release animates unless fully revealed.
+        assert!(!pan_end_already_landed(
+            ShellPage::Sessions,
+            ShellPage::Sessions,
+            0.0
+        ));
+        assert!(!pan_end_already_landed(
+            ShellPage::Sessions,
+            ShellPage::Sessions,
+            0.4
+        ));
+        assert!(pan_end_already_landed(
+            ShellPage::Sessions,
+            ShellPage::Sessions,
+            1.0
+        ));
+        assert!(pan_end_already_landed(
+            ShellPage::Workbench,
+            ShellPage::Workbench,
+            1.0
+        ));
     }
 }
