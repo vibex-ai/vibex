@@ -4619,6 +4619,7 @@ fn route_group_recommendations_dismissal_persists_across_relaunch(cx: &mut TestA
 /// A split that is not a group runs the same pane gestures on its own layout,
 /// and none of them reach the group the sessions are not in: no group is
 /// created or changed, and the sidebar organization stays exactly as it was.
+/// Merging it returns the plain session view.
 #[gpui::test]
 fn an_ad_hoc_pane_host_splits_and_merges_without_touching_any_group(cx: &mut TestAppContext) {
     let (workbench, cx, _receiver) = fixture(cx, 3);
@@ -4654,10 +4655,11 @@ fn an_ad_hoc_pane_host_splits_and_merges_without_touching_any_group(cx: &mut Tes
             new_pane
         );
 
+        // Merging an ad-hoc split leaves nothing to split: it dissolves back
+        // to the plain session view.
         workbench.merge_session_group_panes(&host, cx);
-        let layout = workbench.pane_layout(&host).unwrap();
-        assert_eq!(layout.tree.pane_count(), 1);
-        assert_eq!(layout.tree.ordered_session_ids(), ids);
+        assert!(workbench.pane_layout(&host).is_none());
+        assert!(workbench.ad_hoc_pane_layout.is_none());
 
         assert_eq!(workbench.ui_state.sidebar.organization, organization);
         assert!(
@@ -4697,4 +4699,790 @@ fn a_group_pane_host_edits_the_groups_layout(cx: &mut TestAppContext) {
         );
         assert!(workbench.ad_hoc_pane_layout.is_none());
     });
+}
+
+/// Puts `index` among the sidebar's root sessions, where a row the user can
+/// Alt-click is painted. The fixture starts every other session as delegated.
+fn promote_to_root(workbench: &mut VibexWorkbench, index: usize) {
+    workbench
+        .delegated_sessions
+        .remove(session(index).id.as_str());
+    workbench.sessions.push(session(index));
+    workbench.invalidate_sidebar_projection_cache();
+}
+
+fn ad_hoc_pane_count(workbench: &VibexWorkbench) -> usize {
+    workbench
+        .ad_hoc_pane_layout
+        .as_ref()
+        .map_or(0, |layout| layout.tree.pane_count())
+}
+
+fn ad_hoc_direction(workbench: &VibexWorkbench) -> Option<vibex_desktop_model::SplitDirection> {
+    match &workbench.ad_hoc_pane_layout.as_ref()?.tree {
+        PaneTree::Split { direction, .. } => Some(*direction),
+        PaneTree::Pane { .. } => None,
+    }
+}
+
+/// Alt-click on a sidebar row opens that session beside the one being read,
+/// in a split that belongs to no group and is never written to the sidebar.
+#[gpui::test]
+fn alt_clicking_a_sidebar_row_opens_it_in_an_ad_hoc_split(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 2);
+    let organization = workbench.update(cx, |workbench, cx| {
+        promote_to_root(workbench, 1);
+        cx.notify();
+        workbench.ui_state.sidebar.organization.clone()
+    });
+    draw(cx);
+    let row = cx
+        .debug_bounds("sidebar-session-select-session_team_1")
+        .expect("the second root session row is rendered");
+    cx.simulate_click(row.center(), Modifiers::alt());
+    draw(cx);
+    workbench.update(cx, |workbench, _| {
+        assert_eq!(ad_hoc_pane_count(workbench), 2);
+        assert_eq!(
+            ad_hoc_direction(workbench),
+            Some(vibex_desktop_model::SplitDirection::Horizontal)
+        );
+        let layout = workbench.ad_hoc_pane_layout.as_ref().unwrap();
+        assert_eq!(
+            layout.painted_session_ids(),
+            [session(0).id.to_string(), session(1).id.to_string()]
+        );
+        assert_eq!(workbench.selected_session_id, Some(session(1).id));
+        assert_eq!(
+            layout.focused_session_id().as_deref(),
+            Some(session(1).id.as_str())
+        );
+        assert_eq!(workbench.active_pane_host(), Some(PaneHostKey::AdHoc));
+        // Local only: nothing reached the sidebar organization.
+        assert_eq!(workbench.ui_state.sidebar.organization, organization);
+    });
+}
+
+/// A session dropped on the plain session view lands where a group pane would
+/// put it: the right half splits right, the bottom band splits down, and the
+/// top of the view adds it as a tab.
+#[gpui::test]
+fn a_drop_on_the_single_session_view_splits_by_region(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 2);
+    let bounds = gpui::Bounds::new(
+        gpui::point(gpui::px(0.0), gpui::px(0.0)),
+        gpui::size(gpui::px(1000.0), gpui::px(800.0)),
+    );
+    let dragged = session(1).id.to_string();
+    let cases = [
+        (
+            gpui::point(gpui::px(800.0), gpui::px(300.0)),
+            SessionGroupPaneDropRegion::Right,
+            Some(vibex_desktop_model::SplitDirection::Horizontal),
+            2,
+        ),
+        (
+            gpui::point(gpui::px(300.0), gpui::px(700.0)),
+            SessionGroupPaneDropRegion::Bottom,
+            Some(vibex_desktop_model::SplitDirection::Vertical),
+            2,
+        ),
+        (
+            gpui::point(gpui::px(300.0), gpui::px(80.0)),
+            SessionGroupPaneDropRegion::TabGroup,
+            None,
+            1,
+        ),
+    ];
+    for (position, region, direction, panes) in cases {
+        workbench.update(cx, |workbench, cx| {
+            workbench.dissolve_ad_hoc_pane_layout();
+            workbench.select_session(session(0).id, cx);
+            assert_eq!(workbench.active_pane_host(), None);
+            workbench.track_single_session_drop(&dragged, bounds, position, cx);
+            assert_eq!(
+                workbench
+                    .session_group_pane_drop_target
+                    .as_ref()
+                    .map(|target| (target.pane_id.as_str(), target.region)),
+                Some((SINGLE_SESSION_DROP_PANE_ID, region))
+            );
+            workbench.drop_on_single_session_view(&dragged, cx);
+            assert_eq!(ad_hoc_pane_count(workbench), panes, "{region:?}");
+            assert_eq!(ad_hoc_direction(workbench), direction, "{region:?}");
+            assert_eq!(
+                workbench
+                    .ad_hoc_pane_layout
+                    .as_ref()
+                    .unwrap()
+                    .tree
+                    .ordered_session_ids(),
+                [session(0).id.to_string(), dragged.clone()],
+                "{region:?}"
+            );
+            assert_eq!(workbench.active_pane_host(), Some(PaneHostKey::AdHoc));
+            assert!(workbench.session_group_pane_drop_target.is_none());
+        });
+    }
+    // The session already on screen has nothing to split beside.
+    workbench.update(cx, |workbench, cx| {
+        workbench.dissolve_ad_hoc_pane_layout();
+        workbench.select_session(session(0).id, cx);
+        workbench.track_single_session_drop(
+            session(0).id.as_str(),
+            bounds,
+            gpui::point(gpui::px(800.0), gpui::px(300.0)),
+            cx,
+        );
+        assert!(workbench.session_group_pane_drop_target.is_none());
+        workbench.drop_on_single_session_view(session(0).id.as_str(), cx);
+        assert!(workbench.ad_hoc_pane_layout.is_none());
+    });
+}
+
+/// Selecting a session the split does not hold leaves split view without
+/// discarding the split; selecting one of its sessions brings it back, with
+/// that session's pane holding the keyboard.
+#[gpui::test]
+fn leaving_an_ad_hoc_split_keeps_it_for_the_way_back(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 3);
+    workbench.update(cx, |workbench, cx| {
+        assert!(workbench.open_in_split(
+            session(1).id.as_str(),
+            vibex_desktop_model::SplitDirection::Horizontal,
+            cx,
+        ));
+        let layout = workbench.ad_hoc_pane_layout.clone();
+
+        workbench.select_session(session(2).id, cx);
+        assert_eq!(workbench.active_pane_host(), None);
+        assert_eq!(workbench.ad_hoc_pane_layout, layout);
+
+        workbench.select_session(session(0).id, cx);
+        assert_eq!(workbench.active_pane_host(), Some(PaneHostKey::AdHoc));
+        let layout = workbench.ad_hoc_pane_layout.as_ref().unwrap();
+        assert_eq!(
+            layout.focused_session_id().as_deref(),
+            Some(session(0).id.as_str()),
+            "the selected session's pane takes the keyboard back"
+        );
+    });
+}
+
+/// An ad-hoc split wins over a group for a session it holds, because the
+/// split is only ever opened on purpose; the group comes back for members the
+/// split does not hold, unchanged.
+#[gpui::test]
+fn an_explicit_ad_hoc_split_wins_over_the_group_it_borrows_from(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 4);
+    workbench.update(cx, |workbench, cx| {
+        group(workbench, 3);
+        let organization = workbench.ui_state.sidebar.organization.clone();
+        let host = PaneHostKey::Group("team".into());
+        assert_eq!(workbench.active_pane_host(), Some(host.clone()));
+
+        assert!(workbench.open_in_split(
+            session(3).id.as_str(),
+            vibex_desktop_model::SplitDirection::Vertical,
+            cx,
+        ));
+        assert_eq!(workbench.active_pane_host(), Some(PaneHostKey::AdHoc));
+        workbench.select_session(session(0).id, cx);
+        assert_eq!(workbench.active_pane_host(), Some(PaneHostKey::AdHoc));
+        assert_eq!(workbench.ui_state.sidebar.organization, organization);
+        workbench.select_session(session(1).id, cx);
+        assert_eq!(workbench.active_pane_host(), Some(host));
+        // Selecting a member focuses its tab in the group, as it always did.
+        let organization = workbench.ui_state.sidebar.organization.clone();
+
+        // A sidebar drop on a group pane still joins the group; the same drop
+        // on an ad-hoc pane only places the session.
+        workbench.drop_sidebar_session_on_group_pane(
+            &PaneHostKey::AdHoc,
+            vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID,
+            session(1).id.as_str(),
+            &[],
+            SessionGroupPaneDropRegion::TabGroup,
+            cx,
+        );
+        assert_eq!(workbench.ui_state.sidebar.organization, organization);
+        assert!(
+            workbench
+                .ad_hoc_pane_layout
+                .as_ref()
+                .unwrap()
+                .tree
+                .pane_containing_session(session(1).id.as_str())
+                .is_some()
+        );
+    });
+}
+
+fn tab_drag(host: PaneHostKey, index: usize) -> SessionGroupTabDrag {
+    SessionGroupTabDrag {
+        host,
+        session_id: session(index).id.to_string(),
+        label: SharedString::from(format!("session {index}")),
+        agent_id: String::new(),
+    }
+}
+
+/// A pane takes a tab drag only from its own host. A drag that outlived the
+/// host it started in — the active host switched mid-drag — is refused and
+/// leaves both layouts as they were; without the guard an edge drop would open
+/// an empty pane in the host in front, since every host's first pane is
+/// `main`. A drag from the host in front still splits.
+#[gpui::test]
+fn a_tab_dragged_from_another_host_is_refused_by_the_panes_in_front(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 4);
+    workbench.update(cx, |workbench, cx| {
+        group(workbench, 3);
+        let main = vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID;
+        let group_host = PaneHostKey::Group("team".into());
+        workbench.ad_hoc_pane_layout = Some(PaneLayout::single_pane(
+            main,
+            &[session(3).id.to_string(), session(0).id.to_string()],
+        ));
+        let organization = workbench.ui_state.sidebar.organization.clone();
+        let ad_hoc = workbench.ad_hoc_pane_layout.clone();
+        let edge = |workbench: &mut VibexWorkbench| {
+            workbench.session_group_pane_drop_target = Some(SessionGroupPaneDropTarget {
+                pane_id: main.to_string(),
+                region: SessionGroupPaneDropRegion::Right,
+            });
+        };
+
+        // A group tab over the ad-hoc split, and an ad-hoc tab over the group.
+        edge(workbench);
+        workbench.drop_session_group_tab_drag_on_pane(
+            &tab_drag(group_host.clone(), 1),
+            &PaneHostKey::AdHoc,
+            main,
+            cx,
+        );
+        assert_eq!(workbench.ad_hoc_pane_layout, ad_hoc);
+        assert!(workbench.session_group_pane_drop_target.is_none());
+        edge(workbench);
+        workbench.drop_session_group_tab_drag_on_pane(
+            &tab_drag(PaneHostKey::AdHoc, 3),
+            &group_host,
+            main,
+            cx,
+        );
+        assert_eq!(workbench.ui_state.sidebar.organization, organization);
+        assert!(workbench.session_group_pane_drop_target.is_none());
+        let mut stale = tab_drag(group_host.clone(), 1);
+        workbench.session_group_tab_removal_active = true;
+        assert!(workbench.refuse_cross_host_tab_drop(&stale, &PaneHostKey::AdHoc, cx));
+        assert!(!workbench.session_group_tab_removal_active);
+        stale.host = PaneHostKey::AdHoc;
+        assert!(!workbench.refuse_cross_host_tab_drop(&stale, &PaneHostKey::AdHoc, cx));
+
+        // The same gesture from the host in front lands.
+        edge(workbench);
+        workbench.drop_session_group_tab_drag_on_pane(
+            &tab_drag(PaneHostKey::AdHoc, 0),
+            &PaneHostKey::AdHoc,
+            main,
+            cx,
+        );
+        assert_eq!(ad_hoc_pane_count(workbench), 2);
+        assert_ne!(
+            workbench
+                .ad_hoc_pane_layout
+                .as_ref()
+                .unwrap()
+                .tree
+                .pane_containing_session(session(0).id.as_str())
+                .as_deref(),
+            Some(main)
+        );
+        assert_eq!(workbench.ui_state.sidebar.organization, organization);
+    });
+}
+
+/// Both of a pane's tab-drop handlers go through the host guard; the plain
+/// session view and the sidebar, which have no pane host to compare with, do
+/// not.
+#[test]
+fn only_pane_tab_drops_compare_the_drags_host() {
+    let source = include_str!("app.rs");
+    let section = |start: &str, end: &str| {
+        source
+            .split_once(start)
+            .and_then(|(_, tail)| tail.split_once(end))
+            .map(|(body, _)| body)
+            .unwrap_or_else(|| panic!("{start} should remain inspectable"))
+    };
+    let pane = section(
+        "    fn render_session_group_pane(",
+        "\n    fn render_session_group_pane_content(",
+    );
+    assert!(pane.contains("this.refuse_cross_host_tab_drop(drag, &drop_host, cx)"));
+    assert!(pane.contains("this.drop_session_group_tab_drag_on_pane(drag, &host, &pane_id, cx)"));
+    let on_pane = section(
+        "    fn drop_session_group_tab_drag_on_pane(",
+        "\n    fn drop_session_group_tab(",
+    );
+    assert!(on_pane.contains("self.refuse_cross_host_tab_drop(drag, host, cx)"));
+    let surface = section(
+        "    fn render_single_session_drop_surface(",
+        "\n    fn track_single_session_drop(",
+    );
+    assert!(!surface.contains("refuse_cross_host_tab_drop("));
+    let sidebar = section(
+        "    fn render_agent_sidebar(",
+        "\n    fn render_sidebar_root_children(",
+    );
+    assert!(!sidebar.contains("refuse_cross_host_tab_drop("));
+    assert!(sidebar.contains("match drag.host.group_id()"));
+}
+
+/// The ad-hoc layout is window-local and not part of `DesktopUiStateV1`, so
+/// changing it queues no ui-state write; a group's layout change still does.
+#[gpui::test]
+fn an_ad_hoc_layout_change_queues_no_ui_state_write(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("tempdir should exist");
+    let (workbench, cx, _receiver) = fixture(cx, 3);
+    workbench.update(cx, |workbench, cx| {
+        workbench.ui_writer = Some(ThrottledUiStateWriter::new(
+            UiStateStore::new(dir.path().join("desktop-ui-state.json")),
+            60_000,
+        ));
+        let pending = |workbench: &VibexWorkbench| {
+            workbench
+                .ui_writer
+                .as_ref()
+                .is_some_and(ThrottledUiStateWriter::has_pending_write)
+        };
+        let main = vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID;
+        let ids: Vec<String> = (0..3).map(|index| session(index).id.to_string()).collect();
+        workbench.ad_hoc_pane_layout = Some(PaneLayout::single_pane(main, &ids));
+        assert!(!pending(workbench));
+
+        workbench.drop_session_group_tab(
+            &PaneHostKey::AdHoc,
+            main,
+            &ids[2],
+            SessionGroupPaneDropRegion::Right,
+            cx,
+        );
+        assert_eq!(ad_hoc_pane_count(workbench), 2);
+        workbench.merge_session_group_panes(&PaneHostKey::AdHoc, cx);
+        assert!(workbench.ad_hoc_pane_layout.is_none());
+        assert!(!pending(workbench), "the ad-hoc split is never saved");
+
+        group(workbench, 3);
+        workbench.drop_session_group_tab(
+            &PaneHostKey::Group("team".into()),
+            main,
+            &ids[2],
+            SessionGroupPaneDropRegion::Bottom,
+            cx,
+        );
+        assert!(pending(workbench), "a group's layout is saved");
+    });
+}
+
+/// Ctrl+Alt+W closes the focused pane; a split closed down to one pane
+/// returns the plain session view.
+#[gpui::test]
+fn ctrl_alt_w_closes_the_focused_ad_hoc_pane(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 3);
+    // The shortcut table binds the chord to the action the workbench handles.
+    assert!(FOUNDATION_SHORTCUTS.contains(&("close_session_pane", CLOSE_SESSION_PANE_SHORTCUT)));
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(CLOSE_SESSION_PANE_SHORTCUT, "ctrl-alt-w");
+    cx.update(|_, cx| {
+        let mut bindings = Vec::new();
+        bind_action(&mut bindings, "ctrl-alt-w", "close_session_pane", false, cx);
+        assert_eq!(bindings.len(), 1);
+        assert!(bindings[0].action().partial_eq(&CloseSessionPane));
+        let keystroke = &bindings[0].keystrokes()[0];
+        assert!(keystroke.modifiers().control && keystroke.modifiers().alt);
+        assert_eq!(keystroke.key(), "w");
+    });
+    let close_pane = |workbench: &Entity<VibexWorkbench>, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            workbench.update(cx, |workbench, cx| {
+                workbench.on_close_session_pane(&CloseSessionPane, window, cx)
+            })
+        });
+    };
+    workbench.update(cx, |workbench, cx| {
+        assert!(workbench.open_in_split(
+            session(1).id.as_str(),
+            vibex_desktop_model::SplitDirection::Horizontal,
+            cx,
+        ));
+        assert!(workbench.open_in_split(
+            session(2).id.as_str(),
+            vibex_desktop_model::SplitDirection::Vertical,
+            cx,
+        ));
+        assert_eq!(ad_hoc_pane_count(workbench), 3);
+        assert_eq!(workbench.selected_session_id, Some(session(2).id));
+    });
+    close_pane(&workbench, cx);
+    workbench.update(cx, |workbench, _| {
+        assert_eq!(ad_hoc_pane_count(workbench), 2);
+        let layout = workbench.ad_hoc_pane_layout.as_ref().unwrap();
+        assert!(
+            layout
+                .tree
+                .pane_containing_session(session(2).id.as_str())
+                .is_none(),
+            "the focused pane's session left the split"
+        );
+        let selected = workbench.selected_session_id.clone().unwrap();
+        assert_eq!(
+            layout.focused_session_id().as_deref(),
+            Some(selected.as_str()),
+            "the keyboard moved to a pane the split still has"
+        );
+        assert_eq!(workbench.active_pane_host(), Some(PaneHostKey::AdHoc));
+    });
+    close_pane(&workbench, cx);
+    workbench.update(cx, |workbench, _| {
+        assert!(workbench.ad_hoc_pane_layout.is_none());
+        assert_eq!(workbench.active_pane_host(), None);
+        assert!(workbench.selected_session_id.is_some());
+    });
+    // Without a split in front the chord is not the workbench's to take.
+    workbench.update(cx, |workbench, cx| {
+        assert!(!workbench.close_focused_ad_hoc_pane(cx));
+    });
+}
+
+/// An ad-hoc split is bounded by the same pane limit as a group's: a split
+/// past it is refused and leaves the layout and the selection untouched.
+#[gpui::test]
+fn an_ad_hoc_split_stops_at_the_pane_limit(cx: &mut TestAppContext) {
+    let limit = vibex_desktop_model::SESSION_GROUP_PANE_LIMIT;
+    let (workbench, cx, _receiver) = fixture(cx, limit + 1);
+    workbench.update(cx, |workbench, cx| {
+        for index in 1..limit {
+            assert!(workbench.open_in_split(
+                session(index).id.as_str(),
+                vibex_desktop_model::SplitDirection::Horizontal,
+                cx,
+            ));
+        }
+        assert_eq!(ad_hoc_pane_count(workbench), limit);
+        let layout = workbench.ad_hoc_pane_layout.clone();
+        let selected = workbench.selected_session_id.clone();
+        assert!(!workbench.open_in_split(
+            session(limit).id.as_str(),
+            vibex_desktop_model::SplitDirection::Horizontal,
+            cx,
+        ));
+        workbench.place_session_in_ad_hoc_pane(
+            vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID,
+            session(limit).id.as_str(),
+            SessionGroupPaneDropRegion::Right,
+            cx,
+        );
+        assert_eq!(workbench.ad_hoc_pane_layout, layout);
+        assert_eq!(workbench.selected_session_id, selected);
+    });
+}
+
+/// Ctrl+Alt+W only acts on a split the reader is looking at. Behind Bot mode,
+/// Settings, another tab or the new-session flow the split is left alone, the
+/// selection stays where it is, and the chord is not taken.
+#[gpui::test]
+fn ctrl_alt_w_leaves_a_split_hidden_behind_another_page_alone(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 3);
+    workbench.update(cx, |workbench, cx| {
+        assert!(workbench.open_in_split(
+            session(1).id.as_str(),
+            vibex_desktop_model::SplitDirection::Horizontal,
+            cx,
+        ));
+        assert!(workbench.open_in_split(
+            session(2).id.as_str(),
+            vibex_desktop_model::SplitDirection::Vertical,
+            cx,
+        ));
+        assert!(workbench.ad_hoc_split_on_screen());
+    });
+    type Cover = fn(&mut VibexWorkbench, bool);
+    let covers: [(&str, Cover); 5] = [
+        ("Bot mode", |workbench, on| {
+            workbench.bot_shell.bot_mode = on
+        }),
+        ("Settings", |workbench, on| workbench.settings_open = on),
+        ("New Session", |workbench, on| {
+            workbench.new_session_open = on
+        }),
+        ("Usage", |workbench, on| {
+            workbench.ui_state.workbench.active_tab = if on { "usage" } else { "agent" }.into();
+        }),
+        ("Management", |workbench, on| {
+            workbench.ui_state.workbench.active_tab =
+                if on { "management" } else { "agent" }.into();
+        }),
+    ];
+    for (page, cover) in covers {
+        let (layout, selected, tab) = workbench.update(cx, |workbench, _| {
+            cover(workbench, true);
+            assert_eq!(
+                workbench.active_pane_host(),
+                Some(PaneHostKey::AdHoc),
+                "{page}: the split is still behind the page"
+            );
+            assert!(!workbench.ad_hoc_split_on_screen(), "{page}");
+            (
+                workbench.ad_hoc_pane_layout.clone(),
+                workbench.selected_session_id.clone(),
+                workbench.ui_state.workbench.active_tab.clone(),
+            )
+        });
+        cx.update(|window, cx| {
+            workbench.update(cx, |workbench, cx| {
+                workbench.on_close_session_pane(&CloseSessionPane, window, cx)
+            })
+        });
+        workbench.update(cx, |workbench, cx| {
+            assert!(!workbench.close_focused_ad_hoc_pane(cx), "{page}");
+            assert_eq!(workbench.ad_hoc_pane_layout, layout, "{page}");
+            assert_eq!(workbench.selected_session_id, selected, "{page}");
+            assert_eq!(workbench.ui_state.workbench.active_tab, tab, "{page}");
+            cover(workbench, false);
+        });
+    }
+    // Back on the split, the chord closes its focused pane again.
+    workbench.update(cx, |workbench, cx| {
+        assert!(workbench.ad_hoc_split_on_screen());
+        assert!(workbench.close_focused_ad_hoc_pane(cx));
+        assert_eq!(ad_hoc_pane_count(workbench), 2);
+    });
+}
+
+/// Closing a pane settles the split like every other change: a lone pane that
+/// still holds two tabs stays a split, and closing that last pane leaves it.
+#[gpui::test]
+fn closing_down_to_one_pane_keeps_a_split_that_still_has_tabs(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 3);
+    workbench.update(cx, |workbench, cx| {
+        let main = vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID;
+        let ids: Vec<String> = (0..3).map(|index| session(index).id.to_string()).collect();
+        workbench.ad_hoc_pane_layout = Some(PaneLayout::single_pane(main, &ids));
+        workbench.drop_session_group_tab(
+            &PaneHostKey::AdHoc,
+            main,
+            &ids[2],
+            SessionGroupPaneDropRegion::Right,
+            cx,
+        );
+        assert_eq!(ad_hoc_pane_count(workbench), 2);
+        workbench.select_session(session(2).id, cx);
+        assert!(workbench.ad_hoc_split_on_screen());
+
+        // The focused pane held `2`; the other still holds `0` and `1`.
+        assert!(workbench.close_focused_ad_hoc_pane(cx));
+        let layout = workbench
+            .ad_hoc_pane_layout
+            .as_ref()
+            .expect("one pane with two tabs is still a split");
+        assert_eq!(layout.tree.pane_count(), 1);
+        assert_eq!(layout.tree.ordered_session_ids(), ids[..2]);
+        assert_eq!(workbench.active_pane_host(), Some(PaneHostKey::AdHoc));
+        let selected = workbench.selected_session_id.clone().unwrap();
+        assert!(ids[..2].contains(&selected.to_string()));
+
+        // Closing the only pane is leaving the split.
+        assert!(workbench.close_focused_ad_hoc_pane(cx));
+        assert!(workbench.ad_hoc_pane_layout.is_none());
+        assert_eq!(workbench.selected_session_id, Some(selected));
+    });
+}
+
+/// A split whose every session is gone dissolves even when it kept empty
+/// panes the reader opened: nothing could select it again.
+#[gpui::test]
+fn an_ad_hoc_split_left_with_only_empty_panes_dissolves(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 3);
+    let split_with_empty_panes = |session_id: &str| {
+        let main = vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID;
+        let mut layout = PaneLayout::single_pane(main, &[session_id.to_string()]);
+        for (from, pane, split) in [(main, "pane-2", "split-1"), ("pane-2", "pane-3", "split-2")] {
+            layout
+                .tree
+                .split_open_pane(
+                    from,
+                    vibex_desktop_model::SplitDirection::Horizontal,
+                    pane,
+                    split,
+                    vibex_desktop_model::SessionGroupSplitPosition::After,
+                )
+                .expect("an empty pane should open");
+        }
+        layout
+    };
+    workbench.update(cx, |workbench, cx| {
+        // Its last session taken out through the tab menu.
+        workbench.ad_hoc_pane_layout = Some(split_with_empty_panes(session(1).id.as_str()));
+        workbench.remove_session_from_ad_hoc_split(session(1).id.as_str(), cx);
+        assert!(workbench.ad_hoc_pane_layout.is_none());
+
+        // Its last session deleted.
+        workbench.ad_hoc_pane_layout = Some(split_with_empty_panes(session(2).id.as_str()));
+        workbench
+            .deleted_session_ids
+            .insert(session(2).id.to_string());
+        workbench.prune_ad_hoc_pane_layout();
+        assert!(workbench.ad_hoc_pane_layout.is_none());
+    });
+}
+
+/// At the pane limit "Open in split" is unavailable, and an Alt-click on a row
+/// is refused in place: the reader stays on the split instead of the click
+/// falling through to an ordinary selection of the row.
+#[gpui::test]
+fn alt_click_at_the_pane_limit_stays_on_the_split(cx: &mut TestAppContext) {
+    let limit = vibex_desktop_model::SESSION_GROUP_PANE_LIMIT;
+    let (workbench, cx, _receiver) = fixture(cx, limit + 1);
+    let (layout, selected) = workbench.update(cx, |workbench, cx| {
+        promote_to_root(workbench, limit);
+        for index in 1..limit {
+            assert!(workbench.open_in_split(
+                session(index).id.as_str(),
+                vibex_desktop_model::SplitDirection::Horizontal,
+                cx,
+            ));
+        }
+        assert_eq!(ad_hoc_pane_count(workbench), limit);
+        assert_eq!(
+            workbench.open_in_split_availability(session(limit).id.as_str()),
+            OpenInSplitAvailability::PaneLimitReached
+        );
+        cx.notify();
+        (
+            workbench.ad_hoc_pane_layout.clone(),
+            workbench.selected_session_id.clone(),
+        )
+    });
+    draw(cx);
+    let row = cx
+        .debug_bounds(format!("sidebar-session-select-session_team_{limit}").leak())
+        .expect("the extra root session row is rendered");
+    cx.simulate_click(row.center(), Modifiers::alt());
+    draw(cx);
+    workbench.update(cx, |workbench, _| {
+        assert_eq!(workbench.ad_hoc_pane_layout, layout);
+        assert_eq!(workbench.selected_session_id, selected);
+        assert_eq!(workbench.active_pane_host(), Some(PaneHostKey::AdHoc));
+    });
+    // Below the limit the same row can open beside the selection again.
+    workbench.update(cx, |workbench, cx| {
+        assert!(workbench.close_focused_ad_hoc_pane(cx));
+        assert_eq!(
+            workbench.open_in_split_availability(session(limit).id.as_str()),
+            OpenInSplitAvailability::Available
+        );
+        // Nothing to split beside: the selected session itself.
+        let selected = workbench.selected_session_id.clone().unwrap();
+        assert_eq!(
+            workbench.open_in_split_availability(selected.as_str()),
+            OpenInSplitAvailability::NothingToSplitBeside
+        );
+    });
+}
+
+/// A session on its way out — removed, deleted or archived, but not yet gone
+/// from the window's lists — cannot be opened in or placed in the split.
+#[gpui::test]
+fn a_hidden_session_does_not_enter_the_ad_hoc_split(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 3);
+    workbench.update(cx, |workbench, cx| {
+        workbench
+            .optimistically_removed_session_ids
+            .insert(session(1).id.to_string());
+        assert_eq!(
+            workbench.open_in_split_availability(session(1).id.as_str()),
+            OpenInSplitAvailability::NothingToSplitBeside
+        );
+        assert!(!workbench.open_in_split(
+            session(1).id.as_str(),
+            vibex_desktop_model::SplitDirection::Horizontal,
+            cx,
+        ));
+        assert!(workbench.ad_hoc_pane_layout.is_none());
+
+        assert!(workbench.open_in_split(
+            session(2).id.as_str(),
+            vibex_desktop_model::SplitDirection::Horizontal,
+            cx,
+        ));
+        let layout = workbench.ad_hoc_pane_layout.clone();
+        workbench.place_session_in_ad_hoc_pane(
+            vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID,
+            session(1).id.as_str(),
+            SessionGroupPaneDropRegion::TabGroup,
+            cx,
+        );
+        assert_eq!(workbench.ad_hoc_pane_layout, layout);
+        assert_eq!(workbench.selected_session_id, Some(session(2).id));
+    });
+}
+
+/// The entry points share one placement path, and the plain view's drag
+/// handlers resolve the pointer with the very function a group pane uses.
+#[test]
+fn single_session_view_drops_resolve_through_the_group_pane_region() {
+    let source = include_str!("app.rs");
+    let section = |start: &str, end: &str| {
+        source
+            .split_once(start)
+            .and_then(|(_, tail)| tail.split_once(end))
+            .map(|(body, _)| body)
+            .unwrap_or_else(|| panic!("{start} should remain inspectable"))
+    };
+    let column = section(
+        "    fn render_column_page(",
+        "\n    fn render_single_session_drop_surface(",
+    );
+    assert_eq!(
+        column
+            .matches("self.render_single_session_drop_surface(")
+            .count(),
+        2,
+        "both plain session pages — conversation and terminal — take drops"
+    );
+    let surface = section(
+        "    fn render_single_session_drop_surface(",
+        "\n    fn track_single_session_drop(",
+    );
+    assert!(surface.contains("DragMoveEvent<SidebarSessionDrag>"));
+    assert!(surface.contains("DragMoveEvent<SessionGroupTabDrag>"));
+    assert!(surface.contains("drag: &SidebarSessionDrag"));
+    assert!(surface.contains("session_group_drop_overlay(region, cx)"));
+    let track = section(
+        "    fn track_single_session_drop(",
+        "\n    fn drop_on_single_session_view(",
+    );
+    assert!(track.contains("session_group_pane_drop_region(bounds, position, false)"));
+    let drop = section(
+        "    fn drop_on_single_session_view(",
+        "\n    fn render_shell(",
+    );
+    assert!(drop.contains("self.open_session_in_ad_hoc_split(session_id, region, cx)"));
+    let open_in_split = section(
+        "    fn open_in_split(",
+        "\n    fn close_focused_ad_hoc_pane(",
+    );
+    assert!(open_in_split.contains("self.open_session_in_ad_hoc_split(session_id, region, cx)"));
+    // A sidebar drop on an ad-hoc pane is placed, never grouped.
+    let sidebar_drop = section(
+        "    fn drop_sidebar_session_on_group_pane(",
+        "\n    fn place_session_in_ad_hoc_pane(",
+    );
+    let ad_hoc_branch = sidebar_drop
+        .split_once("let Some(group_id) = host.group_id() else {")
+        .and_then(|(_, tail)| tail.split_once("};"))
+        .map(|(body, _)| body)
+        .expect("the ad-hoc branch should remain inspectable");
+    assert!(ad_hoc_branch.contains("self.place_session_in_ad_hoc_pane("));
+    assert!(!ad_hoc_branch.contains("add_sessions_to_group"));
 }

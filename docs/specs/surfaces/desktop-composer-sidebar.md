@@ -98,6 +98,33 @@ pane still split it. A drag that has not left its own pane cannot reorder tabs,
 so below the tab strip it reads as a split on the axis the pointer left the
 pane's center along.
 
+The same pane layout (`PaneLayout`) can exist without a group: an *ad-hoc split*
+(`PaneHostKey::AdHoc`, `VibexWorkbench::ad_hoc_pane_layout`) opened from the
+plain session view. Its entry points all go through one placement path
+(`open_session_in_ad_hoc_split`): Alt-click on a sidebar row, the row menu's
+**Open in split → Split right / Split down**, and a drag of a sidebar row (or a
+pane tab) onto the plain session view. That view answers as a single synthetic
+pane (`SINGLE_SESSION_DROP_PANE_ID`) and resolves the pointer through
+`session_group_pane_drop_region`, so its regions match a group pane's: right
+half splits right, the bottom band splits down, the top adds a tab. Inside the
+split the group gestures apply unchanged — tab menus, tab drags, sidebar drops —
+except that nothing joins or leaves a group: a sidebar drop is only placed in
+the layout and a tab dropped on the sidebar leaves the split. The split is
+bounded by `SESSION_GROUP_PANE_LIMIT`; a split past it is refused atomically.
+At the limit the row menu's split items are disabled, and an Alt-click stays on
+the split with a brief hint instead of falling through to an ordinary click.
+It wins over a group for a session it holds (it is only opened explicitly);
+selecting a session it does not hold leaves split view without discarding it,
+and selecting one of its sessions restores it. Closing the focused pane
+(title-bar button, `CloseSessionPane`, Ctrl+Alt+W / Cmd+Ctrl+W) acts only while
+the split is on screen — not behind Bot mode, Settings, Usage, Management or
+the new-session flow. Every change settles the split the same way: it dissolves
+back to the plain view once it has nothing left to split (one pane showing at
+most one session, or no session at all), so one pane with several tabs stays a
+split; closing its only pane, or merging it, dissolves it. It is local to the
+window and in memory only: never written into `SidebarOrganizationState`,
+never synced to mobile or remote clients, and dropped on an authority switch.
+
 Workbench state that a split shares has to be scoped to the pane when the
 surface it drives is per-pane. The Composer geometry (surface, input, and
 runtime trigger bounds), the runtime menu flags, and every popover element id

@@ -1496,6 +1496,123 @@ impl PaneLayout {
         self.repair_focus();
     }
 
+    /// Shows `session_id` as the active tab of `pane_id` and focuses that pane.
+    ///
+    /// A session another pane holds moves here; a session the layout does not
+    /// hold yet joins as a new tab. A layout without a member list grows this
+    /// way, which is how an ad-hoc split takes a session the reader drops on
+    /// its tab strip. Returns whether the layout changed.
+    pub fn add_session_to_pane(&mut self, pane_id: &str, session_id: &str) -> bool {
+        if !self.tree.contains_pane(pane_id) {
+            return false;
+        }
+        let changed = match self.tree.pane_containing_session(session_id) {
+            Some(source) if source == pane_id => self.tree.focus_session(pane_id, session_id),
+            Some(_) => self.tree.move_session_to_pane(session_id, pane_id),
+            None => {
+                let Some(pane) = self.tree.find_pane_mut(pane_id) else {
+                    return false;
+                };
+                if pane.session_ids.len() >= SESSION_GROUP_MEMBER_LIMIT {
+                    return false;
+                }
+                pane.session_ids.push(session_id.to_string());
+                pane.active_session_id = Some(session_id.to_string());
+                true
+            }
+        };
+        self.focus_pane(pane_id) | changed
+    }
+
+    /// Splits `pane_id` in `direction` and shows `session_id` alone in the new
+    /// pane, which takes the keyboard.
+    ///
+    /// The session may already live in any pane of the layout, or be new to
+    /// it. Either the whole split happens or nothing changes: a layout at
+    /// [`SESSION_GROUP_PANE_LIMIT`] refuses without having picked the session
+    /// up. Returns the new pane's id.
+    pub fn split_with_new_session(
+        &mut self,
+        pane_id: &str,
+        session_id: &str,
+        direction: SplitDirection,
+        new_pane_id: impl Into<String>,
+        new_split_id: impl Into<String>,
+    ) -> Option<String> {
+        if self.tree.pane_count() >= SESSION_GROUP_PANE_LIMIT || !self.tree.contains_pane(pane_id) {
+            return None;
+        }
+        let mut tree = self.tree.clone();
+        if tree.pane_containing_session(session_id).is_none() {
+            // A session new to the layout starts as a hidden tab of the pane it
+            // splits from, so the split below moves it like any other tab.
+            tree.find_pane_mut(pane_id)?
+                .session_ids
+                .push(session_id.to_string());
+        }
+        let new_pane_id = tree.split_with_session(
+            pane_id,
+            session_id,
+            direction,
+            new_pane_id,
+            new_split_id,
+            SessionGroupSplitPosition::After,
+        )?;
+        self.tree = tree;
+        self.focused_pane_id = new_pane_id.clone();
+        self.repair_focus();
+        Some(new_pane_id)
+    }
+
+    /// Closes `pane_id`; the sessions it held leave the layout.
+    ///
+    /// The last pane cannot be closed — the caller decides what an empty
+    /// workspace becomes. Panes the reader opened empty elsewhere survive, the
+    /// split that held the closed pane collapses, and focus moves to a pane
+    /// the layout still has. Returns the sessions the pane held, or `None`
+    /// when nothing was closed.
+    pub fn close_pane(&mut self, pane_id: &str) -> Option<Vec<String>> {
+        if self.tree.pane_count() <= 1 {
+            return None;
+        }
+        let mut keep = self.tree.empty_pane_ids();
+        keep.remove(pane_id);
+        let pane = self.tree.find_pane_mut(pane_id)?;
+        let removed = std::mem::take(&mut pane.session_ids);
+        pane.active_session_id = None;
+        self.tree.prune_empty_panes_preserving_nested(&keep);
+        self.tree.normalize_sizes();
+        self.repair_focus();
+        Some(removed)
+    }
+
+    /// Takes `session_id` out of the layout. The pane it emptied is pruned
+    /// unless it is the last one. Returns whether the session was there.
+    pub fn remove_session(&mut self, session_id: &str) -> bool {
+        if self.tree.pane_containing_session(session_id).is_none() {
+            return false;
+        }
+        let known = self
+            .tree
+            .ordered_session_ids()
+            .into_iter()
+            .filter(|id| id != session_id)
+            .collect::<BTreeSet<_>>();
+        self.normalize_free(&known);
+        true
+    }
+
+    /// Whether a layout without a member list has nothing left to split.
+    ///
+    /// That is a layout holding no session at all — whatever panes it has
+    /// left, they are empty ones nothing can be selected into — or one pane
+    /// showing at most one session, which is the plain session view with extra
+    /// chrome. One pane holding several tabs still has something to split.
+    pub fn has_nothing_to_split(&self) -> bool {
+        let sessions = self.tree.ordered_session_ids().len();
+        sessions == 0 || (self.tree.pane_count() <= 1 && sessions <= 1)
+    }
+
     fn preferred_first_pane_id(&self) -> String {
         if self.focused_pane_id.is_empty() {
             SESSION_GROUP_MAIN_PANE_ID.to_string()
@@ -2770,6 +2887,168 @@ mod tests {
             [SESSION_GROUP_MAIN_PANE_ID, "pane-3"]
         );
         assert_eq!(layout.focused_pane_id, "pane-3");
+    }
+
+    #[test]
+    fn a_session_new_to_a_layout_splits_into_its_own_pane() {
+        let mut layout = PaneLayout::single_pane(SESSION_GROUP_MAIN_PANE_ID, &members(&["a"]));
+        let new_pane = layout
+            .split_with_new_session(
+                SESSION_GROUP_MAIN_PANE_ID,
+                "z",
+                SplitDirection::Vertical,
+                "pane-2",
+                "split-1",
+            )
+            .expect("a new session should split");
+        assert_eq!(new_pane, "pane-2");
+        assert_eq!(
+            layout.tree.pane_ids(),
+            [SESSION_GROUP_MAIN_PANE_ID, "pane-2"]
+        );
+        assert_eq!(layout.painted_session_ids(), ["a", "z"]);
+        assert_eq!(layout.focused_session_id().as_deref(), Some("z"));
+        assert!(matches!(
+            layout.tree,
+            PaneTree::Split {
+                direction: SplitDirection::Vertical,
+                ..
+            }
+        ));
+
+        // A session the layout already holds moves instead of duplicating.
+        layout
+            .split_with_new_session(
+                "pane-2",
+                "a",
+                SplitDirection::Horizontal,
+                "pane-3",
+                "split-2",
+            )
+            .expect("an existing session should split");
+        assert_eq!(layout.tree.ordered_session_ids(), members(&["z", "a"]));
+    }
+
+    #[test]
+    fn a_full_layout_refuses_a_split_without_taking_the_session() {
+        let mut layout = PaneLayout::single_pane(SESSION_GROUP_MAIN_PANE_ID, &members(&["s0"]));
+        for index in 1..SESSION_GROUP_PANE_LIMIT {
+            layout
+                .split_with_new_session(
+                    SESSION_GROUP_MAIN_PANE_ID,
+                    &format!("s{index}"),
+                    SplitDirection::Horizontal,
+                    format!("pane-{index}"),
+                    format!("split-{index}"),
+                )
+                .expect("the layout should split up to the limit");
+        }
+        assert_eq!(layout.tree.pane_count(), SESSION_GROUP_PANE_LIMIT);
+        let before = layout.clone();
+        assert!(
+            layout
+                .split_with_new_session(
+                    SESSION_GROUP_MAIN_PANE_ID,
+                    "extra",
+                    SplitDirection::Horizontal,
+                    "pane-extra",
+                    "split-extra",
+                )
+                .is_none()
+        );
+        assert_eq!(layout, before);
+    }
+
+    #[test]
+    fn adding_a_session_to_a_pane_moves_or_joins_it_as_the_active_tab() {
+        let mut layout = split_layout();
+        assert!(layout.add_session_to_pane("pane-2", "z"));
+        assert_eq!(
+            layout
+                .tree
+                .find_pane("pane-2")
+                .map(|pane| pane.session_ids.clone()),
+            Some(members(&["c", "z"]))
+        );
+        assert_eq!(layout.focused_session_id().as_deref(), Some("z"));
+        assert!(layout.add_session_to_pane(SESSION_GROUP_MAIN_PANE_ID, "c"));
+        assert_eq!(
+            layout.tree.pane_containing_session("c").as_deref(),
+            Some(SESSION_GROUP_MAIN_PANE_ID)
+        );
+        assert!(!layout.add_session_to_pane("missing", "q"));
+    }
+
+    #[test]
+    fn closing_a_pane_drops_its_sessions_and_keeps_opened_empty_panes() {
+        let mut layout = split_layout();
+        layout
+            .tree
+            .split_open_pane(
+                "pane-2",
+                SplitDirection::Vertical,
+                "pane-3",
+                "split-2",
+                SessionGroupSplitPosition::After,
+            )
+            .expect("an empty pane should open");
+        layout.focus_pane("pane-2");
+        assert_eq!(layout.close_pane("pane-2"), Some(members(&["c"])));
+        assert_eq!(
+            layout.tree.pane_ids(),
+            [SESSION_GROUP_MAIN_PANE_ID, "pane-3"]
+        );
+        assert_eq!(layout.focused_pane_id, SESSION_GROUP_MAIN_PANE_ID);
+        assert_eq!(layout.tree.ordered_session_ids(), members(&["a", "b"]));
+
+        assert_eq!(layout.close_pane("pane-3"), Some(Vec::new()));
+        assert_eq!(layout.tree.pane_ids(), [SESSION_GROUP_MAIN_PANE_ID]);
+        // The last pane stays.
+        assert_eq!(layout.close_pane(SESSION_GROUP_MAIN_PANE_ID), None);
+        assert_eq!(layout.close_pane("missing"), None);
+    }
+
+    #[test]
+    fn removing_a_session_prunes_the_pane_it_emptied() {
+        let mut layout = split_layout();
+        assert!(layout.remove_session("c"));
+        assert_eq!(layout.tree.pane_ids(), [SESSION_GROUP_MAIN_PANE_ID]);
+        assert!(!layout.remove_session("c"));
+        assert_eq!(layout.tree.ordered_session_ids(), members(&["a", "b"]));
+    }
+
+    #[test]
+    fn a_layout_has_nothing_to_split_once_it_is_one_session_or_none() {
+        // Two panes, or two tabs in one pane, still split something.
+        assert!(!split_layout().has_nothing_to_split());
+        let mut tabs = PaneLayout::single_pane(SESSION_GROUP_MAIN_PANE_ID, &members(&["a", "b"]));
+        assert!(!tabs.has_nothing_to_split());
+        assert!(tabs.remove_session("b"));
+        assert!(tabs.has_nothing_to_split(), "one pane, one session");
+
+        // Panes the reader opened empty survive the last session leaving, so
+        // the layout keeps several panes but holds nothing to select.
+        let mut layout = PaneLayout::single_pane(SESSION_GROUP_MAIN_PANE_ID, &members(&["a"]));
+        for (from, pane, split) in [
+            (SESSION_GROUP_MAIN_PANE_ID, "pane-2", "split-1"),
+            ("pane-2", "pane-3", "split-2"),
+        ] {
+            layout
+                .tree
+                .split_open_pane(
+                    from,
+                    SplitDirection::Horizontal,
+                    pane,
+                    split,
+                    SessionGroupSplitPosition::After,
+                )
+                .expect("an empty pane should open");
+        }
+        assert!(!layout.has_nothing_to_split(), "empty panes beside `a`");
+        assert!(layout.remove_session("a"));
+        assert_eq!(layout.tree.pane_ids(), ["pane-2", "pane-3"]);
+        assert!(layout.tree.ordered_session_ids().is_empty());
+        assert!(layout.has_nothing_to_split());
     }
 
     #[test]

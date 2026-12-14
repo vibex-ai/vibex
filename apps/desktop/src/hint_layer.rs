@@ -269,6 +269,29 @@ pub fn push(window: &mut Window, hint: Hint, cx: &mut App) {
     });
 }
 
+/// Pushes `hint` when `window` mounts the hint layer, and drops it otherwise.
+/// Answers whether the hint was delivered.
+///
+/// For courtesy feedback that is not the result of anything — a gesture
+/// refused in place, where the refusal itself is the outcome — so a window
+/// built without the layer (a bare test window) loses the note, not the
+/// gesture. A result the reader must see goes through [`push`].
+pub fn push_if_mounted(window: &mut Window, hint: Hint, cx: &mut App) -> bool {
+    let Some(layer) = window
+        .root::<Root>()
+        .flatten()
+        .and_then(|root| root.read(cx).plugin::<HintLayer>())
+    else {
+        return false;
+    };
+    layer.update(cx, |layer, cx| {
+        layer
+            .list
+            .update(cx, |list, cx| list.push(hint, window, cx));
+    });
+    true
+}
+
 /// The hint list mounted on `window`'s layer, if that window has one.
 ///
 /// Deliver hints through [`push`]; this is for reading the mounted set — how
