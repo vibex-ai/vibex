@@ -1,0 +1,904 @@
+//! High-density, calm master list pane for the NSH Repo Hub.
+//!
+//! Features:
+//! - Single unified search input with inline clear icon (Enter submits)
+//! - Compact single-line state segmented control + quick filter toggle
+//! - Borderless selectable rows with fixed metadata spines and max 1 subtle status signal
+//! - Selectable rows across all 5 tabs (PRs, Issues, CI Runs, Releases, Projects)
+
+use std::sync::Arc;
+
+use nsh_base::{button, input};
+use nsh_core::prelude::*;
+use vibex_core::{ChangeRequestState, CheckRollupState};
+use vibex_ui::{RepoHubTab, compute_pr_stacks};
+
+use crate::{
+    bridge::{ForgeHubBridge, ForgeHubCommand, ForgeHubSnapshot, PrQuickFilter},
+    controls::{check_state_color, format_relative_time, ghost_btn, icon_btn, pr_state_color},
+    icons,
+    theme::{ForgeTheme, with_alpha},
+};
+
+pub fn render_master_list(
+    snap: &ForgeHubSnapshot,
+    theme: ForgeTheme,
+    bridge: Arc<ForgeHubBridge>,
+    search_draft: Signal<String>,
+    quick_filter_open: Signal<bool>,
+) -> impl IntoElement {
+    let locale = snap.locale;
+    let show_filters = matches!(
+        snap.active_tab,
+        RepoHubTab::ChangeRequests | RepoHubTab::Issues
+    );
+
+    let mut container = view().size_full().flex_col().bg(theme.sidebar_bg);
+
+    if show_filters {
+        let draft_val = search_draft.get();
+        let has_query = !draft_val.trim().is_empty() || !snap.search_query.trim().is_empty();
+        let b_submit = bridge.clone();
+        let b_clear = bridge.clone();
+
+        let search_bar = view()
+            .w_full()
+            .h(px(32.0))
+            .px(px(9.0))
+            .rounded(px(8.0))
+            .bg(theme.input_bg)
+            .border(px(1.0))
+            .border_color(theme.border_subtle)
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                svg(icons::search())
+                    .size(px(13.5))
+                    .text_color(theme.fg_muted),
+            )
+            .child(
+                view().flex_1().min_w(px(0.0)).child(
+                    input()
+                        .w_full()
+                        .value(draft_val)
+                        .placeholder(locale.tr(
+                            "Search title, author, or #number",
+                            "搜索标题、作者或编号",
+                            "搜尋標題、作者或編號",
+                        ))
+                        .placeholder_color(theme.fg_muted)
+                        .caret_color(theme.fg)
+                        .text_size(px(12.5))
+                        .text_color(theme.fg)
+                        .on_change(move |v: &str| {
+                            search_draft.set(v.to_string());
+                        })
+                        .on_submit(move |v: &str| {
+                            b_submit.send(ForgeHubCommand::ApplySearch(v.to_string()));
+                        }),
+                ),
+            )
+            .child(if has_query {
+                icon_btn(
+                    icons::x_mark(),
+                    20.0,
+                    11.5,
+                    theme.fg_muted,
+                    None,
+                    false,
+                    theme,
+                    move || {
+                        search_draft.set(String::new());
+                        b_clear.send(ForgeHubCommand::ClearSearch);
+                    },
+                )
+                .into_element()
+            } else {
+                view().into_element()
+            });
+
+        // Compact state filter pills on a single row
+        let states: &[(&str, &str, &str, &str)] = if snap.active_tab == RepoHubTab::ChangeRequests {
+            &[
+                ("open", "Open", "进行中", "進行中"),
+                ("merged", "Merged", "已合并", "已合併"),
+                ("closed", "Closed", "已关闭", "已關閉"),
+                ("all", "All", "全部", "全部"),
+            ]
+        } else {
+            &[
+                ("open", "Open", "进行中", "進行中"),
+                ("closed", "Closed", "已关闭", "已關閉"),
+                ("all", "All", "全部", "全部"),
+            ]
+        };
+
+        let mut state_row = view()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .p(px(2.0))
+            .rounded(px(7.5))
+            .bg(theme.pill_track)
+            .flex_1()
+            .min_w(px(0.0));
+
+        for (key, en, zh_cn, zh_tw) in states {
+            let active = snap.state_filter == *key;
+            let key_owned = (*key).to_string();
+            let b_state = bridge.clone();
+            let bg = if active {
+                theme.surface_card
+            } else {
+                rgba(0x00000000).into()
+            };
+            let fg = if active { theme.fg } else { theme.fg_muted };
+            let mut seg = button()
+                .on_press(move || {
+                    b_state.send(ForgeHubCommand::SelectStateFilter(key_owned.clone()));
+                })
+                .flex_1()
+                .h(px(23.0))
+                .px(px(6.0))
+                .rounded(px(5.5))
+                .items_center()
+                .justify_center()
+                .bg(bg)
+                .transition_all()
+                .duration(120.0)
+                .ease_out()
+                .child(
+                    text(locale.tr(en, zh_cn, zh_tw))
+                        .text_size(px(11.5))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(fg)
+                        .truncate(),
+                );
+            if active {
+                seg = seg.shadow_xs();
+            }
+            state_row = state_row.child(seg);
+        }
+
+        let mut filter_bar = view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(state_row);
+
+        if snap.active_tab == RepoHubTab::ChangeRequests {
+            let has_quick = snap.quick_filter.is_some();
+            let open_now = quick_filter_open.get();
+            filter_bar = filter_bar.child(
+                button()
+                    .on_press(move || {
+                        quick_filter_open.set(!quick_filter_open.get_untracked());
+                    })
+                    .size(px(27.0))
+                    .flex_shrink_0()
+                    .rounded(px(7.5))
+                    .items_center()
+                    .justify_center()
+                    .bg(if has_quick || open_now {
+                        theme.surface_active
+                    } else {
+                        rgba(0x00000000).into()
+                    })
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .child(
+                        view()
+                            .relative()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                svg(icons::sliders())
+                                    .size(px(13.5))
+                                    .text_color(if has_quick { theme.fg } else { theme.fg_muted }),
+                            )
+                            .child(if has_quick {
+                                view()
+                                    .absolute()
+                                    .top(px(-2.0))
+                                    .right(px(-2.0))
+                                    .size(px(5.5))
+                                    .rounded_full()
+                                    .bg(theme.info)
+                                    .into_element()
+                            } else {
+                                view().into_element()
+                            }),
+                    ),
+            );
+        }
+
+        let mut filter_header = view()
+            .w_full()
+            .px(px(12.0))
+            .py(px(10.0))
+            .flex_col()
+            .gap(px(8.0))
+            .border_b(px(1.0))
+            .border_color(theme.border_subtle)
+            .child(search_bar)
+            .child(filter_bar);
+
+        // Expandable compact quick filter drawer only when toggled or active
+        if snap.active_tab == RepoHubTab::ChangeRequests
+            && (quick_filter_open.get() || snap.quick_filter.is_some())
+        {
+            let quick_items = [
+                (
+                    PrQuickFilter::Mine,
+                    locale.tr("Mine", "我创建的", "我建立的"),
+                ),
+                (
+                    PrQuickFilter::ReviewRequested,
+                    locale.tr("Review", "待我审阅", "待我審閱"),
+                ),
+                (PrQuickFilter::Draft, locale.tr("Draft", "草稿", "草稿")),
+            ];
+            let mut qrow = view().flex_row().items_center().gap(px(4.0));
+            for (qf, label) in quick_items {
+                let active = snap.quick_filter == Some(qf);
+                let b_qf = bridge.clone();
+                qrow = qrow.child(ghost_btn(label, None, active, false, theme, move || {
+                    b_qf.send(ForgeHubCommand::ToggleQuickFilter(qf));
+                }));
+            }
+            filter_header = filter_header.child(qrow);
+        }
+
+        container = container.child(filter_header);
+    }
+
+    let mut list_col = view().w_full().flex_col().p(px(8.0)).gap(px(2.0));
+
+    if snap.loading && is_active_list_empty(snap) {
+        for _ in 0..5 {
+            list_col = list_col.child(
+                view()
+                    .w_full()
+                    .p(px(11.0))
+                    .rounded(px(9.0))
+                    .flex_col()
+                    .gap(px(7.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .h(px(13.0))
+                            .rounded(px(4.0))
+                            .bg(theme.surface_subtle),
+                    )
+                    .child(
+                        view()
+                            .w(px(140.0))
+                            .h(px(10.0))
+                            .rounded(px(4.0))
+                            .bg(theme.surface_subtle),
+                    ),
+            );
+        }
+    } else {
+        match snap.active_tab {
+            RepoHubTab::ChangeRequests => {
+                if snap.prs.is_empty() {
+                    list_col = list_col.child(list_empty_note(
+                        locale.tr(
+                            "No pull requests match the current filter",
+                            "当前筛选条件下暂无 Pull Request",
+                            "目前篩選條件下暫無 Pull Request",
+                        ),
+                        theme,
+                    ));
+                } else {
+                    let stacks = compute_pr_stacks(&snap.prs);
+                    for pr in &snap.prs {
+                        let num = pr.number;
+                        let selected = snap.selected_pr_number == Some(num);
+                        let dot_color = pr_state_color(pr.state, theme);
+                        let rel_time = format_relative_time(pr.updated_at_ms, snap.now_ms, locale);
+                        let stack_pos = stacks
+                            .iter()
+                            .find(|s| s.pr_number == pr.number && s.stack_size > 1);
+                        let b_sel = bridge.clone();
+
+                        let mut meta_parts =
+                            vec![format!("#{num}"), format!("@{}", pr.author_login)];
+                        if snap.all_projects_scope {
+                            meta_parts.insert(0, pr.repo.name.clone());
+                        }
+                        if !rel_time.is_empty() {
+                            meta_parts.push(rel_time);
+                        }
+
+                        // Single calm right-side signal (CI fail / draft / stack / diff size)
+                        let right_signal: AnyElement =
+                            if pr.check_rollup == CheckRollupState::Failing {
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(view().size(px(6.0)).rounded_full().bg(theme.danger))
+                                    .child(
+                                        text(locale.tr("CI", "CI 失败", "CI 失敗"))
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.danger),
+                                    )
+                                    .into_element()
+                            } else if pr.state == ChangeRequestState::Draft {
+                                text(locale.tr("Draft", "草稿", "草稿"))
+                                    .text_size(px(11.0))
+                                    .text_color(theme.fg_muted)
+                                    .into_element()
+                            } else if let Some(st) = stack_pos {
+                                text(format!("{}/{}", st.stack_position, st.stack_size))
+                                    .text_size(px(11.0))
+                                    .text_color(theme.info)
+                                    .into_element()
+                            } else if pr.additions > 0 || pr.deletions > 0 {
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        text(format!("+{}", pr.additions))
+                                            .text_size(px(11.0))
+                                            .text_color(theme.success),
+                                    )
+                                    .child(
+                                        text(format!("-{}", pr.deletions))
+                                            .text_size(px(11.0))
+                                            .text_color(theme.danger),
+                                    )
+                                    .into_element()
+                            } else {
+                                view().into_element()
+                            };
+
+                        list_col = list_col.child(
+                            button()
+                                .on_press(move || b_sel.send(ForgeHubCommand::SelectPr(num)))
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(9.5))
+                                .rounded(px(9.0))
+                                .flex_col()
+                                .gap(px(5.0))
+                                .bg(if selected {
+                                    theme.surface_active
+                                } else {
+                                    rgba(0x00000000).into()
+                                })
+                                .transition_all()
+                                .duration(110.0)
+                                .ease_out()
+                                .hover(move |s| {
+                                    s.bg(if selected {
+                                        theme.surface_active
+                                    } else {
+                                        theme.surface_hover
+                                    })
+                                })
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_start()
+                                        .gap(px(8.0))
+                                        .child(
+                                            view()
+                                                .mt(px(5.0))
+                                                .size(px(7.5))
+                                                .flex_shrink_0()
+                                                .rounded_full()
+                                                .bg(dot_color),
+                                        )
+                                        .child(
+                                            text(pr.title.clone())
+                                                .flex_1()
+                                                .text_size(px(13.0))
+                                                .line_height(px(18.0))
+                                                .font_weight(if selected {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(theme.fg)
+                                                .truncate(),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .pl(px(15.5))
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            text(meta_parts.join(" · "))
+                                                .flex_1()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.fg_muted)
+                                                .truncate(),
+                                        )
+                                        .child(right_signal),
+                                ),
+                        );
+                    }
+                    if snap.pr_next_cursor.is_some() && !snap.all_projects_scope {
+                        list_col = list_col.child(render_load_more(snap, theme, bridge.clone()));
+                    }
+                }
+            }
+            RepoHubTab::Issues => {
+                if snap.issues.is_empty() {
+                    list_col = list_col.child(list_empty_note(
+                        locale.tr(
+                            "No issues match the current filter",
+                            "当前筛选条件下暂无 Issue",
+                            "目前篩選條件下暫無 Issue",
+                        ),
+                        theme,
+                    ));
+                } else {
+                    for issue in &snap.issues {
+                        let num = issue.number;
+                        let selected = snap.selected_issue_number == Some(num);
+                        let is_closed = issue.state.eq_ignore_ascii_case("closed");
+                        let dot_color = if is_closed {
+                            theme.merged
+                        } else {
+                            theme.success
+                        };
+                        let rel_time =
+                            format_relative_time(issue.updated_at_ms, snap.now_ms, locale);
+                        let b_sel = bridge.clone();
+
+                        let mut meta = vec![format!("#{num}"), format!("@{}", issue.author_login)];
+                        if snap.all_projects_scope {
+                            meta.insert(0, issue.repo.name.clone());
+                        }
+                        if !rel_time.is_empty() {
+                            meta.push(rel_time);
+                        }
+
+                        let first_label = issue.labels.first().cloned();
+
+                        list_col = list_col.child(
+                            button()
+                                .on_press(move || b_sel.send(ForgeHubCommand::SelectIssue(num)))
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(9.5))
+                                .rounded(px(9.0))
+                                .flex_col()
+                                .gap(px(5.0))
+                                .bg(if selected {
+                                    theme.surface_active
+                                } else {
+                                    rgba(0x00000000).into()
+                                })
+                                .transition_all()
+                                .duration(110.0)
+                                .ease_out()
+                                .hover(move |s| {
+                                    s.bg(if selected {
+                                        theme.surface_active
+                                    } else {
+                                        theme.surface_hover
+                                    })
+                                })
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_start()
+                                        .gap(px(8.0))
+                                        .child(
+                                            view()
+                                                .mt(px(5.0))
+                                                .size(px(7.5))
+                                                .flex_shrink_0()
+                                                .rounded_full()
+                                                .bg(dot_color),
+                                        )
+                                        .child(
+                                            text(issue.title.clone())
+                                                .flex_1()
+                                                .text_size(px(13.0))
+                                                .line_height(px(18.0))
+                                                .font_weight(if selected {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(theme.fg)
+                                                .truncate(),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .pl(px(15.5))
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            text(meta.join(" · "))
+                                                .flex_1()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.fg_muted)
+                                                .truncate(),
+                                        )
+                                        .child(if let Some(lbl) = first_label {
+                                            text(lbl)
+                                                .text_size(px(11.0))
+                                                .text_color(theme.fg_muted)
+                                                .max_w(px(86.0))
+                                                .truncate()
+                                                .into_element()
+                                        } else {
+                                            view().into_element()
+                                        }),
+                                ),
+                        );
+                    }
+                    if snap.issue_next_cursor.is_some() && !snap.all_projects_scope {
+                        list_col = list_col.child(render_load_more(snap, theme, bridge.clone()));
+                    }
+                }
+            }
+            RepoHubTab::CiRuns => {
+                if snap.ci_runs.is_empty() {
+                    list_col = list_col.child(list_empty_note(
+                        locale.tr(
+                            "No CI runs recorded",
+                            "暂无 CI 运行记录",
+                            "暫無 CI 執行紀錄",
+                        ),
+                        theme,
+                    ));
+                } else {
+                    for run in &snap.ci_runs {
+                        let rid = run.run_id;
+                        let selected = snap.selected_ci_run_id == Some(rid);
+                        let dot_color = check_state_color(run.status, theme);
+                        let rel_time = format_relative_time(run.updated_at_ms, snap.now_ms, locale);
+                        let b_sel = bridge.clone();
+                        let title = if run.display_title.trim().is_empty() {
+                            run.workflow_name.clone()
+                        } else {
+                            run.display_title.clone()
+                        };
+
+                        list_col = list_col.child(
+                            button()
+                                .on_press(move || b_sel.send(ForgeHubCommand::SelectCiRun(rid)))
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(9.5))
+                                .rounded(px(9.0))
+                                .flex_col()
+                                .gap(px(4.5))
+                                .bg(if selected {
+                                    theme.surface_active
+                                } else {
+                                    rgba(0x00000000).into()
+                                })
+                                .transition_all()
+                                .duration(110.0)
+                                .ease_out()
+                                .hover(move |s| {
+                                    s.bg(if selected {
+                                        theme.surface_active
+                                    } else {
+                                        theme.surface_hover
+                                    })
+                                })
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            view()
+                                                .size(px(7.5))
+                                                .flex_shrink_0()
+                                                .rounded_full()
+                                                .bg(dot_color),
+                                        )
+                                        .child(
+                                            text(title)
+                                                .flex_1()
+                                                .text_size(px(13.0))
+                                                .font_weight(if selected {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(theme.fg)
+                                                .truncate(),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .pl(px(15.5))
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            text(format!(
+                                                "{} · {}",
+                                                run.workflow_name, run.head_branch
+                                            ))
+                                            .flex_1()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.fg_muted)
+                                            .truncate(),
+                                        )
+                                        .child(
+                                            text(rel_time)
+                                                .text_size(px(11.0))
+                                                .text_color(theme.fg_muted),
+                                        ),
+                                ),
+                        );
+                    }
+                }
+            }
+            RepoHubTab::Releases => {
+                if snap.releases.is_empty() {
+                    list_col = list_col.child(list_empty_note(
+                        locale.tr(
+                            "No releases published yet",
+                            "暂无已发布版本",
+                            "暫無已發佈版本",
+                        ),
+                        theme,
+                    ));
+                } else {
+                    for rel in &snap.releases {
+                        let tag = rel.tag_name.clone();
+                        let selected = snap.selected_release_tag.as_deref() == Some(tag.as_str());
+                        let b_sel = bridge.clone();
+                        let rel_time = rel
+                            .published_at_ms
+                            .map(|ts| format_relative_time(ts, snap.now_ms, locale))
+                            .unwrap_or_default();
+
+                        let badge: AnyElement = if rel.is_latest {
+                            view()
+                                .px(px(6.0))
+                                .h(px(18.0))
+                                .rounded_full()
+                                .bg(with_alpha(
+                                    theme.success,
+                                    if theme.dark { 0.16 } else { 0.12 },
+                                ))
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    text(locale.tr("Latest", "最新", "最新"))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.success),
+                                )
+                                .into_element()
+                        } else if rel.is_prerelease {
+                            text(locale.tr("Pre-release", "预发布", "預發佈"))
+                                .text_size(px(11.0))
+                                .text_color(theme.warning)
+                                .into_element()
+                        } else if rel.is_draft {
+                            text(locale.tr("Draft", "草稿", "草稿"))
+                                .text_size(px(11.0))
+                                .text_color(theme.fg_muted)
+                                .into_element()
+                        } else {
+                            view().into_element()
+                        };
+
+                        list_col = list_col.child(
+                            button()
+                                .on_press(move || {
+                                    b_sel.send(ForgeHubCommand::SelectRelease(tag.clone()));
+                                })
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(9.5))
+                                .rounded(px(9.0))
+                                .flex_col()
+                                .gap(px(4.0))
+                                .bg(if selected {
+                                    theme.surface_active
+                                } else {
+                                    rgba(0x00000000).into()
+                                })
+                                .transition_all()
+                                .duration(110.0)
+                                .ease_out()
+                                .hover(move |s| {
+                                    s.bg(if selected {
+                                        theme.surface_active
+                                    } else {
+                                        theme.surface_hover
+                                    })
+                                })
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            text(rel.tag_name.clone())
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.fg)
+                                                .truncate(),
+                                        )
+                                        .child(badge),
+                                )
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            text(if rel.name.trim().is_empty() {
+                                                rel.tag_name.clone()
+                                            } else {
+                                                rel.name.clone()
+                                            })
+                                            .flex_1()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.fg_muted)
+                                            .truncate(),
+                                        )
+                                        .child(
+                                            text(rel_time)
+                                                .text_size(px(11.0))
+                                                .text_color(theme.fg_muted),
+                                        ),
+                                ),
+                        );
+                    }
+                }
+            }
+            RepoHubTab::Projects => {
+                if snap.project_boards.is_empty() {
+                    list_col = list_col.child(list_empty_note(
+                        locale.tr(
+                            "No linked Projects V2 boards",
+                            "暂无关联的 Projects V2 看板",
+                            "暫無關聯的 Projects V2 看板",
+                        ),
+                        theme,
+                    ));
+                } else {
+                    for board in &snap.project_boards {
+                        let board_id = board.id.clone();
+                        let selected = snap.selected_board_id.as_deref() == Some(board.id.as_str());
+                        let item_count: usize = board.columns.iter().map(|c| c.items.len()).sum();
+                        let b_sel = bridge.clone();
+                        let subtitle = locale.tr_fmt(
+                            "#{num} · {cols} columns · {items} items",
+                            "#{num} · {cols} 列 · {items} 项",
+                            "#{num} · {cols} 欄 · {items} 項",
+                            &[
+                                ("num", board.number.to_string()),
+                                ("cols", board.columns.len().to_string()),
+                                ("items", item_count.to_string()),
+                            ],
+                        );
+
+                        list_col = list_col.child(
+                            button()
+                                .on_press(move || {
+                                    b_sel.send(ForgeHubCommand::SelectProjectBoard(
+                                        board_id.clone(),
+                                    ));
+                                })
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(9.5))
+                                .rounded(px(9.0))
+                                .flex_col()
+                                .gap(px(4.0))
+                                .bg(if selected {
+                                    theme.surface_active
+                                } else {
+                                    rgba(0x00000000).into()
+                                })
+                                .transition_all()
+                                .duration(110.0)
+                                .ease_out()
+                                .hover(move |s| {
+                                    s.bg(if selected {
+                                        theme.surface_active
+                                    } else {
+                                        theme.surface_hover
+                                    })
+                                })
+                                .child(
+                                    text(board.title.clone())
+                                        .text_size(px(13.0))
+                                        .font_weight(if selected {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(theme.fg)
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(subtitle)
+                                        .text_size(px(11.5))
+                                        .text_color(theme.fg_muted)
+                                        .truncate(),
+                                ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    container.child(scroll().flex_1().min_h(px(0.0)).w_full().child(list_col))
+}
+
+fn is_active_list_empty(snap: &ForgeHubSnapshot) -> bool {
+    match snap.active_tab {
+        RepoHubTab::ChangeRequests => snap.prs.is_empty(),
+        RepoHubTab::Issues => snap.issues.is_empty(),
+        RepoHubTab::CiRuns => snap.ci_runs.is_empty(),
+        RepoHubTab::Releases => snap.releases.is_empty(),
+        RepoHubTab::Projects => snap.project_boards.is_empty(),
+    }
+}
+
+fn list_empty_note(message: &'static str, theme: ForgeTheme) -> impl IntoElement {
+    view()
+        .w_full()
+        .py(px(28.0))
+        .px(px(16.0))
+        .items_center()
+        .justify_center()
+        .child(text(message).text_size(px(12.5)).text_color(theme.fg_muted))
+}
+
+fn render_load_more(
+    snap: &ForgeHubSnapshot,
+    theme: ForgeTheme,
+    bridge: Arc<ForgeHubBridge>,
+) -> impl IntoElement {
+    let locale = snap.locale;
+    let label = if snap.loading_more {
+        locale.tr("Loading", "正在加载", "正在載入")
+    } else {
+        locale.tr("Load More", "加载更多", "載入更多")
+    };
+    view().w_full().pt(px(6.0)).items_center().child(ghost_btn(
+        label,
+        None,
+        false,
+        snap.loading_more,
+        theme,
+        move || bridge.send(ForgeHubCommand::LoadMore),
+    ))
+}

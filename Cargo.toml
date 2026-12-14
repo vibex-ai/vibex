@@ -38,6 +38,7 @@ members = [
   "crates/vibex-mobile-pairing",
   "crates/vibex-locale",
   "crates/vibex-bot-ui",
+  "crates/vibex-forge-ui",
   "crates/vibex-mobile-ui",
   "crates/vibex-remote-client",
   "crates/vibex-ui",

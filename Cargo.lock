@@ -11173,6 +11173,7 @@ dependencies = [
  "vibex-db",
  "vibex-desktop-model",
  "vibex-desktop-runtime",
+ "vibex-forge-ui",
  "vibex-phone",
  "vibex-relay-server",
  "vibex-remote",
@@ -11287,6 +11288,20 @@ dependencies = [
  "tracing",
  "url",
  "vibex-core",
+]
+
+[[package]]
+name = "vibex-forge-ui"
+version = "0.1.15"
+dependencies = [
+ "futures-channel",
+ "futures-util",
+ "nsh-base",
+ "nsh-core",
+ "serde",
+ "serde_json",
+ "vibex-core",
+ "vibex-ui",
 ]
 
 [[package]]

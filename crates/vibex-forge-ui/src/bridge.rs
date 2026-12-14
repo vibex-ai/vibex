@@ -1,0 +1,469 @@
+//! Typed bidirectional bridge between the GPUI desktop host and the embedded
+//! Native Shell (`nsh`) Repo Hub root component.
+
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
+use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use vibex_core::{
+    ChangeRequestDetail, ChangeRequestSummary, ForgeCapabilities, ForgeDiffFile, ForgeIssueDetail,
+    ForgeIssueSummary, ForgeProjectBoard, ForgeReadiness, ForgeReleaseSummary,
+    ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeWorkflowRun, MergeMethod,
+    PreviewPrOutcome, RedactedLogTail, ReviewEvent, WorkspaceId,
+};
+use vibex_ui::RepoHubTab;
+
+pub const DEFAULT_LIST_PANE_WIDTH: f32 = 324.0;
+pub const MIN_LIST_PANE_WIDTH: f32 = 260.0;
+pub const MAX_LIST_PANE_WIDTH: f32 = 440.0;
+pub const MIN_DETAIL_PANE_WIDTH: f32 = 420.0;
+
+/// Clamps the master list pane width against both absolute bounds and the
+/// current stage width so the detail pane always retains readable room.
+pub fn clamp_list_pane_width(desired: f32, stage_width: f32) -> f32 {
+    if !desired.is_finite() {
+        return DEFAULT_LIST_PANE_WIDTH;
+    }
+    let max_by_stage = if stage_width > MIN_DETAIL_PANE_WIDTH + MIN_LIST_PANE_WIDTH {
+        (stage_width - MIN_DETAIL_PANE_WIDTH).min(MAX_LIST_PANE_WIDTH)
+    } else {
+        MAX_LIST_PANE_WIDTH
+    };
+    desired.clamp(MIN_LIST_PANE_WIDTH, max_by_stage.max(MIN_LIST_PANE_WIDTH))
+}
+
+/// Packed `0xRRGGBBAA` color copied across the GPUI → NSH bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ThemeRgba(pub u32);
+
+/// Locale mirrored from the host application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ForgeHubLocale {
+    #[default]
+    En,
+    ZhCn,
+    ZhTw,
+    Ja,
+    Ko,
+    De,
+    Fr,
+    Es,
+    PtBr,
+    Ru,
+}
+
+impl ForgeHubLocale {
+    pub const fn from_shared(locale: vibex_ui::locale::Locale) -> Self {
+        match locale {
+            vibex_ui::locale::Locale::En => Self::En,
+            vibex_ui::locale::Locale::ZhCn => Self::ZhCn,
+            vibex_ui::locale::Locale::ZhTw => Self::ZhTw,
+            vibex_ui::locale::Locale::Ja => Self::Ja,
+            vibex_ui::locale::Locale::Ko => Self::Ko,
+            vibex_ui::locale::Locale::De => Self::De,
+            vibex_ui::locale::Locale::Fr => Self::Fr,
+            vibex_ui::locale::Locale::Es => Self::Es,
+            vibex_ui::locale::Locale::PtBr => Self::PtBr,
+            vibex_ui::locale::Locale::Ru => Self::Ru,
+        }
+    }
+
+    pub const fn shared(self) -> vibex_ui::locale::Locale {
+        match self {
+            Self::En => vibex_ui::locale::Locale::En,
+            Self::ZhCn => vibex_ui::locale::Locale::ZhCn,
+            Self::ZhTw => vibex_ui::locale::Locale::ZhTw,
+            Self::Ja => vibex_ui::locale::Locale::Ja,
+            Self::Ko => vibex_ui::locale::Locale::Ko,
+            Self::De => vibex_ui::locale::Locale::De,
+            Self::Fr => vibex_ui::locale::Locale::Fr,
+            Self::Es => vibex_ui::locale::Locale::Es,
+            Self::PtBr => vibex_ui::locale::Locale::PtBr,
+            Self::Ru => vibex_ui::locale::Locale::Ru,
+        }
+    }
+
+    pub fn tr(self, en: &'static str, zh_cn: &'static str, zh_tw: &'static str) -> &'static str {
+        match self {
+            Self::En => en,
+            Self::ZhCn => zh_cn,
+            Self::ZhTw => zh_tw,
+            other => {
+                let shared = vibex_ui::locale_copy::localized(other.shared(), en);
+                if shared.is_empty() { en } else { shared }
+            }
+        }
+    }
+
+    pub fn tr_fmt(
+        self,
+        en: &'static str,
+        zh_cn: &'static str,
+        zh_tw: &'static str,
+        args: &[(&str, String)],
+    ) -> String {
+        let mut out = self.tr(en, zh_cn, zh_tw).to_string();
+        for (name, val) in args {
+            out = out.replace(&format!("{{{name}}}"), val);
+        }
+        out
+    }
+}
+
+/// Active theme palette pushed from `cx.theme()` so the embedded NSH surface
+/// blends seamlessly into the desktop window in both light and dark modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForgeHubThemePalette {
+    pub dark: bool,
+    pub sidebar_bg: ThemeRgba,
+    pub canvas_bg: ThemeRgba,
+    pub surface_card: ThemeRgba,
+    pub surface_elevated: ThemeRgba,
+    pub surface_subtle: ThemeRgba,
+    pub surface_hover: ThemeRgba,
+    pub surface_active: ThemeRgba,
+    pub pill_track: ThemeRgba,
+    pub input_bg: ThemeRgba,
+    pub border: ThemeRgba,
+    pub border_subtle: ThemeRgba,
+    pub border_strong: ThemeRgba,
+    pub fg: ThemeRgba,
+    pub fg_secondary: ThemeRgba,
+    pub fg_muted: ThemeRgba,
+    pub primary: ThemeRgba,
+    pub primary_hover: ThemeRgba,
+    pub primary_fg: ThemeRgba,
+    pub info: ThemeRgba,
+    pub success: ThemeRgba,
+    pub warning: ThemeRgba,
+    pub danger: ThemeRgba,
+    pub danger_fg: ThemeRgba,
+    pub merged: ThemeRgba,
+    pub scrim: ThemeRgba,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForgeHubAppearance {
+    pub interface_font_size_px: u16,
+    pub code_font_size_px: u16,
+    pub window_scale_percent: u16,
+    pub code_font_family: Option<String>,
+    pub reduced_motion: bool,
+}
+
+impl Default for ForgeHubAppearance {
+    fn default() -> Self {
+        Self {
+            interface_font_size_px: 14,
+            code_font_size_px: 13,
+            window_scale_percent: 100,
+            code_font_family: None,
+            reduced_motion: false,
+        }
+    }
+}
+
+impl ForgeHubAppearance {
+    pub fn ui_font_scale(&self) -> f32 {
+        let iface = (self.interface_font_size_px.clamp(11, 22) as f32) / 14.0;
+        let zoom = (self.window_scale_percent.clamp(75, 200) as f32) / 100.0;
+        iface * zoom
+    }
+
+    pub fn code_font_base_px(&self) -> f32 {
+        let code_px = self.code_font_size_px.clamp(10, 22) as f32;
+        let iface_ratio = (self.interface_font_size_px.clamp(11, 22) as f32) / 14.0;
+        (code_px / iface_ratio).clamp(9.0, 22.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrSubTab {
+    #[default]
+    Overview,
+    Checks,
+    Files,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrQuickFilter {
+    Mine,
+    ReviewRequested,
+    Draft,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CreateComposerMode {
+    #[default]
+    None,
+    CreatePr,
+    CreateIssue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingMergeConfirmation {
+    pub repo: ForgeRepoRef,
+    pub pr_number: u64,
+    pub head_sha: String,
+    pub title: String,
+    pub method: MergeMethod,
+    pub delete_branch: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingForkPreviewConfirmation {
+    pub pr_number: u64,
+    pub head_ref: String,
+    pub author_login: String,
+}
+
+/// Complete immutable snapshot projected from the GPUI desktop host into NSH.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForgeHubSnapshot {
+    pub revision: u64,
+    pub locale: ForgeHubLocale,
+    pub dark_mode: bool,
+    pub theme_palette: Option<ForgeHubThemePalette>,
+    pub appearance: ForgeHubAppearance,
+    pub now_ms: i64,
+
+    pub workspace_id: Option<WorkspaceId>,
+    pub all_projects_scope: bool,
+    pub readiness: Option<ForgeReadiness>,
+    pub capabilities: ForgeCapabilities,
+    pub repo: Option<ForgeRepoRef>,
+    pub conventions: ForgeRepoConventions,
+
+    pub active_tab: RepoHubTab,
+    pub state_filter: String,
+    pub quick_filter: Option<PrQuickFilter>,
+    pub search_query: String,
+    pub loading: bool,
+    pub loading_more: bool,
+    pub busy_action: bool,
+    pub error_message: Option<String>,
+    pub notice_message: Option<String>,
+
+    pub prs: Vec<ChangeRequestSummary>,
+    pub pr_next_cursor: Option<String>,
+    pub selected_pr_number: Option<u64>,
+    pub selected_pr_detail: Option<ChangeRequestDetail>,
+    pub selected_pr_diff: Vec<ForgeDiffFile>,
+    pub selected_pr_drafts: Vec<ForgeReviewDraft>,
+    pub pr_sub_tab: PrSubTab,
+    pub active_preview: Option<PreviewPrOutcome>,
+
+    pub issues: Vec<ForgeIssueSummary>,
+    pub issue_next_cursor: Option<String>,
+    pub selected_issue_number: Option<u64>,
+    pub selected_issue_detail: Option<ForgeIssueDetail>,
+
+    pub ci_runs: Vec<ForgeWorkflowRun>,
+    pub selected_ci_run_id: Option<u64>,
+    pub selected_log_tail: Option<RedactedLogTail>,
+
+    pub releases: Vec<ForgeReleaseSummary>,
+    pub selected_release_tag: Option<String>,
+
+    pub project_boards: Vec<ForgeProjectBoard>,
+    pub selected_board_id: Option<String>,
+
+    pub create_mode: CreateComposerMode,
+    pub pending_merge: Option<PendingMergeConfirmation>,
+    pub pending_fork_preview: Option<PendingForkPreviewConfirmation>,
+}
+
+impl Default for ForgeHubSnapshot {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            locale: ForgeHubLocale::En,
+            dark_mode: false,
+            theme_palette: None,
+            appearance: ForgeHubAppearance::default(),
+            now_ms: 0,
+            workspace_id: None,
+            all_projects_scope: false,
+            readiness: None,
+            capabilities: ForgeCapabilities::github(),
+            repo: None,
+            conventions: ForgeRepoConventions::default(),
+            active_tab: RepoHubTab::ChangeRequests,
+            state_filter: "open".to_string(),
+            quick_filter: None,
+            search_query: String::new(),
+            loading: false,
+            loading_more: false,
+            busy_action: false,
+            error_message: None,
+            notice_message: None,
+            prs: Vec::new(),
+            pr_next_cursor: None,
+            selected_pr_number: None,
+            selected_pr_detail: None,
+            selected_pr_diff: Vec::new(),
+            selected_pr_drafts: Vec::new(),
+            pr_sub_tab: PrSubTab::Overview,
+            active_preview: None,
+            issues: Vec::new(),
+            issue_next_cursor: None,
+            selected_issue_number: None,
+            selected_issue_detail: None,
+            ci_runs: Vec::new(),
+            selected_ci_run_id: None,
+            selected_log_tail: None,
+            releases: Vec::new(),
+            selected_release_tag: None,
+            project_boards: Vec::new(),
+            selected_board_id: None,
+            create_mode: CreateComposerMode::None,
+            pending_merge: None,
+            pending_fork_preview: None,
+        }
+    }
+}
+
+/// Typed commands dispatched from NSH UI actions back to the GPUI host.
+#[derive(Debug, Clone)]
+pub enum ForgeHubCommand {
+    Refresh,
+    SetAllProjectsScope(bool),
+    SelectTab(RepoHubTab),
+    SelectStateFilter(String),
+    ToggleQuickFilter(PrQuickFilter),
+    ApplySearch(String),
+    ClearSearch,
+    LoadMore,
+
+    SelectPr(u64),
+    SelectPrSubTab(PrSubTab),
+    ToggleFileViewed {
+        file_path: String,
+        currently_viewed: bool,
+    },
+    AddReviewDraft {
+        file_path: String,
+        line_number: Option<u32>,
+        side: Option<String>,
+        body: String,
+    },
+    DeleteReviewDraft(String),
+    SubmitPrReview {
+        event: ReviewEvent,
+        body: String,
+    },
+    OpenMergeModal,
+    CancelMergeModal,
+    SetMergeMethod(MergeMethod),
+    SetMergeDeleteBranch(bool),
+    ConfirmMergePr,
+    CloseSelectedPr,
+    StartPrPreview {
+        confirmed_external_fork: bool,
+    },
+    CancelForkPreviewModal,
+    TeardownPrPreview,
+
+    SelectIssue(u64),
+    SubmitIssueComment {
+        body: String,
+    },
+    WorkOnSelectedIssue,
+    DispatchSelectedIssueToBot,
+
+    SelectCiRun(u64),
+    LoadFailedCiLog {
+        run_id: u64,
+        repo: Option<ForgeRepoRef>,
+        send_to_agent: bool,
+    },
+    RerunCiRun {
+        run_id: u64,
+        repo: Option<ForgeRepoRef>,
+    },
+
+    SelectRelease(String),
+    SelectProjectBoard(String),
+    WorkOnBoardIssue {
+        issue_number: u64,
+        title: String,
+    },
+    DispatchBoardIssueToBot {
+        issue_number: u64,
+    },
+
+    OpenCreateModal(CreateComposerMode),
+    CloseCreateModal,
+    SubmitCreate {
+        title: String,
+        body: String,
+        draft: bool,
+    },
+
+    CopyText {
+        text: String,
+        toast: String,
+    },
+    OpenExternalUrl(String),
+    InsertComposerSnippet(String),
+    DismissBanner,
+}
+
+/// Thread-safe bridge connecting the GPUI `ForgeHubView` host and NSH `ForgeHubRoot`.
+pub struct ForgeHubBridge {
+    latest: Mutex<ForgeHubSnapshot>,
+    snapshot_subs: Mutex<Vec<UnboundedSender<ForgeHubSnapshot>>>,
+    command_tx: UnboundedSender<ForgeHubCommand>,
+    reduced_motion: AtomicBool,
+}
+
+impl ForgeHubBridge {
+    pub fn new(initial: ForgeHubSnapshot) -> (Arc<Self>, UnboundedReceiver<ForgeHubCommand>) {
+        let initial_reduced = initial.appearance.reduced_motion;
+        let (command_tx, command_rx) = mpsc::unbounded();
+        let bridge = Arc::new(Self {
+            latest: Mutex::new(initial),
+            snapshot_subs: Mutex::new(Vec::new()),
+            command_tx,
+            reduced_motion: AtomicBool::new(initial_reduced),
+        });
+        (bridge, command_rx)
+    }
+
+    pub fn set_reduced_motion(&self, reduced: bool) {
+        self.reduced_motion.store(reduced, Ordering::Relaxed);
+    }
+
+    pub fn reduced_motion(&self) -> bool {
+        self.reduced_motion.load(Ordering::Relaxed)
+    }
+
+    pub fn push_snapshot(&self, snapshot: ForgeHubSnapshot) {
+        self.reduced_motion
+            .store(snapshot.appearance.reduced_motion, Ordering::Relaxed);
+        if let Ok(mut guard) = self.latest.lock() {
+            *guard = snapshot.clone();
+        }
+        if let Ok(mut subs) = self.snapshot_subs.lock() {
+            subs.retain(|tx| tx.unbounded_send(snapshot.clone()).is_ok());
+        }
+    }
+
+    pub fn latest_snapshot(&self) -> ForgeHubSnapshot {
+        self.latest.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn subscribe_snapshots(&self) -> UnboundedReceiver<ForgeHubSnapshot> {
+        let (tx, rx) = mpsc::unbounded();
+        if let Ok(mut subs) = self.snapshot_subs.lock() {
+            subs.push(tx);
+        }
+        rx
+    }
+
+    pub fn send(&self, cmd: ForgeHubCommand) {
+        let _ = self.command_tx.unbounded_send(cmd);
+    }
+}
