@@ -115,9 +115,9 @@ The Git panel's commit box has a sparkle button (`generate-commit-message`,
 - **Gate.** The target is resolved from `HelperAiUiState` at press time
   (`commit_assist_run`, through `HelperAiUiState::target`, which every helper
   shares). Source Off, an incomplete source, or a remote runtime sends nothing:
-  the box shows a short hint. Off and incomplete link to Settings → Utility /
-  Helper AI; a remote runtime (and `helper_unavailable`) does not, since no
-  setting fixes it. The button is disabled while no change is selected or a
+  the box shows a short hint. Off and incomplete link to Settings → Helper
+  AI; a remote runtime (and `helper_unavailable`) does not, since no setting
+  fixes it. The button is disabled while no change is selected or a
   Git mutation runs.
 - **Input.** The changes the commit takes — the panel's selected rows, since a
   commit with paths records their working-tree state — each read through
@@ -144,11 +144,13 @@ The Git panel's commit box has a sparkle button (`generate-commit-message`,
   so Ctrl+Z restores the previous text; otherwise the box is left alone and the
   message is offered under it with **Replace message** / dismiss.
 - **Progress.** While running the button shows a spinner and a second press
-  cancels (dropping the task aborts the request). A workspace switch, a commit
-  or amend starting, and one finishing all cancel a running request and clear
-  any notice or suggestion, so a message written for changes already committed
-  never reaches the emptied box. An offered suggestion scrolls when it is
-  longer than its preview.
+  cancels (dropping the task aborts the request). A workspace switch, a switch
+  between local and remote runtimes, a revert, and a commit or amend starting
+  or finishing all cancel a running request and clear any notice or
+  suggestion, so a message written for changes already committed or reverted
+  never reaches the box. An offered suggestion is content-sized up to 120px
+  and scrolls beyond that (a tracked `ScrollHandle` with a pinned bar, not
+  `overflow_y_scrollbar()`, which collapses inside the auto-height frame).
 - **Errors.** Every `helper_*` code maps to its own localized line; codes are
   never shown. Configuration-related ones link to the settings page.
 
@@ -172,5 +174,8 @@ The Git panel's commit box has a sparkle button (`generate-commit-message`,
   ordered parallel run, reply cleanup, the "edited meanwhile" guard, target
   resolution, which hints link to Settings, and error copy;
   `apps/desktop/src/code_workbench.rs`: button placement (source guard), the
-  Off and remote hints, the fill / offer paths, and a commit cancelling a
-  running request and clearing a suggestion (gpui tests).
+  Off and remote hints, the fill / offer paths, a commit cancelling a
+  running request and clearing a suggestion, and the suggestion preview's
+  capped, scrolling layout (gpui tests); `crates/vibex-locale/src/locale.rs`
+  (`commit_message_copy_rows_cover_all_shipped_languages`): every commit-message
+  line has a row for the seven added languages.

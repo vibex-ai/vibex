@@ -1,4 +1,4 @@
-//! Writing a commit message with the Utility / Helper AI (#48).
+//! Writing a commit message with the Helper AI (#48).
 //!
 //! The Git panel's sparkle button sends the changes about to be committed to
 //! the configured Helper AI and fills the commit box with its answer. This
@@ -64,14 +64,14 @@ impl CommitAssistBlocked {
     pub(crate) fn text(self) -> String {
         match self {
             Self::Off => locale::text(
-                "Turn on the Helper AI in Settings → Utility / Helper AI to generate commit messages.",
-                "请先在“设置 → 实用工具 / 辅助 AI”中启用辅助 AI，才能生成提交信息。",
-                "請先在「設定 → 實用工具 / 輔助 AI」中啟用輔助 AI，才能產生提交訊息。",
+                "Turn on the Helper AI in Settings → Helper AI to generate commit messages.",
+                "请先在“设置 → 辅助 AI”中启用辅助 AI，才能生成提交信息。",
+                "請先在「設定 → 輔助 AI」中啟用輔助 AI，才能產生提交訊息。",
             ),
             Self::NotConfigured => locale::text(
-                "Choose a model for the Helper AI in Settings → Utility / Helper AI.",
-                "请在“设置 → 实用工具 / 辅助 AI”中为辅助 AI 选择模型。",
-                "請在「設定 → 實用工具 / 輔助 AI」中為輔助 AI 選擇模型。",
+                "Choose a model for the Helper AI in Settings → Helper AI.",
+                "请在“设置 → 辅助 AI”中为辅助 AI 选择模型。",
+                "請在「設定 → 輔助 AI」中為輔助 AI 選擇模型。",
             ),
             Self::Remote => locale::text(
                 "The Helper AI runs only on a local runtime, so commit messages can't be generated for this remote workspace.",
@@ -82,7 +82,7 @@ impl CommitAssistBlocked {
         .to_string()
     }
 
-    /// Whether the hint offers Settings → Utility / Helper AI. A remote
+    /// Whether the hint offers Settings → Helper AI. A remote
     /// runtime is not fixed there: no setting makes helpers run remotely.
     pub(crate) fn settings_link(self) -> bool {
         match self {
@@ -526,7 +526,7 @@ pub(crate) enum CommitMessageAssist {
     /// A dismissible line: why nothing was generated, or what failed.
     Notice {
         text: String,
-        /// Whether the line offers to open Settings → Utility / Helper AI.
+        /// Whether the line offers to open Settings → Helper AI.
         settings_link: bool,
     },
     /// The user edited the box while the message was being generated, so the
@@ -547,25 +547,25 @@ pub(crate) fn commit_assist_failure(code: &str) -> CommitMessageAssist {
         ),
         HELPER_NOT_CONFIGURED => (
             locale::text(
-                "The Helper AI isn't fully set up. Check its model or Provider in Settings → Utility / Helper AI.",
-                "辅助 AI 尚未完成设置。请在“设置 → 实用工具 / 辅助 AI”中检查模型或供应商。",
-                "輔助 AI 尚未完成設定。請在「設定 → 實用工具 / 輔助 AI」中檢查模型或供應商。",
+                "The Helper AI isn't fully set up. Check its model or Provider in Settings → Helper AI.",
+                "辅助 AI 尚未完成设置。请在“设置 → 辅助 AI”中检查模型或供应商。",
+                "輔助 AI 尚未完成設定。請在「設定 → 輔助 AI」中檢查模型或供應商。",
             ),
             true,
         ),
         HELPER_GATEWAY_UNAVAILABLE => (
             locale::text(
-                "The Model Gateway isn't running. Start it, or choose a Provider in Settings → Utility / Helper AI.",
-                "模型网关未运行。请启动它，或在“设置 → 实用工具 / 辅助 AI”中改选供应商。",
-                "模型閘道未執行。請啟動它，或在「設定 → 實用工具 / 輔助 AI」中改選供應商。",
+                "The Model Gateway isn't running. Start it, or choose a Provider in Settings → Helper AI.",
+                "模型网关未运行。请启动它，或在“设置 → 辅助 AI”中改选供应商。",
+                "模型閘道未執行。請啟動它，或在「設定 → 輔助 AI」中改選供應商。",
             ),
             true,
         ),
         HELPER_TIMEOUT => (
             locale::text(
-                "The Helper AI took too long to answer. Try again, or allow more time in Settings → Utility / Helper AI.",
-                "辅助 AI 响应超时。请重试，或在“设置 → 实用工具 / 辅助 AI”中延长超时时间。",
-                "輔助 AI 回應逾時。請重試，或在「設定 → 實用工具 / 輔助 AI」中延長逾時時間。",
+                "The Helper AI took too long to answer. Try again, or allow more time in Settings → Helper AI.",
+                "辅助 AI 响应超时。请重试，或在“设置 → 辅助 AI”中延长超时时间。",
+                "輔助 AI 回應逾時。請重試，或在「設定 → 輔助 AI」中延長逾時時間。",
             ),
             true,
         ),

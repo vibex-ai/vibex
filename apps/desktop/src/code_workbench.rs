@@ -111,7 +111,9 @@ use crate::app::{VibexWorkbench, session_search_keyword_highlight, session_searc
 use crate::assets::{BUNDLED_SANS_FAMILY, agent_brand_icon, file_icon, open_tool_brand_icon};
 use crate::browser_surface::{BrowserSurface, BrowserSurfaceEvent, OrphanTextures};
 use crate::directory_picker::{DirectoryPickHandler, DirectoryPickerDialog};
-use crate::gpui_ext::{ScrollGutter as _, solid_empty_border, tab_strip_drop_cue};
+use crate::gpui_ext::{
+    PinnedScrollbar as _, ScrollGutter as _, solid_empty_border, tab_strip_drop_cue,
+};
 use crate::hint_layer::{self, hint_notification};
 use crate::image_editor::ImageEditSession;
 use crate::locale;
@@ -154,6 +156,8 @@ const GIT_HISTORY_LOAD_MORE_THRESHOLD_PX: f32 = 192.0;
 /// guessing it.
 const GIT_HISTORY_LOADING_ROWS: usize = 8;
 const GIT_COMMIT_MESSAGE_HEIGHT: f32 = 80.0;
+/// The tallest the Helper AI's suggested message gets before it scrolls.
+const COMMIT_SUGGESTION_MAX_HEIGHT: f32 = 120.0;
 /// A commit tab shows a shortened subject. The strip keeps a fixed budget per
 /// commit tab instead of widening with an arbitrarily long message.
 const COMMIT_TAB_LABEL_MAX_CHARS: usize = 48;
@@ -4114,6 +4118,9 @@ impl CodeWorkbench {
             return;
         }
         self.is_local_authority = is_local;
+        // The Helper AI runs only on a local runtime, and whatever it was
+        // writing was for the runtime the workbench just left.
+        self.discard_commit_assist();
         if !is_local {
             self.local_workspace_root = None;
             self.file_watch = None;
@@ -14149,8 +14156,8 @@ impl CodeWorkbench {
     /// answer can land) and a notice or suggestion is cleared.
     ///
     /// Called whenever the changes a message was written for stop being the
-    /// ones the box will commit: a commit starting or finishing, a workspace
-    /// switch.
+    /// ones the box will commit: a commit starting or finishing, a revert, a
+    /// workspace switch, a switch between local and remote runtimes.
     fn discard_commit_assist(&mut self) {
         self.commit_assist_task = None;
         self.commit_assist = CommitMessageAssist::Idle;
@@ -14183,7 +14190,7 @@ impl CodeWorkbench {
         }
     }
 
-    /// Opens Settings on the Utility / Helper AI page.
+    /// Opens Settings on the Helper AI page.
     pub(crate) fn open_helper_ai_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_assist = CommitMessageAssist::Idle;
         if let Some(parent) = self.parent.as_ref().and_then(WeakEntity::upgrade) {
@@ -14439,6 +14446,8 @@ impl CodeWorkbench {
         };
         let reset_commit_form =
             matches!(scope.kind, GitMutationKind::Commit | GitMutationKind::Amend);
+        // A revert throws away the very changes a message would describe.
+        let discards_commit_assist = reset_commit_form || scope.kind == GitMutationKind::Revert;
         if !self.git.begin_mutation(scope.clone()) {
             if reset_commit_form {
                 self.commit_reset_window = None;
@@ -14447,10 +14456,11 @@ impl CodeWorkbench {
             cx.notify();
             return;
         }
-        if reset_commit_form {
+        if discards_commit_assist {
             // The commit takes the box as it stands: a message still being
             // generated, or one offered under the box, describes changes that
-            // are about to be committed and must not reach the emptied box.
+            // are about to be committed (or reverted) and must not reach the
+            // box.
             self.discard_commit_assist();
         }
         let notification_window = window.map(|window| window.window_handle());
@@ -20817,6 +20827,8 @@ pub struct CodeRightRail {
     file_search_generation: u64,
     file_search_task: Option<Task<()>>,
     file_search_scroll: ScrollHandle,
+    /// The Helper AI suggestion preview's scroll position.
+    commit_assist_scroll: ScrollHandle,
     history_search_input: Entity<InputState>,
     history_search_generation: u64,
     history_search_task: Option<Task<()>>,
@@ -21107,6 +21119,7 @@ impl CodeRightRail {
             file_search_generation: 0,
             file_search_task: None,
             file_search_scroll: ScrollHandle::new(),
+            commit_assist_scroll: ScrollHandle::new(),
             history_search_input,
             history_search_generation: 0,
             history_search_task: None,
@@ -26817,6 +26830,37 @@ impl CodeRightRail {
 
     /// What the commit box says about the Helper AI under the message: why
     /// nothing was generated, or a suggestion the user has not taken yet.
+    /// The suggested message under the commit box, scrolling once it is
+    /// taller than [`COMMIT_SUGGESTION_MAX_HEIGHT`] so the whole message can
+    /// be read before it replaces the box.
+    ///
+    /// The frame around it is an auto-height column, so this is plain overflow
+    /// on a tracked handle rather than `overflow_y_scrollbar()`: that wraps the
+    /// body in a `size_full()` root, whose percentage height against an
+    /// auto-height parent resolves to zero and collapses the preview.
+    fn render_commit_suggestion_preview(
+        message: String,
+        scroll: &ScrollHandle,
+        cx: &App,
+    ) -> AnyElement {
+        div()
+            .id("commit-assist-suggestion")
+            .w_full()
+            .min_w_0()
+            .max_h(px(COMMIT_SUGGESTION_MAX_HEIGHT))
+            // Keep the bar off the message's line ends.
+            .scroll_gutter()
+            .track_scroll(scroll)
+            .overflow_y_scroll()
+            .pinned_scrollbar(scroll, ScrollbarAxis::Vertical)
+            .debug_selector(|| "commit-assist-suggestion".to_string())
+            .text_xs()
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_color(cx.theme().foreground)
+            .child(message)
+            .into_any_element()
+    }
+
     fn render_commit_assist(
         &self,
         assist: &CommitMessageAssist,
@@ -26839,6 +26883,12 @@ impl CodeRightRail {
             .rounded(px(6.0))
             .border_1()
             .border_color(cx.theme().border);
+        if !matches!(assist, CommitMessageAssist::Suggestion(_)) {
+            // A new suggestion only ever follows a run, so the next one opens
+            // at its first line rather than where the last one was left.
+            self.commit_assist_scroll
+                .set_offset(point(px(0.0), px(0.0)));
+        }
         match assist {
             CommitMessageAssist::Idle | CommitMessageAssist::Running => None,
             CommitMessageAssist::Notice {
@@ -26901,20 +26951,11 @@ impl CodeRightRail {
                             )
                             .child(dismiss),
                     )
-                    .child(
-                        // A long body scrolls, so the whole message can be
-                        // read before it replaces the box.
-                        div()
-                            .max_h(px(120.0))
-                            .text_xs()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_color(cx.theme().foreground)
-                            .child(message.clone())
-                            .overflow_y_scrollbar()
-                            // Keep the bar off the message's line ends.
-                            .scroll_gutter()
-                            .id("commit-assist-suggestion"),
-                    )
+                    .child(Self::render_commit_suggestion_preview(
+                        message.clone(),
+                        &self.commit_assist_scroll,
+                        cx,
+                    ))
                     .child(
                         h_flex().child(
                             Button::new("commit-assist-use")
@@ -33064,7 +33105,8 @@ mod tests {
         let spawn = mutation.find("gpui_tokio::Tokio::spawn(").unwrap();
         // Only once the commit really starts, before anything runs.
         assert!(begun < discard && discard < spawn);
-        assert!(mutation[..discard].contains("if reset_commit_form {"));
+        assert!(mutation[..discard].contains("if discards_commit_assist {"));
+        assert!(mutation.contains("reset_commit_form || scope.kind == GitMutationKind::Revert"));
         assert!(mutation.contains("this.reset_commit_form(cx);"));
 
         let reset = source
@@ -33073,6 +33115,16 @@ mod tests {
             .map(|(body, _)| body)
             .expect("reset_commit_form should remain inspectable");
         assert!(reset.contains("self.discard_commit_assist();"));
+
+        let authority = source
+            .split_once("    pub(crate) fn set_local_authority(")
+            .and_then(|(_, tail)| tail.split_once("\n    pub(crate) fn "))
+            .map(|(body, _)| body)
+            .expect("set_local_authority should remain inspectable");
+        assert!(
+            authority.contains("self.discard_commit_assist();"),
+            "leaving a runtime drops what the Helper AI was writing for it"
+        );
     }
 
     #[gpui::test]
@@ -33506,6 +33558,36 @@ mod tests {
 
     struct FileSearchScrollProbe {
         scroll: ScrollHandle,
+    }
+
+    struct CommitSuggestionScrollProbe {
+        message: String,
+        scroll: ScrollHandle,
+    }
+
+    impl Render for CommitSuggestionScrollProbe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            // The same auto-height frame `render_commit_assist` puts the
+            // preview in: nothing above it gives the preview a definite height.
+            div().w(px(280.0)).child(
+                v_flex()
+                    .mt_2()
+                    .gap_1p5()
+                    .p_2()
+                    .border_1()
+                    .child(div().text_xs().child("Suggested message:"))
+                    .child(CodeRightRail::render_commit_suggestion_preview(
+                        self.message.clone(),
+                        &self.scroll,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .h(px(24.0))
+                            .debug_selector(|| "commit-assist-after-preview".to_string()),
+                    ),
+            )
+        }
     }
 
     impl Render for FileSearchScrollProbe {
@@ -34865,6 +34947,87 @@ mod tests {
             Some((tab_id.as_str().to_string(), "src/App.tsx".to_string(), 40)),
             "a hit still goes through and does not need a banner"
         );
+    }
+
+    /// The suggestion preview sits in an auto-height column. It must keep a
+    /// real height there — content-sized, capped at 120px — and scroll a
+    /// longer message instead of collapsing to nothing or spilling over the
+    /// Replace button below it.
+    #[gpui::test]
+    fn commit_suggestion_preview_is_capped_and_scrolls_in_an_auto_height_frame(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let scroll = ScrollHandle::new();
+        let observed_scroll = scroll.clone();
+        let long_message = (0..60)
+            .map(|index| format!("- change number {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (probe, cx) = cx.add_window_view(|_, _| CommitSuggestionScrollProbe {
+            message: long_message,
+            scroll,
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+
+        draw(cx);
+        let preview = cx
+            .debug_bounds("commit-assist-suggestion")
+            .expect("the suggestion preview should be laid out");
+        assert!(
+            preview.size.height > px(0.0),
+            "the preview collapsed: {preview:?}"
+        );
+        assert!(
+            preview.size.height <= px(COMMIT_SUGGESTION_MAX_HEIGHT),
+            "the preview outgrew its cap: {preview:?}"
+        );
+        assert!(
+            observed_scroll.max_offset().y > px(0.0),
+            "a long message must leave something to scroll"
+        );
+        let after = cx
+            .debug_bounds("commit-assist-after-preview")
+            .expect("the row under the preview should be laid out");
+        assert!(
+            after.origin.y >= preview.bottom(),
+            "the row under the preview must not be painted over: {preview:?} / {after:?}"
+        );
+
+        cx.simulate_event(gpui::ScrollEvent {
+            position: preview.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-60.0))),
+            modifiers: Default::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            ..Default::default()
+        });
+        draw(cx);
+        assert!(
+            observed_scroll.offset().y < px(0.0),
+            "the wheel must scroll the preview"
+        );
+
+        // A short message is content-sized, not stretched to the cap.
+        probe.update(cx, |probe, cx| {
+            probe.message = "feat: add x".to_string();
+            probe.scroll.set_offset(point(px(0.0), px(0.0)));
+            cx.notify();
+        });
+        draw(cx);
+        let preview = cx
+            .debug_bounds("commit-assist-suggestion")
+            .expect("the suggestion preview should be laid out");
+        assert!(preview.size.height > px(0.0), "{preview:?}");
+        assert!(
+            preview.size.height < px(COMMIT_SUGGESTION_MAX_HEIGHT),
+            "a one-line message must not take the whole cap: {preview:?}"
+        );
+        assert_eq!(observed_scroll.max_offset().y, px(0.0));
     }
 
     #[gpui::test]
