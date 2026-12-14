@@ -357,7 +357,7 @@ impl ForgeHubView {
         let active_tab = self.active_tab;
         let state_filter = self.state_filter.clone();
         let all_projects_scope = self.all_projects_scope;
-        self._load_task = Some(cx.spawn(async move |this, cx| {
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let probe = backend.forge().probe_readiness(ws_id.clone()).await;
             let conventions = backend
                 .forge()
@@ -367,14 +367,7 @@ impl ForgeHubView {
 
             let (readiness, capabilities, repo) = match probe {
                 Ok((r, c, repo)) => (Some(r), c, repo),
-                Err(err) => {
-                    let _ = this.update(cx, |view, cx| {
-                        view.loading = false;
-                        view.error_message = Some(err.message);
-                        cx.notify();
-                    });
-                    return;
-                }
+                Err(err) => return Err(err.message),
             };
 
             let is_ready = readiness.as_ref().is_some_and(ForgeReadiness::is_ready);
@@ -532,8 +525,49 @@ impl ForgeHubView {
                 }
             }
 
+            Ok((
+                readiness,
+                capabilities,
+                repo,
+                conventions,
+                fetch_error,
+                prs,
+                issues,
+                ci_runs,
+                releases,
+                project_boards,
+            ))
+        });
+
+        self._load_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
             let _ = this.update(cx, |view, cx| {
                 view.loading = false;
+                let (
+                    readiness,
+                    capabilities,
+                    repo,
+                    conventions,
+                    fetch_error,
+                    prs,
+                    issues,
+                    ci_runs,
+                    releases,
+                    project_boards,
+                ) = match outcome {
+                    Ok(Ok(payload)) => payload,
+                    Ok(Err(message)) => {
+                        view.error_message = Some(message);
+                        cx.notify();
+                        return;
+                    }
+                    Err(err) => {
+                        view.error_message = Some(err.to_string());
+                        cx.notify();
+                        return;
+                    }
+                };
+
                 view.readiness = readiness;
                 view.capabilities = capabilities;
                 view.repo = repo;
@@ -628,48 +662,46 @@ impl ForgeHubView {
         let backend = self.backend.clone();
         cx.notify();
 
-        self._detail_task = Some(cx.spawn(async move |this, cx| {
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let detail = backend
                 .forge()
                 .get_change_request_detail(ws_id.clone(), repo.clone(), pr_number)
-                .await;
-            let (detail_opt, head_sha, repo_key) = match detail {
-                Ok(d) => {
-                    let sha = d.summary.head_sha.clone();
-                    let rk = d.summary.repo.repo_key();
-                    (Some(d), Some(sha), Some(rk))
-                }
-                Err(err) => {
-                    let _ = this.update(cx, |view, cx| {
-                        view.error_message = Some(err.message);
-                        cx.notify();
-                    });
-                    return;
-                }
-            };
-
+                .await
+                .map_err(|err| err.message)?;
+            let head_sha = Some(detail.summary.head_sha.clone());
+            let repo_key = detail.summary.repo.repo_key();
             let diff = backend
                 .forge()
                 .get_change_request_diff(ws_id, repo, pr_number, head_sha)
                 .await
                 .unwrap_or_default();
-            let drafts = if let Some(rk) = repo_key {
-                backend
-                    .forge()
-                    .list_review_drafts(rk, pr_number)
-                    .await
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            let drafts = backend
+                .forge()
+                .list_review_drafts(repo_key, pr_number)
+                .await
+                .unwrap_or_default();
+            Ok::<_, String>((detail, diff, drafts))
+        });
 
+        self._detail_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
             let _ = this.update(cx, |view, cx| {
-                if view.selected_pr_number == Some(pr_number) {
-                    view.selected_pr_detail = detail_opt;
-                    view.selected_pr_diff = diff;
-                    view.selected_pr_drafts = drafts;
-                    cx.notify();
+                match outcome {
+                    Ok(Ok((detail, diff, drafts))) => {
+                        if view.selected_pr_number == Some(pr_number) {
+                            view.selected_pr_detail = Some(detail);
+                            view.selected_pr_diff = diff;
+                            view.selected_pr_drafts = drafts;
+                        }
+                    }
+                    Ok(Err(message)) => {
+                        view.error_message = Some(message);
+                    }
+                    Err(err) => {
+                        view.error_message = Some(err.to_string());
+                    }
                 }
+                cx.notify();
             });
         }));
     }
@@ -686,27 +718,31 @@ impl ForgeHubView {
         let backend = self.backend.clone();
         cx.notify();
 
-        self._detail_task = Some(cx.spawn(async move |this, cx| {
-            match backend
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
                 .forge()
                 .get_issue_detail(ws_id, repo, issue_number)
                 .await
-            {
-                Ok(detail) => {
-                    let _ = this.update(cx, |view, cx| {
+        });
+
+        self._detail_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                match outcome {
+                    Ok(Ok(detail)) => {
                         if view.selected_issue_number == Some(issue_number) {
                             view.selected_issue_detail = Some(detail);
-                            cx.notify();
                         }
-                    });
-                }
-                Err(err) => {
-                    let _ = this.update(cx, |view, cx| {
+                    }
+                    Ok(Err(err)) => {
                         view.error_message = Some(err.message);
-                        cx.notify();
-                    });
+                    }
+                    Err(err) => {
+                        view.error_message = Some(err.to_string());
+                    }
                 }
-            }
+                cx.notify();
+            });
         }));
     }
 
@@ -731,11 +767,14 @@ impl ForgeHubView {
         cx.notify();
 
         let backend = self.backend.clone();
-        self._action_task = Some(cx.spawn(async move |_, _| {
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let _ = backend
                 .forge()
                 .set_file_viewed(repo_key, pr_number, head_sha, file_path, next_viewed)
                 .await;
+        });
+        self._action_task = Some(cx.spawn(async move |_, _| {
+            let _ = runner.await;
         }));
     }
 
@@ -762,8 +801,8 @@ impl ForgeHubView {
         self.draft_target_file = None;
 
         let backend = self.backend.clone();
-        self._action_task = Some(cx.spawn(async move |this, cx| {
-            if let Ok(draft) = backend
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
                 .forge()
                 .add_review_draft(
                     repo_key,
@@ -775,7 +814,9 @@ impl ForgeHubView {
                     body,
                 )
                 .await
-            {
+        });
+        self._action_task = Some(cx.spawn(async move |this, cx| {
+            if let Ok(Ok(draft)) = runner.await {
                 let _ = this.update(cx, |view, cx| {
                     view.selected_pr_drafts.push(draft);
                     cx.notify();
@@ -815,12 +856,14 @@ impl ForgeHubView {
         self.error_message = None;
         cx.notify();
         let backend = self.backend.clone();
+        let runner =
+            gpui_tokio::Tokio::spawn(cx, async move { backend.forge().preview_pr(input).await });
         self._action_task = Some(cx.spawn(async move |this, cx| {
-            let res = backend.forge().preview_pr(input).await;
+            let outcome = runner.await;
             let _ = this.update(cx, |view, cx| {
                 view.busy_action = false;
-                match res {
-                    Ok(outcome) => {
+                match outcome {
+                    Ok(Ok(outcome)) => {
                         let msg = format!(
                             "Preview worktree ready for PR #{} at {}",
                             outcome.pr_number, outcome.worktree_path
@@ -832,8 +875,11 @@ impl ForgeHubView {
                             is_error: false,
                         });
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         view.error_message = Some(err.message);
+                    }
+                    Err(err) => {
+                        view.error_message = Some(err.to_string());
                     }
                 }
                 cx.notify();
@@ -856,12 +902,15 @@ impl ForgeHubView {
         self.busy_action = true;
         cx.notify();
         let backend = self.backend.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.forge().teardown_pr_preview(input).await
+        });
         self._action_task = Some(cx.spawn(async move |this, cx| {
-            let res = backend.forge().teardown_pr_preview(input).await;
+            let outcome = runner.await;
             let _ = this.update(cx, |view, cx| {
                 view.busy_action = false;
-                match res {
-                    Ok(()) => {
+                match outcome {
+                    Ok(Ok(())) => {
                         view.active_preview = None;
                         view.notice_message = Some(
                             locale::text(
@@ -872,7 +921,8 @@ impl ForgeHubView {
                             .to_string(),
                         );
                     }
-                    Err(err) => view.error_message = Some(err.message),
+                    Ok(Err(err)) => view.error_message = Some(err.message),
+                    Err(err) => view.error_message = Some(err.to_string()),
                 }
                 cx.notify();
             });
@@ -1007,8 +1057,11 @@ impl ForgeHubView {
         self.selected_pr_drafts.retain(|d| d.id != draft_id);
         cx.notify();
         let backend = self.backend.clone();
-        self._action_task = Some(cx.spawn(async move |_, _| {
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let _ = backend.forge().delete_review_draft(draft_id).await;
+        });
+        self._action_task = Some(cx.spawn(async move |_, _| {
+            let _ = runner.await;
         }));
     }
 
@@ -1059,20 +1112,26 @@ impl ForgeHubView {
 
         let pr_number = input.pr_number;
         let backend = self.backend.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.forge().submit_review(key, input).await
+        });
         self._action_task = Some(cx.spawn(async move |this, cx| {
-            let res = backend.forge().submit_review(key, input).await;
+            let outcome = runner.await;
             let _ = this.update(cx, |view, cx| {
                 view.busy_action = false;
-                match res {
-                    Ok(_) => {
+                match outcome {
+                    Ok(Ok(_)) => {
                         view.notice_message = Some(
                             locale::text("Review submitted", "评审已提交", "評審已提交")
                                 .to_string(),
                         );
                         view.select_pr(pr_number, cx);
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         view.error_message = Some(err.message);
+                    }
+                    Err(err) => {
+                        view.error_message = Some(err.to_string());
                     }
                 }
                 cx.notify();
@@ -1107,20 +1166,26 @@ impl ForgeHubView {
         cx.notify();
 
         let backend = self.backend.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.forge().merge_change_request(key, input).await
+        });
         self._action_task = Some(cx.spawn(async move |this, cx| {
-            let res = backend.forge().merge_change_request(key, input).await;
+            let outcome = runner.await;
             let _ = this.update(cx, |view, cx| {
                 view.busy_action = false;
-                match res {
-                    Ok(_) => {
+                match outcome {
+                    Ok(Ok(_)) => {
                         view.notice_message = Some(
                             locale::text("Pull request merged", "PR 已合并", "PR 已合併")
                                 .to_string(),
                         );
                         view.refresh_all(None, cx);
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         view.error_message = Some(err.message);
+                    }
+                    Err(err) => {
+                        view.error_message = Some(err.to_string());
                     }
                 }
                 cx.notify();
@@ -1155,18 +1220,24 @@ impl ForgeHubView {
         cx.notify();
 
         let backend = self.backend.clone();
+        let runner =
+            gpui_tokio::Tokio::spawn(
+                cx,
+                async move { backend.forge().post_comment(key, input).await },
+            );
         self._action_task = Some(cx.spawn(async move |this, cx| {
-            let res = backend.forge().post_comment(key, input).await;
+            let outcome = runner.await;
             let _ = this.update(cx, |view, cx| {
                 view.busy_action = false;
-                match res {
-                    Ok(_) => {
+                match outcome {
+                    Ok(Ok(_)) => {
                         view.notice_message = Some(
                             locale::text("Comment posted", "评论已发布", "評論已發佈").to_string(),
                         );
                         view.select_issue(issue_num, cx);
                     }
-                    Err(err) => view.error_message = Some(err.message),
+                    Ok(Err(err)) => view.error_message = Some(err.message),
+                    Err(err) => view.error_message = Some(err.to_string()),
                 }
                 cx.notify();
             });
@@ -1204,12 +1275,15 @@ impl ForgeHubView {
         self.busy_action = true;
         cx.notify();
         let backend = self.backend.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.forge().dispatch_issue_to_bot(input).await
+        });
         self._action_task = Some(cx.spawn(async move |this, cx| {
-            let res = backend.forge().dispatch_issue_to_bot(input).await;
+            let outcome = runner.await;
             let _ = this.update(cx, |view, cx| {
                 view.busy_action = false;
-                match res {
-                    Ok(item) => {
+                match outcome {
+                    Ok(Ok(item)) => {
                         let msg = if item.reused_existing {
                             format!(
                                 "Linked to existing Bot item #{}: {}",
@@ -1224,10 +1298,18 @@ impl ForgeHubView {
                             is_error: false,
                         });
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         view.error_message = Some(err.message.clone());
                         cx.emit(ForgeHubEvent::StatusToast {
                             message: err.message,
+                            is_error: true,
+                        });
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        view.error_message = Some(msg.clone());
+                        cx.emit(ForgeHubEvent::StatusToast {
+                            message: msg,
                             is_error: true,
                         });
                     }
@@ -1239,21 +1321,26 @@ impl ForgeHubView {
 
     fn load_failed_ci_log(&mut self, run_id: u64, send_to_agent: bool, cx: &mut Context<Self>) {
         let ws_id = self.workspace_id.clone();
+        let ws_id_for_runner = ws_id.clone();
         let repo = self.repo.clone();
         let pr_summary = self.selected_pr_detail.as_ref().map(|d| d.summary.clone());
         let backend = self.backend.clone();
         self.busy_action = true;
         cx.notify();
 
-        self._action_task = Some(cx.spawn(async move |this, cx| {
-            let res = backend
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
                 .forge()
-                .get_failed_log_tail(ws_id.clone(), repo, run_id, 8192)
-                .await;
+                .get_failed_log_tail(ws_id_for_runner, repo, run_id, 8192)
+                .await
+        });
+
+        self._action_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
             let _ = this.update(cx, |view, cx| {
                 view.busy_action = false;
-                match res {
-                    Ok(tail) => {
+                match outcome {
+                    Ok(Ok(tail)) => {
                         if send_to_agent && let (Some(ws), Some(pr)) = (ws_id, pr_summary) {
                             let prompt = build_fix_ci_prompt(&pr, &tail);
                             cx.emit(ForgeHubEvent::StartSessionWithPrompt {
@@ -1263,8 +1350,11 @@ impl ForgeHubView {
                         }
                         view.selected_log_tail = Some(tail);
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         view.error_message = Some(err.message);
+                    }
+                    Err(err) => {
+                        view.error_message = Some(err.to_string());
                     }
                 }
                 cx.notify();
@@ -1285,12 +1375,17 @@ impl ForgeHubView {
         self.busy_action = true;
         cx.notify();
         let backend = self.backend.clone();
+        let runner =
+            gpui_tokio::Tokio::spawn(
+                cx,
+                async move { backend.forge().rerun_ci(key, input).await },
+            );
         self._action_task = Some(cx.spawn(async move |this, cx| {
-            let res = backend.forge().rerun_ci(key, input).await;
+            let outcome = runner.await;
             let _ = this.update(cx, |view, cx| {
                 view.busy_action = false;
-                match res {
-                    Ok(_) => {
+                match outcome {
+                    Ok(Ok(_)) => {
                         view.notice_message = Some(
                             locale::text(
                                 "CI rerun requested",
@@ -1300,7 +1395,8 @@ impl ForgeHubView {
                             .to_string(),
                         );
                     }
-                    Err(err) => view.error_message = Some(err.message),
+                    Ok(Err(err)) => view.error_message = Some(err.message),
+                    Err(err) => view.error_message = Some(err.to_string()),
                 }
                 cx.notify();
             });
@@ -1363,12 +1459,15 @@ impl ForgeHubView {
                     session_id: None,
                 };
                 let key = format!("create_pr:{}:{}", repo.repo_key(), unix_timestamp_ms());
+                let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                    backend.forge().create_change_request(key, input).await
+                });
                 self._action_task = Some(cx.spawn(async move |this, cx| {
-                    let res = backend.forge().create_change_request(key, input).await;
+                    let outcome = runner.await;
                     let _ = this.update(cx, |view, cx| {
                         view.busy_action = false;
-                        match res {
-                            Ok(receipt) => {
+                        match outcome {
+                            Ok(Ok(receipt)) => {
                                 view.create_mode = CreateComposerMode::None;
                                 view.notice_message = Some(
                                     locale::text(
@@ -1380,7 +1479,8 @@ impl ForgeHubView {
                                 );
                                 view.refresh_all(receipt.entity_number, cx);
                             }
-                            Err(err) => view.error_message = Some(err.message),
+                            Ok(Err(err)) => view.error_message = Some(err.message),
+                            Err(err) => view.error_message = Some(err.to_string()),
                         }
                         cx.notify();
                     });
@@ -1396,12 +1496,15 @@ impl ForgeHubView {
                     session_id: None,
                 };
                 let key = format!("create_issue:{}:{}", repo.repo_key(), unix_timestamp_ms());
+                let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                    backend.forge().create_issue(key, input).await
+                });
                 self._action_task = Some(cx.spawn(async move |this, cx| {
-                    let res = backend.forge().create_issue(key, input).await;
+                    let outcome = runner.await;
                     let _ = this.update(cx, |view, cx| {
                         view.busy_action = false;
-                        match res {
-                            Ok(receipt) => {
+                        match outcome {
+                            Ok(Ok(receipt)) => {
                                 view.create_mode = CreateComposerMode::None;
                                 view.notice_message = Some(
                                     locale::text(
@@ -1414,7 +1517,8 @@ impl ForgeHubView {
                                 view.selected_issue_number = receipt.entity_number;
                                 view.refresh_all(None, cx);
                             }
-                            Err(err) => view.error_message = Some(err.message),
+                            Ok(Err(err)) => view.error_message = Some(err.message),
+                            Err(err) => view.error_message = Some(err.to_string()),
                         }
                         cx.notify();
                     });
@@ -3412,26 +3516,37 @@ impl ForgeHubView {
                                                                     cx.notify();
                                                                     let backend =
                                                                         this.backend.clone();
+                                                                    let runner = gpui_tokio::Tokio::spawn(
+                                                                        cx,
+                                                                        async move {
+                                                                            backend
+                                                                                .forge()
+                                                                                .dispatch_issue_to_bot(
+                                                                                    input,
+                                                                                )
+                                                                                .await
+                                                                        },
+                                                                    );
                                                                     this._action_task =
                                                                         Some(cx.spawn(
                                                                             async move |this, cx| {
-                                                                                let res = backend
-                                                                                    .forge()
-                                                                                    .dispatch_issue_to_bot(
-                                                                                        input,
-                                                                                    )
-                                                                                    .await;
+                                                                                let res = runner.await;
                                                                                 let _ = this.update(
                                                                                     cx,
                                                                                     |view, cx| {
                                                                                         view.busy_action =
                                                                                             false;
                                                                                         match res {
-                                                                                            Ok(item) => {
+                                                                                            Ok(Ok(item)) => {
                                                                                                 view.notice_message = Some(format!(
                                                                                                     "Dispatched issue #{num} to Bot ({})",
                                                                                                     item.item_id
                                                                                                 ));
+                                                                                            }
+                                                                                            Ok(Err(err)) => {
+                                                                                                view.error_message = Some(
+                                                                                                    err.to_string(),
+                                                                                                );
                                                                                             }
                                                                                             Err(err) => {
                                                                                                 view.error_message = Some(
