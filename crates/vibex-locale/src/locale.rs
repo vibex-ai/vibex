@@ -508,4 +508,43 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn ad_hoc_split_copy_rows_cover_all_shipped_languages() {
+        let added_locales = [
+            Locale::Ja,
+            Locale::Ko,
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::PtBr,
+            Locale::Ru,
+        ];
+        let keys = [
+            "Close pane",
+            "Close split pane",
+            "Open in split",
+            "Remove from split",
+            "This split already has the most panes it can hold ({limit}).",
+        ];
+
+        for key in keys {
+            let row = crate::locale_copy::row_for(key)
+                .unwrap_or_else(|| panic!("missing locale_copy row for ad-hoc split key {key:?}"));
+            for locale in added_locales {
+                let translated = row.get(locale);
+                assert!(
+                    !translated.trim().is_empty(),
+                    "{key:?} must not be empty for {locale:?}"
+                );
+                assert_ne!(translated, key, "{key:?} must be translated for {locale:?}");
+                if key.contains("{limit}") {
+                    assert!(
+                        translated.contains("{limit}"),
+                        "{key:?} must preserve {{limit}} placeholder for {locale:?}: {translated:?}"
+                    );
+                }
+            }
+        }
+    }
 }
