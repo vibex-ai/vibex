@@ -859,6 +859,84 @@ async fn a_translated_call_is_re_encoded_for_the_client_protocol() {
     cleanup(path);
 }
 
+/// A Responses client sees one `output_item.added` and one `done` per item.
+///
+/// The upstream speaks Chat, so the gateway encodes the reply itself. A strict
+/// Responses client — opencode's is one — rejects a stream that repeats
+/// `output_item.added` for one item or opens a second item before the previous
+/// one ended, with `response.output_item.added started reasoning before the
+/// previous item ended`. The encoder used to emit `added` for every text delta
+/// and never emit `done`.
+#[tokio::test]
+async fn a_responses_client_sees_one_added_and_one_done_per_item() {
+    let path = database_path();
+    let (upstream_url, _recorder, upstream_task) = mock_upstream(200, chat_stream(), None).await;
+    let config = ProviderConfigService::new(&path);
+    let upstream = seed_upstream(
+        &config,
+        &upstream_url,
+        WireProtocol::ChatCompletions,
+        &["deepseek-chat"],
+        "sk-test-123",
+    );
+    let group = point_gateway_at(&path, upstream.clone(), GatewayPolicy::default());
+    let (service, gateway_url, gateway_task) = gateway(&path).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("{gateway_url}/v1/responses"))
+        .header(header::HOST, "127.0.0.1")
+        .json(&json!({
+            "model": group_model(&group, "deepseek-chat"),
+            "input": "say hi",
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response.text().await.unwrap();
+
+    let events: Vec<Value> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    let mut open = None;
+    for event in &events {
+        match event["type"].as_str().unwrap_or_default() {
+            "response.output_item.added" => {
+                assert!(
+                    open.is_none(),
+                    "an item started before the last one ended: {body}"
+                );
+                open = event["output_index"].as_u64();
+            }
+            "response.output_item.done" => {
+                assert_eq!(open.take(), event["output_index"].as_u64(), "{body}");
+            }
+            _ => {}
+        }
+    }
+    assert!(open.is_none(), "the stream ended with an open item: {body}");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "response.output_item.added")
+            .count(),
+        1,
+        "one text item, opened once: {body}"
+    );
+    assert!(body.contains("response.output_item.done"), "{body}");
+    assert!(body.contains("\"delta\":\"hello\""), "{body}");
+    assert!(body.contains("\"delta\":\" world\""), "{body}");
+    assert!(body.contains("event: response.completed"), "{body}");
+
+    gateway_task.abort();
+    upstream_task.abort();
+    service.shutdown().await;
+    cleanup(path);
+}
+
 /// An Anthropic client must see exactly one message start and one stop.
 ///
 /// This is the shape a Claude Code session on a route group uses: the client
