@@ -7154,6 +7154,16 @@ pub static COPY_ROWS: &[CopyRow] = &[
         ru: "Не удалось создать разветвленный сеанс.",
     },
     CopyRow {
+        en: "Could not create the forked session: runtime switch is still in progress. Please wait or reselect a model and try again",
+        ja: "フォークされたセッションを作成できませんでした：ランタイムの切り替えが進行中です。しばらく待つかモデルを再選択してからもう一度お試しください",
+        ko: "분기된 세션을 생성할 수 없습니다. 런타임 전환이 진행 중입니다. 잠시 기다리거나 모델을 다시 선택한 후 다시 시도해 주세요.",
+        de: "Die gegabelte Sitzung konnte nicht erstellt werden: Der Laufzeitwechsel läuft noch. Bitte warte kurz oder wähle das Modell erneut aus und versuche es noch einmal",
+        fr: "Impossible de créer la session forkée : le changement d'environnement d'exécution est toujours en cours. Veuillez patienter ou resélectionner un modèle puis réessayer",
+        es: "No se pudo crear la sesión bifurcada: el cambio de entorno de ejecución sigue en curso. Espera un momento o vuelve a seleccionar un modelo e inténtalo de nuevo",
+        pt_br: "Não foi possível criar a sessão bifurcada: a troca de runtime ainda está em andamento. Aguarde ou selecione novamente um modelo e tente de novo",
+        ru: "Не удалось создать разветвленный сеанс: переключение среды выполнения еще выполняется. Подождите или выберите модель заново и повторите попытку.",
+    },
+    CopyRow {
         en: "Could not load sessions",
         ja: "セッションをロードできませんでした",
         ko: "세션을 로드할 수 없습니다.",

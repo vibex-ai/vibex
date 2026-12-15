@@ -636,6 +636,21 @@ impl RuntimeSelectionService {
         Ok(self.emit_authoritative(&request.session_id)?.state)
     }
 
+    pub async fn cancel_orphaned_message_fresh_switches(
+        &self,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<Vec<RuntimeSwitchId>> {
+        let cancelled = self
+            .inner
+            .coordinator
+            .cancel_orphaned_message_fresh_switches(session_id)
+            .await?;
+        if !cancelled.is_empty() {
+            let _ = self.emit_authoritative(session_id)?;
+        }
+        Ok(cancelled)
+    }
+
     pub async fn reconcile_on_startup(&self) -> VibexResult<RuntimeSwitchReconcileReport> {
         let report = self.inner.coordinator.reconcile_on_startup().await?;
         let mut session_ids = HashSet::new();
@@ -1667,6 +1682,259 @@ mod tests {
             sleep(Duration::from_millis(2)).await;
         }
         panic!("runtime selection did not reach {expected:?}");
+    }
+
+    fn sample_send_request(
+        session_id: &VibexSessionId,
+        key: &str,
+        desired_runtime: vibex_core::SessionRuntimeSelection,
+        text: &str,
+    ) -> vibex_core::SendAgentMessageRequest {
+        vibex_core::SendAgentMessageRequest {
+            mentions: Vec::new(),
+            session_id: session_id.clone(),
+            message_idempotency_key: key.to_string(),
+            desired_runtime,
+            text: text.to_string(),
+            attachments: Vec::new(),
+            reasoning_effort: None,
+            correlation_id: None,
+            delivery: vibex_core::UserMessageDelivery::Prompt,
+            prompt_context: None,
+            provenance: vibex_core::MessageProvenance::HumanInput,
+        }
+    }
+
+    #[tokio::test]
+    async fn orphaned_message_fresh_switch_in_waiting_for_idle_is_cancelled_and_restores_ready() {
+        let env = TestEnvironment::new("orphaned-fresh-wait", 10_000);
+        env.gate.set_active_turn(true);
+        let mut events = env.service.subscribe();
+
+        let submission = {
+            let mut conn = open_database(&env.db_path).unwrap();
+            let req = sample_send_request(
+                &env.session_id,
+                "client-fresh-1",
+                env.effective.clone(),
+                "edited prompt",
+            );
+            MessageSubmissionRepository::enqueue(
+                &mut conn,
+                vibex_core::MessageSubmissionId::new(),
+                &req,
+            )
+            .unwrap()
+        };
+        let fresh_key = format!("message-fresh:{}", submission.submission_id.as_str());
+        let initial = env
+            .service
+            .set_desired_runtime(env.request(&fresh_key, 0, "model-target"))
+            .await
+            .unwrap();
+        let switch_id = initial.pending_switch_id.clone().unwrap();
+        let _ = events.recv().await.unwrap();
+
+        let waiting = wait_for_status(
+            &env.service,
+            &env.session_id,
+            SessionRuntimeSelectionStatus::WaitingForCurrentWork,
+        )
+        .await;
+        assert_eq!(waiting.pending_switch_id.as_ref(), Some(&switch_id));
+
+        {
+            let mut conn = open_database(&env.db_path).unwrap();
+            MessageSubmissionRepository::associate_required_switch(
+                &conn,
+                &submission.submission_id,
+                &switch_id,
+            )
+            .unwrap();
+            let cancelled_items = MessageSubmissionRepository::cancel_before_dispatch_for_session(
+                &mut conn,
+                &env.session_id,
+            )
+            .unwrap();
+            assert_eq!(cancelled_items.len(), 1);
+        }
+
+        let cancelled_switches = env
+            .service
+            .cancel_orphaned_message_fresh_switches(&env.session_id)
+            .await
+            .unwrap();
+        assert_eq!(cancelled_switches, vec![switch_id.clone()]);
+
+        let state = env.service.get_selection_state(&env.session_id).unwrap();
+        assert_eq!(state.status, SessionRuntimeSelectionStatus::Ready);
+        assert!(state.pending_switch_id.is_none());
+        assert_eq!(state.desired, env.effective);
+        assert_eq!(state.effective, env.effective);
+        assert_eq!(env.gate.prompt_gate_events().last(), Some(&false));
+
+        let switch_record = env.service.get_switch(&switch_id).unwrap().unwrap();
+        assert_eq!(switch_record.status, RuntimeSwitchStatus::Cancelled);
+
+        let conn = open_database(&env.db_path).unwrap();
+        let switch_events =
+            RuntimeSwitchEventRepository::list_by_switch(&conn, &switch_id).unwrap();
+        assert!(
+            switch_events
+                .iter()
+                .any(|event| event.status == RuntimeSwitchStatus::Cancelled)
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_queued_submission_does_not_cancel_user_model_switch() {
+        let env = TestEnvironment::new("user-switch-preserved", 10_000);
+        env.gate.set_active_turn(true);
+
+        let initial = env
+            .service
+            .set_desired_runtime(env.request("user-model-switch", 0, "model-target"))
+            .await
+            .unwrap();
+        let switch_id = initial.pending_switch_id.clone().unwrap();
+        let _ = wait_for_status(
+            &env.service,
+            &env.session_id,
+            SessionRuntimeSelectionStatus::WaitingForCurrentWork,
+        )
+        .await;
+
+        let (sub_a, sub_b) = {
+            let mut conn = open_database(&env.db_path).unwrap();
+            let req_a = sample_send_request(
+                &env.session_id,
+                "queued-a",
+                initial.desired.clone(),
+                "msg a",
+            );
+            let req_b = sample_send_request(
+                &env.session_id,
+                "queued-b",
+                initial.desired.clone(),
+                "msg b",
+            );
+            let a = MessageSubmissionRepository::enqueue(
+                &mut conn,
+                vibex_core::MessageSubmissionId::new(),
+                &req_a,
+            )
+            .unwrap();
+            let b = MessageSubmissionRepository::enqueue(
+                &mut conn,
+                vibex_core::MessageSubmissionId::new(),
+                &req_b,
+            )
+            .unwrap();
+            MessageSubmissionRepository::associate_required_switch(
+                &conn,
+                &a.submission_id,
+                &switch_id,
+            )
+            .unwrap();
+            MessageSubmissionRepository::associate_required_switch(
+                &conn,
+                &b.submission_id,
+                &switch_id,
+            )
+            .unwrap();
+            MessageSubmissionRepository::cancel_before_dispatch_for_submission(
+                &mut conn,
+                &env.session_id,
+                &a.submission_id,
+            )
+            .unwrap();
+            (a, b)
+        };
+
+        let cancelled_switches = env
+            .service
+            .cancel_orphaned_message_fresh_switches(&env.session_id)
+            .await
+            .unwrap();
+        assert!(cancelled_switches.is_empty());
+
+        let switch_record = env.service.get_switch(&switch_id).unwrap().unwrap();
+        assert_eq!(switch_record.status, RuntimeSwitchStatus::WaitingForIdle);
+
+        let state = env.service.get_selection_state(&env.session_id).unwrap();
+        assert_eq!(state.pending_switch_id.as_ref(), Some(&switch_id));
+        assert_eq!(state.desired.model_id(), Some("model-target"));
+
+        let conn = open_database(&env.db_path).unwrap();
+        assert_eq!(
+            MessageSubmissionRepository::get(&conn, &sub_a.submission_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            vibex_core::MessageSubmissionStatus::Cancelled
+        );
+        assert!(
+            !MessageSubmissionRepository::get(&conn, &sub_b.submission_id)
+                .unwrap()
+                .unwrap()
+                .status
+                .is_terminal()
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_on_startup_cancels_orphaned_message_fresh_switch() {
+        let env = TestEnvironment::new("reconcile-orphaned-fresh", 10_000);
+        env.gate.set_active_turn(true);
+
+        let submission = {
+            let mut conn = open_database(&env.db_path).unwrap();
+            let req = sample_send_request(
+                &env.session_id,
+                "client-reconcile-1",
+                env.effective.clone(),
+                "edited before restart",
+            );
+            MessageSubmissionRepository::enqueue(
+                &mut conn,
+                vibex_core::MessageSubmissionId::new(),
+                &req,
+            )
+            .unwrap()
+        };
+        let fresh_key = format!("message-fresh:{}", submission.submission_id.as_str());
+        let initial = env
+            .service
+            .set_desired_runtime(env.request(&fresh_key, 0, "model-target"))
+            .await
+            .unwrap();
+        let switch_id = initial.pending_switch_id.clone().unwrap();
+        let _ = wait_for_status(
+            &env.service,
+            &env.session_id,
+            SessionRuntimeSelectionStatus::WaitingForCurrentWork,
+        )
+        .await;
+
+        {
+            let mut conn = open_database(&env.db_path).unwrap();
+            MessageSubmissionRepository::cancel_before_dispatch_for_session(
+                &mut conn,
+                &env.session_id,
+            )
+            .unwrap();
+        }
+
+        let report = env.service.reconcile_on_startup().await.unwrap();
+        assert!(report.errors.is_empty());
+
+        let switch_record = env.service.get_switch(&switch_id).unwrap().unwrap();
+        assert_eq!(switch_record.status, RuntimeSwitchStatus::Cancelled);
+
+        let state = env.service.get_selection_state(&env.session_id).unwrap();
+        assert_eq!(state.status, SessionRuntimeSelectionStatus::Ready);
+        assert!(state.pending_switch_id.is_none());
+        assert_eq!(state.desired, env.effective);
     }
 
     #[tokio::test]
