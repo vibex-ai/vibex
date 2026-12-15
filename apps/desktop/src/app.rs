@@ -68600,14 +68600,6 @@ impl VibexWorkbench {
         } else {
             TITLE_BAR_COLLAPSED_SIDEBAR_WIDTH
         };
-        // The closing hairline spans the workbench only: while the docked
-        // sidebar is open its surface runs up through the band, so no line
-        // separates the rail from the chrome.
-        let hairline_left = if sidebar_inline_open {
-            sidebar_width
-        } else {
-            0.0
-        };
         let can_go_back = self.navigation_history.can_go_back();
         let can_go_forward = self.navigation_history.can_go_forward();
         let sidebar_tooltip = if sidebar_selected {
@@ -68643,8 +68635,9 @@ impl VibexWorkbench {
         // The bar floats above the shell instead of taking a row of it: every
         // column keeps its full height underneath, and each one that must not
         // underlap the chrome reserves `TITLE_BAR_HEIGHT` at its top. Only the
-        // workbench end of the strip carries a surface and the hairline that
-        // closes it; the sidebar end stays transparent so the rail's own tone
+        // workbench end of the strip carries a surface — with no closing
+        // hairline so the content's translucent top fade veil meets the chrome
+        // seamlessly; the sidebar end stays transparent so the rail's own tone
         // reaches the window edge.
         div()
             .id("title-bar")
@@ -69283,18 +69276,6 @@ impl VibexWorkbench {
                     cx,
                 ))
             })
-            // The chrome's closing hairline, a child rather than a border so it
-            // can start past the sidebar instead of crossing it. It paints last,
-            // over the segments it closes.
-            .child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left(px(hairline_left))
-                    .right_0()
-                    .h(px(1.0))
-                    .bg(cx.theme().border),
-            )
             .into_any_element()
     }
 
@@ -168206,10 +168187,11 @@ Intro paragraph.
         assert!(session_title < session_menu);
 
         // The chrome floats over the shell: it is positioned against the
-        // window and carries no surface or outline of its own, so the rail's
-        // tone reaches the window edge where the sidebar is open and the
-        // closing hairline can start past it. Columns that must not underlap
-        // the chrome reserve `TITLE_BAR_HEIGHT` at their top.
+        // window and carries no surface or bottom divider hairline of its own,
+        // so the rail's tone reaches the window edge where the sidebar is open
+        // and the timeline's translucent top fade veil meets the chrome
+        // seamlessly. Columns that must not underlap the chrome reserve
+        // `TITLE_BAR_HEIGHT` at their top.
         let root = &title_bar[title_bar
             .find(".id(\"title-bar\")")
             .expect("title bar root should exist")..sidebar_start];
@@ -168219,9 +168201,9 @@ Intro paragraph.
         assert!(root.contains(".right_0()"));
         assert!(root.contains("h(px(TITLE_BAR_HEIGHT))"));
         assert!(!root.contains(".bg("));
-        assert!(!root.contains(".border_b_1()"));
-        assert!(title_bar.contains("let hairline_left = if sidebar_inline_open {"));
-        assert!(title_bar.contains(".left(px(hairline_left))"));
+        assert!(!title_bar.contains(".border_b_1()"));
+        assert!(!title_bar.contains(".bottom_0()"));
+        assert!(!title_bar.contains("cx.theme().border"));
 
         let sidebar = &title_bar[sidebar_start..main_start];
         // The control cluster owns no surface of its own while the rail is open:
@@ -168240,7 +168222,8 @@ Intro paragraph.
         assert!(!sidebar.contains("title-workspace-context"));
 
         let main = &title_bar[main_start..];
-        // The workbench end of the strip paints the surface the hairline closes.
+        // The workbench end of the strip paints the page surface so scrolled
+        // content dissolves smoothly beneath it via the top fade veil.
         assert!(main.contains(".bg(cx.theme().background)"));
         assert!(main.contains(".text_color(cx.theme().foreground)"));
         assert!(main.contains("title-session-title"));
