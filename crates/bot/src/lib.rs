@@ -75,7 +75,9 @@ pub use readd_guard::{
     READD_GUARD_SIMILARITY_THRESHOLD, READD_GUARD_USER_COVERAGE_THRESHOLD, READD_GUARD_WINDOW_MS,
     ReaddGuardDecision, evaluate_readd_guard,
 };
-pub use redaction::{RedactionResult, redact_secrets};
+pub use redaction::{
+    RedactionResult, SECRET_RULE_IDS, SecretRuleMatch, find_secret_matches, redact_secrets,
+};
 pub use room::{
     BotRoomDraftAudience, BotRoomMember, MAX_ROOM_HANDOFF_DEPTH, extract_room_mentions,
     extract_room_reply_handoff_mentions, preview_room_draft_audience, route_bot_room_message,

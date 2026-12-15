@@ -13,7 +13,7 @@ A GPUI desktop app, a native mobile client, and a terminal client share one desi
 | Headless server | `apps/server` | Rust (`vibex-server`, runs `DesktopRuntime` headlessly) |
 | Relay transport | `apps/relay-server` | Rust (E2EE room bridge & push relay; transport only) |
 
-- `crates/`: 38 Rust workspace crates covering core DTOs (`core`), shared models (`desktop-model`), runtime authority (`desktop-runtime`), agents/ACP (`agent`, `agent-acp`, `agent-claude`, `agent-codex`), providers & gateway (`config-switch`, `model-catalog`, `model-gateway`), persistence & workbench (`db`, `fs`, `git`, `terminal`, `content`, `backup`, `diagnostics`), remote/operator (`remote`, `relay`, `vibex-remote-client`, `operator`), capabilities (`browser`, `computer`, `phone`, `bot`, `im-channel`, `app-update`), and shared UI/client libraries (`vibex-backend`, `vibex-ui`, `vibex-mobile-ui`, `vibex-mobile-pairing`, `vibex-tui`, `vibex-terminal-ui`, `vibex-bot-ui`, `vibex-brands`, `vibex-locale`, `gpui-tokio`, `installer-env`).
+- `crates/`: 39 Rust workspace crates covering core DTOs (`core`), shared models (`desktop-model`), runtime authority (`desktop-runtime`), agents/ACP (`agent`, `agent-acp`, `agent-claude`, `agent-codex`), providers & gateway (`config-switch`, `model-catalog`, `model-gateway`), persistence & workbench (`db`, `fs`, `git`, `workspace-snapshot`, `terminal`, `content`, `backup`, `diagnostics`), remote/operator (`remote`, `relay`, `vibex-remote-client`, `operator`), capabilities (`browser`, `computer`, `phone`, `bot`, `im-channel`, `app-update`), and shared UI/client libraries (`vibex-backend`, `vibex-ui`, `vibex-mobile-ui`, `vibex-mobile-pairing`, `vibex-tui`, `vibex-terminal-ui`, `vibex-bot-ui`, `vibex-brands`, `vibex-locale`, `gpui-tokio`, `installer-env`).
 - `scripts/`: Node.js build, quality gate, release, and license tooling.
 - `docs/`: Architecture authorities, subsystem engineering specs, operations runbooks, and parity/protocol docs.
 - The pnpm workspace covers `apps/*` only; there is no top-level `packages/`.
@@ -36,7 +36,7 @@ Read the relevant spec before changing a subsystem:
 
 - [docs/architecture/baseline.md](docs/architecture/baseline.md) — product boundaries, state ownership, client/runtime contracts
 - [docs/architecture/acp-runtime.md](docs/architecture/acp-runtime.md) — ACP adapter runtime, process strategies, daemon lifecycle
-- [docs/architecture/workspace-map.md](docs/architecture/workspace-map.md) — full 5-app / 38-crate map & domain reference index
+- [docs/architecture/workspace-map.md](docs/architecture/workspace-map.md) — full 5-app / 39-crate map & domain reference index
 - [docs/architecture/ui-boundary.md](docs/architecture/ui-boundary.md) — desktop / native mobile UI sharing boundary
 - [docs/architecture/model-routing.md](docs/architecture/model-routing.md) — operator overview of Model Gateway & model-level route groups
 - [docs/tui/README.md](docs/tui/README.md) & [docs/tui/architecture.md](docs/tui/architecture.md) — TUI UX contract & architecture invariants

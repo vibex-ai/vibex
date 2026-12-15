@@ -14,6 +14,7 @@ use crate::agent::{AgentSession, AgentSessionSafety, SessionToolSettings};
 use crate::agent_config::AgentId;
 use crate::error::{VibexError, VibexResult};
 use crate::ids::{CorrelationId, ProjectId, ProviderProfileId, VibexSessionId, WorkspaceId};
+use crate::path_rewrite::{MAX_PATH_REWRITE_PAIRS, PathRewriteMap};
 use crate::runtime::SessionRuntimeSelection;
 use crate::timeline::{
     TimelinePayload, TimelineRedactionState, TimelineSource, TurnExecutionAttribution,
@@ -331,6 +332,12 @@ pub struct ExportedCloneSession {
     pub native_artifact: Option<NativeSessionCloneArtifact>,
     #[serde(default)]
     pub native_artifact_omitted: bool,
+    /// Workspace root this session ran in on the source runtime. Sessions of
+    /// one project can live in different roots (primary checkout, managed or
+    /// external worktrees); bundles written before this field existed fall
+    /// back to [`SessionCloneBundle::source_workspace_root`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_workspace_root: Option<String>,
 }
 
 impl fmt::Debug for ExportedCloneSession {
@@ -399,6 +406,14 @@ pub struct SessionCloneImportRequest {
     #[serde(default = "default_workspace_mode")]
     pub workspace_mode: WorkspaceMode,
     pub sessions: Vec<ImportCloneSessionEntry>,
+    /// Every source workspace root of the project mapped to its target root
+    /// (primary checkout and each worktree). When absent, each session's own
+    /// source root maps to `target_workspace_root`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_map: Option<PathRewriteMap>,
+    /// Also rewrite paths inside user/agent prose. Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rewrite_prose: bool,
 }
 
 impl SessionCloneImportRequest {
@@ -421,6 +436,14 @@ impl SessionCloneImportRequest {
                 format!(
                     "A clone import may contain at most {MAX_CLONE_SESSIONS_PER_BUNDLE} sessions"
                 ),
+            ));
+        }
+        if let Some(root_map) = self.root_map.as_ref()
+            && root_map.pairs.len() > MAX_PATH_REWRITE_PAIRS
+        {
+            return Err(VibexError::validation(
+                "session_clone_root_map_too_large",
+                format!("A clone root map may contain at most {MAX_PATH_REWRITE_PAIRS} pairs"),
             ));
         }
         for entry in &self.sessions {
@@ -451,6 +474,11 @@ impl fmt::Debug for SessionCloneImportRequest {
             .debug_struct("SessionCloneImportRequest")
             .field("workspace_mode", &self.workspace_mode)
             .field("session_count", &self.sessions.len())
+            .field(
+                "root_map_pairs",
+                &self.root_map.as_ref().map(|map| map.pairs.len()),
+            )
+            .field("rewrite_prose", &self.rewrite_prose)
             .finish()
     }
 }
@@ -697,6 +725,90 @@ mod tests {
         assert_eq!(
             bad_id.validate().unwrap_err().code,
             "session_clone_transfer_id_invalid"
+        );
+    }
+
+    #[test]
+    fn bundles_and_import_requests_without_new_fields_still_deserialize() {
+        let legacy_bundle = r#"{
+            "sourceProjectId": "project_legacy",
+            "sourceWorkspaceRoot": "/src/app",
+            "sessions": [{
+                "sourceSessionId": "session_legacy",
+                "title": "Legacy",
+                "agentId": "claude",
+                "safety": {"permissionMode": "workspace_write", "askOnRisk": true, "bypassAllPermissions": false},
+                "createdAtMs": 1,
+                "updatedAtMs": 2,
+                "lastMessageAtMs": 2,
+                "timelineItems": []
+            }]
+        }"#;
+        let bundle: SessionCloneBundle =
+            serde_json::from_str(legacy_bundle).expect("legacy bundle decodes");
+        assert_eq!(bundle.sessions[0].source_workspace_root, None);
+        let reencoded = serde_json::to_value(&bundle).unwrap();
+        assert!(
+            reencoded["sessions"][0]
+                .get("sourceWorkspaceRoot")
+                .is_none()
+        );
+
+        let mut session = bundle.sessions[0].clone();
+        session.source_workspace_root = Some("/src/app-wt".to_string());
+        let encoded = serde_json::to_value(&session).unwrap();
+        assert_eq!(encoded["sourceWorkspaceRoot"], "/src/app-wt");
+
+        let legacy_request = r#"{
+            "sourceWorkspaceRoot": "/src/app",
+            "targetWorkspaceRoot": "/dst/app",
+            "sessions": []
+        }"#;
+        let request: SessionCloneImportRequest =
+            serde_json::from_str(legacy_request).expect("legacy request decodes");
+        assert!(request.root_map.is_none());
+        assert!(!request.rewrite_prose);
+        let reencoded = serde_json::to_value(&request).unwrap();
+        assert!(reencoded.get("rootMap").is_none());
+        assert!(reencoded.get("rewriteProse").is_none());
+    }
+
+    #[test]
+    fn import_request_bounds_root_map_size() {
+        let mut root_map = PathRewriteMap::default();
+        for index in 0..=MAX_PATH_REWRITE_PAIRS {
+            root_map.push_pair(format!("/src/{index}"), format!("/dst/{index}"));
+        }
+        let request = SessionCloneImportRequest {
+            source_workspace_root: "/src".to_string(),
+            target_workspace_root: "/dst".to_string(),
+            workspace_mode: WorkspaceMode::CurrentCheckout,
+            sessions: vec![ImportCloneSessionEntry {
+                session: ExportedCloneSession {
+                    source_session_id: VibexSessionId::new(),
+                    title: "t".to_string(),
+                    agent_id: AgentId::parse("claude").unwrap(),
+                    safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                    tools: SessionToolSettings::default(),
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    last_message_at_ms: 1,
+                    archived_at_ms: None,
+                    runtime_selection: None,
+                    provider_hint: None,
+                    timeline_items: Vec::new(),
+                    native_artifact: None,
+                    native_artifact_omitted: false,
+                    source_workspace_root: None,
+                },
+                mapped_runtime_selection: None,
+            }],
+            root_map: Some(root_map),
+            rewrite_prose: false,
+        };
+        assert_eq!(
+            request.validate().unwrap_err().code,
+            "session_clone_root_map_too_large"
         );
     }
 

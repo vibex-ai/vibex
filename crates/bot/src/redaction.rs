@@ -40,6 +40,60 @@ fn secret_patterns() -> &'static [Regex] {
     })
 }
 
+/// Stable identifiers of the shared secret rules, in pattern order.
+pub const SECRET_RULE_IDS: [&str; 4] = [
+    "content.pem_private_key",
+    "content.provider_token",
+    "content.bearer_token",
+    "content.secret_assignment",
+];
+
+/// Where a secret rule matched. Deliberately carries no matched text so a
+/// finding can be logged, serialized, or shown without leaking the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecretRuleMatch {
+    pub rule_id: &'static str,
+    /// 1-based line of the match start.
+    pub line: u32,
+}
+
+/// Reports every rule/line where [`redact_secrets`] would redact something,
+/// without returning the values. Results are ordered by line, then rule.
+pub fn find_secret_matches(input: &str) -> Vec<SecretRuleMatch> {
+    let patterns = secret_patterns();
+    let newline_offsets: Vec<usize> = input
+        .bytes()
+        .enumerate()
+        .filter_map(|(offset, byte)| (byte == b'\n').then_some(offset))
+        .collect();
+    let line_of = |offset: usize| -> u32 {
+        let newlines = newline_offsets.partition_point(|newline| *newline < offset);
+        u32::try_from(newlines + 1).unwrap_or(u32::MAX)
+    };
+    let mut matches = Vec::new();
+    for (index, regex) in patterns.iter().enumerate() {
+        for caps in regex.captures_iter(input) {
+            if index == 3
+                && caps
+                    .get(2)
+                    .is_some_and(|value| value.as_str().starts_with("[REDACTED"))
+            {
+                continue;
+            }
+            let Some(whole) = caps.get(0) else {
+                continue;
+            };
+            matches.push(SecretRuleMatch {
+                rule_id: SECRET_RULE_IDS[index],
+                line: line_of(whole.start()),
+            });
+        }
+    }
+    matches.sort_by_key(|found| (found.line, found.rule_id));
+    matches.dedup();
+    matches
+}
+
 /// Replaces recognized secret patterns with `[REDACTED <N> chars]`.
 pub fn redact_secrets(input: &str) -> RedactionResult {
     let patterns = secret_patterns();
@@ -101,6 +155,26 @@ mod tests {
         assert!(!result.sanitized.contains("ghp_12345"));
         assert!(!result.sanitized.contains("eyJhbGci"));
         assert!(result.sanitized.contains("[REDACTED "));
+    }
+
+    #[test]
+    fn finds_rule_and_line_without_values() {
+        let input = "first line\nOPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwx\n\nAuthorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload\n-----BEGIN RSA PRIVATE KEY-----\nMIIEabc\n-----END RSA PRIVATE KEY-----\n";
+        let found = find_secret_matches(input);
+        assert!(found.contains(&SecretRuleMatch {
+            rule_id: "content.provider_token",
+            line: 2
+        }));
+        assert!(found.contains(&SecretRuleMatch {
+            rule_id: "content.bearer_token",
+            line: 4
+        }));
+        assert!(found.contains(&SecretRuleMatch {
+            rule_id: "content.pem_private_key",
+            line: 5
+        }));
+        assert!(!format!("{found:?}").contains("sk-proj"));
+        assert!(find_secret_matches("cargo test -p vibex-bot").is_empty());
     }
 
     #[test]

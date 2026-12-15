@@ -1520,6 +1520,7 @@ mod tests {
                     timeline_items: vec![],
                     native_artifact: None,
                     native_artifact_omitted: false,
+                    source_workspace_root: None,
                 }],
             })
         }

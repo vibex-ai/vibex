@@ -1,0 +1,25 @@
+[package]
+name = "vibex-workspace-snapshot"
+version = "0.1.15"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Every dependency below already resolves in the workspace graph: `globset`
+# through `ignore`, `icu_normalizer` through `url`/`idna`, `sha1` and `zstd`
+# through existing crates, so the snapshot crate adds no new package.
+globset = "0.4"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+serde.workspace = true
+serde_json.workspace = true
+sha1 = "0.10"
+sha2.workspace = true
+uuid.workspace = true
+zstd = "0.13"
+vibex-bot = { path = "../bot" }
+vibex-core = { path = "../core" }
+
+[dev-dependencies]
+tempfile = "3"

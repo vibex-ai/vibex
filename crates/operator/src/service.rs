@@ -3499,6 +3499,8 @@ impl OperatorService {
                                 }
                             })
                             .collect(),
+                        root_map: None,
+                        rewrite_prose: false,
                     }
                 } else {
                     return Err(VibexError::validation(
