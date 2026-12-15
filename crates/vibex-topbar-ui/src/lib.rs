@@ -9,6 +9,7 @@
 //! typography, font-family, font-scale, and 10-language locale changes.
 
 pub mod controls;
+pub mod home_conflict;
 pub mod icons;
 pub mod mobile_pairing;
 pub mod runtime_manager;
@@ -16,6 +17,9 @@ pub mod search;
 pub mod theme;
 
 pub use crate::{
+    home_conflict::{
+        SshHomeConflictBridge, SshHomeConflictCommand, SshHomeConflictRoot, SshHomeConflictSnapshot,
+    },
     mobile_pairing::{
         ConnectionEntryItem, LanPairingRequestItem, LanPairingWindowSnapshot,
         MobileConnectionEntryKind, MobilePairingBridge, MobilePairingCommand, MobilePairingPage,
@@ -23,9 +27,10 @@ pub use crate::{
         PairingOfferSnapshot, PairingOfferTransportOption, PairingTone, QrCodeMatrix,
     },
     runtime_manager::{
-        RuntimeDetailSnapshot, RuntimeListItem, RuntimeMacosLifecycleKind, RuntimeManagerBridge,
-        RuntimeManagerCommand, RuntimeManagerRoot, RuntimeManagerSnapshot, RuntimeManagerStageKind,
-        RuntimeTechDetailItem, RuntimeTone, RuntimeUpgradePolicyKind,
+        RuntimeDetailSnapshot, RuntimeHomeConflictPolicyKind, RuntimeListItem,
+        RuntimeMacosLifecycleKind, RuntimeManagerBridge, RuntimeManagerCommand, RuntimeManagerRoot,
+        RuntimeManagerSnapshot, RuntimeManagerStageKind, RuntimeTechDetailItem, RuntimeTone,
+        RuntimeUpgradePolicyKind,
     },
     search::{
         GlobalSearchBridge, GlobalSearchCommand, GlobalSearchEntry, GlobalSearchLabels,
@@ -51,6 +56,7 @@ mod tests {
         ];
         for (name, source) in [
             ("controls.rs", include_str!("controls.rs")),
+            ("home_conflict.rs", include_str!("home_conflict.rs")),
             ("search.rs", include_str!("search.rs")),
             ("runtime_manager.rs", include_str!("runtime_manager.rs")),
             ("mobile_pairing.rs", include_str!("mobile_pairing.rs")),

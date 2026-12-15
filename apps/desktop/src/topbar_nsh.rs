@@ -9,10 +9,15 @@
 
 use std::sync::Arc;
 
-use gpui::{AppContext as _, Context, Entity, Hsla, Task, Window};
+use futures_util::StreamExt as _;
+use gpui::{
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, Hsla, ParentElement as _,
+    Render, Styled as _, Task, WeakEntity, Window, div,
+};
 use gpui_component::ActiveTheme as _;
 use vibex_topbar_ui::{
     GlobalSearchBridge, GlobalSearchSnapshot, RuntimeManagerBridge, RuntimeManagerSnapshot,
+    SshHomeConflictBridge, SshHomeConflictCommand, SshHomeConflictRoot, SshHomeConflictSnapshot,
     ThemeRgba, TopbarAppearance, TopbarLocale, TopbarThemePalette,
 };
 
@@ -407,4 +412,160 @@ fn build_topbar_nsh_theme_overrides_json<T>(
         }
     })
     .to_string()
+}
+
+/// Static conflict inspection metadata passed into [`SshHomeConflictDialogView`].
+pub(crate) struct SshHomeConflictDialogSpec {
+    pub(crate) owner_label: Arc<dyn Fn() -> String + Send + Sync>,
+    pub(crate) version_suffix: String,
+    pub(crate) home_path: String,
+    pub(crate) controllable: bool,
+    pub(crate) active_turns: usize,
+    pub(crate) active_terminals: usize,
+    pub(crate) connected_clients: usize,
+    pub(crate) can_attach: bool,
+    pub(crate) can_yield: bool,
+    pub(crate) upgrade_required: bool,
+    pub(crate) reduced_motion: bool,
+}
+
+struct SshHomeConflictHost {
+    view: Entity<nsh_platform_gpui::AppView>,
+    bridge: Arc<SshHomeConflictBridge>,
+    env: TopbarNshEnv,
+    last_snapshot: SshHomeConflictSnapshot,
+    _command_task: Task<()>,
+}
+
+type SshHomeConflictCommandHandler =
+    Arc<dyn Fn(SshHomeConflictCommand, &mut Window, &mut App) + 'static>;
+
+/// Lightweight GPUI entity that embeds [`SshHomeConflictRoot`] inside a
+/// borderless dialog frame while keeping theme, font, and locale live-synced.
+pub(crate) struct SshHomeConflictDialogView {
+    spec: SshHomeConflictDialogSpec,
+    focus_handle: FocusHandle,
+    host: Option<SshHomeConflictHost>,
+    on_command: SshHomeConflictCommandHandler,
+}
+
+impl SshHomeConflictDialogView {
+    pub(crate) fn new(
+        spec: SshHomeConflictDialogSpec,
+        on_command: impl Fn(SshHomeConflictCommand, &mut Window, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            spec,
+            focus_handle: cx.focus_handle(),
+            host: None,
+            on_command: Arc::new(on_command),
+        }
+    }
+
+    pub(crate) fn dismiss(&mut self, cx: &mut Context<Self>) {
+        if let Some(host) = self.host.take() {
+            host.view.read(cx).stop();
+        }
+    }
+
+    fn build_snapshot(&self, revision: u64, cx: &Context<Self>) -> SshHomeConflictSnapshot {
+        SshHomeConflictSnapshot {
+            revision,
+            locale: current_topbar_locale(),
+            dark_mode: cx.theme().is_dark(),
+            theme_palette: Some(build_topbar_theme_palette(cx)),
+            appearance: current_topbar_appearance(self.spec.reduced_motion, cx),
+            owner_label: (self.spec.owner_label)(),
+            version_suffix: self.spec.version_suffix.clone(),
+            home_path: self.spec.home_path.clone(),
+            controllable: self.spec.controllable,
+            active_turns: self.spec.active_turns,
+            active_terminals: self.spec.active_terminals,
+            connected_clients: self.spec.connected_clients,
+            can_attach: self.spec.can_attach,
+            can_yield: self.spec.can_yield,
+            upgrade_required: self.spec.upgrade_required,
+        }
+    }
+
+    fn ensure_host(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<nsh_platform_gpui::AppView> {
+        let needs_reset = self
+            .host
+            .as_ref()
+            .is_some_and(|host| host.env.needs_font_table_reset(cx));
+        if needs_reset && let Some(old) = self.host.take() {
+            old.view.read(cx).stop();
+        }
+
+        if self.host.is_none() {
+            let initial = self.build_snapshot(1, cx);
+            let (bridge, mut cmd_rx) = SshHomeConflictBridge::new(initial.clone());
+            let (view, env) = mount_topbar_nsh_view::<SshHomeConflictRoot, _, _>(
+                "vibex.desktop.ssh_home_conflict",
+                bridge.clone(),
+                self.spec.reduced_motion,
+                window,
+                cx,
+            );
+            let on_command = self.on_command.clone();
+            let command_task = cx.spawn_in(
+                window,
+                async move |_entity: WeakEntity<Self>, cx: &mut gpui::AsyncWindowContext| {
+                    while let Some(cmd) = cmd_rx.next().await {
+                        let cb = on_command.clone();
+                        let _ = cx.update(|window, cx| {
+                            cb(cmd, window, cx);
+                        });
+                    }
+                },
+            );
+            self.host = Some(SshHomeConflictHost {
+                view,
+                bridge,
+                env,
+                last_snapshot: initial,
+                _command_task: command_task,
+            });
+            return self
+                .host
+                .as_ref()
+                .expect("ssh home conflict NSH host initialized")
+                .view
+                .clone();
+        }
+
+        let Some(mut host) = self.host.take() else {
+            unreachable!("ssh home conflict NSH host initialized");
+        };
+        let env_changed = host.env.sync(&host.view, self.spec.reduced_motion, cx);
+        let mut next_snapshot = self.build_snapshot(host.last_snapshot.revision, cx);
+        if env_changed || next_snapshot != host.last_snapshot {
+            next_snapshot.revision = host.env.next_revision();
+            host.bridge.set_reduced_motion(self.spec.reduced_motion);
+            host.bridge.push_snapshot(next_snapshot.clone());
+            host.last_snapshot = next_snapshot;
+        }
+        let view_handle = host.view.clone();
+        self.host = Some(host);
+
+        view_handle
+    }
+}
+
+impl Focusable for SshHomeConflictDialogView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for SshHomeConflictDialogView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        let nsh_view = self.ensure_host(window, cx);
+        div().size_full().child(nsh_view)
+    }
 }

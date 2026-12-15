@@ -22901,7 +22901,7 @@ impl VibexWorkbench {
         let conflict_policy = self
             .ssh_conflict_policy_overrides
             .remove(&profile_id)
-            .unwrap_or(RemoteHomeConflictPolicy::Ask);
+            .unwrap_or(profile.home_conflict_policy);
         let home = config.home_dir.clone();
         // The dialog reads this before the first real snapshot exists, so the
         // click that started the run has something on screen immediately.
@@ -24444,11 +24444,13 @@ impl VibexWorkbench {
         origin: RuntimeConnectOrigin,
         cx: &mut Context<Self>,
     ) {
+        let conflict_policy = profile.home_conflict_policy;
         self.begin_ssh_restore_with_policy(
             runtime,
             profile,
             origin,
-            RemoteHomeConflictPolicy::Ask,
+            conflict_policy,
+            true,
             cx,
         );
     }
@@ -24459,6 +24461,7 @@ impl VibexWorkbench {
         profile: SshConnectionProfile,
         origin: RuntimeConnectOrigin,
         conflict_policy: RemoteHomeConflictPolicy,
+        reuse_existing_tunnel: bool,
         cx: &mut Context<Self>,
     ) {
         if self.runtime_switch_pending.is_some() {
@@ -24468,9 +24471,7 @@ impl VibexWorkbench {
         // would only fight the running forward for the loopback port, so a live
         // tunnel that already reaches this profile is reused and the restore
         // goes straight to the client handshake.
-        if conflict_policy == RemoteHomeConflictPolicy::Ask
-            && self.ssh_tunnel_reaches_profile(&profile)
-        {
+        if reuse_existing_tunnel && self.ssh_tunnel_reaches_profile(&profile) {
             self.runtime_status = RuntimeStatus::Starting;
             self.runtime_note = Some(
                 locale::text(
@@ -24610,10 +24611,18 @@ impl VibexWorkbench {
                             let gateway =
                                 supervisor::ensure_remote_local_gateway(&command, &launch)
                                     .map_err(|error| {
-                                        SshRestoreError::Other(format!(
-                                            "{}: {}",
-                                            error.code, error.message
-                                        ))
+                                        if error.is_legacy_home_command_unsupported() {
+                                            SshRestoreError::HomeLocked {
+                                                message: format!("{code}: {message}"),
+                                                inspection: None,
+                                                upgrade_required: true,
+                                            }
+                                        } else {
+                                            SshRestoreError::Other(format!(
+                                                "{}: {}",
+                                                error.code, error.message
+                                            ))
+                                        }
                                     })?;
                             spawn_spec.remote_port = gateway.port;
                         }
@@ -24626,7 +24635,18 @@ impl VibexWorkbench {
                                 15_000,
                             )
                             .map_err(|error| {
-                                SshRestoreError::Other(format!("{}: {}", error.code, error.message))
+                                if error.is_legacy_home_command_unsupported() {
+                                    SshRestoreError::HomeLocked {
+                                        message: format!("{code}: {message}"),
+                                        inspection: None,
+                                        upgrade_required: true,
+                                    }
+                                } else {
+                                    SshRestoreError::Other(format!(
+                                        "{}: {}",
+                                        error.code, error.message
+                                    ))
+                                }
                             })?;
                             if !matches!(outcome.status.as_str(), "yielded" | "already_free") {
                                 return Err(SshRestoreError::Other(outcome.reason.unwrap_or_else(
@@ -24733,10 +24753,11 @@ impl VibexWorkbench {
         cx.notify();
     }
 
-    /// Opens a confirmation dialog when an SSH connection targets a remote
-    /// `VIBEX_HOME` currently held by another Vibex instance (e.g., remote
-    /// Desktop or TUI), letting the user choose between attaching without
-    /// interruption and taking over as `vibex-server`.
+    /// Opens a borderless Native Shell (`nsh`) confirmation dialog when an SSH
+    /// connection targets a remote `VIBEX_HOME` currently held by another Vibex
+    /// instance (e.g., remote Desktop or TUI). Choosing a connection mode both
+    /// connects immediately and remembers that preference on the SSH profile so
+    /// subsequent switches connect without prompting again.
     fn open_ssh_home_conflict_dialog(
         &mut self,
         target: SshHomeConflictTarget,
@@ -24748,15 +24769,14 @@ impl VibexWorkbench {
             return false;
         };
         let workbench = cx.weak_entity();
-        let profile_id_for_upgrade = match &target {
+        let reduced_motion = self.ui_state.appearance.reduced_motion;
+        let profile_id = match &target {
             SshHomeConflictTarget::Provisioning { profile_id } => profile_id.clone(),
             SshHomeConflictTarget::Restore { profile, .. } => profile.id.clone(),
         };
-        let owner_label = home_owner_kind_display_label(
-            inspection
-                .as_ref()
-                .and_then(|item| item.owner_kind.as_deref()),
-        );
+        let owner_kind = inspection
+            .as_ref()
+            .and_then(|item| item.owner_kind.clone());
         let version_suffix = inspection
             .as_ref()
             .and_then(|item| item.version.as_deref())
@@ -24789,223 +24809,66 @@ impl VibexWorkbench {
             .unwrap_or(0);
         let controllable = inspection.as_ref().is_some_and(|item| item.controllable);
 
+        let has_home_path = !home_path.is_empty();
+        let has_mode_cards = !upgrade_required && (can_attach || can_yield);
+        let preferred_height: f32 = if has_mode_cards {
+            let mut h: f32 = 448.0;
+            if has_home_path {
+                h += 48.0;
+            }
+            if controllable {
+                h += 76.0;
+            }
+            if !can_attach || !can_yield {
+                h -= 72.0;
+            }
+            h
+        } else {
+            let mut h: f32 = 296.0;
+            if has_home_path {
+                h += 48.0;
+            }
+            if controllable {
+                h += 76.0;
+            }
+            h
+        };
+
         let _ = window_handle.update(cx, |_, window, cx| {
-            let target_attach = target.clone();
-            let target_takeover = target;
-            let wb_attach = workbench.clone();
-            let wb_takeover = workbench.clone();
-            let wb_upgrade = workbench;
-            let upgrade_profile_id = profile_id_for_upgrade.clone();
-            window.open_dialog(cx, move |dialog, _, cx| {
-                let target_attach = target_attach.clone();
-                let target_takeover = target_takeover.clone();
-                let wb_attach = wb_attach.clone();
-                let wb_takeover = wb_takeover.clone();
-                let wb_upgrade = wb_upgrade.clone();
-                let upgrade_profile_id = upgrade_profile_id.clone();
-                let mono_font = cx.theme().mono_font_family.clone();
-                let has_active_work = active_turns > 0 || active_terminals > 0 || connected_clients > 0;
+            let spec = crate::topbar_nsh::SshHomeConflictDialogSpec {
+                owner_label: Arc::new(move || {
+                    home_owner_kind_display_label(owner_kind.as_deref()).to_string()
+                }),
+                version_suffix,
+                home_path,
+                controllable,
+                active_turns,
+                active_terminals,
+                connected_clients,
+                can_attach,
+                can_yield,
+                upgrade_required,
+                reduced_motion,
+            };
 
-                let mut body = v_flex()
-                    .w_full()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().foreground)
-                            .whitespace_normal()
-                            .child(format!(
-                                "{}{} {}",
-                                owner_label,
-                                version_suffix,
-                                locale::text(
-                                    "is currently using this Vibex home directory on the remote host.",
-                                    "正在远端主机上使用此 Vibex 数据目录。",
-                                    "正在遠端主機上使用此 Vibex 資料目錄。",
-                                )
-                            )),
-                    );
-
-                if !home_path.is_empty() {
-                    body = body.child(
-                        div()
-                            .w_full()
-                            .px_2p5()
-                            .py_1p5()
-                            .rounded(cx.theme().radius)
-                            .bg(cx.theme().secondary.opacity(0.60))
-                            .font_family(mono_font)
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .truncate()
-                            .child(home_path.clone()),
-                    );
-                }
-
-                if controllable {
-                    body = body.child(
-                        h_flex()
-                            .w_full()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(cx.theme().radius)
-                                    .bg(cx.theme().secondary)
-                                    .text_xs()
-                                    .text_color(cx.theme().foreground)
-                                    .child(format!(
-                                        "{}: {}",
-                                        locale::text("Running Agent turns", "运行中 Agent", "執行中 Agent"),
-                                        active_turns
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(cx.theme().radius)
-                                    .bg(cx.theme().secondary)
-                                    .text_xs()
-                                    .text_color(cx.theme().foreground)
-                                    .child(format!(
-                                        "{}: {}",
-                                        locale::text("Active terminals", "活跃终端", "活躍終端"),
-                                        active_terminals
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(cx.theme().radius)
-                                    .bg(cx.theme().secondary)
-                                    .text_xs()
-                                    .text_color(cx.theme().foreground)
-                                    .child(format!(
-                                        "{}: {}",
-                                        locale::text("Connected clients", "已连客户端", "已連用戶端"),
-                                        connected_clients
-                                    )),
-                            ),
-                    );
-                }
-
-                let guidance_warning = upgrade_required || (!can_attach && !can_yield) || has_active_work;
-                let guidance = if upgrade_required {
-                    locale::text(
-                        "The installed remote vibex-server is too old to attach to or take over an active home. Update the SSH runtime first, then reconnect.",
-                        "远端已安装的 vibex-server 版本过旧，暂不支持直接附着或接管正在使用中的目录。请先更新 SSH 运行时，完成后再重新连接。",
-                        "遠端已安裝的 vibex-server 版本過舊，暫不支援直接附著或接管正在使用中的目錄。請先更新 SSH 執行階段，完成後再重新連線。",
-                    )
-                } else if !can_attach && !can_yield {
-                    locale::text(
-                        "Could not inspect the active remote host to attach or take over automatically. Update the SSH runtime or close the remote Vibex instance, then try again.",
-                        "无法探测远端占用该目录的 Vibex 实例，暂不能自动附着或接管。请先更新 SSH 运行时，或关闭远端正在运行的 Vibex 实例后重试。",
-                        "無法探測遠端佔用該目錄的 Vibex 執行個體，暫時無法自動附著或接管。請先更新 SSH 執行階段，或關閉遠端正在執行的 Vibex 執行個體後重試。",
-                    )
-                } else {
-                    locale::text(
-                        "Attach without interrupting to share the live host right away, or take over to switch this home to the background server (the remote desktop/TUI will release the lock and re-attach as a local client).",
-                        "选择「直接附着使用」可在不打断现有会话与终端的情况下立即共享连接；选择「接管为后台服务」将优雅让出锁并切换为独立后台服务（远端桌面端或 TUI 会自动转为本地客户端附着）。",
-                        "選擇「直接附著使用」可在不中斷現有工作階段與終端的情況下立即共用連線；選擇「接管為背景服務」將優雅讓出鎖並切換為獨立背景服務（遠端桌面端或 TUI 會自動轉為本機用戶端附著）。",
-                    )
-                };
-
-                body = body.child(
-                    div()
-                        .text_xs()
-                        .text_color(if guidance_warning {
-                            cx.theme().warning
-                        } else {
-                            cx.theme().muted_foreground
-                        })
-                        .whitespace_normal()
-                        .child(guidance),
-                );
-
-                let mut footer = h_flex().w_full().justify_end().gap_2().child(
-                    Button::new("ssh-home-conflict-cancel")
-                        .label(locale::text("Cancel", "取消", "取消"))
-                        .on_click(|_, window, cx| {
+            let target_for_cmd = target;
+            let profile_id_for_cmd = profile_id;
+            let wb_for_cmd = workbench;
+            let dialog_view = cx.new(|cx| {
+                crate::topbar_nsh::SshHomeConflictDialogView::new(
+                    spec,
+                    move |cmd, window, cx| match cmd {
+                        vibex_topbar_ui::SshHomeConflictCommand::Attach => {
                             window.close_dialog(cx);
-                        }),
-                );
-                if upgrade_required {
-                    let wb_upgrade = wb_upgrade.clone();
-                    let upgrade_profile_id = upgrade_profile_id.clone();
-                    footer = footer.child(
-                        Button::new("ssh-home-conflict-upgrade")
-                            .primary()
-                            .label(locale::text(
-                                "Update runtime",
-                                "更新运行时",
-                                "更新執行階段",
-                            ))
-                            .on_click(move |_, window, cx| {
-                                window.close_dialog(cx);
-                                let profile_id = upgrade_profile_id.clone();
-                                let _ = wb_upgrade.update(cx, |this, cx| {
-                                    this.start_ssh_runtime_upgrade(profile_id, cx);
-                                });
-                            }),
-                    );
-                }
-                if can_yield {
-                    let target_takeover = target_takeover.clone();
-                    let wb_takeover = wb_takeover.clone();
-                    footer = footer.child(
-                        Button::new("ssh-home-conflict-takeover")
-                            .label(locale::text(
-                                "Take over as background server",
-                                "接管为后台服务",
-                                "接管為背景服務",
-                            ))
-                            .on_click(move |_, window, cx| {
-                                window.close_dialog(cx);
-                                let target = target_takeover.clone();
-                                let _ = wb_takeover.update(cx, |this, cx| match target {
-                                    SshHomeConflictTarget::Provisioning { profile_id } => {
-                                        this.ssh_conflict_policy_overrides.insert(
-                                            profile_id.clone(),
-                                            RemoteHomeConflictPolicy::TakeOver,
-                                        );
-                                        this.start_ssh_profile_provisioning(profile_id, cx);
-                                    }
-                                    SshHomeConflictTarget::Restore {
-                                        runtime,
-                                        profile,
-                                        origin,
-                                    } => {
-                                        this.begin_ssh_restore_with_policy(
-                                            *runtime,
-                                            *profile,
-                                            origin,
-                                            RemoteHomeConflictPolicy::TakeOver,
-                                            cx,
-                                        );
-                                    }
-                                });
-                            }),
-                    );
-                }
-                if can_attach {
-                    let target_attach = target_attach.clone();
-                    let wb_attach = wb_attach.clone();
-                    footer = footer.child(
-                        Button::new("ssh-home-conflict-attach")
-                            .primary()
-                            .label(locale::text(
-                                "Attach without interrupting",
-                                "直接附着使用",
-                                "直接附著使用",
-                            ))
-                            .on_click(move |_, window, cx| {
-                                window.close_dialog(cx);
-                                let target = target_attach.clone();
-                                let _ = wb_attach.update(cx, |this, cx| match target {
+                            let target = target_for_cmd.clone();
+                            let profile_id = profile_id_for_cmd.clone();
+                            let _ = wb_for_cmd.update(cx, |this, cx| {
+                                this.set_ssh_home_conflict_policy(
+                                    &profile_id,
+                                    RemoteHomeConflictPolicy::Attach,
+                                    cx,
+                                );
+                                match target {
                                     SshHomeConflictTarget::Provisioning { profile_id } => {
                                         this.ssh_conflict_policy_overrides.insert(
                                             profile_id.clone(),
@@ -25015,31 +24878,120 @@ impl VibexWorkbench {
                                     }
                                     SshHomeConflictTarget::Restore {
                                         runtime,
-                                        profile,
+                                        mut profile,
                                         origin,
                                     } => {
+                                        profile.home_conflict_policy =
+                                            RemoteHomeConflictPolicy::Attach;
                                         this.begin_ssh_restore_with_policy(
                                             *runtime,
                                             *profile,
                                             origin,
                                             RemoteHomeConflictPolicy::Attach,
+                                            false,
                                             cx,
                                         );
                                     }
-                                });
-                            }),
-                    );
-                }
+                                }
+                            });
+                        }
+                        vibex_topbar_ui::SshHomeConflictCommand::TakeOver => {
+                            window.close_dialog(cx);
+                            let target = target_for_cmd.clone();
+                            let profile_id = profile_id_for_cmd.clone();
+                            let _ = wb_for_cmd.update(cx, |this, cx| {
+                                this.set_ssh_home_conflict_policy(
+                                    &profile_id,
+                                    RemoteHomeConflictPolicy::TakeOver,
+                                    cx,
+                                );
+                                match target {
+                                    SshHomeConflictTarget::Provisioning { profile_id } => {
+                                        this.ssh_conflict_policy_overrides.insert(
+                                            profile_id.clone(),
+                                            RemoteHomeConflictPolicy::TakeOver,
+                                        );
+                                        this.start_ssh_profile_provisioning(profile_id, cx);
+                                    }
+                                    SshHomeConflictTarget::Restore {
+                                        runtime,
+                                        mut profile,
+                                        origin,
+                                    } => {
+                                        profile.home_conflict_policy =
+                                            RemoteHomeConflictPolicy::TakeOver;
+                                        this.begin_ssh_restore_with_policy(
+                                            *runtime,
+                                            *profile,
+                                            origin,
+                                            RemoteHomeConflictPolicy::TakeOver,
+                                            false,
+                                            cx,
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                        vibex_topbar_ui::SshHomeConflictCommand::UpgradeRuntime => {
+                            window.close_dialog(cx);
+                            let profile_id = profile_id_for_cmd.clone();
+                            let _ = wb_for_cmd.update(cx, |this, cx| {
+                                this.start_ssh_runtime_upgrade(profile_id, cx);
+                            });
+                        }
+                        vibex_topbar_ui::SshHomeConflictCommand::CopyHomePath(path) => {
+                            cx.write_to_clipboard(ClipboardItem::new_string(path));
+                        }
+                        vibex_topbar_ui::SshHomeConflictCommand::Close => {
+                            window.close_dialog(cx);
+                        }
+                    },
+                    cx,
+                )
+            });
 
+            let dialog_focus_handle = dialog_view.read(cx).focus_handle(cx);
+            let initial_focus = std::cell::Cell::new(true);
+            let viewport = window.viewport_size();
+            let viewport_width = f32::from(viewport.width);
+            let viewport_height = f32::from(viewport.height);
+            let dialog_width = (viewport_width - 32.0).clamp(340.0, 520.0);
+            let max_height = (viewport_height - 48.0).max(260.0);
+            let dialog_height = preferred_height.min(max_height);
+            let dialog_margin_top = ((viewport_height - dialog_height) / 2.0).max(16.0);
+
+            window.open_dialog(cx, move |dialog, window, cx| {
+                if initial_focus.replace(false) {
+                    dialog_focus_handle.focus(window, cx);
+                }
+                let is_dark = cx.theme().is_dark();
+                let popover = theme::semantic_color("popover", is_dark);
+                let popover_foreground = theme::semantic_color("popover-foreground", is_dark);
+                let view_for_content = dialog_view.clone();
+                let close_view = dialog_view.clone();
                 dialog
-                    .w(px(480.0))
-                    .title(locale::text(
-                        "Remote Vibex home is in use",
-                        "远端 Vibex 目录正在使用中",
-                        "遠端 Vibex 目錄正在使用中",
-                    ))
-                    .child(body)
-                    .footer(footer)
+                    .w(px(dialog_width))
+                    .max_w(px(dialog_width))
+                    .h(px(dialog_height))
+                    .margin_top(px(dialog_margin_top))
+                    .p_0()
+                    .border_0()
+                    .rounded(px(16.0))
+                    .overflow_hidden()
+                    .bg(popover)
+                    .text_color(popover_foreground)
+                    .close_button(false)
+                    .overlay(true)
+                    .overlay_closable(true)
+                    .keyboard(true)
+                    .on_close(move |_, _, cx| {
+                        close_view.update(cx, |view, cx| {
+                            view.dismiss(cx);
+                        });
+                    })
+                    .content(move |content, _, _| {
+                        content.min_h_0().size_full().child(view_for_content.clone())
+                    })
             });
         });
         true
@@ -27124,8 +27076,8 @@ impl VibexWorkbench {
 
     fn build_runtime_detail_snapshot(&self) -> Option<vibex_topbar_ui::RuntimeDetailSnapshot> {
         use vibex_topbar_ui::{
-            RuntimeDetailSnapshot, RuntimeMacosLifecycleKind, RuntimeTechDetailItem, RuntimeTone,
-            RuntimeUpgradePolicyKind,
+            RuntimeDetailSnapshot, RuntimeHomeConflictPolicyKind, RuntimeMacosLifecycleKind,
+            RuntimeTechDetailItem, RuntimeTone, RuntimeUpgradePolicyKind,
         };
 
         let id = self.runtime_manager_target.clone()?;
@@ -27244,6 +27196,13 @@ impl VibexWorkbench {
 
         let last_error = self.runtime_connect_errors.get(&id).cloned();
 
+        let home_conflict_policy =
+            upgrade_profile.as_ref().map(|profile| match profile.home_conflict_policy {
+                RemoteHomeConflictPolicy::Ask => RuntimeHomeConflictPolicyKind::Ask,
+                RemoteHomeConflictPolicy::Attach => RuntimeHomeConflictPolicyKind::Attach,
+                RemoteHomeConflictPolicy::TakeOver => RuntimeHomeConflictPolicyKind::TakeOver,
+            });
+
         let ssh_upgrade_policy = upgrade_profile.as_ref().map(|profile| match profile.upgrade_policy {
             SshUpgradePolicy::Notify => RuntimeUpgradePolicyKind::Notify,
             SshUpgradePolicy::WhenIdle => RuntimeUpgradePolicyKind::WhenIdle,
@@ -27340,6 +27299,7 @@ impl VibexWorkbench {
             ssh_upgrade_error: is_ssh.then(|| self.ssh_upgrade_error.clone()).flatten(),
             ssh_uninstall_running: is_ssh && self.ssh_uninstall_running,
             ssh_uninstall_error: is_ssh.then(|| self.ssh_uninstall_error.clone()).flatten(),
+            home_conflict_policy,
             ssh_upgrade_policy,
             macos_lifecycle,
             show_update_runtime,
@@ -27415,7 +27375,8 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         use vibex_topbar_ui::{
-            RuntimeMacosLifecycleKind, RuntimeManagerCommand, RuntimeUpgradePolicyKind,
+            RuntimeHomeConflictPolicyKind, RuntimeMacosLifecycleKind, RuntimeManagerCommand,
+            RuntimeUpgradePolicyKind,
         };
 
         match cmd {
@@ -27451,6 +27412,18 @@ impl VibexWorkbench {
             RuntimeManagerCommand::EditSshProfile(runtime_id) => {
                 if let Some(profile) = self.ssh_profile_for_runtime(&runtime_id) {
                     self.open_ssh_profile_edit_dialog(&profile, None, window, cx);
+                }
+            }
+            RuntimeManagerCommand::SetHomeConflictPolicy { runtime_id, policy } => {
+                if let Some(profile) = self.ssh_profile_for_runtime(&runtime_id) {
+                    let mapped = match policy {
+                        RuntimeHomeConflictPolicyKind::Ask => RemoteHomeConflictPolicy::Ask,
+                        RuntimeHomeConflictPolicyKind::Attach => RemoteHomeConflictPolicy::Attach,
+                        RuntimeHomeConflictPolicyKind::TakeOver => {
+                            RemoteHomeConflictPolicy::TakeOver
+                        }
+                    };
+                    self.set_ssh_home_conflict_policy(&profile.id, mapped, cx);
                 }
             }
             RuntimeManagerCommand::SetSshUpgradePolicy { runtime_id, policy } => {
@@ -27553,6 +27526,49 @@ impl VibexWorkbench {
         profile.macos_lifecycle = lifecycle;
         if store.save(&profiles).is_ok() {
             self.ssh_profiles = profiles;
+            cx.notify();
+        }
+    }
+
+    fn set_ssh_home_conflict_policy(
+        &mut self,
+        profile_id: &str,
+        policy: RemoteHomeConflictPolicy,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(config) = self.config.as_ref() else {
+            return;
+        };
+        let store = SshProfileStore::at_home(&config.home_dir);
+        let Ok(mut profiles) = store.load() else {
+            return;
+        };
+        let Some(profile) = profiles.iter_mut().find(|profile| profile.id == profile_id) else {
+            return;
+        };
+        if profile.home_conflict_policy == policy {
+            return;
+        }
+        profile.home_conflict_policy = policy;
+        let updated_profile = profile.clone();
+        if store.save(&profiles).is_ok() {
+            self.ssh_profiles = profiles;
+            // If this profile has a parked (non-active) tunnel open, close it so
+            // the next switch honors the newly chosen connection mode instead of
+            // reusing a forward built under the previous strategy.
+            let is_active_remote = self.remote_client.as_ref().is_some_and(|client| {
+                updated_profile.registered_runtime_id.as_deref() == Some(client.runtime_id.as_str())
+            });
+            let tunnel_matches_profile = self.ssh_tunnel_spec.as_ref().is_some_and(|spec| {
+                spec.local_port == updated_profile.local_tunnel_port
+                    && spec.destination == updated_profile.ssh_destination()
+            });
+            if !is_active_remote && tunnel_matches_profile {
+                self.ssh_tunnel = None;
+                self.ssh_tunnel_spec = None;
+                self.ssh_tunnel_generation = self.ssh_tunnel_generation.wrapping_add(1);
+                self.ssh_tunnel_task = None;
+            }
             cx.notify();
         }
     }
@@ -118230,6 +118246,7 @@ impl FoundationSettings {
                 runtime_version: None,
                 upgrade_policy: crate::ssh_connection::profile::SshUpgradePolicy::Notify,
                 macos_lifecycle: crate::ssh_connection::profile::SshMacOsLifecycle::Nohup,
+                home_conflict_policy: RemoteHomeConflictPolicy::Ask,
                 registered_runtime_id: None,
                 created_at_ms: now,
                 last_connected_at_ms: None,
@@ -163869,6 +163886,58 @@ Intro paragraph.
         assert!(!source.contains(concat!("claim_remote_", "pairing_")));
         assert!(!source.contains(concat!("runtime_add_", "tab")));
         assert!(!source.contains(concat!("runtime-add-", "submit")));
+    }
+
+    /// The SSH remote home-in-use dialog rides borderless NSH, remembers the
+    /// user's chosen connection mode on the SSH profile for subsequent
+    /// connections, and lets the user change that mode anytime in Remote
+    /// Instances detail.
+    #[test]
+    fn ssh_home_conflict_dialog_uses_nsh_and_remembers_connection_mode() {
+        let source = include_str!("app.rs");
+        let dialog_fn = source
+            .split_once("    fn open_ssh_home_conflict_dialog(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Claims a pairing link"))
+            .map(|(body, _)| body)
+            .expect("open_ssh_home_conflict_dialog should remain inspectable");
+        assert!(dialog_fn.contains("SshHomeConflictDialogView::new("));
+        assert!(dialog_fn.contains(".p_0()"));
+        assert!(dialog_fn.contains(".border_0()"));
+        assert!(dialog_fn.contains(".close_button(false)"));
+        assert!(dialog_fn.contains("set_ssh_home_conflict_policy("));
+        for legacy in [
+            concat!("ssh-home-conflict-", "cancel"),
+            concat!("ssh-home-conflict-", "takeover"),
+            concat!("ssh-home-conflict-", "attach"),
+            concat!("ssh-home-conflict-", "upgrade"),
+        ] {
+            assert!(
+                !dialog_fn.contains(legacy),
+                "legacy GPUI-kit conflict button must be removed ({legacy})"
+            );
+        }
+
+        let restore_fn = source
+            .split_once("    fn begin_ssh_restore(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn begin_ssh_restore_with_policy("))
+            .map(|(body, _)| body)
+            .expect("begin_ssh_restore should remain inspectable");
+        assert!(restore_fn.contains("profile.home_conflict_policy"));
+
+        let detail_fn = source
+            .split_once("    fn build_runtime_detail_snapshot(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn ensure_runtime_manager_nsh("))
+            .map(|(body, _)| body)
+            .expect("build_runtime_detail_snapshot should remain inspectable");
+        assert!(detail_fn.contains("home_conflict_policy"));
+
+        let handler_fn = source
+            .split_once("    fn handle_runtime_manager_command(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn set_ssh_upgrade_policy("))
+            .map(|(body, _)| body)
+            .expect("handle_runtime_manager_command should remain inspectable");
+        assert!(handler_fn.contains("RuntimeManagerCommand::SetHomeConflictPolicy"));
+        assert!(handler_fn.contains("set_ssh_home_conflict_policy("));
     }
 
     /// A runtime's state belongs to its row's status lane. The identity line

@@ -88,6 +88,11 @@ pub struct SshConnectionProfile {
     pub upgrade_policy: SshUpgradePolicy,
     #[serde(default)]
     pub macos_lifecycle: SshMacOsLifecycle,
+    /// Remembered strategy when the remote `VIBEX_HOME` is currently held by
+    /// another Vibex host (e.g. Desktop or TUI). Defaults to `Ask` until the
+    /// user picks a mode or changes it in the Remote Instances detail view.
+    #[serde(default)]
+    pub home_conflict_policy: super::supervisor::RemoteHomeConflictPolicy,
     /// The registry id this profile produced, when it has been provisioned.
     /// Optional so stores written before runtime binding remain valid.
     #[serde(default)]
@@ -659,6 +664,7 @@ mod tests {
             runtime_version: Some("0.1.0-rc.8".to_string()),
             upgrade_policy: SshUpgradePolicy::Notify,
             macos_lifecycle: SshMacOsLifecycle::Nohup,
+            home_conflict_policy: super::super::supervisor::RemoteHomeConflictPolicy::Ask,
             registered_runtime_id: None,
             created_at_ms: 1_700_000_000_000,
             last_connected_at_ms: Some(1_700_000_100_000),
@@ -890,5 +896,34 @@ mod tests {
         assert!(store.load().unwrap().is_empty());
         assert!(store.load().unwrap().is_empty());
         assert_eq!(backups(dir.path()).len(), 1);
+    }
+
+    #[test]
+    fn home_conflict_policy_round_trips_and_defaults_to_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SshProfileStore::at_home(dir.path());
+
+        let mut profile = sample();
+        profile.home_conflict_policy = super::super::supervisor::RemoteHomeConflictPolicy::Attach;
+        store.save(&[profile.clone()]).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(
+            loaded[0].home_conflict_policy,
+            super::super::supervisor::RemoteHomeConflictPolicy::Attach
+        );
+
+        // Legacy profile JSON without `homeConflictPolicy` defaults cleanly to `Ask`.
+        let mut legacy_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(store.path()).unwrap()).unwrap();
+        legacy_json["profiles"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("homeConflictPolicy");
+        fs::write(store.path(), serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+        let migrated = store.load().unwrap();
+        assert_eq!(
+            migrated[0].home_conflict_policy,
+            super::super::supervisor::RemoteHomeConflictPolicy::Ask
+        );
     }
 }

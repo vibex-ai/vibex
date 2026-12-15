@@ -109,6 +109,33 @@ impl RuntimeMacosLifecycleKind {
     }
 }
 
+/// SSH remote home-in-use connection strategy mirrored from `SshConnectionProfile`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RuntimeHomeConflictPolicyKind {
+    #[default]
+    Ask,
+    Attach,
+    TakeOver,
+}
+
+impl RuntimeHomeConflictPolicyKind {
+    pub fn index(self) -> usize {
+        match self {
+            Self::Ask => 0,
+            Self::Attach => 1,
+            Self::TakeOver => 2,
+        }
+    }
+
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            1 => Self::Attach,
+            2 => Self::TakeOver,
+            _ => Self::Ask,
+        }
+    }
+}
+
 /// One row in the Runtime Manager list stage.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RuntimeListItem {
@@ -154,6 +181,7 @@ pub struct RuntimeDetailSnapshot {
     pub ssh_upgrade_error: Option<String>,
     pub ssh_uninstall_running: bool,
     pub ssh_uninstall_error: Option<String>,
+    pub home_conflict_policy: Option<RuntimeHomeConflictPolicyKind>,
     pub ssh_upgrade_policy: Option<RuntimeUpgradePolicyKind>,
     pub macos_lifecycle: Option<RuntimeMacosLifecycleKind>,
     pub show_update_runtime: bool,
@@ -198,6 +226,10 @@ pub enum RuntimeManagerCommand {
         name: String,
     },
     EditSshProfile(String),
+    SetHomeConflictPolicy {
+        runtime_id: String,
+        policy: RuntimeHomeConflictPolicyKind,
+    },
     SetSshUpgradePolicy {
         runtime_id: String,
         policy: RuntimeUpgradePolicyKind,
@@ -1010,8 +1042,84 @@ fn render_detail_stage(
     }
 
     // SSH policy & macOS lifecycle card
-    if detail.ssh_upgrade_policy.is_some() || detail.macos_lifecycle.is_some() {
+    if detail.home_conflict_policy.is_some()
+        || detail.ssh_upgrade_policy.is_some()
+        || detail.macos_lifecycle.is_some()
+    {
         let mut policy_card = tonal_card(theme).p(px(12.0)).gap(px(12.0));
+        if let Some(conflict_policy) = detail.home_conflict_policy {
+            let rid = detail.runtime_id.clone();
+            let b_conflict = bridge.clone();
+            let conflict_hint = match conflict_policy {
+                RuntimeHomeConflictPolicyKind::Ask => locale.tr(
+                    "Ask whether to attach or take over whenever another Vibex instance holds the remote directory.",
+                    "当远端目录被其他 Vibex 实例占用时，每次连接都会弹窗询问。",
+                    "當遠端目錄被其他 Vibex 執行個體佔用時，每次連線都會彈窗詢問。",
+                ),
+                RuntimeHomeConflictPolicyKind::Attach => locale.tr(
+                    "Automatically attach to the running remote host without interrupting active sessions or terminals.",
+                    "下次连接自动直接附着到远端运行中的宿主，不打断现有会话与终端。",
+                    "下次連線自動直接附著到遠端執行中的宿主，不中斷現有工作階段與終端。",
+                ),
+                RuntimeHomeConflictPolicyKind::TakeOver => locale.tr(
+                    "Automatically ask the remote host to yield and take over as a standalone background server.",
+                    "下次连接自动让远端实例优雅让出锁并接管为独立后台服务。",
+                    "下次連線自動讓遠端執行個體優雅讓出鎖並接管為獨立背景服務。",
+                ),
+            };
+            policy_card = policy_card.child(
+                view()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .w_full()
+                    .child(
+                        text(locale.tr(
+                            "When remote directory is in use",
+                            "远端目录被占用时",
+                            "遠端目錄被佔用時",
+                        ))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg_secondary),
+                    )
+                    .child(segmented_control(
+                        vec![
+                            SegmentOption {
+                                label: locale.tr("Ask", "每次询问", "每次詢問").to_string(),
+                                badge: None,
+                                icon: None,
+                            },
+                            SegmentOption {
+                                label: locale.tr("Attach", "直接附着", "直接附著").to_string(),
+                                badge: None,
+                                icon: None,
+                            },
+                            SegmentOption {
+                                label: locale.tr("Take over", "接管后台", "接管背景").to_string(),
+                                badge: None,
+                                icon: None,
+                            },
+                        ],
+                        conflict_policy.index(),
+                        true,
+                        true,
+                        false,
+                        28.0,
+                        theme,
+                        move |idx| {
+                            b_conflict.send(RuntimeManagerCommand::SetHomeConflictPolicy {
+                                runtime_id: rid.clone(),
+                                policy: RuntimeHomeConflictPolicyKind::from_index(idx),
+                            });
+                        },
+                    ))
+                    .child(
+                        text(conflict_hint)
+                            .text_size(px(10.5))
+                            .text_color(theme.fg_muted),
+                    ),
+            );
+        }
         if let Some(policy) = detail.ssh_upgrade_policy {
             let rid = detail.runtime_id.clone();
             let b_pol = bridge.clone();

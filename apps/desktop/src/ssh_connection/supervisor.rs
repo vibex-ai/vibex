@@ -8,7 +8,7 @@ use std::fmt;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use vibex_core::DEFAULT_OPERATOR_PORT;
 
 use super::command::SshCommand;
@@ -31,7 +31,8 @@ pub const HOME_GATEWAY_SCHEMA_VERSION: &str = "vibex-home-gateway.v1";
 
 /// How SSH provisioning / restore handles a remote `VIBEX_HOME` currently
 /// locked by another Vibex host (such as the host's own desktop app or TUI).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum RemoteHomeConflictPolicy {
     /// Fail with `ssh_runtime_home_locked` and attach a [`RemoteHomeInspection`]
     /// so the UI can let the user choose between attaching and taking over.
