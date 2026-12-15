@@ -16,32 +16,28 @@ use crate::{
         summary_columns,
     },
     icons,
-    theme::{UsageTheme, with_alpha},
+    theme::{UsageTheme, mix_hsla, with_alpha},
 };
 
-/// Shared grouped card chrome: plate surface, hairline border, 10px radius.
+/// Shared borderless grouped card chrome: solid tonal plate, 12px radius, zero outline.
 pub fn usage_card(theme: UsageTheme) -> View {
     view()
         .flex_col()
         .w_full()
-        .rounded(px(10.0))
-        .border(px(1.0))
-        .border_color(theme.border)
+        .rounded(px(12.0))
         .bg(theme.surface_card)
 }
 
-/// Compact semantic status pill (soft tint, crisp border, tabular numerals).
+/// Compact borderless semantic status pill (soft tint, tabular numerals).
 pub fn status_badge(label: impl Into<String>, color: Hsla) -> View {
     view()
         .flex_shrink_0()
         .flex_row()
         .items_center()
-        .px(px(7.0))
-        .py(px(2.0))
+        .px(px(8.0))
+        .py(px(2.5))
         .rounded_full()
         .bg(with_alpha(color, 0.14))
-        .border(px(1.0))
-        .border_color(with_alpha(color, 0.28))
         .child(
             text(label.into())
                 .text_size(px(10.5))
@@ -51,16 +47,15 @@ pub fn status_badge(label: impl Into<String>, color: Hsla) -> View {
         )
 }
 
-/// Crisp native tooltip card passed to `.tooltip(...)`.
+/// Borderless elevated tooltip card passed to `.tooltip(...)`.
 pub fn usage_tooltip(message: impl Into<String>, theme: UsageTheme) -> View {
     view()
         .max_w(px(320.0))
-        .px(px(8.0))
-        .py(px(5.0))
-        .rounded(px(6.0))
+        .px(px(9.0))
+        .py(px(6.0))
+        .rounded(px(8.0))
         .bg(theme.surface_elevated)
-        .border(px(1.0))
-        .border_color(theme.border_strong)
+        .shadow_md()
         .child(
             text(message.into())
                 .text_size(px(11.0))
@@ -74,11 +69,15 @@ pub struct SegmentItem {
     pub icon: Option<ImageSrc>,
 }
 
-/// Compact segmented control with a subtle recessed track and crisp elevated
-/// active pill.
+/// Borderless segmented control: recessed tonal track with a raised solid pill.
+///
+/// Pass `on_card = true` when the control sits inside a `surface_card` plate so
+/// the track recesses cleanly against the card; pass `on_card = false` directly
+/// on `canvas_bg`.
 pub fn segmented_control(
     items: Vec<SegmentItem>,
     active_index: usize,
+    on_card: bool,
     height_px: f32,
     theme: UsageTheme,
     on_select: impl Fn(usize) + 'static,
@@ -93,25 +92,18 @@ pub fn segmented_control(
         .h(px(height_px))
         .p(px(2.0))
         .rounded(px(8.0))
-        .bg(theme.pill_track)
-        .border(px(1.0))
-        .border_color(theme.border_subtle);
+        .bg(theme.segmented_track(on_card));
 
     for (idx, item) in items.into_iter().enumerate() {
         let selected = idx == active_index;
         let on_select = on_select.clone();
         let bg = if selected {
-            theme.surface_elevated
-        } else {
-            rgba(0x00000000).into()
-        };
-        let border_c = if selected {
-            theme.border
+            theme.surface_tile
         } else {
             rgba(0x00000000).into()
         };
         let hover_bg = if selected {
-            theme.surface_elevated
+            theme.surface_tile
         } else {
             theme.surface_hover
         };
@@ -128,13 +120,15 @@ pub fn segmented_control(
             .rounded(px(6.0))
             .flex_shrink_0()
             .bg(bg)
-            .border(px(1.0))
-            .border_color(border_c)
             .transition_all()
             .duration(120.0)
             .ease_out()
             .hover(move |s| s.bg(hover_bg))
             .active(|s| s.opacity(0.86));
+
+        if selected {
+            seg = seg.shadow_sm();
+        }
 
         if let Some(ic) = item.icon {
             seg = seg.child(svg(ic).size(px(12.0)).text_color(fg));
@@ -158,16 +152,27 @@ pub fn segmented_control(
     track
 }
 
-/// Secondary hairline button for toolbar/section utilities.
+/// Borderless solid secondary button for toolbar and section utilities.
+///
+/// Pass `elevated = true` when the button sits inside a `surface_card` plate so
+/// it steps cleanly to `surface_tile`; pass `elevated = false` on canvas ground
+/// or inside a `surface_tile` sub-card so it uses `surface_card`.
+#[allow(clippy::too_many_arguments)]
 pub fn secondary_btn(
     label: impl Into<String>,
     icon: Option<ImageSrc>,
     disabled: bool,
+    elevated: bool,
     height_px: f32,
     theme: UsageTheme,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
-    let hover = theme.surface_hover;
+    let base_bg = if elevated {
+        theme.surface_tile
+    } else {
+        theme.surface_card
+    };
+    let hover = mix_hsla(base_bg, theme.fg, if theme.dark { 0.08 } else { 0.055 });
     let mut btn = button()
         .disabled(disabled)
         .on_press(on_press)
@@ -177,11 +182,9 @@ pub fn secondary_btn(
         .gap(px(5.0))
         .h(px(height_px))
         .px(px(10.0))
-        .rounded(px(7.0))
+        .rounded(px(8.0))
         .flex_shrink_0()
-        .bg(theme.surface_tile)
-        .border(px(1.0))
-        .border_color(theme.border)
+        .bg(base_bg)
         .opacity(if disabled { 0.48 } else { 1.0 })
         .transition_all()
         .duration(120.0)
@@ -288,8 +291,8 @@ pub fn filter_all_label(kind: UsageFilterKind, locale: UsageLocale) -> &'static 
     }
 }
 
-/// Cross-filter dropdown trigger button (shows icon, active selection or
-/// dimension name, and chevron).
+/// Cross-filter borderless tonal dropdown trigger button (shows icon, active
+/// selection or dimension name, and chevron).
 pub fn filter_trigger_btn(
     kind: UsageFilterKind,
     label: String,
@@ -299,16 +302,15 @@ pub fn filter_trigger_btn(
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     let bg = if is_open {
-        theme.surface_active
+        mix_hsla(
+            theme.surface_card,
+            theme.fg,
+            if theme.dark { 0.11 } else { 0.08 },
+        )
     } else if is_filtered {
-        with_alpha(theme.primary, if theme.dark { 0.14 } else { 0.10 })
+        with_alpha(theme.primary, if theme.dark { 0.17 } else { 0.12 })
     } else {
-        theme.surface_tile
-    };
-    let border_c = if is_open || is_filtered {
-        with_alpha(theme.primary, 0.42)
-    } else {
-        theme.border
+        theme.surface_card
     };
     let fg = if is_filtered || is_open {
         theme.fg
@@ -321,9 +323,13 @@ pub fn filter_trigger_btn(
         theme.fg_muted
     };
     let hover_bg = if is_filtered {
-        with_alpha(theme.primary, if theme.dark { 0.20 } else { 0.15 })
+        with_alpha(theme.primary, if theme.dark { 0.24 } else { 0.18 })
     } else {
-        theme.surface_hover
+        mix_hsla(
+            theme.surface_card,
+            theme.fg,
+            if theme.dark { 0.08 } else { 0.055 },
+        )
     };
 
     button()
@@ -334,11 +340,9 @@ pub fn filter_trigger_btn(
         .h(px(28.0))
         .max_w(px(210.0))
         .px(px(9.0))
-        .rounded(px(7.0))
+        .rounded(px(8.0))
         .flex_shrink_0()
         .bg(bg)
-        .border(px(1.0))
-        .border_color(border_c)
         .transition_all()
         .duration(120.0)
         .ease_out()
@@ -367,7 +371,7 @@ pub fn filter_trigger_btn(
         )
 }
 
-/// Anchored multi-select dropdown popover for a cross-filter dimension.
+/// Anchored borderless multi-select dropdown popover for a cross-filter dimension.
 ///
 /// Automatically provides an instant client-side search box when `options.len() >= 8`
 /// and bounds long session titles while preserving the full title in `.tooltip(...)`.
@@ -405,10 +409,9 @@ pub fn filter_dropdown_popover(
         .flex_col()
         .w(px(menu_width))
         .max_w(px(menu_width))
-        .rounded(px(10.0))
+        .rounded(px(12.0))
         .bg(theme.surface_elevated)
-        .border(px(1.0))
-        .border_color(theme.border_strong)
+        .shadow_lg()
         .p(px(6.0))
         .gap(px(4.0));
 
@@ -421,10 +424,8 @@ pub fn filter_dropdown_popover(
             .gap(px(6.0))
             .h(px(28.0))
             .px(px(8.0))
-            .rounded(px(7.0))
-            .bg(theme.input_bg)
-            .border(px(1.0))
-            .border_color(theme.border)
+            .rounded(px(8.0))
+            .bg(theme.surface_card)
             .child(
                 svg(icons::search())
                     .size(px(12.0))
@@ -482,11 +483,12 @@ pub fn filter_dropdown_popover(
         .gap(px(8.0))
         .h(px(28.0))
         .px(px(8.0))
-        .rounded(px(6.0))
+        .mb(px(2.0))
+        .rounded(px(7.0))
         .bg(if is_all {
-            with_alpha(theme.primary, if theme.dark { 0.14 } else { 0.09 })
+            with_alpha(theme.primary, if theme.dark { 0.16 } else { 0.10 })
         } else {
-            rgba(0x00000000).into()
+            theme.surface_subtle
         })
         .hover(move |s| s.bg(theme.surface_hover))
         .child(
@@ -509,9 +511,6 @@ pub fn filter_dropdown_popover(
             view().size(px(13.0)).into_element()
         });
     popover = popover.child(all_row);
-
-    // Subtle divider
-    popover = popover.child(view().w_full().h(px(1.0)).bg(theme.border_subtle));
 
     // Scrollable options list
     let mut list = view().flex_col().w_full().gap(px(2.0));
@@ -554,9 +553,9 @@ pub fn filter_dropdown_popover(
                 .gap(px(8.0))
                 .h(px(28.0))
                 .px(px(8.0))
-                .rounded(px(6.0))
+                .rounded(px(7.0))
                 .bg(if checked {
-                    with_alpha(theme.primary, if theme.dark { 0.14 } else { 0.09 })
+                    with_alpha(theme.primary, if theme.dark { 0.16 } else { 0.10 })
                 } else {
                     rgba(0x00000000).into()
                 })
@@ -589,7 +588,7 @@ pub fn filter_dropdown_popover(
 
     popover = popover.child(scroll().w_full().max_h(px(264.0)).child(list));
 
-    // Footer hint if multi-selection is active
+    // Footer pill strip if multi-selection is active
     if !selected.is_empty() {
         let count_text = match locale {
             UsageLocale::ZhCn => format!("已选 {} 项", selected.len()),
@@ -597,36 +596,37 @@ pub fn filter_dropdown_popover(
             _ => format!("{} selected", selected.len()),
         };
         let close_done = on_close;
-        popover = popover
-            .child(view().w_full().h(px(1.0)).bg(theme.border_subtle))
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px(px(6.0))
-                    .pt(px(2.0))
-                    .child(
-                        text(count_text)
-                            .text_size(px(10.5))
-                            .tabular_nums()
-                            .text_color(theme.fg_muted),
-                    )
-                    .child(
-                        button()
-                            .on_press(move || close_done())
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .hover(move |s| s.bg(theme.surface_hover))
-                            .child(
-                                text(locale.tr("Done", "完成", "完成"))
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.primary),
-                            ),
-                    ),
-            );
+        popover = popover.child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .mt(px(2.0))
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(8.0))
+                .bg(theme.surface_card)
+                .child(
+                    text(count_text)
+                        .text_size(px(10.5))
+                        .tabular_nums()
+                        .text_color(theme.fg_muted),
+                )
+                .child(
+                    button()
+                        .on_press(move || close_done())
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(6.0))
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .child(
+                            text(locale.tr("Done", "完成", "完成"))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.primary),
+                        ),
+                ),
+        );
     }
 
     popover
@@ -710,17 +710,15 @@ pub fn active_filter_chips_bar(
             .rounded_full()
             .bg(with_alpha(
                 theme.primary,
-                if theme.dark { 0.14 } else { 0.10 },
+                if theme.dark { 0.16 } else { 0.11 },
             ))
-            .border(px(1.0))
-            .border_color(with_alpha(theme.primary, 0.30))
             .transition_all()
             .duration(110.0)
             .ease_out()
             .hover(move |s| {
                 s.bg(with_alpha(
                     theme.primary,
-                    if theme.dark { 0.22 } else { 0.16 },
+                    if theme.dark { 0.24 } else { 0.17 },
                 ))
             })
             .tooltip(usage_tooltip(full_tip, theme))
@@ -800,10 +798,11 @@ pub fn status_banner(
             .gap(px(8.0))
             .px(px(12.0))
             .py(px(6.0))
-            .rounded(px(8.0))
-            .border(px(1.0))
-            .border_color(with_alpha(theme.warning, 0.45))
-            .bg(with_alpha(theme.warning, 0.08))
+            .rounded(px(10.0))
+            .bg(with_alpha(
+                theme.warning,
+                if theme.dark { 0.14 } else { 0.12 },
+            ))
             .child(
                 svg(icons::alert_triangle())
                     .size(px(14.0))
@@ -855,11 +854,9 @@ pub fn empty_usage_state(locale: UsageLocale, theme: UsageTheme) -> View {
         .gap(px(10.0))
         .child(
             view()
-                .size(px(40.0))
-                .rounded(px(10.0))
-                .bg(theme.surface_subtle)
-                .border(px(1.0))
-                .border_color(theme.border_subtle)
+                .size(px(44.0))
+                .rounded(px(12.0))
+                .bg(theme.surface_card)
                 .items_center()
                 .justify_center()
                 .child(
@@ -902,10 +899,8 @@ pub fn loading_skeleton_dashboard(viewport_width: f32, theme: UsageTheme) -> Vie
                         .flex_1()
                         .min_w(px(0.0))
                         .h(px(USAGE_SUMMARY_TILE_HEIGHT))
-                        .rounded(px(10.0))
-                        .bg(theme.surface_card)
-                        .border(px(1.0))
-                        .border_color(theme.border_subtle),
+                        .rounded(px(12.0))
+                        .bg(theme.surface_card),
                 );
                 idx += 1;
             }
@@ -914,7 +909,12 @@ pub fn loading_skeleton_dashboard(viewport_width: f32, theme: UsageTheme) -> Vie
     }
 
     let mut table_rows = view().flex_col().w_full();
-    for _ in 0..USAGE_LOADING_TABLE_ROWS {
+    for row_ix in 0..USAGE_LOADING_TABLE_ROWS {
+        let row_bg = if row_ix % 2 == 1 {
+            theme.table_zebra_bg()
+        } else {
+            rgba(0x00000000).into()
+        };
         table_rows = table_rows.child(
             view()
                 .flex_row()
@@ -922,8 +922,7 @@ pub fn loading_skeleton_dashboard(viewport_width: f32, theme: UsageTheme) -> Vie
                 .h(px(40.0))
                 .items_center()
                 .px(px(12.0))
-                .border_t(px(1.0))
-                .border_color(theme.border_subtle)
+                .bg(row_bg)
                 .child(skeleton_bar(12.0, 0.42, theme)),
         );
     }

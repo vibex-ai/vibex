@@ -286,4 +286,28 @@ mod tests {
         assert!(!fn_body.contains("stale"));
         assert!(!fn_body.contains("Refreshing after new usage was committed"));
     }
+
+    #[test]
+    fn borderless_color_block_design_has_no_ui_borders() {
+        let forbidden = [
+            ".border(",
+            ".border_t(",
+            ".border_b(",
+            ".border_l(",
+            ".border_r(",
+            ".border_color(",
+        ];
+        for (name, source) in [
+            ("controls.rs", include_str!("controls.rs")),
+            ("sections.rs", include_str!("sections.rs")),
+            ("charts.rs", include_str!("charts.rs")),
+        ] {
+            for pat in forbidden {
+                assert!(
+                    !source.contains(pat),
+                    "Usage UI module `{name}` should follow borderless color-block design, found `{pat}`"
+                );
+            }
+        }
+    }
 }

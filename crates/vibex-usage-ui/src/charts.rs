@@ -122,10 +122,9 @@ fn floating_tooltip(
         .gap(px(4.0))
         .px(px(10.0))
         .py(px(8.0))
-        .rounded(px(8.0))
+        .rounded(px(10.0))
         .bg(theme.surface_elevated)
-        .border(px(1.0))
-        .border_color(theme.border_strong)
+        .shadow_lg()
         .child(
             text(title)
                 .text_size(px(11.0))
@@ -611,15 +610,6 @@ pub fn render_annual_heatmap_chart(
                     .begin_path()
                     .round_rect(rect, px(3.0))
                     .fill();
-
-                if level.is_none() {
-                    p = p
-                        .stroke_color(theme.border)
-                        .line_width(px(1.0))
-                        .begin_path()
-                        .round_rect(rect, px(3.0))
-                        .stroke();
-                }
 
                 if hovered_entry == Some(entry_idx) {
                     p = p

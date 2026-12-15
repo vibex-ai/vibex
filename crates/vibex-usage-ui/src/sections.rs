@@ -93,11 +93,18 @@ pub fn render_toolbar(
         .collect();
     let active_range_idx = usage_range_index(snap.request.range);
     let b_range = bridge.clone();
-    let range_ctrl = segmented_control(range_items, active_range_idx, 28.0, theme, move |idx| {
-        if let Some(&range) = USAGE_RANGES.get(idx) {
-            b_range.send(UsageCommand::ChooseRange(range));
-        }
-    });
+    let range_ctrl = segmented_control(
+        range_items,
+        active_range_idx,
+        false,
+        28.0,
+        theme,
+        move |idx| {
+            if let Some(&range) = USAGE_RANGES.get(idx) {
+                b_range.send(UsageCommand::ChooseRange(range));
+            }
+        },
+    );
 
     // Selected string IDs per filter
     let selected_agents: Vec<String> = snap
@@ -225,6 +232,7 @@ pub fn render_toolbar(
         },
         Some(icons::refresh()),
         snap.loading || !snap.has_backend,
+        false,
         28.0,
         theme,
         move || b_refresh.send(UsageCommand::RefreshAll),
@@ -549,15 +557,9 @@ fn summary_tile(
         .min_w(px(0.0))
         .justify_between()
         .gap(px(5.0))
-        .rounded(px(10.0))
-        .border(px(1.0))
-        .border_color(if primary {
-            with_alpha(accent, 0.34)
-        } else {
-            theme.border
-        })
+        .rounded(px(12.0))
         .bg(if primary {
-            theme.surface_tile
+            theme.primary_kpi_surface(accent)
         } else {
             theme.surface_card
         })
@@ -642,6 +644,7 @@ pub fn render_trend_card(
             },
         ],
         view_idx,
+        true,
         26.0,
         theme,
         move |idx| {
@@ -670,48 +673,48 @@ pub fn render_trend_card(
                 let em_sig = signals.enabled_trend_metrics;
                 let metric = s.metric;
                 let bg = if is_on {
-                    theme.surface_active
+                    theme.surface_tile
                 } else {
                     rgba(0x00000000).into()
                 };
-                let hover_bg = theme.surface_hover;
-                legend = legend.child(
-                    button()
-                        .on_press(move || {
-                            let mut cur = em_sig.get_untracked();
-                            crate::format::toggle_typed(&mut cur, metric);
-                            em_sig.set(cur);
-                        })
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .h(px(24.0))
-                        .px(px(8.0))
-                        .rounded(px(6.0))
-                        .bg(bg)
-                        .border(px(1.0))
-                        .border_color(if is_on {
-                            theme.border
-                        } else {
-                            rgba(0x00000000).into()
-                        })
-                        .opacity(if is_on { 1.0 } else { 0.55 })
-                        .transition_all()
-                        .duration(110.0)
-                        .ease_out()
-                        .hover(move |st| st.bg(hover_bg))
-                        .child(view().size(px(7.0)).rounded_full().bg(s.color))
-                        .child(
-                            text(s.label)
-                                .text_size(px(11.0))
-                                .font_weight(if is_on {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if is_on { theme.fg } else { theme.fg_muted }),
-                        ),
-                );
+                let hover_bg = if is_on {
+                    theme.surface_tile
+                } else {
+                    theme.surface_hover
+                };
+                let mut chip = button()
+                    .on_press(move || {
+                        let mut cur = em_sig.get_untracked();
+                        crate::format::toggle_typed(&mut cur, metric);
+                        em_sig.set(cur);
+                    })
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(bg)
+                    .opacity(if is_on { 1.0 } else { 0.55 })
+                    .transition_all()
+                    .duration(110.0)
+                    .ease_out()
+                    .hover(move |st| st.bg(hover_bg))
+                    .child(view().size(px(7.0)).rounded_full().bg(s.color))
+                    .child(
+                        text(s.label)
+                            .text_size(px(11.0))
+                            .font_weight(if is_on {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_on { theme.fg } else { theme.fg_muted }),
+                    );
+                if is_on {
+                    chip = chip.shadow_sm();
+                }
+                legend = legend.child(chip);
             }
             legend
         }
@@ -733,6 +736,7 @@ pub fn render_trend_card(
                     UsageHeatmapMetric::Tokens => 0,
                     UsageHeatmapMetric::Turns => 1,
                 },
+                true,
                 26.0,
                 theme,
                 move |idx| {
@@ -765,6 +769,7 @@ pub fn render_trend_card(
                     UsageModelMetric::Requests => 0,
                     UsageModelMetric::TotalTokens => 1,
                 },
+                true,
                 26.0,
                 theme,
                 move |idx| {
@@ -1141,6 +1146,7 @@ fn render_ranked_breakdown_card(
             },
         ],
         tab_idx,
+        true,
         24.0,
         theme,
         move |idx| {
@@ -1436,6 +1442,7 @@ pub fn render_subscription_quotas_card(
                     },
                 ],
                 usize::from(show_all),
+                true,
                 26.0,
                 theme,
                 move |idx| sa_sig.set(idx == 1),
@@ -1450,6 +1457,7 @@ pub fn render_subscription_quotas_card(
                     },
                     Some(icons::refresh()),
                     snap.quotas_loading,
+                    true,
                     26.0,
                     theme,
                     move || b_ref.send(UsageCommand::RefreshQuotas { force: true }),
@@ -1515,10 +1523,11 @@ pub fn render_subscription_quotas_card(
                 .gap(px(12.0))
                 .px(px(14.0))
                 .py(px(12.0))
-                .rounded(px(8.0))
-                .bg(with_alpha(theme.danger, 0.08))
-                .border(px(1.0))
-                .border_color(with_alpha(theme.danger, 0.35))
+                .rounded(px(10.0))
+                .bg(with_alpha(
+                    theme.danger,
+                    if theme.dark { 0.14 } else { 0.10 },
+                ))
                 .child(
                     view()
                         .flex_col()
@@ -1545,6 +1554,7 @@ pub fn render_subscription_quotas_card(
                     locale.tr("Retry", "重试", "重試"),
                     None,
                     false,
+                    true,
                     26.0,
                     theme,
                     move || b_retry.send(UsageCommand::RefreshQuotas { force: true }),
@@ -1559,10 +1569,8 @@ pub fn render_subscription_quotas_card(
                 .gap(px(12.0))
                 .px(px(14.0))
                 .py(px(12.0))
-                .rounded(px(8.0))
-                .bg(theme.surface_subtle)
-                .border(px(1.0))
-                .border_color(theme.border_subtle)
+                .rounded(px(10.0))
+                .bg(theme.surface_tile)
                 .child(
                     view()
                         .flex_col()
@@ -1592,6 +1600,7 @@ pub fn render_subscription_quotas_card(
                 .child(secondary_btn(
                     locale.tr("Show all 16", "查看全部 16 个", "檢視全部 16 個"),
                     None,
+                    false,
                     false,
                     26.0,
                     theme,
@@ -1691,9 +1700,7 @@ fn render_agent_quota_card(
         .flex_1()
         .min_w(px(0.0))
         .gap(px(10.0))
-        .rounded(px(9.0))
-        .border(px(1.0))
-        .border_color(theme.border)
+        .rounded(px(10.0))
         .bg(theme.surface_tile)
         .px(px(14.0))
         .py(px(12.0))
@@ -1781,9 +1788,10 @@ fn render_agent_quota_card(
             .flex_col()
             .w_full()
             .gap(px(3.0))
-            .pt(px(6.0))
-            .border_t(px(1.0))
-            .border_color(theme.border_subtle);
+            .px(px(9.0))
+            .py(px(6.0))
+            .rounded(px(8.0))
+            .bg(theme.surface_subtle);
         for item in quota.details.iter().take(max_details) {
             details = details.child(
                 view()
@@ -1932,24 +1940,25 @@ pub fn render_dimensions_table_card(
         AgentUsageDimension::Model,
     ];
 
-    let mut dim_tabs = view().flex_row().flex_wrap().items_center().gap(px(3.0));
-    for dim in dimensions {
-        let active = dim == selected_dim;
-        let b_dim = bridge.clone();
-        let clear_q = table_search;
-        dim_tabs = dim_tabs.child(ghost_btn(
-            dimension_tab_label(dim, locale),
-            None,
-            active,
-            false,
-            28.0,
-            theme,
-            move || {
-                clear_q.set(String::new());
-                b_dim.send(UsageCommand::ChooseDimension(dim));
-            },
-        ));
-    }
+    let active_dim_idx = dimensions
+        .iter()
+        .position(|d| *d == selected_dim)
+        .unwrap_or(0);
+    let dim_items: Vec<SegmentItem> = dimensions
+        .iter()
+        .map(|dim| SegmentItem {
+            label: dimension_tab_label(*dim, locale).to_string(),
+            icon: None,
+        })
+        .collect();
+    let b_dim = bridge.clone();
+    let clear_q = table_search;
+    let dim_tabs = segmented_control(dim_items, active_dim_idx, true, 28.0, theme, move |idx| {
+        if let Some(&dim) = dimensions.get(idx) {
+            clear_q.set(String::new());
+            b_dim.send(UsageCommand::ChooseDimension(dim));
+        }
+    });
 
     // Client-side search box (zero backend round-trip)
     let raw_query = table_search.get();
@@ -1977,11 +1986,9 @@ pub fn render_dimensions_table_card(
         .gap(px(6.0))
         .h(px(28.0))
         .w(px(210.0))
-        .px(px(8.0))
-        .rounded(px(7.0))
-        .bg(theme.input_bg)
-        .border(px(1.0))
-        .border_color(theme.border)
+        .px(px(9.0))
+        .rounded(px(8.0))
+        .bg(theme.surface_tile)
         .child(
             svg(icons::search())
                 .size(px(12.0))
@@ -2029,10 +2036,8 @@ pub fn render_dimensions_table_card(
         .items_center()
         .justify_between()
         .gap(px(8.0))
-        .px(px(10.0))
-        .py(px(7.0))
-        .border_b(px(1.0))
-        .border_color(theme.border_subtle)
+        .px(px(12.0))
+        .py(px(10.0))
         .child(dim_tabs)
         .child(search_input);
 
@@ -2074,11 +2079,9 @@ pub fn render_dimensions_table_card(
         .flex_row()
         .w_full()
         .min_w(px(TABLE_MIN_WIDTH))
-        .h(px(38.0))
+        .h(px(36.0))
         .items_center()
-        .bg(theme.surface_subtle)
-        .border_b(px(1.0))
-        .border_color(theme.border_subtle);
+        .bg(theme.table_header_bg());
 
     for (col_ix, (col_label, target_metric)) in columns.iter().enumerate() {
         let w = COL_WIDTHS[col_ix];
@@ -2207,7 +2210,7 @@ pub fn render_dimensions_table_card(
         for (row_ix, row) in filtered_rows.iter().enumerate() {
             let agg = &row.aggregate;
             let row_bg = if row_ix % 2 == 1 {
-                with_alpha(theme.surface_subtle, if theme.dark { 0.55 } else { 0.65 })
+                theme.table_zebra_bg()
             } else {
                 rgba(0x00000000).into()
             };
@@ -2297,12 +2300,6 @@ pub fn render_dimensions_table_card(
                 .h(px(40.0))
                 .items_center()
                 .bg(row_bg)
-                .border_t(px(1.0))
-                .border_color(if row_ix == 0 {
-                    rgba(0x00000000).into()
-                } else {
-                    theme.border_subtle
-                })
                 .hover(move |s| s.bg(theme.surface_hover))
                 .child(label_cell)
                 .child(table_value_cell(

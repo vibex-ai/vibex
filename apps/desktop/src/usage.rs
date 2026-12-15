@@ -707,7 +707,11 @@ fn build_usage_theme_palette<T>(cx: &Context<T>) -> UsageThemePalette {
         surface_card: hsla_to_theme_rgba(crate::theme::module_surface(is_dark)),
         surface_tile: hsla_to_theme_rgba(crate::theme::module_tile_surface(is_dark)),
         surface_elevated: hsla_to_theme_rgba(t.popover),
-        surface_subtle: hsla_to_theme_rgba(t.muted.opacity(if is_dark { 0.45 } else { 0.55 })),
+        surface_subtle: hsla_to_theme_rgba(t.foreground.opacity(if is_dark {
+            0.06
+        } else {
+            0.055
+        })),
         surface_hover: hsla_to_theme_rgba(crate::theme::hover_wash(is_dark)),
         surface_active: hsla_to_theme_rgba(crate::theme::active_wash(is_dark)),
         pill_track: hsla_to_theme_rgba(crate::theme::tab_strip_plate(t)),

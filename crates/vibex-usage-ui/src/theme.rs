@@ -14,6 +14,22 @@ pub fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
     }
 }
 
+/// Linearly interpolate between two `Hsla` colors in sRGB space so tonal
+/// surfaces stay opaque and consistent across all bundled light/dark themes.
+#[inline]
+pub fn mix_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let t = t.clamp(0.0, 1.0);
+    let ra: Rgba = a.into();
+    let rb: Rgba = b.into();
+    Rgba {
+        r: ra.r + (rb.r - ra.r) * t,
+        g: ra.g + (rb.g - ra.g) * t,
+        b: ra.b + (rb.b - ra.b) * t,
+        a: ra.a + (rb.a - ra.a) * t,
+    }
+    .into()
+}
+
 #[inline]
 fn to_hsla(c: ThemeRgba) -> Hsla {
     rgba(c.0).into()
@@ -214,6 +230,51 @@ impl UsageTheme {
             Some(3) => with_alpha(self.primary, 0.70),
             Some(_) => with_alpha(self.primary, 0.95),
         }
+    }
+
+    /// Recessed track fill for segmented controls, adapting to whether the track
+    /// sits directly on `canvas_bg` or nested inside a `surface_card` plate.
+    #[inline]
+    pub fn segmented_track(&self, on_card: bool) -> Hsla {
+        if on_card {
+            if self.dark {
+                mix_hsla(self.surface_card, self.canvas_bg, 0.55)
+            } else {
+                mix_hsla(self.surface_card, self.fg, 0.055)
+            }
+        } else {
+            self.surface_card
+        }
+    }
+
+    /// Accent-tinted opaque KPI plate sitting directly on `canvas_bg`.
+    #[inline]
+    pub fn primary_kpi_surface(&self, accent: Hsla) -> Hsla {
+        mix_hsla(
+            self.surface_card,
+            accent,
+            if self.dark { 0.13 } else { 0.08 },
+        )
+    }
+
+    /// Borderless tonal band for table column headers nested inside `surface_card`.
+    #[inline]
+    pub fn table_header_bg(&self) -> Hsla {
+        mix_hsla(
+            self.surface_card,
+            self.fg,
+            if self.dark { 0.05 } else { 0.04 },
+        )
+    }
+
+    /// Borderless alternating tonal row fill nested inside `surface_card`.
+    #[inline]
+    pub fn table_zebra_bg(&self) -> Hsla {
+        mix_hsla(
+            self.surface_card,
+            self.surface_tile,
+            if self.dark { 0.45 } else { 0.62 },
+        )
     }
 
     pub fn quota_remaining_color(&self, remaining_pct: Option<f64>, unlimited: bool) -> Hsla {
