@@ -10,16 +10,17 @@ use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::time::sleep;
 use vibex_core::{
     AcpAdapterId, ActiveWorkKind, AgentSessionRestoreResult, BindingState, BusyDisposition,
-    RetrySemantics, RuntimeBinding, RuntimeBindingId, RuntimeSwitchActiveWorkPolicy,
-    RuntimeSwitchId, RuntimeSwitchOperationId, RuntimeSwitchPolicy, RuntimeSwitchStatus,
-    SessionRuntimeSelection, SwitchOperationStatus, VibexError, VibexResult, VibexSessionId,
-    unix_timestamp_ms,
+    MessageSubmissionId, RetrySemantics, RuntimeBinding, RuntimeBindingId,
+    RuntimeSwitchActiveWorkPolicy, RuntimeSwitchId, RuntimeSwitchOperationId, RuntimeSwitchPolicy,
+    RuntimeSwitchStatus, SessionRuntimeSelection, SwitchOperationStatus, VibexError, VibexResult,
+    VibexSessionId, unix_timestamp_ms,
 };
 use vibex_db::{
-    AgentSessionRuntimeRepository, DbConnection, RequestedSwitchClaimOutcome,
-    RuntimeBindingRepository, RuntimeSwitchCommitRequest, RuntimeSwitchRecord,
-    RuntimeSwitchRepository, RuntimeSwitchReserveRequest, SwitchOperationAppendRequest,
-    SwitchOperationJournalRepository, SwitchOperationRecord, apply_migrations, open_database,
+    AgentSessionRuntimeRepository, DbConnection, MessageSubmissionRepository,
+    RequestedSwitchClaimOutcome, RuntimeBindingRepository, RuntimeSwitchCommitRequest,
+    RuntimeSwitchRecord, RuntimeSwitchRepository, RuntimeSwitchReserveRequest,
+    SwitchOperationAppendRequest, SwitchOperationJournalRepository, SwitchOperationRecord,
+    apply_migrations, open_database,
 };
 
 use crate::observability::{
@@ -761,6 +762,66 @@ impl RuntimeSwitchCoordinator {
         result
     }
 
+    pub(crate) fn is_orphaned_message_fresh_switch(
+        conn: &rusqlite::Connection,
+        record: &RuntimeSwitchRecord,
+    ) -> VibexResult<bool> {
+        let Some(raw_submission_id) = record
+            .idempotency_key
+            .strip_prefix("message-fresh:")
+            .filter(|id| !id.is_empty())
+        else {
+            return Ok(false);
+        };
+        let Ok(submission_id) = MessageSubmissionId::parse(raw_submission_id) else {
+            return Ok(false);
+        };
+        let submission_is_done = match MessageSubmissionRepository::get(conn, &submission_id)? {
+            Some(submission) => submission.status.is_terminal(),
+            None => true,
+        };
+        if !submission_is_done {
+            return Ok(false);
+        }
+        Ok(
+            !MessageSubmissionRepository::has_other_non_terminal_for_switch(
+                conn,
+                &record.switch_id,
+                Some(&submission_id),
+            )?,
+        )
+    }
+
+    pub async fn cancel_orphaned_message_fresh_switches(
+        &self,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<Vec<RuntimeSwitchId>> {
+        let switches = {
+            let conn = self.open_connection()?;
+            RuntimeSwitchRepository::list_non_terminal_for_session(&conn, session_id)?
+        };
+        let mut cancelled_ids = Vec::new();
+        for record in switches {
+            let orphaned = {
+                let conn = self.open_connection()?;
+                Self::is_orphaned_message_fresh_switch(&conn, &record)?
+            };
+            if !orphaned {
+                continue;
+            }
+            match self.cancel_switch(session_id, &record.switch_id).await {
+                Ok(_) => cancelled_ids.push(record.switch_id),
+                Err(error)
+                    if matches!(
+                        error.code.as_str(),
+                        "runtime_switch_lease_held" | "runtime_switch_commit_in_progress"
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(cancelled_ids)
+    }
+
     pub async fn reconcile_on_startup(&self) -> VibexResult<RuntimeSwitchReconcileReport> {
         let (switches, committed_current_pending_activation) = {
             let conn = self.open_connection()?;
@@ -772,7 +833,17 @@ impl RuntimeSwitchCoordinator {
         let mut report = RuntimeSwitchReconcileReport::default();
         for record in switches {
             let switch_id = record.switch_id.clone();
-            match self.claim_and_drive(record).await {
+            let orphaned_message_fresh = record.status != RuntimeSwitchStatus::Committing && {
+                let conn = self.open_connection()?;
+                Self::is_orphaned_message_fresh_switch(&conn, &record)?
+            };
+            let step_result = if orphaned_message_fresh {
+                self.cancel_switch(&record.session_id, &record.switch_id)
+                    .await
+            } else {
+                self.claim_and_drive(record).await
+            };
+            match step_result {
                 Ok(outcome) => report.outcomes.push(outcome),
                 Err(error) => {
                     if let Ok(current) = self.required_switch(&switch_id) {

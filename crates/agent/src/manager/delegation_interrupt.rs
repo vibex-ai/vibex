@@ -59,6 +59,8 @@ impl AgentManager {
             self.publish_timeline_item(item)?;
         }
         if stopped_before_dispatch {
+            self.cancel_orphaned_message_fresh_switches(&session_id)
+                .await;
             self.settle_execution_by_id(
                 execution_id,
                 ExecutionOutcome::Cancelled,

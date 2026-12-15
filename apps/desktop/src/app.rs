@@ -52857,18 +52857,36 @@ impl VibexWorkbench {
                                 this.agent_error =
                                     Some(format!("{}: {}", error.code, error.message));
                             }
+                            let detail = error.message.trim();
                             let message = if announced_session_id.is_some() {
-                                locale::text(
+                                let base = locale::text(
                                     "Fork created, but its runtime could not start",
                                     "分叉会话已创建，但运行时启动失败",
                                     "分支會話已建立，但執行環境啟動失敗",
-                                )
-                            } else {
+                                );
+                                if detail.is_empty() {
+                                    base.to_string()
+                                } else {
+                                    format!("{base}: {detail}")
+                                }
+                            } else if error.code == "session_fork_runtime_not_ready" {
                                 locale::text(
+                                    "Could not create the forked session: runtime switch is still in progress. Please wait or reselect a model and try again",
+                                    "无法创建分叉会话：当前会话运行时仍在切换中，请稍候或重新选择模型后重试",
+                                    "無法建立分支會話：目前會話執行環境仍在切換中，請稍候或重新選擇模型後再試",
+                                )
+                                .to_string()
+                            } else {
+                                let base = locale::text(
                                     "Could not create the forked session",
                                     "无法创建分叉会话",
                                     "無法建立分支會話",
-                                )
+                                );
+                                if detail.is_empty() {
+                                    base.to_string()
+                                } else {
+                                    format!("{base}: {detail}")
+                                }
                             };
                             hint_layer::push(
                                 window,

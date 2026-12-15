@@ -2731,6 +2731,49 @@ impl RuntimeSwitchRepository {
         Ok(records)
     }
 
+    pub fn list_non_terminal_for_session(
+        conn: &Connection,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<Vec<RuntimeSwitchRecord>> {
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {} FROM runtime_switches
+                 WHERE session_id = ?1
+                   AND status NOT IN (?2, ?3, ?4, ?5, ?6)
+                 ORDER BY created_at_ms ASC, switch_id ASC",
+                Self::COLUMNS
+            ))
+            .map_err(storage_err(
+                "runtime_switch_list_failed",
+                "failed to list non-terminal runtime switches for session",
+            ))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    session_id.as_str(),
+                    enum_to_db(&RuntimeSwitchStatus::Committed)?,
+                    enum_to_db(&RuntimeSwitchStatus::Failed)?,
+                    enum_to_db(&RuntimeSwitchStatus::Cancelled)?,
+                    enum_to_db(&RuntimeSwitchStatus::Superseded)?,
+                    enum_to_db(&RuntimeSwitchStatus::AmbiguousExternalEffect)?,
+                ],
+                Self::read_record_row,
+            )
+            .map_err(storage_err(
+                "runtime_switch_list_failed",
+                "failed to list non-terminal runtime switches for session",
+            ))?;
+        let mut records = Vec::new();
+        for row in rows {
+            let raw = row.map_err(storage_err(
+                "runtime_switch_list_failed",
+                "failed to read runtime switch row",
+            ))?;
+            records.push(Self::decode_record(raw)?);
+        }
+        Ok(records)
+    }
+
     /// Committed switches whose target is still the session's current binding
     /// and whose post-commit activation did not durably finish. Startup
     /// reconciliation replays only this bounded crash window.
@@ -4957,6 +5000,35 @@ impl MessageSubmissionRepository {
             "message_submission_cancel_failed",
             "failed to cancel message submissions for runtime switch",
         ))
+    }
+
+    pub fn has_other_non_terminal_for_switch(
+        conn: &Connection,
+        switch_id: &RuntimeSwitchId,
+        exclude_submission_id: Option<&MessageSubmissionId>,
+    ) -> VibexResult<bool> {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(1)
+                 FROM agent_message_submissions
+                 WHERE required_switch_id = ?1
+                   AND (?2 IS NULL OR submission_id != ?2)
+                   AND status NOT IN (?3, ?4, ?5, ?6)",
+                params![
+                    switch_id.as_str(),
+                    exclude_submission_id.map(MessageSubmissionId::as_str),
+                    enum_to_db(&MessageSubmissionStatus::Completed)?,
+                    enum_to_db(&MessageSubmissionStatus::Failed)?,
+                    enum_to_db(&MessageSubmissionStatus::Cancelled)?,
+                    enum_to_db(&MessageSubmissionStatus::AmbiguousPromptDispatch)?,
+                ],
+                |row| row.get(0),
+            )
+            .map_err(storage_err(
+                "message_submission_switch_lookup_failed",
+                "failed to check non-terminal message submissions for runtime switch",
+            ))?;
+        Ok(count > 0)
     }
 
     /// Cancels queued submissions while preserving each submitted user message

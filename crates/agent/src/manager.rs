@@ -6820,6 +6820,14 @@ impl AgentManager {
             .await;
     }
 
+    pub(super) async fn cancel_orphaned_message_fresh_switches(&self, session_id: &VibexSessionId) {
+        if let Some(runtime_selection) = self.runtime_selection.get().and_then(Weak::upgrade) {
+            let _ = runtime_selection
+                .cancel_orphaned_message_fresh_switches(session_id)
+                .await;
+        }
+    }
+
     pub async fn interrupt(&self, session_id: &VibexSessionId) -> VibexResult<()> {
         let mut conn = self.open_migrated()?;
         let session = SessionRepository::get(&conn, session_id)?.ok_or_else(|| {
@@ -6835,10 +6843,12 @@ impl AgentManager {
         for item in cancelled {
             self.publish_timeline_item(item)?;
         }
-        if had_cancelled_submissions
-            && let Some(coordinator) = self.message_submission.get().and_then(Weak::upgrade)
-        {
-            coordinator.notify_progress();
+        if had_cancelled_submissions {
+            self.cancel_orphaned_message_fresh_switches(&session.id)
+                .await;
+            if let Some(coordinator) = self.message_submission.get().and_then(Weak::upgrade) {
+                coordinator.notify_progress();
+            }
         }
         if !matches!(
             session.state,
@@ -6868,8 +6878,13 @@ impl AgentManager {
                     &session.id,
                 )?;
                 if had_cancelled_submissions || !cancelled.is_empty() {
+                    let cancelled_more = !cancelled.is_empty();
                     for item in cancelled {
                         self.publish_timeline_item(item)?;
+                    }
+                    if cancelled_more {
+                        self.cancel_orphaned_message_fresh_switches(&session.id)
+                            .await;
                     }
                     if let Some(coordinator) = self.message_submission.get().and_then(Weak::upgrade)
                     {
