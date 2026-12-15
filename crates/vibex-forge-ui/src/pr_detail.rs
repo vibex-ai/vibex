@@ -455,56 +455,65 @@ pub fn render_pr_detail(
         sub_tab_bar = sub_tab_bar.child(item);
     }
 
-    // Sticky PR header container
+    const PR_DETAIL_MAX_W: f32 = 1360.0;
+
+    // Sticky PR header container (full-width hairline border, centered inner column)
     let header = view()
         .w_full()
         .flex_shrink_0()
         .flex_col()
+        .items_center()
         .bg(theme.canvas_bg)
         .border_b(px(1.0))
         .border_color(theme.border_subtle)
         .child(
             view()
                 .w_full()
-                .px(px(24.0))
-                .pt(px(20.0))
-                .pb(px(14.0))
+                .max_w(px(PR_DETAIL_MAX_W))
                 .flex_col()
-                .gap(px(10.0))
                 .child(
                     view()
                         .w_full()
-                        .flex_row()
-                        .items_start()
-                        .justify_between()
-                        .gap(px(16.0))
+                        .px(px(24.0))
+                        .pt(px(20.0))
+                        .pb(px(14.0))
+                        .flex_col()
+                        .gap(px(10.0))
                         .child(
                             view()
-                                .flex_1()
-                                .min_w(px(0.0))
+                                .w_full()
                                 .flex_row()
-                                .items_baseline()
-                                .gap(px(8.0))
+                                .items_start()
+                                .justify_between()
+                                .gap(px(16.0))
                                 .child(
-                                    text(format!("#{pr_num}"))
-                                        .text_size(px(16.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.fg_muted),
-                                )
-                                .child(
-                                    text(pr.title.clone())
+                                    view()
                                         .flex_1()
-                                        .text_size(px(18.0))
-                                        .line_height(px(24.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.fg),
-                                ),
+                                        .min_w(px(0.0))
+                                        .flex_row()
+                                        .items_baseline()
+                                        .gap(px(8.0))
+                                        .child(
+                                            text(format!("#{pr_num}"))
+                                                .text_size(px(16.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.fg_muted),
+                                        )
+                                        .child(
+                                            text(pr.title.clone())
+                                                .flex_1()
+                                                .text_size(px(18.0))
+                                                .line_height(px(24.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.fg),
+                                        ),
+                                )
+                                .child(actions),
                         )
-                        .child(actions),
+                        .child(meta_row),
                 )
-                .child(meta_row),
-        )
-        .child(sub_tab_bar);
+                .child(sub_tab_bar),
+        );
 
     // Main content column
     let mut main_col = view().flex_1().min_w(px(0.0)).flex_col().gap(px(18.0));
@@ -557,13 +566,16 @@ pub fn render_pr_detail(
         );
     }
 
+    let show_file_tree_split =
+        snap.pr_sub_tab == PrSubTab::Files && show_inspector && !snap.selected_pr_diff.is_empty();
+
     let scroll_content = match snap.pr_sub_tab {
         PrSubTab::Overview => {
             main_col = render_pr_overview(main_col, detail, snap, theme, bridge.clone(), signals);
-            if show_inspector {
+            let inner = if show_inspector {
                 view()
                     .w_full()
-                    .max_w(px(1240.0))
+                    .max_w(px(PR_DETAIL_MAX_W))
                     .px(px(24.0))
                     .py(px(20.0))
                     .flex_row()
@@ -583,22 +595,25 @@ pub fn render_pr_detail(
             } else {
                 view()
                     .w_full()
-                    .max_w(px(940.0))
+                    .max_w(px(960.0))
                     .px(px(24.0))
                     .py(px(20.0))
                     .flex_col()
                     .child(main_col)
-            }
+            };
+            view().w_full().flex_col().items_center().child(inner)
         }
         PrSubTab::Checks => {
             main_col = render_pr_checks(main_col, detail, snap, theme, bridge.clone());
-            view()
-                .w_full()
-                .max_w(px(980.0))
-                .px(px(24.0))
-                .py(px(20.0))
-                .flex_col()
-                .child(main_col)
+            view().w_full().flex_col().items_center().child(
+                view()
+                    .w_full()
+                    .max_w(px(PR_DETAIL_MAX_W))
+                    .px(px(24.0))
+                    .py(px(20.0))
+                    .flex_col()
+                    .child(main_col),
+            )
         }
         PrSubTab::Files => {
             main_col = render_pr_files(
@@ -610,18 +625,27 @@ pub fn render_pr_detail(
                 signals,
                 show_inspector,
             );
-            view()
-                .w_full()
-                .max_w(px(1200.0))
-                .px(px(22.0))
-                .py(px(18.0))
-                .flex_col()
-                .child(main_col)
+            if show_file_tree_split {
+                view()
+                    .w_full()
+                    .pl(px(16.0))
+                    .pr(px(24.0))
+                    .py(px(16.0))
+                    .flex_col()
+                    .child(main_col)
+            } else {
+                view().w_full().flex_col().items_center().child(
+                    view()
+                        .w_full()
+                        .max_w(px(PR_DETAIL_MAX_W))
+                        .px(px(24.0))
+                        .py(px(16.0))
+                        .flex_col()
+                        .child(main_col),
+                )
+            }
         }
     };
-
-    let show_file_tree_split =
-        snap.pr_sub_tab == PrSubTab::Files && show_inspector && !snap.selected_pr_diff.is_empty();
 
     let body_stage: AnyElement = if show_file_tree_split {
         view()
@@ -629,15 +653,33 @@ pub fn render_pr_detail(
             .w_full()
             .min_h(px(0.0))
             .min_w(px(0.0))
-            .flex_row()
-            .child(render_pr_file_tree(detail, snap, theme, signals))
+            .bg(theme.canvas_bg)
+            .flex_col()
+            .items_center()
             .child(
-                scroll()
+                view()
                     .flex_1()
+                    .w_full()
+                    .max_w(px(PR_DETAIL_MAX_W))
                     .min_h(px(0.0))
                     .min_w(px(0.0))
-                    .h_full()
-                    .child(scroll_content),
+                    .flex_row()
+                    .child(
+                        view()
+                            .h_full()
+                            .flex_shrink_0()
+                            .pl(px(24.0))
+                            .py(px(16.0))
+                            .child(render_pr_file_tree(detail, snap, theme, signals)),
+                    )
+                    .child(
+                        scroll()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .min_w(px(0.0))
+                            .h_full()
+                            .child(scroll_content),
+                    ),
             )
             .into_element()
     } else {
@@ -672,78 +714,85 @@ pub fn render_pr_detail(
             view()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(24.0))
-                .py(px(11.0))
                 .border_t(px(1.0))
                 .border_color(theme.border_subtle)
                 .bg(theme.sidebar_bg)
-                .flex_row()
+                .flex_col()
                 .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .child(
-                    text(locale.tr_fmt(
-                        "Submit Review · {n} queued draft notes",
-                        "提交评审 · 已暂存 {n} 条本地批注",
-                        "提交評審 · 已暫存 {n} 條本地批註",
-                        &[("n", draft_count.to_string())],
-                    ))
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.fg),
-                )
                 .child(
                     view()
+                        .w_full()
+                        .max_w(px(PR_DETAIL_MAX_W))
+                        .px(px(24.0))
+                        .py(px(11.0))
                         .flex_row()
                         .items_center()
-                        .gap(px(8.0))
-                        .child(secondary_btn(
-                            locale.tr("Comment", "仅评论", "僅評論"),
-                            None,
-                            snap.busy_action,
-                            theme,
-                            move || {
-                                let body = signals.review_comment.get_untracked();
-                                signals.review_comment.set(String::new());
-                                b_comment.send(ForgeHubCommand::SubmitPrReview {
-                                    event: ReviewEvent::Comment,
-                                    body,
-                                });
-                            },
-                        ))
-                        .child(secondary_btn(
-                            locale.tr("Request Changes", "请求修改", "請求修改"),
-                            None,
-                            snap.busy_action,
-                            theme,
-                            move || {
-                                let body = signals.review_comment.get_untracked();
-                                signals.review_comment.set(String::new());
-                                b_changes.send(ForgeHubCommand::SubmitPrReview {
-                                    event: ReviewEvent::RequestChanges,
-                                    body,
-                                });
-                            },
-                        ))
-                        .child(primary_btn(
-                            locale.tr("Approve", "批准", "核准"),
-                            Some(icons::check()),
-                            snap.busy_action,
-                            theme,
-                            move || {
-                                let body = signals.review_comment.get_untracked();
-                                signals.review_comment.set(String::new());
-                                b_approve.send(ForgeHubCommand::SubmitPrReview {
-                                    event: ReviewEvent::Approve,
-                                    body,
-                                });
-                            },
-                        )),
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            text(locale.tr_fmt(
+                                "Submit Review · {n} queued draft notes",
+                                "提交评审 · 已暂存 {n} 条本地批注",
+                                "提交評審 · 已暫存 {n} 條本地批註",
+                                &[("n", draft_count.to_string())],
+                            ))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(secondary_btn(
+                                    locale.tr("Comment", "仅评论", "僅評論"),
+                                    None,
+                                    snap.busy_action,
+                                    theme,
+                                    move || {
+                                        let body = signals.review_comment.get_untracked();
+                                        signals.review_comment.set(String::new());
+                                        b_comment.send(ForgeHubCommand::SubmitPrReview {
+                                            event: ReviewEvent::Comment,
+                                            body,
+                                        });
+                                    },
+                                ))
+                                .child(secondary_btn(
+                                    locale.tr("Request Changes", "请求修改", "請求修改"),
+                                    None,
+                                    snap.busy_action,
+                                    theme,
+                                    move || {
+                                        let body = signals.review_comment.get_untracked();
+                                        signals.review_comment.set(String::new());
+                                        b_changes.send(ForgeHubCommand::SubmitPrReview {
+                                            event: ReviewEvent::RequestChanges,
+                                            body,
+                                        });
+                                    },
+                                ))
+                                .child(primary_btn(
+                                    locale.tr("Approve", "批准", "核准"),
+                                    Some(icons::check()),
+                                    snap.busy_action,
+                                    theme,
+                                    move || {
+                                        let body = signals.review_comment.get_untracked();
+                                        signals.review_comment.set(String::new());
+                                        b_approve.send(ForgeHubCommand::SubmitPrReview {
+                                            event: ReviewEvent::Approve,
+                                            body,
+                                        });
+                                    },
+                                )),
+                        ),
                 ),
         );
     }
 
-    // Overflow popover anchored top-right inside PR detail
+    // Overflow popover anchored beneath the header overflow button
     if signals.overflow_open.get() {
         let url_copy = pr.html_url.clone();
         let url_open = pr.html_url.clone();
@@ -836,12 +885,19 @@ pub fn render_pr_detail(
                 .inset(px(0.0))
                 .z_index(25)
                 .flex_col()
-                .items_end()
+                .items_center()
                 .justify_start()
-                .pt(px(54.0))
-                .pr(px(24.0))
                 .on_press(move || signals.overflow_open.set(false))
-                .child(menu),
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(PR_DETAIL_MAX_W))
+                        .pt(px(54.0))
+                        .pr(px(24.0))
+                        .flex_row()
+                        .justify_end()
+                        .child(menu),
+                ),
         );
     }
 
@@ -3013,12 +3069,14 @@ fn render_pr_file_tree(
     }
 
     view()
-        .w(px(252.0))
+        .w(px(256.0))
         .h_full()
         .flex_shrink_0()
-        .bg(theme.sidebar_bg)
-        .border_r(px(1.0))
+        .rounded(px(12.0))
+        .bg(theme.surface_card)
+        .border(px(1.0))
         .border_color(theme.border_subtle)
+        .overflow_hidden()
         .flex_col()
         .child(
             view()
@@ -4172,151 +4230,167 @@ pub fn render_pr_detail_skeleton(
         view()
             .w_full()
             .flex_shrink_0()
-            .px(px(24.0))
-            .py(px(18.0))
             .bg(theme.canvas_bg)
             .border_b(px(1.0))
             .border_color(theme.border_subtle)
             .flex_col()
-            .gap(px(10.0))
+            .items_center()
             .child(
                 view()
                     .w_full()
-                    .flex_row()
-                    .items_baseline()
-                    .gap(px(8.0))
+                    .max_w(px(1360.0))
+                    .px(px(24.0))
+                    .py(px(18.0))
+                    .flex_col()
+                    .gap(px(10.0))
                     .child(
-                        text(format!("#{}", pr.number))
-                            .text_size(px(16.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.fg_muted),
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_baseline()
+                            .gap(px(8.0))
+                            .child(
+                                text(format!("#{}", pr.number))
+                                    .text_size(px(16.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg_muted),
+                            )
+                            .child(
+                                text(pr.title.clone())
+                                    .flex_1()
+                                    .text_size(px(18.0))
+                                    .line_height(px(24.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.fg),
+                            ),
                     )
-                    .child(
-                        text(pr.title.clone())
-                            .flex_1()
-                            .text_size(px(18.0))
-                            .line_height(px(24.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.fg),
-                    ),
+                    .child(meta_row),
             )
-            .child(meta_row)
     } else {
         view()
             .w_full()
             .flex_shrink_0()
-            .px(px(24.0))
-            .py(px(20.0))
             .bg(theme.canvas_bg)
             .border_b(px(1.0))
             .border_color(theme.border_subtle)
             .flex_col()
-            .gap(px(10.0))
+            .items_center()
             .child(
                 view()
                     .w_full()
-                    .max_w(px(360.0))
-                    .h(px(20.0))
-                    .rounded(px(6.0))
-                    .bg(theme.surface_subtle),
-            )
-            .child(
-                view()
-                    .w(px(220.0))
-                    .h(px(13.0))
-                    .rounded(px(4.0))
-                    .bg(with_alpha(theme.surface_subtle, 0.72)),
+                    .max_w(px(1360.0))
+                    .px(px(24.0))
+                    .py(px(20.0))
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(px(360.0))
+                            .h(px(20.0))
+                            .rounded(px(6.0))
+                            .bg(theme.surface_subtle),
+                    )
+                    .child(
+                        view()
+                            .w(px(220.0))
+                            .h(px(13.0))
+                            .rounded(px(4.0))
+                            .bg(with_alpha(theme.surface_subtle, 0.72)),
+                    ),
             )
     };
 
-    let body = view()
-        .w_full()
-        .max_w(px(940.0))
-        .px(px(24.0))
-        .py(px(20.0))
-        .flex_col()
-        .gap(px(16.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(view().size(px(6.5)).rounded_full().bg(theme.info))
-                .child(
-                    text(locale.tr(
-                        "Loading pull request details",
-                        "正在加载 Pull Request 详情",
-                        "正在載入 Pull Request 詳情",
-                    ))
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.fg_muted),
-                ),
-        )
-        .child(
-            view()
-                .w_full()
-                .p(px(20.0))
-                .rounded(px(12.0))
-                .bg(theme.surface_subtle)
-                .flex_col()
-                .gap(px(10.0))
-                .child(
-                    view()
-                        .w_full()
-                        .h(px(12.0))
-                        .rounded(px(4.0))
-                        .bg(with_alpha(theme.border_strong, 0.45)),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .max_w(px(560.0))
-                        .h(px(12.0))
-                        .rounded(px(4.0))
-                        .bg(with_alpha(theme.border, 0.65)),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .max_w(px(420.0))
-                        .h(px(12.0))
-                        .rounded(px(4.0))
-                        .bg(with_alpha(theme.border, 0.50)),
-                ),
-        )
-        .child(
-            view()
-                .w_full()
-                .p(px(18.0))
-                .rounded(px(12.0))
-                .bg(theme.surface_subtle)
-                .flex_col()
-                .gap(px(9.0))
-                .child(
-                    view()
-                        .w(px(180.0))
-                        .h(px(11.0))
-                        .rounded(px(4.0))
-                        .bg(with_alpha(theme.border_strong, 0.40)),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .max_w(px(480.0))
-                        .h(px(11.0))
-                        .rounded(px(4.0))
-                        .bg(with_alpha(theme.border, 0.50)),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .max_w(px(340.0))
-                        .h(px(11.0))
-                        .rounded(px(4.0))
-                        .bg(with_alpha(theme.border, 0.40)),
-                ),
-        );
+    let body = view().w_full().flex_col().items_center().child(
+        view()
+            .w_full()
+            .max_w(px(1360.0))
+            .px(px(24.0))
+            .py(px(20.0))
+            .flex_col()
+            .gap(px(16.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(view().size(px(6.5)).rounded_full().bg(theme.info))
+                    .child(
+                        text(locale.tr(
+                            "Loading pull request details",
+                            "正在加载 Pull Request 详情",
+                            "正在載入 Pull Request 詳情",
+                        ))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg_muted),
+                    ),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .p(px(20.0))
+                    .rounded(px(12.0))
+                    .bg(theme.surface_subtle)
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .h(px(12.0))
+                            .rounded(px(4.0))
+                            .bg(with_alpha(theme.border_strong, 0.45)),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(px(560.0))
+                            .h(px(12.0))
+                            .rounded(px(4.0))
+                            .bg(with_alpha(theme.border, 0.65)),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(px(420.0))
+                            .h(px(12.0))
+                            .rounded(px(4.0))
+                            .bg(with_alpha(theme.border, 0.50)),
+                    ),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .p(px(18.0))
+                    .rounded(px(12.0))
+                    .bg(theme.surface_subtle)
+                    .flex_col()
+                    .gap(px(9.0))
+                    .child(
+                        view()
+                            .w(px(180.0))
+                            .h(px(11.0))
+                            .rounded(px(4.0))
+                            .bg(with_alpha(theme.border_strong, 0.40)),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(px(480.0))
+                            .h(px(11.0))
+                            .rounded(px(4.0))
+                            .bg(with_alpha(theme.border, 0.50)),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(px(340.0))
+                            .h(px(11.0))
+                            .rounded(px(4.0))
+                            .bg(with_alpha(theme.border, 0.40)),
+                    ),
+            ),
+    );
 
     view()
         .flex_1()

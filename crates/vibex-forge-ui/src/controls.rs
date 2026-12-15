@@ -701,20 +701,8 @@ fn loaded_avatar_cache() -> &'static RwLock<HashSet<String>> {
     CACHE.get_or_init(|| RwLock::new(HashSet::new()))
 }
 
-fn failed_avatar_cache() -> &'static RwLock<HashSet<String>> {
-    static CACHE: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashSet::new()))
-}
-
 fn is_avatar_loaded(url: &str) -> bool {
     loaded_avatar_cache()
-        .read()
-        .map(|set| set.contains(url))
-        .unwrap_or(false)
-}
-
-fn is_avatar_failed(url: &str) -> bool {
-    failed_avatar_cache()
         .read()
         .map(|set| set.contains(url))
         .unwrap_or(false)
@@ -723,15 +711,6 @@ fn is_avatar_failed(url: &str) -> bool {
 fn mark_avatar_loaded(url: &str) {
     if let Ok(mut set) = loaded_avatar_cache().write() {
         if set.len() > 2048 {
-            set.clear();
-        }
-        set.insert(url.to_string());
-    }
-}
-
-fn mark_avatar_failed(url: &str) {
-    if let Ok(mut set) = failed_avatar_cache().write() {
-        if set.len() > 1024 {
             set.clear();
         }
         set.insert(url.to_string());
@@ -794,8 +773,7 @@ fn render_user_avatar_with_url(
     let fallback_bg = with_alpha(tint, if theme.dark { 0.22 } else { 0.14 });
     let font_px = (size_px * 0.5).clamp(9.0, 12.5);
 
-    let active_url = avatar_url.filter(|u| !is_avatar_failed(u));
-    let already_loaded = active_url.as_deref().is_some_and(is_avatar_loaded);
+    let already_loaded = avatar_url.as_deref().is_some_and(is_avatar_loaded);
     let loaded = signal(already_loaded);
     let loaded_bg = theme.surface_subtle;
 
@@ -823,13 +801,12 @@ fn render_user_avatar_with_url(
                 ),
         );
 
-    if let Some(url) = active_url {
+    if let Some(url) = avatar_url {
         let url_ok = url.clone();
-        let url_err = url.clone();
         let mut pic = image(ImageSrc::from(url))
             .absolute()
             .inset(px(0.0))
-            .size_full()
+            .size(px(size_px))
             .rounded_full()
             .object_fit(ResizeMode::Cover)
             .on_load(move |_: &Size<DevicePixels>| {
@@ -837,7 +814,6 @@ fn render_user_avatar_with_url(
                 loaded.set(true);
             })
             .on_error(move |_: &str| {
-                mark_avatar_failed(&url_err);
                 loaded.set(false);
             });
         if !already_loaded {

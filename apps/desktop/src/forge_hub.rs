@@ -1266,6 +1266,7 @@ impl ForgeHubView {
         let theme_overrides_json = build_forge_nsh_theme_overrides_json(&snapshot.appearance, cx);
 
         if self.nsh_host.is_none() {
+            install_nsh_image_transport();
             let mut initial = snapshot.clone();
             initial.revision = 1;
             let (bridge, mut command_rx) = ForgeHubBridge::new(initial);
@@ -4285,4 +4286,181 @@ pub(crate) fn render_compact_branch_forge_card<V: 'static>(
                 ),
         )
         .into_any_element()
+}
+
+/// Installs a process-wide [`nsh_core::image::loader::Transport`] backed by `reqwest`.
+///
+/// The workspace builds `nsh-core` with `default-features = false` (without `ureq`),
+/// so remote `https://` images such as GitHub user avatars require the desktop host
+/// to register an HTTP transport.
+fn install_nsh_image_transport() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        if let Ok(transport) = ReqwestNshImageTransport::new() {
+            nsh_core::image::loader::set_transport(Arc::new(transport));
+        }
+    });
+}
+
+struct ReqwestNshImageTransport {
+    proxied: reqwest::Client,
+    direct: reqwest::Client,
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+impl ReqwestNshImageTransport {
+    fn new() -> Result<Self, String> {
+        let user_agent = concat!("Vibex/", env!("CARGO_PKG_VERSION"));
+        let build_client = |direct: bool| {
+            let mut builder = reqwest::Client::builder()
+                .user_agent(user_agent)
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .timeout(nsh_core::image::loader::TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none());
+            if direct {
+                builder = builder.no_proxy();
+            }
+            builder.build().map_err(|e| e.to_string())
+        };
+        let proxied = build_client(false)?;
+        let direct = build_client(true)?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("vibex-nsh-img")
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            proxied,
+            direct,
+            runtime: Some(runtime),
+        })
+    }
+
+    fn client_for(&self, url: &str) -> &reqwest::Client {
+        if is_loopback_http_url(url) {
+            &self.direct
+        } else {
+            &self.proxied
+        }
+    }
+}
+
+impl Drop for ReqwestNshImageTransport {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+fn is_loopback_http_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let normalized = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    normalized
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+impl nsh_core::image::loader::Transport for ReqwestNshImageTransport {
+    fn get(
+        &self,
+        get: nsh_core::image::loader::Get<'_>,
+    ) -> Result<nsh_core::image::Fetched, String> {
+        let Some(runtime) = self.runtime.as_ref() else {
+            return Err("image transport runtime stopped".to_string());
+        };
+        let mut current_url = get.url.to_string();
+        let mut redirects = Vec::new();
+        let headers: Vec<(&'static str, String)> = get.headers.to_vec();
+        let access = get.access;
+        let cancelled = get.cancelled;
+        let progress = get.progress;
+
+        runtime.block_on(async move {
+            for _ in 0..=nsh_core::image::loader::MAX_REDIRECTS {
+                if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err("cancelled".to_string());
+                }
+                let mut req = self.client_for(&current_url).get(&current_url);
+                for (name, value) in &headers {
+                    req = req.header(*name, value);
+                }
+                let mut resp = req.send().await.map_err(|e| e.to_string())?;
+                let status = resp.status().as_u16();
+                if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    let location = resp
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .ok_or_else(|| format!("{current_url}: redirect without a Location"))?;
+                    match nsh_core::image::loader::redirect(access, &current_url, location) {
+                        Ok(next) => {
+                            redirects.push(next.clone());
+                            current_url = next;
+                            continue;
+                        }
+                        Err(refusal) => {
+                            return Ok(nsh_core::image::Fetched::refused(status, refusal));
+                        }
+                    }
+                }
+
+                let cache_headers = nsh_core::image::CacheHeaders::from_lookup(|name| {
+                    let values: Vec<&str> = resp
+                        .headers()
+                        .get_all(name)
+                        .iter()
+                        .filter_map(|v| v.to_str().ok())
+                        .collect();
+                    (!values.is_empty()).then(|| values.join(", "))
+                });
+
+                if status == 304 {
+                    return Ok(
+                        nsh_core::image::Fetched::new(status, cache_headers, Vec::new())
+                            .redirected(redirects),
+                    );
+                }
+
+                let content_len = resp.content_length().unwrap_or(0);
+                if content_len > nsh_core::image::loader::MAX_BYTES {
+                    return Err(format!(
+                        "larger than {} bytes",
+                        nsh_core::image::loader::MAX_BYTES
+                    ));
+                }
+
+                let mut body = Vec::with_capacity((content_len as usize).min(256 * 1024));
+                while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+                    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Err("cancelled".to_string());
+                    }
+                    if body.len() as u64 + chunk.len() as u64 > nsh_core::image::loader::MAX_BYTES {
+                        return Err(format!(
+                            "larger than {} bytes",
+                            nsh_core::image::loader::MAX_BYTES
+                        ));
+                    }
+                    body.extend_from_slice(&chunk);
+                    progress(body.len() as u64, content_len);
+                }
+
+                return Ok(nsh_core::image::Fetched::new(status, cache_headers, body)
+                    .redirected(redirects));
+            }
+            Err("too many redirects".to_string())
+        })
+    }
 }

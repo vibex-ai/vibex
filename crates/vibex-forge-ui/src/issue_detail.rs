@@ -126,82 +126,91 @@ pub fn render_issue_detail(
         }
     }
 
+    const ISSUE_DETAIL_MAX_W: f32 = 1360.0;
+
     let header = view()
         .w_full()
         .flex_shrink_0()
-        .px(px(24.0))
-        .py(px(18.0))
         .bg(theme.canvas_bg)
         .border_b(px(1.0))
         .border_color(theme.border_subtle)
         .flex_col()
-        .gap(px(10.0))
+        .items_center()
         .child(
             view()
                 .w_full()
-                .flex_row()
-                .items_start()
-                .justify_between()
-                .gap(px(16.0))
+                .max_w(px(ISSUE_DETAIL_MAX_W))
+                .px(px(24.0))
+                .py(px(18.0))
+                .flex_col()
+                .gap(px(10.0))
                 .child(
                     view()
-                        .flex_1()
-                        .min_w(px(0.0))
+                        .w_full()
                         .flex_row()
-                        .items_baseline()
-                        .gap(px(8.0))
+                        .items_start()
+                        .justify_between()
+                        .gap(px(16.0))
                         .child(
-                            text(format!("#{}", issue.number))
-                                .text_size(px(16.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.fg_muted),
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_baseline()
+                                .gap(px(8.0))
+                                .child(
+                                    text(format!("#{}", issue.number))
+                                        .text_size(px(16.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.fg_muted),
+                                )
+                                .child(
+                                    text(issue.title.clone())
+                                        .flex_1()
+                                        .text_size(px(18.0))
+                                        .line_height(px(24.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.fg),
+                                ),
                         )
                         .child(
-                            text(issue.title.clone())
-                                .flex_1()
-                                .text_size(px(18.0))
-                                .line_height(px(24.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg),
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_shrink_0()
+                                .child(primary_btn(
+                                    locale.tr("Work on Issue", "开始处理", "開始處理"),
+                                    Some(icons::sparkles()),
+                                    snap.busy_action,
+                                    theme,
+                                    move || b_work.send(ForgeHubCommand::WorkOnSelectedIssue),
+                                ))
+                                .child(secondary_btn(
+                                    locale.tr("Hand Off to Bot", "交由 Bot 跟进", "交由 Bot 跟進"),
+                                    Some(icons::bot()),
+                                    snap.busy_action,
+                                    theme,
+                                    move || b_bot.send(ForgeHubCommand::DispatchSelectedIssueToBot),
+                                ))
+                                .child(icon_btn(
+                                    icons::more_horizontal(),
+                                    30.0,
+                                    15.0,
+                                    theme.fg_secondary,
+                                    if overflow_open.get() {
+                                        Some(theme.surface_active)
+                                    } else {
+                                        None
+                                    },
+                                    false,
+                                    theme,
+                                    move || overflow_open.set(!overflow_open.get_untracked()),
+                                )),
                         ),
                 )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .flex_shrink_0()
-                        .child(primary_btn(
-                            locale.tr("Work on Issue", "开始处理", "開始處理"),
-                            Some(icons::sparkles()),
-                            snap.busy_action,
-                            theme,
-                            move || b_work.send(ForgeHubCommand::WorkOnSelectedIssue),
-                        ))
-                        .child(secondary_btn(
-                            locale.tr("Hand Off to Bot", "交由 Bot 跟进", "交由 Bot 跟進"),
-                            Some(icons::bot()),
-                            snap.busy_action,
-                            theme,
-                            move || b_bot.send(ForgeHubCommand::DispatchSelectedIssueToBot),
-                        ))
-                        .child(icon_btn(
-                            icons::more_horizontal(),
-                            30.0,
-                            15.0,
-                            theme.fg_secondary,
-                            if overflow_open.get() {
-                                Some(theme.surface_active)
-                            } else {
-                                None
-                            },
-                            false,
-                            theme,
-                            move || overflow_open.set(!overflow_open.get_untracked()),
-                        )),
-                ),
-        )
-        .child(meta_row);
+                .child(meta_row),
+        );
 
     // Main reading column: description card with author header + inline Markdown edit + comments + composer
     let is_editing_body = signals.editing_body.get();
@@ -425,33 +434,37 @@ pub fn render_issue_detail(
             ),
     );
 
-    let scroll_content = if show_inspector {
-        view()
-            .w_full()
-            .max_w(px(1240.0))
-            .px(px(24.0))
-            .py(px(20.0))
-            .flex_row()
-            .items_start()
-            .gap(px(24.0))
-            .child(main_col)
-            .child(render_issue_inspector(
-                detail,
-                snap,
-                usage_badge.as_deref(),
-                theme,
-                bridge.clone(),
-                signals,
-            ))
-    } else {
-        view()
-            .w_full()
-            .max_w(px(900.0))
-            .px(px(24.0))
-            .py(px(20.0))
-            .flex_col()
-            .child(main_col)
-    };
+    let scroll_content = view()
+        .w_full()
+        .flex_col()
+        .items_center()
+        .child(if show_inspector {
+            view()
+                .w_full()
+                .max_w(px(ISSUE_DETAIL_MAX_W))
+                .px(px(24.0))
+                .py(px(20.0))
+                .flex_row()
+                .items_start()
+                .gap(px(24.0))
+                .child(main_col)
+                .child(render_issue_inspector(
+                    detail,
+                    snap,
+                    usage_badge.as_deref(),
+                    theme,
+                    bridge.clone(),
+                    signals,
+                ))
+        } else {
+            view()
+                .w_full()
+                .max_w(px(960.0))
+                .px(px(24.0))
+                .py(px(20.0))
+                .flex_col()
+                .child(main_col)
+        });
 
     let mut root = view()
         .relative()
@@ -552,12 +565,19 @@ pub fn render_issue_detail(
                 .inset(px(0.0))
                 .z_index(25)
                 .flex_col()
-                .items_end()
+                .items_center()
                 .justify_start()
-                .pt(px(54.0))
-                .pr(px(24.0))
                 .on_press(move || overflow_open.set(false))
-                .child(menu),
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(ISSUE_DETAIL_MAX_W))
+                        .pt(px(54.0))
+                        .pr(px(24.0))
+                        .flex_row()
+                        .justify_end()
+                        .child(menu),
+                ),
         );
     }
 
@@ -888,143 +908,159 @@ pub fn render_issue_detail_skeleton(
         view()
             .w_full()
             .flex_shrink_0()
-            .px(px(24.0))
-            .py(px(18.0))
             .bg(theme.canvas_bg)
             .border_b(px(1.0))
             .border_color(theme.border_subtle)
             .flex_col()
-            .gap(px(10.0))
+            .items_center()
             .child(
                 view()
                     .w_full()
-                    .flex_row()
-                    .items_baseline()
-                    .gap(px(8.0))
+                    .max_w(px(1360.0))
+                    .px(px(24.0))
+                    .py(px(18.0))
+                    .flex_col()
+                    .gap(px(10.0))
                     .child(
-                        text(format!("#{}", issue.number))
-                            .text_size(px(16.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.fg_muted),
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_baseline()
+                            .gap(px(8.0))
+                            .child(
+                                text(format!("#{}", issue.number))
+                                    .text_size(px(16.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg_muted),
+                            )
+                            .child(
+                                text(issue.title.clone())
+                                    .flex_1()
+                                    .text_size(px(18.0))
+                                    .line_height(px(24.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.fg),
+                            ),
                     )
-                    .child(
-                        text(issue.title.clone())
-                            .flex_1()
-                            .text_size(px(18.0))
-                            .line_height(px(24.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.fg),
-                    ),
+                    .child(meta_row),
             )
-            .child(meta_row)
     } else {
         view()
             .w_full()
             .flex_shrink_0()
-            .px(px(24.0))
-            .py(px(20.0))
             .bg(theme.canvas_bg)
             .border_b(px(1.0))
             .border_color(theme.border_subtle)
             .flex_col()
-            .gap(px(10.0))
+            .items_center()
             .child(
                 view()
                     .w_full()
-                    .max_w(px(340.0))
-                    .h(px(20.0))
-                    .rounded(px(6.0))
-                    .bg(theme.surface_subtle),
-            )
-            .child(
-                view()
-                    .w(px(200.0))
-                    .h(px(13.0))
-                    .rounded(px(4.0))
-                    .bg(with_alpha(theme.surface_subtle, 0.72)),
+                    .max_w(px(1360.0))
+                    .px(px(24.0))
+                    .py(px(20.0))
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(px(340.0))
+                            .h(px(20.0))
+                            .rounded(px(6.0))
+                            .bg(theme.surface_subtle),
+                    )
+                    .child(
+                        view()
+                            .w(px(200.0))
+                            .h(px(13.0))
+                            .rounded(px(4.0))
+                            .bg(with_alpha(theme.surface_subtle, 0.72)),
+                    ),
             )
     };
 
-    let body = view()
-        .w_full()
-        .max_w(px(900.0))
-        .px(px(24.0))
-        .py(px(20.0))
-        .flex_col()
-        .gap(px(16.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(view().size(px(6.5)).rounded_full().bg(theme.info))
-                .child(
-                    text(locale.tr(
-                        "Loading issue details",
-                        "正在加载议题详情",
-                        "正在載入議題詳情",
-                    ))
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.fg_muted),
-                ),
-        )
-        .child(
-            view()
-                .w_full()
-                .p(px(20.0))
-                .rounded(px(12.0))
-                .bg(theme.surface_subtle)
-                .flex_col()
-                .gap(px(10.0))
-                .child(
-                    view()
-                        .w_full()
-                        .h(px(12.0))
-                        .rounded(px(4.0))
-                        .bg(with_alpha(theme.border_strong, 0.45)),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .max_w(px(520.0))
-                        .h(px(12.0))
-                        .rounded(px(4.0))
-                        .bg(with_alpha(theme.border, 0.65)),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .max_w(px(390.0))
-                        .h(px(12.0))
-                        .rounded(px(4.0))
-                        .bg(with_alpha(theme.border, 0.50)),
-                ),
-        )
-        .child(
-            view()
-                .w_full()
-                .p(px(18.0))
-                .rounded(px(12.0))
-                .bg(theme.surface_subtle)
-                .flex_col()
-                .gap(px(9.0))
-                .child(
-                    view()
-                        .w(px(160.0))
-                        .h(px(11.0))
-                        .rounded(px(4.0))
-                        .bg(with_alpha(theme.border_strong, 0.40)),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .max_w(px(460.0))
-                        .h(px(11.0))
-                        .rounded(px(4.0))
-                        .bg(with_alpha(theme.border, 0.50)),
-                ),
-        );
+    let body = view().w_full().flex_col().items_center().child(
+        view()
+            .w_full()
+            .max_w(px(1360.0))
+            .px(px(24.0))
+            .py(px(20.0))
+            .flex_col()
+            .gap(px(16.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(view().size(px(6.5)).rounded_full().bg(theme.info))
+                    .child(
+                        text(locale.tr(
+                            "Loading issue details",
+                            "正在加载议题详情",
+                            "正在載入議題詳情",
+                        ))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg_muted),
+                    ),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .p(px(20.0))
+                    .rounded(px(12.0))
+                    .bg(theme.surface_subtle)
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .h(px(12.0))
+                            .rounded(px(4.0))
+                            .bg(with_alpha(theme.border_strong, 0.45)),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(px(520.0))
+                            .h(px(12.0))
+                            .rounded(px(4.0))
+                            .bg(with_alpha(theme.border, 0.65)),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(px(390.0))
+                            .h(px(12.0))
+                            .rounded(px(4.0))
+                            .bg(with_alpha(theme.border, 0.50)),
+                    ),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .p(px(18.0))
+                    .rounded(px(12.0))
+                    .bg(theme.surface_subtle)
+                    .flex_col()
+                    .gap(px(9.0))
+                    .child(
+                        view()
+                            .w(px(160.0))
+                            .h(px(11.0))
+                            .rounded(px(4.0))
+                            .bg(with_alpha(theme.border_strong, 0.40)),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(px(460.0))
+                            .h(px(11.0))
+                            .rounded(px(4.0))
+                            .bg(with_alpha(theme.border, 0.50)),
+                    ),
+            ),
+    );
 
     view()
         .flex_1()

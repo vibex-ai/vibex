@@ -136,11 +136,13 @@ pub fn render_ci_detail(
                 .min_h(px(0.0))
                 .w_full()
                 .child(
-                    view()
-                        .w_full()
-                        .max_w(px(940.0))
-                        .p(px(24.0))
-                        .child(render_redacted_log_card(tail, locale, theme)),
+                    view().w_full().flex_col().items_center().child(
+                        view()
+                            .w_full()
+                            .max_w(px(1080.0))
+                            .p(px(24.0))
+                            .child(render_redacted_log_card(tail, locale, theme)),
+                    ),
                 )
                 .into_element();
         }
@@ -289,45 +291,52 @@ pub fn render_ci_detail(
     let header = view()
         .w_full()
         .flex_shrink_0()
-        .px(px(24.0))
-        .py(px(18.0))
         .border_b(px(1.0))
         .border_color(theme.border_subtle)
         .flex_col()
-        .gap(px(10.0))
+        .items_center()
         .child(
             view()
                 .w_full()
-                .flex_row()
-                .items_start()
-                .justify_between()
-                .gap(px(16.0))
+                .max_w(px(1080.0))
+                .px(px(24.0))
+                .py(px(18.0))
+                .flex_col()
+                .gap(px(10.0))
                 .child(
                     view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_col()
-                        .gap(px(4.0))
+                        .w_full()
+                        .flex_row()
+                        .items_start()
+                        .justify_between()
+                        .gap(px(16.0))
                         .child(
-                            text(title)
-                                .text_size(px(18.0))
-                                .line_height(px(24.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg),
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    text(title)
+                                        .text_size(px(18.0))
+                                        .line_height(px(24.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.fg),
+                                )
+                                .child(
+                                    text(format!("{} · Run #{run_id}", run.workflow_name))
+                                        .text_size(px(12.5))
+                                        .text_color(theme.fg_muted),
+                                ),
                         )
-                        .child(
-                            text(format!("{} · Run #{run_id}", run.workflow_name))
-                                .text_size(px(12.5))
-                                .text_color(theme.fg_muted),
-                        ),
+                        .child(actions),
                 )
-                .child(actions),
-        )
-        .child(meta_row);
+                .child(meta_row),
+        );
 
     let mut body = view()
         .w_full()
-        .max_w(px(960.0))
+        .max_w(px(1080.0))
         .px(px(24.0))
         .py(px(20.0))
         .flex_col()
@@ -469,7 +478,13 @@ pub fn render_ci_detail(
         .flex_col()
         .bg(theme.canvas_bg)
         .child(header)
-        .child(scroll().flex_1().min_h(px(0.0)).w_full().child(body))
+        .child(
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .child(view().w_full().flex_col().items_center().child(body)),
+        )
         .into_element()
 }
 
@@ -1063,7 +1078,7 @@ pub fn render_release_detail(
 
     let mut body = view()
         .w_full()
-        .max_w(px(900.0))
+        .max_w(px(1080.0))
         .px(px(24.0))
         .py(px(20.0))
         .flex_col()
@@ -1152,74 +1167,91 @@ pub fn render_release_detail(
             view()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(24.0))
-                .py(px(18.0))
                 .border_b(px(1.0))
                 .border_color(theme.border_subtle)
                 .flex_col()
-                .gap(px(10.0))
+                .items_center()
                 .child(
                     view()
                         .w_full()
-                        .flex_row()
-                        .items_start()
-                        .justify_between()
-                        .gap(px(16.0))
+                        .max_w(px(1080.0))
+                        .px(px(24.0))
+                        .py(px(18.0))
+                        .flex_col()
+                        .gap(px(10.0))
                         .child(
                             view()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex_col()
-                                .gap(px(4.0))
+                                .w_full()
+                                .flex_row()
+                                .items_start()
+                                .justify_between()
+                                .gap(px(16.0))
                                 .child(
-                                    text(display_name)
-                                        .text_size(px(19.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.fg),
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            text(display_name)
+                                                .text_size(px(19.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.fg),
+                                        )
+                                        .child(
+                                            text(format!(
+                                                "{}/{} · {}",
+                                                rel.repo.owner, rel.repo.name, rel.tag_name
+                                            ))
+                                            .text_size(px(12.5))
+                                            .text_color(theme.fg_muted),
+                                        ),
                                 )
                                 .child(
-                                    text(format!(
-                                        "{}/{} · {}",
-                                        rel.repo.owner, rel.repo.name, rel.tag_name
-                                    ))
-                                    .text_size(px(12.5))
-                                    .text_color(theme.fg_muted),
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .flex_shrink_0()
+                                        .child(secondary_btn(
+                                            locale.tr("Copy URL", "复制链接", "複製連結"),
+                                            Some(icons::copy()),
+                                            false,
+                                            theme,
+                                            move || {
+                                                b_copy.send(ForgeHubCommand::CopyText {
+                                                    text: url_copy.clone(),
+                                                    toast: copied_toast.clone(),
+                                                });
+                                            },
+                                        ))
+                                        .child(primary_btn(
+                                            locale.tr(
+                                                "Open Release",
+                                                "查看完整发布页",
+                                                "檢視完整發佈頁",
+                                            ),
+                                            Some(icons::external_link()),
+                                            false,
+                                            theme,
+                                            move || {
+                                                b_open.send(ForgeHubCommand::OpenExternalUrl(
+                                                    url_open.clone(),
+                                                ))
+                                            },
+                                        )),
                                 ),
                         )
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .flex_shrink_0()
-                                .child(secondary_btn(
-                                    locale.tr("Copy URL", "复制链接", "複製連結"),
-                                    Some(icons::copy()),
-                                    false,
-                                    theme,
-                                    move || {
-                                        b_copy.send(ForgeHubCommand::CopyText {
-                                            text: url_copy.clone(),
-                                            toast: copied_toast.clone(),
-                                        });
-                                    },
-                                ))
-                                .child(primary_btn(
-                                    locale.tr("Open Release", "查看完整发布页", "檢視完整發佈頁"),
-                                    Some(icons::external_link()),
-                                    false,
-                                    theme,
-                                    move || {
-                                        b_open.send(ForgeHubCommand::OpenExternalUrl(
-                                            url_open.clone(),
-                                        ))
-                                    },
-                                )),
-                        ),
-                )
-                .child(meta_row),
+                        .child(meta_row),
+                ),
         )
-        .child(scroll().flex_1().min_h(px(0.0)).w_full().child(body))
+        .child(
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .child(view().w_full().flex_col().items_center().child(body)),
+        )
         .into_element()
 }
 
@@ -2628,81 +2660,90 @@ fn render_generic_detail_skeleton(status_label: &'static str, theme: ForgeTheme)
     let header = view()
         .w_full()
         .flex_shrink_0()
-        .px(px(24.0))
-        .py(px(20.0))
         .bg(theme.canvas_bg)
         .border_b(px(1.0))
         .border_color(theme.border_subtle)
         .flex_col()
-        .gap(px(10.0))
+        .items_center()
         .child(
             view()
                 .w_full()
-                .max_w(px(280.0))
-                .h(px(20.0))
-                .rounded(px(6.0))
-                .bg(theme.surface_subtle),
-        )
-        .child(
-            view()
-                .w(px(190.0))
-                .h(px(13.0))
-                .rounded(px(4.0))
-                .bg(with_alpha(theme.surface_subtle, 0.72)),
-        );
-
-    let body = view()
-        .w_full()
-        .max_w(px(940.0))
-        .px(px(24.0))
-        .py(px(20.0))
-        .flex_col()
-        .gap(px(16.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(view().size(px(6.5)).rounded_full().bg(theme.info))
-                .child(
-                    text(status_label)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg_muted),
-                ),
-        )
-        .child(
-            view()
-                .w_full()
-                .p(px(20.0))
-                .rounded(px(12.0))
-                .bg(theme.surface_subtle)
+                .max_w(px(1080.0))
+                .px(px(24.0))
+                .py(px(20.0))
                 .flex_col()
                 .gap(px(10.0))
                 .child(
                     view()
                         .w_full()
-                        .h(px(12.0))
-                        .rounded(px(4.0))
-                        .bg(with_alpha(theme.border_strong, 0.45)),
+                        .max_w(px(280.0))
+                        .h(px(20.0))
+                        .rounded(px(6.0))
+                        .bg(theme.surface_subtle),
                 )
                 .child(
                     view()
-                        .w_full()
-                        .max_w(px(520.0))
-                        .h(px(12.0))
+                        .w(px(190.0))
+                        .h(px(13.0))
                         .rounded(px(4.0))
-                        .bg(with_alpha(theme.border, 0.60)),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .max_w(px(360.0))
-                        .h(px(12.0))
-                        .rounded(px(4.0))
-                        .bg(with_alpha(theme.border, 0.45)),
+                        .bg(with_alpha(theme.surface_subtle, 0.72)),
                 ),
         );
+
+    let body = view().w_full().flex_col().items_center().child(
+        view()
+            .w_full()
+            .max_w(px(1080.0))
+            .px(px(24.0))
+            .py(px(20.0))
+            .flex_col()
+            .gap(px(16.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(view().size(px(6.5)).rounded_full().bg(theme.info))
+                    .child(
+                        text(status_label)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg_muted),
+                    ),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .p(px(20.0))
+                    .rounded(px(12.0))
+                    .bg(theme.surface_subtle)
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .h(px(12.0))
+                            .rounded(px(4.0))
+                            .bg(with_alpha(theme.border_strong, 0.45)),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(px(520.0))
+                            .h(px(12.0))
+                            .rounded(px(4.0))
+                            .bg(with_alpha(theme.border, 0.60)),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(px(360.0))
+                            .h(px(12.0))
+                            .rounded(px(4.0))
+                            .bg(with_alpha(theme.border, 0.45)),
+                    ),
+            ),
+    );
 
     view()
         .flex_1()
