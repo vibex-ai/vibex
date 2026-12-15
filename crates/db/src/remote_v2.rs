@@ -1,11 +1,13 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use vibex_core::{
-    DeviceId, RemotePairingCandidate, RemotePairingOfferSummary, RemoteProtocolVersion,
-    RemoteProtocolVersionRange, RequestId, VibexError, VibexResult,
+    DeviceId, RemoteDeviceRole, RemotePairingCandidate, RemotePairingOfferSummary,
+    RemoteProtocolVersion, RemoteProtocolVersionRange, RequestId, VibexError, VibexResult,
 };
 
-use super::{enum_from_db_sql, enum_to_db, json_from_db_sql, json_to_db, parse_id_sql};
+use super::{
+    device_role_from_db, enum_from_db_sql, enum_to_db, json_from_db_sql, json_to_db, parse_id_sql,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,6 +19,9 @@ pub struct RemotePairingOfferRecord {
     pub canceled_at_ms: Option<i64>,
     pub claim_nonce_hash: Option<String>,
     pub device_ephemeral_public_key: Option<String>,
+    /// The role the claiming device receives; stored server-side and never
+    /// rendered into the offer a phone or desktop scans.
+    pub device_role: RemoteDeviceRole,
 }
 
 pub struct RemotePairingOfferRepository;
@@ -33,11 +38,11 @@ impl RemotePairingOfferRepository {
                 protocol_max_major, protocol_max_minor, server_id,
                 server_identity_public_key, direct_candidates_json,
                 relay_candidate_json, granted_permissions_json, canceled_at_ms,
-                claim_nonce_hash, device_ephemeral_public_key
+                claim_nonce_hash, device_ephemeral_public_key, device_role
             )
             VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20
+                ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
             )
             ",
             params![
@@ -65,6 +70,7 @@ impl RemotePairingOfferRepository {
                 record.canceled_at_ms,
                 record.claim_nonce_hash,
                 record.device_ephemeral_public_key,
+                record.device_role.wire_name(),
             ],
         )
         .map_err(|error| {
@@ -89,7 +95,7 @@ impl RemotePairingOfferRepository {
                 protocol_max_major, protocol_max_minor, server_id,
                 server_identity_public_key, direct_candidates_json,
                 relay_candidate_json, granted_permissions_json, canceled_at_ms,
-                claim_nonce_hash, device_ephemeral_public_key
+                claim_nonce_hash, device_ephemeral_public_key, device_role
             FROM remote_pairing_codes
             WHERE pairing_id = ?1 AND offer_format_version IS NOT NULL
             ",
@@ -216,6 +222,7 @@ fn map_offer(row: &rusqlite::Row<'_>) -> rusqlite::Result<RemotePairingOfferReco
         canceled_at_ms,
         claim_nonce_hash: row.get(18)?,
         device_ephemeral_public_key: row.get(19)?,
+        device_role: device_role_from_db(row.get(20)?),
     })
 }
 

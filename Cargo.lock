@@ -11624,6 +11624,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "vibex-agent",
+ "vibex-backend",
  "vibex-browser",
  "vibex-client",
  "vibex-computer",
@@ -11634,6 +11635,7 @@ dependencies = [
  "vibex-im-channel",
  "vibex-operator",
  "vibex-remote",
+ "vibex-remote-client",
  "vibex-tui",
 ]
 

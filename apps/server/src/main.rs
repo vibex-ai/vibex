@@ -25,6 +25,7 @@ use vibex_remote::{RemoteIdentity, RemoteIdentityStore, RemoteTrustService};
 
 mod im_cli;
 mod operator_cli;
+mod worker;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SERVER_STATE_FILE: &str = "server-state.json";
@@ -182,6 +183,10 @@ struct PairingJson {
     tls_certificate_der: Option<String>,
     endpoint: String,
     expires_at_ms: i64,
+    /// Present only for a compute-worker code, so a client-code payload is
+    /// unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_role: Option<&'static str>,
 }
 
 impl fmt::Debug for PairingJson {
@@ -202,6 +207,7 @@ impl fmt::Debug for PairingJson {
             )
             .field("endpoint", &self.endpoint)
             .field("expires_at_ms", &self.expires_at_ms)
+            .field("device_role", &self.device_role)
             .finish()
     }
 }
@@ -324,6 +330,27 @@ fn main() -> Result<(), Box<dyn Error>> {
             Ok(())
         });
     }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "worker")
+    {
+        let command = match worker::WorkerCommand::parse(&arguments[1..]) {
+            Ok(command) => command,
+            Err(error) => {
+                eprintln!("error: {}", error.message);
+                eprintln!("run vibex-server --help for the worker command list");
+                std::process::exit(2);
+            }
+        };
+        return run_async(async move {
+            if let Err(error) = worker::run(command).await {
+                eprintln!("error_code={}", error.code);
+                eprintln!("error: {}", error.message);
+                std::process::exit(2);
+            }
+            Ok(())
+        });
+    }
     let command = Command::parse(arguments)?;
     match command {
         Command::Help => print_help(),
@@ -338,15 +365,26 @@ fn main() -> Result<(), Box<dyn Error>> {
             permission,
             ttl_ms,
             json,
+            compute_worker,
         } => {
             let config = headless_config()?;
             config_check(&config)?;
-            let response = create_pairing_code(&config, permission, ttl_ms)?;
+            let response = if compute_worker {
+                create_compute_worker_pairing_code(&config, ttl_ms)?
+            } else {
+                create_pairing_code(&config, permission, ttl_ms)?
+            };
             let certificate = pinned_certificate_for_config(&config)?;
             if json {
-                print_pairing_json(&config, &response, certificate)?;
+                print_pairing_json(&config, &response, certificate, compute_worker)?;
             } else {
                 print_pairing_entry(&config, None, &response, certificate);
+                if compute_worker {
+                    println!("role=compute_worker");
+                    println!(
+                        "pairing_hint=on the worker machine: vibex-server worker pair --link <pairing_link>"
+                    );
+                }
                 println!("warning=one-time code; it is not stored in plaintext");
             }
         }
@@ -398,6 +436,9 @@ enum Command {
         permission: RemoteDevicePermissionLevel,
         ttl_ms: Option<u32>,
         json: bool,
+        /// Mint a code that pairs a compute worker instead of a client. It is
+        /// a separate action so a client code can never bind a worker.
+        compute_worker: bool,
     },
     Revoke {
         device_id: String,
@@ -471,6 +512,13 @@ impl Command {
             }),
             "config-check" => Ok(Self::ConfigCheck),
             "pairing-code" => {
+                let compute_worker = args.iter().any(|arg| arg == "--compute-worker");
+                if compute_worker && option_value(&args, "--permission").is_some() {
+                    return Err(VibexError::validation(
+                        "server_pairing_permission_conflict",
+                        "--permission does not apply to a compute worker code; a worker holds no client permission",
+                    ));
+                }
                 let permission = option_value(&args, "--permission")
                     .map(|value| parse_permission(&value))
                     .transpose()?
@@ -489,6 +537,7 @@ impl Command {
                     permission,
                     ttl_ms,
                     json: args.iter().any(|arg| arg == "--json"),
+                    compute_worker,
                 })
             }
             "revoke" => {
@@ -770,6 +819,23 @@ fn create_pairing_code(
     )
 }
 
+/// Mints a code that pairs a compute worker. Only this operator action creates
+/// one; the role is stored with the code and the worker cannot choose it.
+fn create_compute_worker_pairing_code(
+    config: &DesktopRuntimeConfig,
+    ttl_ms: Option<u32>,
+) -> Result<vibex_core::RemoteCreatePairingCodeResponse, VibexError> {
+    std::fs::create_dir_all(&config.home_dir).map_err(|_| {
+        VibexError::storage(
+            "server_home_create_failed",
+            "headless runtime home could not be created",
+        )
+    })?;
+    let mut connection = open_database(&config.database_path)?;
+    apply_migrations(&mut connection)?;
+    RemoteTrustService::create_compute_worker_pairing_code(&connection, ttl_ms)
+}
+
 /// Prints the one-time code together with everything a client needs to reach
 /// this runtime: the certificate fingerprint, the copyable `vibex://` pairing
 /// link, and a scannable rendering of that link.
@@ -826,6 +892,7 @@ fn print_pairing_json(
     config: &DesktopRuntimeConfig,
     response: &vibex_core::RemoteCreatePairingCodeResponse,
     certificate: Option<String>,
+    compute_worker: bool,
 ) -> Result<(), VibexError> {
     let link = pairing_link(config, None, &response.pairing_code, certificate)?;
     let encoded_link = link.encode()?;
@@ -839,6 +906,8 @@ fn print_pairing_json(
         tls_certificate_der: link.tls_certificate_der.clone(),
         endpoint: link.server_url.clone(),
         expires_at_ms: response.pairing.expires_at_ms,
+        device_role: compute_worker
+            .then_some(vibex_core::RemoteDeviceRole::ComputeWorker.wire_name()),
     };
     println!(
         "{}",
@@ -1830,7 +1899,9 @@ fn home_ensure_gateway(config: &DesktopRuntimeConfig, json: bool) -> Result<(), 
 
 fn print_help() {
     println!("vibex-server {VERSION}");
-    println!("Usage: vibex-server [serve|status|stop|home|pairing-code|revoke|config-check|tui]");
+    println!(
+        "Usage: vibex-server [serve|status|stop|home|pairing-code|revoke|config-check|tui|worker]"
+    );
     println!("  --agent-delegation-mcp                run the Agent delegation MCP stdio sidecar");
     println!("  --browser-mcp                         run the embedded browser MCP stdio sidecar");
     println!(
@@ -1841,6 +1912,8 @@ fn print_help() {
     println!("  serve [--no-pairing]                 run the authoritative headless runtime");
     println!("  pairing-code [--permission full-control] [--ttl-ms N] [--json]");
     println!("                                       mint a one-time code plus its pairing link");
+    println!("  pairing-code --compute-worker [--ttl-ms N] [--json]");
+    println!("                                       mint a code that pairs a compute worker only");
     println!("  status [--json]                      report runtime state and loopback health");
     println!("  stop                                 stop the runtime owned by this home");
     println!("  home inspect [--json]                inspect who owns VIBEX_HOME and its activity");
@@ -1852,6 +1925,7 @@ fn print_help() {
         "  home ensure-gateway [--json]         ensure the current owner exposes a loopback gateway"
     );
     println!("  revoke DEVICE_ID [--reason TEXT]     revoke a paired device");
+    worker::print_help();
     im_cli::print_help();
     operator_cli::print_help();
     println!("  config-check                          validate VIBEX_* deployment settings");
@@ -1883,6 +1957,7 @@ mod tests {
             tls_certificate_der: Some("certificate".to_string()),
             endpoint: "https://127.0.0.1:8765".to_string(),
             expires_at_ms: 42,
+            device_role: None,
         }
     }
 
@@ -1960,6 +2035,38 @@ mod tests {
         assert_eq!(pid, None);
         assert_eq!(port, configured_port(&config));
         assert_eq!(health, "stopped");
+    }
+
+    #[test]
+    fn compute_worker_pairing_code_is_its_own_action() {
+        assert!(matches!(
+            Command::parse(vec!["pairing-code".to_string()]).unwrap(),
+            Command::PairingCode {
+                compute_worker: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            Command::parse(vec![
+                "pairing-code".to_string(),
+                "--compute-worker".to_string(),
+                "--json".to_string()
+            ])
+            .unwrap(),
+            Command::PairingCode {
+                compute_worker: true,
+                json: true,
+                ..
+            }
+        ));
+        let conflict = Command::parse(vec![
+            "pairing-code".to_string(),
+            "--compute-worker".to_string(),
+            "--permission".to_string(),
+            "full-control".to_string(),
+        ])
+        .unwrap_err();
+        assert_eq!(conflict.code, "server_pairing_permission_conflict");
     }
 
     #[test]

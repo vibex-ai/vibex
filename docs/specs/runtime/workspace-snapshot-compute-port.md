@@ -2,9 +2,10 @@
 
 > Design for vibex-ai/vibex#45 (ephemeral compute worker) and #46 (port a
 > complete project between machines), indexed under "Remote, Relay & SSH
-> Runtime" in `docs/specs/README.md`. Status: **#46 Phase 1 implemented**
-> (local → local snapshot + multi-root path rewriting, see §10); everything
-> else is still a proposal.
+> Runtime" in `docs/specs/README.md`. Status: **#45 Phase 1 & #46 Phase 1
+> implemented** (worker role/pairing/`device.exec.status`, see §B.8; local →
+> local snapshot + multi-root path rewriting, see §10); everything else is still
+> a proposal.
 
 Related references: [Remote Protocol v2](./remote-protocol.md), [Remote Domain APIs](./remote-domain-apis.md),
 [Remote Relay](./remote-relay.md), [Vibex Use](./vibex-use.md), [Worktree Coordinator](./worktree-coordinator.md),
@@ -531,6 +532,114 @@ a `lost` job; treating `exec.job_output` events as complete output.
   approval gating, timeline `Command` projection.
 - Acceptance (from #45): worker paired to two desktops; `cargo test` live output +
   exit code; no source after job; desktop cancel kills the process tree.
+
+### 8. Phase 1 Implementation Notes (#45)
+
+What shipped in the first #45 PR, and where it refines the sections above. No job
+runs yet.
+
+**Wire.** `RemoteClientType::ComputeWorker` (`compute_worker`) joins the unknown-safe
+client types, and `RemoteDeviceRole { Client (default), ComputeWorker, Unknown }` is
+a new unknown-safe enum in `crates/core/src/remote_v2.rs`. An unknown role grants
+nothing. The constants are `REMOTE_CAPABILITY_COMPUTE_EXEC_V1`, the
+`compute_exec.` prefix, `REMOTE_DEVICE_RPC_EXEC_STATUS` and
+`REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH`. `ComputeExecStatusRequest`/`Response`
+(`crates/core/src/compute_exec.rs`) carry `workerVersion`, `protocol`, `os`,
+`arch`, `shells`, `capacity { cpus?, maxConcurrentJobs, acceptingJobs }` and
+`queue { running, queued, mine }`. Toolchains, memory, disk, isolation modes,
+caches and limits from §B.3 come with the job engine; every DTO tolerates
+unknown fields, so adding them later is not a breaking change.
+`RemoteAuthContext.deviceRole` is additive and is omitted for clients.
+`RemoteDeviceDetail` and the pairing offer DTOs are unchanged, so the role
+appears in no offer or device list in this phase.
+
+**Storage.** Migration 99 `remote_device_roles` adds
+`device_role TEXT NOT NULL DEFAULT 'client'` to `remote_devices` and to
+`remote_pairing_codes`, which holds both codes and offers. The field lives on the
+DB records (`RemoteDeviceRecord`, `RemotePairingCodeRecord`,
+`RemotePairingOfferRecord`), not on a wire DTO.
+
+**Minting and claiming.** Two entry points mint a worker code:
+`RemoteTrustService::create_compute_worker_pairing_code`, which the CLI exposes as
+`vibex-server pairing-code --compute-worker` and `RemoteHandle` as
+`create_compute_worker_pairing_code` for a later desktop "Add compute worker"
+action. Offers are always `client` in this phase. The claimant's kind comes from
+the **entry point** it posts to, not from a field in the claim body: workers post to
+`POST /api/v2/pairing/worker/claim` and clients keep `/api/v2/pairing/code/claim`.
+So existing claim bodies are unchanged. A code minted for the other kind fails
+`remote_pairing_role_mismatch` (HTTP 403) before anything is written, and the
+refusal is audited as `PairingCodeRejected`. The device row takes its role from
+the pairing record. This replaces the "worker claim presents `client_type` in its
+hello" wording in §B.4. The hello is still checked on every connection (next
+paragraph).
+
+**Enforcement.**
+
+- `remote_permissions_for_device(level, role)` returns no action classes for any
+  role but `client`. `ServerInfo.devicePermissions` uses it, and
+  `RemoteTrustService::authorize_action` denies all action classes for those roles.
+- The gateway also refuses every v2 RPC from such a device before dispatch, with
+  `remote_permission_denied`. It accepts no subscription topic from it.
+- At connect, `verify_hello_device_identity` requires the hello's `clientType` to
+  match the stored role in both directions (`remote_device_role_mismatch`). On
+  Direct the socket closes with `PolicyViolation` and retry `Never`, which the
+  client surfaces as `remote_handshake_refused`. On Relay the error evicts the
+  session, as does a hello whose identity proof fails, and a Relay hello changes
+  the connection's capabilities only after both checks pass.
+- The two roles advertise disjoint capability sets, on both Direct and Relay:
+  `compute_exec.*` is dropped from any hello that is not a worker's, and a
+  worker keeps nothing else (no `android_vscreen.*` or `phone_frame_ack.v1`).
+- A worker's `DeviceEvent` frames and `PhoneScreenFrame` binaries are refused
+  (`remote_device_role_frame_forbidden` on Relay, a `PolicyViolation` close for
+  a Direct device event), so it cannot mark itself phone-ready or feed the phone
+  tooling. The phone device list shows client devices only.
+- A worker connection starts no agent event pumps.
+- A role never changes once a device row exists. A claim whose identity key
+  already belongs to a device of the other role fails
+  `remote_pairing_role_mismatch` without writing anything, and
+  `RemoteDeviceRepository::upsert` never rewrites `device_role` on conflict.
+- `POST /api/v2/pairing/worker/claim` shares the per-peer unauthenticated
+  request budget with the other claim endpoints.
+
+**Connection selection.** `remote_device_rpc_target_role(method)` names the one
+role a device RPC may reach: `device.exec.*` goes to compute workers only, and every
+other namespace, `device.phone.*` included, to clients only.
+`remote_device_rpc_capability_requirement(method)` maps
+`device.exec.*` to `compute_exec.v1`, which is *required*: with no capable connection
+the call fails at once with `remote_device_capability_unavailable`, and with no
+connection at all with `remote_device_offline`. A device that is connected but has
+the wrong role fails the same way. `device.phone.*` maps to
+`android_vscreen.v1`, which is only *preferred*, as before. The capable connection
+ranks first, then Direct before Relay, then the most recent activity.
+
+**Worker skeleton.** The worker lives in `apps/server/src/worker/` (the
+`vibex-server worker` subcommands `pair`, `run`, `status` and `runtimes`), not in its
+own crate yet. It can move into a crate when the job engine needs one. `worker pair`
+takes the `--link` printed by `pairing-code --compute-worker`, which carries the
+pinned certificate, or `--runtime URL --code CODE`. It stores each runtime's grant
+and identity key in `<worker home>/runtimes.json`: mode `0600` in a `0700` home on
+Unix, keyed by `serverId`. The worker home is `--home`, else `VIBEX_WORKER_HOME`,
+else `<VIBEX_HOME>/compute-worker`.
+
+`worker run` holds one Direct connection per runtime and reconnects with capped
+backoff. It stops for a runtime that revoked, deleted, superseded or refused its
+grant, and exits with `worker_runtimes_stopped` once no runtime is left. `worker
+pair` presents the identity key already stored for a runtime at the same URL, so
+re-pairing replaces the grant on the existing device row instead of orphaning it. It connects with
+`clientType = compute_worker` and a per-connection `compute_exec.v1` capability,
+through the new `RemoteClientConfig.extra_capabilities` field, so the
+process-wide capability list is untouched. It answers only `device.exec.status`.
+Other `device.exec.*` methods get `compute_exec_method_unsupported`, and anything
+else gets `remote_device_rpc_method_unsupported`. `WorkerPlatform` has only `os`,
+`arch`, `shells` and `cpus` for now; `spawn`, `private_dir` and `wipe` join it in
+Phase 2. Shells are probed on `PATH`: `sh` is always listed, then `bash` and
+`zsh` on POSIX; on Windows `pwsh` and `powershell` come first and `cmd` is always
+listed.
+
+**Deferred from the first PR row.** Worker pairing and connection over Relay
+(the gateway side already enforces role and capability there), desktop UI for
+"Add compute worker" and a role badge in device lists, a `ComputeRuntime` and
+per-worker enable flag on the client runtime, and `compute-worker.json`.
 
 ---
 

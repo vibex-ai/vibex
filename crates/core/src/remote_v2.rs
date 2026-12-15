@@ -149,6 +149,10 @@ pub enum RemoteClientType {
     Mobile,
     Browser,
     Native,
+    /// A `vibex-server worker` process paired as an exec-only device. It is
+    /// recognised by its hello but never trusted for it: the role that grants
+    /// it anything is the one stored with its device row.
+    ComputeWorker,
     Unknown,
 }
 
@@ -158,8 +162,69 @@ impl_unknown_safe_enum!(
     "mobile" => RemoteClientType::Mobile,
     "browser" => RemoteClientType::Browser,
     "native" => RemoteClientType::Native,
+    "compute_worker" => RemoteClientType::ComputeWorker,
     "unknown" => RemoteClientType::Unknown,
 );
+
+/// What a paired device is to the runtime that holds its row.
+///
+/// The role is fixed when the pairing code or offer is minted and stored with
+/// the device record; it is never taken from anything the device sends. It is
+/// a separate field rather than a `RemoteDevicePermissionLevel` variant because
+/// that enum is not unknown-safe, so an older client listing devices would fail
+/// to decode a new level. This one is: a role a reader does not know decodes as
+/// `Unknown`, which grants nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteDeviceRole {
+    /// A phone, desktop, or terminal client. Its permission level decides what
+    /// it may do.
+    #[default]
+    Client,
+    /// An exec-only compute worker. It holds no business action class at any
+    /// permission level and is the only role whose `compute_exec.*`
+    /// capabilities are honoured.
+    ComputeWorker,
+    Unknown,
+}
+
+impl_unknown_safe_enum!(
+    RemoteDeviceRole,
+    "client" => RemoteDeviceRole::Client,
+    "compute_worker" => RemoteDeviceRole::ComputeWorker,
+    "unknown" => RemoteDeviceRole::Unknown,
+);
+
+impl RemoteDeviceRole {
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::Client => "client",
+            Self::ComputeWorker => "compute_worker",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub const fn is_client(&self) -> bool {
+        matches!(self, Self::Client)
+    }
+
+    /// Whether this role may hold any `RemoteActionClass`. Only clients do; a
+    /// compute worker and a role this build does not know get nothing.
+    pub const fn grants_business_actions(self) -> bool {
+        self.is_client()
+    }
+
+    /// Whether a connection announcing `client_type` may speak for a device
+    /// with this role. A compute worker must say it is one, and nothing else
+    /// may claim to be one.
+    pub fn accepts_client_type(self, client_type: RemoteClientType) -> bool {
+        match self {
+            Self::Client => client_type != RemoteClientType::ComputeWorker,
+            Self::ComputeWorker => client_type == RemoteClientType::ComputeWorker,
+            Self::Unknown => false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -667,6 +732,102 @@ pub const REMOTE_CAPABILITY_ANDROID_VSCREEN_OCR_V1: &str = "android_vscreen.ocr.
 /// (`RemoteControlMessageV2::FrameAck`). Both client and gateway advertise it so
 /// older builds see zero wire changes.
 pub const REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1: &str = "phone_frame_ack.v1";
+
+/// The device is an exec-only compute worker that answers `device.exec.*`.
+/// The gateway honours it only from a device whose stored role is
+/// `RemoteDeviceRole::ComputeWorker`; any other device advertising it has it
+/// stripped at connect time.
+pub const REMOTE_CAPABILITY_COMPUTE_EXEC_V1: &str = "compute_exec.v1";
+
+/// Every compute capability shares this prefix, so a later
+/// `compute_exec.container.v1` is held to the same role rule without a new
+/// gateway check.
+pub const REMOTE_CAPABILITY_COMPUTE_EXEC_PREFIX: &str = "compute_exec.";
+
+/// Where a compute worker claims the pairing code a runtime minted for it.
+/// Phones, desktops and terminals claim at `/api/v2/pairing/code/claim`; the
+/// entry point, not the claim body, says which kind of device is claiming.
+pub const REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH: &str = "/api/v2/pairing/worker/claim";
+
+/// Reverse device RPC namespace served by a phone with virtual-screen control.
+pub const REMOTE_DEVICE_RPC_PHONE_PREFIX: &str = "device.phone.";
+
+/// Reverse device RPC namespace served by a compute worker.
+pub const REMOTE_DEVICE_RPC_EXEC_PREFIX: &str = "device.exec.";
+
+/// Worker identity, platform and capacity; see `ComputeExecStatusResponse`.
+pub const REMOTE_DEVICE_RPC_EXEC_STATUS: &str = "device.exec.status";
+
+/// How strongly a device RPC method needs a capability on the connection that
+/// carries it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteDeviceRpcCapabilityRequirement {
+    pub capability: &'static str,
+    /// `true` refuses the call when no connection of the device advertises the
+    /// capability; `false` only prefers such a connection. Phone RPCs keep the
+    /// historical preference so a phone that has not reported readiness yet
+    /// can still answer them.
+    pub required: bool,
+}
+
+/// The capability a device RPC method's namespace needs, if any.
+pub fn remote_device_rpc_capability_requirement(
+    method: &str,
+) -> Option<RemoteDeviceRpcCapabilityRequirement> {
+    if method.starts_with(REMOTE_DEVICE_RPC_EXEC_PREFIX) {
+        Some(RemoteDeviceRpcCapabilityRequirement {
+            capability: REMOTE_CAPABILITY_COMPUTE_EXEC_V1,
+            required: true,
+        })
+    } else if method.starts_with(REMOTE_DEVICE_RPC_PHONE_PREFIX) {
+        Some(RemoteDeviceRpcCapabilityRequirement {
+            capability: REMOTE_CAPABILITY_ANDROID_VSCREEN_V1,
+            required: false,
+        })
+    } else {
+        None
+    }
+}
+
+/// The only role a reverse device RPC `method` may be routed to.
+///
+/// `device.exec.*` reaches compute workers only. Every other device RPC
+/// namespace, the phone's included, reaches clients only: a compute worker
+/// answers nothing but exec, whatever it advertises.
+pub fn remote_device_rpc_target_role(method: &str) -> RemoteDeviceRole {
+    if method.starts_with(REMOTE_DEVICE_RPC_EXEC_PREFIX) {
+        RemoteDeviceRole::ComputeWorker
+    } else {
+        RemoteDeviceRole::Client
+    }
+}
+
+/// Whether a device with `role` may advertise `capability`.
+///
+/// The two roles hold disjoint capability sets: compute capabilities belong to
+/// compute workers only, and a compute worker holds nothing else, so it cannot
+/// present itself as a phone (`android_vscreen.*`, `phone_frame_ack.v1`) or
+/// any other kind of client. A role this build does not know holds nothing.
+pub fn remote_capability_allowed_for_role(role: RemoteDeviceRole, capability: &str) -> bool {
+    let compute = capability.starts_with(REMOTE_CAPABILITY_COMPUTE_EXEC_PREFIX);
+    match role {
+        RemoteDeviceRole::Client => !compute,
+        RemoteDeviceRole::ComputeWorker => compute,
+        RemoteDeviceRole::Unknown => false,
+    }
+}
+
+/// The capabilities from a hello the gateway will actually honour for a device
+/// with `role`.
+pub fn remote_device_capabilities_for_role(
+    role: RemoteDeviceRole,
+    capabilities: Vec<String>,
+) -> Vec<String> {
+    capabilities
+        .into_iter()
+        .filter(|capability| remote_capability_allowed_for_role(role, capability))
+        .collect()
+}
 
 /// Stream id prefix a live phone screen frame carries. A frame with a request id
 /// belongs to one `observe` call; one with this prefix belongs to an open
@@ -2198,6 +2359,20 @@ pub fn remote_permissions_for_level(
     permissions
 }
 
+/// The action classes a device holds, given both its permission level and its
+/// role. A compute worker holds none at any level: even `read_only` grants
+/// project and session reads, which an exec-only device must never have.
+pub fn remote_permissions_for_device(
+    permission_level: RemoteDevicePermissionLevel,
+    role: RemoteDeviceRole,
+) -> Vec<RemoteActionClass> {
+    if role.grants_business_actions() {
+        remote_permissions_for_level(permission_level)
+    } else {
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2995,5 +3170,185 @@ mod tests {
         let decoded = RemoteBinaryFrame::decode(&bytes).unwrap();
         assert_eq!(decoded.header.kind, RemoteBinaryFrameKind::PhoneScreenFrame);
         assert_eq!(decoded.payload, vec![0xff, 0xd8, 0xff, 0xd9]);
+    }
+
+    #[test]
+    fn compute_worker_client_type_and_device_role_round_trip_and_stay_unknown_safe() {
+        assert_eq!(
+            serde_json::to_string(&RemoteClientType::ComputeWorker).unwrap(),
+            r#""compute_worker""#
+        );
+        assert_eq!(
+            serde_json::from_str::<RemoteClientType>(r#""compute_worker""#).unwrap(),
+            RemoteClientType::ComputeWorker
+        );
+        assert_eq!(
+            serde_json::to_string(&RemoteDeviceRole::ComputeWorker).unwrap(),
+            r#""compute_worker""#
+        );
+        assert_eq!(RemoteDeviceRole::default(), RemoteDeviceRole::Client);
+        // A role a newer runtime invents decodes as `Unknown`, which grants
+        // nothing, instead of failing the whole record.
+        let future: RemoteDeviceRole = serde_json::from_str(r#""gpu_worker""#).unwrap();
+        assert_eq!(future, RemoteDeviceRole::Unknown);
+        assert!(!future.grants_business_actions());
+        assert!(!future.accepts_client_type(RemoteClientType::Native));
+    }
+
+    /// A build that predates `compute_worker` decodes the hello of a newer
+    /// worker without failing the handshake: an enum shaped like this one
+    /// before the variant existed maps it to `Unknown`.
+    #[test]
+    fn older_client_type_vocabulary_decodes_a_compute_worker_hello_as_unknown() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum LegacyClientType {
+            DesktopWeb,
+            Mobile,
+            Browser,
+            Native,
+            Unknown,
+        }
+        impl_unknown_safe_enum!(
+            LegacyClientType,
+            "desktop_web" => LegacyClientType::DesktopWeb,
+            "mobile" => LegacyClientType::Mobile,
+            "browser" => LegacyClientType::Browser,
+            "native" => LegacyClientType::Native,
+            "unknown" => LegacyClientType::Unknown,
+        );
+        let encoded = serde_json::to_string(&RemoteClientType::ComputeWorker).unwrap();
+        assert_eq!(
+            serde_json::from_str::<LegacyClientType>(&encoded).unwrap(),
+            LegacyClientType::Unknown
+        );
+        for (current, legacy) in [
+            (RemoteClientType::DesktopWeb, LegacyClientType::DesktopWeb),
+            (RemoteClientType::Mobile, LegacyClientType::Mobile),
+            (RemoteClientType::Browser, LegacyClientType::Browser),
+            (RemoteClientType::Native, LegacyClientType::Native),
+        ] {
+            let encoded = serde_json::to_string(&current).unwrap();
+            assert_eq!(
+                serde_json::from_str::<LegacyClientType>(&encoded).unwrap(),
+                legacy
+            );
+        }
+    }
+
+    #[test]
+    fn device_role_binds_hello_client_types_both_ways() {
+        for client_type in [
+            RemoteClientType::DesktopWeb,
+            RemoteClientType::Mobile,
+            RemoteClientType::Browser,
+            RemoteClientType::Native,
+            RemoteClientType::Unknown,
+        ] {
+            assert!(RemoteDeviceRole::Client.accepts_client_type(client_type));
+            assert!(!RemoteDeviceRole::ComputeWorker.accepts_client_type(client_type));
+        }
+        assert!(!RemoteDeviceRole::Client.accepts_client_type(RemoteClientType::ComputeWorker));
+        assert!(
+            RemoteDeviceRole::ComputeWorker.accepts_client_type(RemoteClientType::ComputeWorker)
+        );
+    }
+
+    #[test]
+    fn compute_worker_role_holds_no_action_class_at_any_level() {
+        for level in [
+            RemoteDevicePermissionLevel::ReadOnly,
+            RemoteDevicePermissionLevel::ApproveOnly,
+            RemoteDevicePermissionLevel::FullControl,
+        ] {
+            assert!(
+                remote_permissions_for_device(level, RemoteDeviceRole::ComputeWorker).is_empty()
+            );
+            assert!(remote_permissions_for_device(level, RemoteDeviceRole::Unknown).is_empty());
+            assert_eq!(
+                remote_permissions_for_device(level, RemoteDeviceRole::Client),
+                remote_permissions_for_level(level)
+            );
+        }
+    }
+
+    #[test]
+    fn compute_capabilities_are_honoured_only_for_compute_workers() {
+        let advertised = vec![
+            "rpc".to_string(),
+            REMOTE_CAPABILITY_COMPUTE_EXEC_V1.to_string(),
+            "compute_exec.container.v1".to_string(),
+            REMOTE_CAPABILITY_ANDROID_VSCREEN_V1.to_string(),
+        ];
+        assert_eq!(
+            remote_device_capabilities_for_role(RemoteDeviceRole::Client, advertised.clone()),
+            vec![
+                "rpc".to_string(),
+                REMOTE_CAPABILITY_ANDROID_VSCREEN_V1.to_string()
+            ]
+        );
+        assert!(
+            remote_device_capabilities_for_role(RemoteDeviceRole::Unknown, advertised.clone())
+                .is_empty()
+        );
+        // A worker keeps only its compute capabilities: it cannot pass itself
+        // off as a phone.
+        let mut worker_advertised = advertised.clone();
+        worker_advertised.extend([
+            REMOTE_CAPABILITY_ANDROID_VSCREEN_STREAM_V1.to_string(),
+            REMOTE_CAPABILITY_ANDROID_VSCREEN_OCR_V1.to_string(),
+            REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1.to_string(),
+        ]);
+        assert_eq!(
+            remote_device_capabilities_for_role(RemoteDeviceRole::ComputeWorker, worker_advertised),
+            vec![
+                REMOTE_CAPABILITY_COMPUTE_EXEC_V1.to_string(),
+                "compute_exec.container.v1".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn device_rpc_namespaces_route_to_one_role() {
+        assert_eq!(
+            remote_device_rpc_target_role(REMOTE_DEVICE_RPC_EXEC_STATUS),
+            RemoteDeviceRole::ComputeWorker
+        );
+        assert_eq!(
+            remote_device_rpc_target_role("device.exec.submit"),
+            RemoteDeviceRole::ComputeWorker
+        );
+        for method in ["device.phone.observe", "device.other", "device.execute"] {
+            assert_eq!(
+                remote_device_rpc_target_role(method),
+                RemoteDeviceRole::Client,
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
+    fn device_rpc_namespaces_name_their_capability() {
+        assert_eq!(
+            remote_device_rpc_capability_requirement(REMOTE_DEVICE_RPC_EXEC_STATUS),
+            Some(RemoteDeviceRpcCapabilityRequirement {
+                capability: REMOTE_CAPABILITY_COMPUTE_EXEC_V1,
+                required: true,
+            })
+        );
+        assert_eq!(
+            remote_device_rpc_capability_requirement("device.phone.observe"),
+            Some(RemoteDeviceRpcCapabilityRequirement {
+                capability: REMOTE_CAPABILITY_ANDROID_VSCREEN_V1,
+                required: false,
+            })
+        );
+        assert_eq!(
+            remote_device_rpc_capability_requirement("device.other"),
+            None
+        );
+        assert_eq!(
+            remote_device_rpc_capability_requirement("device.execute"),
+            None
+        );
     }
 }

@@ -38,9 +38,9 @@ use vibex_core::{
     ProviderProfileDefaultScope, ProviderProfileDefaultSelection, ProviderProfileId,
     ProviderProfileSetDefaultRequest, ProviderProfileStatus, ProviderSandboxDefaults,
     ProviderSecretReference, ProviderUsageRecord, ProviderUsageWindow, RedactedDiagnostic,
-    RemoteAuditListRequest, RemoteAuditRecord, RemoteDeviceDetail, RemoteDeviceStatus,
-    RemotePairingCode, RequestId, RetryPhase, ScheduledTask, ScheduledTaskAttentionKind,
-    ScheduledTaskAttentionListRequest, ScheduledTaskAttentionSummary,
+    RemoteAuditListRequest, RemoteAuditRecord, RemoteDeviceDetail, RemoteDeviceRole,
+    RemoteDeviceStatus, RemotePairingCode, RequestId, RetryPhase, ScheduledTask,
+    ScheduledTaskAttentionKind, ScheduledTaskAttentionListRequest, ScheduledTaskAttentionSummary,
     ScheduledTaskAuditListRequest, ScheduledTaskAuditOutcome, ScheduledTaskAuditRecord,
     ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskRun,
     ScheduledTaskRunCreateRequest, ScheduledTaskRunId, ScheduledTaskRunListRequest,
@@ -111,7 +111,7 @@ pub use runtime::{
     SwitchOperationJournalRepository, SwitchOperationRecord,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 98;
+pub const CURRENT_SCHEMA_VERSION: i64 = 99;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
@@ -2194,6 +2194,9 @@ pub enum WorktreeOperationClaimOutcome {
 pub struct RemoteDeviceRecord {
     pub detail: RemoteDeviceDetail,
     pub auth_secret_hash: String,
+    /// Fixed by the pairing code or offer the device claimed; see
+    /// `RemoteDeviceRole`. Rows written before the column existed are clients.
+    pub device_role: RemoteDeviceRole,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -2201,6 +2204,9 @@ pub struct RemoteDeviceRecord {
 pub struct RemotePairingCodeRecord {
     pub pairing: RemotePairingCode,
     pub code_hash: String,
+    /// The role the claiming device receives. It is minted with the code and
+    /// never taken from the claim.
+    pub device_role: RemoteDeviceRole,
 }
 
 impl WorkspaceRepository {
@@ -12201,6 +12207,12 @@ impl WorktreeOperationRepository {
 }
 
 impl RemoteDeviceRepository {
+    /// Inserts a device row, or replaces the grant an existing row holds.
+    ///
+    /// A row's role is written once, when the row is created: an update never
+    /// moves an existing device to another role, so a re-pairing that reuses
+    /// a row can refresh its grant but cannot turn a client into a compute
+    /// worker or the reverse.
     pub fn upsert(conn: &Connection, record: &RemoteDeviceRecord) -> VibexResult<()> {
         let detail = &record.detail;
         conn.execute(
@@ -12208,9 +12220,9 @@ impl RemoteDeviceRepository {
             INSERT INTO remote_devices (
                 device_id, display_name, public_key, auth_secret_hash, grant_revision,
                 permission_level, status, paired_at_ms, last_seen_at_ms, revoked_at_ms,
-                created_at_ms, updated_at_ms
+                created_at_ms, updated_at_ms, device_role
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
             ON CONFLICT(device_id) DO UPDATE SET
                 display_name = excluded.display_name,
                 public_key = excluded.public_key,
@@ -12235,7 +12247,8 @@ impl RemoteDeviceRepository {
                 detail.last_seen_at_ms,
                 detail.revoked_at_ms,
                 detail.created_at_ms,
-                detail.updated_at_ms
+                detail.updated_at_ms,
+                record.device_role.wire_name()
             ],
         )
         .map_err(storage_err(
@@ -12250,7 +12263,7 @@ impl RemoteDeviceRepository {
             "
             SELECT device_id, display_name, public_key, auth_secret_hash, grant_revision,
                 permission_level, status, paired_at_ms, last_seen_at_ms,
-                revoked_at_ms, created_at_ms, updated_at_ms
+                revoked_at_ms, created_at_ms, updated_at_ms, device_role
             FROM remote_devices
             WHERE device_id = ?1
             ",
@@ -12277,7 +12290,7 @@ impl RemoteDeviceRepository {
             "
             SELECT device_id, display_name, public_key, auth_secret_hash, grant_revision,
                 permission_level, status, paired_at_ms, last_seen_at_ms,
-                revoked_at_ms, created_at_ms, updated_at_ms
+                revoked_at_ms, created_at_ms, updated_at_ms, device_role
             FROM remote_devices
             WHERE public_key = ?1
             ",
@@ -12297,7 +12310,7 @@ impl RemoteDeviceRepository {
                 "
                 SELECT device_id, display_name, public_key, auth_secret_hash, grant_revision,
                     permission_level, status, paired_at_ms, last_seen_at_ms,
-                    revoked_at_ms, created_at_ms, updated_at_ms
+                    revoked_at_ms, created_at_ms, updated_at_ms, device_role
                 FROM remote_devices
                 ORDER BY updated_at_ms DESC
                 ",
@@ -12460,9 +12473,9 @@ impl RemotePairingCodeRepository {
             "
             INSERT INTO remote_pairing_codes (
                 pairing_id, code_hash, permission_level, expires_at_ms,
-                claimed_device_id, created_at_ms, claimed_at_ms
+                claimed_device_id, created_at_ms, claimed_at_ms, device_role
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
             ",
             params![
                 pairing.pairing_id.as_str(),
@@ -12471,7 +12484,8 @@ impl RemotePairingCodeRepository {
                 pairing.expires_at_ms,
                 pairing.claimed_device_id.as_ref().map(DeviceId::as_str),
                 pairing.created_at_ms,
-                pairing.claimed_at_ms
+                pairing.claimed_at_ms,
+                record.device_role.wire_name()
             ],
         )
         .map_err(storage_err(
@@ -12488,7 +12502,7 @@ impl RemotePairingCodeRepository {
         conn.query_row(
             "
             SELECT pairing_id, code_hash, permission_level, expires_at_ms,
-                claimed_device_id, created_at_ms, claimed_at_ms
+                claimed_device_id, created_at_ms, claimed_at_ms, device_role
             FROM remote_pairing_codes
             WHERE code_hash = ?1
             ",
@@ -12542,7 +12556,7 @@ impl RemotePairingCodeRepository {
         conn.query_row(
             "
             SELECT pairing_id, code_hash, permission_level, expires_at_ms,
-                claimed_device_id, created_at_ms, claimed_at_ms
+                claimed_device_id, created_at_ms, claimed_at_ms, device_role
             FROM remote_pairing_codes
             WHERE pairing_id = ?1
             ",
@@ -13286,7 +13300,58 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     // tables, which no later step in this list reads.
     apply_runtime_option_snapshot_adapter_identity(conn, &mut applied)?;
     apply_forge_foundation(conn, &mut applied)?;
+    // Recorded last; it only adds a defaulted column to the two remote trust
+    // tables, which nothing earlier in this list reads.
+    apply_remote_device_roles(conn, &mut applied)?;
     Ok(applied)
+}
+
+/// Adds the compute-worker role to paired devices and to the pairing codes and
+/// offers that mint them. Every existing row is a client, which is what the
+/// column default says.
+fn apply_remote_device_roles(conn: &mut Connection, applied: &mut Vec<String>) -> VibexResult<()> {
+    const VERSION: i64 = 99;
+    const NAME: &str = "remote_device_roles";
+    if migration_applied(conn, VERSION)? {
+        return Ok(());
+    }
+
+    let tx = conn.transaction().map_err(storage_err(
+        "migration_transaction_failed",
+        "failed to start remote device role migration transaction",
+    ))?;
+    for table in ["remote_devices", "remote_pairing_codes"] {
+        let exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = 'device_role'",
+                params![table],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            tx.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN device_role TEXT NOT NULL DEFAULT 'client';"
+            ))
+            .map_err(storage_err(
+                "migration_apply_failed",
+                "failed to add the device role to a remote trust table",
+            ))?;
+        }
+    }
+    tx.execute(
+        "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+        params![VERSION, NAME, unix_timestamp_ms()],
+    )
+    .map_err(storage_err(
+        "migration_record_failed",
+        "failed to record remote device role migration",
+    ))?;
+    tx.commit().map_err(storage_err(
+        "migration_commit_failed",
+        "failed to commit remote device role migration",
+    ))?;
+    applied.push(format!("{VERSION}:{NAME}"));
+    Ok(())
 }
 
 /// Adds a covering index on `agent_timeline_items(session_id, timestamp_ms)` so
@@ -18052,6 +18117,7 @@ fn map_remote_device_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteD
             updated_at_ms: row.get(11)?,
         },
         auth_secret_hash: row.get(3)?,
+        device_role: device_role_from_db(row.get(12)?),
     })
 }
 
@@ -18068,7 +18134,19 @@ fn map_remote_pairing_code_record(
             claimed_at_ms: row.get(6)?,
         },
         code_hash: row.get(1)?,
+        device_role: device_role_from_db(row.get(7)?),
     })
+}
+
+/// Decodes a stored device role. A value this build does not know, or a NULL
+/// left by a hand-edited row, reads as `Unknown`, which grants nothing, rather
+/// than failing every lookup of the device.
+pub(crate) fn device_role_from_db(value: Option<String>) -> RemoteDeviceRole {
+    match value.as_deref() {
+        Some("client") => RemoteDeviceRole::Client,
+        Some("compute_worker") => RemoteDeviceRole::ComputeWorker,
+        _ => RemoteDeviceRole::Unknown,
+    }
 }
 
 fn map_remote_audit_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteAuditRecord> {
@@ -20365,6 +20443,8 @@ mod tests {
                 "95:bots",
                 "96:timeline_session_timestamp_index",
                 "97:runtime_option_snapshot_adapter_identity",
+                "98:forge_foundation",
+                "99:remote_device_roles",
             ]
         );
         let agent_models: (Option<String>, Option<String>) = conn
@@ -20546,6 +20626,8 @@ mod tests {
                 "95:bots",
                 "96:timeline_session_timestamp_index",
                 "97:runtime_option_snapshot_adapter_identity",
+                "98:forge_foundation",
+                "99:remote_device_roles",
             ]
         );
         let activation_completed_at_ms: Option<i64> = conn
@@ -20712,6 +20794,8 @@ mod tests {
                 "95:bots",
                 "96:timeline_session_timestamp_index",
                 "97:runtime_option_snapshot_adapter_identity",
+                "98:forge_foundation",
+                "99:remote_device_roles",
             ]
         );
         let stored: (String, Option<String>, Option<i64>) = conn
@@ -20912,6 +20996,8 @@ mod tests {
                 "95:bots",
                 "96:timeline_session_timestamp_index",
                 "97:runtime_option_snapshot_adapter_identity",
+                "98:forge_foundation",
+                "99:remote_device_roles",
             ]
         );
         assert_eq!(
@@ -22427,6 +22513,8 @@ mod tests {
                 "95:bots",
                 "96:timeline_session_timestamp_index",
                 "97:runtime_option_snapshot_adapter_identity",
+                "98:forge_foundation",
+                "99:remote_device_roles",
             ]
         );
         let managed = ManagedWorktreeRepository::get_by_id(&conn, &worktree_id)
@@ -27743,6 +27831,7 @@ mod tests {
                 claimed_at_ms: None,
             },
             code_hash: pairing_hash.to_string(),
+            device_role: RemoteDeviceRole::Client,
         };
         RemotePairingCodeRepository::insert(&conn, &pairing).unwrap();
 
@@ -27773,6 +27862,7 @@ mod tests {
                 updated_at_ms: now,
             },
             auth_secret_hash: auth_hash.to_string(),
+            device_role: RemoteDeviceRole::Client,
         };
         RemoteDeviceRepository::upsert(&conn, &device).unwrap();
         RemotePairingCodeRepository::mark_claimed(
@@ -27845,6 +27935,143 @@ mod tests {
     }
 
     #[test]
+    fn remote_device_roles_round_trip_and_unknown_roles_grant_nothing() {
+        let temp = temp_db_path("remote-roles");
+        let mut conn = open_database(&temp).unwrap();
+        apply_migrations(&mut conn).unwrap();
+
+        let now = unix_timestamp_ms();
+        let worker_code = RemotePairingCodeRecord {
+            pairing: RemotePairingCode {
+                pairing_id: RequestId::new(),
+                permission_level: RemoteDevicePermissionLevel::ReadOnly,
+                expires_at_ms: now + 60_000,
+                claimed_device_id: None,
+                created_at_ms: now,
+                claimed_at_ms: None,
+            },
+            code_hash: "hash:worker-code".to_string(),
+            device_role: RemoteDeviceRole::ComputeWorker,
+        };
+        RemotePairingCodeRepository::insert(&conn, &worker_code).unwrap();
+        assert_eq!(
+            RemotePairingCodeRepository::get_by_hash(&conn, "hash:worker-code")
+                .unwrap()
+                .unwrap()
+                .device_role,
+            RemoteDeviceRole::ComputeWorker
+        );
+
+        let device_id = DeviceId::new();
+        let worker = RemoteDeviceRecord {
+            detail: RemoteDeviceDetail {
+                device_id: device_id.clone(),
+                display_name: "build-box".to_string(),
+                public_key: Some("worker-identity".to_string()),
+                grant_revision: 1,
+                permission_level: RemoteDevicePermissionLevel::ReadOnly,
+                status: RemoteDeviceStatus::Active,
+                paired_at_ms: Some(now),
+                last_seen_at_ms: Some(now),
+                revoked_at_ms: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+            },
+            auth_secret_hash: "hash:worker-grant".to_string(),
+            device_role: RemoteDeviceRole::ComputeWorker,
+        };
+        RemoteDeviceRepository::upsert(&conn, &worker).unwrap();
+        assert_eq!(
+            RemoteDeviceRepository::get(&conn, &device_id)
+                .unwrap()
+                .unwrap(),
+            worker
+        );
+        // Metadata updates leave the role where pairing put it.
+        let renamed = RemoteDeviceRepository::rename(&conn, &device_id, "rack-7", now + 1).unwrap();
+        assert_eq!(renamed.device_role, RemoteDeviceRole::ComputeWorker);
+        // A grant replacement that names another role refreshes the grant but
+        // never moves the existing row to that role.
+        let mut regranted = worker.clone();
+        regranted.detail.grant_revision = 2;
+        regranted.auth_secret_hash = "hash:regrant".to_string();
+        regranted.device_role = RemoteDeviceRole::Client;
+        RemoteDeviceRepository::upsert(&conn, &regranted).unwrap();
+        let stored = RemoteDeviceRepository::get(&conn, &device_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.detail.grant_revision, 2);
+        assert_eq!(stored.device_role, RemoteDeviceRole::ComputeWorker);
+
+        // A role written by a newer build reads as `Unknown` instead of failing
+        // every lookup of the device.
+        conn.execute(
+            "UPDATE remote_devices SET device_role = 'gpu_worker' WHERE device_id = ?1",
+            params![device_id.as_str()],
+        )
+        .unwrap();
+        assert_eq!(
+            RemoteDeviceRepository::list(&conn).unwrap()[0].device_role,
+            RemoteDeviceRole::Unknown
+        );
+
+        cleanup_db(temp);
+    }
+
+    #[test]
+    fn remote_device_role_migration_defaults_existing_rows_to_client() {
+        let temp = temp_db_path("remote-roles-migration");
+        let mut conn = open_database(&temp).unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let now = unix_timestamp_ms();
+        let device_id = DeviceId::new();
+        RemoteDeviceRepository::upsert(
+            &conn,
+            &RemoteDeviceRecord {
+                detail: RemoteDeviceDetail {
+                    device_id: device_id.clone(),
+                    display_name: "Vibex Mobile".to_string(),
+                    public_key: Some("identity-key".to_string()),
+                    grant_revision: 1,
+                    permission_level: RemoteDevicePermissionLevel::FullControl,
+                    status: RemoteDeviceStatus::Active,
+                    paired_at_ms: Some(now),
+                    last_seen_at_ms: Some(now),
+                    revoked_at_ms: None,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                },
+                auth_secret_hash: "hash:auth-token".to_string(),
+                device_role: RemoteDeviceRole::Client,
+            },
+        )
+        .unwrap();
+        // Rewind to a database that predates the column, then migrate forward:
+        // the row a phone paired before this release stays a client.
+        conn.execute_batch(
+            "
+            ALTER TABLE remote_devices DROP COLUMN device_role;
+            ALTER TABLE remote_pairing_codes DROP COLUMN device_role;
+            DELETE FROM schema_migrations WHERE version = 99;
+            ",
+        )
+        .unwrap();
+        let applied = apply_migrations(&mut conn).unwrap();
+        assert_eq!(applied, vec!["99:remote_device_roles".to_string()]);
+        assert_eq!(
+            RemoteDeviceRepository::get(&conn, &device_id)
+                .unwrap()
+                .unwrap()
+                .device_role,
+            RemoteDeviceRole::Client
+        );
+        // Re-running is a no-op.
+        assert!(apply_migrations(&mut conn).unwrap().is_empty());
+
+        cleanup_db(temp);
+    }
+
+    #[test]
     fn remote_device_rename_keeps_the_grant_and_runtime_identity_round_trips() {
         let temp = temp_db_path("remote-rename");
         let mut conn = open_database(&temp).unwrap();
@@ -27869,6 +28096,7 @@ mod tests {
                     updated_at_ms: now,
                 },
                 auth_secret_hash: "hash:auth-token".to_string(),
+                device_role: RemoteDeviceRole::Client,
             },
         )
         .unwrap();
@@ -27939,6 +28167,7 @@ mod tests {
                     updated_at_ms: now,
                 },
                 auth_secret_hash: "hash:auth-token".to_string(),
+                device_role: RemoteDeviceRole::Client,
             },
         )
         .unwrap();
