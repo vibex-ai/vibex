@@ -998,28 +998,34 @@ fn render_review_thread_card(
                 }
             },
         ))
-        .child(ghost_btn(
-            if is_resolved {
-                locale.tr("Reopen", "重新打开", "重新開啟")
-            } else {
-                locale.tr("Resolve", "解决", "解決")
-            },
-            Some(if is_resolved {
-                icons::refresh()
-            } else {
-                icons::check()
-            }),
-            false,
-            snap.busy_action,
-            theme,
-            move || {
-                b_resolve.send(ForgeHubCommand::SetReviewThreadResolved {
-                    pr_number: pr_num,
-                    thread_id: thread_id_resolve.clone(),
-                    resolved: !is_resolved,
-                });
-            },
-        ))
+        .child(
+            view()
+                .min_w(px(82.0))
+                .flex_row()
+                .justify_end()
+                .child(ghost_btn(
+                    if is_resolved {
+                        locale.tr("Reopen", "重新打开", "重新開啟")
+                    } else {
+                        locale.tr("Resolve", "解决", "解決")
+                    },
+                    Some(if is_resolved {
+                        icons::refresh()
+                    } else {
+                        icons::check()
+                    }),
+                    false,
+                    snap.busy_action,
+                    theme,
+                    move || {
+                        b_resolve.send(ForgeHubCommand::SetReviewThreadResolved {
+                            pr_number: pr_num,
+                            thread_id: thread_id_resolve.clone(),
+                            resolved: !is_resolved,
+                        });
+                    },
+                )),
+        )
         .child(ghost_btn(
             locale.tr("Quote", "引用", "引用"),
             Some(icons::quote()),
@@ -3494,11 +3500,7 @@ fn render_pr_files(
                             .gap(px(4.0))
                             .flex_shrink_0()
                             .child(ghost_btn(
-                                if viewed {
-                                    locale.tr("Viewed", "已审阅", "已審閱")
-                                } else {
-                                    locale.tr("Mark Viewed", "标记已阅", "標記已閱")
-                                },
+                                locale.tr("Viewed", "已审阅", "已審閱"),
                                 Some(icons::check()),
                                 viewed,
                                 false,

@@ -13,9 +13,9 @@ use vibex_ui::visible_repo_hub_tabs;
 
 use crate::{
     bridge::{CreateComposerMode, ForgeHubBridge, ForgeHubCommand, ForgeHubSnapshot},
-    controls::{icon_btn, menu_row, secondary_btn, tab_icon, tab_label},
+    controls::{menu_row, secondary_btn, spinning_icon_btn, tab_icon, tab_label},
     icons,
-    theme::{ForgeTheme, with_alpha},
+    theme::ForgeTheme,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,6 +53,7 @@ pub fn render_header(
     let mut tab_strip = view()
         .flex_row()
         .items_center()
+        .flex_shrink_0()
         .gap(px(2.0))
         .p(px(3.0))
         .rounded(px(10.0))
@@ -112,7 +113,8 @@ pub fn render_header(
         if let Some(count) = badge_count.filter(|c| *c > 0) {
             item = item.child(
                 view()
-                    .px(px(5.5))
+                    .min_w(px(18.0))
+                    .px(px(5.0))
                     .h(px(16.0))
                     .rounded_full()
                     .bg(if active {
@@ -145,9 +147,11 @@ pub fn render_header(
         || snap.detail_loading
         || snap.detail_refreshing
         || snap.diff_loading
+        || snap.jobs_loading
+        || snap.release_detail_loading
         || snap.log_loading;
 
-    let mut header = view()
+    view()
         .relative()
         .w_full()
         .h(px(52.0))
@@ -155,18 +159,19 @@ pub fn render_header(
         .px(px(16.0))
         .flex_row()
         .items_center()
-        .justify_between()
         .gap(px(12.0))
         .bg(theme.canvas_bg)
         .border_b(px(1.0))
         .border_color(theme.border_subtle)
-        // Left: Repo / Scope selector
+        // Left: Repo / Scope selector (flex_1 so center tab strip stays pinned)
         .child(
             view()
+                .flex_1()
+                .min_w(px(0.0))
                 .flex_row()
                 .items_center()
+                .justify_start()
                 .gap(px(8.0))
-                .min_w(px(0.0))
                 .child(
                     button()
                         .on_press(move || {
@@ -216,39 +221,17 @@ pub fn render_header(
                         ),
                 ),
         )
-        // Center: Segmented Tab Bar
+        // Center: Segmented Tab Bar (pinned at horizontal center)
         .child(tab_strip)
-        // Right: Quiet syncing indicator + "+ New" menu + Refresh icon button
+        // Right: "+ New" menu + fixed-slot Refresh button (quietly spins in place while syncing)
         .child(
             view()
+                .flex_1()
+                .min_w(px(0.0))
                 .flex_row()
                 .items_center()
+                .justify_end()
                 .gap(px(6.0))
-                .flex_shrink_0()
-                .child(if any_syncing {
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .h(px(26.0))
-                        .px(px(9.0))
-                        .rounded_full()
-                        .bg(with_alpha(theme.info, if theme.dark { 0.14 } else { 0.10 }))
-                        .child(view().size(px(6.0)).rounded_full().bg(theme.info))
-                        .child(
-                            text(if snap.loading {
-                                locale.tr("Loading", "加载中", "載入中")
-                            } else {
-                                locale.tr("Syncing", "正在同步", "正在同步")
-                            })
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.info),
-                        )
-                        .into_element()
-                } else {
-                    view().into_element()
-                })
                 .child(if can_create {
                     secondary_btn(
                         locale.tr("New", "新建", "新建"),
@@ -268,16 +251,16 @@ pub fn render_header(
                 } else {
                     view().into_element()
                 })
-                .child(icon_btn(
+                .child(spinning_icon_btn(
                     icons::refresh(),
                     30.0,
                     14.0,
-                    if list_busy {
+                    if any_syncing {
                         theme.fg_muted
                     } else {
                         theme.fg_secondary
                     },
-                    None,
+                    any_syncing,
                     list_busy,
                     theme,
                     move || {
@@ -285,21 +268,7 @@ pub fn render_header(
                         b_refresh.send(ForgeHubCommand::Refresh);
                     },
                 )),
-        );
-
-    if any_syncing {
-        header = header.child(
-            view()
-                .absolute()
-                .left(px(0.0))
-                .right(px(0.0))
-                .bottom(px(0.0))
-                .h(px(2.0))
-                .bg(with_alpha(theme.info, if theme.dark { 0.55 } else { 0.45 })),
-        );
-    }
-
-    header
+        )
 }
 
 /// Floating popovers anchored below the top header (Scope switcher & New menu).
@@ -482,6 +451,5 @@ pub fn render_header_popover_overlay(
         HeaderPopover::None => view().into_element(),
     };
 
-    let _ = with_alpha;
     card
 }

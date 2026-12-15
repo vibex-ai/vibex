@@ -191,6 +191,13 @@ pub fn ForgeHubRoot() -> impl IntoElement {
         let theme = ForgeTheme::from_snapshot(&snap);
         let locale = snap.locale;
         let show_inspector = show_inspector_memo.get();
+        controls::set_active_avatar_host(
+            snap.capabilities.kind,
+            snap.repo
+                .as_ref()
+                .map(|r| r.host.as_str())
+                .or_else(|| snap.readiness.as_ref().map(|r| r.host.as_str())),
+        );
 
         let header_el = render_header(&snap, theme, b_main.clone(), header_popover);
 

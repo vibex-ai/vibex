@@ -17,7 +17,8 @@ use crate::{
     bridge::{ForgeHubBridge, ForgeHubCommand, ForgeHubSnapshot, PrQuickFilter},
     controls::{
         check_state_color, check_state_icon, format_duration_ms, format_relative_time, ghost_btn,
-        icon_btn, issue_state_icon, label_chip, pr_state_color, pr_state_icon, user_avatar,
+        icon_btn, issue_state_icon, label_chip, pr_state_color, pr_state_icon,
+        user_avatar_for_repo,
     },
     icons,
     theme::{ForgeTheme, with_alpha},
@@ -546,31 +547,6 @@ pub fn render_master_list(
             );
         }
     } else {
-        if snap.refreshing && !is_active_list_empty(snap) {
-            list_col = list_col.child(
-                view()
-                    .w_full()
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .mb(px(2.0))
-                    .rounded(px(7.0))
-                    .bg(with_alpha(theme.info, if theme.dark { 0.11 } else { 0.08 }))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(view().size(px(5.5)).rounded_full().bg(theme.info))
-                    .child(
-                        text(locale.tr(
-                            "Updating in background",
-                            "正在后台更新最新数据",
-                            "正在背景更新最新資料",
-                        ))
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.info),
-                    ),
-            );
-        }
         match snap.active_tab {
             RepoHubTab::ChangeRequests => {
                 if snap.prs.is_empty() {
@@ -854,8 +830,17 @@ pub fn render_master_list(
                                     ),
                             );
                         }
-                        if let Some(assignee) = issue.assignees.first() {
-                            right_signals = right_signals.child(user_avatar(assignee, 16.0, theme));
+                        if !issue.assignees.is_empty() {
+                            let mut avatars = view().flex_row().items_center().gap(px(2.0));
+                            for assignee in issue.assignees.iter().take(2) {
+                                avatars = avatars.child(user_avatar_for_repo(
+                                    &issue.repo,
+                                    assignee,
+                                    16.0,
+                                    theme,
+                                ));
+                            }
+                            right_signals = right_signals.child(avatars);
                         }
 
                         list_col = list_col.child(
@@ -1369,13 +1354,8 @@ fn render_load_more(
     bridge: Arc<ForgeHubBridge>,
 ) -> impl IntoElement {
     let locale = snap.locale;
-    let label = if snap.loading_more {
-        locale.tr("Loading", "正在加载", "正在載入")
-    } else {
-        locale.tr("Load More", "加载更多", "載入更多")
-    };
     view().w_full().pt(px(6.0)).items_center().child(ghost_btn(
-        label,
+        locale.tr("Load More", "加载更多", "載入更多"),
         None,
         false,
         snap.loading_more,

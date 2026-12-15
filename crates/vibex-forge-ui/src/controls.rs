@@ -1,12 +1,13 @@
 //! Restrained, native-feeling desktop NSH controls and localized label helpers
 //! for the Vibex Repo Hub.
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashSet};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use nsh_base::{button, input, text_view};
-use nsh_core::{element::ImageSrc, prelude::*};
-use vibex_core::{ChangeRequestState, CheckRollupState};
+use nsh_core::{ResizeMode, element::ImageSrc, prelude::*};
+use vibex_core::{ChangeRequestState, CheckRollupState, ForgeKind, ForgeRepoRef};
 use vibex_ui::RepoHubTab;
 
 use crate::{
@@ -227,6 +228,46 @@ pub fn icon_btn(
     }
 
     btn.child(svg(icon).size(px(icon_px)).text_color(fg))
+}
+
+/// Square icon button whose icon rotates smoothly in place while `spinning` is true,
+/// keeping its bounding box fixed with zero layout shift or color flash.
+#[allow(clippy::too_many_arguments)]
+pub fn spinning_icon_btn(
+    icon: ImageSrc,
+    box_px: f32,
+    icon_px: f32,
+    fg: Hsla,
+    spinning: bool,
+    disabled: bool,
+    theme: ForgeTheme,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let hover = theme.surface_hover;
+    let mut glyph = svg(icon)
+        .size(px(icon_px))
+        .text_color(fg)
+        .transition_opacity()
+        .duration(180.0);
+    if spinning {
+        glyph = glyph.animation(KeyframeAnimation::new(Keyframes::Spin).duration(1100.0));
+    }
+
+    button()
+        .disabled(disabled)
+        .on_press(on_press)
+        .size(px(box_px))
+        .flex_shrink_0()
+        .rounded(px(8.0))
+        .items_center()
+        .justify_center()
+        .opacity(if disabled { 0.48 } else { 1.0 })
+        .transition_all()
+        .duration(140.0)
+        .ease_out()
+        .hover(move |s| s.bg(hover))
+        .active(|s| s.opacity(0.8))
+        .child(glyph)
 }
 
 /// Restrained semantic status pill (soft tint, crisp dot, zero harsh borders).
@@ -639,8 +680,110 @@ fn deterministic_tint(seed: &str, theme: ForgeTheme) -> Hsla {
     palette[(hash as usize) % palette.len()]
 }
 
-/// Crisp deterministic monogram avatar circle for GitHub authors, reviewers, and assignees.
-pub fn user_avatar(login: &str, size_px: f32, theme: ForgeTheme) -> impl IntoElement {
+thread_local! {
+    static ACTIVE_AVATAR_HOST: RefCell<Option<(ForgeKind, String)>> = const { RefCell::new(None) };
+}
+
+/// Updates the active Forge host used by [`user_avatar`] during a synchronous UI render pass.
+pub fn set_active_avatar_host(kind: ForgeKind, host: Option<&str>) {
+    let normalized = host
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .unwrap_or("github.com")
+        .to_string();
+    ACTIVE_AVATAR_HOST.with(|slot| {
+        *slot.borrow_mut() = Some((kind, normalized));
+    });
+}
+
+fn loaded_avatar_cache() -> &'static RwLock<HashSet<String>> {
+    static CACHE: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn failed_avatar_cache() -> &'static RwLock<HashSet<String>> {
+    static CACHE: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn is_avatar_loaded(url: &str) -> bool {
+    loaded_avatar_cache()
+        .read()
+        .map(|set| set.contains(url))
+        .unwrap_or(false)
+}
+
+fn is_avatar_failed(url: &str) -> bool {
+    failed_avatar_cache()
+        .read()
+        .map(|set| set.contains(url))
+        .unwrap_or(false)
+}
+
+fn mark_avatar_loaded(url: &str) {
+    if let Ok(mut set) = loaded_avatar_cache().write() {
+        if set.len() > 2048 {
+            set.clear();
+        }
+        set.insert(url.to_string());
+    }
+}
+
+fn mark_avatar_failed(url: &str) {
+    if let Ok(mut set) = failed_avatar_cache().write() {
+        if set.len() > 1024 {
+            set.clear();
+        }
+        set.insert(url.to_string());
+    }
+}
+
+/// Resolves a canonical 80px GitHub/GHES avatar URL for `login` so every avatar
+/// size across list, detail, inspector, and comments shares one cached image fetch.
+pub fn github_avatar_url(kind: ForgeKind, host: Option<&str>, login: &str) -> Option<String> {
+    if kind != ForgeKind::GitHub {
+        return None;
+    }
+    let mut handle = login.trim().trim_start_matches('@');
+    if let Some(stripped) = handle.strip_prefix("app/") {
+        handle = stripped;
+    }
+    if let Some(stripped) = handle.strip_suffix("[bot]") {
+        handle = stripped;
+    }
+    if handle.is_empty()
+        || handle.contains("..")
+        || !handle
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return None;
+    }
+    let raw_host = host
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .unwrap_or("github.com");
+    let clean_host = raw_host
+        .strip_prefix("https://")
+        .or_else(|| raw_host.strip_prefix("http://"))
+        .unwrap_or(raw_host)
+        .trim_end_matches('/');
+    if clean_host.is_empty()
+        || !clean_host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+    {
+        return None;
+    }
+    Some(format!("https://{clean_host}/{handle}.png?size=80"))
+}
+
+fn render_user_avatar_with_url(
+    login: &str,
+    avatar_url: Option<String>,
+    size_px: f32,
+    theme: ForgeTheme,
+) -> impl IntoElement {
     let initial = login
         .trim_start_matches('@')
         .chars()
@@ -648,21 +791,84 @@ pub fn user_avatar(login: &str, size_px: f32, theme: ForgeTheme) -> impl IntoEle
         .map(|c| c.to_ascii_uppercase().to_string())
         .unwrap_or_else(|| "?".to_string());
     let tint = deterministic_tint(login, theme);
-    let bg = with_alpha(tint, if theme.dark { 0.22 } else { 0.14 });
+    let fallback_bg = with_alpha(tint, if theme.dark { 0.22 } else { 0.14 });
     let font_px = (size_px * 0.5).clamp(9.0, 12.5);
-    view()
+
+    let active_url = avatar_url.filter(|u| !is_avatar_failed(u));
+    let already_loaded = active_url.as_deref().is_some_and(is_avatar_loaded);
+    let loaded = signal(already_loaded);
+    let loaded_bg = theme.surface_subtle;
+
+    let mut box_el = view()
+        .relative()
         .size(px(size_px))
         .flex_shrink_0()
         .rounded_full()
-        .bg(bg)
+        .overflow_hidden()
+        .bg(move || if loaded.get() { loaded_bg } else { fallback_bg })
         .items_center()
         .justify_center()
         .child(
-            text(initial)
-                .text_size(px(font_px))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(tint),
-        )
+            view()
+                .absolute()
+                .inset(px(0.0))
+                .items_center()
+                .justify_center()
+                .opacity(move || if loaded.get() { 0.0_f32 } else { 1.0_f32 })
+                .child(
+                    text(initial)
+                        .text_size(px(font_px))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tint),
+                ),
+        );
+
+    if let Some(url) = active_url {
+        let url_ok = url.clone();
+        let url_err = url.clone();
+        let mut pic = image(ImageSrc::from(url))
+            .absolute()
+            .inset(px(0.0))
+            .size_full()
+            .rounded_full()
+            .object_fit(ResizeMode::Cover)
+            .on_load(move |_: &Size<DevicePixels>| {
+                mark_avatar_loaded(&url_ok);
+                loaded.set(true);
+            })
+            .on_error(move |_: &str| {
+                mark_avatar_failed(&url_err);
+                loaded.set(false);
+            });
+        if !already_loaded {
+            pic = pic.fade_duration(120.0);
+        }
+        box_el = box_el.child(pic);
+    }
+
+    box_el
+}
+
+/// Real user avatar circle using the explicit repository's host (ideal for multi-repo lists),
+/// falling back cleanly to a deterministic monogram while loading or offline.
+pub fn user_avatar_for_repo(
+    repo: &ForgeRepoRef,
+    login: &str,
+    size_px: f32,
+    theme: ForgeTheme,
+) -> impl IntoElement {
+    let url = github_avatar_url(repo.kind, Some(repo.host.as_str()), login);
+    render_user_avatar_with_url(login, url, size_px, theme)
+}
+
+/// Real user avatar circle for authors, reviewers, and assignees, falling back to a
+/// deterministic monogram while loading, offline, or on non-GitHub hosts.
+pub fn user_avatar(login: &str, size_px: f32, theme: ForgeTheme) -> impl IntoElement {
+    let url = ACTIVE_AVATAR_HOST.with(|slot| match slot.borrow().as_ref() {
+        Some((kind, host)) => github_avatar_url(*kind, Some(host.as_str()), login),
+        None => github_avatar_url(ForgeKind::GitHub, None, login),
+    });
+    render_user_avatar_with_url(login, url, size_px, theme)
 }
 
 /// Calm deterministic tonal pill for GitHub labels (no harsh borders).
@@ -1370,5 +1576,34 @@ mod tests {
         };
         let suggestions = collect_repo_label_suggestions(&snap, &["BUG".to_string()]);
         assert_eq!(suggestions, vec!["docs".to_string(), "P1".to_string()]);
+    }
+
+    #[test]
+    fn github_avatar_url_normalizes_handles_bots_and_hosts() {
+        assert_eq!(
+            github_avatar_url(ForgeKind::GitHub, None, "@parikshitSJoshi").as_deref(),
+            Some("https://github.com/parikshitSJoshi.png?size=80")
+        );
+        assert_eq!(
+            github_avatar_url(
+                ForgeKind::GitHub,
+                Some("ghe.corp.internal"),
+                "dependabot[bot]"
+            )
+            .as_deref(),
+            Some("https://ghe.corp.internal/dependabot.png?size=80")
+        );
+        assert_eq!(
+            github_avatar_url(ForgeKind::GitHub, None, "app/renovate[bot]").as_deref(),
+            Some("https://github.com/renovate.png?size=80")
+        );
+        assert_eq!(
+            github_avatar_url(ForgeKind::GitLab, Some("gitlab.com"), "alice"),
+            None
+        );
+        assert_eq!(
+            github_avatar_url(ForgeKind::GitHub, None, "../bad/path"),
+            None
+        );
     }
 }
