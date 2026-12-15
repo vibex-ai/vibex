@@ -131,12 +131,12 @@ use vibex_app_update::{
     AppUpdateError, CheckReason, InstallationKind, UpdateChannel, UpdateRelease, UpdateSnapshot,
     UpdateState, is_nightly_version, is_nightly_version_str, select_notes_section,
 };
+#[cfg(test)]
+use vibex_backend::BackendResult;
 use vibex_backend::{
     AgentBackend as _, BackendError, BackendEvent, BackendEventStream, BackendFacade,
     BackendOperation, BackendProjection, MutationRequest, NativeBackend,
 };
-#[cfg(test)]
-use vibex_backend::BackendResult;
 use vibex_browser::BrowserServiceEvent;
 use vibex_computer::ComputerServiceEvent;
 use vibex_core::{
@@ -199,12 +199,11 @@ use vibex_desktop_model::{
     SidebarOrganizationView, SidebarProjectAppearance, SidebarProjectLogo, SidebarProjectLogoColor,
     SidebarProjectProjection, SidebarQueuedSend, SidebarRuntimeScope, SidebarScheduledSend,
     SidebarSessionSort, SidebarState, SidebarUiState, SidebarWorkspaceProjection,
-    StartupDestination, TerminalOpenMode,
-    TerminalWorkingDirectory, ThemeMode as ModelThemeMode, ThrottledUiStateWriter,
-    TimelineAnchorSpan, TimelineConversationTurn, TimelineDelegationProjection,
-    TimelineFollowState, TimelineModel, TimelineProcessActivityGroup, TimelineRow, TimelineRowKind,
-    UiStateStore, UnifiedDiffLineKind, UpdateChannelPreference, WorkbenchRoute,
-    WorkspaceContextProjection, WorkspaceLayoutState, WorkspaceStateScope,
+    StartupDestination, TerminalOpenMode, TerminalWorkingDirectory, ThemeMode as ModelThemeMode,
+    ThrottledUiStateWriter, TimelineAnchorSpan, TimelineConversationTurn,
+    TimelineDelegationProjection, TimelineFollowState, TimelineModel, TimelineProcessActivityGroup,
+    TimelineRow, TimelineRowKind, UiStateStore, UnifiedDiffLineKind, UpdateChannelPreference,
+    WorkbenchRoute, WorkspaceContextProjection, WorkspaceLayoutState, WorkspaceStateScope,
     WorktreeLifecycleDisplayState, active_collaborations, clamp_editor_autosave_delay_ms,
     complete_string_order, composer_trigger_at, current_active_goal, current_agent_plan,
     custom_worktree_path_is_absolute, has_managed_child_agent_delegations,
@@ -27461,8 +27460,7 @@ impl VibexWorkbench {
         let local_session_count = if local_active {
             Some(active_sessions)
         } else {
-            self.sidebar_mirrors
-                .visible_session_count(LOCAL_RUNTIME_ID)
+            self.sidebar_mirrors.visible_session_count(LOCAL_RUNTIME_ID)
         };
         let local_runtime = RuntimeListItem {
             id: LOCAL_RUNTIME_ID.to_string(),
@@ -29898,11 +29896,7 @@ impl VibexWorkbench {
 
     /// Selects a runtime filter for the cross-instance Usage dashboard without
     /// changing `active_authority_id` or the sidebar scope.
-    fn select_usage_runtime_filter(
-        &mut self,
-        filter: UsageRuntimeFilter,
-        cx: &mut Context<Self>,
-    ) {
+    fn select_usage_runtime_filter(&mut self, filter: UsageRuntimeFilter, cx: &mut Context<Self>) {
         if self.usage_runtime_filter != filter {
             self.usage_runtime_filter = filter;
             self.sync_usage_view_backends(cx);
@@ -29957,9 +29951,13 @@ impl VibexWorkbench {
     ) -> AnyElement {
         let is_dark = cx.theme().is_dark();
         let pill_bg = if !picker.target_is_local {
-            cx.theme().primary.opacity(if is_dark { 0.18 } else { 0.12 })
+            cx.theme()
+                .primary
+                .opacity(if is_dark { 0.18 } else { 0.12 })
         } else {
-            cx.theme().secondary.opacity(if is_dark { 0.55 } else { 0.72 })
+            cx.theme()
+                .secondary
+                .opacity(if is_dark { 0.55 } else { 0.72 })
         };
         let pill_fg = if !picker.target_is_local {
             cx.theme().primary
@@ -29979,7 +29977,10 @@ impl VibexWorkbench {
             .gap_3()
             .px_5()
             .py_2()
-            .bg(cx.theme().secondary.opacity(if is_dark { 0.24 } else { 0.32 }))
+            .bg(cx
+                .theme()
+                .secondary
+                .opacity(if is_dark { 0.24 } else { 0.32 }))
             .child(
                 h_flex()
                     .items_center()
@@ -29988,11 +29989,7 @@ impl VibexWorkbench {
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(locale::text(
-                                "Configuration target",
-                                "配置目标",
-                                "設定目標",
-                            )),
+                            .child(locale::text("Configuration target", "配置目标", "設定目標")),
                     )
                     .child(
                         Button::new(SharedString::from(format!("{id}-btn")))
@@ -30043,16 +30040,16 @@ impl VibexWorkbench {
                                         )
                                     };
                                     menu = menu.item(
-                                        PopupMenuItem::new(label)
-                                            .checked(checked)
-                                            .on_click(move |_, _, cx| {
+                                        PopupMenuItem::new(label).checked(checked).on_click(
+                                            move |_, _, cx| {
                                                 let _ = ent.update(cx, |this, cx| {
                                                     this.select_config_target_runtime(
                                                         opt_id.clone(),
                                                         cx,
                                                     );
                                                 });
-                                            }),
+                                            },
+                                        ),
                                     );
                                 }
                                 menu
@@ -30073,12 +30070,8 @@ impl VibexWorkbench {
     ) -> AnyElement {
         let is_dark = cx.theme().is_dark();
         let connect_id = runtime_id.to_string();
-        let title = locale::text(
-            "{} is currently offline",
-            "{} 当前离线",
-            "{} 目前離線",
-        )
-        .replace("{}", runtime_label);
+        let title = locale::text("{} is currently offline", "{} 当前离线", "{} 目前離線")
+            .replace("{}", runtime_label);
         let subtitle = locale::text(
             "Connect to this instance to manage its Agents, Skills, MCP servers, and settings.",
             "连接此实例以管理其 Agents、Skills、MCP 服务器及实例配置。",
@@ -30103,7 +30096,10 @@ impl VibexWorkbench {
                     .gap_4()
                     .p_6()
                     .rounded(px(14.0))
-                    .bg(cx.theme().secondary.opacity(if is_dark { 0.32 } else { 0.48 }))
+                    .bg(cx
+                        .theme()
+                        .secondary
+                        .opacity(if is_dark { 0.32 } else { 0.48 }))
                     .child(
                         div()
                             .size(px(40.0))
@@ -30111,7 +30107,10 @@ impl VibexWorkbench {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .bg(cx.theme().secondary.opacity(if is_dark { 0.7 } else { 0.85 }))
+                            .bg(cx
+                                .theme()
+                                .secondary
+                                .opacity(if is_dark { 0.7 } else { 0.85 }))
                             .child(
                                 Icon::default()
                                     .path("icons/vibex/server.svg")
@@ -30155,11 +30154,7 @@ impl VibexWorkbench {
                                 Button::new(SharedString::from(format!("{id}-local")))
                                     .small()
                                     .ghost()
-                                    .label(locale::text(
-                                        "Switch to local",
-                                        "切回本机",
-                                        "切回本機",
-                                    ))
+                                    .label(locale::text("Switch to local", "切回本机", "切回本機"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.select_config_target_runtime(
                                             LOCAL_RUNTIME_ID.to_string(),
@@ -30196,9 +30191,13 @@ impl VibexWorkbench {
             UsageRuntimeFilter::Instance(id) if id != LOCAL_RUNTIME_ID
         );
         let pill_bg = if is_filtered_remote {
-            cx.theme().primary.opacity(if is_dark { 0.18 } else { 0.12 })
+            cx.theme()
+                .primary
+                .opacity(if is_dark { 0.18 } else { 0.12 })
         } else {
-            cx.theme().secondary.opacity(if is_dark { 0.55 } else { 0.72 })
+            cx.theme()
+                .secondary
+                .opacity(if is_dark { 0.55 } else { 0.72 })
         };
         let pill_fg = if is_filtered_remote {
             cx.theme().primary
@@ -30239,7 +30238,10 @@ impl VibexWorkbench {
             .gap_3()
             .px_5()
             .py_2()
-            .bg(cx.theme().secondary.opacity(if is_dark { 0.24 } else { 0.32 }))
+            .bg(cx
+                .theme()
+                .secondary
+                .opacity(if is_dark { 0.24 } else { 0.32 }))
             .child(
                 h_flex()
                     .items_center()
@@ -30378,7 +30380,10 @@ impl VibexWorkbench {
                 os_kind: self.remote_runtime_os_kind(id),
                 is_online,
                 is_connecting,
-                needs_attention_home_conflict: self.runtime_pool.pending_home_conflict(id).is_some(),
+                needs_attention_home_conflict: self
+                    .runtime_pool
+                    .pending_home_conflict(id)
+                    .is_some(),
                 route_badge,
                 last_online_at_ms,
             });
@@ -30495,31 +30500,27 @@ impl VibexWorkbench {
         // 2. Cross-instance "Waiting for you" band
         if !model.attention_items.is_empty() {
             let attention_count = model.attention_items.len();
-            let mut attention_block = v_flex()
-                .id("agg-waiting-for-you")
-                .w_full()
-                .gap_0p5()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap_1p5()
-                        .px_1p5()
-                        .pb_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(cx.theme().sidebar_foreground.opacity(0.60))
-                                .child(locale::text("Waiting for you", "等你处理", "等你處理")),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().sidebar_foreground.opacity(0.45))
-                                .child(attention_count.to_string()),
-                        ),
-                );
+            let mut attention_block = v_flex().id("agg-waiting-for-you").w_full().gap_0p5().child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_1p5()
+                    .px_1p5()
+                    .pb_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(cx.theme().sidebar_foreground.opacity(0.60))
+                            .child(locale::text("Waiting for you", "等你处理", "等你處理")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().sidebar_foreground.opacity(0.45))
+                            .child(attention_count.to_string()),
+                    ),
+            );
             for item in model.attention_items {
                 let row_id = scoped_element_id(
                     "agg-attn",
@@ -30554,11 +30555,11 @@ impl VibexWorkbench {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.select_scoped_session(rt_id.clone(), sid.clone(), cx);
                         }))
-                        .child(
-                            div()
-                                .flex_none()
-                                .child(sidebar_agent_logo(&item.agent_id, item.is_selected, cx)),
-                        )
+                        .child(div().flex_none().child(sidebar_agent_logo(
+                            &item.agent_id,
+                            item.is_selected,
+                            cx,
+                        )))
                         .child(
                             div()
                                 .flex_1()
@@ -30583,13 +30584,7 @@ impl VibexWorkbench {
                                     .child(host_pill_text),
                             )
                         })
-                        .child(
-                            div()
-                                .flex_none()
-                                .size(px(7.0))
-                                .rounded_full()
-                                .bg(dot_color),
-                        ),
+                        .child(div().flex_none().size(px(7.0)).rounded_full().bg(dot_color)),
                 );
             }
             elements.push(attention_block.into_any_element());
@@ -30650,18 +30645,8 @@ impl VibexWorkbench {
                         .flex_none()
                         .items_center()
                         .gap_1()
-                        .child(
-                            div()
-                                .size(px(6.0))
-                                .rounded_full()
-                                .bg(cx.theme().warning),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().warning)
-                                .child(text),
-                        )
+                        .child(div().size(px(6.0)).rounded_full().bg(cx.theme().warning))
+                        .child(div().text_xs().text_color(cx.theme().warning).child(text))
                         .into_any_element(),
                 )
             } else if section.collapsed && section.running_count > 0 {
@@ -30672,12 +30657,7 @@ impl VibexWorkbench {
                         .flex_none()
                         .items_center()
                         .gap_1()
-                        .child(
-                            div()
-                                .size(px(6.0))
-                                .rounded_full()
-                                .bg(cx.theme().primary),
-                        )
+                        .child(div().size(px(6.0)).rounded_full().bg(cx.theme().primary))
                         .child(
                             div()
                                 .text_xs()
@@ -30702,12 +30682,7 @@ impl VibexWorkbench {
                         .flex_none()
                         .items_center()
                         .gap_1()
-                        .child(
-                            div()
-                                .size(px(6.0))
-                                .rounded_full()
-                                .bg(cx.theme().success),
-                        )
+                        .child(div().size(px(6.0)).rounded_full().bg(cx.theme().success))
                         .when_some(route_label, |this, badge| {
                             this.child(
                                 div()
@@ -30732,253 +30707,259 @@ impl VibexWorkbench {
             let menu_available_ids = available_ids.clone();
             let can_move_top = section_idx > 0;
 
-            let header = h_flex()
-                .id(scoped_element_id("agg-rt-hdr", &rt_id, "header"))
-                .group(hover_group.clone())
-                .relative()
-                .w_full()
-                .h(px(28.0))
-                .items_center()
-                .gap_1p5()
-                .px_1p5()
-                .rounded(px(6.0))
-                .cursor_pointer()
-                .bg(if drop_active {
-                    cx.theme().sidebar_accent.opacity(0.22)
-                } else {
-                    cx.theme().transparent
-                })
-                .hover(|s| s.bg(cx.theme().sidebar_accent.opacity(0.45)))
-                .on_drag(drag_payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
-                .on_drag_move(cx.listener(
-                    move |this, event: &DragMoveEvent<SidebarRuntimeSectionDrag>, _, cx| {
-                        let inside = event.bounds.contains(&event.event.position);
-                        let target = inside.then(|| move_rt_id.clone());
-                        if inside {
-                            if this.sidebar_runtime_drop_target != target {
-                                this.sidebar_runtime_drop_target = target;
+            let header =
+                h_flex()
+                    .id(scoped_element_id("agg-rt-hdr", &rt_id, "header"))
+                    .group(hover_group.clone())
+                    .relative()
+                    .w_full()
+                    .h(px(28.0))
+                    .items_center()
+                    .gap_1p5()
+                    .px_1p5()
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .bg(if drop_active {
+                        cx.theme().sidebar_accent.opacity(0.22)
+                    } else {
+                        cx.theme().transparent
+                    })
+                    .hover(|s| s.bg(cx.theme().sidebar_accent.opacity(0.45)))
+                    .on_drag(drag_payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                    .on_drag_move(cx.listener(
+                        move |this, event: &DragMoveEvent<SidebarRuntimeSectionDrag>, _, cx| {
+                            let inside = event.bounds.contains(&event.event.position);
+                            let target = inside.then(|| move_rt_id.clone());
+                            if inside {
+                                if this.sidebar_runtime_drop_target != target {
+                                    this.sidebar_runtime_drop_target = target;
+                                    cx.notify();
+                                }
+                            } else if this.sidebar_runtime_drop_target.as_deref()
+                                == Some(move_rt_id.as_str())
+                            {
+                                this.sidebar_runtime_drop_target = None;
                                 cx.notify();
                             }
-                        } else if this.sidebar_runtime_drop_target.as_deref()
-                            == Some(move_rt_id.as_str())
-                        {
+                        },
+                    ))
+                    .on_drop(
+                        cx.listener(move |this, drag: &SidebarRuntimeSectionDrag, _, cx| {
                             this.sidebar_runtime_drop_target = None;
-                            cx.notify();
-                        }
-                    },
-                ))
-                .on_drop(cx.listener(
-                    move |this, drag: &SidebarRuntimeSectionDrag, _, cx| {
-                        this.sidebar_runtime_drop_target = None;
-                        if drag.runtime_id != drop_rt_id {
-                            this.ui_state.sidebar.reorder_runtime(
-                                &drag.runtime_id,
-                                &drop_rt_id,
-                                &drop_available_ids,
-                            );
-                            this.queue_ui_state();
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                    },
-                ))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.ui_state.sidebar.toggle_runtime_collapsed(&toggle_rt_id);
-                    this.queue_ui_state();
-                    cx.notify();
-                }))
-                .child(
-                    Icon::new(if section.collapsed {
-                        IconName::ChevronRight
-                    } else {
-                        IconName::ChevronDown
-                    })
-                    .size(px(12.0))
-                    .text_color(cx.theme().muted_foreground.opacity(0.75)),
-                )
-                .child(Self::render_aggregated_runtime_os_icon(
-                    section.os_kind,
-                    is_local,
-                    is_online,
-                    cx,
-                ))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(if is_online {
-                            cx.theme().sidebar_foreground
-                        } else {
-                            cx.theme().sidebar_foreground.opacity(0.58)
-                        })
-                        .child(display_name),
-                )
-                .when_some(quiet_status, |this, status| {
-                    this.child(
-                        div()
-                            .flex_none()
-                            .group_hover(&hover_group, |style| style.invisible())
-                            .child(status),
+                            if drag.runtime_id != drop_rt_id {
+                                this.ui_state.sidebar.reorder_runtime(
+                                    &drag.runtime_id,
+                                    &drop_rt_id,
+                                    &drop_available_ids,
+                                );
+                                this.queue_ui_state();
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                        }),
                     )
-                })
-                .child(
-                    h_flex()
-                        .absolute()
-                        .right_1()
-                        .top_0()
-                        .bottom_0()
-                        .items_center()
-                        .gap_0p5()
-                        .invisible()
-                        .group_hover(&hover_group, |style| style.visible())
-                        .child(
-                            Button::new(scoped_element_id("agg-rt-more", &rt_id, "menu"))
-                                .xsmall()
-                                .ghost()
-                                .compact()
-                                .size(px(22.0))
-                                .px_0()
-                                .icon(IconName::Ellipsis)
-                                .tooltip(locale::text("More", "更多", "更多"))
-                                .dropdown_menu(move |mut menu, _window, _cx| {
-                                    let e1 = menu_entity.clone();
-                                    let r1 = menu_rt_id.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(locale::text(
-                                            "New session on this instance",
-                                            "在此实例新建会话",
-                                            "在此執行個體新建會話",
-                                        ))
-                                        .icon(IconName::Plus)
-                                        .on_click(move |_, window, cx| {
-                                            let _ = e1.update(cx, |this, cx| {
-                                                this.open_new_session_on_runtime(
-                                                    r1.clone(),
-                                                    window,
-                                                    cx,
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.ui_state
+                            .sidebar
+                            .toggle_runtime_collapsed(&toggle_rt_id);
+                        this.queue_ui_state();
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(if section.collapsed {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .size(px(12.0))
+                        .text_color(cx.theme().muted_foreground.opacity(0.75)),
+                    )
+                    .child(Self::render_aggregated_runtime_os_icon(
+                        section.os_kind,
+                        is_local,
+                        is_online,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(if is_online {
+                                cx.theme().sidebar_foreground
+                            } else {
+                                cx.theme().sidebar_foreground.opacity(0.58)
+                            })
+                            .child(display_name),
+                    )
+                    .when_some(quiet_status, |this, status| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .group_hover(&hover_group, |style| style.invisible())
+                                .child(status),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .absolute()
+                            .right_1()
+                            .top_0()
+                            .bottom_0()
+                            .items_center()
+                            .gap_0p5()
+                            .invisible()
+                            .group_hover(&hover_group, |style| style.visible())
+                            .child(
+                                Button::new(scoped_element_id("agg-rt-more", &rt_id, "menu"))
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .size(px(22.0))
+                                    .px_0()
+                                    .icon(IconName::Ellipsis)
+                                    .tooltip(locale::text("More", "更多", "更多"))
+                                    .dropdown_menu(move |mut menu, _window, _cx| {
+                                        let e1 = menu_entity.clone();
+                                        let r1 = menu_rt_id.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "New session on this instance",
+                                                "在此实例新建会话",
+                                                "在此執行個體新建會話",
+                                            ))
+                                            .icon(IconName::Plus)
+                                            .on_click(move |_, window, cx| {
+                                                let _ = e1.update(cx, |this, cx| {
+                                                    this.open_new_session_on_runtime(
+                                                        r1.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        );
+                                        let e2 = menu_entity.clone();
+                                        let r2 = menu_rt_id.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Focus this instance",
+                                                "仅看此实例",
+                                                "僅看此執行個體",
+                                            ))
+                                            .icon(IconName::Eye)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = e2.update(cx, |this, cx| {
+                                                    this.select_single_runtime_scope(
+                                                        r2.clone(),
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        );
+                                        let e3 = menu_entity.clone();
+                                        let r3 = menu_rt_id.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Instance details",
+                                                "实例详情",
+                                                "執行個體詳情",
+                                            ))
+                                            .icon(IconName::Settings)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = e3.update(cx, |this, cx| {
+                                                    this.open_runtime_manager(cx);
+                                                    this.open_runtime_detail(r3.clone(), cx);
+                                                });
+                                            }),
+                                        );
+                                        if !is_local {
+                                            let e4 = menu_entity.clone();
+                                            let r4 = menu_rt_id.clone();
+                                            if !is_online || is_conflict {
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(locale::text(
+                                                        "Reconnect",
+                                                        "重新连接",
+                                                        "重新連線",
+                                                    ))
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = e4.update(cx, |this, cx| {
+                                                            this.reconnect_pooled_runtime(
+                                                                r4.clone(),
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
                                                 );
-                                            });
-                                        }),
-                                    );
-                                    let e2 = menu_entity.clone();
-                                    let r2 = menu_rt_id.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(locale::text(
-                                            "Focus this instance",
-                                            "仅看此实例",
-                                            "僅看此執行個體",
-                                        ))
-                                        .icon(IconName::Eye)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = e2.update(cx, |this, cx| {
-                                                this.select_single_runtime_scope(r2.clone(), cx);
-                                            });
-                                        }),
-                                    );
-                                    let e3 = menu_entity.clone();
-                                    let r3 = menu_rt_id.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(locale::text(
-                                            "Instance details",
-                                            "实例详情",
-                                            "執行個體詳情",
-                                        ))
-                                        .icon(IconName::Settings)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = e3.update(cx, |this, cx| {
-                                                this.open_runtime_manager(cx);
-                                                this.open_runtime_detail(r3.clone(), cx);
-                                            });
-                                        }),
-                                    );
-                                    if !is_local {
-                                        let e4 = menu_entity.clone();
-                                        let r4 = menu_rt_id.clone();
-                                        if !is_online || is_conflict {
+                                            } else {
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(locale::text(
+                                                        "Disconnect",
+                                                        "断开连接",
+                                                        "中斷連線",
+                                                    ))
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = e4.update(cx, |this, cx| {
+                                                            this.disconnect_pooled_runtime(
+                                                                r4.clone(),
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                        if can_move_top {
+                                            let e5 = menu_entity.clone();
+                                            let r5 = menu_rt_id.clone();
+                                            let avail = menu_available_ids.clone();
                                             menu = menu.item(
                                                 PopupMenuItem::new(locale::text(
-                                                    "Reconnect",
-                                                    "重新连接",
-                                                    "重新連線",
+                                                    "Move to top",
+                                                    "置顶此实例",
+                                                    "置頂此執行個體",
                                                 ))
                                                 .on_click(move |_, _, cx| {
-                                                    let _ = e4.update(cx, |this, cx| {
-                                                        this.reconnect_pooled_runtime(
-                                                            r4.clone(),
-                                                            cx,
-                                                        );
-                                                    });
-                                                }),
-                                            );
-                                        } else {
-                                            menu = menu.item(
-                                                PopupMenuItem::new(locale::text(
-                                                    "Disconnect",
-                                                    "断开连接",
-                                                    "中斷連線",
-                                                ))
-                                                .on_click(move |_, _, cx| {
-                                                    let _ = e4.update(cx, |this, cx| {
-                                                        this.disconnect_pooled_runtime(
-                                                            r4.clone(),
-                                                            cx,
-                                                        );
+                                                    let _ = e5.update(cx, |this, cx| {
+                                                        this.ui_state
+                                                            .sidebar
+                                                            .move_runtime_to_front(&r5, &avail);
+                                                        this.queue_ui_state();
+                                                        cx.notify();
                                                     });
                                                 }),
                                             );
                                         }
-                                    }
-                                    if can_move_top {
-                                        let e5 = menu_entity.clone();
-                                        let r5 = menu_rt_id.clone();
-                                        let avail = menu_available_ids.clone();
-                                        menu = menu.item(
-                                            PopupMenuItem::new(locale::text(
-                                                "Move to top",
-                                                "置顶此实例",
-                                                "置頂此執行個體",
-                                            ))
-                                            .on_click(move |_, _, cx| {
-                                                let _ = e5.update(cx, |this, cx| {
-                                                    this.ui_state
-                                                        .sidebar
-                                                        .move_runtime_to_front(&r5, &avail);
-                                                    this.queue_ui_state();
-                                                    cx.notify();
-                                                });
-                                            }),
+                                        menu
+                                    })
+                                    .anchor(gpui::Anchor::TopRight),
+                            )
+                            .child(
+                                Button::new(scoped_element_id("agg-rt-new", &rt_id, "plus"))
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .size(px(22.0))
+                                    .px_0()
+                                    .icon(IconName::Plus)
+                                    .tooltip(locale::text(
+                                        "New session on this instance",
+                                        "在此实例新建会话",
+                                        "在此執行個體新建會話",
+                                    ))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_new_session_on_runtime(
+                                            new_sess_rt_id.clone(),
+                                            window,
+                                            cx,
                                         );
-                                    }
-                                    menu
-                                })
-                                .anchor(gpui::Anchor::TopRight),
-                        )
-                        .child(
-                            Button::new(scoped_element_id("agg-rt-new", &rt_id, "plus"))
-                                .xsmall()
-                                .ghost()
-                                .compact()
-                                .size(px(22.0))
-                                .px_0()
-                                .icon(IconName::Plus)
-                                .tooltip(locale::text(
-                                    "New session on this instance",
-                                    "在此实例新建会话",
-                                    "在此執行個體新建會話",
-                                ))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_new_session_on_runtime(
-                                        new_sess_rt_id.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                    cx.stop_propagation();
-                                })),
-                        ),
-                );
+                                        cx.stop_propagation();
+                                    })),
+                            ),
+                    );
 
             let mut section_el = v_flex()
                 .id(scoped_element_id("agg-rt-sec", &rt_id, "section"))
@@ -31103,11 +31084,8 @@ impl VibexWorkbench {
                             for row in project.sessions {
                                 let sess_rt_id = row.scoped_session_id.runtime_id.clone();
                                 let sess_id = row.scoped_session_id.id.clone();
-                                let row_el_id = scoped_element_id(
-                                    "agg-sess",
-                                    &sess_rt_id,
-                                    sess_id.as_str(),
-                                );
+                                let row_el_id =
+                                    scoped_element_id("agg-sess", &sess_rt_id, sess_id.as_str());
                                 let sess_row = h_flex()
                                     .id(row_el_id)
                                     .w_full()
@@ -31176,9 +31154,7 @@ impl VibexWorkbench {
                                         !row.is_error && !row.needs_attention && row.is_running,
                                         |this| {
                                             this.child(
-                                                Spinner::new()
-                                                    .xsmall()
-                                                    .color(cx.theme().primary),
+                                                Spinner::new().xsmall().color(cx.theme().primary),
                                             )
                                         },
                                     );
@@ -101867,7 +101843,8 @@ impl VibexWorkbench {
         }
 
         if !self.runtime_registry.runtimes.is_empty() {
-            let mut other_runtime_ids = Vec::with_capacity(self.runtime_registry.runtimes.len() + 1);
+            let mut other_runtime_ids =
+                Vec::with_capacity(self.runtime_registry.runtimes.len() + 1);
             if active_id != LOCAL_RUNTIME_ID {
                 other_runtime_ids.push(LOCAL_RUNTIME_ID.to_string());
             }
@@ -101976,7 +101953,10 @@ impl VibexWorkbench {
                 .copied()
                 .filter(|action| command_palette_action_matches(action, query, strings))
                 .map(|action| {
-                    CommandPaletteEntry::Action(action, command_palette_action_enabled(action, self))
+                    CommandPaletteEntry::Action(
+                        action,
+                        command_palette_action_enabled(action, self),
+                    )
                 })
                 .collect::<Vec<_>>();
             if !actions.is_empty() {
@@ -102798,7 +102778,8 @@ impl VibexWorkbench {
             self.render_bot_nsh_main(window, cx)
         } else if management_open {
             let picker = self.build_instance_scope_picker_snapshot();
-            let target_offline = picker.visible && !picker.target_is_local && !picker.target_is_online;
+            let target_offline =
+                picker.visible && !picker.target_is_local && !picker.target_is_online;
             v_flex()
                 .id("management-shell")
                 .size_full()
@@ -102895,7 +102876,8 @@ impl VibexWorkbench {
                 .into_any_element()
         } else if forge_open {
             let picker = self.build_instance_scope_picker_snapshot();
-            let target_offline = picker.visible && !picker.target_is_local && !picker.target_is_online;
+            let target_offline =
+                picker.visible && !picker.target_is_local && !picker.target_is_online;
             v_flex()
                 .id("forge-hub-shell")
                 .size_full()
@@ -119906,9 +119888,13 @@ impl FoundationSettings {
                             let picker = self.instance_scope_picker.clone();
                             let workbench = self.workbench.clone();
                             let pill_bg = if !picker.target_is_local {
-                                cx.theme().primary.opacity(if is_dark { 0.18 } else { 0.12 })
+                                cx.theme()
+                                    .primary
+                                    .opacity(if is_dark { 0.18 } else { 0.12 })
                             } else {
-                                cx.theme().secondary.opacity(if is_dark { 0.55 } else { 0.72 })
+                                cx.theme()
+                                    .secondary
+                                    .opacity(if is_dark { 0.55 } else { 0.72 })
                             };
                             let pill_fg = if !picker.target_is_local {
                                 cx.theme().primary
