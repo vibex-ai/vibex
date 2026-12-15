@@ -833,7 +833,7 @@ impl RuntimeSwitchCoordinator {
         let mut report = RuntimeSwitchReconcileReport::default();
         for record in switches {
             let switch_id = record.switch_id.clone();
-            let orphaned_message_fresh = {
+            let orphaned_message_fresh = record.status != RuntimeSwitchStatus::Committing && {
                 let conn = self.open_connection()?;
                 Self::is_orphaned_message_fresh_switch(&conn, &record)?
             };

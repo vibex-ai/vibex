@@ -1938,6 +1938,168 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconcile_on_startup_reconciles_committing_orphaned_message_fresh_switch() {
+        let env = TestEnvironment::new("reconcile-orphaned-committing", 10_000);
+        env.gate.set_active_turn(false);
+
+        let submission = {
+            let mut conn = open_database(&env.db_path).unwrap();
+            let req = sample_send_request(
+                &env.session_id,
+                "client-reconcile-committing",
+                env.effective.clone(),
+                "edited right before crash",
+            );
+            MessageSubmissionRepository::enqueue(
+                &mut conn,
+                vibex_core::MessageSubmissionId::new(),
+                &req,
+            )
+            .unwrap()
+        };
+        let fresh_key = format!("message-fresh:{}", submission.submission_id.as_str());
+        let initial = env
+            .service
+            .set_desired_runtime(env.request(&fresh_key, 0, "model-target"))
+            .await
+            .unwrap();
+        let switch_id = initial.pending_switch_id.clone().unwrap();
+        let _ = wait_for_status(
+            &env.service,
+            &env.session_id,
+            SessionRuntimeSelectionStatus::Ready,
+        )
+        .await;
+
+        // Simulate a crash after the session swapped to the target binding but
+        // before the switch status flipped from Committing to Committed, while
+        // the originating submission is already cancelled.
+        {
+            let conn = open_database(&env.db_path).unwrap();
+            conn.execute(
+                "UPDATE agent_message_submissions SET status = 'cancelled' WHERE submission_id = ?1",
+                [submission.submission_id.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE runtime_switches SET status = 'committing', committed_at_ms = NULL WHERE switch_id = ?1",
+                [switch_id.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE agent_sessions SET pending_switch_id = ?2, runtime_selection_status = 'preparing' WHERE session_id = ?1",
+                [env.session_id.as_str(), switch_id.as_str()],
+            )
+            .unwrap();
+        }
+
+        let report = env.service.reconcile_on_startup().await.unwrap();
+        assert!(
+            report.errors.is_empty(),
+            "unexpected errors: {:?}",
+            report.errors
+        );
+
+        let switch_record = env.service.get_switch(&switch_id).unwrap().unwrap();
+        assert_eq!(switch_record.status, RuntimeSwitchStatus::Committed);
+
+        let state = env.service.get_selection_state(&env.session_id).unwrap();
+        assert_eq!(state.status, SessionRuntimeSelectionStatus::Ready);
+        assert!(state.pending_switch_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn has_other_non_terminal_for_switch_treats_completed_as_terminal_and_dispatched_as_non_terminal()
+     {
+        let env = TestEnvironment::new("other-non-terminal-status", 10_000);
+        env.gate.set_active_turn(true);
+
+        let (sub_owner, sub_other) = {
+            let mut conn = open_database(&env.db_path).unwrap();
+            let req_owner =
+                sample_send_request(&env.session_id, "owner-msg", env.effective.clone(), "owner");
+            let req_other =
+                sample_send_request(&env.session_id, "other-msg", env.effective.clone(), "other");
+            let owner = MessageSubmissionRepository::enqueue(
+                &mut conn,
+                vibex_core::MessageSubmissionId::new(),
+                &req_owner,
+            )
+            .unwrap();
+            let other = MessageSubmissionRepository::enqueue(
+                &mut conn,
+                vibex_core::MessageSubmissionId::new(),
+                &req_other,
+            )
+            .unwrap();
+            (owner, other)
+        };
+        let fresh_key = format!("message-fresh:{}", sub_owner.submission_id.as_str());
+        let initial = env
+            .service
+            .set_desired_runtime(env.request(&fresh_key, 0, "model-target"))
+            .await
+            .unwrap();
+        let switch_id = initial.pending_switch_id.clone().unwrap();
+        let _ = wait_for_status(
+            &env.service,
+            &env.session_id,
+            SessionRuntimeSelectionStatus::WaitingForCurrentWork,
+        )
+        .await;
+
+        let conn = open_database(&env.db_path).unwrap();
+        MessageSubmissionRepository::associate_required_switch(
+            &conn,
+            &sub_other.submission_id,
+            &switch_id,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE agent_message_submissions SET status = 'cancelled' WHERE submission_id = ?1",
+            [sub_owner.submission_id.as_str()],
+        )
+        .unwrap();
+
+        conn.execute(
+            "UPDATE agent_message_submissions SET status = 'dispatched' WHERE submission_id = ?1",
+            [sub_other.submission_id.as_str()],
+        )
+        .unwrap();
+        assert!(
+            MessageSubmissionRepository::has_other_non_terminal_for_switch(
+                &conn,
+                &switch_id,
+                Some(&sub_owner.submission_id),
+            )
+            .unwrap()
+        );
+        let switch_record = env.service.get_switch(&switch_id).unwrap().unwrap();
+        assert!(
+            !RuntimeSwitchCoordinator::is_orphaned_message_fresh_switch(&conn, &switch_record)
+                .unwrap()
+        );
+
+        conn.execute(
+            "UPDATE agent_message_submissions SET status = 'completed' WHERE submission_id = ?1",
+            [sub_other.submission_id.as_str()],
+        )
+        .unwrap();
+        assert!(
+            !MessageSubmissionRepository::has_other_non_terminal_for_switch(
+                &conn,
+                &switch_id,
+                Some(&sub_owner.submission_id),
+            )
+            .unwrap()
+        );
+        assert!(
+            RuntimeSwitchCoordinator::is_orphaned_message_fresh_switch(&conn, &switch_record)
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
     async fn seamless_wait_can_be_cancelled_without_cancelling_active_work() {
         let env = TestEnvironment::new("cancel-wait", 10_000);
         env.gate.set_active_turn(true);

@@ -5017,7 +5017,7 @@ impl MessageSubmissionRepository {
                 params![
                     switch_id.as_str(),
                     exclude_submission_id.map(MessageSubmissionId::as_str),
-                    enum_to_db(&MessageSubmissionStatus::Dispatched)?,
+                    enum_to_db(&MessageSubmissionStatus::Completed)?,
                     enum_to_db(&MessageSubmissionStatus::Failed)?,
                     enum_to_db(&MessageSubmissionStatus::Cancelled)?,
                     enum_to_db(&MessageSubmissionStatus::AmbiguousPromptDispatch)?,
