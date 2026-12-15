@@ -114259,10 +114259,13 @@ impl FoundationSettings {
         let shell_choices = shell_choices();
         let language_selected =
             selected_locale_index(&language_choices, ui_state.appearance.locale);
-        let interface_selected = selected_font_index(
-            &interface_choices,
-            ui_state.appearance.interface_font.family.as_ref(),
-        );
+        let effective_interface_family = crate::theme::effective_interface_font_selection(
+            ui_state.appearance.interface_font.family.as_deref(),
+            &families,
+        )
+        .map(str::to_string);
+        let interface_selected =
+            selected_font_index(&interface_choices, effective_interface_family.as_ref());
         let code_selected =
             selected_font_index(&code_choices, ui_state.appearance.code_font.family.as_ref());
         let session_content_width_selected = selected_session_content_width_index(
@@ -116245,9 +116248,14 @@ impl FoundationSettings {
             select.set_items(language_choices, window, cx);
             select.set_selected_value(&appearance.locale, window, cx)
         });
+        let effective_interface_family = crate::theme::effective_interface_font_selection(
+            appearance.interface_font.family.as_deref(),
+            &self.font_families,
+        )
+        .map(str::to_string);
         self.interface_fonts.update(cx, |select, cx| {
             select.set_items(SearchableVec::new(interface_choices), window, cx);
-            select.set_selected_value(&appearance.interface_font.family, window, cx)
+            select.set_selected_value(&effective_interface_family, window, cx)
         });
         self.code_fonts.update(cx, |select, cx| {
             select.set_items(SearchableVec::new(code_choices), window, cx);

@@ -506,18 +506,28 @@ pub fn system_font_families(_cx: &App) -> Vec<String> {
     #[cfg(not(target_os = "linux"))]
     let discovered = _cx.text_system().all_font_names();
 
+    assemble_font_families(
+        discovered,
+        platform_font_fallbacks(),
+        // DirectWrite rejects the bundled WOFF2 `Inter Variable` faces, so on
+        // Windows only advertise it when the system actually has it installed.
+        cfg!(not(target_os = "windows")),
+        crate::theme::default_mono_font_family().as_ref(),
+    )
+}
+
+fn assemble_font_families(
+    discovered: impl IntoIterator<Item = String>,
+    fallbacks: &[&str],
+    include_bundled_interface_font: bool,
+    default_mono: &str,
+) -> Vec<String> {
     normalize_font_families(
         discovered
             .into_iter()
-            .chain(
-                platform_font_fallbacks()
-                    .iter()
-                    .map(|name| (*name).to_string()),
-            )
-            .chain([
-                "Inter Variable".to_string(),
-                crate::theme::default_mono_font_family().to_string(),
-            ]),
+            .chain(fallbacks.iter().map(|name| (*name).to_string()))
+            .chain(include_bundled_interface_font.then(|| "Inter Variable".to_string()))
+            .chain([default_mono.to_string()]),
     )
 }
 
@@ -1105,6 +1115,42 @@ mod tests {
                 "bad\nfont".to_string(),
             ]),
             vec!["inter variable".to_string(), "Noto Sans".to_string()]
+        );
+    }
+
+    #[test]
+    fn assemble_font_families_omits_bundled_inter_when_not_supported_by_platform() {
+        let windows_stock = assemble_font_families(
+            ["Segoe UI".to_string(), "Microsoft YaHei UI".to_string()],
+            &["Segoe UI", "Microsoft YaHei UI"],
+            false,
+            "Consolas",
+        );
+        assert!(
+            !windows_stock
+                .iter()
+                .any(|family| family.eq_ignore_ascii_case("Inter Variable")),
+            "Windows picker should not advertise unbundled Inter Variable when not installed"
+        );
+
+        let windows_user_installed = assemble_font_families(
+            ["Segoe UI".to_string(), "Inter Variable".to_string()],
+            &["Segoe UI", "Microsoft YaHei UI"],
+            false,
+            "Consolas",
+        );
+        assert!(
+            windows_user_installed
+                .iter()
+                .any(|family| family == "Inter Variable"),
+            "Windows picker should still list Inter Variable if installed in system fonts"
+        );
+
+        let non_windows =
+            assemble_font_families(["SF Pro".to_string()], &[".SystemUIFont"], true, "Menlo");
+        assert!(
+            non_windows.iter().any(|family| family == "Inter Variable"),
+            "non-Windows platforms should keep bundled Inter Variable in the picker"
         );
     }
 

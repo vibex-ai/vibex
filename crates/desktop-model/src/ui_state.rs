@@ -461,8 +461,16 @@ pub struct FontSetting {
 
 impl FontSetting {
     fn interface_default() -> Self {
+        // DirectWrite on Windows rejects the bundled WOFF2 `Inter Variable`
+        // faces; defaulting to `None` resolves to `.SystemUIFont` (Segoe UI /
+        // Microsoft YaHei UI) instead of falling back to the bundled monospace
+        // face. Non-Windows platforms continue to default to `Inter Variable`.
+        #[cfg(target_os = "windows")]
+        let family = None;
+        #[cfg(not(target_os = "windows"))]
+        let family = Some("Inter Variable".to_string());
         Self {
-            family: Some("Inter Variable".to_string()),
+            family,
             size: 14,
             weight: 400,
         }

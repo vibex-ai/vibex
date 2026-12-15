@@ -184,6 +184,79 @@ pub fn default_mono_font_family() -> gpui::SharedString {
     }
 }
 
+/// Virtual family GPUI maps to the active platform's native UI font
+/// (`Segoe UI` / `Microsoft YaHei UI` on Windows via DirectWrite,
+/// `.AppleSystemUIFont` on macOS, and the bounded sans fallback on Linux).
+pub const SYSTEM_UI_FONT_FAMILY: &str = ".SystemUIFont";
+
+/// Filters a persisted interface-font selection against the families available
+/// on the current platform.
+///
+/// On Windows, DirectWrite rejects the bundled WOFF2 `Inter Variable` faces.
+/// When persisted state from an earlier install (or a Linux headless runtime)
+/// still names `"Inter Variable"` and no family by that name is installed,
+/// treat the selection as `None` (System UI) rather than letting GPUI's
+/// missing-font cascade hijack the UI onto `Lilex`.
+pub fn effective_interface_font_selection<'a>(
+    configured: Option<&'a str>,
+    available_families: &[String],
+) -> Option<&'a str> {
+    effective_interface_font_selection_with(
+        configured,
+        cfg!(target_os = "windows"),
+        available_families,
+    )
+}
+
+fn effective_interface_font_selection_with<'a>(
+    configured: Option<&'a str>,
+    require_installed_bundled_inter: bool,
+    available_families: &[String],
+) -> Option<&'a str> {
+    let family = configured?.trim();
+    if family.is_empty() {
+        return None;
+    }
+    if require_installed_bundled_inter
+        && family.eq_ignore_ascii_case(INTERFACE_TYPOGRAPHY.family)
+        && !available_families
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(family))
+    {
+        return None;
+    }
+    Some(family)
+}
+
+fn resolve_interface_font_family_with(
+    configured: Option<&str>,
+    require_installed_bundled_inter: bool,
+    available_families: &[String],
+) -> gpui::SharedString {
+    effective_interface_font_selection_with(
+        configured,
+        require_installed_bundled_inter,
+        available_families,
+    )
+    .unwrap_or(SYSTEM_UI_FONT_FAMILY)
+    .to_string()
+    .into()
+}
+
+fn resolve_interface_font_family(configured: Option<&str>, cx: &App) -> gpui::SharedString {
+    let Some(family) = configured
+        .map(str::trim)
+        .filter(|family| !family.is_empty())
+    else {
+        return SYSTEM_UI_FONT_FAMILY.into();
+    };
+    if cfg!(target_os = "windows") && family.eq_ignore_ascii_case(INTERFACE_TYPOGRAPHY.family) {
+        let available = cx.text_system().all_font_names();
+        return resolve_interface_font_family_with(Some(family), true, &available);
+    }
+    family.to_string().into()
+}
+
 fn shared_code_font_family() -> gpui::SharedString {
     match CODE_TYPOGRAPHY.family {
         "platform_monospace" => default_mono_font_family(),
@@ -501,18 +574,14 @@ pub fn apply_appearance(
     set_user_reduced_motion(appearance.reduced_motion, cx);
     set_pause_inactive_animation(appearance.pause_inactive_animation, cx);
     let cursor_blink = cursor_blink_policy(appearance);
+    let interface_font_family =
+        resolve_interface_font_family(appearance.interface_font.family.as_deref(), cx);
     Theme::update(cx, |theme| {
         // The caret is the one animation the user cannot see turned off
         // anywhere else: every input draws it, so the reduce-motion preference
         // has to reach the kit's own policy rather than the app's transitions.
         theme.cursor_blink = cursor_blink;
-        theme.font_family = appearance
-            .interface_font
-            .family
-            .as_deref()
-            .unwrap_or(INTERFACE_TYPOGRAPHY.family)
-            .to_string()
-            .into();
+        theme.font_family = interface_font_family;
         theme.font_size = scaled_font_size(
             appearance.interface_font.size,
             appearance.window_scale_percent,
@@ -1376,6 +1445,59 @@ mod tests {
         assert_eq!(
             crate::platform::bounded_text::bundled_code_family(),
             default.as_ref()
+        );
+    }
+
+    #[test]
+    fn system_ui_selection_resolves_to_virtual_system_font() {
+        assert_eq!(
+            resolve_interface_font_family_with(None, false, &[]).as_ref(),
+            SYSTEM_UI_FONT_FAMILY
+        );
+        assert_eq!(
+            resolve_interface_font_family_with(Some("   "), true, &[]).as_ref(),
+            SYSTEM_UI_FONT_FAMILY
+        );
+    }
+
+    #[test]
+    fn windows_upgrade_fallback_maps_missing_inter_variable_to_system_ui() {
+        let stock_windows = vec!["Segoe UI".to_string(), "Microsoft YaHei UI".to_string()];
+        assert_eq!(
+            effective_interface_font_selection_with(Some("Inter Variable"), true, &stock_windows),
+            None
+        );
+        assert_eq!(
+            resolve_interface_font_family_with(Some("Inter Variable"), true, &stock_windows)
+                .as_ref(),
+            SYSTEM_UI_FONT_FAMILY
+        );
+        // Explicit user-selected Windows fonts remain untouched.
+        assert_eq!(
+            resolve_interface_font_family_with(Some("Segoe UI"), true, &stock_windows).as_ref(),
+            "Segoe UI"
+        );
+
+        // If a Windows user manually installed Inter Variable (TTF), respect it.
+        let with_installed_inter = vec!["Segoe UI".to_string(), "Inter Variable".to_string()];
+        assert_eq!(
+            effective_interface_font_selection_with(
+                Some("Inter Variable"),
+                true,
+                &with_installed_inter
+            ),
+            Some("Inter Variable")
+        );
+        assert_eq!(
+            resolve_interface_font_family_with(Some("Inter Variable"), true, &with_installed_inter)
+                .as_ref(),
+            "Inter Variable"
+        );
+
+        // Non-Windows platforms keep bundled Inter Variable unconditionally.
+        assert_eq!(
+            resolve_interface_font_family_with(Some("Inter Variable"), false, &[]).as_ref(),
+            "Inter Variable"
         );
     }
 }
