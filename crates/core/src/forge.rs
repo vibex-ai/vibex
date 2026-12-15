@@ -486,6 +486,45 @@ pub struct ForgeReleaseSummary {
     pub published_at_ms: Option<i64>,
 }
 
+/// Downloadable binary or file asset attached to a release.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeReleaseAsset {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    pub size_bytes: u64,
+    pub download_count: u64,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub digest: Option<String>,
+    pub download_url: String,
+    #[serde(default)]
+    pub updated_at_ms: Option<i64>,
+}
+
+/// Full release detail including Markdown release notes and downloadable assets.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeReleaseDetail {
+    pub summary: ForgeReleaseSummary,
+    pub body: String,
+    #[serde(default)]
+    pub author_login: Option<String>,
+    #[serde(default)]
+    pub target_commitish: Option<String>,
+    #[serde(default)]
+    pub created_at_ms: Option<i64>,
+    #[serde(default)]
+    pub tarball_url: Option<String>,
+    #[serde(default)]
+    pub zipball_url: Option<String>,
+    #[serde(default)]
+    pub assets: Vec<ForgeReleaseAsset>,
+}
+
 /// Redacted & classified failed CI log tail.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -830,6 +869,24 @@ pub struct SubmitReviewInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct ReplyReviewThreadInput {
+    pub repo: ForgeRepoRef,
+    pub pr_number: u64,
+    pub thread_id: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetReviewThreadResolvedInput {
+    pub repo: ForgeRepoRef,
+    pub pr_number: u64,
+    pub thread_id: String,
+    pub resolved: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct PostCommentInput {
     pub repo: ForgeRepoRef,
     pub entity_kind: ForgeEntityKind,
@@ -1082,6 +1139,11 @@ pub enum RemoteForgeAction {
         repo: Option<ForgeRepoRef>,
         limit: u32,
     },
+    GetRelease {
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        tag_name: String,
+    },
     ListProjectBoards {
         workspace_id: Option<WorkspaceId>,
         repo: Option<ForgeRepoRef>,
@@ -1094,6 +1156,14 @@ pub enum RemoteForgeAction {
     SubmitReview {
         idempotency_key: String,
         input: SubmitReviewInput,
+    },
+    ReplyReviewThread {
+        idempotency_key: String,
+        input: ReplyReviewThreadInput,
+    },
+    SetReviewThreadResolved {
+        idempotency_key: String,
+        input: SetReviewThreadResolvedInput,
     },
     MergeChangeRequest {
         idempotency_key: String,
@@ -1179,6 +1249,7 @@ impl RemoteForgeAction {
                 | Self::ListCiRunJobs { .. }
                 | Self::GetFailedLogTail { .. }
                 | Self::ListReleases { .. }
+                | Self::GetRelease { .. }
                 | Self::ListProjectBoards { .. }
                 | Self::ListReviewDrafts { .. }
                 | Self::ListSessionLinks { .. }

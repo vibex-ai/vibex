@@ -15,9 +15,10 @@ use vibex_core::{
     CreateChangeRequestInput, CreateIssueInput, ForgeCapabilities, ForgeCheckRun, ForgeCiJob,
     ForgeCiStep, ForgeComment, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeIssueSummary,
     ForgeKind, ForgeProjectBoard, ForgeProjectColumn, ForgeProjectItem, ForgeReadiness,
-    ForgeReleaseSummary, ForgeRepoRef, ForgeReview, ForgeReviewThread, ForgeWorkflowRun,
-    IssueListQuery, IssuePage, MergeChangeRequestInput, MergeMethod, PostCommentInput,
-    RedactedLogTail, RerunCiInput, ReviewEvent, SubmitReviewInput,
+    ForgeReleaseAsset, ForgeReleaseDetail, ForgeReleaseSummary, ForgeRepoRef, ForgeReview,
+    ForgeReviewThread, ForgeWorkflowRun, IssueListQuery, IssuePage, MergeChangeRequestInput,
+    MergeMethod, PostCommentInput, RedactedLogTail, ReplyReviewThreadInput, RerunCiInput,
+    ReviewEvent, SetReviewThreadResolvedInput, SubmitReviewInput,
 };
 
 use crate::cli_runner::{CliOutput, CliRequest, CliRunner};
@@ -252,6 +253,51 @@ impl GhForgeProvider {
                 exit_code: Some(1),
                 message: redact_text(&msg),
                 definitely_not_executed: true,
+            });
+        }
+        Ok(parsed)
+    }
+
+    async fn run_graphql_mutation(
+        &self,
+        repo: &ForgeRepoRef,
+        query: &str,
+        variables: Value,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<Value> {
+        let payload = serde_json::json!({
+            "query": query,
+            "variables": variables,
+        });
+        let stdin = serde_json::to_vec(&payload).map_err(|e| {
+            ForgeError::ParseError(format!("failed to encode graphql payload: {e}"))
+        })?;
+        let args = vec![
+            "api".to_string(),
+            "graphql".to_string(),
+            "--hostname".to_string(),
+            repo.host.clone(),
+            "--input".to_string(),
+            "-".to_string(),
+        ];
+
+        let out = self
+            .run_gh(&repo.host, args, Some(stdin), None, ctx, true)
+            .await?;
+        let parsed: Value = serde_json::from_str(&out.stdout)
+            .map_err(|e| ForgeError::ParseError(format!("invalid graphql mutation JSON: {e}")))?;
+        if let Some(errors) = parsed.get("errors").and_then(Value::as_array)
+            && !errors.is_empty()
+        {
+            let msg = errors
+                .iter()
+                .filter_map(|e| e.get("message").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(ForgeError::CommandFailed {
+                exit_code: Some(1),
+                message: redact_text(&msg),
+                definitely_not_executed: false,
             });
         }
         Ok(parsed)
@@ -935,6 +981,132 @@ query($owner: String!, $name: String!, $headRefName: String!) {
         })
     }
 
+    async fn reply_review_thread(
+        &self,
+        input: &ReplyReviewThreadInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        let thread_id = input.thread_id.trim();
+        let raw_body = input.body.trim();
+        if thread_id.is_empty() {
+            return Err(ForgeError::PolicyRejected(
+                "review thread id must not be empty".to_string(),
+            ));
+        }
+        if raw_body.is_empty() {
+            return Err(ForgeError::PolicyRejected(
+                "review thread reply body must not be empty".to_string(),
+            ));
+        }
+
+        let body = match ctx.op_marker.as_deref() {
+            Some(marker) => append_op_marker(raw_body, marker),
+            None => raw_body.to_string(),
+        };
+
+        const MUTATION_REPLY: &str = r#"
+mutation($threadId: ID!, $body: String!) {
+  addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) {
+    comment {
+      id
+      url
+    }
+  }
+}
+"#;
+        let json = self
+            .run_graphql_mutation(
+                &input.repo,
+                MUTATION_REPLY,
+                serde_json::json!({
+                    "threadId": thread_id,
+                    "body": body,
+                }),
+                ctx,
+            )
+            .await?;
+
+        let html_url = json["data"]["addPullRequestReviewThreadReply"]["comment"]["url"]
+            .as_str()
+            .map(String::from)
+            .or_else(|| {
+                Some(format!(
+                    "https://{}/{}/pull/{}",
+                    input.repo.host,
+                    input.repo.full_name(),
+                    input.pr_number
+                ))
+            });
+
+        Ok(RemoteWriteOutcome {
+            entity_number: Some(input.pr_number),
+            html_url,
+            message: Some("Review reply posted".to_string()),
+        })
+    }
+
+    async fn set_review_thread_resolved(
+        &self,
+        input: &SetReviewThreadResolvedInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        let thread_id = input.thread_id.trim();
+        if thread_id.is_empty() {
+            return Err(ForgeError::PolicyRejected(
+                "review thread id must not be empty".to_string(),
+            ));
+        }
+
+        const MUTATION_RESOLVE: &str = r#"
+mutation($threadId: ID!) {
+  resolveReviewThread(input: { threadId: $threadId }) {
+    thread {
+      id
+      isResolved
+    }
+  }
+}
+"#;
+        const MUTATION_UNRESOLVE: &str = r#"
+mutation($threadId: ID!) {
+  unresolveReviewThread(input: { threadId: $threadId }) {
+    thread {
+      id
+      isResolved
+    }
+  }
+}
+"#;
+
+        let query = if input.resolved {
+            MUTATION_RESOLVE
+        } else {
+            MUTATION_UNRESOLVE
+        };
+        self.run_graphql_mutation(
+            &input.repo,
+            query,
+            serde_json::json!({ "threadId": thread_id }),
+            ctx,
+        )
+        .await?;
+
+        Ok(RemoteWriteOutcome {
+            entity_number: Some(input.pr_number),
+            html_url: Some(format!(
+                "https://{}/{}/pull/{}",
+                input.repo.host,
+                input.repo.full_name(),
+                input.pr_number
+            )),
+            message: Some(if input.resolved {
+                "Review thread resolved".to_string()
+            } else {
+                "Review thread reopened".to_string()
+            }),
+        })
+    }
+
     async fn merge_change_request(
         &self,
         input: &MergeChangeRequestInput,
@@ -1549,6 +1721,37 @@ impl ReleaseProvider for GhForgeProvider {
             })
             .collect();
         Ok(items)
+    }
+
+    async fn get_release(
+        &self,
+        repo: &ForgeRepoRef,
+        tag_name: &str,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<ForgeReleaseDetail> {
+        let tag = tag_name.trim();
+        if tag.is_empty() {
+            return Err(ForgeError::PolicyRejected(
+                "release tag name must not be empty".to_string(),
+            ));
+        }
+        let args = vec![
+            "release".to_string(),
+            "view".to_string(),
+            tag.to_string(),
+            "--repo".to_string(),
+            Self::gh_repo_arg(repo),
+            "--json".to_string(),
+            "tagName,name,body,author,assets,isDraft,isPrerelease,createdAt,publishedAt,url,targetCommitish,tarballUrl,zipballUrl".to_string(),
+        ];
+        let dedup = format!("gh:release_detail:{}:{tag}", repo.repo_key());
+        let out = self
+            .run_gh(&repo.host, args, None, Some(dedup), ctx, false)
+            .await?;
+
+        let val: Value = serde_json::from_str(&out.stdout)
+            .map_err(|e| ForgeError::ParseError(format!("invalid gh release view JSON: {e}")))?;
+        parse_release_detail(repo, &val)
     }
 }
 
@@ -2197,6 +2400,114 @@ fn summarize_gh_missing_scope_error(host: &str, raw: &str) -> Option<String> {
     ))
 }
 
+fn parse_release_detail(repo: &ForgeRepoRef, val: &Value) -> ForgeResult<ForgeReleaseDetail> {
+    let tag_name = val["tagName"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ForgeError::ParseError("missing tagName in release detail".to_string()))?
+        .to_string();
+    let name = val["name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&tag_name)
+        .to_string();
+    let html_url = val["url"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            format!(
+                "https://{}/{}/releases/tag/{tag_name}",
+                repo.host,
+                repo.full_name()
+            )
+        });
+    let published_at_ms = val["publishedAt"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| parse_iso_ms(Some(s)));
+    let created_at_ms = val["createdAt"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| parse_iso_ms(Some(s)));
+    let author_login = val["author"]["login"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let target_commitish = val["targetCommitish"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let tarball_url = val["tarballUrl"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let zipball_url = val["zipballUrl"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let assets = val["assets"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    let name = a["name"].as_str()?.to_string();
+                    let download_url = a["url"].as_str().filter(|s| !s.is_empty())?.to_string();
+                    let id = a["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&name)
+                        .to_string();
+                    Some(ForgeReleaseAsset {
+                        id,
+                        name,
+                        label: a["label"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(String::from),
+                        size_bytes: a["size"].as_u64().unwrap_or(0),
+                        download_count: a["downloadCount"].as_u64().unwrap_or(0),
+                        content_type: a["contentType"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(String::from),
+                        digest: a["digest"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(String::from),
+                        download_url,
+                        updated_at_ms: a["updatedAt"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| parse_iso_ms(Some(s))),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(ForgeReleaseDetail {
+        summary: ForgeReleaseSummary {
+            repo: repo.clone(),
+            tag_name,
+            name,
+            is_draft: val["isDraft"].as_bool().unwrap_or(false),
+            is_prerelease: val["isPrerelease"].as_bool().unwrap_or(false),
+            is_latest: val["isLatest"].as_bool().unwrap_or(false),
+            html_url,
+            published_at_ms,
+        },
+        body: val["body"].as_str().unwrap_or_default().to_string(),
+        author_login,
+        target_commitish,
+        created_at_ms,
+        tarball_url,
+        zipball_url,
+        assets,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2523,5 +2834,119 @@ mod tests {
         assert_eq!(parsed[1].job_id, 9002);
         assert_eq!(parsed[1].state, CheckRollupState::Pending);
         assert_eq!(parsed[1].duration_ms, None);
+    }
+
+    #[test]
+    fn parse_release_detail_extracts_body_author_and_assets() {
+        let json = serde_json::json!({
+            "tagName": "v0.1.15",
+            "name": "Vibex v0.1.15",
+            "body": "## Highlights\n- Improved Repo Hub\n",
+            "author": { "login": "stillmoon" },
+            "targetCommitish": "main",
+            "isDraft": false,
+            "isPrerelease": false,
+            "createdAt": "2026-12-13T17:00:00Z",
+            "publishedAt": "2026-12-13T17:31:31Z",
+            "url": "https://github.com/vibex-ai/vibex/releases/tag/v0.1.15",
+            "tarballUrl": "https://api.github.com/repos/vibex-ai/vibex/tarball/v0.1.15",
+            "zipballUrl": "https://api.github.com/repos/vibex-ai/vibex/zipball/v0.1.15",
+            "assets": [
+                {
+                    "id": "RA_1",
+                    "name": "vibex-0.1.15-macos-arm64.dmg",
+                    "label": "macOS Apple Silicon",
+                    "size": 52_428_800,
+                    "downloadCount": 128,
+                    "contentType": "application/x-apple-diskimage",
+                    "digest": "sha256:abcdef123456",
+                    "url": "https://github.com/vibex-ai/vibex/releases/download/v0.1.15/vibex-0.1.15-macos-arm64.dmg",
+                    "updatedAt": "2026-12-13T17:31:33Z"
+                }
+            ]
+        });
+
+        let detail = parse_release_detail(&sample_repo(), &json).expect("release detail");
+        assert_eq!(detail.summary.tag_name, "v0.1.15");
+        assert_eq!(detail.summary.name, "Vibex v0.1.15");
+        assert_eq!(detail.author_login.as_deref(), Some("stillmoon"));
+        assert_eq!(detail.target_commitish.as_deref(), Some("main"));
+        assert!(detail.body.contains("## Highlights"));
+        assert_eq!(detail.assets.len(), 1);
+        assert_eq!(detail.assets[0].name, "vibex-0.1.15-macos-arm64.dmg");
+        assert_eq!(
+            detail.assets[0].label.as_deref(),
+            Some("macOS Apple Silicon")
+        );
+        assert_eq!(detail.assets[0].size_bytes, 52_428_800);
+        assert_eq!(detail.assets[0].download_count, 128);
+        assert_eq!(
+            detail.assets[0].digest.as_deref(),
+            Some("sha256:abcdef123456")
+        );
+    }
+
+    #[tokio::test]
+    async fn review_thread_reply_and_resolve_mutations_validate_and_dispatch() {
+        let mock = Arc::new(MockCliRunner::new());
+        mock.push_ok_json(
+            "graphql",
+            r#"{"data":{"addPullRequestReviewThreadReply":{"comment":{"id":"PRRC_1","url":"https://github.com/vibex-ai/vibex/pull/65#discussion_r1"}}}}"#,
+        );
+        mock.push_ok_json(
+            "graphql",
+            r#"{"data":{"resolveReviewThread":{"thread":{"id":"PRRT_1","isResolved":true}}}}"#,
+        );
+        let provider = GhForgeProvider::new(mock.clone(), Arc::new(RateLimitBreaker::new()));
+
+        let err = provider
+            .reply_review_thread(
+                &ReplyReviewThreadInput {
+                    repo: sample_repo(),
+                    pr_number: 65,
+                    thread_id: "PRRT_1".to_string(),
+                    body: "   ".to_string(),
+                },
+                &ForgeCallContext::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ForgeError::PolicyRejected(_)));
+
+        let reply_outcome = provider
+            .reply_review_thread(
+                &ReplyReviewThreadInput {
+                    repo: sample_repo(),
+                    pr_number: 65,
+                    thread_id: "PRRT_1".to_string(),
+                    body: "Fixed in the latest commit.".to_string(),
+                },
+                &ForgeCallContext::default(),
+            )
+            .await
+            .expect("reply outcome");
+        assert_eq!(reply_outcome.entity_number, Some(65));
+        assert_eq!(
+            reply_outcome.html_url.as_deref(),
+            Some("https://github.com/vibex-ai/vibex/pull/65#discussion_r1")
+        );
+
+        let resolve_outcome = provider
+            .set_review_thread_resolved(
+                &SetReviewThreadResolvedInput {
+                    repo: sample_repo(),
+                    pr_number: 65,
+                    thread_id: "PRRT_1".to_string(),
+                    resolved: true,
+                },
+                &ForgeCallContext::default(),
+            )
+            .await
+            .expect("resolve outcome");
+        assert_eq!(resolve_outcome.entity_number, Some(65));
+        assert_eq!(
+            resolve_outcome.message.as_deref(),
+            Some("Review thread resolved")
+        );
     }
 }

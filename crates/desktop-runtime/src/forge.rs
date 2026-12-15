@@ -17,11 +17,12 @@ use vibex_core::{
     CreateIssueInput, DispatchIssueToBotInput, DispatchedBotItemSummary, ForgeActionReceipt,
     ForgeActionState, ForgeCapabilities, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail,
     ForgeKind, ForgeLedgerReconcileSummary, ForgeLinkSource, ForgeLinkStrength, ForgeProjectBoard,
-    ForgeReadiness, ForgeReleaseSummary, ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft,
-    ForgeWorkspaceBinding, GitWorktreeCreateRequest, GitWorktreeDiscardRequest, IssueListQuery,
-    IssuePage, LinkSessionForgeInput, MergeChangeRequestInput, MergeCleanupDecisionInput,
-    MergeCleanupOffer, MergeCleanupStatus, PostCommentInput, PreviewPrInput, PreviewPrOutcome,
-    RedactedLogTail, RequestId, RerunCiInput, SessionForgeLink, SubmitReviewInput,
+    ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary, ForgeRepoConventions, ForgeRepoRef,
+    ForgeReviewDraft, ForgeWorkspaceBinding, GitWorktreeCreateRequest, GitWorktreeDiscardRequest,
+    IssueListQuery, IssuePage, LinkSessionForgeInput, MergeChangeRequestInput,
+    MergeCleanupDecisionInput, MergeCleanupOffer, MergeCleanupStatus, PostCommentInput,
+    PreviewPrInput, PreviewPrOutcome, RedactedLogTail, ReplyReviewThreadInput, RequestId,
+    RerunCiInput, SessionForgeLink, SetReviewThreadResolvedInput, SubmitReviewInput,
     TeardownPrPreviewInput, VibexError, VibexResult, VibexSessionId, WorkspaceId,
     managed_worktree_name_slug, unix_timestamp_ms,
 };
@@ -933,6 +934,39 @@ impl ForgeHandle {
         }
     }
 
+    pub async fn get_release(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        tag_name: &str,
+    ) -> VibexResult<ForgeReleaseDetail> {
+        let (repo, ctx) = self.resolve_repo_and_ctx(workspace_id, repo).await?;
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let rel = provider
+            .releases()
+            .ok_or_else(|| VibexError::capability("forge_unsupported", "Releases not supported"))?;
+        let cache_key = format!("release_detail:{tag_name}");
+        match rel.get_release(&repo, tag_name, &ctx).await {
+            Ok(detail) => {
+                self.save_snapshot(
+                    &repo.repo_key(),
+                    "release_detail",
+                    &cache_key,
+                    &detail,
+                    DETAIL_CACHE_TTL_MS,
+                );
+                Ok(detail)
+            }
+            Err(err) => self
+                .load_cached::<ForgeReleaseDetail>(&repo.repo_key(), "release_detail", &cache_key)
+                .ok_or_else(|| err.into_vibex_error()),
+        }
+    }
+
     pub async fn list_project_boards(
         &self,
         workspace_id: Option<&WorkspaceId>,
@@ -1134,6 +1168,77 @@ impl ForgeHandle {
             |ctx| {
                 let input_ref = &input;
                 Box::pin(async move { cr.close_change_request(input_ref, &ctx).await })
+            },
+        )
+        .await
+    }
+
+    pub async fn reply_review_thread(
+        &self,
+        idempotency_key: &str,
+        input: ReplyReviewThreadInput,
+    ) -> VibexResult<ForgeActionReceipt> {
+        let repo = input.repo.clone();
+        let pr_number = input.pr_number;
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let cr = provider
+            .change_requests()
+            .ok_or_else(|| VibexError::capability("forge_unsupported", "PRs not supported"))?;
+        let call_ctx = self.call_context_for_repo(&repo);
+
+        self.execute_ledger_write(
+            idempotency_key,
+            "reply_review_thread",
+            &repo,
+            Some(pr_number),
+            None,
+            ForgeEntityKind::Pr,
+            &call_ctx,
+            |ctx| {
+                let input_ref = &input;
+                Box::pin(async move { cr.reply_review_thread(input_ref, &ctx).await })
+            },
+        )
+        .await
+    }
+
+    pub async fn set_review_thread_resolved(
+        &self,
+        idempotency_key: &str,
+        input: SetReviewThreadResolvedInput,
+    ) -> VibexResult<ForgeActionReceipt> {
+        let repo = input.repo.clone();
+        let pr_number = input.pr_number;
+        let action_name = if input.resolved {
+            "resolve_review_thread"
+        } else {
+            "unresolve_review_thread"
+        };
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let cr = provider
+            .change_requests()
+            .ok_or_else(|| VibexError::capability("forge_unsupported", "PRs not supported"))?;
+        let call_ctx = self.call_context_for_repo(&repo);
+
+        self.execute_ledger_write(
+            idempotency_key,
+            action_name,
+            &repo,
+            Some(pr_number),
+            None,
+            ForgeEntityKind::Pr,
+            &call_ctx,
+            |ctx| {
+                let input_ref = &input;
+                Box::pin(async move { cr.set_review_thread_resolved(input_ref, &ctx).await })
             },
         )
         .await
@@ -2809,6 +2914,14 @@ impl vibex_remote::RemoteForgeService for ForgeHandle {
                 self.list_releases(workspace_id.as_ref(), repo, limit)
                     .await?,
             )),
+            A::GetRelease {
+                workspace_id,
+                repo,
+                tag_name,
+            } => encode(serde_json::to_value(
+                self.get_release(workspace_id.as_ref(), repo, &tag_name)
+                    .await?,
+            )),
             A::ListProjectBoards {
                 workspace_id,
                 repo,
@@ -2828,6 +2941,19 @@ impl vibex_remote::RemoteForgeService for ForgeHandle {
                 input,
             } => encode(serde_json::to_value(
                 self.submit_review(&idempotency_key, input).await?,
+            )),
+            A::ReplyReviewThread {
+                idempotency_key,
+                input,
+            } => encode(serde_json::to_value(
+                self.reply_review_thread(&idempotency_key, input).await?,
+            )),
+            A::SetReviewThreadResolved {
+                idempotency_key,
+                input,
+            } => encode(serde_json::to_value(
+                self.set_review_thread_resolved(&idempotency_key, input)
+                    .await?,
             )),
             A::MergeChangeRequest {
                 idempotency_key,

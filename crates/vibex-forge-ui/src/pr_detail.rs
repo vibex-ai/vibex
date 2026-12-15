@@ -7,14 +7,14 @@
 //! - Borderless `surface_subtle` Markdown plates via `nsh_base::text_view`
 //! - Clean unified diff viewer with line-anchored local review drafts
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_core::{
     ChangeRequestDetail, ChangeRequestState, ChangeRequestSummary, CheckRollupState, ForgeComment,
-    ForgeDiffFile, ForgeReview, ReviewEvent,
+    ForgeDiffFile, ForgeReview, ForgeReviewThread, ReviewEvent,
 };
 use vibex_ui::{
     PrStackInfo, build_quote_diff_snippet, build_quote_review_thread_snippet, compute_pr_stacks,
@@ -46,6 +46,10 @@ pub struct PrDetailSignals {
     pub focused_diff_file: Signal<Option<String>>,
     pub expanded_diff_files: Signal<HashSet<String>>,
     pub collapsed_dirs: Signal<HashSet<String>>,
+    pub reply_thread_id: Signal<Option<String>>,
+    pub reply_thread_body: Signal<String>,
+    pub show_resolved_threads: Signal<bool>,
+    pub expanded_resolved_threads: Signal<HashSet<String>>,
 }
 
 impl PrDetailSignals {
@@ -61,6 +65,10 @@ impl PrDetailSignals {
             focused_diff_file: signal(None),
             expanded_diff_files: signal(HashSet::new()),
             collapsed_dirs: signal(HashSet::new()),
+            reply_thread_id: signal(None),
+            reply_thread_body: signal(String::new()),
+            show_resolved_threads: signal(false),
+            expanded_resolved_threads: signal(HashSet::new()),
         }
     }
 
@@ -74,6 +82,10 @@ impl PrDetailSignals {
         self.focused_diff_file.set(None);
         self.expanded_diff_files.set(HashSet::new());
         self.collapsed_dirs.set(HashSet::new());
+        self.reply_thread_id.set(None);
+        self.reply_thread_body.set(String::new());
+        self.show_resolved_threads.set(false);
+        self.expanded_resolved_threads.set(HashSet::new());
     }
 }
 
@@ -594,7 +606,7 @@ pub fn render_pr_detail(
             .min_h(px(0.0))
             .min_w(px(0.0))
             .flex_row()
-            .child(render_pr_file_tree(snap, theme, signals))
+            .child(render_pr_file_tree(detail, snap, theme, signals))
             .child(
                 scroll()
                     .flex_1()
@@ -826,6 +838,431 @@ impl PrTimelineItem<'_> {
     }
 }
 
+fn render_review_thread_card(
+    thread: &ForgeReviewThread,
+    pr_num: u64,
+    snap: &ForgeHubSnapshot,
+    theme: ForgeTheme,
+    bridge: Arc<ForgeHubBridge>,
+    signals: PrDetailSignals,
+    allow_jump_to_file: bool,
+) -> View {
+    let locale = snap.locale;
+    let location = match thread.line {
+        Some(ln) => format!("{}:{ln}", thread.path),
+        None => thread.path.clone(),
+    };
+    let (status_label, status_color) = if thread.is_resolved {
+        (locale.tr("Resolved", "已解决", "已解決"), theme.success)
+    } else if thread.is_outdated {
+        (locale.tr("Outdated", "已过时", "已過時"), theme.fg_muted)
+    } else {
+        (locale.tr("Unresolved", "待处理", "待處理"), theme.warning)
+    };
+
+    let thread_id = thread.id.clone();
+    let thread_id_reply_toggle = thread.id.clone();
+    let thread_id_resolve = thread.id.clone();
+    let thread_id_submit = thread.id.clone();
+    let thread_path = thread.path.clone();
+    let thread_path_jump = thread.path.clone();
+    let thread_line = thread.line;
+    let is_resolved = thread.is_resolved;
+    let is_replying = signals.reply_thread_id.get().as_deref() == Some(thread.id.as_str());
+
+    let first_author = thread
+        .comments
+        .first()
+        .map(|c| c.author_login.clone())
+        .unwrap_or_else(|| "reviewer".to_string());
+    let combined_body = thread
+        .comments
+        .iter()
+        .map(|c| format!("@{}: {}", c.author_login, c.body))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let b_quote = bridge.clone();
+    let b_resolve = bridge.clone();
+    let b_jump = bridge.clone();
+
+    let location_el: AnyElement = if allow_jump_to_file {
+        button()
+            .on_press(move || {
+                signals
+                    .focused_diff_file
+                    .set(Some(thread_path_jump.clone()));
+                b_jump.send(ForgeHubCommand::SelectPrSubTab(PrSubTab::Files));
+            })
+            .min_w(px(0.0))
+            .px(px(6.0))
+            .py(px(3.0))
+            .rounded(px(6.0))
+            .hover(move |s| s.bg(theme.surface_hover))
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                svg(icons::file_code())
+                    .size(px(12.0))
+                    .flex_shrink_0()
+                    .text_color(theme.fg_muted),
+            )
+            .child(
+                text(location)
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg)
+                    .truncate(),
+            )
+            .into_element()
+    } else {
+        let anchor_label = match (thread.line, thread.side.as_deref()) {
+            (Some(ln), Some(side)) if side.eq_ignore_ascii_case("LEFT") => format!("L{ln} · LEFT"),
+            (Some(ln), _) => format!("L{ln}"),
+            (None, _) => locale.tr("File note", "文件批注", "檔案批註").to_string(),
+        };
+        muted_chip(anchor_label, theme).into_element()
+    };
+
+    let mut header_left = view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .min_w(px(0.0))
+        .flex_1()
+        .child(location_el)
+        .child(status_pill(status_label, status_color, theme.dark));
+
+    if !allow_jump_to_file && thread.is_resolved {
+        let collapse_id = thread.id.clone();
+        header_left = header_left.child(ghost_btn(
+            locale.tr("Collapse", "收起", "收合"),
+            None,
+            false,
+            false,
+            theme,
+            move || {
+                let mut next = signals.expanded_resolved_threads.get_untracked();
+                next.remove(&collapse_id);
+                signals.expanded_resolved_threads.set(next);
+            },
+        ));
+    }
+
+    let header_actions = view()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .flex_shrink_0()
+        .child(ghost_btn(
+            locale.tr("Reply", "回复", "回覆"),
+            Some(icons::corner_down_right()),
+            is_replying,
+            false,
+            theme,
+            move || {
+                if signals.reply_thread_id.get_untracked().as_deref()
+                    == Some(thread_id_reply_toggle.as_str())
+                {
+                    signals.reply_thread_id.set(None);
+                } else {
+                    signals.reply_thread_body.set(String::new());
+                    signals
+                        .reply_thread_id
+                        .set(Some(thread_id_reply_toggle.clone()));
+                }
+            },
+        ))
+        .child(ghost_btn(
+            if is_resolved {
+                locale.tr("Reopen", "重新打开", "重新開啟")
+            } else {
+                locale.tr("Resolve", "解决", "解決")
+            },
+            Some(if is_resolved {
+                icons::refresh()
+            } else {
+                icons::check()
+            }),
+            false,
+            snap.busy_action,
+            theme,
+            move || {
+                b_resolve.send(ForgeHubCommand::SetReviewThreadResolved {
+                    pr_number: pr_num,
+                    thread_id: thread_id_resolve.clone(),
+                    resolved: !is_resolved,
+                });
+            },
+        ))
+        .child(ghost_btn(
+            locale.tr("Quote", "引用", "引用"),
+            Some(icons::quote()),
+            false,
+            false,
+            theme,
+            move || {
+                let snippet = build_quote_review_thread_snippet(
+                    pr_num,
+                    &thread_path,
+                    thread_line,
+                    &first_author,
+                    &combined_body,
+                    &thread_id,
+                );
+                b_quote.send(ForgeHubCommand::InsertComposerSnippet(snippet));
+            },
+        ));
+
+    let mut card = view()
+        .w_full()
+        .p(px(14.0))
+        .rounded(px(12.0))
+        .bg(if allow_jump_to_file {
+            theme.surface_subtle
+        } else {
+            theme.surface_card
+        })
+        .border(px(1.0))
+        .border_color(if thread.is_resolved {
+            theme.border_subtle
+        } else {
+            with_alpha(theme.warning, if theme.dark { 0.30 } else { 0.25 })
+        })
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(header_left)
+                .child(header_actions),
+        );
+
+    for comment in &thread.comments {
+        let c_rel = format_relative_time(comment.created_at_ms, snap.now_ms, locale);
+        card = card.child(
+            view()
+                .w_full()
+                .pt(px(8.0))
+                .border_t(px(1.0))
+                .border_color(theme.border_subtle)
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .min_w(px(0.0))
+                                .child(user_avatar(&comment.author_login, 18.0, theme))
+                                .child(
+                                    text(format!("@{}", comment.author_login))
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.fg_secondary)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(text(c_rel).text_size(px(11.0)).text_color(theme.fg_muted)),
+                )
+                .child(markdown_view(
+                    comment.body.clone(),
+                    "",
+                    theme,
+                    bridge.clone(),
+                )),
+        );
+    }
+
+    if is_replying {
+        let reply_val = signals.reply_thread_body.get();
+        let can_send = !snap.busy_action && !reply_val.trim().is_empty();
+        let b_send = bridge.clone();
+
+        card = card.child(
+            view()
+                .w_full()
+                .pt(px(10.0))
+                .border_t(px(1.0))
+                .border_color(theme.border_subtle)
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(8.0))
+                        .bg(theme.input_bg)
+                        .border(px(1.0))
+                        .border_color(theme.border)
+                        .child(
+                            input()
+                                .w_full()
+                                .value(reply_val)
+                                .placeholder(locale.tr(
+                                    "Write a reply (Markdown supported)",
+                                    "输入回复内容（支持 Markdown）",
+                                    "輸入回覆內容（支援 Markdown）",
+                                ))
+                                .placeholder_color(theme.fg_muted)
+                                .caret_color(theme.fg)
+                                .text_size(px(12.5))
+                                .text_color(theme.fg)
+                                .on_change(move |v: &str| {
+                                    signals.reply_thread_body.set(v.to_string());
+                                }),
+                        ),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(6.0))
+                        .child(ghost_btn(
+                            locale.tr("Cancel", "取消", "取消"),
+                            None,
+                            false,
+                            false,
+                            theme,
+                            move || {
+                                signals.reply_thread_id.set(None);
+                                signals.reply_thread_body.set(String::new());
+                            },
+                        ))
+                        .child(primary_btn(
+                            locale.tr("Reply", "发送回复", "送出回覆"),
+                            Some(icons::corner_down_right()),
+                            !can_send,
+                            theme,
+                            move || {
+                                let body = signals.reply_thread_body.get_untracked();
+                                if !body.trim().is_empty() {
+                                    b_send.send(ForgeHubCommand::ReplyReviewThread {
+                                        pr_number: pr_num,
+                                        thread_id: thread_id_submit.clone(),
+                                        body,
+                                    });
+                                    signals.reply_thread_body.set(String::new());
+                                    signals.reply_thread_id.set(None);
+                                }
+                            },
+                        )),
+                ),
+        );
+    }
+
+    card
+}
+
+fn render_collapsed_resolved_thread_row(
+    thread: &ForgeReviewThread,
+    pr_num: u64,
+    snap: &ForgeHubSnapshot,
+    theme: ForgeTheme,
+    bridge: Arc<ForgeHubBridge>,
+    signals: PrDetailSignals,
+) -> View {
+    let locale = snap.locale;
+    let first_author = thread
+        .comments
+        .first()
+        .map(|c| c.author_login.as_str())
+        .unwrap_or("reviewer");
+    let count = thread.comments.len();
+    let expand_id = thread.id.clone();
+    let reopen_id = thread.id.clone();
+    let b_reopen = bridge.clone();
+
+    view()
+        .w_full()
+        .px(px(12.0))
+        .py(px(7.0))
+        .rounded(px(9.0))
+        .bg(theme.surface_subtle)
+        .border(px(1.0))
+        .border_color(theme.border_subtle)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    svg(icons::check())
+                        .size(px(12.5))
+                        .flex_shrink_0()
+                        .text_color(theme.success),
+                )
+                .child(
+                    text(locale.tr_fmt(
+                        "Resolved conversation · @{author} · {n} comments",
+                        "已解决的评审讨论 · @{author} · {n} 条评论",
+                        "已解決的評審討論 · @{author} · {n} 則評論",
+                        &[
+                            ("author", first_author.to_string()),
+                            ("n", count.to_string()),
+                        ],
+                    ))
+                    .text_size(px(11.5))
+                    .text_color(theme.fg_muted)
+                    .truncate(),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .flex_shrink_0()
+                .child(ghost_btn(
+                    locale.tr("Show", "展开", "展開"),
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move || {
+                        let mut next = signals.expanded_resolved_threads.get_untracked();
+                        next.insert(expand_id.clone());
+                        signals.expanded_resolved_threads.set(next);
+                    },
+                ))
+                .child(ghost_btn(
+                    locale.tr("Reopen", "重新打开", "重新開啟"),
+                    Some(icons::refresh()),
+                    false,
+                    snap.busy_action,
+                    theme,
+                    move || {
+                        b_reopen.send(ForgeHubCommand::SetReviewThreadResolved {
+                            pr_number: pr_num,
+                            thread_id: reopen_id.clone(),
+                            resolved: false,
+                        });
+                    },
+                )),
+        )
+}
+
 fn render_pr_overview(
     mut col: View,
     detail: &ChangeRequestDetail,
@@ -890,7 +1327,15 @@ fn render_pr_overview(
 
     // Review threads
     if !detail.review_threads.is_empty() {
-        let mut threads_col = view().w_full().flex_col().gap(px(10.0)).child(
+        let unresolved_count = detail
+            .review_threads
+            .iter()
+            .filter(|t| !t.is_resolved)
+            .count();
+        let resolved_count = detail.review_threads.len().saturating_sub(unresolved_count);
+        let show_resolved = unresolved_count == 0 || signals.show_resolved_threads.get();
+
+        let mut section_left = view().flex_row().items_center().gap(px(8.0)).child(
             text(locale.tr_fmt(
                 "Review Threads ({n})",
                 "评审讨论 ({n})",
@@ -901,129 +1346,73 @@ fn render_pr_overview(
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.fg_muted),
         );
+        if unresolved_count > 0 {
+            section_left = section_left.child(status_pill(
+                locale.tr_fmt(
+                    "{n} unresolved",
+                    "{n} 待处理",
+                    "{n} 待處理",
+                    &[("n", unresolved_count.to_string())],
+                ),
+                theme.warning,
+                theme.dark,
+            ));
+        }
+
+        let mut section_header = view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(section_left);
+
+        if resolved_count > 0 && unresolved_count > 0 {
+            let currently_shown = signals.show_resolved_threads.get();
+            let toggle_label = if currently_shown {
+                locale.tr_fmt(
+                    "Hide resolved ({n})",
+                    "隐藏已解决 ({n})",
+                    "隱藏已解決 ({n})",
+                    &[("n", resolved_count.to_string())],
+                )
+            } else {
+                locale.tr_fmt(
+                    "Show resolved ({n})",
+                    "显示已解决 ({n})",
+                    "顯示已解決 ({n})",
+                    &[("n", resolved_count.to_string())],
+                )
+            };
+            section_header = section_header.child(ghost_btn(
+                toggle_label,
+                None,
+                currently_shown,
+                false,
+                theme,
+                move || signals.show_resolved_threads.set(!currently_shown),
+            ));
+        }
+
+        let mut threads_col = view()
+            .w_full()
+            .flex_col()
+            .gap(px(10.0))
+            .child(section_header);
 
         for thread in &detail.review_threads {
-            let location = match thread.line {
-                Some(ln) => format!("{}:{ln}", thread.path),
-                None => thread.path.clone(),
-            };
-            let (status_label, status_color) = if thread.is_resolved {
-                (locale.tr("Resolved", "已解决", "已解決"), theme.success)
-            } else if thread.is_outdated {
-                (locale.tr("Outdated", "已过时", "已過時"), theme.fg_muted)
-            } else {
-                (locale.tr("Unresolved", "待处理", "待處理"), theme.warning)
-            };
-
-            let thread_id = thread.id.clone();
-            let thread_path = thread.path.clone();
-            let thread_line = thread.line;
-            let first_author = thread
-                .comments
-                .first()
-                .map(|c| c.author_login.clone())
-                .unwrap_or_else(|| "reviewer".to_string());
-            let combined_body = thread
-                .comments
-                .iter()
-                .map(|c| format!("@{}: {}", c.author_login, c.body))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let b_quote = bridge.clone();
-
-            let mut card = view()
-                .w_full()
-                .p(px(14.0))
-                .rounded(px(12.0))
-                .bg(theme.surface_subtle)
-                .flex_col()
-                .gap(px(10.0))
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .min_w(px(0.0))
-                                .flex_1()
-                                .child(
-                                    text(location)
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.fg)
-                                        .truncate(),
-                                )
-                                .child(status_pill(status_label, status_color, theme.dark)),
-                        )
-                        .child(ghost_btn(
-                            locale.tr("Quote", "引用到输入框", "引用到輸入框"),
-                            Some(icons::quote()),
-                            false,
-                            false,
-                            theme,
-                            move || {
-                                let snippet = build_quote_review_thread_snippet(
-                                    pr_num,
-                                    &thread_path,
-                                    thread_line,
-                                    &first_author,
-                                    &combined_body,
-                                    &thread_id,
-                                );
-                                b_quote.send(ForgeHubCommand::InsertComposerSnippet(snippet));
-                            },
-                        )),
-                );
-
-            for comment in &thread.comments {
-                let c_rel = format_relative_time(comment.created_at_ms, snap.now_ms, locale);
-                card = card.child(
-                    view()
-                        .w_full()
-                        .pt(px(8.0))
-                        .border_t(px(1.0))
-                        .border_color(theme.border_subtle)
-                        .flex_col()
-                        .gap(px(5.0))
-                        .child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .min_w(px(0.0))
-                                        .child(user_avatar(&comment.author_login, 18.0, theme))
-                                        .child(
-                                            text(format!("@{}", comment.author_login))
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.fg_secondary)
-                                                .truncate(),
-                                        ),
-                                )
-                                .child(text(c_rel).text_size(px(11.0)).text_color(theme.fg_muted)),
-                        )
-                        .child(markdown_view(
-                            comment.body.clone(),
-                            "",
-                            theme,
-                            bridge.clone(),
-                        )),
-                );
+            if thread.is_resolved && !show_resolved {
+                continue;
             }
-            threads_col = threads_col.child(card);
+            threads_col = threads_col.child(render_review_thread_card(
+                thread,
+                pr_num,
+                snap,
+                theme,
+                bridge.clone(),
+                signals,
+                true,
+            ));
         }
 
         col = col.child(threads_col);
@@ -2135,6 +2524,7 @@ fn split_dir_and_name(path: &str) -> (&str, &str) {
 }
 
 fn render_pr_file_tree(
+    detail: &ChangeRequestDetail,
     snap: &ForgeHubSnapshot,
     theme: ForgeTheme,
     signals: PrDetailSignals,
@@ -2149,6 +2539,13 @@ fn render_pr_file_tree(
     let viewed_count = snap.selected_pr_diff.iter().filter(|f| f.viewed).count();
     let total_add: u32 = snap.selected_pr_diff.iter().map(|f| f.additions).sum();
     let total_del: u32 = snap.selected_pr_diff.iter().map(|f| f.deletions).sum();
+
+    let mut unresolved_by_file: HashMap<&str, usize> = HashMap::new();
+    for thread in &detail.review_threads {
+        if !thread.is_resolved {
+            *unresolved_by_file.entry(thread.path.as_str()).or_insert(0) += 1;
+        }
+    }
 
     let filtered_files: Vec<&ForgeDiffFile> = snap
         .selected_pr_diff
@@ -2427,6 +2824,33 @@ fn render_pr_file_tree(
                     .items_center()
                     .gap(px(4.0))
                     .flex_shrink_0();
+
+                if let Some(&unresolved_n) = unresolved_by_file.get(path.as_str()) {
+                    right_meta = right_meta.child(
+                        view()
+                            .px(px(5.0))
+                            .py(px(1.5))
+                            .rounded(px(999.0))
+                            .bg(with_alpha(
+                                theme.warning,
+                                if theme.dark { 0.20 } else { 0.14 },
+                            ))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.5))
+                            .child(
+                                svg(icons::message_square())
+                                    .size(px(9.5))
+                                    .text_color(theme.warning),
+                            )
+                            .child(
+                                text(unresolved_n.to_string())
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.warning),
+                            ),
+                    );
+                }
 
                 if file.viewed {
                     right_meta = right_meta
@@ -2808,12 +3232,26 @@ fn render_pr_files(
         );
     }
 
+    let mut threads_by_file: HashMap<&str, Vec<&ForgeReviewThread>> = HashMap::new();
+    for thread in &detail.review_threads {
+        threads_by_file
+            .entry(thread.path.as_str())
+            .or_default()
+            .push(thread);
+    }
+    let expanded_resolved = signals.expanded_resolved_threads.get();
+
     for file in visible_files {
         let path = file.path.clone();
         let viewed = file.viewed;
         let is_drafting = active_draft_file.as_deref() == Some(path.as_str());
         let is_focused = focused_file.as_deref() == Some(path.as_str());
         let is_expanded_full = is_focused || expanded_files.contains(&path);
+        let file_threads = threads_by_file
+            .get(path.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let unresolved_in_file = file_threads.iter().filter(|t| !t.is_resolved).count();
         let (badge_letter, badge_color) = diff_status_badge_meta(&file.status, theme);
         let display_path = match file.previous_path.as_deref() {
             Some(prev) if !prev.is_empty() && prev != path => format!("{prev} -> {path}"),
@@ -2832,6 +3270,73 @@ fn render_pr_files(
         let p_note = path.clone();
         let b_viewed = bridge.clone();
         let b_quote = bridge.clone();
+
+        let mut header_left = view()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .min_w(px(0.0))
+            .flex_1()
+            .child(
+                view()
+                    .size(px(18.0))
+                    .flex_shrink_0()
+                    .rounded(px(4.5))
+                    .bg(with_alpha(
+                        badge_color,
+                        if theme.dark { 0.18 } else { 0.13 },
+                    ))
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        text(badge_letter)
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(badge_color),
+                    ),
+            )
+            .child(
+                text(display_path)
+                    .flex_1()
+                    .font_family(code_font.clone())
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if viewed { theme.fg_muted } else { theme.fg })
+                    .truncate(),
+            );
+
+        if unresolved_in_file > 0 {
+            header_left = header_left.child(status_pill(
+                locale.tr_fmt(
+                    "{n} unresolved",
+                    "{n} 待处理",
+                    "{n} 待處理",
+                    &[("n", unresolved_in_file.to_string())],
+                ),
+                theme.warning,
+                theme.dark,
+            ));
+        }
+
+        header_left = header_left.child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .flex_shrink_0()
+                .child(
+                    text(format!("+{}", file.additions))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.success),
+                )
+                .child(
+                    text(format!("-{}", file.deletions))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.danger),
+                ),
+        );
 
         let mut file_card = view()
             .w_full()
@@ -2852,60 +3357,7 @@ fn render_pr_files(
                     .items_center()
                     .justify_between()
                     .gap(px(10.0))
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .min_w(px(0.0))
-                            .flex_1()
-                            .child(
-                                view()
-                                    .size(px(18.0))
-                                    .flex_shrink_0()
-                                    .rounded(px(4.5))
-                                    .bg(with_alpha(
-                                        badge_color,
-                                        if theme.dark { 0.18 } else { 0.13 },
-                                    ))
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        text(badge_letter)
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(badge_color),
-                                    ),
-                            )
-                            .child(
-                                text(display_path)
-                                    .flex_1()
-                                    .font_family(code_font.clone())
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if viewed { theme.fg_muted } else { theme.fg })
-                                    .truncate(),
-                            )
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .flex_shrink_0()
-                                    .child(
-                                        text(format!("+{}", file.additions))
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.success),
-                                    )
-                                    .child(
-                                        text(format!("-{}", file.deletions))
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.danger),
-                                    ),
-                            ),
-                    )
+                    .child(header_left)
                     .child(
                         view()
                             .flex_row()
@@ -3062,9 +3514,59 @@ fn render_pr_files(
             let max_lines = if is_expanded_full { 2500 } else { 160 };
             let (lines, remaining_lines) =
                 parse_diff_lines(file.patch.as_deref().unwrap_or(""), max_lines);
-            let mut diff_rows = view().w_full().flex_col().py(px(3.0));
 
-            for dl in lines {
+            let mut anchored_by_line: HashMap<usize, Vec<&ForgeReviewThread>> = HashMap::new();
+            let mut unanchored_threads: Vec<&ForgeReviewThread> = Vec::new();
+            for thread in file_threads {
+                if let Some(line_idx) = lines
+                    .iter()
+                    .position(|dl| thread_matches_diff_line(thread, dl))
+                {
+                    anchored_by_line.entry(line_idx).or_default().push(*thread);
+                } else {
+                    unanchored_threads.push(*thread);
+                }
+            }
+
+            if !unanchored_threads.is_empty() {
+                let mut top_threads = view()
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .bg(theme.canvas_bg)
+                    .border_y(px(1.0))
+                    .border_color(theme.border_subtle)
+                    .flex_col()
+                    .gap(px(8.0));
+                for thread in unanchored_threads {
+                    if !thread.is_resolved || expanded_resolved.contains(&thread.id) {
+                        top_threads = top_threads.child(render_review_thread_card(
+                            thread,
+                            pr_num,
+                            snap,
+                            theme,
+                            bridge.clone(),
+                            signals,
+                            false,
+                        ));
+                    } else {
+                        top_threads = top_threads.child(render_collapsed_resolved_thread_row(
+                            thread,
+                            pr_num,
+                            snap,
+                            theme,
+                            bridge.clone(),
+                            signals,
+                        ));
+                    }
+                }
+                file_card = file_card.child(top_threads);
+            }
+
+            let mut diff_rows = view().w_full().flex_col().py(px(3.0));
+            let mut chunk_has_rows = false;
+
+            for (idx, dl) in lines.into_iter().enumerate() {
                 let row_bg: Hsla = match dl.kind {
                     DiffLineKind::Added => {
                         with_alpha(theme.success, if theme.dark { 0.14 } else { 0.10 })
@@ -3174,11 +3676,56 @@ fn render_pr_files(
                         )
                         .child(code_cell),
                 );
+                chunk_has_rows = true;
+
+                if let Some(line_threads) = anchored_by_line.get(&idx) {
+                    file_card = file_card.child(scroll().horizontal().w_full().child(diff_rows));
+                    diff_rows = view().w_full().flex_col().py(px(3.0));
+                    chunk_has_rows = false;
+
+                    let mut inline_strip = view()
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .bg(theme.canvas_bg)
+                        .border_y(px(1.0))
+                        .border_color(theme.border_subtle)
+                        .flex_col()
+                        .gap(px(8.0));
+                    for thread in line_threads {
+                        if !thread.is_resolved || expanded_resolved.contains(&thread.id) {
+                            inline_strip = inline_strip.child(render_review_thread_card(
+                                thread,
+                                pr_num,
+                                snap,
+                                theme,
+                                bridge.clone(),
+                                signals,
+                                false,
+                            ));
+                        } else {
+                            inline_strip =
+                                inline_strip.child(render_collapsed_resolved_thread_row(
+                                    thread,
+                                    pr_num,
+                                    snap,
+                                    theme,
+                                    bridge.clone(),
+                                    signals,
+                                ));
+                        }
+                    }
+                    file_card = file_card.child(inline_strip);
+                }
+            }
+
+            if chunk_has_rows {
+                file_card = file_card.child(scroll().horizontal().w_full().child(diff_rows));
             }
 
             if remaining_lines > 0 {
                 let p_expand = path.clone();
-                diff_rows = diff_rows.child(
+                file_card = file_card.child(
                     button()
                         .on_press(move || {
                             let mut next = signals.expanded_diff_files.get_untracked();
@@ -3208,8 +3755,6 @@ fn render_pr_files(
                         ),
                 );
             }
-
-            file_card = file_card.child(scroll().horizontal().w_full().child(diff_rows));
         }
 
         col = col.child(file_card);
@@ -3303,6 +3848,23 @@ struct ParsedDiffLine {
     side: &'static str,
     prefix: char,
     code: String,
+}
+
+fn thread_matches_diff_line(thread: &ForgeReviewThread, dl: &ParsedDiffLine) -> bool {
+    let Some(target_line) = thread.line else {
+        return false;
+    };
+    if dl.kind == DiffLineKind::Hunk {
+        return false;
+    }
+    match thread.side.as_deref() {
+        Some(side) if side.eq_ignore_ascii_case("LEFT") => dl.old_line == Some(target_line),
+        Some(_) => dl.new_line == Some(target_line),
+        None => {
+            dl.new_line == Some(target_line)
+                || (dl.new_line.is_none() && dl.old_line == Some(target_line))
+        }
+    }
 }
 
 fn parse_hunk_start(token: &str, prefix: char) -> Option<u32> {
@@ -3671,5 +4233,36 @@ mod tests {
         assert_eq!(lines[3].side, "RIGHT");
         assert_eq!(lines[3].prefix, '+');
         assert_eq!(lines[3].code, "    new_call()");
+    }
+
+    #[test]
+    fn thread_matches_diff_line_respects_side_and_skips_hunks() {
+        let patch = "@@ -10,2 +20,2 @@ fn demo()\n-old_call()\n+new_call()\n";
+        let (lines, _) = parse_diff_lines(patch, 10);
+
+        let left_thread = ForgeReviewThread {
+            id: "PRRT_left".to_string(),
+            path: "src/lib.rs".to_string(),
+            line: Some(10),
+            side: Some("LEFT".to_string()),
+            is_resolved: false,
+            is_outdated: false,
+            comments: Vec::new(),
+        };
+        assert!(!thread_matches_diff_line(&left_thread, &lines[0]));
+        assert!(thread_matches_diff_line(&left_thread, &lines[1]));
+        assert!(!thread_matches_diff_line(&left_thread, &lines[2]));
+
+        let right_thread = ForgeReviewThread {
+            id: "PRRT_right".to_string(),
+            path: "src/lib.rs".to_string(),
+            line: Some(20),
+            side: Some("RIGHT".to_string()),
+            is_resolved: false,
+            is_outdated: false,
+            comments: Vec::new(),
+        };
+        assert!(!thread_matches_diff_line(&right_thread, &lines[1]));
+        assert!(thread_matches_diff_line(&right_thread, &lines[2]));
     }
 }

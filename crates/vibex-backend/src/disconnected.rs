@@ -2386,6 +2386,15 @@ impl crate::ForgeBackend for DisconnectedBackend {
         disconnected_future!()
     }
 
+    fn get_release(
+        &self,
+        _workspace_id: Option<vibex_core::WorkspaceId>,
+        _repo: Option<vibex_core::ForgeRepoRef>,
+        _tag_name: String,
+    ) -> BackendFuture<'_, vibex_core::ForgeReleaseDetail> {
+        disconnected_future!()
+    }
+
     fn create_change_request(
         &self,
         _idempotency_key: String,
@@ -2398,6 +2407,22 @@ impl crate::ForgeBackend for DisconnectedBackend {
         &self,
         _idempotency_key: String,
         _input: vibex_core::SubmitReviewInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        disconnected_future!()
+    }
+
+    fn reply_review_thread(
+        &self,
+        _idempotency_key: String,
+        _input: vibex_core::ReplyReviewThreadInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        disconnected_future!()
+    }
+
+    fn set_review_thread_resolved(
+        &self,
+        _idempotency_key: String,
+        _input: vibex_core::SetReviewThreadResolvedInput,
     ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
         disconnected_future!()
     }

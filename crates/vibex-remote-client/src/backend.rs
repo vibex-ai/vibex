@@ -10109,6 +10109,19 @@ impl vibex_backend::ForgeBackend for WebRemoteBackend {
         })
     }
 
+    fn get_release(
+        &self,
+        workspace_id: Option<vibex_core::WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+        tag_name: String,
+    ) -> BackendFuture<'_, vibex_core::ForgeReleaseDetail> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::GetRelease {
+            workspace_id,
+            repo,
+            tag_name,
+        })
+    }
+
     fn create_change_request(
         &self,
         idempotency_key: String,
@@ -10126,6 +10139,28 @@ impl vibex_backend::ForgeBackend for WebRemoteBackend {
         input: vibex_core::SubmitReviewInput,
     ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
         self.forge_rpc(vibex_core::RemoteForgeAction::SubmitReview {
+            idempotency_key,
+            input,
+        })
+    }
+
+    fn reply_review_thread(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::ReplyReviewThreadInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ReplyReviewThread {
+            idempotency_key,
+            input,
+        })
+    }
+
+    fn set_review_thread_resolved(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::SetReviewThreadResolvedInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::SetReviewThreadResolved {
             idempotency_key,
             input,
         })

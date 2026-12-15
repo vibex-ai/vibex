@@ -27,10 +27,12 @@ use vibex_core::{
     ChangeRequestSummary, CheckRollupState, CiRunListQuery, CloseChangeRequestInput,
     CreateChangeRequestInput, CreateIssueInput, DispatchIssueToBotInput, ForgeCapabilities,
     ForgeCiJob, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeIssueSummary,
-    ForgeProjectBoard, ForgeReadiness, ForgeReleaseSummary, ForgeRepoConventions, ForgeRepoRef,
-    ForgeReviewDraft, ForgeWorkflowRun, IssueListQuery, MergeChangeRequestInput, MergeMethod,
-    PostCommentInput, PreviewPrInput, PreviewPrOutcome, RedactedLogTail, RerunCiInput, ReviewEvent,
-    SubmitReviewInput, TeardownPrPreviewInput, WorkspaceId, unix_timestamp_ms,
+    ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary,
+    ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeWorkflowRun, IssueListQuery,
+    MergeChangeRequestInput, MergeMethod, PostCommentInput, PreviewPrInput, PreviewPrOutcome,
+    RedactedLogTail, ReplyReviewThreadInput, RerunCiInput, ReviewEvent,
+    SetReviewThreadResolvedInput, SubmitReviewInput, TeardownPrPreviewInput, WorkspaceId,
+    unix_timestamp_ms,
 };
 use vibex_forge_ui::{
     CreateComposerMode, ForgeHubAppearance, ForgeHubBridge, ForgeHubCommand, ForgeHubLocale,
@@ -117,6 +119,12 @@ struct CachedCiJobs {
     fetched_at_ms: i64,
 }
 
+#[derive(Clone)]
+struct CachedReleaseDetail {
+    detail: ForgeReleaseDetail,
+    fetched_at_ms: i64,
+}
+
 /// Events emitted by [`ForgeHubView`] back to `AppView` for cross-surface orchestration.
 #[derive(Debug, Clone)]
 pub(crate) enum ForgeHubEvent {
@@ -170,6 +178,7 @@ pub(crate) struct ForgeHubView {
     detail_refreshing: bool,
     diff_loading: bool,
     jobs_loading: bool,
+    release_detail_loading: bool,
     log_loading: bool,
     busy_action: bool,
     error_message: Option<String>,
@@ -197,6 +206,7 @@ pub(crate) struct ForgeHubView {
 
     releases: Vec<ForgeReleaseSummary>,
     selected_release_tag: Option<String>,
+    selected_release_detail: Option<ForgeReleaseDetail>,
 
     project_boards: Vec<ForgeProjectBoard>,
     selected_board_id: Option<String>,
@@ -213,6 +223,7 @@ pub(crate) struct ForgeHubView {
     issue_detail_cache: HashMap<(String, u64), CachedIssueDetail>,
     ci_jobs_cache: HashMap<(String, u64), CachedCiJobs>,
     ci_log_cache: HashMap<(String, u64), RedactedLogTail>,
+    release_detail_cache: HashMap<(String, String), CachedReleaseDetail>,
     active_list_key: Option<ListCacheKey>,
 
     nsh_host: Option<ForgeNshHostState>,
@@ -221,10 +232,12 @@ pub(crate) struct ForgeHubView {
     detail_seq: u64,
     diff_seq: u64,
     jobs_seq: u64,
+    release_detail_seq: u64,
     _load_task: Option<Task<()>>,
     _detail_task: Option<Task<()>>,
     _diff_task: Option<Task<()>>,
     _jobs_task: Option<Task<()>>,
+    _release_detail_task: Option<Task<()>>,
     _conventions_task: Option<Task<()>>,
     _action_task: Option<Task<()>>,
 }
@@ -259,6 +272,7 @@ impl ForgeHubView {
             detail_refreshing: false,
             diff_loading: false,
             jobs_loading: false,
+            release_detail_loading: false,
             log_loading: false,
             busy_action: false,
             error_message: None,
@@ -282,6 +296,7 @@ impl ForgeHubView {
             selected_log_tail: None,
             releases: Vec::new(),
             selected_release_tag: None,
+            selected_release_detail: None,
             project_boards: Vec::new(),
             selected_board_id: None,
             create_mode: CreateComposerMode::None,
@@ -294,16 +309,19 @@ impl ForgeHubView {
             issue_detail_cache: HashMap::new(),
             ci_jobs_cache: HashMap::new(),
             ci_log_cache: HashMap::new(),
+            release_detail_cache: HashMap::new(),
             active_list_key: None,
             nsh_host: None,
             load_seq: 0,
             detail_seq: 0,
             diff_seq: 0,
             jobs_seq: 0,
+            release_detail_seq: 0,
             _load_task: None,
             _detail_task: None,
             _diff_task: None,
             _jobs_task: None,
+            _release_detail_task: None,
             _conventions_task: None,
             _action_task: None,
         }
@@ -332,6 +350,7 @@ impl ForgeHubView {
         self.detail_refreshing = false;
         self.diff_loading = false;
         self.jobs_loading = false;
+        self.release_detail_loading = false;
         self.log_loading = false;
         self.busy_action = false;
         self.error_message = None;
@@ -341,10 +360,12 @@ impl ForgeHubView {
         self.detail_seq = self.detail_seq.saturating_add(1);
         self.diff_seq = self.diff_seq.saturating_add(1);
         self.jobs_seq = self.jobs_seq.saturating_add(1);
+        self.release_detail_seq = self.release_detail_seq.saturating_add(1);
         self._load_task = None;
         self._detail_task = None;
         self._diff_task = None;
         self._jobs_task = None;
+        self._release_detail_task = None;
         self._conventions_task = None;
         self._action_task = None;
         cx.notify();
@@ -358,6 +379,7 @@ impl ForgeHubView {
         self.issue_detail_cache.clear();
         self.ci_jobs_cache.clear();
         self.ci_log_cache.clear();
+        self.release_detail_cache.clear();
         self.active_list_key = None;
     }
 
@@ -382,6 +404,7 @@ impl ForgeHubView {
         self.selected_log_tail = None;
         self.releases.clear();
         self.selected_release_tag = None;
+        self.selected_release_detail = None;
         self.project_boards.clear();
         self.selected_board_id = None;
         self.active_list_key = None;
@@ -419,6 +442,8 @@ impl ForgeHubView {
             RepoHubTab::Releases => {
                 self.releases.clear();
                 self.selected_release_tag = None;
+                self.selected_release_detail = None;
+                self.release_detail_loading = false;
             }
             RepoHubTab::Projects => {
                 self.project_boards.clear();
@@ -561,12 +586,18 @@ impl ForgeHubView {
             }
             CachedListPayload::Releases { items } => {
                 self.releases = items;
-                if self
+                let target_tag = self
                     .selected_release_tag
                     .as_deref()
-                    .is_none_or(|tag| !self.releases.iter().any(|r| r.tag_name == tag))
-                {
-                    self.selected_release_tag = self.releases.first().map(|r| r.tag_name.clone());
+                    .filter(|tag| self.releases.iter().any(|r| r.tag_name == *tag))
+                    .map(String::from)
+                    .or_else(|| self.releases.first().map(|r| r.tag_name.clone()));
+                if let Some(tag) = target_tag {
+                    self.select_release_inner(tag, force_detail_refresh, cx);
+                } else {
+                    self.selected_release_tag = None;
+                    self.selected_release_detail = None;
+                    self.release_detail_loading = false;
                 }
             }
             CachedListPayload::Projects { items } => {
@@ -614,10 +645,12 @@ impl ForgeHubView {
             self.detail_seq = self.detail_seq.saturating_add(1);
             self.diff_seq = self.diff_seq.saturating_add(1);
             self.jobs_seq = self.jobs_seq.saturating_add(1);
+            self.release_detail_seq = self.release_detail_seq.saturating_add(1);
             self._load_task = None;
             self._detail_task = None;
             self._diff_task = None;
             self._jobs_task = None;
+            self._release_detail_task = None;
             self._conventions_task = None;
             if let Some(ws_id) = workspace_id.as_ref()
                 && let Some(meta) = self.workspace_meta_cache.get(ws_id).cloned()
@@ -1425,6 +1458,7 @@ impl ForgeHubView {
             detail_refreshing: self.detail_refreshing,
             diff_loading: self.diff_loading,
             jobs_loading: self.jobs_loading,
+            release_detail_loading: self.release_detail_loading,
             log_loading: self.log_loading,
             busy_action: self.busy_action,
             error_message: self.error_message.clone(),
@@ -1449,6 +1483,7 @@ impl ForgeHubView {
             selected_log_tail: self.selected_log_tail.clone(),
             releases: self.releases.clone(),
             selected_release_tag: self.selected_release_tag.clone(),
+            selected_release_detail: self.selected_release_detail.clone(),
             project_boards: self.project_boards.clone(),
             selected_board_id: self.selected_board_id.clone(),
             create_mode: self.create_mode,
@@ -1505,6 +1540,16 @@ impl ForgeHubView {
             ForgeHubCommand::SubmitPrReview { event, body } => {
                 self.submit_pr_review(event, body, cx);
             }
+            ForgeHubCommand::ReplyReviewThread {
+                pr_number,
+                thread_id,
+                body,
+            } => self.reply_review_thread(pr_number, thread_id, body, cx),
+            ForgeHubCommand::SetReviewThreadResolved {
+                pr_number,
+                thread_id,
+                resolved,
+            } => self.set_review_thread_resolved(pr_number, thread_id, resolved, cx),
             ForgeHubCommand::OpenMergeModal => {
                 if let Some(detail) = self.selected_pr_detail.as_ref() {
                     self.pending_merge = Some(PendingMergeConfirmation {
@@ -1571,8 +1616,7 @@ impl ForgeHubView {
             ForgeHubCommand::RerunCiRun { run_id, repo } => self.rerun_ci_run(run_id, repo, cx),
 
             ForgeHubCommand::SelectRelease(tag) => {
-                self.selected_release_tag = Some(tag);
-                cx.notify();
+                self.select_release_inner(tag, false, cx);
             }
             ForgeHubCommand::SelectProjectBoard(board_id) => {
                 self.selected_board_id = Some(board_id);
@@ -2342,6 +2386,155 @@ impl ForgeHubView {
         }));
     }
 
+    fn reply_review_thread(
+        &mut self,
+        pr_number: u64,
+        thread_id: String,
+        body: String,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = body.trim().to_string();
+        if trimmed.is_empty() {
+            self.error_message = Some(
+                locale::text(
+                    "Enter a reply before submitting",
+                    "请先输入回复内容再提交",
+                    "請先輸入回覆內容再提交",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(repo) = self
+            .selected_pr_detail
+            .as_ref()
+            .filter(|d| d.summary.number == pr_number)
+            .map(|d| d.summary.repo.clone())
+            .or_else(|| self.repo.clone())
+        else {
+            return;
+        };
+
+        let repo_key = repo.repo_key();
+        let key = format!(
+            "reply_thread:{repo_key}:{pr_number}:{thread_id}:{}",
+            unix_timestamp_ms()
+        );
+        let input = ReplyReviewThreadInput {
+            repo,
+            pr_number,
+            thread_id,
+            body: trimmed,
+        };
+        self.busy_action = true;
+        self.error_message = None;
+        cx.notify();
+
+        let backend = self.backend.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.forge().reply_review_thread(key, input).await
+        });
+        self._action_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                view.busy_action = false;
+                match outcome {
+                    Ok(Ok(_)) => {
+                        view.pr_detail_cache.remove(&(repo_key, pr_number));
+                        view.notice_message = Some(
+                            locale::text("Reply posted", "回复已发送", "回覆已送出").to_string(),
+                        );
+                        view.select_pr_inner(pr_number, true, cx);
+                    }
+                    Ok(Err(err)) => view.error_message = Some(err.message),
+                    Err(err) => view.error_message = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn set_review_thread_resolved(
+        &mut self,
+        pr_number: u64,
+        thread_id: String,
+        resolved: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self
+            .selected_pr_detail
+            .as_ref()
+            .filter(|d| d.summary.number == pr_number)
+            .map(|d| d.summary.repo.clone())
+            .or_else(|| self.repo.clone())
+        else {
+            return;
+        };
+
+        let repo_key = repo.repo_key();
+        let key = format!(
+            "resolve_thread:{repo_key}:{pr_number}:{thread_id}:{resolved}:{}",
+            unix_timestamp_ms()
+        );
+        let input = SetReviewThreadResolvedInput {
+            repo,
+            pr_number,
+            thread_id: thread_id.clone(),
+            resolved,
+        };
+
+        // Optimistically reflect the toggle locally so the thread badge updates instantaneously.
+        if let Some(detail) = self.selected_pr_detail.as_mut()
+            && detail.summary.number == pr_number
+            && let Some(thread) = detail.review_threads.iter_mut().find(|t| t.id == thread_id)
+        {
+            thread.is_resolved = resolved;
+            detail.summary.unresolved_thread_count = detail
+                .review_threads
+                .iter()
+                .filter(|t| !t.is_resolved)
+                .count() as u32;
+        }
+        self.busy_action = true;
+        self.error_message = None;
+        cx.notify();
+
+        let backend = self.backend.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.forge().set_review_thread_resolved(key, input).await
+        });
+        self._action_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                view.busy_action = false;
+                match outcome {
+                    Ok(Ok(_)) => {
+                        view.pr_detail_cache.remove(&(repo_key, pr_number));
+                        view.notice_message = Some(
+                            if resolved {
+                                locale::text("Thread resolved", "讨论已标记解决", "討論已標記解決")
+                            } else {
+                                locale::text("Thread reopened", "讨论已重新打开", "討論已重新開啟")
+                            }
+                            .to_string(),
+                        );
+                        view.select_pr_inner(pr_number, true, cx);
+                    }
+                    Ok(Err(err)) => {
+                        view.error_message = Some(err.message);
+                        view.select_pr_inner(pr_number, true, cx);
+                    }
+                    Err(err) => {
+                        view.error_message = Some(err.to_string());
+                        view.select_pr_inner(pr_number, true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     fn confirm_merge_pr(&mut self, cx: &mut Context<Self>) {
         let Some(confirm) = self.pending_merge.clone() else {
             return;
@@ -2763,6 +2956,117 @@ impl ForgeHubView {
                     }
                     if view.selected_ci_run_id == Some(run_id) {
                         view.selected_ci_jobs = jobs;
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn select_release_inner(
+        &mut self,
+        tag_name: String,
+        force_refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_release_tag = Some(tag_name.clone());
+        let list_entry = self
+            .releases
+            .iter()
+            .find(|r| r.tag_name == tag_name)
+            .cloned();
+        let repo = list_entry
+            .as_ref()
+            .map(|r| r.repo.clone())
+            .or_else(|| self.repo.clone());
+        let repo_key = repo.as_ref().map(ForgeRepoRef::repo_key);
+        let list_is_latest = list_entry.as_ref().is_some_and(|r| r.is_latest);
+
+        let now_ms = unix_timestamp_ms();
+        let cached = repo_key.as_ref().and_then(|rk| {
+            self.release_detail_cache
+                .get(&(rk.clone(), tag_name.clone()))
+                .cloned()
+        });
+
+        if let Some(entry) = cached {
+            let mut detail = entry.detail;
+            if list_is_latest {
+                detail.summary.is_latest = true;
+            }
+            self.selected_release_detail = Some(detail);
+            if !force_refresh
+                && now_ms.saturating_sub(entry.fetched_at_ms) < DETAIL_FRESH_TTL_MS * 6
+            {
+                self.release_detail_loading = false;
+                self._release_detail_task = None;
+                cx.notify();
+                return;
+            }
+            self.release_detail_loading = false;
+        } else {
+            self.selected_release_detail = None;
+            self.release_detail_loading = true;
+        }
+
+        let Some(ws_id) = self.workspace_id.clone() else {
+            self.release_detail_loading = false;
+            cx.notify();
+            return;
+        };
+
+        self.release_detail_seq = self.release_detail_seq.saturating_add(1);
+        let seq = self.release_detail_seq;
+        let backend = self.backend.clone();
+        let tag_for_fetch = tag_name.clone();
+        cx.notify();
+
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .forge()
+                .get_release(Some(ws_id), repo, tag_for_fetch)
+                .await
+        });
+
+        self._release_detail_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.release_detail_seq != seq {
+                    return;
+                }
+                view.release_detail_loading = false;
+                if let Ok(Ok(mut detail)) = outcome {
+                    if list_is_latest
+                        || view
+                            .releases
+                            .iter()
+                            .any(|r| r.tag_name == tag_name && r.is_latest)
+                    {
+                        detail.summary.is_latest = true;
+                    }
+                    if let Some(rk) = repo_key {
+                        if view.release_detail_cache.len() >= MAX_CACHED_DETAILS
+                            && !view
+                                .release_detail_cache
+                                .contains_key(&(rk.clone(), tag_name.clone()))
+                            && let Some(oldest) = view
+                                .release_detail_cache
+                                .iter()
+                                .min_by_key(|(_, v)| v.fetched_at_ms)
+                                .map(|(k, _)| k.clone())
+                        {
+                            view.release_detail_cache.remove(&oldest);
+                        }
+                        view.release_detail_cache.insert(
+                            (rk, tag_name.clone()),
+                            CachedReleaseDetail {
+                                detail: detail.clone(),
+                                fetched_at_ms: unix_timestamp_ms(),
+                            },
+                        );
+                    }
+                    if view.selected_release_tag.as_deref() == Some(tag_name.as_str()) {
+                        view.selected_release_detail = Some(detail);
                     }
                 }
                 cx.notify();

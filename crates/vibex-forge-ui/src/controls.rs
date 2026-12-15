@@ -580,6 +580,22 @@ pub fn format_elapsed_ms(duration_ms: u64) -> String {
     }
 }
 
+pub fn format_byte_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 pub fn pr_state_icon(state: ChangeRequestState) -> ImageSrc {
     match state {
         ChangeRequestState::Open => icons::git_pull_request(),

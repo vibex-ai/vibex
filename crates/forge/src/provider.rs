@@ -13,9 +13,9 @@ use vibex_core::{
     ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestPage, ChangeRequestSummary,
     CiRunListQuery, CiRunPage, CloseChangeRequestInput, CreateChangeRequestInput, CreateIssueInput,
     ForgeCapabilities, ForgeCiJob, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeKind,
-    ForgeProjectBoard, ForgeReadiness, ForgeReleaseSummary, ForgeRepoRef, IssueListQuery,
-    IssuePage, MergeChangeRequestInput, PostCommentInput, RedactedLogTail, RerunCiInput,
-    SubmitReviewInput,
+    ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary, ForgeRepoRef,
+    IssueListQuery, IssuePage, MergeChangeRequestInput, PostCommentInput, RedactedLogTail,
+    ReplyReviewThreadInput, RerunCiInput, SetReviewThreadResolvedInput, SubmitReviewInput,
 };
 
 use crate::error::{ForgeError, ForgeResult};
@@ -105,6 +105,26 @@ pub trait ChangeRequestProvider: Send + Sync {
         input: &SubmitReviewInput,
         ctx: &ForgeCallContext,
     ) -> ForgeResult<RemoteWriteOutcome>;
+
+    async fn reply_review_thread(
+        &self,
+        _input: &ReplyReviewThreadInput,
+        _ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        Err(ForgeError::Unsupported(
+            "replying to review threads is not supported by this provider".to_string(),
+        ))
+    }
+
+    async fn set_review_thread_resolved(
+        &self,
+        _input: &SetReviewThreadResolvedInput,
+        _ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        Err(ForgeError::Unsupported(
+            "resolving review threads is not supported by this provider".to_string(),
+        ))
+    }
 
     async fn merge_change_request(
         &self,
@@ -206,6 +226,17 @@ pub trait ReleaseProvider: Send + Sync {
         limit: u32,
         ctx: &ForgeCallContext,
     ) -> ForgeResult<Vec<ForgeReleaseSummary>>;
+
+    async fn get_release(
+        &self,
+        _repo: &ForgeRepoRef,
+        _tag_name: &str,
+        _ctx: &ForgeCallContext,
+    ) -> ForgeResult<ForgeReleaseDetail> {
+        Err(ForgeError::Unsupported(
+            "release detail is not supported by this provider".to_string(),
+        ))
+    }
 }
 
 /// Project Board operations (e.g. GitHub Projects V2).

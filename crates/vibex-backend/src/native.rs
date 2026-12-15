@@ -7191,6 +7191,21 @@ impl crate::ForgeBackend for NativeBackend {
         })
     }
 
+    fn get_release(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+        tag_name: String,
+    ) -> BackendFuture<'_, vibex_core::ForgeReleaseDetail> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .get_release(workspace_id.as_ref(), repo, &tag_name)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
     fn create_change_request(
         &self,
         idempotency_key: String,
@@ -7214,6 +7229,34 @@ impl crate::ForgeBackend for NativeBackend {
         Box::pin(async move {
             forge
                 .submit_review(&idempotency_key, input)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn reply_review_thread(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::ReplyReviewThreadInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .reply_review_thread(&idempotency_key, input)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn set_review_thread_resolved(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::SetReviewThreadResolvedInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .set_review_thread_resolved(&idempotency_key, input)
                 .await
                 .map_err(Into::into)
         })

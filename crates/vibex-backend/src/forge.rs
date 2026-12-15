@@ -91,6 +91,13 @@ pub trait ForgeBackend: BackendBound {
         limit: u32,
     ) -> BackendFuture<'_, Vec<ForgeReleaseSummary>>;
 
+    fn get_release(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        tag_name: String,
+    ) -> BackendFuture<'_, vibex_core::ForgeReleaseDetail>;
+
     fn create_change_request(
         &self,
         idempotency_key: String,
@@ -101,6 +108,18 @@ pub trait ForgeBackend: BackendBound {
         &self,
         idempotency_key: String,
         input: SubmitReviewInput,
+    ) -> BackendFuture<'_, ForgeActionReceipt>;
+
+    fn reply_review_thread(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::ReplyReviewThreadInput,
+    ) -> BackendFuture<'_, ForgeActionReceipt>;
+
+    fn set_review_thread_resolved(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::SetReviewThreadResolvedInput,
     ) -> BackendFuture<'_, ForgeActionReceipt>;
 
     fn merge_change_request(

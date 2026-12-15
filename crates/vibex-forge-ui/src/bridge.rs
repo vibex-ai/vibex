@@ -9,9 +9,9 @@ use std::sync::{
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use vibex_core::{
     ChangeRequestDetail, ChangeRequestSummary, ForgeCapabilities, ForgeCiJob, ForgeDiffFile,
-    ForgeIssueDetail, ForgeIssueSummary, ForgeProjectBoard, ForgeReadiness, ForgeReleaseSummary,
-    ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeWorkflowRun, MergeMethod,
-    PreviewPrOutcome, RedactedLogTail, ReviewEvent, WorkspaceId,
+    ForgeIssueDetail, ForgeIssueSummary, ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail,
+    ForgeReleaseSummary, ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeWorkflowRun,
+    MergeMethod, PreviewPrOutcome, RedactedLogTail, ReviewEvent, WorkspaceId,
 };
 use vibex_ui::RepoHubTab;
 
@@ -247,6 +247,7 @@ pub struct ForgeHubSnapshot {
     pub detail_refreshing: bool,
     pub diff_loading: bool,
     pub jobs_loading: bool,
+    pub release_detail_loading: bool,
     pub log_loading: bool,
     pub busy_action: bool,
     pub error_message: Option<String>,
@@ -275,6 +276,7 @@ pub struct ForgeHubSnapshot {
 
     pub releases: Vec<ForgeReleaseSummary>,
     pub selected_release_tag: Option<String>,
+    pub selected_release_detail: Option<ForgeReleaseDetail>,
 
     pub project_boards: Vec<ForgeProjectBoard>,
     pub selected_board_id: Option<String>,
@@ -310,6 +312,7 @@ impl Default for ForgeHubSnapshot {
             detail_refreshing: false,
             diff_loading: false,
             jobs_loading: false,
+            release_detail_loading: false,
             log_loading: false,
             busy_action: false,
             error_message: None,
@@ -334,6 +337,7 @@ impl Default for ForgeHubSnapshot {
             selected_log_tail: None,
             releases: Vec::new(),
             selected_release_tag: None,
+            selected_release_detail: None,
             project_boards: Vec::new(),
             selected_board_id: None,
             create_mode: CreateComposerMode::None,
@@ -372,6 +376,16 @@ pub enum ForgeHubCommand {
     SubmitPrReview {
         event: ReviewEvent,
         body: String,
+    },
+    ReplyReviewThread {
+        pr_number: u64,
+        thread_id: String,
+        body: String,
+    },
+    SetReviewThreadResolved {
+        pr_number: u64,
+        thread_id: String,
+        resolved: bool,
     },
     OpenMergeModal,
     CancelMergeModal,

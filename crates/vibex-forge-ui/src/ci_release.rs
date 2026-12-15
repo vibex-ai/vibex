@@ -3,16 +3,16 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use nsh_base::button;
+use nsh_base::{button, input};
 use nsh_core::prelude::*;
-use vibex_core::{CheckRollupState, ForgeCiJob, ForgeEntityKind};
+use vibex_core::{CheckRollupState, ForgeCiJob, ForgeEntityKind, ForgeReleaseDetail};
 
 use crate::{
     bridge::{ForgeHubBridge, ForgeHubCommand, ForgeHubSnapshot},
     controls::{
-        check_state_color, check_state_icon, check_state_label, empty_state, format_duration_ms,
-        format_elapsed_ms, format_relative_time, ghost_btn, icon_btn, muted_chip, primary_btn,
-        secondary_btn, status_pill,
+        check_state_color, check_state_icon, check_state_label, empty_state, format_byte_size,
+        format_duration_ms, format_elapsed_ms, format_relative_time, ghost_btn, icon_btn,
+        markdown_view, muted_chip, primary_btn, secondary_btn, status_pill, user_avatar,
     },
     icons,
     pr_detail::render_redacted_log_card,
@@ -49,6 +49,29 @@ impl CiDetailSignals {
 }
 
 impl Default for CiDetailSignals {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ReleaseDetailSignals {
+    pub asset_filter: Signal<String>,
+}
+
+impl ReleaseDetailSignals {
+    pub fn new() -> Self {
+        Self {
+            asset_filter: signal(String::new()),
+        }
+    }
+
+    pub fn reset_for_release(&self) {
+        self.asset_filter.set(String::new());
+    }
+}
+
+impl Default for ReleaseDetailSignals {
     fn default() -> Self {
         Self::new()
     }
@@ -891,11 +914,13 @@ fn render_ci_jobs_section(
         .child(list_card)
 }
 
-/// Detail stage for Releases — replaces the previous empty dead-end screen.
+/// Detail stage for Releases — renders release metadata, Markdown release notes,
+/// and a filterable downloadable assets table with SHA256 digest and source archives.
 pub fn render_release_detail(
     snap: &ForgeHubSnapshot,
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
+    signals: ReleaseDetailSignals,
 ) -> AnyElement {
     let locale = snap.locale;
     let selected = snap
@@ -916,20 +941,28 @@ pub fn render_release_detail(
             locale.tr("No Releases Yet", "暂无发布版本", "暫無發佈版本"),
             locale.tr(
                 "Published repository tags and releases will appear here once created.",
-                "仓库发布版本后将在此展示版本信息与外链入口。",
-                "倉庫發佈版本後將在此顯示版本資訊與外連入口。",
+                "仓库发布版本后将在此展示版本说明、下载资产与外链入口。",
+                "倉庫發佈版本後將在此顯示版本說明、下載資產與外連入口。",
             ),
             theme,
         )
         .into_element();
     };
 
+    let matched_detail = snap
+        .selected_release_detail
+        .as_ref()
+        .filter(|d| d.summary.tag_name == rel.tag_name);
+
     let rel_time = rel
         .published_at_ms
+        .or_else(|| matched_detail.and_then(|d| d.created_at_ms))
         .map(|ts| format_relative_time(ts, snap.now_ms, locale))
         .unwrap_or_default();
-    let url_open = rel.html_url.clone();
-    let url_copy = rel.html_url.clone();
+    let url_open = matched_detail
+        .map(|d| d.summary.html_url.clone())
+        .unwrap_or_else(|| rel.html_url.clone());
+    let url_copy = url_open.clone();
     let copied_toast = locale
         .tr("Release URL copied", "已复制版本链接", "已複製版本連結")
         .to_string();
@@ -955,6 +988,121 @@ pub fn render_release_detail(
         rel.name.clone()
     };
 
+    let mut meta_row = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(8.0))
+        .child(status_pill(status_label, status_color, theme.dark))
+        .child(muted_chip(rel.tag_name.clone(), theme));
+
+    if let Some(target) = matched_detail.and_then(|d| d.target_commitish.as_deref()) {
+        meta_row = meta_row.child(muted_chip(target.to_string(), theme));
+    }
+    if let Some(author) = matched_detail.and_then(|d| d.author_login.as_deref()) {
+        meta_row = meta_row.child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(user_avatar(author, 16.0, theme))
+                .child(
+                    text(format!("@{author}"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg_secondary),
+                ),
+        );
+    }
+    if !rel_time.is_empty() {
+        meta_row = meta_row.child(
+            text(rel_time)
+                .text_size(px(12.0))
+                .text_color(theme.fg_muted),
+        );
+    }
+
+    let mut body = view()
+        .w_full()
+        .max_w(px(900.0))
+        .px(px(24.0))
+        .py(px(20.0))
+        .flex_col()
+        .gap(px(18.0));
+
+    if let Some(detail) = matched_detail {
+        // 1. Release Notes Markdown Card
+        body = body.child(
+            view()
+                .w_full()
+                .p(px(18.0))
+                .rounded(px(12.0))
+                .bg(theme.surface_subtle)
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    text(locale.tr("Release Notes", "发布说明", "發佈說明"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.fg_muted),
+                )
+                .child(markdown_view(
+                    detail.body.clone(),
+                    locale.tr(
+                        "No release notes were provided for this release.",
+                        "此发布版本未填写发布说明。",
+                        "此發佈版本未填寫發佈說明。",
+                    ),
+                    theme,
+                    bridge.clone(),
+                )),
+        );
+
+        // 2. Downloadable Assets & Source Archives Card
+        body = body.child(render_release_assets_card(
+            detail,
+            snap,
+            theme,
+            bridge.clone(),
+            signals,
+        ));
+    } else if snap.release_detail_loading {
+        body = body.child(render_release_detail_skeleton(locale, theme));
+    }
+
+    // 3. Compact Metadata Card
+    let mut meta_card = view()
+        .w_full()
+        .p(px(16.0))
+        .rounded(px(12.0))
+        .bg(theme.surface_subtle)
+        .flex_col()
+        .gap(px(8.0))
+        .child(kv_row(
+            locale.tr("Tag", "标签", "標籤"),
+            rel.tag_name.clone(),
+            theme,
+        ))
+        .child(kv_row(
+            locale.tr("Repository", "所属仓库", "所屬倉庫"),
+            format!("{}/{}", rel.repo.owner, rel.repo.name),
+            theme,
+        ))
+        .child(kv_row(
+            locale.tr("Channel", "发布通道", "發佈通道"),
+            status_label.to_string(),
+            theme,
+        ));
+    if let Some(target) = matched_detail.and_then(|d| d.target_commitish.as_deref()) {
+        meta_card = meta_card.child(kv_row(
+            locale.tr("Target", "目标分支 / 提交", "目標分支 / 提交"),
+            target.to_string(),
+            theme,
+        ));
+    }
+    body = body.child(meta_card);
+
     view()
         .flex_1()
         .size_full()
@@ -967,7 +1115,7 @@ pub fn render_release_detail(
                 .w_full()
                 .flex_shrink_0()
                 .px(px(24.0))
-                .py(px(20.0))
+                .py(px(18.0))
                 .border_b(px(1.0))
                 .border_color(theme.border_subtle)
                 .flex_col()
@@ -1031,47 +1179,448 @@ pub fn render_release_detail(
                                 )),
                         ),
                 )
+                .child(meta_row),
+        )
+        .child(scroll().flex_1().min_h(px(0.0)).w_full().child(body))
+        .into_element()
+}
+
+fn render_release_detail_skeleton(
+    locale: crate::bridge::ForgeHubLocale,
+    theme: ForgeTheme,
+) -> impl IntoElement {
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(14.0))
+        .child(
+            view()
+                .w_full()
+                .p(px(18.0))
+                .rounded(px(12.0))
+                .bg(theme.surface_subtle)
+                .flex_col()
+                .gap(px(10.0))
                 .child(
                     view()
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(status_pill(status_label, status_color, theme.dark))
-                        .child(muted_chip(rel.tag_name.clone(), theme))
+                        .child(view().size(px(6.5)).rounded_full().bg(theme.info))
                         .child(
-                            text(rel_time)
-                                .text_size(px(12.0))
-                                .text_color(theme.fg_muted),
+                            text(locale.tr(
+                                "Loading release notes and assets",
+                                "正在加载发布说明与下载资产",
+                                "正在載入發佈說明與下載資產",
+                            ))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg_muted),
                         ),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(11.0))
+                        .rounded(px(4.0))
+                        .bg(with_alpha(theme.border_strong, 0.45)),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(520.0))
+                        .h(px(11.0))
+                        .rounded(px(4.0))
+                        .bg(with_alpha(theme.border, 0.65)),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(360.0))
+                        .h(px(11.0))
+                        .rounded(px(4.0))
+                        .bg(with_alpha(theme.border, 0.45)),
                 ),
         )
         .child(
-            view().w_full().max_w(px(760.0)).p(px(24.0)).child(
-                view()
-                    .w_full()
-                    .p(px(18.0))
-                    .rounded(px(12.0))
-                    .bg(theme.surface_subtle)
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(kv_row(
-                        locale.tr("Tag", "标签", "標籤"),
-                        rel.tag_name.clone(),
-                        theme,
-                    ))
-                    .child(kv_row(
-                        locale.tr("Repository", "所属仓库", "所屬倉庫"),
-                        format!("{}/{}", rel.repo.owner, rel.repo.name),
-                        theme,
-                    ))
-                    .child(kv_row(
-                        locale.tr("Channel", "发布通道", "發佈通道"),
-                        status_label.to_string(),
-                        theme,
-                    )),
-            ),
+            view()
+                .w_full()
+                .p(px(16.0))
+                .rounded(px(12.0))
+                .bg(theme.surface_subtle)
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .w(px(140.0))
+                        .h(px(11.0))
+                        .rounded(px(4.0))
+                        .bg(with_alpha(theme.border_strong, 0.40)),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(32.0))
+                        .rounded(px(6.0))
+                        .bg(with_alpha(theme.border, 0.40)),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(32.0))
+                        .rounded(px(6.0))
+                        .bg(with_alpha(theme.border, 0.30)),
+                ),
         )
-        .into_element()
+}
+
+fn render_release_assets_card(
+    detail: &ForgeReleaseDetail,
+    snap: &ForgeHubSnapshot,
+    theme: ForgeTheme,
+    bridge: Arc<ForgeHubBridge>,
+    signals: ReleaseDetailSignals,
+) -> impl IntoElement {
+    let locale = snap.locale;
+    let query_raw = signals.asset_filter.get();
+    let query = query_raw.trim().to_ascii_lowercase();
+
+    let source_archives_count =
+        usize::from(detail.tarball_url.is_some()) + usize::from(detail.zipball_url.is_some());
+    let total_count = detail.assets.len() + source_archives_count;
+    let total_downloads: u64 = detail.assets.iter().map(|a| a.download_count).sum();
+
+    let mut header_left = view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            svg(icons::package())
+                .size(px(14.0))
+                .text_color(theme.fg_muted),
+        )
+        .child(
+            text(locale.tr_fmt(
+                "Assets ({n})",
+                "下载资产 ({n})",
+                "下載資產 ({n})",
+                &[("n", total_count.to_string())],
+            ))
+            .text_size(px(12.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.fg),
+        );
+
+    if total_downloads > 0 {
+        header_left = header_left.child(muted_chip(
+            locale.tr_fmt(
+                "{n} downloads",
+                "共 {n} 次下载",
+                "共 {n} 次下載",
+                &[("n", total_downloads.to_string())],
+            ),
+            theme,
+        ));
+    }
+
+    let mut header_bar = view()
+        .w_full()
+        .px(px(16.0))
+        .py(px(10.0))
+        .bg(theme.surface_subtle)
+        .border_b(px(1.0))
+        .border_color(theme.border_subtle)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(header_left);
+
+    if detail.assets.len() > 6 {
+        let mut filter_box = view()
+            .w(px(210.0))
+            .h(px(26.0))
+            .px(px(8.0))
+            .rounded(px(6.0))
+            .bg(theme.surface_card)
+            .border(px(1.0))
+            .border_color(theme.border)
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                svg(icons::search())
+                    .size(px(11.5))
+                    .flex_shrink_0()
+                    .text_color(theme.fg_muted),
+            )
+            .child(
+                view().flex_1().min_w(px(0.0)).child(
+                    input()
+                        .w_full()
+                        .value(query_raw.clone())
+                        .placeholder(locale.tr("Filter assets", "筛选资产文件名", "篩選資產檔名"))
+                        .placeholder_color(theme.fg_muted)
+                        .caret_color(theme.fg)
+                        .on_change(move |v: &str| signals.asset_filter.set(v.to_string()))
+                        .text_size(px(11.5))
+                        .text_color(theme.fg),
+                ),
+            );
+        if !query_raw.is_empty() {
+            filter_box = filter_box.child(icon_btn(
+                icons::x_mark(),
+                18.0,
+                11.0,
+                theme.fg_muted,
+                None,
+                false,
+                theme,
+                move || signals.asset_filter.set(String::new()),
+            ));
+        }
+        header_bar = header_bar.child(filter_box);
+    }
+
+    let mut rows = view().w_full().flex_col();
+    let mut rendered_count = 0usize;
+
+    for asset in &detail.assets {
+        if !query.is_empty() {
+            let name_matches = asset.name.to_ascii_lowercase().contains(&query);
+            let label_matches = asset
+                .label
+                .as_deref()
+                .is_some_and(|l| l.to_ascii_lowercase().contains(&query));
+            if !name_matches && !label_matches {
+                continue;
+            }
+        }
+        rendered_count += 1;
+
+        let dl_url = asset.download_url.clone();
+        let copy_url = asset.download_url.clone();
+        let copy_url_toast = locale
+            .tr(
+                "Asset download URL copied",
+                "已复制资产下载链接",
+                "已複製資產下載連結",
+            )
+            .to_string();
+        let b_dl = bridge.clone();
+        let b_copy = bridge.clone();
+
+        let mut left_meta = view()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                svg(icons::package())
+                    .size(px(13.5))
+                    .flex_shrink_0()
+                    .text_color(theme.info),
+            )
+            .child(
+                text(asset.name.clone())
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg)
+                    .truncate(),
+            );
+        if let Some(label) = asset.label.as_deref() {
+            left_meta = left_meta.child(muted_chip(label.to_string(), theme));
+        }
+
+        let mut right_controls = view()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .flex_shrink_0()
+            .child(
+                text(format_byte_size(asset.size_bytes))
+                    .text_size(px(11.5))
+                    .text_color(theme.fg_muted),
+            );
+
+        if asset.download_count > 0 {
+            right_controls = right_controls.child(
+                text(locale.tr_fmt(
+                    "{n} dl",
+                    "{n} 次",
+                    "{n} 次",
+                    &[("n", asset.download_count.to_string())],
+                ))
+                .text_size(px(11.0))
+                .text_color(theme.fg_muted),
+            );
+        }
+
+        if let Some(digest) = asset.digest.clone() {
+            let b_digest = bridge.clone();
+            let digest_toast = locale
+                .tr(
+                    "SHA256 digest copied",
+                    "已复制 SHA256 校验值",
+                    "已複製 SHA256 校驗值",
+                )
+                .to_string();
+            right_controls = right_controls.child(ghost_btn(
+                "SHA256",
+                Some(icons::copy()),
+                false,
+                false,
+                theme,
+                move || {
+                    b_digest.send(ForgeHubCommand::CopyText {
+                        text: digest.clone(),
+                        toast: digest_toast.clone(),
+                    });
+                },
+            ));
+        }
+
+        right_controls = right_controls
+            .child(icon_btn(
+                icons::copy(),
+                26.0,
+                12.5,
+                theme.fg_muted,
+                None,
+                false,
+                theme,
+                move || {
+                    b_copy.send(ForgeHubCommand::CopyText {
+                        text: copy_url.clone(),
+                        toast: copy_url_toast.clone(),
+                    });
+                },
+            ))
+            .child(secondary_btn(
+                locale.tr("Download", "下载", "下載"),
+                Some(icons::download()),
+                false,
+                theme,
+                move || {
+                    b_dl.send(ForgeHubCommand::OpenExternalUrl(dl_url.clone()));
+                },
+            ));
+
+        rows = rows.child(
+            view()
+                .w_full()
+                .px(px(16.0))
+                .py(px(9.0))
+                .border_b(px(1.0))
+                .border_color(theme.border_subtle)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(left_meta)
+                .child(right_controls),
+        );
+    }
+
+    // Source archives (zip / tar.gz)
+    let source_archives: [(&str, Option<&String>); 2] = [
+        ("Source code (zip)", detail.zipball_url.as_ref()),
+        ("Source code (tar.gz)", detail.tarball_url.as_ref()),
+    ];
+    for (label, url_opt) in source_archives {
+        let Some(url) = url_opt else {
+            continue;
+        };
+        if !query.is_empty() && !label.to_ascii_lowercase().contains(&query) {
+            continue;
+        }
+        rendered_count += 1;
+        let dl_url = url.clone();
+        let b_dl = bridge.clone();
+        rows = rows.child(
+            view()
+                .w_full()
+                .px(px(16.0))
+                .py(px(9.0))
+                .border_b(px(1.0))
+                .border_color(theme.border_subtle)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            svg(icons::file_code())
+                                .size(px(13.5))
+                                .flex_shrink_0()
+                                .text_color(theme.fg_muted),
+                        )
+                        .child(
+                            text(label)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_secondary),
+                        ),
+                )
+                .child(ghost_btn(
+                    locale.tr("Download", "下载", "下載"),
+                    Some(icons::download()),
+                    false,
+                    false,
+                    theme,
+                    move || {
+                        b_dl.send(ForgeHubCommand::OpenExternalUrl(dl_url.clone()));
+                    },
+                )),
+        );
+    }
+
+    if rendered_count == 0 {
+        rows = rows.child(
+            view()
+                .w_full()
+                .px(px(16.0))
+                .py(px(18.0))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .child(
+                    text(if query.is_empty() {
+                        locale.tr(
+                            "No downloadable assets attached to this release.",
+                            "此版本暂无可下载的附件资产。",
+                            "此版本暫無可下載的附件資產。",
+                        )
+                    } else {
+                        locale.tr(
+                            "No assets match the current filter.",
+                            "没有匹配当前筛选条件的资产。",
+                            "沒有符合目前篩選條件的資產。",
+                        )
+                    })
+                    .text_size(px(12.0))
+                    .text_color(theme.fg_muted),
+                ),
+        );
+    }
+
+    view()
+        .w_full()
+        .rounded(px(12.0))
+        .bg(theme.surface_card)
+        .border(px(1.0))
+        .border_color(theme.border_subtle)
+        .overflow_hidden()
+        .flex_col()
+        .child(header_bar)
+        .child(rows)
 }
 
 fn kv_row(label: &'static str, value: String, theme: ForgeTheme) -> impl IntoElement {
