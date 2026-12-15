@@ -5,27 +5,14 @@ use std::{
     time::Duration,
 };
 
+use futures_util::StreamExt as _;
 use gpui::{
-    Anchor, AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, IntoElement,
-    KeyDownEvent, Render, RenderImage, Role, SharedString, Subscription, Task, WeakEntity, Window,
-    div, img, prelude::*, px,
+    Anchor, App, ClipboardItem, Context, Entity, FocusHandle, IntoElement, Render, SharedString,
+    Task, WeakEntity, Window, div, prelude::*, px,
 };
 use gpui_component::{
-    ActiveTheme as _, ColorName, Disableable as _, Icon, IconName, Sizable as _, Size,
-    StyledExt as _, Theme, WindowExt as _,
-    button::{Button, ButtonVariant, ButtonVariants as _},
-    dialog::{DialogAction, DialogButtonProps, DialogClose, DialogFooter},
-    empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle},
-    h_flex,
-    input::{Input, InputEvent, InputState},
-    notification::NotificationType,
-    pagination::Pagination,
-    switch::Switch,
-    tab::{Tab, TabBar},
-    tag::Tag,
-    v_flex,
+    ActiveTheme as _, ColorName, Theme, WindowExt as _, notification::NotificationType,
 };
-use image::{Frame, Rgba, RgbaImage};
 use qrcode::{Color as QrColor, EcLevel, QrCode};
 #[cfg(feature = "e2e-test-support")]
 use serde::{Deserialize, Serialize};
@@ -43,13 +30,21 @@ use vibex_desktop_runtime::{
     normalize_https_origin,
 };
 use vibex_phone::{PhoneControlState, PhoneDeviceInfo};
+use vibex_topbar_ui::{
+    ConnectionEntryItem, LanPairingRequestItem, LanPairingWindowSnapshot,
+    MobileConnectionEntryKind, MobilePairingBridge, MobilePairingCommand, MobilePairingPage,
+    MobilePairingPermission, MobilePairingRoot, MobilePairingSnapshot, PairedDeviceItem,
+    PairingOfferSnapshot, PairingOfferTransportOption, PairingTone, QrCodeMatrix,
+};
 
 use crate::{
-    gpui_ext::{DOCS_REMOTE_MOBILE_URL, docs_help_button},
+    gpui_ext::DOCS_REMOTE_MOBILE_URL,
     hint_layer::{self, hint_notification},
-    locale,
-    spinner::Spinner,
-    theme,
+    locale, theme,
+    topbar_nsh::{
+        TopbarNshEnv, build_topbar_theme_palette, current_topbar_appearance, current_topbar_locale,
+        mount_topbar_nsh_view,
+    },
 };
 
 const PAIRING_OFFER_TTL_MS: u32 = 90_000;
@@ -151,7 +146,6 @@ impl RemoteAccessEntry {
 enum RemoteAccessAction {
     Refresh,
     SelectConnectionEntry(RemoteAccessEntry),
-    ToggleAdvancedMethods,
     EnableMethod(RemoteConnectivityMethod),
     ConfirmTailscalePort(u16),
     DisableMethod(RemoteConnectivityMethod),
@@ -198,7 +192,7 @@ struct PairingEntry {
 struct PrivateOfferMaterial {
     launch_fragment: String,
     launch_url: Url,
-    qr_image: Arc<RenderImage>,
+    qr_matrix: QrCodeMatrix,
     qr_size_px: u32,
 }
 
@@ -423,6 +417,8 @@ struct PairingViewState {
     connected_devices: BTreeSet<String>,
     /// Per-device virtual-screen readiness and PC-side allowlist state.
     phone_devices: BTreeMap<String, PhoneDeviceInfo>,
+    /// Pending Tailscale HTTPS port confirmation prompt surfaced in NSH.
+    tailscale_port_prompt: Option<u16>,
 }
 
 /// One light hint the Remote Access page has to show.
@@ -492,6 +488,7 @@ impl Default for PairingViewState {
             renaming_device: None,
             connected_devices: BTreeSet::new(),
             phone_devices: BTreeMap::new(),
+            tailscale_port_prompt: None,
         }
     }
 }
@@ -815,14 +812,24 @@ struct OfferPollOutcome {
     summary: RemotePairingOfferSummary,
 }
 
+struct MobilePairingNshHost {
+    bridge: Arc<MobilePairingBridge>,
+    view: Entity<nsh_platform_gpui::AppView>,
+    env: TopbarNshEnv,
+    _command_task: Task<()>,
+    last_snapshot: Option<MobilePairingSnapshot>,
+}
+
 pub(crate) struct RemoteAccessPairing {
     focus_handle: FocusHandle,
     controller: RemoteConnectivityController,
     remote: RemoteHandle,
     phone: Arc<PhoneRuntime>,
     state: PairingViewState,
-    direct_origin: Entity<InputState>,
-    relay_origin: Entity<InputState>,
+    direct_origin_input: String,
+    relay_origin_input: String,
+    nsh_host: Option<MobilePairingNshHost>,
+    close_dialog_requested: bool,
     refresh_task: Option<Task<()>>,
     official_relay_probe_task: Option<Task<()>>,
     devices_task: Option<Task<()>>,
@@ -835,55 +842,20 @@ pub(crate) struct RemoteAccessPairing {
     offer_poll_task: Option<Task<()>>,
     lan_poll_task: Option<Task<()>>,
     zero_config_poll_task: Option<Task<()>>,
-    _subscriptions: Vec<Subscription>,
 }
 
 impl RemoteAccessPairing {
-    fn new(runtime: Arc<DesktopRuntime>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let direct_origin = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("https://desktop.example")
-                .submit_on_enter(true)
-        });
-        let relay_origin = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("https://relay.example")
-                .submit_on_enter(true)
-        });
-        let subscriptions = vec![
-            cx.subscribe_in(
-                &direct_origin,
-                window,
-                |this, _, event, _, cx| match event {
-                    InputEvent::PressEnter { shift: false, .. } => this.dispatch_action(
-                        RemoteAccessAction::EnableMethod(RemoteConnectivityMethod::Direct),
-                        cx,
-                    ),
-                    InputEvent::Change
-                    | InputEvent::Focus
-                    | InputEvent::Blur
-                    | InputEvent::PressEnter { shift: true, .. } => cx.notify(),
-                },
-            ),
-            cx.subscribe_in(&relay_origin, window, |this, _, event, _, cx| match event {
-                InputEvent::PressEnter { shift: false, .. } => this.dispatch_action(
-                    RemoteAccessAction::EnableMethod(RemoteConnectivityMethod::SelfHostedRelay),
-                    cx,
-                ),
-                InputEvent::Change
-                | InputEvent::Focus
-                | InputEvent::Blur
-                | InputEvent::PressEnter { shift: true, .. } => cx.notify(),
-            }),
-        ];
+    fn new(runtime: Arc<DesktopRuntime>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
             focus_handle: cx.focus_handle().tab_stop(false),
             controller: runtime.remote_connectivity(),
             remote: runtime.management().remote(),
             phone: runtime.phone(),
             state: PairingViewState::default(),
-            direct_origin,
-            relay_origin,
+            direct_origin_input: String::new(),
+            relay_origin_input: String::new(),
+            nsh_host: None,
+            close_dialog_requested: false,
             refresh_task: None,
             official_relay_probe_task: None,
             devices_task: None,
@@ -896,7 +868,6 @@ impl RemoteAccessPairing {
             offer_poll_task: None,
             lan_poll_task: None,
             zero_config_poll_task: None,
-            _subscriptions: subscriptions,
         }
     }
 
@@ -946,10 +917,6 @@ impl RemoteAccessPairing {
                     self.state.advanced_methods_expanded = true;
                 }
                 self.state.select_connection_entry(entry);
-                cx.notify()
-            }
-            RemoteAccessAction::ToggleAdvancedMethods => {
-                self.state.advanced_methods_expanded = !self.state.advanced_methods_expanded;
                 cx.notify()
             }
             RemoteAccessAction::EnableMethod(method) => self.enable_method(method, cx),
@@ -1366,313 +1333,6 @@ impl RemoteAccessPairing {
         ));
     }
 
-    /// Opens the rename dialog with the device's current name selected.
-    fn confirm_rename_device(
-        &mut self,
-        device_id: String,
-        device_name: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let entity = cx.weak_entity();
-        let title = match locale::current_locale() {
-            locale::ResolvedLocale::En => format!("Rename \"{device_name}\"?"),
-            locale::ResolvedLocale::ZhCn => format!("重命名“{device_name}”？"),
-            locale::ResolvedLocale::ZhTw => format!("重新命名「{device_name}」？"),
-            _ => format!("Rename \"{device_name}\"?"),
-        };
-        // Keep the input outside the dialog builder. A builder is evaluated
-        // again on every repaint, so an input created inside one would be
-        // replaced — along with its focus handle and its text — while the user
-        // types.
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(device_name.clone())
-                .placeholder(locale::text("Device name", "设备名称", "裝置名稱"))
-        });
-        let input_for_focus = input.clone();
-        let selection_end = device_name.len();
-        window.open_dialog(cx, move |dialog, _window, cx| {
-            let device_input = input.clone();
-            let device_id = device_id.clone();
-            let entity = entity.clone();
-            dialog
-                .title(title.clone())
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap_2()
-                        .child(div().text_sm().child(locale::text(
-                            "Device name",
-                            "设备名称",
-                            "裝置名稱",
-                        )))
-                        .child(Input::new(&input)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(locale::text(
-                            "The runtime stores this name and publishes it to the device.",
-                            "该名称保存在运行时上，并会同步到对应设备。",
-                            "此名稱儲存在執行階段上，並會同步到對應裝置。",
-                        )),
-                )
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            DialogClose::new().child(
-                                Button::new("cancel-device-rename")
-                                    .secondary()
-                                    .label(locale::text("Cancel", "取消", "取消")),
-                            ),
-                        )
-                        .child(
-                            DialogAction::new().child(
-                                Button::new("confirm-device-rename")
-                                    .primary()
-                                    .label(locale::text("Save", "保存", "儲存")),
-                            ),
-                        ),
-                )
-                .on_ok(move |_, _, cx| {
-                    let display_name = device_input.read(cx).value().trim().to_string();
-                    let _ = entity.update(cx, |this, cx| {
-                        this.dispatch_action(
-                            RemoteAccessAction::RenameDevice {
-                                device_id: device_id.clone(),
-                                display_name,
-                            },
-                            cx,
-                        )
-                    });
-                    true
-                })
-        });
-        // The dialog's focus trap claims focus while it mounts; request the
-        // field on the next frame and select the current name so typing
-        // replaces it.
-        window.on_next_frame(move |window, cx| {
-            input_for_focus.update(cx, |input, cx| {
-                input.set_selected_range(0..selection_end, cx);
-                input.focus(window, cx);
-            });
-        });
-    }
-
-    fn confirm_delete_device(
-        &mut self,
-        device_id: String,
-        device_name: String,
-        revoked: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let entity = cx.weak_entity();
-        // Only the consequence the user cannot see from the row is worth
-        // stating: an active row still holds a grant that has to go first.
-        let description = match (locale::current_locale(), revoked) {
-            (locale::ResolvedLocale::En, true) => {
-                format!("\"{device_name}\" is removed from this list. Its audit history is kept.")
-            }
-            (locale::ResolvedLocale::En, false) => format!(
-                "\"{device_name}\" still holds access: deleting revokes the grant, disconnects it, and then removes it. Its audit history is kept."
-            ),
-            (locale::ResolvedLocale::ZhCn, true) => {
-                format!("“{device_name}”的记录将从列表中移除，审计记录会保留。")
-            }
-            (locale::ResolvedLocale::ZhCn, false) => format!(
-                "“{device_name}”仍持有访问授权：删除会先撤销授权并断开连接，然后移除记录。审计记录会保留。"
-            ),
-            (locale::ResolvedLocale::ZhTw, true) => {
-                format!("「{device_name}」的記錄將從清單中移除，稽核記錄會保留。")
-            }
-            (locale::ResolvedLocale::ZhTw, false) => format!(
-                "「{device_name}」仍持有存取授權：刪除會先撤銷授權並中斷連線，然後移除記錄。稽核記錄會保留。"
-            ),
-            (_, true) => {
-                format!("\"{device_name}\" is removed from this list. Its audit history is kept.")
-            }
-            (_, false) => format!(
-                "\"{device_name}\" still holds access: deleting revokes the grant, disconnects it, and then removes it. Its audit history is kept."
-            ),
-        };
-        let title = match locale::current_locale() {
-            locale::ResolvedLocale::En => format!("Delete \"{device_name}\"?"),
-            locale::ResolvedLocale::ZhCn => format!("删除“{device_name}”？"),
-            locale::ResolvedLocale::ZhTw => format!("刪除「{device_name}」？"),
-            _ => format!("Delete \"{device_name}\"?"),
-        };
-        window.open_dialog(cx, move |dialog, _, _| {
-            let entity = entity.clone();
-            let device_id = device_id.clone();
-            let description = description.clone();
-            let title = title.clone();
-            dialog
-                .title(title)
-                .child(description)
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            DialogClose::new().child(
-                                Button::new("cancel-device-delete")
-                                    .secondary()
-                                    .label(locale::text("Cancel", "取消", "取消")),
-                            ),
-                        )
-                        .child(
-                            DialogAction::new().child(
-                                Button::new("confirm-device-delete")
-                                    .danger()
-                                    .label(locale::text("Delete", "删除", "刪除")),
-                            ),
-                        ),
-                )
-                .on_ok(move |_, _, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        this.dispatch_action(
-                            RemoteAccessAction::DeleteDevice(device_id.clone()),
-                            cx,
-                        )
-                    });
-                    true
-                })
-        });
-    }
-
-    /// Puts a revoked device back in service.
-    ///
-    /// Restoring is the deliberate undo of a revocation, so it is confirmed the
-    /// same way: the decision-critical fact is that the phone does not have to
-    /// pair again.
-    fn confirm_restore_device(
-        &mut self,
-        device_id: String,
-        device_name: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let entity = cx.weak_entity();
-        let description = match locale::current_locale() {
-            locale::ResolvedLocale::En => format!(
-                "\"{device_name}\" can connect again with the credential it already holds, without pairing again."
-            ),
-            locale::ResolvedLocale::ZhCn => {
-                format!("“{device_name}”无需重新配对，用已有凭据即可再次连接。")
-            }
-            locale::ResolvedLocale::ZhTw => {
-                format!("「{device_name}」無需重新配對，用已有憑證即可再次連線。")
-            }
-            _ => format!(
-                "\"{device_name}\" can connect again with the credential it already holds, without pairing again."
-            ),
-        };
-        let title = match locale::current_locale() {
-            locale::ResolvedLocale::En => format!("Restore access for \"{device_name}\"?"),
-            locale::ResolvedLocale::ZhCn => format!("恢复“{device_name}”的访问权限？"),
-            locale::ResolvedLocale::ZhTw => format!("恢復「{device_name}」的存取權限？"),
-            _ => format!("Restore access for \"{device_name}\"?"),
-        };
-        window.open_dialog(cx, move |dialog, _, _| {
-            let entity = entity.clone();
-            let device_id = device_id.clone();
-            let description = description.clone();
-            let title = title.clone();
-            dialog
-                .title(title)
-                .child(description)
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            DialogClose::new().child(
-                                Button::new("cancel-device-restore")
-                                    .secondary()
-                                    .label(locale::text("Cancel", "取消", "取消")),
-                            ),
-                        )
-                        .child(
-                            DialogAction::new().child(
-                                Button::new("confirm-device-restore")
-                                    .primary()
-                                    .label(locale::text("Restore", "恢复", "恢復")),
-                            ),
-                        ),
-                )
-                .on_ok(move |_, _, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        this.dispatch_action(
-                            RemoteAccessAction::RestoreDevice(device_id.clone()),
-                            cx,
-                        )
-                    });
-                    true
-                })
-        });
-    }
-
-    fn confirm_revoke_device(
-        &mut self,
-        device_id: String,
-        device_name: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let entity = cx.weak_entity();
-        let description = match locale::current_locale() {
-            locale::ResolvedLocale::En => format!(
-                "\"{device_name}\" loses access immediately and is disconnected. This action is audited."
-            ),
-            locale::ResolvedLocale::ZhCn => {
-                format!("“{device_name}”将立即失去访问权限并断开连接。此操作会写入审计记录。")
-            }
-            locale::ResolvedLocale::ZhTw => {
-                format!("「{device_name}」將立即失去存取權限並中斷連線。此操作會寫入稽核記錄。")
-            }
-            _ => format!(
-                "\"{device_name}\" loses access immediately and is disconnected. This action is audited."
-            ),
-        };
-        window.open_dialog(cx, move |dialog, _, _| {
-            let entity = entity.clone();
-            let device_id = device_id.clone();
-            let description = description.clone();
-            dialog
-                .title(locale::text(
-                    "Revoke device access?",
-                    "撤销设备访问权限？",
-                    "撤銷裝置存取權限？",
-                ))
-                .child(description)
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            DialogClose::new().child(
-                                Button::new("cancel-device-revoke")
-                                    .secondary()
-                                    .label(locale::text("Cancel", "取消", "取消")),
-                            ),
-                        )
-                        .child(
-                            DialogAction::new().child(
-                                Button::new("confirm-device-revoke")
-                                    .danger()
-                                    .label(locale::text("Revoke", "撤销", "撤銷")),
-                            ),
-                        ),
-                )
-                .on_ok(move |_, _, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        this.dispatch_action(
-                            RemoteAccessAction::RevokeDevice(device_id.clone()),
-                            cx,
-                        )
-                    });
-                    true
-                })
-        });
-    }
-
     fn begin_mutation<F>(
         &mut self,
         mutation: RemoteAccessMutation,
@@ -1696,7 +1356,11 @@ impl RemoteAccessPairing {
                     this.state.pending = None;
                     match outcome {
                         Ok(Ok(RemoteAccessMutationOutcome::Connectivity(snapshot))) => {
+                            this.sync_origin_inputs_from_snapshot(&snapshot);
                             this.state.apply_connectivity(snapshot);
+                            if !this.tailscale_needs_port_confirmation() {
+                                this.state.tailscale_port_prompt = None;
+                            }
                         }
                         Ok(Ok(RemoteAccessMutationOutcome::DisabledAll(snapshot))) => {
                             this.state.apply_connectivity(snapshot);
@@ -1732,10 +1396,17 @@ impl RemoteAccessPairing {
                         Ok(Ok(RemoteAccessMutationOutcome::LanWindow(snapshot))) => {
                             this.state.selected_entry = RemoteAccessEntry::Direct;
                             this.state.active_lan_window = Some(snapshot);
+                            this.state.page = RemoteAccessPage::Pairing;
                             this.schedule_lan_poll(cx);
                         }
                         Ok(Ok(RemoteAccessMutationOutcome::LanCanceled)) => {
                             this.clear_lan_window();
+                            if this.state.page == RemoteAccessPage::Pairing
+                                && this.state.active_offer.is_none()
+                                && this.state.active_zero_config_window.is_none()
+                            {
+                                this.state.page = RemoteAccessPage::Setup;
+                            }
                             this.state.notice = Some(RemoteAccessNotice::success(locale::text(
                                 "Nearby pairing stopped",
                                 "附近配对已停止",
@@ -1745,10 +1416,17 @@ impl RemoteAccessPairing {
                         Ok(Ok(RemoteAccessMutationOutcome::ZeroConfigWindow(snapshot))) => {
                             this.state.selected_entry = RemoteAccessEntry::LocalNetwork;
                             this.state.active_zero_config_window = Some(snapshot);
+                            this.state.page = RemoteAccessPage::Pairing;
                             this.schedule_zero_config_poll(cx);
                         }
                         Ok(Ok(RemoteAccessMutationOutcome::ZeroConfigCanceled)) => {
                             this.clear_zero_config_window();
+                            if this.state.page == RemoteAccessPage::Pairing
+                                && this.state.active_offer.is_none()
+                                && this.state.active_lan_window.is_none()
+                            {
+                                this.state.page = RemoteAccessPage::Setup;
+                            }
                             this.state.notice = Some(RemoteAccessNotice::success(locale::text(
                                 "Local pairing stopped",
                                 "局域网配对已停止",
@@ -1842,6 +1520,7 @@ impl RemoteAccessPairing {
     }
 
     fn confirm_tailscale_port(&mut self, port: u16, cx: &mut Context<Self>) {
+        self.state.tailscale_port_prompt = None;
         let controller = self.controller.clone();
         self.begin_mutation(
             RemoteAccessMutation::Enable(RemoteConnectivityMethod::TailscaleServe),
@@ -2390,7 +2069,10 @@ impl RemoteAccessPairing {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
                     match outcome {
-                        Ok(Ok(snapshot)) => this.state.apply_connectivity(snapshot),
+                        Ok(Ok(snapshot)) => {
+                            this.sync_origin_inputs_from_snapshot(&snapshot);
+                            this.state.apply_connectivity(snapshot);
+                        }
                         Ok(Err(error)) => this.state.error_code = Some(error.code),
                         Err(_) => {
                             this.state.error_code =
@@ -2432,6 +2114,9 @@ impl RemoteAccessPairing {
         self.clear_lan_window();
         self.clear_zero_config_window();
         self.stop_presence_poll();
+        if let Some(host) = self.nsh_host.take() {
+            host.view.read(cx).stop();
+        }
         if let Some(offer_id) = offer_id {
             let controller = self.controller.clone();
             gpui_tokio::Tokio::spawn(cx, async move {
@@ -2455,12 +2140,40 @@ impl RemoteAccessPairing {
         }
     }
 
-    fn configured_origin(&self, method: RemoteConnectivityMethod, cx: &App) -> VibexResult<String> {
+    fn sync_origin_inputs_from_snapshot(&mut self, snapshot: &RemoteConnectivitySnapshot) {
+        if self.direct_origin_input.trim().is_empty()
+            && let Some(origin) = snapshot
+                .method(RemoteConnectivityMethod::Direct)
+                .and_then(|m| m.origin.as_ref())
+        {
+            self.direct_origin_input = origin.clone();
+        }
+        if self.relay_origin_input.trim().is_empty()
+            && let Some(origin) = snapshot
+                .method(RemoteConnectivityMethod::SelfHostedRelay)
+                .and_then(|m| m.origin.as_ref())
+                .filter(|o| !is_official_relay_origin(o))
+        {
+            self.relay_origin_input = origin.clone();
+        }
+    }
+
+    fn tailscale_needs_port_confirmation(&self) -> bool {
+        self.state
+            .connectivity
+            .as_ref()
+            .and_then(|c| c.method(RemoteConnectivityMethod::TailscaleServe))
+            .is_some_and(|m| m.recovery_action == RemoteRecoveryAction::ConfirmPort)
+    }
+
+    fn configured_origin(
+        &self,
+        method: RemoteConnectivityMethod,
+        _cx: &App,
+    ) -> VibexResult<String> {
         let typed = match method {
-            RemoteConnectivityMethod::Direct => self.direct_origin.read(cx).value().to_string(),
-            RemoteConnectivityMethod::SelfHostedRelay => {
-                self.relay_origin.read(cx).value().to_string()
-            }
+            RemoteConnectivityMethod::Direct => self.direct_origin_input.clone(),
+            RemoteConnectivityMethod::SelfHostedRelay => self.relay_origin_input.clone(),
             RemoteConnectivityMethod::TailscaleServe => String::new(),
         };
         let value = if typed.trim().is_empty() {
@@ -2484,135 +2197,6 @@ impl RemoteAccessPairing {
             ));
         }
         normalize_https_origin(&value)
-    }
-
-    fn present_disable_all_confirmation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let entity = cx.weak_entity();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let entity = entity.clone();
-            alert
-                .title(locale::text(
-                    "Disable remote access?",
-                    "停用远程访问？",
-                    "停用遠端存取？",
-                ))
-                .description(locale::text(
-                    "Paired devices stay trusted and can reconnect after access is enabled again.",
-                    "已配对设备仍受信任，重新启用后可以继续连接。",
-                    "已配對裝置仍受信任，重新啟用後可以繼續連線。",
-                ))
-                .button_props(
-                    DialogButtonProps::default()
-                        .ok_text(locale::text("Disable", "停用", "停用"))
-                        .cancel_text(locale::text("Cancel", "取消", "取消"))
-                        .cancel_variant(ButtonVariant::Secondary)
-                        .show_cancel(true),
-                )
-                .on_ok(move |_, _, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        this.dispatch_action(RemoteAccessAction::DisableAll, cx)
-                    });
-                    true
-                })
-        });
-    }
-
-    fn present_tailscale_confirmation(
-        &mut self,
-        port: u16,
-        origin: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let entity = cx.weak_entity();
-        let description = match locale::current_locale() {
-            locale::ResolvedLocale::En => {
-                format!(
-                    "Port 443 is already in use. Publish Vibex at {origin} without changing the existing route?"
-                )
-            }
-            locale::ResolvedLocale::ZhCn => {
-                format!("端口 443 已被占用。是否在 {origin} 发布 Vibex，并保留现有路由？")
-            }
-            locale::ResolvedLocale::ZhTw => {
-                format!("連接埠 443 已被占用。是否在 {origin} 發布 Vibex，並保留現有路由？")
-            }
-            _ => {
-                format!(
-                    "Port 443 is already in use. Publish Vibex at {origin} without changing the existing route?"
-                )
-            }
-        };
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let entity = entity.clone();
-            alert
-                .title(locale::text(
-                    "Use alternate Tailscale port?",
-                    "使用其他 Tailscale 端口？",
-                    "使用其他 Tailscale 連接埠？",
-                ))
-                .description(description.clone())
-                .button_props(
-                    DialogButtonProps::default()
-                        .ok_text(locale::text("Publish", "发布", "發布"))
-                        .cancel_text(locale::text("Cancel", "取消", "取消"))
-                        .cancel_variant(ButtonVariant::Secondary)
-                        .show_cancel(true),
-                )
-                .on_ok(move |_, _, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        this.dispatch_action(RemoteAccessAction::ConfirmTailscalePort(port), cx)
-                    });
-                    true
-                })
-        });
-    }
-
-    fn render_hero_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (status, color) = self.remote_access_status();
-        h_flex()
-            .w_full()
-            .min_w_0()
-            .items_start()
-            .justify_between()
-            .gap_3()
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .flex_1()
-                    .items_center()
-                    .gap_3()
-                    .child(icon_tile(
-                        Icon::default().path("icons/vibex/smartphone.svg"),
-                        px(40.0),
-                        px(20.0),
-                        cx,
-                    ))
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .gap_1()
-                            .child(div().text_lg().font_semibold().child(locale::text(
-                                "Connect a mobile device",
-                                "连接移动设备",
-                                "連接行動裝置",
-                            )))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(locale::text(
-                                        "Pair this computer with the Vibex mobile app",
-                                        "将此电脑与 Vibex 移动应用配对",
-                                        "將此電腦與 Vibex 行動應用程式配對",
-                                    )),
-                            ),
-                    ),
-            )
-            .child(status_pill(status, color))
-            .into_any_element()
     }
 
     fn remote_access_status(&self) -> (SharedString, ColorName) {
@@ -2648,1924 +2232,639 @@ impl RemoteAccessPairing {
         )
     }
 
-    fn render_pairing_resume_strip(&self, cx: &mut Context<Self>) -> AnyElement {
-        let entity = cx.weak_entity();
-        h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(cx.theme().primary.opacity(0.35))
-            .bg(cx.theme().primary.opacity(0.06))
-            .px_3()
-            .py_2()
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .flex_1()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Icon::new(IconName::Info)
-                            .size(px(14.0))
-                            .text_color(cx.theme().primary),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(locale::text(
-                                "A pairing session is already in progress",
-                                "已有配对会话正在进行",
-                                "已有配對工作階段進行中",
-                            )),
-                    ),
-            )
-            .child(
-                Button::new("resume-active-pairing")
-                    .small()
-                    .secondary()
-                    .label(locale::text("Resume", "继续配对", "繼續配對"))
-                    .disabled(self.state.pending.is_some())
-                    .on_click(move |_, _, cx| {
-                        let _ = entity.update(cx, |this, cx| {
-                            this.dispatch_action(RemoteAccessAction::ShowPairing, cx)
-                        });
-                    }),
-            )
-            .into_any_element()
-    }
-
-    /// The dialog's two modes: pairing a new device, and managing the devices
-    /// that already hold a grant on this computer.
-    fn render_mode_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
-        let paired = self
-            .state
-            .devices
-            .iter()
-            .filter(|device| device.status != RemoteDeviceStatus::Revoked)
-            .count();
-        let devices_label = match locale::current_locale() {
-            locale::ResolvedLocale::En => format!("Paired devices ({paired})"),
-            locale::ResolvedLocale::ZhCn => format!("已配对设备 ({paired})"),
-            locale::ResolvedLocale::ZhTw => format!("已配對裝置 ({paired})"),
-            _ => format!("Paired devices ({paired})"),
-        };
-        let selected_index = match self.state.page {
-            RemoteAccessPage::Devices => 1,
-            _ => 0,
-        };
-        TabBar::new("remote-access-mode")
-            .segmented()
-            .selected_index(selected_index)
-            .children([
-                Tab::new()
-                    .flex_1()
-                    .label(locale::text("Pair", "配对", "配對")),
-                Tab::new().flex_1().label(devices_label),
-            ])
-            .on_click(cx.listener(|this, index: &usize, _, cx| {
-                let action = if *index == 1 {
-                    RemoteAccessAction::ShowDevices
-                } else {
-                    RemoteAccessAction::ShowSetup
-                };
-                this.dispatch_action(action, cx);
-            }))
-            .into_any_element()
-    }
-
-    fn render_devices_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let paired = self
-            .state
-            .devices
-            .iter()
-            .filter(|device| device.status != RemoteDeviceStatus::Revoked)
-            .count();
-        let revoked = self.state.devices.len().saturating_sub(paired);
-        let summary = device_management_summary(
-            paired,
-            revoked,
-            self.state.audit_count,
-            self.state.audit_count_capped,
-        );
-        let refresh_entity = cx.weak_entity();
-        let pending = self.state.device_mutation_pending();
-        let mut column = v_flex()
-            .w_full()
-            .min_w_0()
-            .gap_3()
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .text_xs()
-                            .font_features(crate::typography::tabular_numerals())
-                            .text_color(cx.theme().muted_foreground)
-                            .child(summary),
-                    )
-                    .child(
-                        Button::new("refresh-paired-devices")
-                            .small()
-                            .ghost()
-                            .compact()
-                            .size(px(28.0))
-                            .px_0()
-                            .tooltip(locale::text(
-                                "Refresh devices",
-                                "刷新设备",
-                                "重新整理裝置",
-                            ))
-                            .disabled(pending)
-                            .child(Icon::new(crate::theme::refresh_icon()).size(px(15.0)))
-                            .on_click(move |_, _, cx| {
-                                let _ = refresh_entity.update(cx, |this, cx| {
-                                    this.dispatch_action(RemoteAccessAction::RefreshDevices, cx)
-                                });
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(locale::text(
-                        "Devices listed here hold a grant on this computer. Revoking one disconnects it immediately.",
-                        "这里的设备已获得本机访问授权。撤销后该设备会立即断开连接。",
-                        "這裡的裝置已取得本機存取授權。撤銷後該裝置會立即中斷連線。",
-                    )),
-            );
-
-        if !self.state.devices_loaded && self.state.devices_error.is_none() {
-            column = column.child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .py(px(32.0))
-                    .child(
-                        Spinner::new()
-                            .with_size(Size::Size(px(18.0)))
-                            .color(cx.theme().muted_foreground),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(locale::text(
-                                "Reading paired devices…",
-                                "正在读取已配对设备…",
-                                "正在讀取已配對裝置…",
-                            )),
-                    ),
-            );
-            return column.into_any_element();
-        }
-
-        if let Some(error) = self.state.devices_error.clone() {
-            column = column.child(self.render_status_banner(
-                IconName::TriangleAlert,
-                cx.theme().danger,
-                remote_error_label(&error),
-                cx,
-            ));
-        }
-        if self.state.devices.is_empty() {
-            if self.state.devices_error.is_none() {
-                column = column.child(device_list_empty_state(cx));
-            }
-            return column.into_any_element();
-        }
-
-        let mut rows = v_flex().w_full().gap_2();
-        for device in self.state.device_page_slice().to_vec() {
-            rows = rows.child(self.render_device_row(device, cx));
-        }
-        column = column.child(rows);
-
-        if self.state.device_page_count() > 1 {
-            column = column.child(self.render_device_pager(cx));
-        }
-        column.into_any_element()
-    }
-
-    /// Windows the registry so a long trust store cannot push the dialog past
-    /// the viewport. The range caption keeps the page's slice explicit even
-    /// when the pager collapses it into an ellipsis.
-    fn render_device_pager(&self, cx: &mut Context<Self>) -> AnyElement {
-        let total = self.state.devices.len();
-        let page = self.state.device_page;
-        let first = (page - 1) * DEVICE_PAGE_SIZE + 1;
-        let last = (first + DEVICE_PAGE_SIZE - 1).min(total);
-        let range = match locale::current_locale() {
-            locale::ResolvedLocale::En => format!("{first}–{last} of {total}"),
-            locale::ResolvedLocale::ZhCn => format!("第 {first}–{last} 台，共 {total} 台"),
-            locale::ResolvedLocale::ZhTw => format!("第 {first}–{last} 台，共 {total} 台"),
-            _ => format!("{first}–{last} of {total}"),
-        };
-        let entity = cx.weak_entity();
-        h_flex()
-            .w_full()
-            .min_w_0()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .pt_2()
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(range),
-            )
-            .child(
-                Pagination::new("paired-device-pagination")
-                    .small()
-                    // The row already supplies the separation from the list.
-                    .py_0()
-                    .current_page(page)
-                    .total_pages(self.state.device_page_count())
-                    .visible_pages(5)
-                    .on_click(move |page, _, cx| {
-                        let _ = entity.update(cx, |this, cx| {
-                            this.dispatch_action(RemoteAccessAction::SelectDevicePage(*page), cx)
-                        });
-                    }),
-            )
-            .into_any_element()
-    }
-
-    fn render_device_row(&self, device: RemoteDeviceDetail, cx: &mut Context<Self>) -> AnyElement {
-        let revoked = device.status == RemoteDeviceStatus::Revoked;
-        let pending = self.state.device_mutation_pending();
-        let revoking = self.state.revoking_device.as_deref() == Some(device.device_id.as_str());
-        let restoring = self.state.restoring_device.as_deref() == Some(device.device_id.as_str());
-        let deleting = self.state.deleting_device.as_deref() == Some(device.device_id.as_str());
-        let renaming = self.state.renaming_device.as_deref() == Some(device.device_id.as_str());
-        let status_color = device_status_color(device.status);
-        let device_key = device.device_id.as_str().to_string();
-        // Presence is a live connection, so it replaces the stored last-seen
-        // sentence rather than sitting beside a stale one.
-        let online = !revoked && self.state.connected_devices.contains(&device_key);
-        let activity = if online {
-            locale::text("Online now", "在线", "線上").to_string()
-        } else {
-            device_activity_label(&device)
-        };
-        let detail = format!(
-            "{} · {}",
-            permission_label(device.permission_level),
-            activity
-        );
-        let detail_color = if online {
-            cx.theme().success
-        } else {
-            cx.theme().muted_foreground
-        };
-        let phone_info = self.state.phone_devices.get(&device_key);
-        let phone_allowed = phone_info.is_some_and(|info| info.allowed_on_desktop);
-        let phone_pill = (!revoked)
-            .then(|| phone_info.and_then(phone_vscreen_pill))
-            .flatten();
-        let device_id = device_key;
-        let device_name = device.display_name.clone();
-        let phone_device_id = device_id.clone();
-        let restore_device_id = device_id.clone();
-        let restore_device_name = device_name.clone();
-        let delete_device_id = device_id.clone();
-        let delete_device_name = device_name.clone();
-        let rename_device_id = device_id.clone();
-        let rename_device_name = device_name.clone();
-        let entity = cx.weak_entity();
-        let phone_entity = entity.clone();
-        let restore_entity = entity.clone();
-        let delete_entity = entity.clone();
-        let rename_entity = entity.clone();
-
-        h_flex()
-            .w_full()
-            .min_w_0()
-            .items_center()
-            .gap_3()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().background.opacity(0.6))
-            .px_3()
-            .py_2()
-            // The identity block is dimmed for a revoked row; the actions stay
-            // at full strength so the row's only remaining command still reads
-            // as available.
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .flex_1()
-                    .items_center()
-                    .gap_3()
-                    .when(revoked, |block| block.opacity(0.62))
-                    .child(icon_tile(IconName::CircleUser, px(32.0), px(18.0), cx))
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .gap_1()
-                            .child(
-                                h_flex()
-                                    .min_w_0()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .child(device.display_name.clone()),
-                                    )
-                                    .child(status_pill(
-                                        device_status_label(device.status),
-                                        status_color,
-                                    ))
-                                    .when_some(phone_pill, |row, (label, color)| {
-                                        row.child(status_pill(label, color))
-                                    }),
-                            )
-                            .child(
-                                h_flex()
-                                    .min_w_0()
-                                    .items_center()
-                                    .gap_1()
-                                    .when(online, |line| {
-                                        line.child(
-                                            div()
-                                                .size(px(6.0))
-                                                .flex_none()
-                                                .rounded_full()
-                                                .bg(detail_color),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(detail_color)
-                                            .child(detail),
-                                    ),
-                            ),
-                    ),
-            )
-            .when(!revoked, |row| {
-                row.child(
-                    Switch::new(SharedString::from(format!(
-                        "phone-control-device-{phone_device_id}"
-                    )))
-                    .small()
-                    .checked(phone_allowed)
-                    .disabled(pending)
-                    .label(locale::text("Phone control", "手机控制", "手機控制"))
-                    .tooltip(locale::text(
-                        "Allow local Agents to operate this Android phone on a virtual screen",
-                        "允许本机 Agent 通过虚拟副屏控制此手机",
-                        "允許本機 Agent 透過虛擬副屏控制此手機",
-                    ))
-                    .on_click(move |checked, _, cx| {
-                        let _ = phone_entity.update(cx, |this, cx| {
-                            this.dispatch_action(
-                                RemoteAccessAction::SetPhoneControlAllowed {
-                                    device_id: phone_device_id.clone(),
-                                    allowed: *checked,
-                                },
-                                cx,
-                            )
-                        });
-                    }),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("revoke-device-{device_id}")))
-                        .small()
-                        .danger()
-                        .label(locale::text("Revoke", "撤销", "撤銷"))
-                        .loading(revoking)
-                        .disabled(pending)
-                        .on_click(move |_, window, cx| {
-                            let _ = entity.update(cx, |this, cx| {
-                                this.confirm_revoke_device(
-                                    device_id.clone(),
-                                    device_name.clone(),
-                                    window,
-                                    cx,
-                                )
-                            });
-                        }),
-                )
-            })
-            .when(revoked, |row| {
-                row.child(
-                    Button::new(SharedString::from(format!(
-                        "restore-device-{restore_device_id}"
-                    )))
-                    .small()
-                    .secondary()
-                    .label(locale::text("Restore", "恢复", "恢復"))
-                    .loading(restoring)
-                    .disabled(pending)
-                    .on_click(move |_, window, cx| {
-                        let _ = restore_entity.update(cx, |this, cx| {
-                            this.confirm_restore_device(
-                                restore_device_id.clone(),
-                                restore_device_name.clone(),
-                                window,
-                                cx,
-                            )
-                        });
-                    }),
-                )
-            })
-            .child(
-                Button::new(SharedString::from(format!(
-                    "rename-device-{rename_device_id}"
-                )))
-                .small()
-                .ghost()
-                .label(locale::text("Rename", "重命名", "重新命名"))
-                .loading(renaming)
-                .disabled(pending)
-                .tooltip(locale::text(
-                    "Rename this device",
-                    "重命名该设备",
-                    "重新命名該裝置",
-                ))
-                .on_click(move |_, window, cx| {
-                    let _ = rename_entity.update(cx, |this, cx| {
-                        this.confirm_rename_device(
-                            rename_device_id.clone(),
-                            rename_device_name.clone(),
-                            window,
-                            cx,
-                        )
-                    });
-                }),
-            )
-            .child(
-                Button::new(SharedString::from(format!(
-                    "delete-device-{delete_device_id}"
-                )))
-                .small()
-                .ghost()
-                .label(locale::text("Delete", "删除", "刪除"))
-                .loading(deleting)
-                .disabled(pending)
-                .tooltip(locale::text(
-                    "Delete this device record",
-                    "删除该设备记录",
-                    "刪除該裝置記錄",
-                ))
-                .on_click(move |_, window, cx| {
-                    let _ = delete_entity.update(cx, |this, cx| {
-                        this.confirm_delete_device(
-                            delete_device_id.clone(),
-                            delete_device_name.clone(),
-                            revoked,
-                            window,
-                            cx,
-                        )
-                    });
-                }),
-            )
-            .into_any_element()
-    }
-
-    fn render_connection_list(&self, cx: &mut Context<Self>) -> AnyElement {
-        v_flex()
-            .w_full()
-            .gap_2()
-            .child(self.render_connection_row(RemoteAccessEntry::OfficialRelay, cx))
-            .child(self.render_connection_row(RemoteAccessEntry::LocalNetwork, cx))
-            .child(self.render_connection_row(RemoteAccessEntry::TailscaleServe, cx))
-            .child(self.render_advanced_methods_section(cx))
-            .into_any_element()
-    }
-
-    /// The folded "Other ways" section.
-    ///
-    /// Direct HTTPS and a hand-run Relay both need an address the operator
-    /// supplies, so they stay behind this row while the built-in relay, local
-    /// network, and Tailscale entries stay visible.
-    fn render_advanced_methods_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        let expanded = self.state.advanced_methods_expanded;
-        let mut section = v_flex().w_full().gap_2().child(
-            h_flex()
-                .id("remote-access-advanced-methods")
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .rounded_lg()
-                .border_1()
-                .border_color(cx.theme().border.opacity(0.62))
-                .px_3()
-                .py_2()
-                .cursor_pointer()
-                .on_mouse_up(
-                    gpui::MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.dispatch_action(RemoteAccessAction::ToggleAdvancedMethods, cx)
-                    }),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(locale::text(
-                            "Other ways to connect",
-                            "其他连接方式",
-                            "其他連線方式",
-                        )),
-                )
-                .child(
-                    Icon::new(if expanded {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .size(px(14.0))
-                    .text_color(cx.theme().muted_foreground),
-                ),
-        );
-        if expanded {
-            for entry in ADVANCED_CONNECTION_ENTRIES {
-                section = section.child(self.render_connection_row(entry, cx));
-            }
-        }
-        section.into_any_element()
-    }
-
-    fn render_connection_row(
-        &self,
-        entry: RemoteAccessEntry,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let entry_disabled = !self.state.is_connection_entry_selectable(entry);
-        let selected = !entry_disabled && self.state.selected_entry == entry;
-        let disabled = self.has_active_pairing() || entry_disabled;
-        let entity = cx.weak_entity();
-        let keyboard_entity = entity.clone();
-        let action = RemoteAccessAction::SelectConnectionEntry(entry);
-        let keyboard_action = action.clone();
-        let (status, status_color) = self.connection_entry_status(entry);
-        let row_id: SharedString = connection_entry_id(entry).into();
-        let accessibility_label = format!(
-            "{}: {}",
-            connection_entry_name(entry),
-            connection_entry_description(entry)
-        );
-
-        h_flex()
-            .id(row_id)
-            .w_full()
-            .min_w_0()
-            .items_center()
-            .gap_3()
-            .rounded_lg()
-            .border_1()
-            .border_color(if selected {
-                cx.theme().primary.opacity(0.55)
-            } else {
-                cx.theme().border.opacity(0.72)
-            })
-            .bg(if selected {
-                cx.theme().primary.opacity(0.07)
-            } else {
-                cx.theme().background.opacity(0.4)
-            })
-            .px_3()
-            .py_2()
-            .focusable()
-            .tab_stop(!disabled)
-            .role(Role::Button)
-            .aria_label(accessibility_label)
-            .aria_selected(selected)
-            .when(!disabled, |row| {
-                row.cursor_pointer().hover(|style| {
-                    style.bg(if selected {
-                        cx.theme().primary.opacity(0.10)
-                    } else {
-                        cx.theme().accent
-                    })
-                })
-            })
-            .focus_visible(|style| {
-                style.shadow(vec![
-                    gpui::BoxShadow::new(px(0.0), px(0.0), cx.theme().ring).spread_radius(px(2.0)),
-                ])
-            })
-            .when(disabled, |row| row.opacity(0.62).cursor_default())
-            .child(radio_dot(selected, cx))
-            .child(
-                v_flex()
-                    .min_w_0()
-                    .flex_1()
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .child(connection_entry_name(entry)),
-                            )
-                            // The entry the list opens on is the one the badge
-                            // belongs to: it is the only route that needs no
-                            // setup from the reader.
-                            .when(entry == RemoteAccessEntry::OfficialRelay, |row| {
-                                row.child(status_pill(
-                                    locale::text("Recommended", "推荐", "建議"),
-                                    ColorName::Blue,
-                                ))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(connection_entry_description(entry)),
-                    ),
-            )
-            .child(status_pill(status, status_color))
-            .on_click(move |_, _, cx| {
-                if disabled {
-                    return;
-                }
-                let _ = entity.update(cx, |this, cx| {
-                    this.dispatch_action(action.clone(), cx);
-                });
-            })
-            .on_key_down(move |event: &KeyDownEvent, _, cx| {
-                if disabled {
-                    return;
-                }
-                if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                    let _ = keyboard_entity.update(cx, |this, cx| {
-                        this.dispatch_action(keyboard_action.clone(), cx);
-                    });
-                    cx.stop_propagation();
-                }
-            })
-            .into_any_element()
-    }
-
-    fn render_status_banner(
-        &self,
-        icon: IconName,
-        color: gpui::Hsla,
-        text: impl IntoElement,
-        _cx: &mut Context<Self>,
-    ) -> AnyElement {
-        h_flex()
-            .w_full()
-            .items_center()
-            .gap_2()
-            .rounded(px(6.0))
-            .bg(color.opacity(0.08))
-            .px_3()
-            .py_2()
-            .child(Icon::new(icon).size(px(14.0)).text_color(color))
-            .child(div().min_w_0().text_xs().text_color(color).child(text))
-            .into_any_element()
-    }
-
-    fn has_active_pairing(&self) -> bool {
-        self.state.pending.is_some()
-            || self.state.active_lan_window.is_some()
-            || self.state.active_zero_config_window.is_some()
-            || self
-                .state
-                .active_offer
-                .as_ref()
-                .is_some_and(|offer| !offer.is_terminal(unix_timestamp_ms()))
-    }
-
     fn connection_entry_status(&self, entry: RemoteAccessEntry) -> (&'static str, ColorName) {
         self.state.connection_entry_status(entry)
     }
 
-    fn render_connection_detail_panel(
-        &self,
-        entry: RemoteAccessEntry,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if entry == RemoteAccessEntry::LocalNetwork {
-            return self.render_local_network_panel(cx);
-        }
-        let method = match entry.remote_method() {
-            Some(method) => method,
-            None => return self.render_local_network_panel(cx),
-        };
-        let snapshot = self
+    fn build_nsh_snapshot(&self, revision: u64, cx: &Context<Self>) -> MobilePairingSnapshot {
+        let now_ms = unix_timestamp_ms();
+        let (overall_label, overall_color) = self.remote_access_status();
+        let any_remote_enabled = self
             .state
             .connectivity
             .as_ref()
-            .and_then(|connectivity| connectivity.method(method));
-        let pending = self.state.pending.is_some();
-        // The official relay is the built-in origin, so its entry must neither
-        // show the address nor offer to edit it.
-        let builtin_origin = entry.uses_builtin_relay_origin();
-        // The relay method backs two rows, and only one of them owns any given
-        // relay origin. Reporting the shared snapshot on both would make
-        // enabling one row light up the other.
-        let owns_snapshot = entry_owns_relay_snapshot(
-            entry,
-            snapshot.and_then(|snapshot| snapshot.origin.as_deref()),
-        );
-        let desired_enabled =
-            snapshot.is_some_and(|snapshot| snapshot.desired_enabled) && owns_snapshot;
-        let (status_label, status_color) = self.connection_entry_status(entry);
-        let recovery = snapshot.map_or(RemoteRecoveryAction::None, |snapshot| {
-            snapshot.recovery_action
+            .is_some_and(|s| s.desired_enabled);
+        let route_available = self
+            .state
+            .connectivity
+            .as_ref()
+            .is_some_and(|s| s.methods.iter().any(|m| m.candidate_available));
+
+        let entries = [
+            RemoteAccessEntry::OfficialRelay,
+            RemoteAccessEntry::LocalNetwork,
+            RemoteAccessEntry::TailscaleServe,
+            RemoteAccessEntry::Direct,
+            RemoteAccessEntry::SelfHostedRelay,
+        ]
+        .into_iter()
+        .map(|entry| self.project_connection_entry(entry))
+        .collect();
+
+        let active_offer = self.state.active_offer.as_ref().map(|offer| {
+            let expired = offer.is_expired(now_ms);
+            let claimed = offer.summary.claimed_device_id.is_some();
+            let canceled = offer.summary.canceled;
+            let terminal = offer.is_terminal(now_ms);
+            let remaining = if terminal {
+                0
+            } else {
+                offer.remaining_seconds(now_ms)
+            };
+            let transport_options = offer
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| PairingOfferTransportOption {
+                    index,
+                    label: method_short_label(entry.method).to_string(),
+                })
+                .collect();
+            let selected_transport_index = offer
+                .entries
+                .iter()
+                .position(|entry| entry.method == offer.selected_entry)
+                .unwrap_or(0);
+            PairingOfferSnapshot {
+                qr: offer.private.as_ref().map(|p| p.qr_matrix.clone()),
+                transport_options,
+                selected_transport_index,
+                permission: to_nsh_permission(offer.summary.permission_level),
+                remaining_seconds: remaining,
+                total_seconds: u64::from(PAIRING_OFFER_TTL_MS / 1_000),
+                countdown_label: countdown_label(remaining as i64),
+                claimed,
+                expired,
+                canceled,
+                can_copy_link: offer.private.is_some() && !terminal,
+                can_regenerate: self.state.can_regenerate_offer(),
+            }
         });
-        // The self-hosted row shares the relay method with the official entry, so
-        // it is looking at the same origin. Once the built-in relay is what the
-        // runtime serves, printing that origin here would put the address the
-        // official entry deliberately hides back on screen one row below it.
-        let origin = snapshot
-            .and_then(|snapshot| snapshot.origin.clone())
-            .filter(|origin| !is_official_relay_origin(origin));
-        let entity = cx.weak_entity();
 
-        let mut panel = v_flex()
-            .w_full()
-            .min_w_0()
-            .gap_3()
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(cx.theme().primary.opacity(0.30))
-            .bg(cx.theme().muted.opacity(0.14))
-            .p_4()
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_start()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .items_center()
-                            .gap_2()
-                            .child(icon_tile(
-                                connection_entry_icon(entry),
-                                px(28.0),
-                                px(15.0),
-                                cx,
-                            ))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .child(connection_entry_name(entry)),
-                            )
-                            .child(status_pill(status_label, status_color)),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(connection_entry_description(entry)),
-                    ),
-            );
-
-        if !builtin_origin && let Some(origin) = origin.clone() {
-            panel = panel.child(
-                div()
-                    .w_full()
-                    .truncate()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(origin),
-            );
-        }
-
-        if method == RemoteConnectivityMethod::Direct {
-            panel = panel.child(origin_editor(
-                "remote-direct-origin",
-                locale::text(
-                    "Operator-managed HTTPS origin",
-                    "自管 HTTPS 地址",
-                    "自管 HTTPS 位址",
-                ),
-                &self.direct_origin,
-                pending,
-                entity.clone(),
-                method,
-                cx,
-            ));
-        } else if method == RemoteConnectivityMethod::SelfHostedRelay && !builtin_origin {
-            panel = panel.child(origin_editor(
-                "remote-relay-origin",
-                locale::text(
-                    "Self-hosted Relay origin",
-                    "自建 Relay 地址",
-                    "自建 Relay 位址",
-                ),
-                &self.relay_origin,
-                pending,
-                entity.clone(),
-                method,
-                cx,
-            ));
-        }
-
-        if recovery == RemoteRecoveryAction::ConfirmPort {
-            let port = snapshot
-                .and_then(|snapshot| snapshot.https_port)
-                .unwrap_or_default();
-            let proposed_origin = origin.unwrap_or_else(|| format!("HTTPS port {port}"));
-            let confirm_entity = entity.clone();
-            panel = panel.child(
-                h_flex()
-                    .w_full()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .rounded(px(8.0))
-                    .bg(cx.theme().warning.opacity(0.10))
-                    .px_3()
-                    .py_2()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .text_xs()
-                            .text_color(cx.theme().warning)
-                            .child(proposed_origin.clone()),
-                    )
-                    .child(
-                        Button::new("confirm-tailscale-port")
-                            .small()
-                            .secondary()
-                            .icon(IconName::CircleCheck)
-                            .label(locale::text("Review", "确认", "確認"))
-                            .disabled(pending || port == 0)
-                            .on_click(move |_, window, cx| {
-                                let origin = proposed_origin.clone();
-                                let _ = confirm_entity.update(cx, |this, cx| {
-                                    this.present_tailscale_confirmation(port, origin, window, cx)
-                                });
-                            }),
-                    ),
-            );
-        } else if !matches!(
-            recovery,
-            RemoteRecoveryAction::None | RemoteRecoveryAction::Configure
-        ) {
-            let repair_entity = entity.clone();
-            panel = panel.child(
-                h_flex()
-                    .w_full()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .rounded(px(8.0))
-                    .bg(cx.theme().danger.opacity(0.08))
-                    .px_3()
-                    .py_2()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .text_xs()
-                            .text_color(cx.theme().danger)
-                            .child(locale::text(
-                                "This entry needs attention",
-                                "该入口需要处理",
-                                "該入口需要處理",
-                            )),
-                    )
-                    .child(
-                        Button::new("repair-remote-method")
-                            .small()
-                            .secondary()
-                            .icon(crate::theme::refresh_icon())
-                            .label(recovery_label(recovery))
-                            .disabled(pending)
-                            .on_click(move |_, _, cx| {
-                                let _ = repair_entity.update(cx, |this, cx| {
-                                    this.dispatch_action(
-                                        RemoteAccessAction::RepairMethod(method),
-                                        cx,
-                                    )
-                                });
-                            }),
-                    ),
-            );
-        }
-
-        if desired_enabled {
-            let disable_entity = entity.clone();
-            panel = panel.child(
-                Button::new(SharedString::from(format!(
-                    "disable-remote-method-{}",
-                    method.wire_name()
-                )))
-                .small()
-                .secondary()
-                .icon(IconName::Pause)
-                .label(locale::text("Disable", "停用", "停用"))
-                .disabled(pending)
-                .on_click(move |_, _, cx| {
-                    let _ = disable_entity.update(cx, |this, cx| {
-                        this.dispatch_action(RemoteAccessAction::DisableMethod(method), cx)
-                    });
-                }),
-            );
-        } else if recovery != RemoteRecoveryAction::ConfirmPort
-            && (method == RemoteConnectivityMethod::TailscaleServe
-                || method == RemoteConnectivityMethod::SelfHostedRelay)
-        {
-            let enable_entity = entity.clone();
-            panel = panel.child(
-                Button::new(SharedString::from(format!(
-                    "enable-remote-method-{}",
-                    method.wire_name()
-                )))
-                .small()
-                .primary()
-                .icon(IconName::Play)
-                .label(locale::text("Enable", "启用", "啟用"))
-                .disabled(pending)
-                .on_click(move |_, _, cx| {
-                    let _ = enable_entity.update(cx, |this, cx| {
-                        this.dispatch_action(RemoteAccessAction::EnableMethod(method), cx)
-                    });
-                }),
-            );
-        }
-        panel.into_any_element()
-    }
-
-    fn render_local_network_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(window) = self.state.active_zero_config_window.as_ref() {
-            return self.render_lan_window(window, true, cx);
-        }
-
-        let entity = cx.weak_entity();
-        let can_start = self.state.can_start_zero_config_pairing();
-        let pending_start = matches!(
-            self.state.pending,
-            Some(RemoteAccessMutation::StartZeroConfigPairing)
-        );
-        let (_, status_color) = self.connection_entry_status(RemoteAccessEntry::LocalNetwork);
-
-        v_flex()
-            .w_full()
-            .min_w_0()
-            .gap_3()
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(cx.theme().primary.opacity(0.30))
-            .bg(cx.theme().muted.opacity(0.14))
-            .p_4()
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_start()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .items_center()
-                            .gap_2()
-                            .child(icon_tile(IconName::Map, px(28.0), px(15.0), cx))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .child(connection_entry_name(RemoteAccessEntry::LocalNetwork)),
-                            )
-                            .child(status_pill(
-                                locale::text("On demand", "按需开启", "按需開啟"),
-                                status_color,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(connection_entry_description(
-                                RemoteAccessEntry::LocalNetwork,
-                            )),
-                    ),
-            )
-            .child(self.render_permission_selector(true, cx))
-            .child(
-                Button::new("start-zero-config-pairing")
-                    .primary()
-                    .w_full()
-                    .icon(IconName::Play)
-                    .label(locale::text(
-                        "Start local pairing",
-                        "开始局域网配对",
-                        "開始區域網路配對",
-                    ))
-                    .loading(pending_start)
-                    .disabled(!can_start)
-                    .on_click(move |_, _, cx| {
-                        let _ = entity.update(cx, |this, cx| {
-                            this.dispatch_action(RemoteAccessAction::StartZeroConfigPairing, cx)
-                        });
+        let active_lan_window = self
+            .state
+            .active_zero_config_window
+            .as_ref()
+            .map(|w| (w, true))
+            .or_else(|| self.state.active_lan_window.as_ref().map(|w| (w, false)))
+            .map(|(w, zero_config)| {
+                let remaining = w
+                    .discovery
+                    .expires_at_ms
+                    .saturating_sub(now_ms)
+                    .saturating_add(999)
+                    .div_euclid(1_000)
+                    .max(0) as u64;
+                let expired = now_ms >= w.discovery.expires_at_ms;
+                let verification_code = w
+                    .pending_requests
+                    .iter()
+                    .find(|r| r.state == RemoteLanPairingRequestState::Pending)
+                    .map(|r| format_verification_code(&r.verification_code))
+                    .unwrap_or_default();
+                let requests = w
+                    .pending_requests
+                    .iter()
+                    .filter(|r| r.state == RemoteLanPairingRequestState::Pending)
+                    .map(|r| LanPairingRequestItem {
+                        request_id: r.request_id.as_str().to_string(),
+                        device_name: r.display_name.clone(),
+                        platform: Some(format_verification_code(&r.verification_code)),
+                        remote_addr: (!r.device_fingerprint.trim().is_empty())
+                            .then(|| r.device_fingerprint.clone()),
+                    })
+                    .collect();
+                LanPairingWindowSnapshot {
+                    zero_config,
+                    verification_code,
+                    remaining_seconds: remaining,
+                    total_seconds: 120,
+                    countdown_label: countdown_label(remaining as i64),
+                    permission: to_nsh_permission(if zero_config {
+                        self.state.zero_config_permission
+                    } else {
+                        self.state.permission
                     }),
-            )
-            .into_any_element()
-    }
+                    requests,
+                    expired,
+                }
+            });
 
-    fn render_permission_selector(&self, zero_config: bool, cx: &mut Context<Self>) -> AnyElement {
-        let permission = if zero_config {
+        let mutation_busy = self.state.device_mutation_pending();
+        let devices = self
+            .state
+            .device_page_slice()
+            .iter()
+            .map(|device| {
+                let device_id = device.device_id.as_str().to_string();
+                let online = self.state.connected_devices.contains(&device_id);
+                let revoked = device.status == RemoteDeviceStatus::Revoked;
+                let phone_info = self.state.phone_devices.get(&device_id);
+                let phone_control_present = phone_info.is_some() && !revoked;
+                let phone_control_allowed = phone_info.is_some_and(|info| info.allowed_on_desktop);
+                let phone_vscreen_pill = phone_info
+                    .and_then(phone_vscreen_pill)
+                    .map(|(label, color)| (label.to_string(), color_name_to_pairing_tone(color)));
+                let (status_label, status_tone) = if online && !revoked {
+                    (
+                        locale::text("Online", "在线", "上線").to_string(),
+                        PairingTone::Success,
+                    )
+                } else {
+                    (
+                        device_status_label(device.status).to_string(),
+                        color_name_to_pairing_tone(device_status_color(device.status)),
+                    )
+                };
+                let activity_label = if online && !revoked {
+                    locale::text("Connected now", "当前在线", "目前上線").to_string()
+                } else {
+                    device_activity_label(device)
+                };
+                PairedDeviceItem {
+                    device_id,
+                    name: device.display_name.clone(),
+                    permission_label: permission_label(device.permission_level).to_string(),
+                    status_label,
+                    status_tone,
+                    activity_label,
+                    online,
+                    revoked,
+                    phone_control_present,
+                    phone_control_allowed,
+                    phone_vscreen_pill,
+                    mutation_busy,
+                }
+            })
+            .collect();
+
+        let paired_count = self
+            .state
+            .devices
+            .iter()
+            .filter(|d| d.status == RemoteDeviceStatus::Active)
+            .count();
+        let revoked_count = self
+            .state
+            .devices
+            .iter()
+            .filter(|d| d.status == RemoteDeviceStatus::Revoked)
+            .count();
+        let online_device_count = self
+            .state
+            .devices
+            .iter()
+            .filter(|d| {
+                d.status == RemoteDeviceStatus::Active
+                    && self.state.connected_devices.contains(d.device_id.as_str())
+            })
+            .count();
+        let device_summary = device_management_summary(
+            paired_count,
+            revoked_count,
+            self.state.audit_count,
+            self.state.audit_count_capped,
+        );
+
+        let page = match self.state.page {
+            RemoteAccessPage::Setup => MobilePairingPage::Setup,
+            RemoteAccessPage::Pairing => MobilePairingPage::Pairing,
+            RemoteAccessPage::Devices => MobilePairingPage::Devices,
+        };
+        let is_local_selected = self.state.selected_entry == RemoteAccessEntry::LocalNetwork;
+        let active_permission = if is_local_selected {
             self.state.zero_config_permission
         } else {
             self.state.permission
         };
-        let selected = permission_index(permission);
-        let disabled = self.state.pending.is_some()
-            || self.state.active_lan_window.is_some()
-            || self.state.active_zero_config_window.is_some()
-            || (zero_config && self.state.active_offer.is_some())
-            || self
+        let can_start_pairing = if is_local_selected {
+            self.state.can_start_zero_config_pairing()
+        } else {
+            self.state.pending.is_none() && route_available
+        };
+        let error_message = match self.state.page {
+            RemoteAccessPage::Devices => self
                 .state
-                .active_offer
-                .as_ref()
-                .is_some_and(|offer| offer.summary.claimed_device_id.is_some());
-        let selector = if disabled {
-            let labels = permission_options()
-                .into_iter()
-                .map(permission_label)
-                .collect::<Vec<_>>();
-            render_locked_segmented_bar(
-                if zero_config {
-                    "zero-config-pairing-permission-locked"
-                } else {
-                    "remote-pairing-permission-locked"
-                },
-                &labels,
-                selected,
-                cx,
-            )
-        } else {
-            let entity = cx.weak_entity();
-            TabBar::new(if zero_config {
-                "zero-config-pairing-permission"
-            } else {
-                "remote-pairing-permission"
-            })
-            .segmented()
-            .selected_index(selected)
-            .children(
-                permission_options()
-                    .into_iter()
-                    .map(|permission| Tab::new().flex_1().label(permission_label(permission))),
-            )
-            .on_click(move |index, _, cx| {
-                let permission = permission_options()
-                    .get(*index)
-                    .copied()
-                    .unwrap_or(RemoteDevicePermissionLevel::ReadOnly);
-                let _ = entity.update(cx, |this, cx| {
-                    this.dispatch_action(
-                        if zero_config {
-                            RemoteAccessAction::SetZeroConfigPermission(permission)
-                        } else {
-                            RemoteAccessAction::SetPermission(permission)
-                        },
-                        cx,
-                    )
-                });
-            })
-            .into_any_element()
+                .devices_error
+                .as_deref()
+                .map(remote_error_label)
+                .map(str::to_string),
+            RemoteAccessPage::Setup | RemoteAccessPage::Pairing => self
+                .state
+                .error_code
+                .as_deref()
+                .map(remote_error_label)
+                .map(str::to_string),
         };
-        v_flex()
-            .w_full()
-            .gap_2()
-            .child(
-                h_flex()
-                    .w_full()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(div().text_xs().font_medium().child(locale::text(
-                        "Device permission",
-                        "设备权限",
-                        "裝置權限",
-                    )))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(permission_description(permission)),
-                    ),
-            )
-            .child(selector)
-            .into_any_element()
+
+        MobilePairingSnapshot {
+            revision,
+            locale: current_topbar_locale(),
+            dark_mode: cx.theme().is_dark(),
+            theme_palette: Some(build_topbar_theme_palette(cx)),
+            appearance: current_topbar_appearance(false, cx),
+            page,
+            overall_status_label: overall_label.to_string(),
+            overall_status_tone: color_name_to_pairing_tone(overall_color),
+            loading: self.state.connectivity.is_none(),
+            busy: self.state.pending.is_some(),
+            error_message,
+            selected_entry: to_nsh_entry_kind(self.state.selected_entry),
+            permission: to_nsh_permission(active_permission),
+            entries,
+            any_remote_enabled,
+            can_start_pairing,
+            active_offer,
+            active_lan_window,
+            tailscale_port_prompt: self.state.tailscale_port_prompt,
+            devices,
+            devices_loading: !self.state.devices_loaded,
+            total_device_count: self.state.devices.len(),
+            online_device_count,
+            device_page: self.state.device_page,
+            device_total_pages: self.state.device_page_count(),
+            device_summary,
+        }
     }
 
-    fn render_pairing_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let entity = cx.weak_entity();
-        if let Some(offer) = self.state.active_offer.as_ref() {
-            return self.render_offer_sheet(offer, cx);
-        }
-        if let Some(window) = self.state.active_lan_window.as_ref() {
-            return self.render_lan_window(window, false, cx);
-        }
-        if let Some(window) = self.state.active_zero_config_window.as_ref() {
-            return self.render_lan_window(window, true, cx);
-        }
-        if self.state.pending.is_some() {
-            return v_flex()
-                .w_full()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .py(px(48.0))
-                .child(
-                    Spinner::new()
-                        .with_size(Size::Size(px(20.0)))
-                        .color(cx.theme().muted_foreground),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(locale::text(
-                            "Preparing the pairing window…",
-                            "正在准备配对窗口…",
-                            "正在準備配對視窗…",
-                        )),
-                )
-                .into_any_element();
-        }
-        Empty::new()
-            .gap_3()
-            .py(px(48.0))
-            .header(
-                EmptyHeader::new().title(EmptyTitle::new().child(locale::text(
-                    "Pairing has ended",
-                    "配对已结束",
-                    "配對已結束",
-                ))),
-            )
-            .content(
-                EmptyContent::new().child(
-                    Button::new("pairing-ended-back")
-                        .small()
-                        .secondary()
-                        .label(locale::text("Back", "返回", "返回"))
-                        .on_click(move |_, _, cx| {
-                            let _ = entity.update(cx, |this, cx| {
-                                this.dispatch_action(RemoteAccessAction::ShowSetup, cx)
-                            });
-                        }),
-                ),
-            )
-            .into_any_element()
-    }
+    fn project_connection_entry(&self, entry: RemoteAccessEntry) -> ConnectionEntryItem {
+        let (status_label, status_color) = self.connection_entry_status(entry);
+        let kind = to_nsh_entry_kind(entry);
+        let advanced = ADVANCED_CONNECTION_ENTRIES.contains(&entry);
+        let recommended = entry == RemoteAccessEntry::OfficialRelay;
 
-    fn render_offer_sheet(&self, offer: &ActivePairingOffer, cx: &mut Context<Self>) -> AnyElement {
-        let pending = self.state.pending.is_some();
-        let now_ms = unix_timestamp_ms();
-        let terminal = offer.is_terminal(now_ms);
-        let claimed = offer.summary.claimed_device_id.is_some();
-        let expired = offer.is_expired(now_ms);
-        let remaining = offer.remaining_seconds(now_ms);
-        let qr = offer
-            .private
-            .as_ref()
-            .map(|private| private.qr_image.clone());
-        let qr_size = px(offer.qr_size_px as f32);
-        let selected_index = offer
-            .entries
-            .iter()
-            .position(|entry| entry.method == offer.selected_entry)
-            .unwrap_or(0);
-        let entry_methods = offer
-            .entries
-            .iter()
-            .map(|entry| entry.method)
-            .collect::<Vec<_>>();
-        let entity = cx.weak_entity();
-        let entry_entity = entity.clone();
-        let copy_entity = entity.clone();
-        let regenerate_entity = entity.clone();
-        let cancel_entity = entity.clone();
-        let done_entity = entity.clone();
-        let status_label = if claimed {
-            locale::text("Device paired", "设备已配对", "裝置已配對")
-        } else if offer.summary.canceled {
-            locale::text("Offer canceled", "配对请求已取消", "配對請求已取消")
-        } else if expired {
-            locale::text("Offer expired", "配对请求已过期", "配對請求已過期")
-        } else {
-            locale::text("Scan to pair", "扫码即可配对", "掃描即可配對")
-        };
-        let status_color = if claimed {
-            cx.theme().success
-        } else if terminal {
-            cx.theme().muted_foreground
-        } else {
-            cx.theme().primary
-        };
-
-        let entry_selector = if pending || terminal {
-            let labels = offer
-                .entries
-                .iter()
-                .map(|entry| method_short_label(entry.method))
-                .collect::<Vec<_>>();
-            render_locked_segmented_bar(
-                "pairing-entry-selector-locked",
-                &labels,
-                selected_index,
-                cx,
-            )
-        } else {
-            TabBar::new("pairing-entry-selector")
-                .segmented()
-                .selected_index(selected_index)
-                .children(
-                    offer
-                        .entries
-                        .iter()
-                        .map(|entry| Tab::new().flex_1().label(method_short_label(entry.method))),
-                )
-                .on_click(move |index, _, cx| {
-                    if let Some(method) = entry_methods.get(*index).copied() {
-                        let _ = entry_entity.update(cx, |this, cx| {
-                            this.dispatch_action(RemoteAccessAction::SelectEntry(method), cx)
-                        });
-                    }
-                })
-                .into_any_element()
-        };
-
-        let qr_visual = div()
-            .id("pairing-qr-secret-region")
-            .size(qr_size + px(16.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(gpui::white())
-            .child(if terminal {
-                div()
-                    .size(qr_size)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Icon::new(if claimed {
-                            IconName::CircleCheck
-                        } else {
-                            IconName::CircleX
-                        })
-                        .size(px(36.0))
-                        .text_color(if claimed {
-                            cx.theme().success
-                        } else {
-                            cx.theme().muted_foreground
-                        }),
-                    )
-                    .into_any_element()
-            } else if let Some(qr) = qr {
-                img(qr).size(qr_size).flex_none().into_any_element()
-            } else {
-                div()
-                    .size(qr_size)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Spinner::new()
-                            .with_size(Size::Large)
-                            .color(cx.theme().muted_foreground),
-                    )
-                    .into_any_element()
-            });
-
-        let controls = v_flex()
-            .min_w(px(240.0))
-            .flex_1()
-            .min_w_0()
-            .gap_3()
-            .child(
-                v_flex()
-                    .min_w_0()
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .text_base()
-                                    .font_semibold()
-                                    .text_color(status_color)
-                                    .child(status_label),
-                            )
-                            .when(!terminal, |row| {
-                                row.child(
-                                    div()
-                                        .flex_none()
-                                        .rounded_full()
-                                        .bg(cx.theme().warning.opacity(0.14))
-                                        .px_2()
-                                        .py(px(2.0))
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(cx.theme().warning)
-                                        .child(countdown_label(remaining as i64)),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(if claimed {
-                                locale::text(
-                                    "The mobile device is now connected",
-                                    "移动设备已连接",
-                                    "行動裝置已連線",
-                                )
-                            } else if terminal {
-                                locale::text(
-                                    "Generate a new QR code to continue",
-                                    "生成新的二维码即可继续",
-                                    "產生新的 QR Code 即可繼續",
-                                )
-                            } else {
-                                locale::text(
-                                    "Open the Vibex mobile app and scan this code",
-                                    "打开 Vibex 移动应用扫描此二维码",
-                                    "開啟 Vibex 行動應用程式掃描此 QR Code",
-                                )
-                            }),
-                    ),
-            )
-            .child(self.render_permission_selector(false, cx))
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_2()
-                    .child(div().text_xs().font_medium().child(locale::text(
-                        "QR code entry",
-                        "二维码使用的入口",
-                        "QR Code 使用的入口",
-                    )))
-                    .child(entry_selector),
-            )
-            .child(if claimed {
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        Button::new("pairing-done")
-                            .primary()
-                            .icon(IconName::Check)
-                            .label(locale::text("Done", "完成", "完成"))
-                            .on_click(move |_, _, cx| {
-                                let _ = done_entity.update(cx, |this, cx| {
-                                    this.dispatch_action(RemoteAccessAction::DismissOffer, cx)
-                                });
-                            }),
-                    )
-                    .into_any_element()
-            } else {
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        Button::new("copy-pairing-link")
-                            .primary()
-                            .icon(IconName::Copy)
-                            .label(locale::text("Copy link", "复制链接", "複製連結"))
-                            .disabled(pending || terminal)
-                            .on_click(move |_, _, cx| {
-                                let _ = copy_entity.update(cx, |this, cx| {
-                                    this.dispatch_action(RemoteAccessAction::CopyLink, cx)
-                                });
-                            }),
-                    )
-                    .child(
-                        Button::new("regenerate-pairing-offer")
-                            .secondary()
-                            .icon(crate::theme::refresh_icon())
-                            .label(locale::text("Regenerate", "重新生成", "重新產生"))
-                            .loading(matches!(
-                                self.state.pending,
-                                Some(RemoteAccessMutation::RegenerateOffer)
-                            ))
-                            .disabled(!self.state.can_regenerate_offer())
-                            .on_click(move |_, _, cx| {
-                                let _ = regenerate_entity.update(cx, |this, cx| {
-                                    this.dispatch_action(RemoteAccessAction::RegenerateOffer, cx)
-                                });
-                            }),
-                    )
-                    .child(
-                        Button::new("cancel-pairing-offer")
-                            .secondary()
-                            .icon(IconName::Close)
-                            .label(locale::text("Cancel", "取消", "取消"))
-                            .loading(matches!(
-                                self.state.pending,
-                                Some(RemoteAccessMutation::CancelOffer)
-                            ))
-                            .disabled(pending || terminal)
-                            .on_click(move |_, _, cx| {
-                                let _ = cancel_entity.update(cx, |this, cx| {
-                                    this.dispatch_action(RemoteAccessAction::CancelOffer, cx)
-                                });
-                            }),
-                    )
-                    .into_any_element()
-            });
-
-        h_flex()
-            .w_full()
-            .min_w_0()
-            .flex_wrap()
-            .items_start()
-            .gap_4()
-            .child(qr_visual)
-            .child(controls)
-            .into_any_element()
-    }
-
-    fn render_lan_window(
-        &self,
-        window: &RemoteLanPairingWindowSnapshot,
-        zero_config: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let pending = self.state.pending.is_some();
-        let remaining = window
-            .discovery
-            .expires_at_ms
-            .saturating_sub(unix_timestamp_ms())
-            .saturating_add(999)
-            .div_euclid(1_000)
-            .max(0);
-        let cancel_entity = cx.weak_entity();
-        let cancel_action = if zero_config {
-            RemoteAccessAction::CancelZeroConfigPairing
-        } else {
-            RemoteAccessAction::CancelLanPairing
-        };
-        let cancel_mutation = if zero_config {
-            RemoteAccessMutation::CancelZeroConfigPairing
-        } else {
-            RemoteAccessMutation::CancelLanPairing
-        };
-        let pairing_title = if zero_config {
-            locale::text(
-                "Local network pairing is active",
-                "局域网配对进行中",
-                "區域網路配對進行中",
-            )
-        } else {
-            locale::text(
-                "Nearby pairing is active",
-                "附近设备配对进行中",
-                "附近裝置配對進行中",
-            )
-        };
-
-        let mut column = v_flex()
-            .w_full()
-            .min_w_0()
-            .gap_3()
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(cx.theme().success.opacity(0.45))
-            .bg(cx.theme().success.opacity(0.05))
-            .p_4()
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_start()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .items_center()
-                            .gap_2()
-                            .child(icon_tile(IconName::Map, px(28.0), px(15.0), cx))
-                            .child(
-                                v_flex()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .child(pairing_title),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(window.advertisement.display_name.clone()),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_none()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .rounded_full()
-                                    .bg(cx.theme().warning.opacity(0.14))
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(cx.theme().warning)
-                                    .child(countdown_label(remaining)),
-                            )
-                            .child(
-                                Button::new(if zero_config {
-                                    "cancel-zero-config-pairing"
-                                } else {
-                                    "cancel-lan-pairing"
-                                })
-                                .small()
-                                .secondary()
-                                .icon(IconName::Pause)
-                                .label(locale::text("Stop", "停止", "停止"))
-                                .loading(matches!(
-                                    self.state.pending,
-                                    Some(pending_mutation) if pending_mutation == cancel_mutation
-                                ))
-                                .disabled(pending)
-                                .on_click(move |_, _, cx| {
-                                    let _ = cancel_entity.update(cx, |this, cx| {
-                                        this.dispatch_action(cancel_action.clone(), cx)
-                                    });
-                                }),
-                            ),
-                    ),
-            )
-            .child(self.render_permission_selector(zero_config, cx));
-
-        if window.pending_requests.is_empty() {
-            column = column.child(
-                Empty::new()
-                    .flex_none()
-                    .gap_2()
-                    .rounded(px(8.0))
-                    .bg(cx.theme().background.opacity(0.5))
-                    .px_3()
-                    .py(px(28.0))
-                    .header(
-                        EmptyHeader::new()
-                            .media(
-                                EmptyMedia::new().mb_0().child(
-                                    Icon::new(IconName::Eye)
-                                        .size(px(20.0))
-                                        .text_color(cx.theme().muted_foreground),
-                                ),
-                            )
-                            .description(EmptyDescription::new().text_xs().child(locale::text(
-                                "Waiting for a nearby device",
-                                "正在等待附近设备",
-                                "正在等待附近裝置",
-                            ))),
-                    ),
-            );
-        }
-        for request in &window.pending_requests {
-            let request_id = request.request_id.clone();
-            let reject_id = request.request_id.clone();
-            let approve_action = if zero_config {
-                RemoteAccessAction::ApproveZeroConfigPairing(request_id.clone())
-            } else {
-                RemoteAccessAction::ApproveLanPairing(request_id.clone())
+        if entry == RemoteAccessEntry::LocalNetwork {
+            return ConnectionEntryItem {
+                kind,
+                name: connection_entry_name(entry).to_string(),
+                description: connection_entry_description(entry).to_string(),
+                status_label: status_label.to_string(),
+                status_tone: color_name_to_pairing_tone(status_color),
+                recommended,
+                unavailable: false,
+                unavailable_pill: None,
+                advanced,
+                enabled: self.state.active_zero_config_window.is_some(),
+                ready: true,
+                can_repair: false,
+                recovery_label: None,
+                confirm_port: None,
+                origin_value: None,
+                origin_placeholder: None,
+                detail_note: None,
+                error_message: None,
             };
-            let reject_action = if zero_config {
-                RemoteAccessAction::RejectZeroConfigPairing(reject_id.clone())
-            } else {
-                RemoteAccessAction::RejectLanPairing(reject_id.clone())
-            };
-            let approve_entity = cx.weak_entity();
-            let reject_entity = approve_entity.clone();
-            let request_pending = request.state == RemoteLanPairingRequestState::Pending;
-            let (state_label, state_color) = match request.state {
-                RemoteLanPairingRequestState::Pending => (
-                    locale::text("Awaiting confirmation", "等待确认", "等待確認"),
-                    ColorName::Amber,
-                ),
-                RemoteLanPairingRequestState::Approved => (
-                    locale::text("Approved", "已允许", "已允許"),
-                    ColorName::Green,
-                ),
-                RemoteLanPairingRequestState::Rejected => {
-                    (locale::text("Rejected", "已拒绝", "已拒絕"), ColorName::Red)
-                }
-                RemoteLanPairingRequestState::Expired => (
-                    locale::text("Expired", "已过期", "已過期"),
-                    ColorName::Neutral,
-                ),
-                RemoteLanPairingRequestState::Claimed => {
-                    (locale::text("Paired", "已配对", "已配對"), ColorName::Green)
-                }
-                RemoteLanPairingRequestState::Unknown => (
-                    locale::text("Unavailable", "不可用", "不可用"),
-                    ColorName::Neutral,
-                ),
-            };
-            column = column.child(
-                v_flex()
-                    .w_full()
-                    .gap_3()
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().background.opacity(0.6))
-                    .p_3()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_start()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                h_flex()
-                                    .min_w_0()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(icon_tile(IconName::CircleUser, px(32.0), px(18.0), cx))
-                                    .child(
-                                        v_flex()
-                                            .min_w_0()
-                                            .gap_1()
-                                            .child(
-                                                h_flex()
-                                                    .min_w_0()
-                                                    .flex_wrap()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(
-                                                        div()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .text_sm()
-                                                            .font_semibold()
-                                                            .child(request.display_name.clone()),
-                                                    )
-                                                    .child(status_pill(state_label, state_color)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .font_family(
-                                                        cx.theme().mono_font_family.clone(),
-                                                    )
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(request.device_fingerprint.clone()),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .rounded(px(8.0))
-                                            .border_1()
-                                            .border_color(cx.theme().border)
-                                            .bg(gpui::white())
-                                            .px_3()
-                                            .py_1()
-                                            .font_family(cx.theme().mono_font_family.clone())
-                                            .text_xl()
-                                            .font_semibold()
-                                            .text_color(gpui::black())
-                                            .child(format_verification_code(
-                                                &request.verification_code,
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(locale::text(
-                                                "Verification code",
-                                                "核对代码",
-                                                "核對代碼",
-                                            )),
-                                    ),
-                            ),
-                    )
-                    .when(request_pending, |card| {
-                        card.child(
-                            h_flex()
-                                .w_full()
-                                .flex_wrap()
-                                .justify_end()
-                                .gap_2()
-                                .child(
-                                    Button::new(format!(
-                                        "approve-{}-pairing-{}",
-                                        if zero_config { "zero-config" } else { "lan" },
-                                        request.request_id.as_str()
-                                    ))
-                                    .small()
-                                    .primary()
-                                    .icon(IconName::Check)
-                                    .label(locale::text(
-                                        "Code matches, allow",
-                                        "代码一致，允许",
-                                        "代碼一致，允許",
-                                    ))
-                                    .disabled(pending)
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            let _ = approve_entity.update(cx, |this, cx| {
-                                                this.dispatch_action(approve_action.clone(), cx)
-                                            });
-                                        },
-                                    ),
-                                )
-                                .child(
-                                    Button::new(format!(
-                                        "reject-{}-pairing-{}",
-                                        if zero_config { "zero-config" } else { "lan" },
-                                        request.request_id.as_str()
-                                    ))
-                                    .small()
-                                    .secondary()
-                                    .icon(IconName::Close)
-                                    .label(locale::text("Reject", "拒绝", "拒絕"))
-                                    .disabled(pending)
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            let _ = reject_entity.update(cx, |this, cx| {
-                                                this.dispatch_action(reject_action.clone(), cx)
-                                            });
-                                        },
-                                    ),
-                                ),
-                        )
-                    }),
-            );
         }
-        column.into_any_element()
-    }
 
-    fn render_setup_footer(&self, cx: &mut Context<Self>) -> AnyElement {
-        let pending = self.state.pending.is_some();
-        let route_available = self.state.connectivity.as_ref().is_some_and(|snapshot| {
-            snapshot
-                .methods
-                .iter()
-                .any(|method| method.candidate_available)
-        });
-        let desired_enabled = self
+        let method = entry
+            .remote_method()
+            .expect("non-LAN entry maps to a remote method");
+        let snapshot = self
             .state
             .connectivity
             .as_ref()
-            .is_some_and(|snapshot| snapshot.desired_enabled);
-        let create_entity = cx.weak_entity();
-        let disable_entity = create_entity.clone();
+            .and_then(|c| c.method(method));
+        let builtin_origin = entry.uses_builtin_relay_origin();
+        let owns_snapshot =
+            entry_owns_relay_snapshot(entry, snapshot.and_then(|s| s.origin.as_deref()));
+        let enabled = snapshot.is_some_and(|s| s.desired_enabled) && owns_snapshot;
+        let ready = snapshot.is_some_and(|s| s.candidate_available) && owns_snapshot;
+        let recovery = if owns_snapshot {
+            snapshot.map_or(RemoteRecoveryAction::None, |s| s.recovery_action)
+        } else {
+            RemoteRecoveryAction::None
+        };
+        let confirm_port = (recovery == RemoteRecoveryAction::ConfirmPort)
+            .then(|| snapshot.and_then(|s| s.https_port).unwrap_or_default())
+            .filter(|port| *port != 0);
+        let can_repair = owns_snapshot
+            && !matches!(
+                recovery,
+                RemoteRecoveryAction::None
+                    | RemoteRecoveryAction::Configure
+                    | RemoteRecoveryAction::ConfirmPort
+            );
+        let recovery_label_str = can_repair.then(|| recovery_label(recovery).to_string());
 
-        v_flex()
-            .w_full()
-            .gap_3()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .pt_4()
-            .child(self.render_permission_selector(false, cx))
-            .child(
-                Button::new("create-pairing-offer")
-                    .primary()
-                    .w_full()
-                    .icon(Icon::default().path("icons/vibex/smartphone.svg"))
-                    .label(locale::text(
-                        "Generate pairing QR code",
-                        "生成配对二维码",
-                        "產生配對 QR Code",
-                    ))
-                    .loading(matches!(
-                        self.state.pending,
-                        Some(RemoteAccessMutation::CreateOffer)
-                    ))
-                    .disabled(pending || !route_available)
-                    .on_click(move |_, _, cx| {
-                        let _ = create_entity.update(cx, |this, cx| {
-                            this.dispatch_action(RemoteAccessAction::CreateOffer, cx)
+        let unavailable =
+            entry == RemoteAccessEntry::OfficialRelay && self.state.official_relay_limit_exceeded;
+        let unavailable_pill =
+            unavailable.then(|| relay_traffic_limit_exceeded_pill_label().to_string());
+
+        let snapshot_origin = snapshot
+            .and_then(|s| s.origin.clone())
+            .filter(|o| !is_official_relay_origin(o));
+        let (origin_value, origin_placeholder) = match entry {
+            RemoteAccessEntry::Direct => (
+                Some(if !self.direct_origin_input.trim().is_empty() {
+                    self.direct_origin_input.clone()
+                } else {
+                    snapshot_origin.clone().unwrap_or_default()
+                }),
+                Some("https://desktop.example".to_string()),
+            ),
+            RemoteAccessEntry::SelfHostedRelay => (
+                Some(if !self.relay_origin_input.trim().is_empty() {
+                    self.relay_origin_input.clone()
+                } else {
+                    snapshot_origin.clone().unwrap_or_default()
+                }),
+                Some("https://relay.example".to_string()),
+            ),
+            RemoteAccessEntry::TailscaleServe => (snapshot_origin.clone(), None),
+            RemoteAccessEntry::OfficialRelay | RemoteAccessEntry::LocalNetwork => (None, None),
+        };
+
+        let detail_note = if !builtin_origin && entry == RemoteAccessEntry::TailscaleServe {
+            snapshot_origin
+        } else {
+            None
+        };
+        let error_message = if owns_snapshot {
+            snapshot
+                .and_then(|s| s.error_code.as_deref())
+                .map(remote_error_label)
+                .map(str::to_string)
+        } else {
+            None
+        };
+
+        ConnectionEntryItem {
+            kind,
+            name: connection_entry_name(entry).to_string(),
+            description: connection_entry_description(entry).to_string(),
+            status_label: status_label.to_string(),
+            status_tone: color_name_to_pairing_tone(status_color),
+            recommended,
+            unavailable,
+            unavailable_pill,
+            advanced,
+            enabled,
+            ready,
+            can_repair,
+            recovery_label: recovery_label_str,
+            confirm_port,
+            origin_value,
+            origin_placeholder,
+            detail_note,
+            error_message,
+        }
+    }
+
+    fn handle_nsh_command(&mut self, command: MobilePairingCommand, cx: &mut Context<Self>) {
+        match command {
+            MobilePairingCommand::OpenDocs => {
+                cx.open_url(DOCS_REMOTE_MOBILE_URL);
+            }
+            MobilePairingCommand::Close => {
+                self.close_dialog_requested = true;
+                cx.notify();
+            }
+            MobilePairingCommand::SelectPage(page) => match page {
+                MobilePairingPage::Setup => self.dispatch_action(RemoteAccessAction::ShowSetup, cx),
+                MobilePairingPage::Pairing => {
+                    self.dispatch_action(RemoteAccessAction::ShowPairing, cx)
+                }
+                MobilePairingPage::Devices => {
+                    self.dispatch_action(RemoteAccessAction::ShowDevices, cx)
+                }
+            },
+            MobilePairingCommand::SelectEntry(kind) => {
+                let entry = from_nsh_entry_kind(kind);
+                self.dispatch_action(RemoteAccessAction::SelectConnectionEntry(entry), cx);
+            }
+            MobilePairingCommand::SetPermission(permission) => {
+                let level = from_nsh_permission(permission);
+                if self.state.selected_entry == RemoteAccessEntry::LocalNetwork
+                    || (self.state.page == RemoteAccessPage::Pairing
+                        && self.state.active_zero_config_window.is_some()
+                        && self.state.active_offer.is_none())
+                {
+                    self.dispatch_action(RemoteAccessAction::SetZeroConfigPermission(level), cx);
+                } else {
+                    self.dispatch_action(RemoteAccessAction::SetPermission(level), cx);
+                }
+            }
+            MobilePairingCommand::EnableMethod { entry, origin } => {
+                let target = from_nsh_entry_kind(entry);
+                if let Some(origin) = origin {
+                    match target {
+                        RemoteAccessEntry::Direct => self.direct_origin_input = origin,
+                        RemoteAccessEntry::SelfHostedRelay => self.relay_origin_input = origin,
+                        _ => {}
+                    }
+                }
+                self.dispatch_action(RemoteAccessAction::SelectConnectionEntry(target), cx);
+                if let Some(method) = target.remote_method() {
+                    self.dispatch_action(RemoteAccessAction::EnableMethod(method), cx);
+                }
+            }
+            MobilePairingCommand::ConfirmTailscalePort(port) => {
+                self.dispatch_action(RemoteAccessAction::ConfirmTailscalePort(port), cx);
+            }
+            MobilePairingCommand::DismissTailscalePortPrompt => {
+                self.state.tailscale_port_prompt = None;
+                cx.notify();
+            }
+            MobilePairingCommand::DisableMethod(entry) => {
+                if let Some(method) = from_nsh_entry_kind(entry).remote_method() {
+                    self.dispatch_action(RemoteAccessAction::DisableMethod(method), cx);
+                }
+            }
+            MobilePairingCommand::RepairMethod(entry) => {
+                if let Some(method) = from_nsh_entry_kind(entry).remote_method() {
+                    self.dispatch_action(RemoteAccessAction::RepairMethod(method), cx);
+                }
+            }
+            MobilePairingCommand::DisableAll => {
+                self.dispatch_action(RemoteAccessAction::DisableAll, cx);
+            }
+            MobilePairingCommand::StartPairing => {
+                if self.state.selected_entry == RemoteAccessEntry::LocalNetwork {
+                    self.dispatch_action(RemoteAccessAction::StartZeroConfigPairing, cx);
+                } else {
+                    self.dispatch_action(RemoteAccessAction::CreateOffer, cx);
+                }
+            }
+            MobilePairingCommand::SelectOfferTransport(index) => {
+                if let Some(method) = self
+                    .state
+                    .active_offer
+                    .as_ref()
+                    .and_then(|offer| offer.entries.get(index))
+                    .map(|entry| entry.method)
+                {
+                    self.dispatch_action(RemoteAccessAction::SelectEntry(method), cx);
+                }
+            }
+            MobilePairingCommand::CopyPairingLink => {
+                self.dispatch_action(RemoteAccessAction::CopyLink, cx);
+            }
+            MobilePairingCommand::RegenerateOffer => {
+                self.dispatch_action(RemoteAccessAction::RegenerateOffer, cx);
+            }
+            MobilePairingCommand::CancelOffer => {
+                self.dispatch_action(RemoteAccessAction::CancelOffer, cx);
+            }
+            MobilePairingCommand::DismissOffer => {
+                self.dispatch_action(RemoteAccessAction::DismissOffer, cx);
+            }
+            MobilePairingCommand::CancelLanWindow { zero_config } => {
+                let action = if zero_config {
+                    RemoteAccessAction::CancelZeroConfigPairing
+                } else {
+                    RemoteAccessAction::CancelLanPairing
+                };
+                self.dispatch_action(action, cx);
+            }
+            MobilePairingCommand::ApproveLanRequest {
+                zero_config,
+                request_id,
+            } => {
+                if let Ok(req_id) = RequestId::parse(&request_id) {
+                    let action = if zero_config {
+                        RemoteAccessAction::ApproveZeroConfigPairing(req_id)
+                    } else {
+                        RemoteAccessAction::ApproveLanPairing(req_id)
+                    };
+                    self.dispatch_action(action, cx);
+                }
+            }
+            MobilePairingCommand::RejectLanRequest {
+                zero_config,
+                request_id,
+            } => {
+                if let Ok(req_id) = RequestId::parse(&request_id) {
+                    let action = if zero_config {
+                        RemoteAccessAction::RejectZeroConfigPairing(req_id)
+                    } else {
+                        RemoteAccessAction::RejectLanPairing(req_id)
+                    };
+                    self.dispatch_action(action, cx);
+                }
+            }
+            MobilePairingCommand::RefreshDevices => {
+                self.dispatch_action(RemoteAccessAction::RefreshDevices, cx);
+            }
+            MobilePairingCommand::SelectDevicePage(page) => {
+                self.dispatch_action(RemoteAccessAction::SelectDevicePage(page), cx);
+            }
+            MobilePairingCommand::SetPhoneControlAllowed { device_id, allowed } => {
+                self.dispatch_action(
+                    RemoteAccessAction::SetPhoneControlAllowed { device_id, allowed },
+                    cx,
+                );
+            }
+            MobilePairingCommand::RenameDevice { device_id, name } => {
+                self.dispatch_action(
+                    RemoteAccessAction::RenameDevice {
+                        device_id,
+                        display_name: name,
+                    },
+                    cx,
+                );
+            }
+            MobilePairingCommand::RevokeDevice(device_id) => {
+                self.dispatch_action(RemoteAccessAction::RevokeDevice(device_id), cx);
+            }
+            MobilePairingCommand::RestoreDevice(device_id) => {
+                self.dispatch_action(RemoteAccessAction::RestoreDevice(device_id), cx);
+            }
+            MobilePairingCommand::DeleteDevice(device_id) => {
+                self.dispatch_action(RemoteAccessAction::DeleteDevice(device_id), cx);
+            }
+        }
+    }
+
+    fn ensure_nsh_host(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<nsh_platform_gpui::AppView> {
+        let needs_reset = self
+            .nsh_host
+            .as_ref()
+            .is_some_and(|host| host.env.needs_font_table_reset(cx));
+        if needs_reset && let Some(old) = self.nsh_host.take() {
+            old.view.read(cx).stop();
+        }
+
+        if self.nsh_host.is_none() {
+            let initial = self.build_nsh_snapshot(1, cx);
+            let (bridge, mut command_rx) = MobilePairingBridge::new(initial.clone());
+            let (view, env) = mount_topbar_nsh_view::<MobilePairingRoot, _, _>(
+                "vibex.desktop.mobile_pairing",
+                bridge.clone(),
+                false,
+                window,
+                cx,
+            );
+            let command_task = cx.spawn(
+                async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                    while let Some(command) = command_rx.next().await {
+                        let res = entity.update(cx, |this, cx| {
+                            this.handle_nsh_command(command, cx);
                         });
-                    }),
-            )
-            .when(!route_available, |column| {
-                column.child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Icon::new(IconName::Info)
-                                .size(px(14.0))
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(locale::text(
-                                    "No validated remote entry is online",
-                                    "当前没有已验证的远程入口",
-                                    "目前沒有已驗證的遠端入口",
-                                )),
-                        ),
-                )
-            })
-            .when(desired_enabled, |column| {
-                column.child(
-                    h_flex().w_full().justify_end().child(
-                        Button::new("disable-all-remote-access")
-                            .small()
-                            .ghost()
-                            .icon(IconName::Pause)
-                            .label(locale::text("Disable all", "全部停用", "全部停用"))
-                            .disabled(pending)
-                            .on_click(move |_, window, cx| {
-                                let _ = disable_entity.update(cx, |this, cx| {
-                                    this.present_disable_all_confirmation(window, cx)
-                                });
-                            }),
-                    ),
-                )
-            })
-            .into_any_element()
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                },
+            );
+            self.nsh_host = Some(MobilePairingNshHost {
+                bridge,
+                view,
+                env,
+                _command_task: command_task,
+                last_snapshot: Some(initial),
+            });
+        }
+
+        let view_handle = self
+            .nsh_host
+            .as_ref()
+            .expect("mobile pairing NSH host initialized")
+            .view
+            .clone();
+        let env_changed = self
+            .nsh_host
+            .as_mut()
+            .expect("mobile pairing NSH host initialized")
+            .env
+            .sync(&view_handle, false, cx);
+
+        let next_rev = self
+            .nsh_host
+            .as_ref()
+            .expect("mobile pairing NSH host initialized")
+            .env
+            .revision;
+        let mut candidate = self.build_nsh_snapshot(next_rev, cx);
+        let should_push = env_changed
+            || self
+                .nsh_host
+                .as_ref()
+                .and_then(|h| h.last_snapshot.as_ref())
+                .is_none_or(|prev| {
+                    let mut prev_cmp = prev.clone();
+                    prev_cmp.revision = candidate.revision;
+                    prev_cmp != candidate
+                });
+        if should_push {
+            let host = self
+                .nsh_host
+                .as_mut()
+                .expect("mobile pairing NSH host initialized");
+            candidate.revision = host.env.next_revision();
+            host.bridge.push_snapshot(candidate.clone());
+            host.last_snapshot = Some(candidate);
+        }
+
+        self.nsh_host
+            .as_ref()
+            .expect("mobile pairing NSH host initialized")
+            .view
+            .clone()
     }
 
     /// Announces the pending light hint on the notification layer.
@@ -4633,15 +2932,15 @@ impl RemoteAccessPairingE2eDriver {
                         "the selected method does not accept an operator origin",
                     ));
                 }
+                let _ = window;
                 let origin = normalize_https_origin(&origin)?;
-                let input = match method {
-                    RemoteConnectivityMethod::Direct => self.pairing.read(cx).direct_origin.clone(),
+                self.pairing.update(cx, |pairing, _| match method {
+                    RemoteConnectivityMethod::Direct => pairing.direct_origin_input = origin,
                     RemoteConnectivityMethod::SelfHostedRelay => {
-                        self.pairing.read(cx).relay_origin.clone()
+                        pairing.relay_origin_input = origin
                     }
                     RemoteConnectivityMethod::TailscaleServe => unreachable!(),
-                };
-                input.update(cx, |input, cx| input.set_value(origin, window, cx));
+                });
                 RemoteAccessAction::SelectConnectionEntry(RemoteAccessEntry::from_remote_method(
                     method,
                 ))
@@ -4708,108 +3007,22 @@ impl Render for RemoteAccessPairingE2eDriver {
 impl Render for RemoteAccessPairing {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.present_notice(window, cx);
-        let page = self.state.page;
-        let error = self.state.error_code.as_deref().map(remote_error_label);
         let _safe_snapshot = self.state.safe_snapshot();
-        let is_dark = cx.theme().is_dark();
-        let popover = theme::semantic_color("popover", is_dark);
-        let popover_foreground = theme::semantic_color("popover-foreground", is_dark);
-
-        let page_content = match page {
-            RemoteAccessPage::Setup => {
-                let mut column = v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_4()
-                    .child(self.render_hero_row(cx))
-                    .when(self.has_active_pairing(), |column| {
-                        column.child(self.render_pairing_resume_strip(cx))
-                    })
-                    .child(self.render_connection_list(cx))
-                    .child(self.render_connection_detail_panel(self.state.selected_entry, cx))
-                    .when(
-                        self.state.selected_entry != RemoteAccessEntry::LocalNetwork,
-                        |column| column.child(self.render_setup_footer(cx)),
-                    );
-                if let Some(error) = error {
-                    column = column.child(self.render_status_banner(
-                        IconName::TriangleAlert,
-                        cx.theme().danger,
-                        error,
-                        cx,
-                    ));
-                }
-                column.into_any_element()
-            }
-            RemoteAccessPage::Devices => self.render_devices_page(cx),
-            RemoteAccessPage::Pairing => {
-                let back_entity = cx.weak_entity();
-                let mut column = v_flex().w_full().min_w_0().gap_3().child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Button::new("remote-access-pairing-back")
-                                .small()
-                                .ghost()
-                                .compact()
-                                .size(px(28.0))
-                                .px_0()
-                                .tooltip(locale::text("Back", "返回", "返回"))
-                                .child(Icon::new(IconName::ArrowLeft).size(px(17.0)))
-                                .on_click(move |_, _, cx| {
-                                    let _ = back_entity.update(cx, |this, cx| {
-                                        this.dispatch_action(RemoteAccessAction::ShowSetup, cx)
-                                    });
-                                }),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .truncate()
-                                .text_sm()
-                                .font_semibold()
-                                .child(locale::text(
-                                    "Pair your mobile device",
-                                    "配对移动设备",
-                                    "配對行動裝置",
-                                )),
-                        ),
-                );
-                if let Some(error) = error {
-                    column = column.child(self.render_status_banner(
-                        IconName::TriangleAlert,
-                        cx.theme().danger,
-                        error,
-                        cx,
-                    ));
-                }
-                column
-                    .child(self.render_pairing_page(cx))
-                    .into_any_element()
-            }
-        };
-
-        let mode_tabs = matches!(page, RemoteAccessPage::Setup | RemoteAccessPage::Devices)
-            .then(|| self.render_mode_tabs(cx));
-
-        v_flex()
+        if self.close_dialog_requested {
+            self.close_dialog_requested = false;
+            window.defer(cx, |window, cx| {
+                window.close_dialog(cx);
+            });
+        }
+        let nsh_view = self.ensure_nsh_host(window, cx);
+        div()
             .id("remote-access-pairing")
             .track_focus(&self.focus_handle)
-            .w_full()
+            .size_full()
+            .min_w_0()
             .min_h_0()
-            .gap_4()
-            .bg(popover)
-            .text_color(popover_foreground)
-            .overflow_y_scroll()
-            .pt_2()
-            .pr_1()
-            .pb_1()
-            .when_some(mode_tabs, |column, tabs| column.child(tabs))
-            .child(page_content)
+            .overflow_hidden()
+            .child(nsh_view)
     }
 }
 
@@ -4830,42 +3043,26 @@ pub(crate) fn open_remote_access_pairing(
     let viewport = window.viewport_size();
     let dialog_width = (f32::from(viewport.width) - 32.0).clamp(280.0, DIALOG_MAX_WIDTH);
     let dialog_max_height = pairing_dialog_max_height(f32::from(viewport.height));
+    let dialog_height = dialog_max_height
+        .min(640.0)
+        .max(360.0_f32.min(dialog_max_height));
     window.open_dialog(cx, move |dialog, _, cx| {
         let close_view = close_view.clone();
         let is_dark = cx.theme().is_dark();
         let popover = theme::semantic_color("popover", is_dark);
         let popover_foreground = theme::semantic_color("popover-foreground", is_dark);
         dialog
-            // The title and its help glyph are one header row: the glyph opens
-            // the remote-development documentation, which is where the pairing
-            // and permission choices this dialog offers are explained.
-            .title(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(locale::text(
-                        "Connect a mobile device",
-                        "连接移动设备",
-                        "連接行動裝置",
-                    ))
-                    .child(docs_help_button(
-                        "connect-mobile-device-docs",
-                        locale::text(
-                            "Mobile connection documentation",
-                            "移动设备连接文档",
-                            "行動裝置連線文件",
-                        ),
-                        DOCS_REMOTE_MOBILE_URL,
-                    )),
-            )
+            .p_0()
+            .border_0()
+            .close_button(false)
             .w(px(dialog_width))
             .max_w(px(dialog_width))
-            .h_auto()
+            .h(px(dialog_height))
             .max_h(px(dialog_max_height))
-            .rounded(px(14.0))
+            .rounded(px(16.0))
+            .overflow_hidden()
             .bg(popover)
             .text_color(popover_foreground)
-            .border_color(popover_foreground.opacity(0.10))
             .overlay(true)
             .overlay_closable(true)
             .keyboard(true)
@@ -4874,11 +3071,6 @@ pub(crate) fn open_remote_access_pairing(
                 close_view.update(cx, |view, cx| view.dismiss(cx));
             })
     });
-    // `Dialog` moves initial focus to its first tab stop when the dialog
-    // container still holds focus after the first frame. Because the title row
-    // places the documentation help button ahead of the body, keep initial
-    // focus on the dialog body container so opening does not highlight the
-    // help icon while keeping Escape, focus trapping, and Tab order intact.
     focus_handle.focus(window, cx);
 }
 
@@ -4904,11 +3096,11 @@ fn compose_private_offer(
         )
     })?;
     launch_url.set_fragment(Some(fragment));
-    let (qr_image, qr_size_px) = render_qr(launch_url.as_str())?;
+    let (qr_matrix, qr_size_px) = encode_qr_matrix(launch_url.as_str())?;
     Ok(PrivateOfferMaterial {
         launch_fragment,
         launch_url,
-        qr_image,
+        qr_matrix,
         qr_size_px,
     })
 }
@@ -4933,7 +3125,7 @@ fn qr_module_scale(image_modules: usize) -> usize {
     (QR_TARGET_MAX_SIZE_PX / image_modules.max(1)).clamp(QR_MIN_MODULE_SCALE, QR_MAX_MODULE_SCALE)
 }
 
-fn render_qr(value: &str) -> VibexResult<(Arc<RenderImage>, u32)> {
+fn encode_qr_matrix(value: &str) -> VibexResult<(QrCodeMatrix, u32)> {
     let code = QrCode::with_error_correction_level(value.as_bytes(), EcLevel::L).map_err(|_| {
         VibexError::validation(
             "remote_pairing_qr_encode_failed",
@@ -4950,76 +3142,70 @@ fn render_qr(value: &str) -> VibexResult<(Arc<RenderImage>, u32)> {
             "pairing QR dimensions are invalid",
         )
     })?;
-    let mut pixels = RgbaImage::from_pixel(image_size, image_size, Rgba([255, 255, 255, 255]));
+    let mut dark = Vec::with_capacity(modules.saturating_mul(modules));
     for y in 0..modules {
         for x in 0..modules {
-            if code[(x, y)] != QrColor::Dark {
-                continue;
-            }
-            let left = (x + QR_QUIET_ZONE_MODULES) * module_scale;
-            let top = (y + QR_QUIET_ZONE_MODULES) * module_scale;
-            for offset_y in 0..module_scale {
-                for offset_x in 0..module_scale {
-                    pixels.put_pixel(
-                        u32::try_from(left + offset_x).unwrap_or_default(),
-                        u32::try_from(top + offset_y).unwrap_or_default(),
-                        Rgba([0, 0, 0, 255]),
-                    );
-                }
-            }
+            dark.push(code[(x, y)] == QrColor::Dark);
         }
     }
     Ok((
-        Arc::new(RenderImage::new(vec![Frame::new(pixels)])),
+        QrCodeMatrix {
+            modules,
+            quiet_zone: QR_QUIET_ZONE_MODULES,
+            module_scale,
+            size_px: image_size,
+            dark: Arc::from(dark),
+        },
         image_size,
     ))
 }
 
-/// Read-only segmented control matching `TabBar::segmented()` geometry and
-/// semantic tokens. Used whenever a segmented selector is locked (e.g. after
-/// pairing completes or while a request is in flight) because
-/// `gpui_component::tab::TabVariant::Segmented::disabled` paints an opaque
-/// `tab_bar` fill on every tab, hiding the selected option inside heavy dark
-/// boxes.
-fn render_locked_segmented_bar(
-    id: &'static str,
-    labels: &[&'static str],
-    selected_index: usize,
-    cx: &App,
-) -> AnyElement {
-    let radius = cx.theme().radius_lg;
-    let inner_radius = (radius - px(2.0)).max(px(0.0));
-    h_flex()
-        .id(id)
-        .w_full()
-        .h(px(32.0))
-        .px(px(4.0))
-        .gap(px(2.0))
-        .items_center()
-        .rounded(radius)
-        .bg(cx.theme().tokens.tab_bar_segmented)
-        .children(labels.iter().enumerate().map(|(ix, label)| {
-            let selected = ix == selected_index;
-            h_flex()
-                .flex_1()
-                .h(px(24.0))
-                .px_3()
-                .items_center()
-                .justify_center()
-                .whitespace_nowrap()
-                .rounded(inner_radius)
-                .text_sm()
-                .when(selected, |item| {
-                    item.bg(cx.theme().tokens.background)
-                        .shadow_xs()
-                        .text_color(cx.theme().tab_active_foreground.opacity(0.8))
-                })
-                .when(!selected, |item| {
-                    item.text_color(cx.theme().muted_foreground.opacity(0.6))
-                })
-                .child(*label)
-        }))
-        .into_any_element()
+fn to_nsh_entry_kind(entry: RemoteAccessEntry) -> MobileConnectionEntryKind {
+    match entry {
+        RemoteAccessEntry::OfficialRelay => MobileConnectionEntryKind::OfficialRelay,
+        RemoteAccessEntry::LocalNetwork => MobileConnectionEntryKind::LocalNetwork,
+        RemoteAccessEntry::TailscaleServe => MobileConnectionEntryKind::TailscaleServe,
+        RemoteAccessEntry::Direct => MobileConnectionEntryKind::Direct,
+        RemoteAccessEntry::SelfHostedRelay => MobileConnectionEntryKind::SelfHostedRelay,
+    }
+}
+
+fn from_nsh_entry_kind(kind: MobileConnectionEntryKind) -> RemoteAccessEntry {
+    match kind {
+        MobileConnectionEntryKind::OfficialRelay => RemoteAccessEntry::OfficialRelay,
+        MobileConnectionEntryKind::LocalNetwork => RemoteAccessEntry::LocalNetwork,
+        MobileConnectionEntryKind::TailscaleServe => RemoteAccessEntry::TailscaleServe,
+        MobileConnectionEntryKind::Direct => RemoteAccessEntry::Direct,
+        MobileConnectionEntryKind::SelfHostedRelay => RemoteAccessEntry::SelfHostedRelay,
+    }
+}
+
+fn to_nsh_permission(permission: RemoteDevicePermissionLevel) -> MobilePairingPermission {
+    match permission {
+        RemoteDevicePermissionLevel::ReadOnly => MobilePairingPermission::ReadOnly,
+        RemoteDevicePermissionLevel::ApproveOnly => MobilePairingPermission::ApproveOnly,
+        RemoteDevicePermissionLevel::FullControl => MobilePairingPermission::FullControl,
+    }
+}
+
+fn from_nsh_permission(permission: MobilePairingPermission) -> RemoteDevicePermissionLevel {
+    match permission {
+        MobilePairingPermission::ReadOnly => RemoteDevicePermissionLevel::ReadOnly,
+        MobilePairingPermission::ApproveOnly => RemoteDevicePermissionLevel::ApproveOnly,
+        MobilePairingPermission::FullControl => RemoteDevicePermissionLevel::FullControl,
+    }
+}
+
+fn color_name_to_pairing_tone(color: ColorName) -> PairingTone {
+    match color {
+        ColorName::Green => PairingTone::Success,
+        ColorName::Amber | ColorName::Yellow | ColorName::Orange => PairingTone::Warning,
+        ColorName::Red => PairingTone::Danger,
+        ColorName::Blue | ColorName::Cyan | ColorName::Indigo | ColorName::Sky => {
+            PairingTone::Primary
+        }
+        _ => PairingTone::Muted,
+    }
 }
 
 fn pairing_entries(summary: &RemotePairingOfferSummary) -> Vec<PairingEntry> {
@@ -5061,97 +3247,6 @@ fn preferred_pairing_entry(
                 .then_some(RemoteConnectivityMethod::TailscaleServe)
         })
         .or_else(|| entries.first().map(|entry| entry.method))
-}
-
-fn origin_editor(
-    id: &'static str,
-    label: &'static str,
-    input: &Entity<InputState>,
-    pending: bool,
-    entity: WeakEntity<RemoteAccessPairing>,
-    method: RemoteConnectivityMethod,
-    cx: &App,
-) -> AnyElement {
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .flex_wrap()
-        .items_end()
-        .gap_2()
-        .child(
-            v_flex()
-                .min_w(px(220.0))
-                .flex_1()
-                .gap_1()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(label),
-                )
-                .child(Input::new(input).w_full().disabled(pending)),
-        )
-        .child(
-            Button::new(id)
-                .small()
-                .primary()
-                .icon(IconName::CircleCheck)
-                .label(locale::text("Validate", "验证并启用", "驗證並啟用"))
-                .disabled(pending)
-                .on_click(move |_, _, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        this.dispatch_action(RemoteAccessAction::EnableMethod(method), cx)
-                    });
-                }),
-        )
-        .into_any_element()
-}
-
-fn icon_tile(
-    icon: impl Into<Icon>,
-    tile: gpui::Pixels,
-    glyph: gpui::Pixels,
-    cx: &App,
-) -> gpui::Div {
-    div()
-        .size(tile)
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(8.0))
-        .bg(cx.theme().primary.opacity(0.10))
-        .child(icon.into().size(glyph).text_color(cx.theme().primary))
-}
-
-fn status_pill(label: impl Into<SharedString>, color: ColorName) -> gpui::AnyElement {
-    Tag::color(color)
-        .xsmall()
-        .rounded_full()
-        .px_2()
-        .py(px(2.0))
-        .font_medium()
-        .child(label.into())
-        .into_any_element()
-}
-
-fn radio_dot(selected: bool, cx: &App) -> gpui::Div {
-    div()
-        .size(px(16.0))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_full()
-        .border_1()
-        .border_color(if selected {
-            cx.theme().primary
-        } else {
-            cx.theme().border
-        })
-        .when(selected, |dot| {
-            dot.child(div().size(px(8.0)).rounded_full().bg(cx.theme().primary))
-        })
 }
 
 fn countdown_label(seconds: i64) -> String {
@@ -5215,25 +3310,6 @@ fn connection_entry_description(entry: RemoteAccessEntry) -> &'static str {
     }
 }
 
-fn connection_entry_id(entry: RemoteAccessEntry) -> String {
-    match entry {
-        RemoteAccessEntry::OfficialRelay => "remote-access-method-official-relay".to_string(),
-        RemoteAccessEntry::LocalNetwork => "remote-access-method-local-network".to_string(),
-        entry => match entry.remote_method() {
-            Some(method) => format!("remote-access-method-{}", method.wire_name()),
-            None => "remote-access-method-unknown".to_string(),
-        },
-    }
-}
-
-fn connection_entry_icon(entry: RemoteAccessEntry) -> IconName {
-    match entry {
-        RemoteAccessEntry::OfficialRelay => IconName::Building2,
-        RemoteAccessEntry::LocalNetwork => IconName::Map,
-        entry => entry.remote_method().map_or(IconName::Globe, method_icon),
-    }
-}
-
 /// True when a reported relay origin is the built-in one.
 ///
 /// The comparison lives in `vibex-core` because the TUI and the mobile client
@@ -5256,14 +3332,6 @@ fn entry_owns_relay_snapshot(entry: RemoteAccessEntry, origin: Option<&str>) -> 
         return false;
     };
     entry.uses_builtin_relay_origin() == is_official_relay_origin(origin)
-}
-
-fn permission_options() -> [RemoteDevicePermissionLevel; 3] {
-    [
-        RemoteDevicePermissionLevel::ReadOnly,
-        RemoteDevicePermissionLevel::ApproveOnly,
-        RemoteDevicePermissionLevel::FullControl,
-    ]
 }
 
 #[cfg(feature = "e2e-test-support")]
@@ -5291,21 +3359,6 @@ fn method_index(method: RemoteConnectivityMethod) -> usize {
         RemoteConnectivityMethod::TailscaleServe => 0,
         RemoteConnectivityMethod::Direct => 1,
         RemoteConnectivityMethod::SelfHostedRelay => 2,
-    }
-}
-
-fn permission_index(permission: RemoteDevicePermissionLevel) -> usize {
-    permission_options()
-        .iter()
-        .position(|candidate| *candidate == permission)
-        .unwrap_or(0)
-}
-
-fn method_icon(method: RemoteConnectivityMethod) -> IconName {
-    match method {
-        RemoteConnectivityMethod::TailscaleServe => IconName::Network,
-        RemoteConnectivityMethod::Direct => IconName::Globe,
-        RemoteConnectivityMethod::SelfHostedRelay => IconName::Building2,
     }
 }
 
@@ -5345,20 +3398,6 @@ fn permission_label(permission: RemoteDevicePermissionLevel) -> &'static str {
         }
         RemoteDevicePermissionLevel::FullControl => {
             locale::text("Full control", "完全控制", "完整控制")
-        }
-    }
-}
-
-fn permission_description(permission: RemoteDevicePermissionLevel) -> &'static str {
-    match permission {
-        RemoteDevicePermissionLevel::ReadOnly => {
-            locale::text("View only", "仅查看内容", "僅檢視內容")
-        }
-        RemoteDevicePermissionLevel::ApproveOnly => {
-            locale::text("View and approve", "查看并审批", "檢視並核准")
-        }
-        RemoteDevicePermissionLevel::FullControl => {
-            locale::text("All remote actions", "允许全部远程操作", "允許所有遠端操作")
         }
     }
 }
@@ -5484,35 +3523,6 @@ fn device_management_summary(
             format!("{paired} paired · {revoked} revoked · {audit} audit records")
         }
     }
-}
-
-fn device_list_empty_state(cx: &App) -> AnyElement {
-    v_flex()
-        .w_full()
-        .gap_1()
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(cx.theme().border.opacity(0.72))
-        .bg(cx.theme().background.opacity(0.4))
-        .px_3()
-        .py_3()
-        .child(
-            div()
-                .text_sm()
-                .font_medium()
-                .child(locale::text("No paired devices", "暂无配对设备", "暫無配對裝置")),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(locale::text(
-                    "Generate a pairing QR code under Pair, then scan it with the Vibex mobile app. The device appears here once it is paired.",
-                    "在「配对」中生成二维码，用 Vibex 移动应用扫描后，设备会显示在这里。",
-                    "在「配對」中產生 QR Code，用 Vibex 行動應用程式掃描後，裝置會顯示在這裡。",
-                )),
-        )
-        .into_any_element()
 }
 
 fn relay_traffic_limit_exceeded_pill_label() -> &'static str {
@@ -5731,10 +3741,7 @@ mod tests {
             .map(|(body, _)| body)
             .expect("pairing renderer should remain inspectable");
         assert!(render.contains("self.present_notice(window, cx);"));
-        // The page keeps the actionable error banner; the light hint is the
-        // layer's job now.
-        assert!(!render.contains("IconName::CircleCheck"));
-        assert!(render.contains("IconName::TriangleAlert"));
+        assert!(render.contains("self.ensure_nsh_host(window, cx)"));
     }
 
     #[test]
@@ -5911,21 +3918,17 @@ mod tests {
     #[test]
     fn locked_pairing_segmented_selectors_avoid_broken_disabled_tabs() {
         let source = include_str!("remote_access_pairing.rs");
-        let permission = source
-            .split_once("    fn render_permission_selector(")
-            .and_then(|(_, tail)| tail.split_once("    fn render_pairing_page("))
-            .map(|(body, _)| body)
-            .expect("permission selector should remain inspectable");
-        assert!(permission.contains("render_locked_segmented_bar("));
-        assert!(!permission.contains(".disabled(disabled)"));
+        let production = source
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .map(|(production, _)| production)
+            .expect("pairing tests should remain inspectable");
+        assert!(!production.contains("TabBar::segmented"));
+        assert!(!production.contains("render_locked_segmented_bar"));
 
-        let sheet = source
-            .split_once("    fn render_offer_sheet(")
-            .and_then(|(_, tail)| tail.split_once("    fn render_lan_window("))
-            .map(|(body, _)| body)
-            .expect("offer sheet should remain inspectable");
-        assert!(sheet.contains("render_locked_segmented_bar("));
-        assert!(!sheet.contains(".disabled(pending || terminal)\n            }))"));
+        let nsh_source = include_str!("../../../crates/vibex-topbar-ui/src/mobile_pairing.rs");
+        assert!(nsh_source.contains("segmented_control("));
+        assert!(nsh_source.contains("MobilePairingCommand::SetPermission("));
+        assert!(nsh_source.contains("MobilePairingCommand::SelectOfferTransport("));
     }
 
     #[test]
@@ -6020,13 +4023,16 @@ mod tests {
     #[test]
     fn a_claimed_offer_has_a_dismissal_control() {
         let source = include_str!("remote_access_pairing.rs");
-        let sheet = source
-            .split_once("    fn render_offer_sheet(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_lan_window("))
+        let nsh_source = include_str!("../../../crates/vibex-topbar-ui/src/mobile_pairing.rs");
+        assert!(nsh_source.contains("MobilePairingCommand::DismissOffer"));
+
+        let handler = source
+            .split_once("    fn handle_nsh_command(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn ensure_nsh_host("))
             .map(|(body, _)| body)
-            .expect("the offer sheet should remain inspectable");
-        assert!(sheet.contains("pairing-done"));
-        assert!(sheet.contains("RemoteAccessAction::DismissOffer"));
+            .expect("the NSH command handler should remain inspectable");
+        assert!(handler.contains("MobilePairingCommand::DismissOffer"));
+        assert!(handler.contains("RemoteAccessAction::DismissOffer"));
 
         let dispatcher = source
             .split_once("    fn dispatch_action(")
@@ -6075,19 +4081,13 @@ mod tests {
     #[test]
     fn the_connection_list_offers_only_ways_to_reach_this_runtime_from_outside() {
         let source = include_str!("remote_access_pairing.rs");
-        // Same-machine clients are configured on the settings page, next to the
-        // rest of the desktop's own behaviour, and not in a dialog whose whole
-        // subject is pairing another device.
-        //
-        // The needles are assembled at run time so the assertions themselves are
-        // not the occurrences they are looking for.
-        let list = source
-            .split_once("    fn render_connection_list(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_connection_row("))
+        let snapshot_builder = source
+            .split_once("    fn build_nsh_snapshot(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn project_connection_entry("))
             .map(|(body, _)| body)
-            .expect("the connection list should remain inspectable");
-        assert!(list.contains("RemoteAccessEntry::LocalNetwork"));
-        assert!(!list.contains(concat!("Local", "Clients")), "{list}");
+            .expect("the NSH snapshot builder should remain inspectable");
+        assert!(snapshot_builder.contains("RemoteAccessEntry::LocalNetwork"));
+        assert!(!snapshot_builder.contains(concat!("Local", "Clients")));
         assert!(!source.contains(concat!("RemoteAccessEntry::Local", "Clients")));
         assert!(!source.contains(concat!("remote-access-local-", "clients")));
         assert!(!source.contains(concat!("SetLocal", "Clients")));
@@ -6320,14 +4320,11 @@ mod tests {
             "realistic pairing QR grew beyond the desktop dialog: {expected_size}px"
         );
         assert_eq!(private.qr_size_px as usize, expected_size);
-        assert_eq!(
-            private.qr_image.size(0).width.0,
-            i32::try_from(expected_size).unwrap()
-        );
-        assert_eq!(
-            private.qr_image.size(0).height.0,
-            i32::try_from(expected_size).unwrap()
-        );
+        assert_eq!(private.qr_matrix.size_px as usize, expected_size);
+        assert_eq!(private.qr_matrix.modules, code.width());
+        assert_eq!(private.qr_matrix.quiet_zone, QR_QUIET_ZONE_MODULES);
+        assert_eq!(private.qr_matrix.module_scale, expected_scale);
+        assert_eq!(private.qr_matrix.dark.len(), code.width() * code.width());
         assert_eq!(private.qr_size_px as usize % expected_scale, 0);
 
         // Compact runtime offers omit the redundant grantedPermissions list,
@@ -6478,52 +4475,39 @@ mod tests {
     }
 
     #[test]
-    fn device_pager_uses_the_kit_pagination_component() {
+    fn device_pager_uses_nsh_pagination_bar_and_page_slice() {
         let source = include_str!("remote_access_pairing.rs");
-        let pager = source
-            .split_once("    fn render_device_pager(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_device_row("))
+        let snapshot_builder = source
+            .split_once("    fn build_nsh_snapshot(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn project_connection_entry("))
             .map(|(body, _)| body)
-            .expect("device pager should remain inspectable");
-        assert!(pager.contains("Pagination::new("));
-        assert!(pager.contains(".current_page(page)"));
-        assert!(pager.contains(".total_pages(self.state.device_page_count())"));
-        assert!(pager.contains("RemoteAccessAction::SelectDevicePage"));
+            .expect("snapshot builder should remain inspectable");
+        assert!(snapshot_builder.contains(".device_page_slice()"));
+        assert!(snapshot_builder.contains("device_total_pages: self.state.device_page_count()"));
 
-        let devices_page = source
-            .split_once("    fn render_devices_page(")
-            .and_then(|(_, tail)| tail.split_once("\n    /// Windows the registry"))
-            .map(|(body, _)| body)
-            .expect("device page should remain inspectable");
-        // The pager is only worth its row when the registry actually pages.
-        assert!(devices_page.contains("if self.state.device_page_count() > 1 {"));
-        assert!(devices_page.contains("self.state.device_page_slice()"));
-        assert!(!devices_page.contains("self.state.devices.clone()"));
+        let nsh_source = include_str!("../../../crates/vibex-topbar-ui/src/mobile_pairing.rs");
+        assert!(nsh_source.contains("pagination_bar("));
+        assert!(nsh_source.contains("MobilePairingCommand::SelectDevicePage("));
     }
 
-    /// The dialog title carries the help glyph beside the surface it explains:
-    /// pairing, transports, and permissions are the remote-development page's
-    /// subject, and the title row is where the dialog names itself.
     #[test]
     fn the_pairing_dialog_title_links_to_the_remote_mobile_docs() {
         let source = include_str!("remote_access_pairing.rs");
-        let opener = source
-            .split_once("pub(crate) fn open_remote_access_pairing(")
-            .and_then(|(_, tail)| tail.split_once("\nfn pairing_dialog_max_height("))
+        let handler = source
+            .split_once("    fn handle_nsh_command(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn ensure_nsh_host("))
             .map(|(body, _)| body)
-            .expect("the pairing dialog opener should remain inspectable");
-        assert!(opener.contains(".title("));
-        assert!(opener.contains("docs_help_button("));
+            .expect("the NSH command handler should remain inspectable");
+        assert!(handler.contains("MobilePairingCommand::OpenDocs"));
         assert!(
-            opener.contains("DOCS_REMOTE_MOBILE_URL"),
-            "the title's help glyph must open the remote development page"
+            handler.contains("DOCS_REMOTE_MOBILE_URL"),
+            "the header's help glyph must open the remote development page"
         );
+
+        let nsh_source = include_str!("../../../crates/vibex-topbar-ui/src/mobile_pairing.rs");
+        assert!(nsh_source.contains("MobilePairingCommand::OpenDocs"));
     }
 
-    /// Because the title row places the documentation button ahead of the
-    /// dialog body, opening the dialog must claim focus on the body container
-    /// so `Dialog`'s deferred initial-focus walk does not highlight the docs
-    /// button immediately on open.
     #[test]
     fn opening_pairing_dialog_focuses_body_instead_of_title_docs_button() {
         let source = include_str!("remote_access_pairing.rs");
@@ -6542,6 +4526,10 @@ mod tests {
             focus_pos > open_pos,
             "the body focus handle must be focused after window.open_dialog"
         );
+        assert!(
+            opener.contains(".p_0()") && opener.contains(".border_0()"),
+            "the dialog carrier must be borderless and zero-padded for NSH"
+        );
 
         let renderer = source
             .split_once("impl Render for RemoteAccessPairing {")
@@ -6557,59 +4545,38 @@ mod tests {
     #[test]
     fn pairing_dialog_renders_device_management_beside_pairing() {
         let source = include_str!("remote_access_pairing.rs");
-        let devices_page = source
-            .split_once("    fn render_devices_page(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_device_row("))
+        let handler = source
+            .split_once("    fn handle_nsh_command(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn ensure_nsh_host("))
             .map(|(body, _)| body)
-            .expect("device page should remain inspectable");
-        assert!(devices_page.contains("RemoteAccessAction::RefreshDevices"));
-        assert!(devices_page.contains("device_list_empty_state(cx)"));
+            .expect("NSH command handler should remain inspectable");
+        assert!(handler.contains("MobilePairingCommand::RefreshDevices"));
+        assert!(handler.contains("MobilePairingCommand::RevokeDevice("));
+        assert!(handler.contains("MobilePairingCommand::DeleteDevice("));
+        assert!(handler.contains("MobilePairingCommand::RenameDevice {"));
 
-        let device_row = source
-            .split_once("    fn render_device_row(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_connection_list("))
-            .map(|(body, _)| body)
-            .expect("device row should remain inspectable");
-        assert!(device_row.contains("confirm_revoke_device("));
-        assert!(device_row.contains(".danger()"));
-        assert!(device_row.contains("revoke-device-"));
-        assert!(device_row.contains("confirm_delete_device("));
-        assert!(device_row.contains("delete-device-"));
-
-        let renderer = source
-            .split_once("impl Render for RemoteAccessPairing {")
-            .and_then(|(_, tail)| tail.split_once("\n}\n"))
-            .map(|(body, _)| body)
-            .expect("pairing renderer should remain inspectable");
-        assert!(renderer.contains("RemoteAccessPage::Devices => self.render_devices_page(cx)"));
-        assert!(renderer.contains("self.render_mode_tabs(cx)"));
+        let nsh_source = include_str!("../../../crates/vibex-topbar-ui/src/mobile_pairing.rs");
+        assert!(nsh_source.contains("MobilePairingPage::Devices"));
+        assert!(nsh_source.contains("MobilePairingCommand::RefreshDevices"));
+        assert!(nsh_source.contains("MobilePairingCommand::RevokeDevice("));
+        assert!(nsh_source.contains("MobilePairingCommand::DeleteDevice("));
     }
 
-    /// Deleting a record is available in both states, and the confirmation
-    /// names the extra consequence an active row carries.
     #[test]
     fn deleting_a_device_record_covers_revoked_and_active_rows() {
         let source = include_str!("remote_access_pairing.rs");
-        let confirmation = source
-            .split_once("    fn confirm_delete_device(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn confirm_revoke_device("))
-            .map(|(body, _)| body)
-            .expect("device delete confirmation should remain inspectable");
-        assert!(confirmation.contains("still holds access"));
-        assert!(confirmation.contains("revokes the grant"));
-        assert!(confirmation.contains("audit history is kept"));
-        assert!(confirmation.contains("RemoteAccessAction::DeleteDevice("));
+        let nsh_source = include_str!("../../../crates/vibex-topbar-ui/src/mobile_pairing.rs");
+        assert!(nsh_source.contains("PairingConfirmModal::DeleteDevice"));
+        assert!(nsh_source.contains("MobilePairingCommand::DeleteDevice("));
 
         let deletion = source
             .split_once("    fn delete_device(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn confirm_delete_device("))
+            .and_then(|(_, tail)| tail.split_once("\n    fn rename_device("))
             .map(|(body, _)| body)
             .expect("device deletion should remain inspectable");
         assert!(deletion.contains("remote.delete_device(RemoteDeleteDeviceRequest {"));
         assert!(deletion.contains("this.refresh_devices(cx);"));
 
-        // The row locks both commands while either one runs, so a delete can
-        // never race the revoke it depends on.
         let state = source
             .split_once("    fn device_mutation_pending(")
             .and_then(|(_, tail)| tail.split_once("\n    fn select_connection_entry("))
@@ -6620,34 +4587,25 @@ mod tests {
         assert!(state.contains("restoring_device.is_some()"));
     }
 
-    /// Restoring is offered exactly where a record is revoked, and the presence
-    /// poll follows the device page instead of the whole dialog.
     #[test]
     fn revoked_devices_offer_restore_and_presence_follows_the_device_page() {
         let source = include_str!("remote_access_pairing.rs");
 
-        let row = source
-            .split_once("    fn render_device_row(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_connection_list("))
+        let snapshot_builder = source
+            .split_once("    fn build_nsh_snapshot(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn project_connection_entry("))
             .map(|(body, _)| body)
-            .expect("device row should remain inspectable");
-        assert!(row.contains("confirm_restore_device("));
-        assert!(row.contains("restore-device-"));
-        assert!(row.contains("connected_devices.contains("));
-        // Presence replaces the stored sentence rather than contradicting it.
-        assert!(row.contains("device_activity_label(&device)"));
+            .expect("snapshot builder should remain inspectable");
+        assert!(snapshot_builder.contains("connected_devices.contains("));
+        assert!(snapshot_builder.contains("device_activity_label(device)"));
 
-        let restore = source
-            .split_once("    fn confirm_restore_device(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn confirm_revoke_device("))
-            .map(|(body, _)| body)
-            .expect("device restore confirmation should remain inspectable");
-        assert!(restore.contains("RemoteAccessAction::RestoreDevice("));
-        assert!(restore.contains("without pairing again"));
+        let nsh_source = include_str!("../../../crates/vibex-topbar-ui/src/mobile_pairing.rs");
+        assert!(nsh_source.contains("PairingConfirmModal::RestoreDevice"));
+        assert!(nsh_source.contains("MobilePairingCommand::RestoreDevice("));
 
         let restoration = source
             .split_once("    fn restore_device(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn confirm_restore_device("))
+            .and_then(|(_, tail)| tail.split_once("\n    fn delete_device("))
             .map(|(body, _)| body)
             .expect("device restore should remain inspectable");
         assert!(restoration.contains("remote.restore_device(RemoteRestoreDeviceRequest {"));
@@ -6669,39 +4627,47 @@ mod tests {
         assert!(dismiss.contains("self.stop_presence_poll();"));
     }
 
-    /// A dialog builder is evaluated again on every repaint, so an input created
-    /// inside one is replaced — focus handle and text included — as soon as the
-    /// user types, which makes the rename field impossible to edit.
     #[test]
-    fn device_rename_dialog_keeps_one_input_entity_across_repaints() {
+    fn legacy_gpui_kit_pairing_implementation_is_completely_removed() {
         let source = include_str!("remote_access_pairing.rs");
-        let dialog = source
-            .split_once("    fn confirm_rename_device(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn confirm_delete_device("))
-            .map(|(body, _)| body)
-            .expect("the device rename dialog should remain inspectable");
+        let production = source
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .map(|(production, _)| production)
+            .expect("pairing tests should remain inspectable");
 
-        let input_creation = dialog
-            .find("let input = cx.new(")
-            .expect("the device name input should be created once");
-        let dialog_open = dialog
-            .find("window.open_dialog(cx")
-            .expect("the rename dialog should open after its input exists");
-        assert!(
-            input_creation < dialog_open,
-            "the input entity must be created outside the dialog builder"
-        );
-        assert!(
-            !dialog[dialog_open..].contains("cx.new("),
-            "the dialog builder must not replace the input entity on every repaint"
-        );
-        assert!(
-            dialog.contains("window.on_next_frame(move |window, cx|"),
-            "the input should take focus after the dialog's focus trap mounts"
-        );
-        assert!(
-            dialog.contains("input.set_selected_range(0..selection_end, cx)"),
-            "the current name should be selected so typing replaces it"
-        );
+        for forbidden in [
+            "fn render_hero_row(",
+            "fn render_mode_tabs(",
+            "fn render_devices_page(",
+            "fn render_device_pager(",
+            "fn render_device_row(",
+            "fn render_connection_list(",
+            "fn render_connection_row(",
+            "fn render_connection_detail_panel(",
+            "fn render_local_network_panel(",
+            "fn render_permission_selector(",
+            "fn render_pairing_page(",
+            "fn render_offer_sheet(",
+            "fn render_lan_window(",
+            "fn render_setup_footer(",
+            "fn confirm_rename_device(",
+            "fn confirm_delete_device(",
+            "fn confirm_restore_device(",
+            "fn confirm_revoke_device(",
+            "fn present_disable_all_confirmation(",
+            "fn present_tailscale_confirmation(",
+            "fn render_locked_segmented_bar(",
+            "fn origin_editor(",
+            "fn render_qr(",
+            "InputState",
+            "Pagination::new",
+            "Switch::new",
+            "RenderImage",
+        ] {
+            assert!(
+                !production.contains(forbidden),
+                "legacy GPUI-kit pairing symbol still present: {forbidden}"
+            );
+        }
     }
 }

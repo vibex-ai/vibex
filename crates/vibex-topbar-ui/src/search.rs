@@ -1,0 +1,1065 @@
+//! Native Shell (`nsh`) Global Search / Command Palette surface.
+//!
+//! 100% borderless tonal color-block design with instant scope filtering
+//! (`All` / `Sessions` / `Agents` / `Settings` / `Actions`), full keyboard
+//! navigation (`↑`/`↓`/`Enter`/`Esc`/`Tab`), multi-span match highlights,
+//! `vibex-brands` agent marks, and live full-text indexing status.
+
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
+use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use futures_util::StreamExt as _;
+use nsh_base::{button, input};
+use nsh_core::prelude::*;
+
+use crate::{
+    controls::{
+        SegmentOption, empty_state, highlighted_inline_text, icon_badge, icon_btn, keycap,
+        neutral_badge, segmented_control, tonal_tooltip,
+    },
+    icons,
+    theme::{
+        TopbarAppearance, TopbarLocale, TopbarTheme, TopbarThemePalette, apply_ui_font, with_alpha,
+    },
+};
+
+/// Category filter tabs inside Global Search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GlobalSearchScope {
+    #[default]
+    All,
+    Sessions,
+    Agents,
+    Settings,
+    Actions,
+}
+
+impl GlobalSearchScope {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Sessions,
+        Self::Agents,
+        Self::Settings,
+        Self::Actions,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::All => 0,
+            Self::Sessions => 1,
+            Self::Agents => 2,
+            Self::Settings => 3,
+            Self::Actions => 4,
+        }
+    }
+
+    pub fn from_index(index: usize) -> Self {
+        Self::ALL.get(index).copied().unwrap_or(Self::All)
+    }
+
+    pub fn next(self) -> Self {
+        Self::from_index((self.index() + 1) % Self::ALL.len())
+    }
+
+    pub fn prev(self) -> Self {
+        Self::from_index((self.index() + Self::ALL.len() - 1) % Self::ALL.len())
+    }
+}
+
+/// One projected row inside a Global Search section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GlobalSearchEntry {
+    Session {
+        section_index: usize,
+        row_index: usize,
+        session_id: String,
+        agent_id: String,
+        agent_label: String,
+        title: String,
+        title_highlights: Vec<(usize, usize)>,
+        project_name: Option<String>,
+        excerpt: Option<String>,
+        excerpt_highlights: Vec<(usize, usize)>,
+        relative_time: String,
+    },
+    Agent {
+        section_index: usize,
+        row_index: usize,
+        agent_id: String,
+        label: String,
+        label_highlights: Vec<(usize, usize)>,
+        hint: String,
+    },
+    Setting {
+        section_index: usize,
+        row_index: usize,
+        title: String,
+        title_highlights: Vec<(usize, usize)>,
+        section_label: String,
+    },
+    Action {
+        section_index: usize,
+        row_index: usize,
+        action_id: String,
+        label: String,
+        icon_kind: String,
+        shortcut: Option<String>,
+        enabled: bool,
+    },
+}
+
+impl GlobalSearchEntry {
+    pub fn coordinates(&self) -> (usize, usize) {
+        match self {
+            Self::Session {
+                section_index,
+                row_index,
+                ..
+            }
+            | Self::Agent {
+                section_index,
+                row_index,
+                ..
+            }
+            | Self::Setting {
+                section_index,
+                row_index,
+                ..
+            }
+            | Self::Action {
+                section_index,
+                row_index,
+                ..
+            } => (*section_index, *row_index),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        match self {
+            Self::Action { enabled, .. } => *enabled,
+            _ => true,
+        }
+    }
+}
+
+/// Grouped search results section projected from the desktop workbench.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalSearchSection {
+    pub scope: GlobalSearchScope,
+    pub heading: String,
+    pub entries: Vec<GlobalSearchEntry>,
+}
+
+/// Localized labels supplied by the host desktop locale table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalSearchLabels {
+    pub placeholder: String,
+    pub no_results: String,
+    pub loading: String,
+    pub hint: String,
+    pub close: String,
+    pub scope_all: String,
+    pub scope_sessions: String,
+    pub scope_agents: String,
+    pub scope_settings: String,
+    pub scope_actions: String,
+}
+
+impl Default for GlobalSearchLabels {
+    fn default() -> Self {
+        Self {
+            placeholder: "Search sessions, agents, settings, and actions".to_string(),
+            no_results: "No matching sessions, agents, settings, or actions".to_string(),
+            loading: "Indexing session content…".to_string(),
+            hint: "↑↓ to navigate · ↵ to open · Esc to close".to_string(),
+            close: "Close search".to_string(),
+            scope_all: "All".to_string(),
+            scope_sessions: "Sessions".to_string(),
+            scope_agents: "Agents".to_string(),
+            scope_settings: "Settings".to_string(),
+            scope_actions: "Actions".to_string(),
+        }
+    }
+}
+
+/// Complete immutable snapshot pushed from `VibexWorkbench` to `GlobalSearchRoot`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GlobalSearchSnapshot {
+    pub revision: u64,
+    pub locale: TopbarLocale,
+    pub dark_mode: bool,
+    pub theme_palette: Option<TopbarThemePalette>,
+    pub appearance: TopbarAppearance,
+    pub query: String,
+    pub index_loading: bool,
+    pub scanning: bool,
+    pub sections: Arc<[GlobalSearchSection]>,
+    pub labels: GlobalSearchLabels,
+}
+
+/// User intents emitted from `GlobalSearchRoot` back to `VibexWorkbench`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GlobalSearchCommand {
+    QueryChanged(String),
+    Activate { section: usize, row: usize },
+    Close,
+}
+
+/// Typed bidirectional bridge between GPUI and `GlobalSearchRoot`.
+pub struct GlobalSearchBridge {
+    latest: Mutex<GlobalSearchSnapshot>,
+    subscribers: Mutex<Vec<UnboundedSender<GlobalSearchSnapshot>>>,
+    command_tx: UnboundedSender<GlobalSearchCommand>,
+    reduced_motion: AtomicBool,
+}
+
+impl GlobalSearchBridge {
+    pub fn new(
+        initial: GlobalSearchSnapshot,
+    ) -> (Arc<Self>, UnboundedReceiver<GlobalSearchCommand>) {
+        let (command_tx, command_rx) = mpsc::unbounded();
+        let reduced = initial.appearance.reduced_motion;
+        let bridge = Arc::new(Self {
+            latest: Mutex::new(initial),
+            subscribers: Mutex::new(Vec::new()),
+            command_tx,
+            reduced_motion: AtomicBool::new(reduced),
+        });
+        (bridge, command_rx)
+    }
+
+    pub fn latest_snapshot(&self) -> GlobalSearchSnapshot {
+        self.latest
+            .lock()
+            .expect("global search snapshot lock poisoned")
+            .clone()
+    }
+
+    pub fn push_snapshot(&self, snapshot: GlobalSearchSnapshot) {
+        self.reduced_motion
+            .store(snapshot.appearance.reduced_motion, Ordering::Relaxed);
+        if let Ok(mut guard) = self.latest.lock() {
+            *guard = snapshot.clone();
+        }
+        if let Ok(mut subs) = self.subscribers.lock() {
+            subs.retain(|tx| tx.unbounded_send(snapshot.clone()).is_ok());
+        }
+    }
+
+    pub fn subscribe_snapshots(&self) -> UnboundedReceiver<GlobalSearchSnapshot> {
+        let (tx, rx) = mpsc::unbounded();
+        let current = self.latest_snapshot();
+        let _ = tx.unbounded_send(current);
+        if let Ok(mut subs) = self.subscribers.lock() {
+            subs.push(tx);
+        }
+        rx
+    }
+
+    pub fn send(&self, cmd: GlobalSearchCommand) {
+        let _ = self.command_tx.unbounded_send(cmd);
+    }
+
+    pub fn set_reduced_motion(&self, reduced: bool) {
+        self.reduced_motion.store(reduced, Ordering::Relaxed);
+    }
+}
+
+fn use_search_bridge() -> (Arc<GlobalSearchBridge>, Signal<GlobalSearchSnapshot>) {
+    let bridge: Arc<GlobalSearchBridge> = engine_context::<Arc<GlobalSearchBridge>>()
+        .map(|ctx| (*ctx).clone())
+        .unwrap_or_else(|| GlobalSearchBridge::new(GlobalSearchSnapshot::default()).0);
+
+    let snapshot = signal(bridge.latest_snapshot());
+    let mut rx = bridge.subscribe_snapshots();
+    spawn(async move {
+        while let Some(mut next) = rx.next().await {
+            while let Ok(newer) = rx.try_recv() {
+                next = newer;
+            }
+            snapshot.set(next);
+        }
+    });
+
+    (bridge, snapshot)
+}
+
+/// Flatten selectable `(section_index, row_index)` pairs visible under `scope`.
+fn visible_selectable_coords(
+    sections: &[GlobalSearchSection],
+    scope: GlobalSearchScope,
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for section in sections {
+        if scope != GlobalSearchScope::All && section.scope != scope {
+            continue;
+        }
+        for entry in &section.entries {
+            if entry.is_enabled() {
+                out.push(entry.coordinates());
+            }
+        }
+    }
+    out
+}
+
+fn scope_count(sections: &[GlobalSearchSection], scope: GlobalSearchScope) -> usize {
+    sections
+        .iter()
+        .filter(|s| scope == GlobalSearchScope::All || s.scope == scope)
+        .map(|s| s.entries.len())
+        .sum()
+}
+
+/// Root NSH component mounted inside the desktop Global Search overlay.
+#[component]
+pub fn GlobalSearchRoot() -> impl IntoElement {
+    let (bridge, snapshot) = use_search_bridge();
+
+    let query_signal = signal(snapshot.get_untracked().query);
+    let active_scope = signal(GlobalSearchScope::All);
+    let selected_coord = signal(None::<(usize, usize)>);
+    let last_query_seen = signal(String::new());
+
+    // Keep local query & default selection aligned when snapshot refreshes.
+    effect(move || {
+        let snap = snapshot.get();
+        let scope = active_scope.get();
+        let selectable = visible_selectable_coords(&snap.sections, scope);
+        let prev_q = last_query_seen.get_untracked();
+        if snap.query != prev_q {
+            last_query_seen.set(snap.query.clone());
+            if query_signal.get_untracked() != snap.query {
+                query_signal.set(snap.query.clone());
+            }
+            selected_coord.set(selectable.first().copied());
+        } else {
+            let cur = selected_coord.get_untracked();
+            if cur.is_none_or(|c| !selectable.contains(&c)) {
+                selected_coord.set(selectable.first().copied());
+            }
+        }
+    });
+
+    let theme_memo = computed(move || {
+        snapshot.with(|s| TopbarTheme::from_optional(s.theme_palette, s.dark_mode))
+    });
+
+    // Global keyboard handler when focus is anywhere in the NSH surface.
+    let b_keys_esc = bridge.clone();
+    on_key("Escape", move |_| {
+        let cur_q = query_signal.get_untracked();
+        if !cur_q.is_empty() {
+            query_signal.set(String::new());
+            b_keys_esc.send(GlobalSearchCommand::QueryChanged(String::new()));
+        } else {
+            b_keys_esc.send(GlobalSearchCommand::Close);
+        }
+    });
+
+    on_key("Tab", move |_| {
+        let next = active_scope.get_untracked().next();
+        active_scope.set(next);
+        let snap = snapshot.get_untracked();
+        let first = visible_selectable_coords(&snap.sections, next)
+            .first()
+            .copied();
+        selected_coord.set(first);
+    });
+
+    let move_selection = move |delta: isize| {
+        let snap = snapshot.get_untracked();
+        let scope = active_scope.get_untracked();
+        let selectable = visible_selectable_coords(&snap.sections, scope);
+        if selectable.is_empty() {
+            selected_coord.set(None);
+            return;
+        }
+        let next = match selected_coord
+            .get_untracked()
+            .and_then(|cur| selectable.iter().position(|item| item == &cur))
+        {
+            Some(pos) => {
+                let len = selectable.len() as isize;
+                ((pos as isize + delta).rem_euclid(len)) as usize
+            }
+            None => {
+                if delta < 0 {
+                    selectable.len() - 1
+                } else {
+                    0
+                }
+            }
+        };
+        selected_coord.set(Some(selectable[next]));
+    };
+
+    let b_enter = bridge.clone();
+    let activate_selected = move || {
+        let snap = snapshot.get_untracked();
+        let scope = active_scope.get_untracked();
+        let selectable = visible_selectable_coords(&snap.sections, scope);
+        let target = selected_coord
+            .get_untracked()
+            .filter(|c| selectable.contains(c))
+            .or_else(|| selectable.first().copied());
+        if let Some((section, row)) = target {
+            b_enter.send(GlobalSearchCommand::Activate { section, row });
+        }
+    };
+
+    // Header: borderless tonal search input + clear button + Esc keycap.
+    let b_input_change = bridge.clone();
+    let b_input_esc = bridge.clone();
+    let activate_on_submit = activate_selected.clone();
+    let move_up_down = move_selection;
+    let search_header = {
+        let b_clear = bridge.clone();
+        view()
+            .flex_col()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(14.0))
+            .pt(px(14.0))
+            .pb(px(10.0))
+            .gap(px(10.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .w_full()
+                    .h(px(44.0))
+                    .px(px(12.0))
+                    .rounded(px(11.0))
+                    .bg(move || theme_memo.get().recessed_input_bg(false))
+                    .child(
+                        svg(icons::search())
+                            .size(px(16.0))
+                            .flex_shrink_0()
+                            .text_color(move || theme_memo.get().fg_muted),
+                    )
+                    .child(
+                        view().flex_1().min_w(px(0.0)).child(
+                            input()
+                                .w_full()
+                                .auto_focus(true)
+                                .value(move || query_signal.get())
+                                .placeholder(move || {
+                                    snapshot.with(|s| s.labels.placeholder.clone())
+                                })
+                                .placeholder_color(move || theme_memo.get().fg_muted)
+                                .caret_color(move || theme_memo.get().primary)
+                                .text_size(px(14.0))
+                                .text_color(move || theme_memo.get().fg)
+                                .on_change(move |val: &str| {
+                                    let next = val.to_string();
+                                    query_signal.set(next.clone());
+                                    b_input_change.send(GlobalSearchCommand::QueryChanged(next));
+                                })
+                                .on_key_press(move |key: &str| match key {
+                                    "ArrowUp" | "Up" => move_up_down(-1),
+                                    "ArrowDown" | "Down" => move_up_down(1),
+                                    "Tab" => {
+                                        let next = active_scope.get_untracked().next();
+                                        active_scope.set(next);
+                                        let snap = snapshot.get_untracked();
+                                        let first = visible_selectable_coords(&snap.sections, next)
+                                            .first()
+                                            .copied();
+                                        selected_coord.set(first);
+                                    }
+                                    "Escape" => {
+                                        let cur_q = query_signal.get_untracked();
+                                        if !cur_q.is_empty() {
+                                            query_signal.set(String::new());
+                                            b_input_esc.send(GlobalSearchCommand::QueryChanged(
+                                                String::new(),
+                                            ));
+                                        } else {
+                                            b_input_esc.send(GlobalSearchCommand::Close);
+                                        }
+                                    }
+                                    _ => {}
+                                })
+                                .on_submit(move |_: &str| {
+                                    activate_on_submit();
+                                }),
+                        ),
+                    )
+                    .child(dynamic(move || {
+                        let theme = theme_memo.get();
+                        let has_query = !query_signal.get().is_empty();
+                        let b_clear = b_clear.clone();
+                        let mut trailing = view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0();
+                        if has_query {
+                            trailing = trailing.child(icon_btn(
+                                icons::x_mark(),
+                                22.0,
+                                12.5,
+                                theme.fg_secondary,
+                                Some(theme.surface_subtle),
+                                false,
+                                theme,
+                                move || {
+                                    query_signal.set(String::new());
+                                    b_clear.send(GlobalSearchCommand::QueryChanged(String::new()));
+                                },
+                            ));
+                        }
+                        trailing.child(keycap("Esc", theme)).into_element()
+                    })),
+            )
+            // Scope filter segmented pills
+            .child(dynamic(move || {
+                let snap = snapshot.get();
+                let theme = TopbarTheme::from_optional(snap.theme_palette, snap.dark_mode);
+                let cur_scope = active_scope.get();
+                let all_n = scope_count(&snap.sections, GlobalSearchScope::All);
+                let sess_n = scope_count(&snap.sections, GlobalSearchScope::Sessions);
+                let agent_n = scope_count(&snap.sections, GlobalSearchScope::Agents);
+                let set_n = scope_count(&snap.sections, GlobalSearchScope::Settings);
+                let act_n = scope_count(&snap.sections, GlobalSearchScope::Actions);
+
+                let count_opt = |n: usize| (n > 0).then(|| n.to_string());
+                let options = vec![
+                    SegmentOption {
+                        label: snap.labels.scope_all.clone(),
+                        badge: count_opt(all_n),
+                        icon: None,
+                    },
+                    SegmentOption {
+                        label: snap.labels.scope_sessions.clone(),
+                        badge: count_opt(sess_n),
+                        icon: Some(icons::message_square()),
+                    },
+                    SegmentOption {
+                        label: snap.labels.scope_agents.clone(),
+                        badge: count_opt(agent_n),
+                        icon: Some(icons::bot()),
+                    },
+                    SegmentOption {
+                        label: snap.labels.scope_settings.clone(),
+                        badge: count_opt(set_n),
+                        icon: Some(icons::settings()),
+                    },
+                    SegmentOption {
+                        label: snap.labels.scope_actions.clone(),
+                        badge: count_opt(act_n),
+                        icon: Some(icons::sparkles()),
+                    },
+                ];
+
+                segmented_control(
+                    options,
+                    cur_scope.index(),
+                    false,
+                    false,
+                    false,
+                    30.0,
+                    theme,
+                    move |idx| {
+                        let next = GlobalSearchScope::from_index(idx);
+                        active_scope.set(next);
+                        let snap = snapshot.get_untracked();
+                        let first = visible_selectable_coords(&snap.sections, next)
+                            .first()
+                            .copied();
+                        selected_coord.set(first);
+                    },
+                )
+                .into_element()
+            }))
+    };
+
+    // Scrollable results body
+    let b_rows = bridge.clone();
+    let results_body = dynamic(move || {
+        let snap = snapshot.get();
+        let theme = TopbarTheme::from_optional(snap.theme_palette, snap.dark_mode);
+        let cur_scope = active_scope.get();
+        let active_sel = selected_coord.get();
+
+        let filtered_sections: Vec<&GlobalSearchSection> = snap
+            .sections
+            .iter()
+            .filter(|s| cur_scope == GlobalSearchScope::All || s.scope == cur_scope)
+            .filter(|s| !s.entries.is_empty())
+            .collect();
+
+        if filtered_sections.is_empty() {
+            if snap.index_loading {
+                return render_search_skeleton(theme).into_element();
+            }
+            return empty_state(icons::search(), snap.labels.no_results.clone(), None, theme)
+                .into_element();
+        }
+
+        let mut list = view()
+            .flex_col()
+            .w_full()
+            .px(px(10.0))
+            .pb(px(12.0))
+            .gap(px(12.0));
+
+        for section in filtered_sections {
+            let mut group = view().flex_col().w_full().gap(px(3.0));
+            group = group.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .child(
+                        text(section.heading.clone())
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg_muted),
+                    )
+                    .child(neutral_badge(
+                        section.entries.len().to_string(),
+                        false,
+                        theme,
+                    )),
+            );
+
+            for entry in &section.entries {
+                let coords = entry.coordinates();
+                let is_selected = active_sel == Some(coords);
+                let b_click = b_rows.clone();
+                group = group.child(render_search_row(
+                    entry,
+                    is_selected,
+                    theme,
+                    selected_coord,
+                    b_click,
+                ));
+            }
+            list = list.child(group);
+        }
+
+        list.into_element()
+    });
+
+    // Tonal footer
+    let b_footer_close = bridge.clone();
+    let footer = dynamic(move || {
+        let snap = snapshot.get();
+        let theme = TopbarTheme::from_optional(snap.theme_palette, snap.dark_mode);
+        let b_close = b_footer_close.clone();
+
+        let left_status = if snap.scanning || snap.index_loading {
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .child(view().size(px(7.0)).rounded_full().bg(theme.primary))
+                .child(
+                    text(snap.labels.loading.clone())
+                        .text_size(px(11.5))
+                        .text_color(theme.fg_secondary),
+                )
+        } else {
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(keycap("↑↓", theme))
+                        .child(
+                            text(snap.locale.tr("Navigate", "选择", "選擇"))
+                                .text_size(px(11.0))
+                                .text_color(theme.fg_muted),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(keycap("↵", theme))
+                        .child(
+                            text(snap.locale.tr("Open", "打开", "開啟"))
+                                .text_size(px(11.0))
+                                .text_color(theme.fg_muted),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(keycap("Tab", theme))
+                        .child(
+                            text(snap.locale.tr("Filter", "切换分组", "切換分組"))
+                                .text_size(px(11.0))
+                                .text_color(theme.fg_muted),
+                        ),
+                )
+        };
+
+        let close_tip = snap.labels.close.clone();
+        apply_ui_font(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .h(px(38.0))
+                .px(px(14.0))
+                .flex_shrink_0()
+                .bg(theme.footer_bg())
+                .child(left_status)
+                .child(
+                    icon_btn(
+                        icons::x_mark(),
+                        24.0,
+                        13.0,
+                        theme.fg_muted,
+                        None,
+                        false,
+                        theme,
+                        move || b_close.send(GlobalSearchCommand::Close),
+                    )
+                    .tooltip(tonal_tooltip(close_tip, theme)),
+                ),
+            &snap.appearance,
+        )
+        .into_element()
+    });
+
+    view()
+        .flex_col()
+        .size_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .bg(move || theme_memo.get().shell_bg())
+        .child(search_header)
+        .child(
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .child(results_body),
+        )
+        .child(footer)
+}
+
+fn render_search_row(
+    entry: &GlobalSearchEntry,
+    selected: bool,
+    theme: TopbarTheme,
+    selected_coord: Signal<Option<(usize, usize)>>,
+    bridge: Arc<GlobalSearchBridge>,
+) -> impl IntoElement {
+    let coords = entry.coordinates();
+    let enabled = entry.is_enabled();
+    let base_bg = if selected {
+        theme.selected_row_bg()
+    } else {
+        rgba(0x00000000).into()
+    };
+    let hover_bg = if selected {
+        theme.selected_row_bg()
+    } else {
+        theme.hover_row_bg()
+    };
+
+    let mut row = button()
+        .disabled(!enabled)
+        .on_press(move || {
+            if enabled {
+                bridge.send(GlobalSearchCommand::Activate {
+                    section: coords.0,
+                    row: coords.1,
+                });
+            }
+        })
+        .on_mouse_enter(move |_: &MouseEvent| {
+            if enabled {
+                selected_coord.set(Some(coords));
+            }
+        })
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .w_full()
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(10.0))
+        .bg(base_bg)
+        .opacity(if enabled { 1.0 } else { 0.44 })
+        .transition_all()
+        .duration(90.0)
+        .ease_out()
+        .hover(move |s| s.bg(hover_bg));
+
+    // Left tonal accent indicator bar for the keyboard-selected row.
+    row = row.child(
+        view()
+            .w(px(3.0))
+            .h(px(20.0))
+            .rounded_full()
+            .flex_shrink_0()
+            .bg(if selected {
+                theme.primary
+            } else {
+                rgba(0x00000000).into()
+            }),
+    );
+
+    match entry {
+        GlobalSearchEntry::Session {
+            agent_id,
+            agent_label,
+            title,
+            title_highlights,
+            project_name,
+            excerpt,
+            excerpt_highlights,
+            relative_time,
+            ..
+        } => {
+            let brand = icons::agent_brand_src(agent_id, agent_label);
+            let icon_bg = if selected {
+                with_alpha(theme.primary, if theme.dark { 0.22 } else { 0.14 })
+            } else {
+                theme.card_bg()
+            };
+
+            let mut meta_row = view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .w_full()
+                .min_w(px(0.0));
+
+            if let Some(project) = project_name.as_deref().filter(|p| !p.is_empty()) {
+                meta_row = meta_row.child(neutral_badge(project.to_string(), false, theme));
+            }
+            if let Some(snippet) = excerpt.as_deref().filter(|s| !s.is_empty()) {
+                meta_row = meta_row.child(highlighted_inline_text(
+                    snippet,
+                    excerpt_highlights,
+                    11.5,
+                    FontWeight::NORMAL,
+                    theme.fg_muted,
+                    theme,
+                ));
+            }
+
+            row = row
+                .child(
+                    view()
+                        .size(px(30.0))
+                        .rounded(px(8.0))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .bg(icon_bg)
+                        .child(svg(brand).size(px(16.0)).text_color(theme.fg)),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(highlighted_inline_text(
+                            title,
+                            title_highlights,
+                            13.0,
+                            FontWeight::MEDIUM,
+                            theme.fg,
+                            theme,
+                        ))
+                        .child(meta_row),
+                )
+                .child(
+                    text(relative_time.clone())
+                        .flex_shrink_0()
+                        .text_size(px(11.0))
+                        .tabular_nums()
+                        .text_color(theme.fg_muted),
+                );
+        }
+        GlobalSearchEntry::Agent {
+            agent_id,
+            label,
+            label_highlights,
+            hint,
+            ..
+        } => {
+            let brand = icons::agent_brand_src(agent_id, label);
+            row = row
+                .child(
+                    view()
+                        .size(px(30.0))
+                        .rounded(px(8.0))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .bg(theme.card_bg())
+                        .child(svg(brand).size(px(16.0)).text_color(theme.fg)),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(highlighted_inline_text(
+                            label,
+                            label_highlights,
+                            13.0,
+                            FontWeight::MEDIUM,
+                            theme.fg,
+                            theme,
+                        ))
+                        .child(
+                            text(hint.clone())
+                                .text_size(px(11.5))
+                                .text_color(theme.fg_muted)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    svg(icons::chevron_right())
+                        .size(px(14.0))
+                        .flex_shrink_0()
+                        .text_color(theme.fg_muted),
+                );
+        }
+        GlobalSearchEntry::Setting {
+            title,
+            title_highlights,
+            section_label,
+            ..
+        } => {
+            row = row
+                .child(icon_badge(
+                    icons::sliders(),
+                    28.0,
+                    14.5,
+                    theme.card_bg(),
+                    theme.fg_secondary,
+                ))
+                .child(highlighted_inline_text(
+                    title,
+                    title_highlights,
+                    13.0,
+                    FontWeight::MEDIUM,
+                    theme.fg,
+                    theme,
+                ))
+                .child(neutral_badge(section_label.clone(), false, theme));
+        }
+        GlobalSearchEntry::Action {
+            label,
+            icon_kind,
+            shortcut,
+            ..
+        } => {
+            row = row
+                .child(icon_badge(
+                    icons::action_icon(icon_kind),
+                    28.0,
+                    14.5,
+                    theme.card_bg(),
+                    if selected {
+                        theme.primary
+                    } else {
+                        theme.fg_secondary
+                    },
+                ))
+                .child(
+                    text(label.clone())
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg)
+                        .truncate(),
+                );
+            if let Some(sc) = shortcut.as_deref().filter(|s| !s.is_empty()) {
+                row = row.child(keycap(sc.to_string(), theme));
+            }
+        }
+    }
+
+    row
+}
+
+fn render_search_skeleton(theme: TopbarTheme) -> View {
+    let mut list = view()
+        .flex_col()
+        .w_full()
+        .px(px(14.0))
+        .py(px(8.0))
+        .gap(px(8.0));
+
+    for idx in 0..6 {
+        let title_w = match idx % 3 {
+            0 => 220.0,
+            1 => 176.0,
+            _ => 256.0,
+        };
+        let meta_w = match idx % 2 {
+            0 => 320.0,
+            _ => 240.0,
+        };
+        list = list.child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .w_full()
+                .px(px(10.0))
+                .py(px(10.0))
+                .rounded(px(10.0))
+                .bg(theme.card_bg())
+                .child(
+                    view()
+                        .size(px(30.0))
+                        .rounded(px(8.0))
+                        .flex_shrink_0()
+                        .bg(theme.tile_bg()),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            view()
+                                .w(px(title_w))
+                                .h(px(12.0))
+                                .rounded_full()
+                                .bg(theme.tile_bg()),
+                        )
+                        .child(
+                            view()
+                                .w(px(meta_w))
+                                .h(px(10.0))
+                                .rounded_full()
+                                .bg(theme.surface_subtle),
+                        ),
+                ),
+        );
+    }
+
+    list
+}

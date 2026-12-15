@@ -11179,6 +11179,7 @@ dependencies = [
  "vibex-remote",
  "vibex-remote-client",
  "vibex-terminal",
+ "vibex-topbar-ui",
  "vibex-tui",
  "vibex-ui",
  "vibex-usage-ui",
@@ -11656,6 +11657,21 @@ dependencies = [
  "alacritty_terminal",
  "serde",
  "vibex-core",
+]
+
+[[package]]
+name = "vibex-topbar-ui"
+version = "0.1.15"
+dependencies = [
+ "futures-channel",
+ "futures-util",
+ "nsh-base",
+ "nsh-core",
+ "serde",
+ "serde_json",
+ "vibex-brands",
+ "vibex-core",
+ "vibex-ui",
 ]
 
 [[package]]

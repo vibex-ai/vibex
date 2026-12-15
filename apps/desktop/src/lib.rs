@@ -54,6 +54,7 @@ pub mod terminal_surface;
 pub mod terminal_transport;
 pub mod testing;
 pub mod theme;
+pub mod topbar_nsh;
 pub mod typography;
 pub mod usage;
 mod usage_hover;

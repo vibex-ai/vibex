@@ -79,10 +79,9 @@ use gpui_component::{
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     checkbox::Checkbox,
     collapsible::Collapsible,
-    command::{Command, CommandGroup, CommandItem, CommandState},
     dialog::{DialogAction, DialogClose, DialogFooter},
     empty::{
-        Empty as EmptyState, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle,
+        Empty as EmptyState, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle,
     },
     h_flex,
     hover_card::HoverCard,
@@ -268,7 +267,7 @@ use crate::directory_picker::{
 };
 use crate::gpui_ext::{
     DOCS_SELF_HOSTED_SERVER_URL, PinnedScrollbar as _, ScrollGutter as _, button_with_aria_label,
-    docs_help_button, solid_empty_border, tab_strip_drop_cue,
+    solid_empty_border, tab_strip_drop_cue,
 };
 use crate::hint_layer::{self, hint_notification};
 use crate::image_editor::{
@@ -994,17 +993,8 @@ const UPDATE_PANEL_PRIORITY: usize = 3;
 const _: () = assert!(UPDATE_PANEL_PRIORITY < 10);
 /// The runtime manager rides one floating panel whose body swaps between the
 /// list and the detail stage, so management never stacks overlays.
-const RUNTIME_MANAGER_PANEL_WIDTH: f32 = 360.0;
-const RUNTIME_MANAGER_PANEL_MAX_HEIGHT: f32 = 420.0;
-const RUNTIME_MANAGER_ROW_HEIGHT: f32 = 46.0;
-/// Every row reserves this lane for the active check, so the status labels
-/// beside it keep one right edge whether or not a row is the active one.
-const RUNTIME_MANAGER_CHECK_LANE_WIDTH: f32 = 16.0;
-/// The trailing lane a remote row gives its detail chevron. A row with nothing
-/// to inspect simply ends after its status: holding the lane open would leave
-/// the embedded runtime's check floating a lane short of the row's edge.
-const RUNTIME_MANAGER_DETAIL_LANE_WIDTH: f32 = 28.0;
-const RUNTIME_DETAIL_LABEL_WIDTH: f32 = 76.0;
+const RUNTIME_MANAGER_PANEL_WIDTH: f32 = 400.0;
+const RUNTIME_MANAGER_PANEL_MAX_HEIGHT: f32 = 520.0;
 /// The runtime manager glyph (`octicon:device-desktop-24`), resolved from the
 /// app asset bundle under `icons/vibex/`.
 const RUNTIME_MANAGER_ICON: &str = "icons/vibex/device-desktop.svg";
@@ -1579,39 +1569,11 @@ const COMMAND_PALETTE_RECENT_SESSION_LIMIT: usize = 8;
 /// enough to list whole, so this only guards against a future catalog pushing
 /// the other groups out of the dialog.
 const COMMAND_PALETTE_AGENT_LIMIT: usize = 6;
-const COMMAND_PALETTE_SESSION_ROW_HEIGHT: f32 = 60.0;
-/// Result rows the indexing placeholder stands in for. The real count is only
-/// known once the index finishes, so the placeholder fills the dialog rather
-/// than guessing it.
-const COMMAND_PALETTE_LOADING_ROWS: usize = 6;
 const COMMAND_PALETTE_DIALOG_MAX_WIDTH: f32 = 720.0;
 const COMMAND_PALETTE_DIALOG_MAX_HEIGHT: f32 = 620.0;
 const COMMAND_PALETTE_DIALOG_VIEWPORT_WIDTH_RATIO: f32 = 0.88;
 const COMMAND_PALETTE_DIALOG_VIEWPORT_HEIGHT_RATIO: f32 = 0.74;
-const COMMAND_PALETTE_DIALOG_RADIUS: f32 = 8.0;
-/// The palette's frame paints a 1px border inside its bounds, so the command
-/// surface starts one pixel in and shrinks its radius by the same amount to sit
-/// flush against the border's inner edge.
-const COMMAND_PALETTE_DIALOG_CONTENT_RADIUS: f32 = COMMAND_PALETTE_DIALOG_RADIUS - 1.0;
-/// The keyboard legend under the list. Fixed so the list's share of the dialog
-/// is known before the footer renders.
-const COMMAND_PALETTE_FOOTER_HEIGHT: f32 = 34.0;
-/// The palette's horizontal gutter, between the dialog's edge and its content.
-///
-/// The component already insets a row by `p_1 + px_2` before its icon, so this
-/// is the outer half of one shared spine: with the same value again inside the
-/// query field, the caret, the row icons, and the footer legend all start at
-/// `2 * COMMAND_PALETTE_GUTTER` from the dialog's edge.
-const COMMAND_PALETTE_GUTTER: f32 = 12.0;
-/// Extra trailing inset on a palette row, so the component's scrollbar covers no
-/// row content.
-///
-/// `Scrollbar::vertical` pins its track to the trailing edge of the list it
-/// scrolls, and the component insets a row by `p_1 + px_2` — less than the
-/// track is wide — so a session's timestamp and a quick action's keybinding
-/// hint sat underneath the thumb. The scrollbar keeps the list's edge, where a
-/// scrollbar belongs; this lane is added inside the row instead.
-const COMMAND_PALETTE_ROW_LANE: f32 = 8.0;
+const COMMAND_PALETTE_DIALOG_RADIUS: f32 = 14.0;
 const SESSION_SEARCH_EXCERPT_MAX_CHARS: usize = 180;
 /// A keystroke waits this long before the result scan starts, so typing a word
 /// schedules one scan instead of one per character.
@@ -11367,49 +11329,6 @@ fn timeline_turn_conclusion_row(turn: &TimelineConversationTurn) -> Option<&Time
         .filter(|row| !row.body.trim().is_empty())
 }
 
-/// Placeholder rows for the session-search overlay while its index is cold.
-///
-/// The index is built by fetching every stale session's timeline, which takes
-/// seconds on a long history, so without this the body claims "no results" for
-/// a query that is still being indexed. Rows reuse
-/// [`COMMAND_PALETTE_SESSION_ROW_HEIGHT`], the pitch of the virtual list that
-/// replaces them. An empty query is answered synchronously from the in-memory
-/// session list, so it never reaches this.
-fn skeleton_session_search(cx: &App) -> AnyElement {
-    /// Title and detail length per row, as fractions of the row body.
-    const TITLES: [f32; 5] = [0.46, 0.62, 0.38, 0.54, 0.44];
-    const DETAILS: [f32; 5] = [0.78, 0.56, 0.84, 0.62, 0.70];
-    v_flex()
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .overflow_hidden()
-        .children((0..COMMAND_PALETTE_LOADING_ROWS).map(|row| {
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .h(px(COMMAND_PALETTE_SESSION_ROW_HEIGHT))
-                .flex_none()
-                .items_center()
-                .gap_3()
-                .px_4()
-                .child(skeleton::skeleton_bar(16.0, 0.05, cx))
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .flex_1()
-                        .gap_2()
-                        .child(skeleton::skeleton_bar(12.0, TITLES[row % TITLES.len()], cx))
-                        .child(skeleton::skeleton_bar(
-                            10.0,
-                            DETAILS[row % DETAILS.len()],
-                            cx,
-                        )),
-                )
-        }))
-        .into_any_element()
-}
-
 /// Renders the smooth ease-out translucent gradient veil pinned to the top
 /// edge of a project session's timeline viewport.
 ///
@@ -14084,16 +14003,10 @@ pub struct VibexWorkbench {
     /// another session's heading while a group pane holds the keyboard.
     session_capabilities_session: Option<VibexSessionId>,
     runtime_manager_stage: RuntimeManagerStage,
-    /// The runtime whose detail stage is showing, or whose rename is running.
+    /// The runtime whose detail stage is showing.
     runtime_manager_target: Option<String>,
-    /// The panel's two scroll regions. They keep separate offsets because the
-    /// list and one runtime's detail are different readings, and carrying one
-    /// offset into another lands mid-page.
-    runtime_manager_list_scroll: ScrollHandle,
-    runtime_manager_detail_scroll: ScrollHandle,
-    runtime_rename_input: Entity<InputState>,
-    runtime_rename_active: bool,
-    runtime_detail_tech_expanded: bool,
+    /// Active NSH host for the topbar runtime manager popover.
+    runtime_manager_nsh: Option<crate::topbar_nsh::RuntimeManagerNshHost>,
     runtime_edit_pending: Option<String>,
     runtime_edit_advanced_expanded: bool,
     runtime_edit_name_input: Entity<InputState>,
@@ -14118,12 +14031,6 @@ pub struct VibexWorkbench {
     /// the first is still talking to the server.
     remote_pairing_pending: bool,
     remote_pairing_task: Option<Task<()>>,
-    /// The runtime a removal is confirming.
-    runtime_remove_pending: Option<String>,
-    /// The SSH profile whose upgrade is waiting for confirmation.
-    runtime_upgrade_pending: Option<String>,
-    runtime_uninstall_pending: Option<String>,
-    runtime_uninstall_remove_home: bool,
     /// Why a runtime last refused to connect, keyed by runtime id. A failed
     /// boot falls back to the embedded runtime, so the panel is the only place
     /// that can still explain what happened.
@@ -14180,19 +14087,11 @@ pub struct VibexWorkbench {
     agent_subscription_quotas: BTreeMap<String, AgentSubscriptionQuota>,
     agent_quota_loading: BTreeSet<String>,
     composer_usage_hover_tab: ComposerUsageHoverTab,
-    /// The workbench-wide command palette: session content, settings entries,
-    /// and quick actions behind one query field. It owns the query and the
-    /// highlighted row; the workbench owns what the rows mean.
-    command_palette: Entity<CommandState>,
-    /// The palette's query field.
-    ///
-    /// The component's own field is a fixed medium input with no way to grow it,
-    /// so the palette renders its own and drives [`CommandState`] through
-    /// `set_query` — the API the component exposes for a programmatic write.
-    command_palette_input: Entity<InputState>,
+    /// Active NSH host for the global search / command palette overlay.
+    global_search_nsh: Option<crate::topbar_nsh::GlobalSearchNshHost>,
     command_palette_open: bool,
-    /// The palette's raw query, mirrored out of [`CommandState`] so the result
-    /// scan can read it without borrowing the component.
+    /// The palette's raw query, mirrored from the NSH search host so the result
+    /// scan can read it synchronously.
     command_palette_query: String,
     conversation_find: Entity<InputState>,
     conversation_find_open: bool,
@@ -15757,12 +15656,6 @@ impl VibexWorkbench {
             cx,
         );
         let initial_strings = locale::strings(initial_locale);
-        let command_palette = cx.new(|cx| CommandState::new(window, cx));
-        let command_palette_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(initial_strings.command_palette_placeholder)
-                .submit_on_enter(true)
-        });
         let conversation_find = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(locale::text(
@@ -15774,11 +15667,6 @@ impl VibexWorkbench {
         });
         let sidebar_rename_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(initial_strings.sidebar_rename_placeholder)
-        });
-        let runtime_rename_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(locale::text("Runtime name", "运行时名称", "執行階段名稱"))
-                .submit_on_enter(true)
         });
         let runtime_edit_name_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale::text(
@@ -15941,25 +15829,6 @@ impl VibexWorkbench {
                 &session_companion,
                 |this, _, event: &crate::arena::Awakened, cx| {
                     this.unlock_companion(event.key, event.clear_ms, cx)
-                },
-            ),
-            cx.subscribe_in(
-                &command_palette_input,
-                window,
-                |this, _, event, window, cx| match event {
-                    InputEvent::Change => {
-                        let query = this.command_palette_input.read(cx).value().to_string();
-                        // Write through to the component so the query it
-                        // highlights and filters by stays the one on screen;
-                        // the field is a view of it, not a second source.
-                        this.command_palette
-                            .update(cx, |state, cx| state.set_query(query.clone(), window, cx));
-                        this.on_command_palette_query_changed(query, cx);
-                    }
-                    // Enter propagates out of the single-line field to the
-                    // component's own Confirm binding, which is what opens the
-                    // highlighted row.
-                    InputEvent::PressEnter { .. } | InputEvent::Focus | InputEvent::Blur => {}
                 },
             ),
             cx.subscribe_in(
@@ -16573,11 +16442,7 @@ impl VibexWorkbench {
             session_capabilities_session: None,
             runtime_manager_stage: RuntimeManagerStage::List,
             runtime_manager_target: None,
-            runtime_manager_list_scroll: ScrollHandle::new(),
-            runtime_manager_detail_scroll: ScrollHandle::new(),
-            runtime_rename_input,
-            runtime_rename_active: false,
-            runtime_detail_tech_expanded: false,
+            runtime_manager_nsh: None,
             runtime_edit_pending: None,
             runtime_edit_advanced_expanded: false,
             runtime_edit_name_input,
@@ -16595,10 +16460,6 @@ impl VibexWorkbench {
             ssh_restore_fallback: None,
             remote_pairing_pending: false,
             remote_pairing_task: None,
-            runtime_remove_pending: None,
-            runtime_upgrade_pending: None,
-            runtime_uninstall_pending: None,
-            runtime_uninstall_remove_home: false,
             runtime_connect_errors: BTreeMap::new(),
             local_runtime_name: None,
             local_runtime_name_task: None,
@@ -16627,8 +16488,7 @@ impl VibexWorkbench {
             agent_subscription_quotas: BTreeMap::new(),
             agent_quota_loading: BTreeSet::new(),
             composer_usage_hover_tab: ComposerUsageHoverTab::Session,
-            command_palette,
-            command_palette_input,
+            global_search_nsh: None,
             command_palette_open: false,
             command_palette_query: String::new(),
             conversation_find,
@@ -20721,8 +20581,6 @@ impl VibexWorkbench {
         self.runtime_manager_open = true;
         self.runtime_manager_stage = RuntimeManagerStage::List;
         self.runtime_manager_target = None;
-        self.runtime_rename_active = false;
-        self.runtime_remove_pending = None;
         if self.runtime_switch_pending.is_none() {
             self.runtime_note = None;
         }
@@ -20759,10 +20617,6 @@ impl VibexWorkbench {
     /// stage so switching modes, stepping back, or closing the popover never
     /// leaves two editors stacked or a stale scan running.
     fn clear_runtime_detail_modes(&mut self) {
-        self.runtime_rename_active = false;
-        self.runtime_remove_pending = None;
-        self.runtime_upgrade_pending = None;
-        self.runtime_uninstall_pending = None;
         self.runtime_edit_pending = None;
         self.runtime_edit_advanced_expanded = false;
         self.runtime_edit_error = None;
@@ -20778,24 +20632,17 @@ impl VibexWorkbench {
         self.runtime_manager_open = false;
         self.runtime_manager_stage = RuntimeManagerStage::List;
         self.runtime_manager_target = None;
-        self.runtime_detail_tech_expanded = false;
         self.clear_runtime_detail_modes();
-        self.runtime_manager_list_scroll
-            .set_offset(point(px(0.0), px(0.0)));
-        self.runtime_manager_detail_scroll
-            .set_offset(point(px(0.0), px(0.0)));
+        if let Some(host) = self.runtime_manager_nsh.take() {
+            host.view.read(cx).stop();
+        }
         cx.notify();
     }
 
     fn open_runtime_detail(&mut self, id: String, cx: &mut Context<Self>) {
         self.runtime_manager_stage = RuntimeManagerStage::Detail;
-        self.runtime_detail_tech_expanded = false;
         self.clear_runtime_detail_modes();
         self.runtime_manager_target = Some(id);
-        // A detail always opens at its top; the previous runtime's offset would
-        // otherwise land in the middle of an unrelated reading.
-        self.runtime_manager_detail_scroll
-            .set_offset(point(px(0.0), px(0.0)));
         cx.notify();
     }
 
@@ -20807,48 +20654,20 @@ impl VibexWorkbench {
         self.open_settings_section(SettingsSection::Connections, window, cx);
     }
 
-    /// Escape walks back one stage at a time: an editor or a confirmation
-    /// closes first, then a detail stage, and only then the panel.
+    /// Escape walks back one stage at a time: an editor closes first, then a
+    /// detail stage, and only then the panel.
     fn runtime_manager_dismiss_one_level(&mut self, cx: &mut Context<Self>) {
-        if self.runtime_rename_active
-            || self.runtime_remove_pending.is_some()
-            || self.runtime_upgrade_pending.is_some()
-            || self.runtime_uninstall_pending.is_some()
-            || self.runtime_edit_pending.is_some()
-        {
+        if self.runtime_edit_pending.is_some() {
             self.clear_runtime_detail_modes();
+            cx.notify();
         } else if self.runtime_manager_stage != RuntimeManagerStage::List {
             self.runtime_manager_stage = RuntimeManagerStage::List;
             self.runtime_manager_target = None;
-            self.runtime_detail_tech_expanded = false;
             self.clear_runtime_detail_modes();
+            cx.notify();
         } else {
-            self.runtime_manager_open = false;
+            self.close_runtime_manager(cx);
         }
-        cx.notify();
-    }
-
-    fn begin_runtime_rename(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        // The embedded runtime is renameable too: it is the runtime every
-        // paired client sees, so its name is the one a rename most needs to
-        // reach.
-        let name = if id == LOCAL_RUNTIME_ID {
-            self.local_runtime_label()
-        } else {
-            let Some(runtime) = self.runtime_registry.remote(&id) else {
-                return;
-            };
-            runtime.display_label()
-        };
-        self.clear_runtime_detail_modes();
-        self.runtime_manager_target = Some(id);
-        self.runtime_rename_active = true;
-        self.runtime_rename_input.update(cx, |input, cx| {
-            input.set_value(name.clone(), window, cx);
-            input.set_selected_range(0..name.len(), cx);
-            input.focus(window, cx);
-        });
-        cx.notify();
     }
 
     fn open_ssh_profile_edit(
@@ -20912,10 +20731,7 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         // Dismiss the popover before opening the dialog so overlays never stack.
-        self.runtime_manager_open = false;
-        self.runtime_manager_stage = RuntimeManagerStage::List;
-        self.runtime_manager_target = None;
-        self.runtime_detail_tech_expanded = false;
+        self.close_runtime_manager(cx);
         self.open_ssh_profile_edit(profile, window, cx);
 
         let name = self.runtime_edit_name_input.clone();
@@ -21791,19 +21607,13 @@ impl VibexWorkbench {
         cx.notify();
     }
 
-    /// Applies a rename to the runtime that owns the name.    /// Applies a rename to the runtime that owns the name.
+    /// Applies a rename to the runtime that owns the name.
     ///
     /// A connected runtime is renamed through its authority, which publishes
     /// the new name to every client. A runtime this shell cannot reach keeps
     /// the rename locally, exactly as before, because there is nothing to
     /// propagate it to.
-    fn commit_runtime_rename(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.runtime_manager_target.clone() else {
-            self.runtime_rename_active = false;
-            return;
-        };
-        let name = self.runtime_rename_input.read(cx).value().to_string();
-        self.runtime_rename_active = false;
+    fn commit_runtime_rename(&mut self, id: String, name: String, cx: &mut Context<Self>) {
         if id == LOCAL_RUNTIME_ID {
             self.rename_local_runtime(name, cx);
             cx.notify();
@@ -21895,14 +21705,6 @@ impl VibexWorkbench {
                 });
             },
         ));
-    }
-
-    /// The removal confirmation is the one destructive decision in the panel,
-    /// so it names the runtime and states what survives on the server.
-    fn confirm_remove_runtime(&mut self, id: String, cx: &mut Context<Self>) {
-        self.clear_runtime_detail_modes();
-        self.runtime_remove_pending = Some(id);
-        cx.notify();
     }
 
     /// Checks a chosen WSL port before the deployment spends minutes on the
@@ -26881,7 +26683,6 @@ impl VibexWorkbench {
             self.wsl_watch_generation = self.wsl_watch_generation.wrapping_add(1);
             self.wsl_watch_task = None;
         }
-        self.runtime_remove_pending = None;
         let was_active_remote = self
             .remote_client
             .as_ref()
@@ -27053,7 +26854,11 @@ impl VibexWorkbench {
     /// expands into a tinted pill naming that remote machine and surfacing any
     /// degraded/reconnecting/offline state so the operator never forgets which
     /// host their sessions and terminals are bound to.
-    fn render_runtime_manager_trigger(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_runtime_manager_trigger(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let (state, label) = self.active_runtime_presentation(cx);
         let tooltip = format!("{}: {label}", locale::text("Runtime", "运行时", "執行階段"));
         let dot = runtime_state_color(state, cx);
@@ -27137,7 +26942,7 @@ impl VibexWorkbench {
                         ),
                 )
         };
-        let panel = self.render_runtime_manager_panel(cx);
+        let panel = self.render_runtime_manager_panel(window, cx);
         div()
             .flex_none()
             .child(
@@ -27166,407 +26971,199 @@ impl VibexWorkbench {
             .into_any_element()
     }
 
-    fn render_runtime_manager_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let panel = match self.runtime_manager_stage {
-            RuntimeManagerStage::List => self.render_runtime_manager_list(cx),
-            RuntimeManagerStage::Detail => self.render_runtime_manager_detail(cx),
+    fn render_runtime_manager_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if !self.runtime_manager_open {
+            return div().into_any_element();
+        }
+        self.ensure_runtime_manager_nsh(window, cx);
+        let Some(nsh_view) = self.runtime_manager_nsh.as_ref().map(|h| h.view.clone()) else {
+            return div().into_any_element();
         };
+
+        let panel_height = match self.runtime_manager_stage {
+            RuntimeManagerStage::Detail => 480.0_f32.min(RUNTIME_MANAGER_PANEL_MAX_HEIGHT),
+            RuntimeManagerStage::List => {
+                let remotes_count = self.runtime_registry.runtimes.len();
+                let mut h = 186.0_f32;
+                if self.local_attached.is_some() {
+                    h += 48.0;
+                }
+                if self.runtime_note.is_some() {
+                    h += 46.0;
+                }
+                if remotes_count == 0 {
+                    h += 126.0;
+                } else {
+                    if remotes_count > 3 {
+                        h += 44.0;
+                    }
+                    h += 32.0 + (remotes_count as f32 * 56.0);
+                }
+                h.clamp(280.0, RUNTIME_MANAGER_PANEL_MAX_HEIGHT)
+            }
+        };
+
         v_flex()
             .id("runtime-manager-content")
             .role(Role::ListBox)
             .w(px(RUNTIME_MANAGER_PANEL_WIDTH))
+            .h(px(panel_height))
             .max_h(px(RUNTIME_MANAGER_PANEL_MAX_HEIGHT))
             .min_h_0()
             .overflow_hidden()
-            // The panel is one more anchored popup, so it wears the framework's
-            // popover surface rather than a local border-and-shadow pair that
-            // drifts from every Select and menu in the app.
-            .popover_style(cx)
-            .p_2()
-            .child(panel)
+            .rounded(px(14.0))
+            .bg(cx.theme().popover)
+            .shadow_lg()
+            .child(div().size_full().child(nsh_view))
             .into_any_element()
     }
 
-    fn render_runtime_manager_list(&self, cx: &mut Context<Self>) -> AnyElement {
-        let active_id = self.runtime_registry.active_runtime_id().to_string();
-        let remotes = self.runtime_registry.runtimes.clone();
-        let switching = self.runtime_switch_pending.clone();
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(remotes.len() + 3);
-
-        rows.push(self.render_runtime_row(
-            LOCAL_RUNTIME_ID,
-            &self.local_runtime_label(),
-            &self.local_runtime_meta(),
-            active_id == LOCAL_RUNTIME_ID,
-            self.runtime_state(RuntimeTarget::Local),
-            switching.is_none(),
-            false,
-            cx,
-        ));
-
-        if let Some(attached) = self.local_attached.as_ref() {
-            let host_label = home_owner_kind_display_label(Some(attached.owner_kind.as_str()));
-            rows.push(
-                h_flex()
-                    .w_full()
-                    .mt_1()
-                    .px_2p5()
-                    .py_1p5()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .rounded(cx.theme().radius)
-                    .bg(cx.theme().secondary.opacity(0.60))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "{} · {}",
-                                locale::text("Hosted by", "当前托管方", "目前託管方"),
-                                host_label
-                            )),
-                    )
-                    .child(
-                        Button::new("takeover-local-home-from-manager")
-                            .xsmall()
-                            .label(locale::text(
-                                "Take over locally",
-                                "接管到本地桌面",
-                                "接管至本機桌面",
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_runtime_manager(cx);
-                                this.take_over_local_home_from_ui(true, cx);
-                            })),
-                    )
-                    .into_any_element(),
-            );
-        }
-
-        // Progress the manager reports in place — connecting, restoring,
-        // upgrading. A failed action never lands here: it is handed to the
-        // window's top hint layer by `present_runtime_note_error`, so the panel
-        // does not paint a danger strip that outlives the action.
-        if let Some(note) = self.runtime_note.clone() {
-            rows.push(
-                div()
-                    .w_full()
-                    .mt_1()
-                    .px_2p5()
-                    .py_1p5()
-                    .rounded(cx.theme().radius)
-                    .bg(cx.theme().secondary.opacity(0.65))
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .whitespace_normal()
-                    .child(note)
-                    .into_any_element(),
-            );
-        }
-
-        // No empty-state copy when no remote is paired yet: the panel is a
-        // popover with one obvious next step, and the add button below already
-        // names it in words.
-        if !remotes.is_empty() {
-            rows.push(divider_lane(cx).into_any_element());
-            rows.push(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .px_2()
-                    .pt_0p5()
-                    .pb_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(cx.theme().muted_foreground.opacity(0.85))
-                            .child(locale::text("Remote", "远程", "遠端")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground.opacity(0.70))
-                            .child(remotes.len().to_string()),
-                    )
-                    .into_any_element(),
-            );
-            for runtime in remotes {
-                let id = runtime.id.clone();
-                let is_active = active_id == id;
-                let state = self.runtime_state(RuntimeTarget::Remote(runtime.id.as_str()));
-                let meta = self.remote_runtime_meta(&runtime);
-                let label = runtime.display_label();
-                let pending = switching.as_deref() == Some(id.as_str());
-                rows.push(self.render_runtime_row(
-                    &id,
-                    &label,
-                    &meta,
-                    is_active,
-                    state,
-                    switching.is_none() || pending,
-                    true,
-                    cx,
-                ));
-            }
-        }
-
-        // Plain scroll overflow plus an explicitly tracked handle. The panel is
-        // content-sized — it grows with its rows and only caps at
-        // `RUNTIME_MANAGER_PANEL_MAX_HEIGHT` — and `overflow_y_scrollbar()`
-        // wraps the element in a `Scrollable` whose root is `size_full()`. A
-        // percentage height against this auto-height column resolves to zero,
-        // so the whole list collapsed to nothing and the rows painted outside
-        // the panel, under the add button. Plain overflow lets the body size to
-        // its rows, shrink when the cap is hit, and scroll.
-        let body = v_flex()
-            .id("runtime-manager-list-scroll")
-            .relative()
-            .w_full()
-            .min_h_0()
-            .gap_0p5()
-            // The rows end in a details chevron flush with this region's
-            // trailing edge; the bar keeps a lane of its own so the thumb
-            // never covers it.
-            .scroll_gutter()
-            .track_scroll(&self.runtime_manager_list_scroll)
-            .overflow_y_scroll()
-            .children(rows)
-            // Last child, so the overlay paints over the rows rather than under
-            // them, the way `Scrollable` orders its own scroll area.
-            .pinned_scrollbar(&self.runtime_manager_list_scroll, ScrollbarAxis::Vertical);
-
-        v_flex()
-            .w_full()
-            .min_h_0()
-            .child(
-                // The panel names itself once, at a crisp popover title size,
-                // and carries one header action: the help glyph that opens the
-                // self-hosted runtime documentation. Adding an instance is
-                // still the panel's own footer button, where it can say what it
-                // does in words instead of hiding behind a plus.
-                h_flex()
-                    .w_full()
-                    .flex_none()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_2()
-                    .pt_1()
-                    .pb_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .font_semibold()
-                            .child(locale::text("Remote instances", "远程实例", "遠端執行個體")),
-                    )
-                    .child(docs_help_button(
-                        "runtime-manager-docs",
-                        locale::text(
-                            "Self-hosted runtime documentation",
-                            "自托管运行时文档",
-                            "自架執行階段文件",
-                        ),
-                        DOCS_SELF_HOSTED_SERVER_URL,
-                    )),
-            )
-            .child(body)
-            .child(divider_lane(cx))
-            .child(
-                div().w_full().flex_none().pt_1().child(
-                    Button::new("runtime-manager-add")
-                        .w_full()
-                        .small()
-                        .secondary()
-                        // The component's own icon + label pair, so the mark is
-                        // sized by the button's frame and the label doubles as
-                        // the accessible name.
-                        .icon(IconName::Plus)
-                        .label(locale::text(
-                            "Add remote instance",
-                            "添加远程实例",
-                            "新增遠端執行個體",
-                        ))
-                        .disabled(self.runtime_switch_pending.is_some())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_remote_instances_settings(window, cx)
-                        })),
-                ),
-            )
-            .into_any_element()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_runtime_row(
+    fn build_runtime_manager_snapshot(
         &self,
-        id: &str,
-        label: &str,
-        meta: &str,
-        selected: bool,
-        state: RuntimeStatePresentation,
-        enabled: bool,
-        detail_available: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let switch_id = id.to_string();
-        let detail_id = id.to_string();
-        let dot = runtime_state_color(state, cx);
-        // The row's surface belongs to the whole row — the switch target and
-        // the detail lane together — so hover and selection span exactly the
-        // panel's content width, the same as the add button beneath it. Both
-        // targets therefore paint no background of their own: a ghost button
-        // would wash only its own half and leave the row looking cut in two.
-        let row_surface = ButtonCustomVariant::new(cx)
-            .foreground(cx.theme().secondary_foreground)
-            .active(cx.theme().secondary_active);
-        let detail_surface = ButtonCustomVariant::new(cx)
-            .foreground(cx.theme().muted_foreground)
-            .hover(cx.theme().list_hover)
-            .active(cx.theme().secondary_active);
-        let row = Button::new(SharedString::from(format!("runtime-row-{id}")))
-            .small()
-            .custom(row_surface)
-            .flex_1()
-            .min_w_0()
-            .h(px(RUNTIME_MANAGER_ROW_HEIGHT))
-            .px_2()
-            .rounded(cx.theme().radius)
-            .disabled(!enabled)
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(px(8.0))
-                            .rounded_full_style(cx)
-                            .bg(dot),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .when(selected, |this| this.font_medium())
-                                    .child(label.to_string()),
-                            )
-                            .when(!meta.is_empty(), |this| {
-                                this.child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(meta.to_string()),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(runtime_state_text_color(state, cx))
-                            .child(runtime_state_label(state)),
-                    )
-                    // The check lane is reserved on every row, so the status
-                    // labels keep one right edge whether or not a row is the
-                    // active one.
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(RUNTIME_MANAGER_CHECK_LANE_WIDTH))
-                            .flex()
-                            .justify_end()
-                            .when(selected, |this| {
-                                this.child(Icon::new(IconName::Check).size(px(14.0)))
-                            }),
-                    ),
-            )
-            .on_click(
-                cx.listener(move |this, _, _, cx| this.switch_to_runtime(switch_id.clone(), cx)),
-            );
-        h_flex()
-            .w_full()
-            .min_w_0()
-            .items_center()
-            .gap_0p5()
-            .rounded(cx.theme().radius)
-            .when(!selected, |this| {
-                this.hover(|this| this.bg(cx.theme().list_hover))
+        revision: u64,
+        cx: &Context<Self>,
+    ) -> vibex_topbar_ui::RuntimeManagerSnapshot {
+        use vibex_topbar_ui::{
+            RuntimeListItem, RuntimeManagerSnapshot, RuntimeManagerStageKind, RuntimeTone,
+        };
+
+        let tone_of = |state: RuntimeStatePresentation| -> RuntimeTone {
+            match state {
+                RuntimeStatePresentation::Ready => RuntimeTone::Success,
+                RuntimeStatePresentation::Connecting
+                | RuntimeStatePresentation::Reconnecting
+                | RuntimeStatePresentation::Degraded => RuntimeTone::Warning,
+                RuntimeStatePresentation::Offline
+                | RuntimeStatePresentation::Revoked
+                | RuntimeStatePresentation::Failed
+                | RuntimeStatePresentation::Incompatible => RuntimeTone::Danger,
+                RuntimeStatePresentation::Stopped => RuntimeTone::Muted,
+            }
+        };
+
+        let active_id = self.runtime_registry.active_runtime_id().to_string();
+        let switching = self.runtime_switch_pending.as_deref();
+        let local_state = self.runtime_state(RuntimeTarget::Local);
+        let local_runtime = RuntimeListItem {
+            id: LOCAL_RUNTIME_ID.to_string(),
+            name: self.local_runtime_label(),
+            meta: self.local_runtime_meta(),
+            transport_tag: None,
+            state_label: runtime_state_label(local_state).to_string(),
+            state_tone: tone_of(local_state),
+            active: active_id == LOCAL_RUNTIME_ID,
+            switching: switching == Some(LOCAL_RUNTIME_ID),
+            detail_available: true,
+            issue_note: self.runtime_connect_errors.get(LOCAL_RUNTIME_ID).cloned(),
+        };
+
+        let local_attached_owner = self
+            .local_attached
+            .as_ref()
+            .map(|attached| home_owner_kind_display_label(Some(attached.owner_kind.as_str())).to_string());
+
+        let remotes: Vec<RuntimeListItem> = self
+            .runtime_registry
+            .runtimes
+            .iter()
+            .map(|runtime| {
+                let id = runtime.id.clone();
+                let state = self.runtime_state(RuntimeTarget::Remote(id.as_str()));
+                let transport_tag = if self.ssh_profile_for_runtime(&id).is_some() {
+                    Some("SSH".to_string())
+                } else if self.wsl_runtime_labels.contains_key(id.as_str()) {
+                    Some("WSL".to_string())
+                } else {
+                    None
+                };
+                RuntimeListItem {
+                    id: id.clone(),
+                    name: runtime.display_label(),
+                    meta: self.remote_runtime_meta(runtime),
+                    transport_tag,
+                    state_label: runtime_state_label(state).to_string(),
+                    state_tone: tone_of(state),
+                    active: active_id == id,
+                    switching: switching == Some(id.as_str()),
+                    detail_available: true,
+                    issue_note: self.runtime_connect_errors.get(&id).cloned(),
+                }
             })
-            .when(selected, |this| this.bg(cx.theme().secondary_active))
-            .child(row)
-            .when(detail_available, |this| {
-                // A two-target row, matching the title bar's session heading
-                // plus its actions menu: the body switches, the trailing lane
-                // inspects without changing the authority.
-                this.child(
-                    Button::new(SharedString::from(format!("runtime-detail-{id}")))
-                        .small()
-                        .custom(detail_surface)
-                        .compact()
-                        .size(px(RUNTIME_MANAGER_DETAIL_LANE_WIDTH))
-                        .px_0()
-                        .mr_1()
-                        .rounded(cx.theme().radius)
-                        .flex_none()
-                        .tooltip(locale::text("Details", "详情", "詳細資料"))
-                        .accessibility_label(locale::text("Details", "详情", "詳細資料"))
-                        .child(Icon::new(IconName::ChevronRight).size(px(14.0)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_runtime_detail(detail_id.clone(), cx)
-                        })),
-                )
-            })
-            .into_any_element()
+            .collect();
+
+        let (stage, detail) = match self.runtime_manager_stage {
+            RuntimeManagerStage::Detail => match self.build_runtime_detail_snapshot() {
+                Some(detail) => (RuntimeManagerStageKind::Detail, Some(detail)),
+                None => (RuntimeManagerStageKind::List, None),
+            },
+            RuntimeManagerStage::List => (RuntimeManagerStageKind::List, None),
+        };
+
+        RuntimeManagerSnapshot {
+            revision,
+            locale: crate::topbar_nsh::current_topbar_locale(),
+            dark_mode: cx.theme().is_dark(),
+            theme_palette: Some(crate::topbar_nsh::build_topbar_theme_palette(cx)),
+            appearance: crate::topbar_nsh::current_topbar_appearance(
+                self.ui_state.appearance.reduced_motion,
+                cx,
+            ),
+            stage,
+            switch_pending: self.runtime_switch_pending.is_some(),
+            runtime_note: self.runtime_note.clone(),
+            local_runtime,
+            local_attached_owner,
+            remotes: Arc::from(remotes),
+            detail,
+        }
     }
 
-    fn render_runtime_manager_detail(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(id) = self.runtime_manager_target.clone() else {
-            return self.render_runtime_manager_list(cx);
+    fn build_runtime_detail_snapshot(&self) -> Option<vibex_topbar_ui::RuntimeDetailSnapshot> {
+        use vibex_topbar_ui::{
+            RuntimeDetailSnapshot, RuntimeMacosLifecycleKind, RuntimeTechDetailItem, RuntimeTone,
+            RuntimeUpgradePolicyKind,
         };
+
+        let id = self.runtime_manager_target.clone()?;
         let is_local = id == LOCAL_RUNTIME_ID;
         let runtime = self.runtime_registry.remote(&id).cloned();
         if !is_local && runtime.is_none() {
-            // The runtime disappeared while its detail stage was open.
-            return self.render_runtime_manager_list(cx);
+            return None;
         }
-        let label = runtime
+        let name = runtime
             .as_ref()
-            .map(|runtime| runtime.display_label())
+            .map(RegisteredRuntime::display_label)
             .unwrap_or_else(|| self.local_runtime_label());
         let state = self.runtime_state(if is_local {
             RuntimeTarget::Local
         } else {
             RuntimeTarget::Remote(id.as_str())
         });
+        let state_tone = match state {
+            RuntimeStatePresentation::Ready => RuntimeTone::Success,
+            RuntimeStatePresentation::Connecting
+            | RuntimeStatePresentation::Reconnecting
+            | RuntimeStatePresentation::Degraded => RuntimeTone::Warning,
+            RuntimeStatePresentation::Offline
+            | RuntimeStatePresentation::Revoked
+            | RuntimeStatePresentation::Failed
+            | RuntimeStatePresentation::Incompatible => RuntimeTone::Danger,
+            RuntimeStatePresentation::Stopped => RuntimeTone::Muted,
+        };
         let is_active = self.runtime_registry.active_runtime_id() == id;
-        let switching = self.runtime_switch_pending.is_some();
         let upgrade_profile = if is_local {
             None
         } else {
             self.ssh_profile_for_runtime(&id)
         };
-        let compatibility = self.runtime_compatibility.get(id.as_str()).cloned();
-        let ssh_busy = self.ssh_upgrade_running || self.ssh_uninstall_running;
+        let is_ssh = upgrade_profile.is_some();
+        let is_wsl = !is_local && self.wsl_runtime_labels.contains_key(id.as_str());
+        let compatibility_report = self.runtime_compatibility.get(id.as_str()).cloned();
 
-        let mut summary_rows: Vec<AnyElement> = Vec::new();
         let base_kind = match (
             is_local,
             runtime.as_ref().map(RegisteredRuntime::server_kind),
@@ -27578,11 +27175,9 @@ impl VibexWorkbench {
             (false, Some(vibex_core::RemoteServerKind::Headless)) => {
                 locale::text("Headless server", "无头服务器", "無頭伺服器")
             }
-            // A peer that never said what it is keeps the generic label
-            // rather than being guessed at.
             (false, _) => locale::text("Remote runtime", "远程运行时", "遠端執行階段"),
         };
-        let type_value = if let Some(profile) = upgrade_profile.as_ref() {
+        let type_label = if let Some(profile) = upgrade_profile.as_ref() {
             match profile
                 .runtime_version
                 .as_deref()
@@ -27597,662 +27192,317 @@ impl VibexWorkbench {
         } else {
             base_kind.to_string()
         };
-        summary_rows.push(runtime_detail_row(
-            locale::text("Type", "类型", "類型"),
-            type_value,
-            cx,
-        ));
 
-        if let Some(profile) = upgrade_profile.as_ref() {
-            summary_rows.push(runtime_detail_row(
-                locale::text("Host", "主机", "主機"),
-                ssh_profile_endpoint_label(profile, Some(&label)),
-                cx,
-            ));
-        } else if let Some(runtime) = runtime.as_ref() {
-            summary_rows.push(runtime_detail_row(
-                locale::text("Address", "地址", "位址"),
-                runtime_address_label(&runtime.credential),
-                cx,
-            ));
-        }
+        let endpoint_label = if let Some(profile) = upgrade_profile.as_ref() {
+            Some((
+                locale::text("Host", "主机", "主機").to_string(),
+                ssh_profile_endpoint_label(profile, Some(&name)),
+            ))
+        } else {
+            runtime.as_ref().map(|rt| {
+                (
+                    locale::text("Address", "地址", "位址").to_string(),
+                    runtime_address_label(&rt.credential),
+                )
+            })
+        };
 
-        if let Some(report) = compatibility.as_ref() {
+        let compatibility = compatibility_report.as_ref().map(|report| {
             let mut detail = runtime_compatibility_label(report.state).to_string();
             if !report.reasons.is_empty() {
                 detail.push_str(&format!(" ({})", report.reasons.join(", ")));
             }
-            let compat_color = match report.state {
+            let tone = match report.state {
                 crate::ssh_connection::compat::RuntimeCompatibility::Compatible => {
-                    cx.theme().foreground
+                    RuntimeTone::Success
                 }
                 crate::ssh_connection::compat::RuntimeCompatibility::UpdateRecommended => {
-                    cx.theme().warning
+                    RuntimeTone::Warning
                 }
                 crate::ssh_connection::compat::RuntimeCompatibility::UpdateRequired
                 | crate::ssh_connection::compat::RuntimeCompatibility::DesktopUpdateRequired
                 | crate::ssh_connection::compat::RuntimeCompatibility::Incompatible => {
-                    cx.theme().danger
+                    RuntimeTone::Danger
                 }
             };
-            summary_rows.push(runtime_detail_row_tinted(
-                locale::text("Compatibility", "兼容性", "相容性"),
-                detail,
-                compat_color,
-                cx,
-            ));
-            if !report.missing_capabilities.is_empty() {
-                summary_rows.push(runtime_detail_row(
-                    locale::text("Missing", "缺少能力", "缺少能力"),
-                    report.missing_capabilities.join(", "),
-                    cx,
-                ));
-            }
-        }
+            (detail, tone)
+        });
 
-        if let Some(runtime) = runtime.as_ref() {
-            summary_rows.push(runtime_detail_row(
-                locale::text("Last connected", "最近连接", "最近連線"),
-                runtime
-                    .last_connected_at_ms
+        let missing_capabilities = compatibility_report
+            .as_ref()
+            .filter(|report| !report.missing_capabilities.is_empty())
+            .map(|report| report.missing_capabilities.join(", "));
+
+        let last_connected = runtime
+            .as_ref()
+            .map(|rt| {
+                rt.last_connected_at_ms
                     .map(relative_time_label)
-                    .unwrap_or_else(|| locale::text("Never", "从未", "從未").to_string()),
-                cx,
-            ));
-            if let Some(reason) = self.runtime_connect_errors.get(&id) {
-                summary_rows.push(runtime_detail_row_tinted(
-                    locale::text("Last error", "上次错误", "上次錯誤"),
-                    reason.clone(),
-                    cx.theme().danger,
-                    cx,
-                ));
-            }
-            if upgrade_profile.is_some() {
-                if self.ssh_upgrade_running {
-                    summary_rows.push(runtime_detail_row(
-                        locale::text("Upgrade", "升级", "升級"),
-                        locale::text("Upgrading runtime…", "正在升级运行时…", "正在升級執行階段…")
-                            .to_string(),
-                        cx,
-                    ));
-                }
-                if self.ssh_uninstall_running {
-                    summary_rows.push(runtime_detail_row(
-                        locale::text("Uninstall", "卸载", "解除安裝"),
-                        locale::text(
-                            "Uninstalling runtime…",
-                            "正在卸载运行时…",
-                            "正在解除安裝執行階段…",
-                        )
-                        .to_string(),
-                        cx,
-                    ));
-                }
-            }
-        }
+                    .unwrap_or_else(|| locale::text("Never", "从未", "從未").to_string())
+            })
+            .unwrap_or_else(|| locale::text("Active locally", "本地运行中", "本機執行中").to_string());
 
-        let mut rows: Vec<AnyElement> = Vec::new();
-        rows.push(
-            v_flex()
-                .w_full()
-                .py_1()
-                .rounded(cx.theme().radius)
-                .bg(cx.theme().secondary.opacity(0.42))
-                .border_1()
-                .border_color(cx.theme().border.opacity(0.60))
-                .children(summary_rows)
-                .into_any_element(),
-        );
+        let last_error = self.runtime_connect_errors.get(&id).cloned();
 
-        if upgrade_profile.is_some() {
-            if let Some(error) = self.ssh_upgrade_error.clone() {
-                rows.push(
-                    v_flex()
-                        .w_full()
-                        .gap_1()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded(cx.theme().radius)
-                        .border_1()
-                        .border_color(cx.theme().danger.opacity(0.4))
-                        .bg(cx.theme().danger.opacity(0.08))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(cx.theme().danger)
-                                        .child(locale::text(
-                                            "Upgrade failed",
-                                            "升级失败",
-                                            "升級失敗",
-                                        )),
-                                )
-                                .child(
-                                    Button::new("runtime-upgrade-error-dismiss")
-                                        .xsmall()
-                                        .ghost()
-                                        .label(locale::text("Dismiss", "关闭", "關閉"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.ssh_upgrade_error = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .whitespace_normal()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(error),
-                        )
-                        .into_any_element(),
-                );
-            }
-            if let Some(error) = self.ssh_uninstall_error.clone() {
-                rows.push(
-                    v_flex()
-                        .w_full()
-                        .gap_1()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded(cx.theme().radius)
-                        .border_1()
-                        .border_color(cx.theme().danger.opacity(0.4))
-                        .bg(cx.theme().danger.opacity(0.08))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(cx.theme().danger)
-                                        .child(locale::text(
-                                            "Uninstall failed",
-                                            "卸载失败",
-                                            "解除安裝失敗",
-                                        )),
-                                )
-                                .child(
-                                    Button::new("runtime-uninstall-error-dismiss")
-                                        .xsmall()
-                                        .ghost()
-                                        .label(locale::text("Dismiss", "关闭", "關閉"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.ssh_uninstall_error = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .whitespace_normal()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(error),
-                        )
-                        .into_any_element(),
-                );
-            }
-        }
+        let ssh_upgrade_policy = upgrade_profile.as_ref().map(|profile| match profile.upgrade_policy {
+            SshUpgradePolicy::Notify => RuntimeUpgradePolicyKind::Notify,
+            SshUpgradePolicy::WhenIdle => RuntimeUpgradePolicyKind::WhenIdle,
+            SshUpgradePolicy::Pinned => RuntimeUpgradePolicyKind::Pin,
+        });
 
-        if let Some(profile) = upgrade_profile.as_ref() {
-            let mut policy_card = v_flex()
-                .w_full()
-                .gap_1p5()
-                .px_2()
-                .py_1p5()
-                .rounded(cx.theme().radius)
-                .bg(cx.theme().secondary.opacity(0.28))
-                .border_1()
-                .border_color(cx.theme().border.opacity(0.55))
-                .child(self.render_runtime_upgrade_policy(profile, cx));
-            if profile.remote_os.as_deref().is_some_and(|os| {
-                matches!(
-                    os.trim().to_ascii_lowercase().as_str(),
-                    "macos" | "mac" | "osx" | "darwin"
-                )
-            }) {
-                policy_card = policy_card
-                    .child(divider_lane(cx))
-                    .child(self.render_macos_lifecycle(profile, cx));
-            }
-            rows.push(policy_card.into_any_element());
-        }
-
-        if let Some(runtime) = runtime.as_ref() {
-            let tech_expanded = self.runtime_detail_tech_expanded;
-            let mut tech_section = v_flex().w_full().gap_1().child(
-                Button::new("runtime-detail-tech-toggle")
-                    .w_full()
-                    .xsmall()
-                    .ghost()
-                    .px_1()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_1()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        Icon::new(if tech_expanded {
-                                            IconName::ChevronDown
-                                        } else {
-                                            IconName::ChevronRight
-                                        })
-                                        .size(px(12.0))
-                                        .text_color(cx.theme().muted_foreground),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_medium()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(locale::text(
-                                                "Technical details",
-                                                "技术信息",
-                                                "技術資訊",
-                                            )),
-                                    ),
-                            ),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.runtime_detail_tech_expanded = !this.runtime_detail_tech_expanded;
-                        cx.notify();
-                    })),
-            );
-            if tech_expanded {
-                let mut tech_rows: Vec<AnyElement> = Vec::new();
-                if upgrade_profile.is_some() {
-                    tech_rows.push(runtime_tech_detail_row(
-                        "runtime-tech-copy-tunnel",
-                        locale::text("Tunnel", "本地隧道", "本機通道"),
-                        runtime.credential.record.server_url.clone(),
-                        cx,
-                    ));
-                }
-                tech_rows.push(runtime_tech_detail_row(
-                    "runtime-tech-copy-server-id",
-                    locale::text("Server ID", "服务器 ID", "伺服器 ID"),
-                    runtime.id.clone(),
-                    cx,
-                ));
-                let cert_value = runtime
-                    .credential
-                    .pinned_tls_certificate_der
-                    .as_deref()
-                    .and_then(pinned_certificate_fingerprint)
-                    .unwrap_or_else(|| {
-                        locale::text("System roots", "系统根证书", "系統根憑證").to_string()
-                    });
-                tech_rows.push(runtime_tech_detail_row(
-                    "runtime-tech-copy-cert",
-                    locale::text("Certificate", "证书指纹", "憑證指紋"),
-                    cert_value,
-                    cx,
-                ));
-                if let Some(profile) = upgrade_profile.as_ref() {
-                    tech_rows.push(runtime_tech_detail_row(
-                        "runtime-tech-copy-home",
-                        locale::text("Data dir", "数据目录", "資料目錄"),
-                        profile.runtime_home_path(),
-                        cx,
-                    ));
-                }
-                tech_section = tech_section.child(
-                    v_flex()
-                        .w_full()
-                        .gap_1()
-                        .px_2()
-                        .py_1p5()
-                        .rounded(cx.theme().radius)
-                        .bg(cx.theme().secondary.opacity(0.32))
-                        .border_1()
-                        .border_color(cx.theme().border.opacity(0.55))
-                        .children(tech_rows),
-                );
-            }
-            rows.push(tech_section.into_any_element());
-        }
-
-        let upgrade_confirm_profile = self
-            .runtime_upgrade_pending
-            .as_deref()
-            .zip(upgrade_profile.as_ref())
-            .filter(|(pending, profile)| *pending == profile.id)
-            .map(|(_, profile)| profile);
-        let uninstall_confirm_profile = self
-            .runtime_uninstall_pending
-            .as_deref()
-            .zip(upgrade_profile.as_ref())
-            .filter(|(pending, profile)| *pending == profile.id)
-            .map(|(_, profile)| profile);
-        let remove_confirm_active = self.runtime_remove_pending.as_deref() == Some(id.as_str());
-
-        let primary_action = if is_active && !is_local {
-            Button::new("runtime-detail-connect")
-                .w_full()
-                .small()
-                .secondary()
-                .label(locale::text("Switch to Local", "切换到本机", "切換到本機"))
-                .disabled(switching)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.switch_to_runtime(LOCAL_RUNTIME_ID.to_string(), cx)
-                }))
-        } else {
-            Button::new("runtime-detail-connect")
-                .w_full()
-                .small()
-                .when(!is_active, |button| button.primary())
-                .when(is_active, |button| button.secondary())
-                .label(if is_active {
-                    locale::text("In use", "正在使用", "正在使用")
-                } else {
-                    locale::text(
-                        "Switch to this runtime",
-                        "切换到此运行时",
-                        "切換到此執行階段",
+        let macos_lifecycle = upgrade_profile.as_ref().and_then(|profile| {
+            profile
+                .remote_os
+                .as_deref()
+                .is_some_and(|os| {
+                    matches!(
+                        os.trim().to_ascii_lowercase().as_str(),
+                        "macos" | "mac" | "osx" | "darwin"
                     )
                 })
-                .disabled(is_active || switching)
-                .on_click(cx.listener({
-                    let id = id.clone();
-                    move |this, _, _, cx| this.switch_to_runtime(id.clone(), cx)
-                }))
-        };
+                .then_some(match profile.macos_lifecycle {
+                    SshMacOsLifecycle::Nohup => RuntimeMacosLifecycleKind::Nohup,
+                    SshMacOsLifecycle::LaunchAgent => RuntimeMacosLifecycleKind::LaunchAgent,
+                })
+        });
 
-        let mut update_action: Option<AnyElement> = None;
-        if let (Some(profile), Some(report)) = (upgrade_profile.as_ref(), compatibility.as_ref())
-            && profile.upgrade_policy != SshUpgradePolicy::Pinned
-            && matches!(
-                report.state,
-                crate::ssh_connection::compat::RuntimeCompatibility::UpdateRecommended
-                    | crate::ssh_connection::compat::RuntimeCompatibility::UpdateRequired
-            )
-        {
-            let profile_id = profile.id.clone();
-            update_action = Some(
-                Button::new("runtime-detail-update")
-                    .w_full()
-                    .small()
-                    .secondary()
-                    .label(locale::text("Update runtime", "更新运行时", "更新執行階段"))
-                    .disabled(switching || ssh_busy)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.clear_runtime_detail_modes();
-                        this.runtime_upgrade_pending = Some(profile_id.clone());
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            );
-        }
-        // A runtime newer than this desktop cannot be fixed on the remote side;
-        // the next step is the desktop's own signed update on the About page.
-        if compatibility.as_ref().is_some_and(|report| {
+        let show_update_runtime = upgrade_profile.as_ref().zip(compatibility_report.as_ref()).is_some_and(
+            |(profile, report)| {
+                profile.upgrade_policy != SshUpgradePolicy::Pinned
+                    && matches!(
+                        report.state,
+                        crate::ssh_connection::compat::RuntimeCompatibility::UpdateRecommended
+                            | crate::ssh_connection::compat::RuntimeCompatibility::UpdateRequired
+                    )
+            },
+        );
+        let show_update_vibex = compatibility_report.as_ref().is_some_and(|report| {
             report.state
                 == crate::ssh_connection::compat::RuntimeCompatibility::DesktopUpdateRequired
-        }) {
-            update_action = Some(
-                Button::new("runtime-detail-update-vibex")
-                    .w_full()
-                    .small()
-                    .secondary()
-                    .label(locale::text("Update Vibex", "更新 Vibex", "更新 Vibex"))
-                    .disabled(switching)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.close_runtime_manager(cx);
-                        this.open_settings_section(SettingsSection::About, window, cx);
-                    }))
-                    .into_any_element(),
-            );
+        });
+
+        let mut tech_details = Vec::new();
+        if let Some(rt) = runtime.as_ref() {
+            if upgrade_profile.is_some() {
+                tech_details.push(RuntimeTechDetailItem {
+                    key: "tunnel".to_string(),
+                    label: locale::text("Tunnel", "本地隧道", "本機通道").to_string(),
+                    value: rt.credential.record.server_url.clone(),
+                    copyable: true,
+                });
+            }
+            tech_details.push(RuntimeTechDetailItem {
+                key: "server-id".to_string(),
+                label: locale::text("Server ID", "服务器 ID", "伺服器 ID").to_string(),
+                value: rt.id.clone(),
+                copyable: true,
+            });
+            let cert_value = rt
+                .credential
+                .pinned_tls_certificate_der
+                .as_deref()
+                .and_then(pinned_certificate_fingerprint)
+                .unwrap_or_else(|| {
+                    locale::text("System roots", "系统根证书", "系統根憑證").to_string()
+                });
+            tech_details.push(RuntimeTechDetailItem {
+                key: "cert".to_string(),
+                label: locale::text("Certificate", "证书指纹", "憑證指紋").to_string(),
+                value: cert_value,
+                copyable: true,
+            });
+            if let Some(profile) = upgrade_profile.as_ref() {
+                tech_details.push(RuntimeTechDetailItem {
+                    key: "home".to_string(),
+                    label: locale::text("Data dir", "数据目录", "資料目錄").to_string(),
+                    value: profile.runtime_home_path(),
+                    copyable: true,
+                });
+            }
         }
 
-        let mut left_actions = h_flex().items_center().gap_0p5();
-        // Renaming is offered for the embedded runtime as well: it is the
-        // runtime its paired clients see, and the name is published to all of
-        // them.
-        left_actions = left_actions.child(
-            Button::new("runtime-detail-rename")
-                .xsmall()
-                .ghost()
-                .label(locale::text("Rename", "重命名", "重新命名"))
-                .disabled(switching)
-                .on_click(cx.listener({
-                    let id = id.clone();
-                    move |this, _, window, cx| this.begin_runtime_rename(id.clone(), window, cx)
-                })),
-        );
-        if let Some(profile) = upgrade_profile.as_ref() {
-            let edit_profile = profile.clone();
-            left_actions = left_actions.child(
-                Button::new("runtime-detail-edit")
-                    .xsmall()
-                    .ghost()
-                    .label(locale::text("Edit", "编辑", "編輯"))
-                    .disabled(switching)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_ssh_profile_edit_dialog(&edit_profile, None, window, cx)
-                    })),
-            );
+        Some(RuntimeDetailSnapshot {
+            runtime_id: id,
+            name: name.clone(),
+            is_local,
+            is_active,
+            is_ssh,
+            is_wsl,
+            state_label: runtime_state_label(state).to_string(),
+            state_tone,
+            type_label,
+            endpoint_label,
+            compatibility,
+            missing_capabilities,
+            last_connected,
+            last_error,
+            ssh_upgrade_running: is_ssh && self.ssh_upgrade_running,
+            ssh_upgrade_error: is_ssh.then(|| self.ssh_upgrade_error.clone()).flatten(),
+            ssh_uninstall_running: is_ssh && self.ssh_uninstall_running,
+            ssh_uninstall_error: is_ssh.then(|| self.ssh_uninstall_error.clone()).flatten(),
+            ssh_upgrade_policy,
+            macos_lifecycle,
+            show_update_runtime,
+            show_update_vibex,
+            tech_details,
+            can_edit_ssh: is_ssh,
+            can_uninstall_ssh: is_ssh,
+            can_remove: runtime.is_some(),
+            remove_title: self.runtime_remove_title(&name),
+            rename_pending: self.runtime_rename_task.is_some(),
+        })
+    }
+
+    fn ensure_runtime_manager_nsh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let reduced_motion = self.ui_state.appearance.reduced_motion;
+        if let Some(host) = self.runtime_manager_nsh.as_ref()
+            && host.env.needs_font_table_reset(cx)
+            && let Some(old) = self.runtime_manager_nsh.take()
+        {
+            old.view.read(cx).stop();
         }
 
-        let mut right_actions = h_flex().items_center().gap_0p5();
-        if let Some(profile) = upgrade_profile.as_ref() {
-            let profile_id = profile.id.clone();
-            right_actions = right_actions.child(
-                Button::new("runtime-detail-uninstall")
-                    .xsmall()
-                    .ghost()
-                    .label(locale::text("Uninstall", "卸载", "解除安裝"))
-                    .tooltip(locale::text(
-                        "Uninstall runtime from the remote host",
-                        "卸载远端服务器上的运行时",
-                        "從遠端伺服器解除安裝執行階段",
-                    ))
-                    .disabled(switching || ssh_busy)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.clear_runtime_detail_modes();
-                        this.runtime_uninstall_pending = Some(profile_id.clone());
-                        this.runtime_uninstall_remove_home = false;
-                        cx.notify();
-                    })),
+        if self.runtime_manager_nsh.is_none() {
+            let initial = self.build_runtime_manager_snapshot(1, cx);
+            let (bridge, mut cmd_rx) =
+                vibex_topbar_ui::RuntimeManagerBridge::new(initial.clone());
+            let (view, env) = crate::topbar_nsh::mount_topbar_nsh_view::<
+                vibex_topbar_ui::RuntimeManagerRoot,
+                _,
+                _,
+            >(
+                "vibex-runtime-manager",
+                bridge.clone(),
+                reduced_motion,
+                window,
+                cx,
             );
-        }
-        if runtime.is_some() {
-            // Quiet danger-ghost: transparent at rest with semantic danger ink,
-            // washing lightly only on hover so destructive actions don't shout
-            // beside neutral secondary buttons.
-            let danger_ghost = ButtonCustomVariant::new(cx)
-                .foreground(cx.theme().danger)
-                .hover(cx.theme().danger.opacity(0.12))
-                .active(cx.theme().danger.opacity(0.20));
-            right_actions = right_actions.child(
-                Button::new("runtime-detail-remove")
-                    .xsmall()
-                    .custom(danger_ghost)
-                    .label(locale::text("Remove", "移除", "移除"))
-                    .disabled(switching || ssh_busy)
-                    .on_click(cx.listener({
-                        let id = id.clone();
-                        move |this, _, _, cx| this.confirm_remove_runtime(id.clone(), cx)
-                    })),
-            );
+            let command_task = cx.spawn_in(window, async move |entity, cx| {
+                use futures_util::StreamExt as _;
+                while let Some(cmd) = cmd_rx.next().await {
+                    let _ = entity.update_in(cx, |this, window, cx| {
+                        this.handle_runtime_manager_command(cmd, window, cx);
+                    });
+                }
+            });
+            self.runtime_manager_nsh = Some(crate::topbar_nsh::RuntimeManagerNshHost {
+                view,
+                bridge,
+                env,
+                last_snapshot: initial,
+                _command_task: command_task,
+            });
+            return;
         }
 
-        let footer: AnyElement = if let Some(profile) = upgrade_confirm_profile {
-            self.render_runtime_upgrade_confirmation(profile, cx)
-        } else if let Some(profile) = uninstall_confirm_profile {
-            self.render_runtime_uninstall_confirmation(profile, cx)
-        } else if remove_confirm_active {
-            self.render_runtime_remove_confirmation(&label, cx)
-        } else if self.runtime_rename_active {
-            v_flex()
-                .w_full()
-                .flex_none()
-                .gap_2()
-                .p_2()
-                .rounded(cx.theme().radius)
-                .bg(cx.theme().secondary.opacity(0.45))
-                .border_1()
-                .border_color(cx.theme().border.opacity(0.65))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_medium()
-                        .text_color(cx.theme().foreground)
-                        .child(locale::text(
-                            "Rename runtime",
-                            "重命名运行时",
-                            "重新命名執行階段",
-                        )),
-                )
-                .child(Input::new(&self.runtime_rename_input).small())
-                .child(
-                    h_flex()
-                        .w_full()
-                        .justify_end()
-                        .gap_1p5()
-                        .child(
-                            Button::new("runtime-rename-cancel")
-                                .xsmall()
-                                .secondary()
-                                .label(locale::text("Cancel", "取消", "取消"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.runtime_rename_active = false;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("runtime-rename-save")
-                                .xsmall()
-                                .primary()
-                                .label(locale::text("Save", "保存", "儲存"))
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.commit_runtime_rename(cx)),
-                                ),
-                        ),
-                )
-                .into_any_element()
-        } else {
-            v_flex()
-                .w_full()
-                .gap_1p5()
-                .flex_none()
-                .pt_1()
-                .child(primary_action)
-                .when_some(update_action, |this, action| this.child(action))
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_1()
-                        .child(left_actions)
-                        .child(right_actions),
-                )
-                .into_any_element()
+        let Some(mut host) = self.runtime_manager_nsh.take() else {
+            return;
+        };
+        let env_changed = host.env.sync(&host.view, reduced_motion, cx);
+        let mut next = self.build_runtime_manager_snapshot(host.last_snapshot.revision, cx);
+        if env_changed || next != host.last_snapshot {
+            next.revision = host.env.next_revision();
+            host.bridge.push_snapshot(next.clone());
+            host.last_snapshot = next;
+        }
+        self.runtime_manager_nsh = Some(host);
+    }
+
+    fn handle_runtime_manager_command(
+        &mut self,
+        cmd: vibex_topbar_ui::RuntimeManagerCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use vibex_topbar_ui::{
+            RuntimeMacosLifecycleKind, RuntimeManagerCommand, RuntimeUpgradePolicyKind,
         };
 
-        v_flex()
-            .w_full()
-            .min_h_0()
-            .child(
-                h_flex()
-                    .w_full()
-                    .flex_none()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_1()
-                    .pt_0p5()
-                    .pb_2()
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                Button::new("runtime-detail-back")
-                                    .small()
-                                    .ghost()
-                                    .compact()
-                                    .size(px(24.0))
-                                    .px_0()
-                                    .tooltip(locale::text("Back", "返回", "返回"))
-                                    .accessibility_label(locale::text("Back", "返回", "返回"))
-                                    .child(Icon::new(IconName::ChevronLeft).size(px(14.0)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.runtime_manager_stage = RuntimeManagerStage::List;
-                                        this.runtime_manager_target = None;
-                                        this.runtime_detail_tech_expanded = false;
-                                        this.clear_runtime_detail_modes();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .child(label),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_none()
-                            .items_center()
-                            .gap_1p5()
-                            .px_2()
-                            .py(px(2.0))
-                            .rounded_full_style(cx)
-                            .bg(cx.theme().secondary.opacity(0.85))
-                            .child(
-                                div()
-                                    .size(px(7.0))
-                                    .rounded_full_style(cx)
-                                    .bg(runtime_state_color(state, cx)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(runtime_state_text_color(state, cx))
-                                    .child(runtime_state_label(state)),
-                            ),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .id("runtime-manager-detail-scroll")
-                    .relative()
-                    .min_h_0()
-                    .gap_2()
-                    // Long values wrap to this region's edge, so the bar gets
-                    // a lane of its own instead of covering their last words.
-                    .scroll_gutter()
-                    .track_scroll(&self.runtime_manager_detail_scroll)
-                    .overflow_y_scroll()
-                    .children(rows)
-                    .pinned_scrollbar(&self.runtime_manager_detail_scroll, ScrollbarAxis::Vertical),
-            )
-            .child(divider_lane(cx))
-            .child(footer)
-            .into_any_element()
+        match cmd {
+            RuntimeManagerCommand::OpenDocs => {
+                cx.open_url(DOCS_SELF_HOSTED_SERVER_URL);
+            }
+            RuntimeManagerCommand::SwitchRuntime(id) => {
+                self.switch_to_runtime(id, cx);
+            }
+            RuntimeManagerCommand::OpenDetail(id) => {
+                self.open_runtime_detail(id, cx);
+            }
+            RuntimeManagerCommand::BackToList => {
+                self.runtime_manager_stage = RuntimeManagerStage::List;
+                self.runtime_manager_target = None;
+                self.clear_runtime_detail_modes();
+                cx.notify();
+            }
+            RuntimeManagerCommand::TakeOverLocalHome => {
+                self.close_runtime_manager(cx);
+                self.take_over_local_home_from_ui(true, cx);
+            }
+            RuntimeManagerCommand::OpenAddSettings => {
+                self.open_remote_instances_settings(window, cx);
+            }
+            RuntimeManagerCommand::OpenUpdateVibex => {
+                self.close_runtime_manager(cx);
+                self.open_settings_section(SettingsSection::About, window, cx);
+            }
+            RuntimeManagerCommand::RenameRuntime { runtime_id, name } => {
+                self.commit_runtime_rename(runtime_id, name, cx);
+            }
+            RuntimeManagerCommand::EditSshProfile(runtime_id) => {
+                if let Some(profile) = self.ssh_profile_for_runtime(&runtime_id) {
+                    self.open_ssh_profile_edit_dialog(&profile, None, window, cx);
+                }
+            }
+            RuntimeManagerCommand::SetSshUpgradePolicy { runtime_id, policy } => {
+                if let Some(profile) = self.ssh_profile_for_runtime(&runtime_id) {
+                    let mapped = match policy {
+                        RuntimeUpgradePolicyKind::Notify => SshUpgradePolicy::Notify,
+                        RuntimeUpgradePolicyKind::WhenIdle => SshUpgradePolicy::WhenIdle,
+                        RuntimeUpgradePolicyKind::Pin => SshUpgradePolicy::Pinned,
+                    };
+                    self.set_ssh_upgrade_policy(&profile.id, mapped, cx);
+                }
+            }
+            RuntimeManagerCommand::SetMacosLifecycle { runtime_id, mode } => {
+                if let Some(profile) = self.ssh_profile_for_runtime(&runtime_id) {
+                    let mapped = match mode {
+                        RuntimeMacosLifecycleKind::Nohup => SshMacOsLifecycle::Nohup,
+                        RuntimeMacosLifecycleKind::LaunchAgent => SshMacOsLifecycle::LaunchAgent,
+                    };
+                    self.set_macos_lifecycle(&profile.id, mapped, cx);
+                }
+            }
+            RuntimeManagerCommand::ConfirmUpgradeSsh(runtime_id) => {
+                if let Some(profile) = self.ssh_profile_for_runtime(&runtime_id) {
+                    self.start_ssh_runtime_upgrade(profile.id, cx);
+                }
+            }
+            RuntimeManagerCommand::DismissSshUpgradeError => {
+                self.ssh_upgrade_error = None;
+                cx.notify();
+            }
+            RuntimeManagerCommand::ConfirmUninstallSsh {
+                runtime_id,
+                remove_home,
+            } => {
+                if let Some(profile) = self.ssh_profile_for_runtime(&runtime_id) {
+                    self.uninstall_ssh_runtime(profile.id, remove_home, cx);
+                }
+            }
+            RuntimeManagerCommand::DismissSshUninstallError => {
+                self.ssh_uninstall_error = None;
+                cx.notify();
+            }
+            RuntimeManagerCommand::ConfirmRemoveRuntime(runtime_id) => {
+                self.remove_runtime(runtime_id, cx);
+            }
+            RuntimeManagerCommand::CopyText { value, .. } => {
+                cx.write_to_clipboard(ClipboardItem::new_string(value));
+            }
+            RuntimeManagerCommand::Close => {
+                self.close_runtime_manager(cx);
+            }
+        }
     }
 
     fn set_ssh_upgrade_policy(
@@ -28305,403 +27555,6 @@ impl VibexWorkbench {
             self.ssh_profiles = profiles;
             cx.notify();
         }
-    }
-
-    fn render_macos_lifecycle(
-        &self,
-        profile: &SshConnectionProfile,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let profile_id = profile.id.clone();
-        let options = [
-            (
-                "runtime-macos-lifecycle-nohup",
-                SshMacOsLifecycle::Nohup,
-                locale::text("nohup", "nohup", "nohup"),
-            ),
-            (
-                "runtime-macos-lifecycle-agent",
-                SshMacOsLifecycle::LaunchAgent,
-                locale::text("At login", "登录时", "登入時"),
-            ),
-        ];
-        v_flex()
-            .w_full()
-            .gap_1p5()
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(locale::text(
-                                "macOS lifecycle",
-                                "macOS 启动方式",
-                                "macOS 啟動方式",
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(px(2.0))
-                            .p(px(2.0))
-                            .rounded(cx.theme().radius)
-                            .bg(cx.theme().secondary.opacity(0.85))
-                            .border_1()
-                            .border_color(cx.theme().border.opacity(0.65))
-                            .children(options.into_iter().map(|(id, lifecycle, label)| {
-                                let profile_id = profile_id.clone();
-                                let active = profile.macos_lifecycle == lifecycle;
-                                let segment_style = if active {
-                                    ButtonCustomVariant::new(cx)
-                                        .color(cx.theme().background)
-                                        .foreground(cx.theme().foreground)
-                                        .hover(cx.theme().background)
-                                        .active(cx.theme().background)
-                                } else {
-                                    ButtonCustomVariant::new(cx)
-                                        .foreground(cx.theme().muted_foreground)
-                                        .hover(cx.theme().list_hover)
-                                        .active(cx.theme().secondary_active)
-                                };
-                                Button::new(id)
-                                    .xsmall()
-                                    .custom(segment_style)
-                                    .h(px(22.0))
-                                    .px_2()
-                                    .rounded(px(5.0))
-                                    .label(label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_macos_lifecycle(&profile_id, lifecycle, cx)
-                                    }))
-                                    .into_any_element()
-                            })),
-                    ),
-            )
-            // Neither lifecycle survives the Mac going to sleep: the runtime
-            // pauses and the tunnel drops until it wakes. Say so where the
-            // user picks how the runtime runs.
-            .child(
-                div()
-                    .text_xs()
-                    .whitespace_normal()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(locale::text(
-                        "While the Mac sleeps the runtime pauses and the tunnel drops; Vibex reconnects after it wakes. To keep it awake while you work, run `caffeinate -i` on the Mac or turn on “Prevent automatic sleeping” in System Settings.",
-                        "Mac 睡眠时运行时会暂停、隧道会断开，唤醒后 Vibex 会自动重连。若要在工作期间保持唤醒，可在 Mac 上运行 `caffeinate -i`，或在系统设置中开启“防止自动进入睡眠”。",
-                        "Mac 睡眠時執行階段會暫停、通道會中斷，喚醒後 Vibex 會自動重新連線。若要在工作期間保持喚醒，可在 Mac 上執行 `caffeinate -i`，或在系統設定中開啟「防止自動進入睡眠」。",
-                    )),
-            )
-            .into_any_element()
-    }
-
-    fn render_runtime_upgrade_policy(
-        &self,
-        profile: &SshConnectionProfile,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let profile_id = profile.id.clone();
-        let options = [
-            (
-                "runtime-upgrade-policy-notify",
-                SshUpgradePolicy::Notify,
-                locale::text("Notify", "通知", "通知"),
-            ),
-            (
-                "runtime-upgrade-policy-idle",
-                SshUpgradePolicy::WhenIdle,
-                locale::text("When idle", "空闲时", "閒置時"),
-            ),
-            (
-                "runtime-upgrade-policy-pin",
-                SshUpgradePolicy::Pinned,
-                locale::text("Pin", "固定", "固定"),
-            ),
-        ];
-        h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(locale::text("Upgrade policy", "升级策略", "升級策略")),
-            )
-            .child(
-                h_flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(2.0))
-                    .p(px(2.0))
-                    .rounded(cx.theme().radius)
-                    .bg(cx.theme().secondary.opacity(0.85))
-                    .border_1()
-                    .border_color(cx.theme().border.opacity(0.65))
-                    .children(options.into_iter().map(|(id, policy, label)| {
-                        let profile_id = profile_id.clone();
-                        let active = profile.upgrade_policy == policy;
-                        let segment_style = if active {
-                            ButtonCustomVariant::new(cx)
-                                .color(cx.theme().background)
-                                .foreground(cx.theme().foreground)
-                                .hover(cx.theme().background)
-                                .active(cx.theme().background)
-                        } else {
-                            ButtonCustomVariant::new(cx)
-                                .foreground(cx.theme().muted_foreground)
-                                .hover(cx.theme().list_hover)
-                                .active(cx.theme().secondary_active)
-                        };
-                        Button::new(id)
-                            .xsmall()
-                            .custom(segment_style)
-                            .h(px(22.0))
-                            .px_2()
-                            .rounded(px(5.0))
-                            .label(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_ssh_upgrade_policy(&profile_id, policy, cx)
-                            }))
-                            .into_any_element()
-                    })),
-            )
-            .into_any_element()
-    }
-
-    fn render_runtime_upgrade_confirmation(
-        &self,
-        profile: &SshConnectionProfile,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let profile_id = profile.id.clone();
-        let warning = match profile.upgrade_policy {
-            SshUpgradePolicy::Notify => locale::text(
-                "Active turns and terminals will be interrupted while the runtime restarts.",
-                "运行时重启会中断进行中的 turn 和终端。",
-                "執行階段重新啟動會中斷進行中的 turn 與終端機。",
-            ),
-            SshUpgradePolicy::WhenIdle => locale::text(
-                "The idle preference is saved. Confirm to start now; active turns and terminals will be interrupted.",
-                "已保存空闲偏好。确认后立即开始；进行中的 turn 和终端会中断。",
-                "已儲存閒置偏好。確認後立即開始；進行中的 turn 與終端機會中斷。",
-            ),
-            SshUpgradePolicy::Pinned => locale::text(
-                "Updates are pinned for this connection.",
-                "此连接已固定版本，不自动升级。",
-                "此連線已固定版本，不會自動升級。",
-            ),
-        };
-        v_flex()
-            .w_full()
-            .flex_none()
-            .gap_1p5()
-            .p_2p5()
-            .rounded(cx.theme().radius)
-            .bg(cx.theme().secondary.opacity(0.45))
-            .border_1()
-            .border_color(cx.theme().border.opacity(0.65))
-            .child(div().text_xs().font_semibold().child(locale::text(
-                "Upgrade runtime?",
-                "升级运行时？",
-                "升級執行階段？",
-            )))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .whitespace_normal()
-                    .child(warning),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_end()
-                    .gap_1p5()
-                    .pt_1()
-                    .child(
-                        Button::new("runtime-upgrade-cancel")
-                            .xsmall()
-                            .secondary()
-                            .label(locale::text("Cancel", "取消", "取消"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.runtime_upgrade_pending = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("runtime-upgrade-confirm")
-                            .xsmall()
-                            .primary()
-                            .label(locale::text("Upgrade now", "立即升级", "立即升級"))
-                            .disabled(self.ssh_upgrade_running)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.runtime_upgrade_pending = None;
-                                this.start_ssh_runtime_upgrade(profile_id.clone(), cx);
-                            })),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn render_runtime_uninstall_confirmation(
-        &self,
-        profile: &SshConnectionProfile,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let profile_id = profile.id.clone();
-        let remove_home = self.runtime_uninstall_remove_home;
-        let entity = cx.weak_entity();
-        v_flex()
-            .w_full()
-            .flex_none()
-            .gap_1p5()
-            .p_2p5()
-            .rounded(cx.theme().radius)
-            .bg(cx.theme().danger.opacity(0.06))
-            .border_1()
-            .border_color(cx.theme().danger.opacity(0.35))
-            .child(
-                div()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(cx.theme().foreground)
-                    .child(locale::text(
-                        "Uninstall this runtime?",
-                        "卸载此运行时？",
-                        "解除安裝此執行階段？",
-                    )),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .whitespace_normal()
-                    .child(locale::text(
-                        "The remote process stops and version directories are removed. Workspace files are never touched.",
-                        "远端进程会停止，版本目录会删除；工作区文件不会受影响。",
-                        "遠端程序會停止，版本目錄會刪除；工作區檔案不會受影響。",
-                    )),
-            )
-            .child(
-                Checkbox::new("runtime-uninstall-data-toggle")
-                    .small()
-                    .checked(remove_home)
-                    .label(locale::text(
-                        "Also delete runtime data",
-                        "同时删除运行时数据",
-                        "同時刪除執行階段資料",
-                    ))
-                    .on_click(move |checked, _, cx| {
-                        let _ = entity.update(cx, |this, cx| {
-                            this.runtime_uninstall_remove_home = *checked;
-                            cx.notify();
-                        });
-                    }),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_end()
-                    .gap_1p5()
-                    .pt_1()
-                    .child(
-                        Button::new("runtime-uninstall-cancel")
-                            .xsmall()
-                            .secondary()
-                            .label(locale::text("Cancel", "取消", "取消"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.runtime_uninstall_pending = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("runtime-uninstall-confirm")
-                            .xsmall()
-                            .danger()
-                            .label(locale::text("Uninstall", "卸载", "解除安裝"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.runtime_uninstall_pending = None;
-                                this.uninstall_ssh_runtime(
-                                    profile_id.clone(),
-                                    this.runtime_uninstall_remove_home,
-                                    cx,
-                                );
-                            })),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    /// Removal is the one irreversible action here, so it names the runtime and
-    /// states what survives on the server.
-    fn render_runtime_remove_confirmation(
-        &self,
-        label: &str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let id = self.runtime_remove_pending.clone().unwrap_or_default();
-        v_flex()
-            .w_full()
-            .flex_none()
-            .gap_1p5()
-            .p_2p5()
-            .rounded(cx.theme().radius)
-            .bg(cx.theme().danger.opacity(0.06))
-            .border_1()
-            .border_color(cx.theme().danger.opacity(0.35))
-            .child(
-                div()
-                    .text_xs()
-                    .font_semibold()
-                    .whitespace_normal()
-                    .text_color(cx.theme().foreground)
-                    .child(self.runtime_remove_title(label)),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .whitespace_normal()
-                    .child(locale::text(
-                        "The saved device credential is deleted. The device authorization stays on the server until it is revoked there.",
-                        "本机保存的设备凭据会被删除。服务器上的设备授权仍然存在，需要在那台服务器上撤销。",
-                        "本機儲存的裝置憑證會被刪除。伺服器上的裝置授權仍然存在，需要在該伺服器上撤銷。",
-                    )),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_end()
-                    .gap_1p5()
-                    .pt_1()
-                    .child(
-                        Button::new("runtime-remove-cancel")
-                            .xsmall()
-                            .secondary()
-                            .label(locale::text("Cancel", "取消", "取消"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.runtime_remove_pending = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("runtime-remove-confirm")
-                            .xsmall()
-                            .danger()
-                            .label(locale::text("Remove", "移除", "移除"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.remove_runtime(id.clone(), cx)
-                            })),
-                    ),
-            )
-            .into_any_element()
     }
 
     /// `locale::text` needs a `'static` string, so a title that interpolates
@@ -60091,20 +58944,15 @@ impl VibexWorkbench {
         self.command_palette_query.clear();
         self.session_search_highlight_item_id = None;
         self.session_search_highlight_query = None;
-        // A fresh open resets the field rather than inheriting the query the
-        // last visit was abandoned with. `set_value` suppresses its own change
-        // event, so the query is written through to the component here too.
-        self.command_palette_input.update(cx, |input, cx| {
-            input.set_value("", window, cx);
-            input.focus(window, cx);
-        });
-        self.command_palette
-            .update(cx, |state, cx| state.set_query("", window, cx));
         // Opening shows the recent list, which only needs the sessions.
         self.ensure_session_search_results();
         // The index survives closing the palette; this refreshes the sessions
         // that changed since it was built and is a no-op otherwise.
         self.refresh_session_search_index(cx);
+        self.ensure_global_search_nsh(window, cx);
+        if let Some(host) = self.global_search_nsh.as_ref() {
+            host.view.read(cx).focus_handle(cx).focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -60113,6 +58961,9 @@ impl VibexWorkbench {
             return;
         }
         self.command_palette_open = false;
+        if let Some(host) = self.global_search_nsh.take() {
+            host.view.read(cx).stop();
+        }
         self.session_search_generation = self.session_search_generation.saturating_add(1);
         self.session_search_index_task = None;
         self.session_search_index_loading = false;
@@ -60353,46 +59204,6 @@ impl VibexWorkbench {
         ));
     }
 
-    /// Moves the palette's highlight by one row, wrapping around and skipping
-    /// the rows that cannot run.
-    ///
-    /// The component moves its own highlight from a key binding, but a
-    /// single-line field shadows that binding with caret movement, so the
-    /// palette resolves the step and hands the component the row to highlight.
-    fn move_command_palette_selection(
-        &mut self,
-        step: isize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let strings = self.strings();
-        let query = normalized_session_search_query(self.command_palette_query.as_str());
-        let rows = command_palette_selectable_rows(&self.command_palette_sections(&query, strings));
-        if rows.is_empty() {
-            return;
-        }
-        let current = self.command_palette.read(cx).selected_index();
-        let next = match current.and_then(|index| rows.iter().position(|row| *row == index)) {
-            Some(position) => (position as isize + step).rem_euclid(rows.len() as isize) as usize,
-            // Nothing highlighted yet: the first step enters from the end the
-            // step comes from.
-            None if step >= 0 => 0,
-            None => rows.len() - 1,
-        };
-        self.command_palette.update(cx, |state, cx| {
-            state.set_selected_index(Some(rows[next]), window, cx)
-        });
-    }
-
-    /// Empties the palette's query, as its first Escape does.
-    fn clear_command_palette_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.command_palette_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.command_palette
-            .update(cx, |state, cx| state.set_query("", window, cx));
-        self.on_command_palette_query_changed(String::new(), cx);
-    }
-
     /// Adopts a query typed into the palette: the recent list needs no document
     /// scan, so an empty query is answered in this frame, while anything else
     /// waits out the debounce.
@@ -60406,12 +59217,12 @@ impl VibexWorkbench {
         cx.notify();
     }
 
-    /// Confirms the palette's highlighted row, which is addressed by the
-    /// `Command`'s index path: `section` indexes the group and `row` the item
-    /// inside it, matching the order [`Self::command_palette_sections`] builds.
+    /// Confirms the palette's highlighted row addressed by `(section, row)`,
+    /// matching the exact order [`Self::command_palette_sections`] builds.
     fn on_command_palette_confirm(
         &mut self,
-        index: IndexPath,
+        section: usize,
+        row: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -60419,8 +59230,8 @@ impl VibexWorkbench {
         let query = normalized_session_search_query(self.command_palette_query.as_str());
         let sections = self.command_palette_sections(&query, strings);
         let entry = sections
-            .get(index.section)
-            .and_then(|section| section.entries.get(index.row))
+            .get(section)
+            .and_then(|group| group.entries.get(row))
             .cloned();
         match entry {
             Some(CommandPaletteEntry::Session(result)) => {
@@ -60432,9 +59243,14 @@ impl VibexWorkbench {
             Some(CommandPaletteEntry::Setting(candidate)) => {
                 self.activate_command_palette_setting(candidate, window, cx)
             }
-            // The row's Action already ran during the same confirm; the palette
-            // only has to get out of its way.
-            Some(CommandPaletteEntry::Action(..)) | None => self.close_command_palette(window, cx),
+            Some(CommandPaletteEntry::Action(action, true)) => {
+                self.close_command_palette(window, cx);
+                if let Some(dispatched) = command_palette_action(action) {
+                    window.dispatch_action(dispatched, cx);
+                }
+            }
+            Some(CommandPaletteEntry::Action(_, false)) => {}
+            None => self.close_command_palette(window, cx),
         }
     }
 
@@ -63592,9 +62408,6 @@ impl VibexWorkbench {
 
     fn sync_locale_dependents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let strings = self.strings();
-        self.command_palette_input.update(cx, |input, cx| {
-            input.set_placeholder(strings.command_palette_placeholder, window, cx)
-        });
         self.sidebar_rename_input.update(cx, |input, cx| {
             input.set_placeholder(strings.sidebar_rename_placeholder, window, cx)
         });
@@ -66982,7 +65795,7 @@ impl VibexWorkbench {
                             .child(
                                 div()
                                     .id("runtime-manager-hover")
-                                    .child(self.render_runtime_manager_trigger(cx)),
+                                    .child(self.render_runtime_manager_trigger(window, cx)),
                             )
                             .child(
                                 div()
@@ -99566,6 +98379,229 @@ impl VibexWorkbench {
         sections
     }
 
+    fn build_global_search_snapshot(
+        &self,
+        revision: u64,
+        cx: &Context<Self>,
+    ) -> vibex_topbar_ui::GlobalSearchSnapshot {
+        use vibex_topbar_ui::{
+            GlobalSearchEntry, GlobalSearchLabels, GlobalSearchScope, GlobalSearchSection,
+            GlobalSearchSnapshot,
+        };
+
+        let strings = self.strings();
+        let locale = self.resolved_locale();
+        let topbar_locale = crate::topbar_nsh::current_topbar_locale();
+        let query = normalized_session_search_query(self.command_palette_query.as_str());
+        let raw_sections = self.command_palette_sections(&query, strings);
+
+        let highlight_spans = |text: &str| -> Vec<(usize, usize)> {
+            if query.is_empty() {
+                Vec::new()
+            } else {
+                session_search_match_ranges(text, &query)
+                    .into_iter()
+                    .map(|r| (r.start, r.end))
+                    .collect()
+            }
+        };
+
+        let sections: Vec<GlobalSearchSection> = raw_sections
+            .into_iter()
+            .enumerate()
+            .map(|(section_index, section)| {
+                let scope = match section.entries.first() {
+                    Some(CommandPaletteEntry::Session(_)) => GlobalSearchScope::Sessions,
+                    Some(CommandPaletteEntry::Agent(_)) => GlobalSearchScope::Agents,
+                    Some(CommandPaletteEntry::Setting(_)) => GlobalSearchScope::Settings,
+                    Some(CommandPaletteEntry::Action(..)) | None => GlobalSearchScope::Actions,
+                };
+                let entries = section
+                    .entries
+                    .into_iter()
+                    .enumerate()
+                    .map(|(row_index, entry)| match entry {
+                        CommandPaletteEntry::Session(result) => {
+                            let agent_id = result.agent_id.as_str().to_string();
+                            let agent_label = self
+                                .agent_snapshots
+                                .iter()
+                                .find(|a| a.id.as_str() == agent_id)
+                                .map(|a| a.label.clone())
+                                .unwrap_or_else(|| agent_id.clone());
+                            let title_highlights = highlight_spans(&result.session_title);
+                            let excerpt_highlights = result
+                                .excerpt
+                                .as_deref()
+                                .map(&highlight_spans)
+                                .unwrap_or_default();
+                            let project_name = (!result.project_name.trim().is_empty())
+                                .then_some(result.project_name);
+                            let relative_time = format_sidebar_session_time(
+                                result.last_message_at_ms,
+                                locale,
+                                strings,
+                            );
+                            GlobalSearchEntry::Session {
+                                section_index,
+                                row_index,
+                                session_id: result.session_id.as_str().to_string(),
+                                agent_id,
+                                agent_label,
+                                title: result.session_title,
+                                title_highlights,
+                                project_name,
+                                excerpt: result.excerpt,
+                                excerpt_highlights,
+                                relative_time,
+                            }
+                        }
+                        CommandPaletteEntry::Agent(candidate) => {
+                            let label_highlights = highlight_spans(&candidate.label);
+                            GlobalSearchEntry::Agent {
+                                section_index,
+                                row_index,
+                                agent_id: candidate.agent_id.as_str().to_string(),
+                                label: candidate.label,
+                                label_highlights,
+                                hint: strings.command_palette_agent_config_hint.to_string(),
+                            }
+                        }
+                        CommandPaletteEntry::Setting(candidate) => {
+                            let title_highlights = highlight_spans(candidate.title);
+                            GlobalSearchEntry::Setting {
+                                section_index,
+                                row_index,
+                                title: candidate.title.to_string(),
+                                title_highlights,
+                                section_label: settings_section_label(candidate.section)
+                                    .to_string(),
+                            }
+                        }
+                        CommandPaletteEntry::Action(action, enabled) => {
+                            let shortcut =
+                                effective_shortcut(&self.ui_state.keyboard.shortcuts, action)
+                                    .map(|raw| format_palette_shortcut(raw, cx));
+                            GlobalSearchEntry::Action {
+                                section_index,
+                                row_index,
+                                action_id: action.to_string(),
+                                label: command_palette_action_label(action, strings).to_string(),
+                                icon_kind: command_palette_action_icon_kind(action).to_string(),
+                                shortcut,
+                                enabled,
+                            }
+                        }
+                    })
+                    .collect();
+
+                GlobalSearchSection {
+                    scope,
+                    heading: section.heading.to_string(),
+                    entries,
+                }
+            })
+            .collect();
+
+        GlobalSearchSnapshot {
+            revision,
+            locale: topbar_locale,
+            dark_mode: cx.theme().is_dark(),
+            theme_palette: Some(crate::topbar_nsh::build_topbar_theme_palette(cx)),
+            appearance: crate::topbar_nsh::current_topbar_appearance(
+                self.ui_state.appearance.reduced_motion,
+                cx,
+            ),
+            query: self.command_palette_query.clone(),
+            index_loading: self.session_search_index_loading,
+            scanning: self.session_search_scan_task.is_some(),
+            sections: Arc::from(sections),
+            labels: GlobalSearchLabels {
+                placeholder: strings.command_palette_placeholder.to_string(),
+                no_results: strings.command_palette_no_results.to_string(),
+                loading: strings.command_palette_loading.to_string(),
+                hint: strings.command_palette_hint.to_string(),
+                close: strings.command_palette_close.to_string(),
+                scope_all: topbar_locale.tr("All", "全部", "全部").to_string(),
+                scope_sessions: strings.command_palette_sessions.to_string(),
+                scope_agents: strings.command_palette_agents.to_string(),
+                scope_settings: strings.command_palette_settings.to_string(),
+                scope_actions: strings.command_palette_actions.to_string(),
+            },
+        }
+    }
+
+    fn ensure_global_search_nsh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let reduced_motion = self.ui_state.appearance.reduced_motion;
+        if let Some(host) = self.global_search_nsh.as_ref()
+            && host.env.needs_font_table_reset(cx)
+            && let Some(old) = self.global_search_nsh.take()
+        {
+            old.view.read(cx).stop();
+        }
+
+        if self.global_search_nsh.is_none() {
+            let initial = self.build_global_search_snapshot(1, cx);
+            let (bridge, mut cmd_rx) = vibex_topbar_ui::GlobalSearchBridge::new(initial.clone());
+            let (view, env) =
+                crate::topbar_nsh::mount_topbar_nsh_view::<vibex_topbar_ui::GlobalSearchRoot, _, _>(
+                    "vibex-global-search",
+                    bridge.clone(),
+                    reduced_motion,
+                    window,
+                    cx,
+                );
+            let command_task = cx.spawn_in(window, async move |entity, cx| {
+                use futures_util::StreamExt as _;
+                while let Some(cmd) = cmd_rx.next().await {
+                    let _ = entity.update_in(cx, |this, window, cx| {
+                        this.handle_global_search_command(cmd, window, cx);
+                    });
+                }
+            });
+            self.global_search_nsh = Some(crate::topbar_nsh::GlobalSearchNshHost {
+                view,
+                bridge,
+                env,
+                last_snapshot: initial,
+                _command_task: command_task,
+            });
+            return;
+        }
+
+        let Some(mut host) = self.global_search_nsh.take() else {
+            return;
+        };
+        let env_changed = host.env.sync(&host.view, reduced_motion, cx);
+        let mut next = self.build_global_search_snapshot(host.last_snapshot.revision, cx);
+        if env_changed || next != host.last_snapshot {
+            next.revision = host.env.next_revision();
+            host.bridge.push_snapshot(next.clone());
+            host.last_snapshot = next;
+        }
+        self.global_search_nsh = Some(host);
+    }
+
+    fn handle_global_search_command(
+        &mut self,
+        cmd: vibex_topbar_ui::GlobalSearchCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use vibex_topbar_ui::GlobalSearchCommand;
+        match cmd {
+            GlobalSearchCommand::QueryChanged(query) => {
+                self.on_command_palette_query_changed(query, cx);
+            }
+            GlobalSearchCommand::Activate { section, row } => {
+                self.on_command_palette_confirm(section, row, window, cx);
+            }
+            GlobalSearchCommand::Close => {
+                self.close_command_palette(window, cx);
+            }
+        }
+    }
+
     fn render_command_palette_overlay(
         &mut self,
         window: &mut Window,
@@ -99574,164 +98610,18 @@ impl VibexWorkbench {
         if !self.command_palette_open {
             return None;
         }
-        let strings = self.strings();
-        let locale = self.resolved_locale();
-        let query = normalized_session_search_query(self.command_palette_query.as_str());
-        let sections = self.command_palette_sections(&query, strings);
-        // The session scan is cached; a keystroke schedules one instead of
-        // paying it on every frame the palette stays open.
-        let results = self.session_search_results.clone();
-        let index_loading = self.session_search_index_loading;
-        let scanning = self.session_search_scan_task.is_some();
+        self.ensure_global_search_nsh(window, cx);
+        let nsh_view = self.global_search_nsh.as_ref()?.view.clone();
+
         let viewport = window.viewport_size();
         let viewport_width = f32::from(viewport.width);
         let viewport_height = f32::from(viewport.height);
         let dialog_width = (viewport_width * COMMAND_PALETTE_DIALOG_VIEWPORT_WIDTH_RATIO)
-            .clamp(280.0, COMMAND_PALETTE_DIALOG_MAX_WIDTH);
+            .clamp(320.0, COMMAND_PALETTE_DIALOG_MAX_WIDTH);
         let dialog_height = (viewport_height * COMMAND_PALETTE_DIALOG_VIEWPORT_HEIGHT_RATIO)
-            .clamp(260.0, COMMAND_PALETTE_DIALOG_MAX_HEIGHT);
-        let list_max_height = (dialog_height - COMMAND_PALETTE_FOOTER_HEIGHT).max(160.0);
+            .clamp(300.0, COMMAND_PALETTE_DIALOG_MAX_HEIGHT);
 
-        let confirm_owner = cx.weak_entity();
-        let cancel_owner = cx.weak_entity();
-        let footer_owner = cx.weak_entity();
-        let footer_strings = strings;
-        let query_input = self.command_palette_input.clone();
-        let mut command = Command::new(&self.command_palette)
-            // The dialog owns the frame and the elevation, so the palette only
-            // draws its own content.
-            .bordered(false)
-            // The list, the field, and the footer each reach the palette's own
-            // edge; this one inset holds all three off it, so the rows stop
-            // crowding the border and the scrollbar still sits on the palette's
-            // edge rather than inside the gutter.
-            .px(px(COMMAND_PALETTE_GUTTER))
-            // GPUI clips children to a square, so the command surface rounds
-            // the frame's corners itself instead of squaring them off.
-            .rounded(px(COMMAND_PALETTE_DIALOG_CONTENT_RADIUS))
-            // The workbench answers the query. Sessions match on message text
-            // the component cannot see, and the other groups reuse that same
-            // pass, so one query produces one list.
-            .filterable(false)
-            // The component's own field is a fixed medium input, and the palette
-            // wants a large one, so it renders the field itself. The field still
-            // writes through `set_query`, which keeps the component the one
-            // source of the query it highlights and resets the selection by.
-            .searchable(false)
-            .max_h(px(list_max_height))
-            .flex_1()
-            .min_h_0()
-            .header(move |_, _, cx| {
-                h_flex()
-                    .flex_none()
-                    .w_full()
-                    // The outer gutter is the palette's; this is the field's own
-                    // half of the shared spine, so the caret lands where the row
-                    // icons do.
-                    .px(px(COMMAND_PALETTE_GUTTER))
-                    .py_1()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        Input::new(&query_input)
-                            .large()
-                            .w_full()
-                            .appearance(false)
-                            .p_0()
-                            .prefix(
-                                Icon::new(IconName::Search).text_color(cx.theme().muted_foreground),
-                            ),
-                    )
-                    .into_any_element()
-            })
-            .empty(move |_, _, cx| {
-                // The index is built session by session, so an empty list right
-                // after opening means "still looking", not "nothing there".
-                if results.is_empty() && index_loading {
-                    return skeleton_session_search(cx);
-                }
-                EmptyState::new()
-                    .gap_2()
-                    .header(
-                        EmptyHeader::new()
-                            .media(
-                                EmptyMedia::new()
-                                    .mb_0()
-                                    .child(Icon::new(IconName::Search).size(px(24.0))),
-                            )
-                            .description(
-                                EmptyDescription::new().child(strings.command_palette_no_results),
-                            ),
-                    )
-                    .into_any_element()
-            })
-            .on_confirm(move |index, window, cx| {
-                let _ = confirm_owner.update(cx, |this, cx| {
-                    this.on_command_palette_confirm(index, window, cx);
-                });
-            })
-            .on_cancel(move |window, cx| {
-                let _ = cancel_owner.update(cx, |this, cx| {
-                    this.close_command_palette(window, cx);
-                });
-            })
-            .footer(move |_, _, cx| {
-                let owner = footer_owner.clone();
-                h_flex()
-                    .h(px(COMMAND_PALETTE_FOOTER_HEIGHT))
-                    .w_full()
-                    .flex_none()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .px_3()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .items_center()
-                            .gap_2()
-                            .when(scanning, |this| {
-                                this.child(Spinner::new().xsmall())
-                                    .child(footer_strings.command_palette_loading)
-                            })
-                            .when(!scanning, |this| {
-                                this.child(footer_strings.command_palette_hint)
-                            }),
-                    )
-                    .child(
-                        Button::new("command-palette-close")
-                            .xsmall()
-                            .ghost()
-                            .compact()
-                            .size(px(24.0))
-                            .px_0()
-                            .tooltip(footer_strings.command_palette_close)
-                            .icon(IconName::Close)
-                            .on_click(move |_, window, cx| {
-                                let _ = owner
-                                    .update(cx, |this, cx| this.close_command_palette(window, cx));
-                            }),
-                    )
-                    .into_any_element()
-            });
-        for (index, section) in sections.iter().enumerate() {
-            // Groups already carry a heading; the rule makes the boundary
-            // between two of them visible while the list is scrolled.
-            if index > 0 {
-                command = command.separator();
-            }
-            let mut group = CommandGroup::new().label(section.heading.clone());
-            for entry in &section.entries {
-                group = group.item(command_palette_row(entry, &query, strings, locale));
-            }
-            command = command.group(group);
-        }
-
-        let backdrop_opacity = if cx.theme().is_dark() { 0.72 } else { 0.46 };
+        let backdrop_opacity = if cx.theme().is_dark() { 0.68 } else { 0.40 };
         let palette = div()
             .id("command-palette-overlay")
             .absolute()
@@ -99742,27 +98632,6 @@ impl VibexWorkbench {
             .p_4()
             .bg(gpui::black().opacity(backdrop_opacity))
             .occlude()
-            // A single-line field binds up/down to caret movement, which is a
-            // no-op in a one-line field but still outranks the component's own
-            // binding and never propagates, so the palette intercepts the action
-            // and moves the highlight itself.
-            .capture_action(cx.listener(|this, _: &InputMoveUp, window, cx| {
-                this.move_command_palette_selection(-1, window, cx);
-                cx.stop_propagation();
-            }))
-            .capture_action(cx.listener(|this, _: &InputMoveDown, window, cx| {
-                this.move_command_palette_selection(1, window, cx);
-                cx.stop_propagation();
-            }))
-            // Escape reaches the field first. A non-empty query clears, and only
-            // the second press reaches the component's Cancel and closes the
-            // palette — the contract the component's own field has.
-            .capture_action(cx.listener(|this, _: &InputEscape, window, cx| {
-                if !this.command_palette_query.is_empty() {
-                    this.clear_command_palette_query(window, cx);
-                    cx.stop_propagation();
-                }
-            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.close_command_palette(window, cx)),
@@ -99776,13 +98645,10 @@ impl VibexWorkbench {
                     .max_h_full()
                     .overflow_hidden()
                     .rounded(px(COMMAND_PALETTE_DIALOG_RADIUS))
-                    .border_1()
-                    .border_color(cx.theme().border)
                     .bg(cx.theme().popover)
-                    .text_color(cx.theme().popover_foreground)
                     .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(command),
+                    .child(div().size_full().child(nsh_view)),
             );
         // The overlay mounts once when opened — the one-shot entrance replays
         // only on a fresh open.
@@ -113246,29 +112112,29 @@ fn command_palette_action_enabled(action: &str, workbench: &VibexWorkbench) -> b
     }
 }
 
-/// The palette's leading glyph for a quick action.
-fn command_palette_action_icon(action: &'static str) -> Icon {
+/// Semantic icon key passed to `vibex_topbar_ui::icons::action_icon` for a quick action.
+fn command_palette_action_icon_kind(action: &'static str) -> &'static str {
     match action {
-        "new_session" => Icon::new(IconName::Plus),
-        "open_settings" => Icon::new(IconName::Settings),
-        "open_runtime_manager" => Icon::default().path(RUNTIME_MANAGER_ICON),
-        "open_conversation_find" => Icon::new(IconName::Search),
-        "toggle_sidebar" => Icon::new(IconName::PanelLeftClose),
-        "toggle_composer_mode" => Icon::new(IconName::SquareTerminal),
-        "toggle_preview" => Icon::new(IconName::Frame),
-        "toggle_right_rail" => Icon::new(IconName::PanelRightClose),
-        "split_session_right" => Icon::default().path("icons/vibex/columns-2.svg"),
-        "split_session_down" => Icon::default().path("icons/vibex/chevrons-down-up.svg"),
-        "focus_next_session_pane" => Icon::new(IconName::ArrowRight),
-        "focus_prev_session_pane" => Icon::new(IconName::ArrowLeft),
-        "navigate_back" => Icon::new(IconName::ArrowLeft),
-        "navigate_forward" => Icon::new(IconName::ArrowRight),
-        "pair_mobile_device" => Icon::new(IconName::Network),
-        "open_quick_open" => Icon::new(IconName::File),
-        "focus_workspace_search" => Icon::new(IconName::Search),
-        "open_document_outline" => Icon::empty().path("icons/vibex/braces.svg"),
-        "format_active_file" => Icon::empty().path("icons/vibex/sparkles.svg"),
-        _ => Icon::new(IconName::Asterisk),
+        "new_session" => "plus",
+        "open_settings" => "settings",
+        "open_runtime_manager" => "server",
+        "open_conversation_find" => "search",
+        "toggle_sidebar" => "panel_left",
+        "toggle_composer_mode" => "terminal",
+        "toggle_preview" => "monitor",
+        "toggle_right_rail" => "panel_right",
+        "split_session_right" => "panel_right",
+        "split_session_down" => "panel_bottom",
+        "focus_next_session_pane" => "arrow_right",
+        "focus_prev_session_pane" => "arrow_left",
+        "navigate_back" => "arrow_left",
+        "navigate_forward" => "arrow_right",
+        "pair_mobile_device" => "smartphone",
+        "open_quick_open" => "folder",
+        "focus_workspace_search" => "search",
+        "open_document_outline" => "layers",
+        "format_active_file" => "sparkles",
+        _ => "command",
     }
 }
 
@@ -113353,245 +112219,45 @@ fn command_palette_action_matches(
         .any(|term| term.contains(&query) || query.contains(term.as_str()))
 }
 
-/// Whether a palette row can be confirmed.
-fn command_palette_entry_enabled(entry: &CommandPaletteEntry) -> bool {
-    match entry {
-        CommandPaletteEntry::Action(_, enabled) => *enabled,
-        CommandPaletteEntry::Session(_)
-        | CommandPaletteEntry::Agent(_)
-        | CommandPaletteEntry::Setting(_) => true,
+/// Formats a stored shortcut string (e.g. `cmd-shift-o`) into a compact
+/// platform-aware keycap label (`⌘⇧O` on macOS, `Ctrl+Shift+O` elsewhere).
+fn format_palette_shortcut(raw: &str, cx: &App) -> String {
+    let os = cx.platform_info().os;
+    let is_macos = matches!(os, gpui::OperatingSystem::Mac);
+    let keystroke = Keystroke::parse_with_os(raw, os).ok();
+    let Some(ks) = keystroke else {
+        return raw.to_uppercase();
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if ks.modifiers.control {
+        parts.push(if is_macos { "⌃" } else { "Ctrl" }.to_string());
     }
-}
-
-/// The rows the palette's highlight can land on, in list order.
-///
-/// The component skips a disabled item when it moves its own highlight; the
-/// palette resolves the same list so both agree on where the next press lands.
-fn command_palette_selectable_rows(sections: &[CommandPaletteSection]) -> Vec<IndexPath> {
-    sections
-        .iter()
-        .enumerate()
-        .flat_map(|(section, group)| {
-            group
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| command_palette_entry_enabled(entry))
-                .map(move |(row, _)| IndexPath::new(row).section(section))
-        })
-        .collect()
-}
-
-/// The highlight a palette row paints over the part of its text that matched.
-fn palette_match_highlight(cx: &App) -> HighlightStyle {
-    HighlightStyle {
-        background_color: Some(cx.theme().warning.opacity(0.42)),
-        font_weight: Some(FontWeight::BOLD),
-        ..Default::default()
+    if ks.modifiers.alt {
+        parts.push(if is_macos { "⌥" } else { "Alt" }.to_string());
     }
-}
-
-/// One palette row.
-///
-/// A session, an Agent, or a settings entry draws its own two-line layout,
-/// because what a row is and where it lives is what the user is choosing
-/// between. A quick action keeps the component's single-line menu geometry,
-/// which is also what lets the row show the keybinding its Action resolves to.
-fn command_palette_row(
-    entry: &CommandPaletteEntry,
-    query: &str,
-    strings: &'static Strings,
-    locale: locale::ResolvedLocale,
-) -> CommandItem {
-    match entry {
-        CommandPaletteEntry::Session(result) => {
-            let agent_id = result.agent_id.as_str().to_string();
-            let title = result.session_title.clone();
-            let detail = result
-                .excerpt
-                .clone()
-                .map(|excerpt| format!("{} · {excerpt}", result.project_name))
-                .unwrap_or_else(|| result.project_name.clone());
-            let timestamp = format_sidebar_session_time(result.last_message_at_ms, locale, strings);
-            let query = query.to_string();
-            CommandItem::new()
-                .label(title.clone())
-                .keywords([agent_id.clone(), result.project_name.clone()])
-                .child(move |_window, cx| {
-                    let highlight = palette_match_highlight(cx);
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .items_center()
-                        .gap_3()
-                        // The scrollbar paints over the list's trailing edge, so
-                        // the row keeps that lane clear.
-                        .pr(px(COMMAND_PALETTE_ROW_LANE))
-                        .child(
-                            div()
-                                .size(px(28.0))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(6.0))
-                                .bg(cx.theme().muted.opacity(0.55))
-                                .child(agent_brand_icon(&agent_id, px(16.0), None)),
-                        )
-                        .child(
-                            v_flex()
-                                .min_w_0()
-                                .flex_1()
-                                .gap(px(3.0))
-                                .child(div().min_w_0().truncate().text_sm().font_medium().child(
-                                    session_search_highlighted_text(
-                                        title.clone(),
-                                        &query,
-                                        highlight,
-                                    ),
-                                ))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(session_search_highlighted_text(
-                                            detail.clone(),
-                                            &query,
-                                            highlight,
-                                        )),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(timestamp.clone()),
-                        )
-                        .into_any_element()
-                })
-        }
-        CommandPaletteEntry::Agent(candidate) => {
-            let agent_id = candidate.agent_id.as_str().to_string();
-            let title = candidate.label.clone();
-            let hint = strings.command_palette_agent_config_hint;
-            let query = query.to_string();
-            CommandItem::new()
-                .label(title.clone())
-                .keywords([agent_id.clone(), hint.to_string()])
-                .child(move |_window, cx| {
-                    let highlight = palette_match_highlight(cx);
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .items_center()
-                        .gap_3()
-                        // Matches the other two-line rows, so every kind of
-                        // result ends on the same trailing spine.
-                        .pr(px(COMMAND_PALETTE_ROW_LANE))
-                        .child(
-                            div()
-                                .size(px(28.0))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(6.0))
-                                .bg(cx.theme().muted.opacity(0.55))
-                                .child(agent_brand_icon(&agent_id, px(16.0), None)),
-                        )
-                        .child(
-                            v_flex()
-                                .min_w_0()
-                                .flex_1()
-                                .gap(px(3.0))
-                                .child(div().min_w_0().truncate().text_sm().font_medium().child(
-                                    session_search_highlighted_text(
-                                        title.clone(),
-                                        &query,
-                                        highlight,
-                                    ),
-                                ))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(hint),
-                                ),
-                        )
-                        .into_any_element()
-                })
-        }
-        CommandPaletteEntry::Setting(candidate) => {
-            let title = candidate.title;
-            let description = candidate.description;
-            let section = settings_section_label(candidate.section);
-            CommandItem::new()
-                .label(title)
-                .keywords([section, description])
-                .child(move |_window, cx| {
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .items_center()
-                        .gap_3()
-                        // Matches the session rows, so both kinds of two-line
-                        // row end on the same trailing spine.
-                        .pr(px(COMMAND_PALETTE_ROW_LANE))
-                        .child(
-                            div()
-                                .size(px(28.0))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(6.0))
-                                .bg(cx.theme().muted.opacity(0.55))
-                                .child(Icon::new(IconName::Settings2).size(px(16.0))),
-                        )
-                        .child(
-                            v_flex()
-                                .min_w_0()
-                                .flex_1()
-                                .gap(px(3.0))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_sm()
-                                        .font_medium()
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(section),
-                                ),
-                        )
-                        .into_any_element()
-                })
-        }
-        CommandPaletteEntry::Action(action, enabled) => {
-            let item = CommandItem::new()
-                .label(command_palette_action_label(action, strings))
-                .keywords(command_palette_action_keywords(action))
-                .icon(command_palette_action_icon(action))
-                .disabled(!enabled);
-            match command_palette_action(action) {
-                Some(dispatched) => item.action(dispatched),
-                // A curated entry without a registered Action would render a row
-                // that silently does nothing; leave it as an inert label rather
-                // than pretending it is a command.
-                None => item,
-            }
-        }
+    if ks.modifiers.shift {
+        parts.push(if is_macos { "⇧" } else { "Shift" }.to_string());
+    }
+    if ks.modifiers.platform {
+        parts.push(if is_macos { "⌘" } else { "Super" }.to_string());
+    }
+    let key_label = match ks.key.as_str() {
+        "enter" => "↵".to_string(),
+        "escape" => "Esc".to_string(),
+        "backspace" => "⌫".to_string(),
+        "tab" => "Tab".to_string(),
+        "space" => "Space".to_string(),
+        "left" => "←".to_string(),
+        "right" => "→".to_string(),
+        "up" => "↑".to_string(),
+        "down" => "↓".to_string(),
+        other => other.to_uppercase(),
+    };
+    parts.push(key_label);
+    if is_macos {
+        parts.concat()
+    } else {
+        parts.join("+")
     }
 }
 
@@ -132089,113 +130755,6 @@ fn runtime_state_text_color(state: RuntimeStatePresentation, cx: &App) -> Hsla {
     }
 }
 
-/// A hairline inside the runtime panel. The panel owns its dividers so the
-/// floating surface does not draw borders on its children.
-fn divider_lane(cx: &App) -> AnyElement {
-    div()
-        .w_full()
-        .flex_none()
-        .h(px(1.0))
-        .my(px(4.0))
-        .bg(cx.theme().border.opacity(0.60))
-        .into_any_element()
-}
-
-/// A label/value pair in the runtime detail stage. Labels share one lane so
-/// the values form a single readable column.
-fn runtime_detail_row(label: &'static str, value: String, cx: &App) -> AnyElement {
-    runtime_detail_row_tinted(label, value, cx.theme().foreground, cx)
-}
-
-fn runtime_detail_row_tinted(
-    label: &'static str,
-    value: String,
-    value_color: Hsla,
-    cx: &App,
-) -> AnyElement {
-    h_flex()
-        .w_full()
-        .gap_2()
-        .px_2()
-        .py(px(3.0))
-        .items_start()
-        .child(
-            div()
-                .w(px(RUNTIME_DETAIL_LABEL_WIDTH))
-                .flex_none()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(label),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_xs()
-                .text_color(value_color)
-                .whitespace_normal()
-                .child(value),
-        )
-        .into_any_element()
-}
-
-/// A single-line monospace technical metadata row with a one-click copy action
-/// so raw server IDs, tunnel URLs, certificate fingerprints, and paths stay
-/// scannable without wrapping across multiple lines.
-fn runtime_tech_detail_row(
-    copy_id: &'static str,
-    label: &'static str,
-    value: String,
-    cx: &App,
-) -> AnyElement {
-    let copy_value = value.clone();
-    let tooltip_value = value.clone();
-    h_flex()
-        .w_full()
-        .items_center()
-        .gap_1p5()
-        .child(
-            div()
-                .w(px(RUNTIME_DETAIL_LABEL_WIDTH))
-                .flex_none()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(label),
-        )
-        .child(
-            div()
-                .id(SharedString::from(format!("{copy_id}-value")))
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_xs()
-                .text_color(cx.theme().foreground)
-                .tooltip(move |window, cx| Tooltip::new(tooltip_value.clone()).build(window, cx))
-                .child(value),
-        )
-        .child(
-            Button::new(copy_id)
-                .xsmall()
-                .ghost()
-                .compact()
-                .size(px(20.0))
-                .px_0()
-                .flex_none()
-                .tooltip(locale::text("Copy", "复制", "複製"))
-                .accessibility_label(locale::text("Copy", "复制", "複製"))
-                .child(
-                    Icon::new(IconName::Copy)
-                        .size(px(12.0))
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(copy_value.clone()));
-                }),
-        )
-        .into_any_element()
-}
-
 /// Formats an SSH profile's human-readable host endpoint (`user@host[:port]`,
 /// prefixed with its `~/.ssh/config` alias when distinct from the row title and
 /// hostname) so the switcher and dialogs never leak opaque loopback tunnel URLs
@@ -137175,16 +135734,12 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("\n    fn update_docked_panel_animation("))
             .map(|(body, _)| body)
             .expect("palette overlay should remain inspectable");
-        assert!(overlay.contains("Command::new(&self.command_palette)"));
+        assert!(overlay.contains("self.ensure_global_search_nsh(window, cx)"));
         assert!(overlay.contains(".absolute()"));
         assert!(overlay.contains(".inset_0()"));
-        // The command surface paints its own background, and GPUI only clips
-        // children to a square, so it has to round the frame's corners itself.
-        assert!(overlay.contains(".rounded(px(COMMAND_PALETTE_DIALOG_CONTENT_RADIUS))"));
         assert!(overlay.contains(".rounded(px(COMMAND_PALETTE_DIALOG_RADIUS))"));
-        assert!(overlay.contains("CommandGroup::new()"));
-        assert!(overlay.contains("skeleton_session_search(cx)"));
-        assert!(overlay.contains("strings.command_palette_hint"));
+        assert!(!overlay.contains(".border_1()"));
+        assert!(!overlay.contains(".border_color("));
         assert!(!overlay.contains("count_label"));
         // Matched rows tint the keyword through their Markdown views, and the
         // find bar's current match is marked active so it paints stronger.
@@ -137192,15 +135747,14 @@ mod tests {
         assert!(source.contains("markdown_text_state("));
         assert!(source.contains("markdown_text_view("));
 
-        let rows = source
-            .split_once("fn command_palette_row(")
-            .and_then(|(_, tail)| tail.split_once("\nfn wrap_settings_search_selection("))
+        let snapshot = source
+            .split_once("    fn build_global_search_snapshot(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn ensure_global_search_nsh("))
             .map(|(body, _)| body)
-            .expect("palette row builder should remain inspectable");
-        assert!(rows.contains("session_search_highlighted_text"));
-        assert!(rows.contains("agent_brand_icon"));
-        assert!(rows.contains("settings_section_label"));
-        assert!(rows.contains("command_palette_action(action)"));
+            .expect("global search snapshot builder should remain inspectable");
+        assert!(snapshot.contains("session_search_match_ranges"));
+        assert!(snapshot.contains("settings_section_label"));
+        assert!(snapshot.contains("strings.command_palette_hint"));
 
         let workbench_render = source
             .split_once("impl Render for VibexWorkbench")
@@ -151694,18 +150248,14 @@ mod tests {
         assert!(render.contains("self.present_runtime_note_error(window, cx);"));
 
         let list = source
-            .split_once("    fn render_runtime_manager_list(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_row("))
+            .split_once("    fn build_runtime_manager_snapshot(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn build_runtime_detail_snapshot("))
             .map(|(body, _)| body)
-            .expect("runtime manager list should remain inspectable");
+            .expect("runtime manager snapshot should remain inspectable");
         assert!(list.contains("self.runtime_note.clone()"));
         assert!(
             !list.contains("self.runtime_note_error"),
             "a failure must not be painted under the instance list"
-        );
-        assert!(
-            !list.contains(".text_color(cx.theme().danger)"),
-            "the manager's note line is progress copy, not an error strip"
         );
 
         let connect_failure = source
@@ -161027,21 +159577,22 @@ mod tests {
     fn runtime_detail_routes_desktop_updates_and_explains_mac_sleep() {
         let source = include_str!("app.rs");
         let detail = source
-            .split_once("    fn render_runtime_manager_detail(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_macos_lifecycle("))
+            .split_once("    fn build_runtime_detail_snapshot(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn ensure_runtime_manager_nsh("))
             .map(|(body, _)| body)
-            .expect("the runtime detail should remain inspectable");
-        let (before, after) = detail
-            .split_once("Button::new(\"runtime-detail-update-vibex\")")
-            .expect("a desktop-update-required runtime offers Update Vibex");
-        assert!(before.contains("RuntimeCompatibility::DesktopUpdateRequired"));
-        assert!(after.contains("open_settings_section(SettingsSection::About"));
-        let lifecycle = source
-            .split_once("    fn render_macos_lifecycle(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_upgrade_policy("))
+            .expect("the runtime detail snapshot should remain inspectable");
+        assert!(detail.contains("RuntimeCompatibility::DesktopUpdateRequired"));
+        assert!(detail.contains("show_update_vibex"));
+        let handler = source
+            .split_once("    fn handle_runtime_manager_command(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn set_ssh_upgrade_policy("))
             .map(|(body, _)| body)
-            .expect("the macOS lifecycle row should remain inspectable");
-        assert!(lifecycle.contains("caffeinate -i"));
+            .expect("the runtime manager command handler should remain inspectable");
+        assert!(handler.contains("RuntimeManagerCommand::OpenUpdateVibex"));
+        assert!(handler.contains("open_settings_section(SettingsSection::About"));
+        let topbar_runtime =
+            include_str!("../../../crates/vibex-topbar-ui/src/runtime_manager.rs");
+        assert!(topbar_runtime.contains("caffeinate -i"));
     }
 
     #[test]
@@ -165214,66 +163765,54 @@ Intro paragraph.
         );
     }
 
-    /// The panel is content-sized: it grows with its rows and only caps at
-    /// `RUNTIME_MANAGER_PANEL_MAX_HEIGHT`. `overflow_y_scrollbar()` wraps the
-    /// element in a `Scrollable` whose root is `size_full()`, and a percentage
-    /// height against that auto-height column resolves to zero — the list
-    /// contributed no height at all, so the rows laid out *outside* the panel,
-    /// clipped, with the add button painted over the first one. The panel
-    /// looked empty. Plain overflow plus an explicitly tracked handle keeps the
-    /// body content-sized and still scrolls once the cap is hit.
+    /// The NSH Runtime Manager renders its own scroll containers inside a
+    /// bounded borderless popover shell, and all legacy GPUI-kit list/detail
+    /// renderers have been completely removed.
     #[test]
     fn the_runtime_manager_scrolls_without_the_size_full_wrapper() {
         let source = include_str!("app.rs");
-        for (open, close, handle) in [
-            (
-                "    fn render_runtime_manager_list(",
-                "\n    fn render_runtime_row(",
-                "runtime_manager_list_scroll",
-            ),
-            (
-                "    fn render_runtime_manager_detail(",
-                "\n    /// Removal is the one irreversible action here",
-                "runtime_manager_detail_scroll",
-            ),
+        let panel = source
+            .split_once("    fn render_runtime_manager_panel(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn build_runtime_manager_snapshot("))
+            .map(|(body, _)| body)
+            .expect("the runtime manager panel should remain inspectable");
+        assert!(panel.contains("self.ensure_runtime_manager_nsh(window, cx)"));
+        assert!(!panel.contains(".overflow_y_scrollbar()"));
+        assert!(!panel.contains(".border_1()"));
+        assert!(!panel.contains(".border_color("));
+        for legacy in [
+            concat!("fn render_runtime_manager_", "list("),
+            concat!("fn render_runtime_", "row("),
+            concat!("fn render_runtime_manager_", "detail("),
+            concat!("fn render_macos_", "lifecycle("),
+            concat!("fn render_runtime_upgrade_", "policy("),
+            concat!("fn render_runtime_upgrade_", "confirmation("),
+            concat!("fn render_runtime_uninstall_", "confirmation("),
+            concat!("fn render_runtime_remove_", "confirmation("),
+            concat!("fn divider_", "lane("),
+            concat!("fn runtime_detail_", "row("),
+            concat!("fn runtime_tech_detail_", "row("),
         ] {
-            let body = source
-                .split_once(open)
-                .and_then(|(_, tail)| tail.split_once(close))
-                .map(|(body, _)| body)
-                .unwrap_or_else(|| panic!("{open} should remain inspectable"));
             assert!(
-                !body.contains(".overflow_y_scrollbar()"),
-                "{open} must not size its scroll region through `Scrollable`"
-            );
-            assert!(
-                body.contains(&format!(".track_scroll(&self.{handle})")),
-                "{open} must drive its own scroll handle"
-            );
-            // The bar must be pinned outside the scrolling node: attached to
-            // the scroller it rides up with the rows.
-            let pinned = format!(".pinned_scrollbar(&self.{handle}, ScrollbarAxis::Vertical)");
-            assert!(
-                body.contains(&pinned),
-                "{open} must keep a scrollbar on the region it scrolls"
+                !source.contains(legacy),
+                "legacy GPUI-kit runtime manager implementation must be removed ({legacy})"
             );
         }
     }
 
-    /// The panel's header carries exactly one action: the help glyph that opens
-    /// the self-hosted runtime documentation, where the runtimes this panel
-    /// manages are set up.
+    /// The panel's header carries one help action that opens the self-hosted
+    /// runtime documentation, where the runtimes this panel manages are set up.
     #[test]
     fn the_runtime_manager_header_links_to_the_self_hosted_docs() {
         let source = include_str!("app.rs");
-        let list = source
-            .split_once("    fn render_runtime_manager_list(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_row("))
+        let handler = source
+            .split_once("    fn handle_runtime_manager_command(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn set_ssh_upgrade_policy("))
             .map(|(body, _)| body)
-            .expect("the runtime manager list should remain inspectable");
-        assert!(list.contains("docs_help_button("));
+            .expect("the runtime manager command handler should remain inspectable");
+        assert!(handler.contains("RuntimeManagerCommand::OpenDocs"));
         assert!(
-            list.contains("DOCS_SELF_HOSTED_SERVER_URL"),
+            handler.contains("DOCS_SELF_HOSTED_SERVER_URL"),
             "the help glyph must open the self-hosted runtime page"
         );
     }
@@ -165285,11 +163824,16 @@ Intro paragraph.
     #[test]
     fn the_runtime_manager_switches_paired_instances_and_defers_adding_to_settings() {
         let source = include_str!("app.rs");
-        let list = source
-            .split_once("    fn render_runtime_manager_list(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_row("))
+        let snapshot = source
+            .split_once("    fn build_runtime_manager_snapshot(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn build_runtime_detail_snapshot("))
             .map(|(body, _)| body)
-            .unwrap_or_else(|| panic!("the runtime manager list should remain inspectable"));
+            .expect("the runtime manager snapshot builder should remain inspectable");
+        let handler = source
+            .split_once("    fn handle_runtime_manager_command(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn set_ssh_upgrade_policy("))
+            .map(|(body, _)| body)
+            .expect("the runtime manager command handler should remain inspectable");
         for stale in [
             "Pairing code",
             "Connection string",
@@ -165297,25 +163841,16 @@ Intro paragraph.
             "Add runtime service",
         ] {
             assert!(
-                !list.contains(stale),
+                !snapshot.contains(stale),
                 "the switcher must not carry the retired pairing form ({stale})"
             );
         }
         assert!(
-            list.contains("render_runtime_row"),
+            snapshot.contains(".runtime_registry") && snapshot.contains(".runtimes"),
             "the switcher lists the paired instances"
         );
-        assert!(list.contains("open_remote_instances_settings"));
-
-        let add = source
-            .split_once("Button::new(\"runtime-manager-add\")")
-            .and_then(|(_, tail)| tail.split_once(".on_click("))
-            .map(|(body, _)| body)
-            .expect("the add button should remain inspectable");
-        assert!(
-            add.contains("\"Add remote instance\"") && add.contains("\"添加远程实例\""),
-            "the add action must say it adds a remote instance"
-        );
+        assert!(handler.contains("RuntimeManagerCommand::OpenAddSettings"));
+        assert!(handler.contains("open_remote_instances_settings"));
 
         let opener = source
             .split_once("    fn open_remote_instances_settings(")
@@ -170345,7 +168880,7 @@ Intro paragraph.
         let source = include_str!("app.rs");
         let sections = source
             .split_once("    fn command_palette_sections(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_command_palette_overlay("))
+            .and_then(|(_, tail)| tail.split_once("\n    fn build_global_search_snapshot("))
             .map(|(body, _)| body)
             .expect("command palette sections should remain inspectable");
 
@@ -170369,20 +168904,23 @@ Intro paragraph.
         assert!(activate.contains("self.close_command_palette(window, cx);"));
         assert!(activate.contains("self.open_agent_auth_management(candidate.agent_id, cx);"));
 
-        let row = source
-            .split_once("        CommandPaletteEntry::Agent(candidate) => {")
-            .and_then(|(_, tail)| {
-                tail.split_once("\n        CommandPaletteEntry::Setting(candidate) => {")
-            })
+        let snapshot = source
+            .split_once("    fn build_global_search_snapshot(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn ensure_global_search_nsh("))
             .map(|(body, _)| body)
-            .expect("agent palette row should remain inspectable");
-        assert!(row.contains("agent_brand_icon(&agent_id, px(16.0), None)"));
-        assert!(row.contains("strings.command_palette_agent_config_hint"));
+            .expect("global search snapshot builder should remain inspectable");
+        assert!(snapshot.contains("GlobalSearchEntry::Agent {"));
+        assert!(snapshot.contains("strings.command_palette_agent_config_hint"));
     }
 
     #[test]
     fn command_palette_renders_the_cached_scan() {
         let source = include_str!("app.rs");
+        let snapshot = source
+            .split_once("    fn build_global_search_snapshot(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn ensure_global_search_nsh("))
+            .map(|(body, _)| body)
+            .expect("global search snapshot builder should remain inspectable");
         let overlay = source
             .split_once("    fn render_command_palette_overlay(")
             .and_then(|(_, tail)| tail.split_once("\n    fn update_docked_panel_animation("))
@@ -170392,27 +168930,17 @@ Intro paragraph.
         // The scan walks every indexed document, so running it in `render`
         // pinned the workbench at single-digit fps while the palette was open.
         assert!(!overlay.contains("session_search_results(cx)"));
-        assert!(overlay.contains("self.session_search_results.clone()"));
-        // The component cannot see message text, so the workbench answers the
-        // query and the palette only presents what it is handed.
-        assert!(overlay.contains(".filterable(false)"));
-        assert!(overlay.contains(".on_confirm("));
-        assert!(overlay.contains(".on_cancel("));
-        // The palette renders its own query field — the component's is a fixed
-        // medium input — so the query reaches the component through the
-        // subscription's write-through instead of the component's own callback.
-        assert!(overlay.contains(".searchable(false)"));
-        assert!(overlay.contains("Input::new(&query_input)"));
-        assert!(!overlay.contains(".on_query("));
-        assert!(source.contains("state.set_query(query.clone(), window, cx)"));
-        // Groups are separated so the boundary between two of them stays visible
-        // while the list is scrolled.
-        assert!(overlay.contains("command = command.separator();"));
-        // A single-line field shadows the component's up/down binding, so the
-        // palette has to route those keystrokes to the highlight itself.
-        assert!(overlay.contains("this.move_command_palette_selection(-1, window, cx)"));
-        assert!(overlay.contains("this.move_command_palette_selection(1, window, cx)"));
-        assert!(overlay.contains("this.clear_command_palette_query(window, cx)"));
+        assert!(!snapshot.contains("session_search_results(cx)"));
+        assert!(snapshot.contains("self.command_palette_sections(&query, strings)"));
+        assert!(overlay.contains("self.ensure_global_search_nsh(window, cx)"));
+        // Borderless tonal floating container hosting the NSH view.
+        assert!(!overlay.contains(".border_1()"));
+        assert!(!overlay.contains(".border_color("));
+        // Legacy GPUI-kit Command implementation must be completely removed.
+        assert!(!source.contains(concat!("Command::new(&self.", "command_palette)")));
+        assert!(!source.contains(concat!("fn command_palette_", "row(")));
+        assert!(!source.contains(concat!("fn skeleton_session_", "search(")));
+        assert!(!source.contains(concat!("Command", "State::new(")));
     }
 
     #[test]
@@ -170420,17 +168948,17 @@ Intro paragraph.
         let source = include_str!("app.rs");
         let sections = source
             .split_once("    fn command_palette_sections(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_command_palette_overlay("))
+            .and_then(|(_, tail)| tail.split_once("\n    fn build_global_search_snapshot("))
             .map(|(body, _)| body)
             .expect("palette section builder should remain inspectable");
         let confirm = source
             .split_once("    fn on_command_palette_confirm(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn activate_command_palette_session("))
+            .and_then(|(_, tail)| tail.split_once("\n    /// Opens the Config Center"))
             .map(|(body, _)| body)
             .expect("palette confirm handler should remain inspectable");
 
         // Sessions, then settings, then actions: the order the builder pushes
-        // the groups is the order `IndexPath::section` indexes them by, and the
+        // the groups is the order `(section, row)` indexes them by, and the
         // confirm handler has to resolve a row through the same list.
         let sessions = sections
             .find("strings.command_palette_recent")
@@ -170446,9 +168974,9 @@ Intro paragraph.
         // A row the workbench cannot run yet is disabled rather than silently
         // inert: the enabled flag travels with the entry, not with the render.
         assert!(sections.contains("command_palette_action_enabled(action, self)"));
-        assert!(source.contains(".disabled(!enabled)"));
         assert!(confirm.contains("sections"));
-        assert!(confirm.contains(".entries.get(index.row)"));
+        assert!(confirm.contains(".entries.get(row)"));
+        assert!(confirm.contains("command_palette_action(action)"));
 
         // Every curated action must resolve to a real Action, or the row would
         // render a command that silently does nothing.
