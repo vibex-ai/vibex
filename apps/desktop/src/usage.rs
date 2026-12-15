@@ -169,7 +169,7 @@ pub struct UsageView {
     /// range that was selected before the latest switch. Registered when the
     /// range changes so a switch reads as one move instead of a jump.
     range_thumb_from: usize,
-    show_weekday_heatmap: bool,
+    show_subscription_quotas: bool,
     table: Option<Entity<TableState<UsageTableDelegate>>>,
     generation: u64,
     refresh_task: Option<Task<()>>,
@@ -187,7 +187,7 @@ impl UsageView {
         Self {
             backend: None,
             range_thumb_from: usage_range_index(request.range),
-            show_weekday_heatmap: false,
+            show_subscription_quotas: false,
             request,
             statistics: None,
             loading: false,
@@ -1246,6 +1246,13 @@ impl UsageView {
             _ => format!("All ({total_count})"),
         };
 
+        let expanded = self.show_subscription_quotas;
+        let toggle_label = if expanded {
+            locale::text("Hide", "收起", "收合")
+        } else {
+            locale::text("Show quotas", "展开订阅额度", "展開訂閱額度")
+        };
+
         let header = h_flex()
             .w_full()
             .flex_wrap()
@@ -1270,6 +1277,7 @@ impl UsageView {
                                 .bg(cx.theme().primary.opacity(0.12))
                                 .text_size(px(11.0))
                                 .font_medium()
+                                .font_features(crate::typography::tabular_numerals())
                                 .text_color(cx.theme().primary)
                                 .child(active_pill_label),
                         )
@@ -1279,166 +1287,189 @@ impl UsageView {
                 h_flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        ButtonGroup::new("usage-quota-scope-toggle")
-                            .small()
-                            .secondary()
+                    .when(expanded, |controls| {
+                        controls
                             .child(
-                                usage_outline_option(
-                                    "usage-quota-scope-active",
-                                    !self.quotas_show_all,
-                                    cx,
-                                )
-                                .label(locale::text(
-                                    "Active",
-                                    "已登录",
-                                    "已登入",
-                                )),
+                                ButtonGroup::new("usage-quota-scope-toggle")
+                                    .small()
+                                    .secondary()
+                                    .child(
+                                        usage_outline_option(
+                                            "usage-quota-scope-active",
+                                            !self.quotas_show_all,
+                                            cx,
+                                        )
+                                        .label(locale::text("Active", "已登录", "已登入")),
+                                    )
+                                    .child(
+                                        usage_outline_option(
+                                            "usage-quota-scope-all",
+                                            self.quotas_show_all,
+                                            cx,
+                                        )
+                                        .label(
+                                            if total_count > 0 {
+                                                all_label
+                                            } else {
+                                                locale::text("All 16", "全部 16 个", "全部 16 個")
+                                                    .to_string()
+                                            },
+                                        ),
+                                    )
+                                    .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
+                                        if selected.contains(&0) {
+                                            this.set_quotas_show_all(false, cx);
+                                        } else if selected.contains(&1) {
+                                            this.set_quotas_show_all(true, cx);
+                                        }
+                                    })),
                             )
                             .child(
-                                usage_outline_option(
-                                    "usage-quota-scope-all",
-                                    self.quotas_show_all,
-                                    cx,
-                                )
-                                .label(if total_count > 0 {
-                                    all_label
-                                } else {
-                                    locale::text("All 16", "全部 16 个", "全部 16 個").to_string()
-                                }),
+                                Button::new("usage-quota-refresh")
+                                    .small()
+                                    .secondary()
+                                    .icon(crate::theme::refresh_icon())
+                                    .label(if self.quotas_loading {
+                                        locale::text("Checking...", "查询中...", "查詢中...")
+                                    } else {
+                                        locale::text("Refresh", "刷新", "重新整理")
+                                    })
+                                    .disabled(self.quotas_loading)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.refresh_quotas(true, cx)),
+                                    ),
                             )
-                            .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
-                                if selected.contains(&0) {
-                                    this.set_quotas_show_all(false, cx);
-                                } else if selected.contains(&1) {
-                                    this.set_quotas_show_all(true, cx);
-                                }
-                            })),
-                    )
+                    })
                     .child(
-                        Button::new("usage-quota-refresh")
-                            .small()
-                            .secondary()
-                            .icon(crate::theme::refresh_icon())
-                            .label(if self.quotas_loading {
-                                locale::text("Checking...", "查询中...", "查詢中...")
+                        Button::new("usage-toggle-subscription-quotas")
+                            .xsmall()
+                            .ghost()
+                            .label(toggle_label)
+                            .icon(if expanded {
+                                IconName::ChevronUp
                             } else {
-                                locale::text("Refresh", "刷新", "重新整理")
+                                IconName::ChevronDown
                             })
-                            .disabled(self.quotas_loading)
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh_quotas(true, cx))),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_subscription_quotas = !this.show_subscription_quotas;
+                                cx.notify();
+                            })),
                     ),
             );
 
-        let body = if self.quotas_loading && self.subscription_quotas.is_empty() {
-            div()
-                .grid()
-                .grid_cols(columns)
-                .w_full()
-                .gap_3()
-                .children((0..3).map(|_| skeleton::skeleton_bar(116.0, 1.0, cx)))
-                .into_any_element()
-        } else if visible_quotas.is_empty()
-            && let Some(error_detail) = self.quotas_error.as_ref()
-        {
-            h_flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .px_3p5()
-                .py_3()
-                .rounded_md()
-                .bg(cx.theme().danger.opacity(0.08))
-                .border_1()
-                .border_color(cx.theme().danger.opacity(0.35))
-                .child(
-                    v_flex()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(cx.theme().foreground)
-                                .child(locale::text(
-                                    "Failed to load native agent subscription quotas",
-                                    "获取原生 Agent 订阅额度失败",
-                                    "取得原生 Agent 訂閱額度失敗",
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(error_detail.clone()),
-                        ),
-                )
-                .child(
-                    Button::new("usage-quota-retry-cta")
-                        .small()
-                        .secondary()
-                        .label(locale::text("Retry", "重试", "重試"))
-                        .on_click(cx.listener(|this, _, _, cx| this.refresh_quotas(true, cx))),
-                )
-                .into_any_element()
-        } else if visible_quotas.is_empty() {
-            h_flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .px_3p5()
-                .py_3()
-                .rounded_md()
-                .bg(cx.theme().muted.opacity(0.35))
-                .border_1()
-                .border_color(cx.theme().border.opacity(0.65))
-                .child(
-                    v_flex()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(cx.theme().foreground)
-                                .child(locale::text(
-                                    "No active native agent subscriptions detected",
-                                    "暂未检测到已登录的原生 Agent 订阅账号",
-                                    "暫未偵測到已登入的原生 Agent 訂閱帳號",
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(locale::text(
-                                    "Sign in through an Agent CLI or switch to All to inspect detection status for all 16 Agents.",
-                                    "在对应 Agent CLI 登录账号即可自动采集实时额度，或切换到「全部」查看 16 个 Agent 的检测状态。",
-                                    "在對應 Agent CLI 登入帳號即可自動採集即時額度，或切換至「全部」檢視 16 個 Agent 的偵測狀態。",
-                                )),
-                        ),
-                )
-                .child(
-                    Button::new("usage-quota-show-all-cta")
-                        .small()
-                        .secondary()
-                        .label(locale::text("Show all 16", "查看全部 16 个", "檢視全部 16 個"))
-                        .on_click(cx.listener(|this, _, _, cx| this.set_quotas_show_all(true, cx))),
-                )
-                .into_any_element()
-        } else {
-            div()
-                .grid()
-                .grid_cols(columns)
-                .w_full()
-                .gap_3()
-                .children(
-                    visible_quotas
-                        .into_iter()
-                        .map(|quota| render_agent_quota_card(quota, current_locale, cx)),
-                )
-                .into_any_element()
-        };
+        let body = expanded.then(|| {
+            if self.quotas_loading && self.subscription_quotas.is_empty() {
+                div()
+                    .grid()
+                    .grid_cols(columns)
+                    .w_full()
+                    .gap_3()
+                    .children((0..3).map(|_| skeleton::skeleton_bar(116.0, 1.0, cx)))
+                    .into_any_element()
+            } else if visible_quotas.is_empty()
+                && let Some(error_detail) = self.quotas_error.as_ref()
+            {
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_3p5()
+                    .py_3()
+                    .rounded_md()
+                    .bg(cx.theme().danger.opacity(0.08))
+                    .border_1()
+                    .border_color(cx.theme().danger.opacity(0.35))
+                    .child(
+                        v_flex()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground)
+                                    .child(locale::text(
+                                        "Failed to load native agent subscription quotas",
+                                        "获取原生 Agent 订阅额度失败",
+                                        "取得原生 Agent 訂閱額度失敗",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(error_detail.clone()),
+                            ),
+                    )
+                    .child(
+                        Button::new("usage-quota-retry-cta")
+                            .small()
+                            .secondary()
+                            .label(locale::text("Retry", "重试", "重試"))
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_quotas(true, cx))),
+                    )
+                    .into_any_element()
+            } else if visible_quotas.is_empty() {
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_3p5()
+                    .py_3()
+                    .rounded_md()
+                    .bg(cx.theme().muted.opacity(0.35))
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.65))
+                    .child(
+                        v_flex()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground)
+                                    .child(locale::text(
+                                        "No active native agent subscriptions detected",
+                                        "暂未检测到已登录的原生 Agent 订阅账号",
+                                        "暫未偵測到已登入的原生 Agent 訂閱帳號",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(locale::text(
+                                        "Sign in through an Agent CLI or switch to All to inspect detection status for all 16 Agents.",
+                                        "在对应 Agent CLI 登录账号即可自动采集实时额度，或切换到「全部」查看 16 个 Agent 的检测状态。",
+                                        "在對應 Agent CLI 登入帳號即可自動採集即時額度，或切換至「全部」檢視 16 個 Agent 的偵測狀態。",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        Button::new("usage-quota-show-all-cta")
+                            .small()
+                            .secondary()
+                            .label(locale::text("Show all 16", "查看全部 16 个", "檢視全部 16 個"))
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.set_quotas_show_all(true, cx)),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .grid()
+                    .grid_cols(columns)
+                    .w_full()
+                    .gap_3()
+                    .children(
+                        visible_quotas
+                            .into_iter()
+                            .map(|quota| render_agent_quota_card(quota, current_locale, cx)),
+                    )
+                    .into_any_element()
+            }
+        });
 
         Some(
             usage_card(cx)
@@ -1446,7 +1477,7 @@ impl UsageView {
                 .px_4()
                 .py_3p5()
                 .child(header)
-                .child(body)
+                .children(body)
                 .into_any_element(),
         )
     }
@@ -1821,13 +1852,6 @@ impl UsageView {
             );
         }
 
-        let expanded = self.show_weekday_heatmap;
-        let toggle_label = if expanded {
-            locale::text("Hide", "收起", "收合")
-        } else {
-            locale::text("Show grid", "展开时段热力图", "展開時段熱力圖")
-        };
-
         Some(
             usage_card(cx)
                 .gap_2p5()
@@ -1839,45 +1863,22 @@ impl UsageView {
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(
-                            h_flex()
-                                .min_w_0()
-                                .items_center()
-                                .gap_2()
-                                .child(div().text_sm().font_semibold().child(locale::text(
-                                    "Activity by hour of week",
-                                    "按时段活跃分布",
-                                    "按時段活躍分佈",
-                                )))
-                                .children(peak_badge.map(|text| {
-                                    div()
-                                        .text_xs()
-                                        .font_features(crate::typography::tabular_numerals())
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(text)
-                                })),
-                        )
-                        .child(
-                            Button::new("usage-toggle-weekday-heatmap")
-                                .xsmall()
-                                .ghost()
-                                .label(toggle_label)
-                                .icon(if expanded {
-                                    IconName::ChevronUp
-                                } else {
-                                    IconName::ChevronDown
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_weekday_heatmap = !this.show_weekday_heatmap;
-                                    cx.notify();
-                                })),
-                        ),
+                        .child(div().text_sm().font_semibold().child(locale::text(
+                            "Activity by hour of week",
+                            "按时段活跃分布",
+                            "按時段活躍分佈",
+                        )))
+                        .children(peak_badge.map(|text| {
+                            div()
+                                .text_xs()
+                                .font_features(crate::typography::tabular_numerals())
+                                .text_color(cx.theme().muted_foreground)
+                                .child(text)
+                        })),
                 )
-                .when(expanded, |card| {
-                    card.child(rows)
-                        .child(hour_axis)
-                        .child(render_heatmap_legend(cx))
-                })
+                .child(rows)
+                .child(hour_axis)
+                .child(render_heatmap_legend(cx))
                 .into_any_element(),
         )
     }
@@ -2100,7 +2101,6 @@ impl Render for UsageView {
                         .gap_4()
                         .children(status)
                         .child(self.render_toolbar(window, cx))
-                        .children(subscription_quotas)
                         .child(self.render_summary(
                             &statistics.totals,
                             &statistics.trend_buckets,
@@ -2109,6 +2109,7 @@ impl Render for UsageView {
                         ))
                         .child(self.render_trend(&statistics, viewport_width, cx))
                         .child(self.render_insights_grid(&statistics, viewport_width, cx))
+                        .children(subscription_quotas)
                         .children(weekday_heatmap)
                         .child(self.render_dimensions(window, cx))
                         .into_any_element()
@@ -2141,7 +2142,6 @@ impl Render for UsageView {
                                     cx,
                                 )),
                         )
-                        .children(subscription_quotas)
                         .child(
                             div()
                                 .grid()
@@ -2160,6 +2160,7 @@ impl Render for UsageView {
                                 .child(skeleton::skeleton_bar(24.0, 0.34, cx))
                                 .child(skeleton::skeleton_bar(USAGE_CHART_HEIGHT, 1.0, cx)),
                         )
+                        .children(subscription_quotas)
                         .child(
                             usage_card(cx)
                                 .overflow_hidden()
