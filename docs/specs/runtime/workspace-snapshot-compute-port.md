@@ -2,9 +2,10 @@
 
 > Design for vibex-ai/vibex#45 (ephemeral compute worker) and #46 (port a
 > complete project between machines), indexed under "Remote, Relay & SSH
-> Runtime" in `docs/specs/README.md`. Status: **#46 Phase 1 implemented**
-> (local → local snapshot + multi-root path rewriting, see §10); everything
-> else is still a proposal.
+> Runtime" in `docs/specs/README.md`. Status: **#45 Phase 1 & #46 Phase 1
+> implemented** (worker role/pairing/`device.exec.status`, see §B.8; local →
+> local snapshot + multi-root path rewriting, see §10); everything else is still
+> a proposal.
 
 Related references: [Remote Protocol v2](./remote-protocol.md), [Remote Domain APIs](./remote-domain-apis.md),
 [Remote Relay](./remote-relay.md), [Vibex Use](./vibex-use.md), [Worktree Coordinator](./worktree-coordinator.md),
@@ -552,7 +553,7 @@ unknown fields, so adding them later is not a breaking change.
 `RemoteDeviceDetail` and the pairing offer DTOs are unchanged, so the role
 appears in no offer or device list in this phase.
 
-**Storage.** Migration 98 `remote_device_roles` adds
+**Storage.** Migration 99 `remote_device_roles` adds
 `device_role TEXT NOT NULL DEFAULT 'client'` to `remote_devices` and to
 `remote_pairing_codes`, which holds both codes and offers. The field lives on the
 DB records (`RemoteDeviceRecord`, `RemotePairingCodeRecord`,
