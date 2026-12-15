@@ -146,11 +146,51 @@ pub(crate) fn refusal_floor(error: &BackendError, now_unix_ms: i64) -> Option<Du
         .then(|| until_next_utc_day(now_unix_ms))
 }
 
+/// How `connection_loop` should wait after a connect or initial-listing error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReconnectDirective {
+    /// Fatal traffic limit: stay offline until the user explicitly retries.
+    ManualOnly,
+    /// Hold reconnects for at least this long (manual retry / network change
+    /// still wakes early).
+    Wait(Duration),
+    /// Use the normal short exponential reconnect backoff.
+    Default,
+}
+
+/// Decides how long `connection_loop` should hold off after a connect or
+/// initial-listing failure so Relay bans and spent daily allowances do not
+/// reconnect-storm every 15 s and trigger repeated address bans.
+pub(crate) fn reconnect_directive(
+    error: &BackendError,
+    refusal_strikes: &mut u32,
+    now_unix_ms: i64,
+) -> ReconnectDirective {
+    if error.code == vibex_core::OFFICIAL_RELAY_TRAFFIC_LIMIT_EXCEEDED_CODE
+        || error.code == vibex_core::RelayErrorCode::TrafficLimitExceeded.as_str()
+    {
+        return ReconnectDirective::ManualOnly;
+    }
+    if let Some(floor) = refusal_floor(error, now_unix_ms) {
+        *refusal_strikes = refusal_strikes.saturating_add(1);
+        return ReconnectDirective::Wait(floor.max(RATE_LIMIT_RETRY_BASE));
+    }
+    if backoff_signal(error) == Some(BackoffSignal::RateLimited) {
+        *refusal_strikes = refusal_strikes.saturating_add(1);
+        return ReconnectDirective::Wait(RetryBackoff::base_delay(
+            BackoffSignal::RateLimited,
+            *refusal_strikes,
+        ));
+    }
+    *refusal_strikes = 0;
+    ReconnectDirective::Default
+}
+
 /// Time until the next 00:00 UTC, when the Relay resets daily allowances.
 pub(crate) fn until_next_utc_day(now_unix_ms: i64) -> Duration {
     const DAY_MS: i64 = 24 * 60 * 60 * 1000;
-    let next = (now_unix_ms.div_euclid(DAY_MS) + 1) * DAY_MS;
-    Duration::from_millis(u64::try_from(next - now_unix_ms).unwrap_or(0))
+    let remaining = DAY_MS - now_unix_ms.rem_euclid(DAY_MS);
+    Duration::from_millis(u64::try_from(remaining).unwrap_or(0))
 }
 
 /// The wall clock in Unix milliseconds, for [`refusal_floor`].
@@ -198,8 +238,15 @@ impl RetryBackoff {
         };
         let factor = 0.75 + 0.5 * jitter.clamp(0.0, 1.0);
         let delay = base.mul_f64(factor).min(cap);
-        self.until = Some(now + delay);
-        (signal == BackoffSignal::Transient && self.failures <= REFRESH_MAX_AUTO_RETRIES)
+        let candidate = now + delay;
+        let held_longer = self.until.is_some_and(|existing| existing > candidate);
+        self.until = Some(
+            self.until
+                .map_or(candidate, |existing| existing.max(candidate)),
+        );
+        (signal == BackoffSignal::Transient
+            && !held_longer
+            && self.failures <= REFRESH_MAX_AUTO_RETRIES)
             .then_some(delay)
     }
 
@@ -705,8 +752,14 @@ impl LiveScopeRetry {
                     .min(LIVE_SCOPE_RETRY_CAP)
             }
         };
-        self.not_before = Some(now + delay);
+        let candidate = now + delay;
+        let held_longer = self.not_before.is_some_and(|existing| existing > candidate);
+        self.not_before = Some(
+            self.not_before
+                .map_or(candidate, |existing| existing.max(candidate)),
+        );
         (signal != Some(BackoffSignal::RateLimited)
+            && !held_longer
             && self.failures <= LIVE_SCOPE_MAX_INLINE_RETRIES)
             .then_some(delay)
     }
@@ -1446,6 +1499,155 @@ mod tests {
         // Coming back: the transcript and the panels both missed events.
         let resumed = ScopeTransition::between(Some(&background), &s1, Some("s1"));
         assert!(resumed.reload_active && resumed.panels_stale);
+    }
+
+    #[test]
+    fn reconnect_directive_holds_daily_allowance_and_backs_off_bans() {
+        const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+        let mut strikes = 0;
+
+        // Fatal official/relay traffic limits still require manual retry.
+        assert_eq!(
+            reconnect_directive(
+                &BackendError::offline(
+                    vibex_core::OFFICIAL_RELAY_TRAFFIC_LIMIT_EXCEEDED_CODE,
+                    "quota reached",
+                ),
+                &mut strikes,
+                0,
+            ),
+            ReconnectDirective::ManualOnly
+        );
+
+        // Daily allowance exhaustion holds until the next 00:00 UTC (with a
+        // floor of RATE_LIMIT_RETRY_BASE right before midnight).
+        let six_hours_left = DAY_MS - 6 * 3_600 * 1000;
+        assert_eq!(
+            reconnect_directive(
+                &BackendError::offline(
+                    vibex_core::RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE,
+                    "daily allowance used",
+                ),
+                &mut strikes,
+                six_hours_left,
+            ),
+            ReconnectDirective::Wait(Duration::from_secs(6 * 3_600))
+        );
+        assert_eq!(
+            reconnect_directive(
+                &BackendError::offline(
+                    vibex_core::RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE,
+                    "daily allowance used",
+                ),
+                &mut strikes,
+                DAY_MS - 5_000,
+            ),
+            ReconnectDirective::Wait(RATE_LIMIT_RETRY_BASE)
+        );
+
+        // Network blocks escalate along the rate-limit ladder (30 s -> 600 s).
+        strikes = 0;
+        let blocked = BackendError::offline(vibex_core::RELAY_NETWORK_BLOCKED_CODE, "banned");
+        assert_eq!(
+            reconnect_directive(&blocked, &mut strikes, 0),
+            ReconnectDirective::Wait(Duration::from_secs(30))
+        );
+        assert_eq!(
+            reconnect_directive(&blocked, &mut strikes, 0),
+            ReconnectDirective::Wait(Duration::from_secs(60))
+        );
+        for _ in 0..8 {
+            let _ = reconnect_directive(&blocked, &mut strikes, 0);
+        }
+        assert_eq!(
+            reconnect_directive(&blocked, &mut strikes, 0),
+            ReconnectDirective::Wait(RATE_LIMIT_RETRY_CAP)
+        );
+
+        // Ordinary disconnects fall back to default backoff and clear strikes.
+        assert_eq!(
+            reconnect_directive(
+                &BackendError::offline("remote_disconnected", "dropped"),
+                &mut strikes,
+                0,
+            ),
+            ReconnectDirective::Default
+        );
+        assert_eq!(strikes, 0);
+    }
+
+    #[test]
+    fn hold_for_is_not_shortened_by_a_later_transient_failure() {
+        let now = Instant::now();
+        let hold = Duration::from_secs(6 * 3_600);
+
+        let mut backoff = RetryBackoff::default();
+        backoff.hold_for(now, hold);
+        let auto_retry =
+            backoff.on_failure(now + Duration::from_secs(10), BackoffSignal::Transient, 0.5);
+        assert!(auto_retry.is_none());
+        assert_eq!(backoff.blocked_until(), Some(now + hold));
+
+        let mut scope_retry = LiveScopeRetry::default();
+        scope_retry.hold_for(now, hold);
+        let inline = scope_retry.on_failure(
+            now + Duration::from_secs(10),
+            Some(BackoffSignal::Transient),
+        );
+        assert!(inline.is_none());
+        assert!(!scope_retry.due(now + hold - Duration::from_secs(1)));
+        assert!(scope_retry.due(now + hold));
+    }
+
+    #[test]
+    fn until_next_utc_day_handles_extremes_without_overflow() {
+        const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+        assert_eq!(until_next_utc_day(0), Duration::from_secs(24 * 3_600));
+        assert_eq!(
+            until_next_utc_day(3 * DAY_MS),
+            Duration::from_secs(24 * 3_600)
+        );
+        assert_eq!(until_next_utc_day(3 * DAY_MS - 1), Duration::from_millis(1));
+        assert!(until_next_utc_day(i64::MAX) <= Duration::from_secs(24 * 3_600));
+    }
+
+    #[test]
+    fn lag_plan_keeps_up_to_sixteen_unique_sessions_before_falling_back() {
+        let mut plan = LagPlan::default();
+        let sessions: Vec<_> = (0..LAG_MAX_NAMED_SESSIONS)
+            .map(|_| vibex_core::VibexSessionId::new())
+            .collect();
+        let other = vibex_core::VibexSessionId::new();
+        for sid in &sessions {
+            plan.absorb(
+                BackendEventStream::Timeline,
+                &named_timeline_lag(sid),
+                false,
+            );
+        }
+        // Duplicate of an already-recorded session does not flip to unnamed.
+        plan.absorb(
+            BackendEventStream::Timeline,
+            &named_timeline_lag(&sessions[0]),
+            false,
+        );
+        assert_eq!(
+            plan.timeline_target(Some(sessions[0].as_str())),
+            Some(sessions[0].as_str())
+        );
+        assert_eq!(plan.timeline_target(Some(other.as_str())), None);
+
+        // The 17th distinct session flips to unnamed fallback.
+        let extra = vibex_core::VibexSessionId::new();
+        plan.absorb(
+            BackendEventStream::Timeline,
+            &named_timeline_lag(&extra),
+            false,
+        );
+        assert_eq!(
+            plan.timeline_target(Some(other.as_str())),
+            Some(other.as_str())
+        );
     }
 
     #[test]

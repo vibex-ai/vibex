@@ -1288,6 +1288,8 @@ impl SessionService {
         self.alive.set(false);
         self.bots.reset();
         self.connection_wake.notify_one();
+        self.refresh_wake.notify_one();
+        self.live_scope_wake.notify_one();
         self.notification_generation
             .set(self.notification_generation.get().wrapping_add(1));
         crate::host::set_keep_screen_on(false);
@@ -2575,9 +2577,11 @@ impl SessionService {
 
     async fn connection_loop(&self) {
         let mut delay = RECONNECT_MIN_MS;
+        let mut refusal_strikes = 0u32;
         while self.alive.get() {
             if self.retry_now.replace(false) {
                 delay = RECONNECT_MIN_MS;
+                refusal_strikes = 0;
             }
             self.probe_now.set(false);
             self.connection.set(ConnectionState::Connecting);
@@ -2627,27 +2631,40 @@ impl SessionService {
                     (self.on_runtime_renamed)(name);
                 }
             }
-            let (failed, wait_for_manual_retry) = match &connected {
-                Ok(Ok(_)) => (false, false),
+            let connect_failure = match &connected {
+                Ok(Ok(_)) => None,
                 Ok(Err(error)) => {
                     self.connection.set(ConnectionState::Offline);
                     self.connection_error.set(Some(error_text(error)));
-                    (true, Self::is_relay_traffic_limit_error(error))
+                    Some(crate::refresh_policy::reconnect_directive(
+                        error,
+                        &mut refusal_strikes,
+                        crate::refresh_policy::unix_now_ms(),
+                    ))
                 }
                 Err(error) => {
                     self.connection.set(ConnectionState::Offline);
                     self.connection_error.set(Some(
                         format!("connecting to the runtime did not finish: {error}").into(),
                     ));
-                    (true, false)
+                    refusal_strikes = 0;
+                    Some(crate::refresh_policy::ReconnectDirective::Default)
                 }
             };
-            if failed {
-                if wait_for_manual_retry {
-                    self.wait_for_retry_request().await;
-                } else {
-                    delay = (delay * 2).min(RECONNECT_MAX_MS);
-                    self.wait_before_retry(delay).await;
+            if let Some(directive) = connect_failure {
+                match directive {
+                    crate::refresh_policy::ReconnectDirective::ManualOnly => {
+                        self.wait_for_retry_request().await;
+                    }
+                    crate::refresh_policy::ReconnectDirective::Wait(wait) => {
+                        delay = RECONNECT_MIN_MS;
+                        self.wait_before_retry(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX))
+                            .await;
+                    }
+                    crate::refresh_policy::ReconnectDirective::Default => {
+                        delay = (delay * 2).min(RECONNECT_MAX_MS);
+                        self.wait_before_retry(delay).await;
+                    }
                 }
                 continue;
             }
@@ -2668,6 +2685,7 @@ impl SessionService {
                 .set(self.connection_generation.get().wrapping_add(1));
             *self.live_scope_applied.borrow_mut() = None;
             self.live_scope_retry.borrow_mut().reset();
+            self.live_scope_wake.notify_one();
             self.connect_resync_covered.set(false);
             let had_active = self.active.get_untracked();
             let is_reconnect = self.workspace_records.with_untracked(|w| !w.is_empty());
@@ -2690,7 +2708,8 @@ impl SessionService {
                 } else {
                     WorkspaceReloadPolicy::Always
                 };
-                let mut reload = std::pin::pin!(self.reload_sessions_with_policy(workspace_policy));
+                let mut reload =
+                    std::pin::pin!(self.reload_sessions_with_policy_result(workspace_policy));
                 loop {
                     tokio::select! {
                         listed = &mut reload => break Some(listed),
@@ -2705,7 +2724,7 @@ impl SessionService {
             if !self.alive.get() {
                 break;
             }
-            let Some(listed) = listed else {
+            let Some(listed_result) = listed else {
                 #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
                 crate::phone_control::on_transport_disconnected();
                 let web = self.web.clone();
@@ -2713,9 +2732,13 @@ impl SessionService {
                     .spawn(async move { web.transport().disconnect().await })
                     .await;
                 delay = RECONNECT_MIN_MS;
+                refusal_strikes = 0;
                 continue;
             };
-            if !listed && self.connection.get_untracked() == ConnectionState::Offline {
+            let listed = listed_result.is_ok();
+            if let Err(reload_error) = listed_result
+                && self.connection.get_untracked() == ConnectionState::Offline
+            {
                 // Do not enter the idle stream loop stuck in `Offline` when the
                 // initial session listing failed with a non-transient transport
                 // error; tear down the broken socket and reconnect.
@@ -2727,13 +2750,37 @@ impl SessionService {
                     .await;
                 if self.retry_now.get() {
                     delay = RECONNECT_MIN_MS;
+                    refusal_strikes = 0;
                     continue;
                 }
-                delay = (delay * 2).min(RECONNECT_MAX_MS);
-                self.wait_before_retry(delay).await;
+                let directive = reload_error.as_ref().map_or(
+                    crate::refresh_policy::ReconnectDirective::Default,
+                    |error| {
+                        crate::refresh_policy::reconnect_directive(
+                            error,
+                            &mut refusal_strikes,
+                            crate::refresh_policy::unix_now_ms(),
+                        )
+                    },
+                );
+                match directive {
+                    crate::refresh_policy::ReconnectDirective::ManualOnly => {
+                        self.wait_for_retry_request().await;
+                    }
+                    crate::refresh_policy::ReconnectDirective::Wait(wait) => {
+                        delay = RECONNECT_MIN_MS;
+                        self.wait_before_retry(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX))
+                            .await;
+                    }
+                    crate::refresh_policy::ReconnectDirective::Default => {
+                        delay = (delay * 2).min(RECONNECT_MAX_MS);
+                        self.wait_before_retry(delay).await;
+                    }
+                }
                 continue;
             }
             if listed {
+                refusal_strikes = 0;
                 // Clear any stale liveness-probe request raised while the old
                 // socket was tearing down; we just verified this fresh socket.
                 self.probe_now.set(false);
@@ -2951,11 +2998,6 @@ impl SessionService {
         }
     }
 
-    fn is_relay_traffic_limit_error(error: &BackendError) -> bool {
-        error.code == vibex_core::OFFICIAL_RELAY_TRAFFIC_LIMIT_EXCEEDED_CODE
-            || error.code == vibex_core::RelayErrorCode::TrafficLimitExceeded.as_str()
-    }
-
     /// Lists the runtime's sessions, workspaces, and sidebar layout.
     async fn reload_sessions(&self) -> bool {
         self.reload_sessions_with_options(true).await
@@ -2971,6 +3013,15 @@ impl SessionService {
     }
 
     async fn reload_sessions_with_policy(&self, workspace_policy: WorkspaceReloadPolicy) -> bool {
+        self.reload_sessions_with_policy_result(workspace_policy)
+            .await
+            .is_ok()
+    }
+
+    async fn reload_sessions_with_policy_result(
+        &self,
+        workspace_policy: WorkspaceReloadPolicy,
+    ) -> Result<(), Option<BackendError>> {
         let existing_spaces = self.workspace_records.get_untracked();
         let fetch_workspaces = match workspace_policy {
             WorkspaceReloadPolicy::Always => true,
@@ -3131,18 +3182,18 @@ impl SessionService {
                     self.reconcile_unknown_mutations();
                 }
                 self.refresh_active_palettes();
-                true
+                Ok(())
             }
             Ok(Err(error)) => {
                 self.handle_reload_sessions_error(&error);
-                false
+                Err(Some(error))
             }
             Err(error) => {
                 self.connection.set(ConnectionState::Offline);
                 self.connection_error.set(Some(
                     format!("listing the sessions did not finish: {error}").into(),
                 ));
-                false
+                Err(None)
             }
         }
     }
@@ -3719,7 +3770,9 @@ impl SessionService {
                             // Left to the heartbeat.
                             break;
                         };
-                        service.wait_live_scope_retry(retry_in, &next).await;
+                        service
+                            .wait_live_scope_retry(retry_in, &next, generation)
+                            .await;
                     }
                 }
             }
@@ -3777,13 +3830,14 @@ impl SessionService {
 
     /// Waits `delay` before retrying `failed`, or less when the wanted scope
     /// moves away from it, the socket changes, or the service stops.
-    async fn wait_live_scope_retry(&self, delay: Duration, failed: &LiveScope) {
+    async fn wait_live_scope_retry(&self, delay: Duration, failed: &LiveScope, generation: u64) {
         let mut sleep = timer(delay);
         loop {
             tokio::select! {
                 () = &mut sleep => break,
                 () = self.live_scope_wake.notified() => {
                     if !self.alive.get()
+                        || self.connection_generation.get() != generation
                         || self.connection.get_untracked() != ConnectionState::Online
                         || self.desired_live_scope() != *failed
                     {
@@ -26810,6 +26864,44 @@ mod background_send_reconciliation_tests {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 if sent.borrow().len() != 5 {
                     return Err("heartbeat re-sent an applied scope".to_owned());
+                }
+
+                // 3. Reconnect mid-retry: a sleeping retry on an old socket
+                // generation wakes immediately when a new socket takes over,
+                // instead of waiting out the old socket's 1–8 s sleep.
+                outcomes.borrow_mut().extend([
+                    Err(BackendError::failed("remote_rpc_timeout", "first timeout")),
+                    Err(BackendError::failed("remote_rpc_timeout", "second timeout")),
+                    Err(BackendError::failed("remote_rpc_timeout", "third timeout")),
+                    Ok(()),
+                ]);
+                *check.live_scope_applied.borrow_mut() = None;
+                check.sync_live_subscription();
+                // Wait for the first attempt to fail and enter wait_live_scope_retry.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let before_reconnect = sent.borrow().len();
+                if before_reconnect != 6 || !check.live_scope_sync_running.get() {
+                    return Err(format!(
+                        "expected sleeping retry before reconnect: sent={before_reconnect} running={}",
+                        check.live_scope_sync_running.get()
+                    ));
+                }
+                // Simulate fast reconnect while still Online with the same desired scope.
+                outcomes.borrow_mut().clear();
+                outcomes.borrow_mut().push_back(Ok(()));
+                check
+                    .connection_generation
+                    .set(check.connection_generation.get().wrapping_add(1));
+                *check.live_scope_applied.borrow_mut() = None;
+                check.live_scope_retry.borrow_mut().reset();
+                check.live_scope_wake.notify_one();
+                check.sync_live_subscription();
+                // Must land well under the 1 s retry sleep.
+                if !settle(foreground.clone(), Duration::from_millis(400)).await {
+                    return Err(format!(
+                        "reconnect did not wake sleeping live-scope retry: sent={}",
+                        sent.borrow().len()
+                    ));
                 }
                 Ok(())
             }

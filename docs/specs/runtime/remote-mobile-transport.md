@@ -191,29 +191,43 @@ CredentialStore / ClientIdentityStore
   jitter, at most five automatic retries, reset on success. Relay or gateway
   rate limits (`remote_rate_limited`, `relay_rate_limit`,
   `relay_bandwidth_limit`, `relay_queue_limit`, `relay_connection_limit`,
+  `relay_network_blocked`, `relay_daily_allowance_exhausted`, and
   traffic-limit codes) hold every later catalog read back for 30 s doubling to
-  10 min and are never retried automatically. Every backoff also delays
+  10 min and are never retried automatically; a spent daily allowance also
+  holds catalog reads, live-scope re-drives, and reconnect attempts until the
+  next 00:00 UTC (cleared on a later success or manual retry), and
+  `relay_network_blocked` backs off the reconnect loop on the same 30 s–10 min
+  ladder instead of retrying every 15 s. Every backoff also delays
   invalidation-driven reads.
 - Mobile honours `Lagged` refetch hints: a `sidebar` lag re-reads the catalog, a
   `file`/`git`/management lag only stales (or reloads a visible) panel, an
-  `agent_session` lag re-reads the open transcript from its trailing turn, and
-  a `runtime` lag re-reads the open session's runtime selection once. Lags
-  arriving within 150 ms are merged into one refetch per stream. The
-  `ResyncRequired` notices a reconnect handshake queues ahead of every other
-  event are answered by the reconnect's own catalog and transcript reads, not
-  re-read again. A lag never flips the connection banner to connecting.
-- Resume, screen-on, and user-present wakes are merged into one per 5 s. A
-  healthy socket is probed; the catalog is read only in the foreground and
-  only when the socket was rebuilt since the last successful read or that read
-  is older than 30 s. A network change still forces a reconnect.
+  `agent_session` lag re-reads the open transcript from its trailing turn
+  (tracking up to 16 distinct lagged sessions per 150 ms batch before falling
+  back to an unnamed refetch of the open session), and a `runtime` lag re-reads
+  the open session's runtime selection once. Lags arriving within 150 ms are
+  merged into one refetch per stream. The `ResyncRequired` notices a reconnect
+  handshake queues ahead of every other event are answered by the reconnect's
+  own catalog and transcript reads, not re-read again. A lag never flips the
+  connection banner to connecting.
+- Resume, screen-on, and user-present wakes dedup the socket probe and the
+  foreground catalog read in separate 5 s windows: a background screen-on
+  `ProbeOnly` wake does not suppress an unlock 1–4 s later (`RefreshOnly` when
+  the catalog is stale, without probing the socket a second time). A healthy
+  socket is probed; the catalog is read only in the foreground and only when
+  the socket was rebuilt since the last successful read or that read is older
+  than 30 s. A network change still forces a reconnect.
 - After the reconnect listing, mobile narrows the handshake's all-sessions
   subscription with a re-subscribe (no cursors, so no resync): in the
   foreground every topic with `session_ids = [open session]` (`[]` on the
   list); in the background `session_ids = []` and no `runtime`, `terminal`,
-  `file`, or `git` topics. When a scope the runtime accepted brings back the
-  open session or the panel topics, mobile re-reads the open session's
-  trailing turn and stales Files, Git, and runtime caches. Runtimes that
-  predate `session_ids` ignore it and keep streaming every session.
+  `file`, or `git` topics. A failed scope update is retried inline up to four
+  times (1 / 2 / 4 / 8 s, waking early on wanted-scope change or socket
+  generation change), and thereafter — or immediately for rate-limited
+  refusals — re-driven on successful heartbeats via `LiveScopeRetry` (capped
+  at 300 s, reset on success or new socket). When a scope the runtime accepted
+  brings back the open session or the panel topics, mobile re-reads the open
+  session's trailing turn and stales Files, Git, and runtime caches. Runtimes
+  that predate `session_ids` ignore it and keep streaming every session.
 - Terminal frames preserve raw bytes and validate stream id, generation,
   sequence, checksum, bounded buffering, and rebuild/reset conditions. File
   chunks validate transfer id, sequence, offset, per-chunk SHA-256, total size,
