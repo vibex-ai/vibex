@@ -7,14 +7,14 @@
 //! - Borderless `surface_subtle` Markdown plates via `nsh_base::text_view`
 //! - Clean unified diff viewer with line-anchored local review drafts
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_core::{
     ChangeRequestDetail, ChangeRequestState, ChangeRequestSummary, CheckRollupState, ForgeComment,
-    ForgeReview, ReviewEvent,
+    ForgeDiffFile, ForgeReview, ReviewEvent,
 };
 use vibex_ui::{
     PrStackInfo, build_quote_diff_snippet, build_quote_review_thread_snippet, compute_pr_stacks,
@@ -29,6 +29,7 @@ use crate::{
         markdown_view, menu_row, muted_chip, pr_state_color, pr_state_label, primary_btn,
         review_decision_label, secondary_btn, status_pill, user_avatar,
     },
+    diff_syntax::{highlight_line, token_color},
     icons,
     theme::{ForgeTheme, with_alpha},
 };
@@ -41,6 +42,10 @@ pub struct PrDetailSignals {
     pub draft_target_line: Signal<Option<u32>>,
     pub draft_target_side: Signal<Option<String>>,
     pub draft_body: Signal<String>,
+    pub file_tree_filter: Signal<String>,
+    pub focused_diff_file: Signal<Option<String>>,
+    pub expanded_diff_files: Signal<HashSet<String>>,
+    pub collapsed_dirs: Signal<HashSet<String>>,
 }
 
 impl PrDetailSignals {
@@ -52,6 +57,10 @@ impl PrDetailSignals {
             draft_target_line: signal(None),
             draft_target_side: signal(None),
             draft_body: signal(String::new()),
+            file_tree_filter: signal(String::new()),
+            focused_diff_file: signal(None),
+            expanded_diff_files: signal(HashSet::new()),
+            collapsed_dirs: signal(HashSet::new()),
         }
     }
 
@@ -61,6 +70,10 @@ impl PrDetailSignals {
         self.draft_target_line.set(None);
         self.draft_target_side.set(None);
         self.draft_body.set(String::new());
+        self.file_tree_filter.set(String::new());
+        self.focused_diff_file.set(None);
+        self.expanded_diff_files.set(HashSet::new());
+        self.collapsed_dirs.set(HashSet::new());
     }
 }
 
@@ -552,15 +565,52 @@ pub fn render_pr_detail(
                 .child(main_col)
         }
         PrSubTab::Files => {
-            main_col = render_pr_files(main_col, detail, snap, theme, bridge.clone(), signals);
+            main_col = render_pr_files(
+                main_col,
+                detail,
+                snap,
+                theme,
+                bridge.clone(),
+                signals,
+                show_inspector,
+            );
             view()
                 .w_full()
-                .max_w(px(1140.0))
-                .px(px(24.0))
-                .py(px(20.0))
+                .max_w(px(1200.0))
+                .px(px(22.0))
+                .py(px(18.0))
                 .flex_col()
                 .child(main_col)
         }
+    };
+
+    let show_file_tree_split =
+        snap.pr_sub_tab == PrSubTab::Files && show_inspector && !snap.selected_pr_diff.is_empty();
+
+    let body_stage: AnyElement = if show_file_tree_split {
+        view()
+            .flex_1()
+            .w_full()
+            .min_h(px(0.0))
+            .min_w(px(0.0))
+            .flex_row()
+            .child(render_pr_file_tree(snap, theme, signals))
+            .child(
+                scroll()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .min_w(px(0.0))
+                    .h_full()
+                    .child(scroll_content),
+            )
+            .into_element()
+    } else {
+        scroll()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .child(scroll_content)
+            .into_element()
     };
 
     let show_sticky_review_bar =
@@ -575,13 +625,7 @@ pub fn render_pr_detail(
         .flex_col()
         .bg(theme.canvas_bg)
         .child(header)
-        .child(
-            scroll()
-                .flex_1()
-                .min_h(px(0.0))
-                .w_full()
-                .child(scroll_content),
-        );
+        .child(body_stage);
 
     if show_sticky_review_bar {
         let draft_count = snap.selected_pr_drafts.len();
@@ -2074,6 +2118,403 @@ fn render_pr_checks(
     col
 }
 
+fn diff_status_badge_meta(status: &str, theme: ForgeTheme) -> (&'static str, Hsla) {
+    match status.to_ascii_lowercase().as_str() {
+        "added" | "a" => ("A", theme.success),
+        "removed" | "deleted" | "d" => ("D", theme.danger),
+        "renamed" | "copied" | "r" => ("R", theme.merged),
+        _ => ("M", theme.info),
+    }
+}
+
+fn split_dir_and_name(path: &str) -> (&str, &str) {
+    match path.rsplit_once('/') {
+        Some((dir, name)) => (dir, name),
+        None => ("", path),
+    }
+}
+
+fn render_pr_file_tree(
+    snap: &ForgeHubSnapshot,
+    theme: ForgeTheme,
+    signals: PrDetailSignals,
+) -> impl IntoElement {
+    let locale = snap.locale;
+    let filter_val = signals.file_tree_filter.get();
+    let filter_lower = filter_val.trim().to_ascii_lowercase();
+    let focused = signals.focused_diff_file.get();
+    let collapsed_dirs = signals.collapsed_dirs.get();
+
+    let total_files = snap.selected_pr_diff.len();
+    let viewed_count = snap.selected_pr_diff.iter().filter(|f| f.viewed).count();
+    let total_add: u32 = snap.selected_pr_diff.iter().map(|f| f.additions).sum();
+    let total_del: u32 = snap.selected_pr_diff.iter().map(|f| f.deletions).sum();
+
+    let filtered_files: Vec<&ForgeDiffFile> = snap
+        .selected_pr_diff
+        .iter()
+        .filter(|f| filter_lower.is_empty() || f.path.to_ascii_lowercase().contains(&filter_lower))
+        .collect();
+
+    // Group files by parent directory while preserving clean alphabetical ordering.
+    let mut dirs: BTreeMap<String, Vec<&ForgeDiffFile>> = BTreeMap::new();
+    for file in &filtered_files {
+        let (dir, _) = split_dir_and_name(&file.path);
+        dirs.entry(dir.to_string()).or_default().push(*file);
+    }
+
+    let search_bar = view()
+        .w_full()
+        .h(px(30.0))
+        .px(px(8.0))
+        .rounded(px(7.5))
+        .bg(theme.input_bg)
+        .border(px(1.0))
+        .border_color(theme.border_subtle)
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            svg(icons::search())
+                .size(px(12.5))
+                .text_color(theme.fg_muted),
+        )
+        .child(
+            view().flex_1().min_w(px(0.0)).child(
+                input()
+                    .w_full()
+                    .value(filter_val.clone())
+                    .placeholder(locale.tr("Filter files", "筛选文件", "篩選檔案"))
+                    .placeholder_color(theme.fg_muted)
+                    .caret_color(theme.fg)
+                    .text_size(px(12.0))
+                    .text_color(theme.fg)
+                    .on_change(move |v: &str| {
+                        signals.file_tree_filter.set(v.to_string());
+                    }),
+            ),
+        )
+        .child(if !filter_val.trim().is_empty() {
+            icon_btn(
+                icons::x_mark(),
+                18.0,
+                11.0,
+                theme.fg_muted,
+                None,
+                false,
+                theme,
+                move || signals.file_tree_filter.set(String::new()),
+            )
+            .into_element()
+        } else {
+            view().into_element()
+        });
+
+    let all_selected = focused.is_none();
+    let mut tree_col = view().w_full().flex_col().p(px(8.0)).gap(px(2.0)).child(
+        button()
+            .on_press(move || signals.focused_diff_file.set(None))
+            .w_full()
+            .px(px(8.0))
+            .py(px(6.5))
+            .rounded(px(7.0))
+            .bg(if all_selected {
+                theme.surface_active
+            } else {
+                rgba(0x00000000).into()
+            })
+            .hover(move |s| {
+                s.bg(if all_selected {
+                    theme.surface_active
+                } else {
+                    theme.surface_hover
+                })
+            })
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .min_w(px(0.0))
+                    .child(
+                        svg(icons::layers())
+                            .size(px(12.5))
+                            .flex_shrink_0()
+                            .text_color(if all_selected {
+                                theme.fg
+                            } else {
+                                theme.fg_muted
+                            }),
+                    )
+                    .child(
+                        text(locale.tr_fmt(
+                            "All files ({n})",
+                            "全部文件 ({n})",
+                            "全部檔案 ({n})",
+                            &[("n", total_files.to_string())],
+                        ))
+                        .text_size(px(12.0))
+                        .font_weight(if all_selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if all_selected {
+                            theme.fg
+                        } else {
+                            theme.fg_secondary
+                        })
+                        .truncate(),
+                    ),
+            )
+            .child(
+                text(format!("{viewed_count}/{total_files}"))
+                    .flex_shrink_0()
+                    .text_size(px(10.5))
+                    .text_color(theme.fg_muted),
+            ),
+    );
+
+    if filtered_files.is_empty() {
+        tree_col = tree_col.child(
+            view().w_full().py(px(18.0)).items_center().child(
+                text(locale.tr("No matching files", "无匹配文件", "無符合檔案"))
+                    .text_size(px(11.5))
+                    .text_color(theme.fg_muted),
+            ),
+        );
+    }
+
+    for (dir_path, dir_files) in dirs {
+        let is_root = dir_path.is_empty();
+        let is_collapsed = !is_root && collapsed_dirs.contains(&dir_path);
+
+        if !is_root {
+            let dir_key = dir_path.clone();
+            tree_col = tree_col.child(
+                button()
+                    .on_press(move || {
+                        let mut next = signals.collapsed_dirs.get_untracked();
+                        if !next.remove(&dir_key) {
+                            next.insert(dir_key.clone());
+                        }
+                        signals.collapsed_dirs.set(next);
+                    })
+                    .w_full()
+                    .mt(px(4.0))
+                    .px(px(6.0))
+                    .py(px(4.5))
+                    .rounded(px(6.0))
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        svg(if is_collapsed {
+                            icons::chevron_right()
+                        } else {
+                            icons::chevron_down()
+                        })
+                        .size(px(11.0))
+                        .flex_shrink_0()
+                        .text_color(theme.fg_muted),
+                    )
+                    .child(
+                        svg(icons::folder())
+                            .size(px(12.0))
+                            .flex_shrink_0()
+                            .text_color(theme.fg_muted),
+                    )
+                    .child(
+                        text(dir_path.clone())
+                            .flex_1()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg_muted)
+                            .truncate(),
+                    ),
+            );
+        }
+
+        if !is_collapsed {
+            for file in dir_files {
+                let path = file.path.clone();
+                let (_, file_name) = split_dir_and_name(&path);
+                let is_selected = focused.as_deref() == Some(path.as_str());
+                let (badge_letter, badge_color) = diff_status_badge_meta(&file.status, theme);
+                let click_path = path.clone();
+
+                let mut file_row = button()
+                    .on_press(move || {
+                        if signals.focused_diff_file.get_untracked().as_deref()
+                            == Some(click_path.as_str())
+                        {
+                            signals.focused_diff_file.set(None);
+                        } else {
+                            signals.focused_diff_file.set(Some(click_path.clone()));
+                        }
+                    })
+                    .w_full()
+                    .pl(px(if is_root { 8.0 } else { 20.0 }))
+                    .pr(px(7.0))
+                    .py(px(5.5))
+                    .rounded(px(6.5))
+                    .bg(if is_selected {
+                        theme.surface_active
+                    } else {
+                        rgba(0x00000000).into()
+                    })
+                    .hover(move |s| {
+                        s.bg(if is_selected {
+                            theme.surface_active
+                        } else {
+                            theme.surface_hover
+                        })
+                    })
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                view()
+                                    .size(px(16.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(4.0))
+                                    .bg(with_alpha(
+                                        badge_color,
+                                        if theme.dark { 0.18 } else { 0.13 },
+                                    ))
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        text(badge_letter)
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(badge_color),
+                                    ),
+                            )
+                            .child(
+                                text(file_name.to_string())
+                                    .flex_1()
+                                    .text_size(px(12.0))
+                                    .font_weight(if is_selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if file.viewed && !is_selected {
+                                        theme.fg_muted
+                                    } else {
+                                        theme.fg
+                                    })
+                                    .truncate(),
+                            ),
+                    );
+
+                let mut right_meta = view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .flex_shrink_0();
+
+                if file.viewed {
+                    right_meta = right_meta
+                        .child(svg(icons::check()).size(px(11.0)).text_color(theme.success));
+                }
+                if file.additions > 0 {
+                    right_meta = right_meta.child(
+                        text(format!("+{}", file.additions))
+                            .text_size(px(10.5))
+                            .text_color(theme.success),
+                    );
+                }
+                if file.deletions > 0 {
+                    right_meta = right_meta.child(
+                        text(format!("-{}", file.deletions))
+                            .text_size(px(10.5))
+                            .text_color(theme.danger),
+                    );
+                }
+
+                file_row = file_row.child(right_meta);
+                tree_col = tree_col.child(file_row);
+            }
+        }
+    }
+
+    view()
+        .w(px(252.0))
+        .h_full()
+        .flex_shrink_0()
+        .bg(theme.sidebar_bg)
+        .border_r(px(1.0))
+        .border_color(theme.border_subtle)
+        .flex_col()
+        .child(
+            view()
+                .w_full()
+                .p(px(10.0))
+                .border_b(px(1.0))
+                .border_color(theme.border_subtle)
+                .child(search_bar),
+        )
+        .child(scroll().flex_1().min_h(px(0.0)).w_full().child(tree_col))
+        .child(
+            view()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(12.0))
+                .py(px(8.0))
+                .border_t(px(1.0))
+                .border_color(theme.border_subtle)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text(locale.tr_fmt(
+                        "{v}/{t} viewed",
+                        "已阅 {v}/{t}",
+                        "已閱 {v}/{t}",
+                        &[
+                            ("v", viewed_count.to_string()),
+                            ("t", total_files.to_string()),
+                        ],
+                    ))
+                    .text_size(px(11.0))
+                    .text_color(theme.fg_muted),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            text(format!("+{total_add}"))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.success),
+                        )
+                        .child(
+                            text(format!("-{total_del}"))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.danger),
+                        ),
+                ),
+        )
+}
+
 fn render_pr_files(
     mut col: View,
     detail: &ChangeRequestDetail,
@@ -2081,6 +2522,7 @@ fn render_pr_files(
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
     signals: PrDetailSignals,
+    show_tree_sidebar: bool,
 ) -> View {
     let locale = snap.locale;
     let pr_num = detail.summary.number;
@@ -2164,33 +2606,219 @@ fn render_pr_files(
 
     let viewed_count = snap.selected_pr_diff.iter().filter(|f| f.viewed).count();
     let total_files = snap.selected_pr_diff.len();
-    col = col.child(
-        view()
+    let focused_file = signals.focused_diff_file.get();
+    let filter_val = signals.file_tree_filter.get();
+    let filter_lower = filter_val.trim().to_ascii_lowercase();
+    let expanded_files = signals.expanded_diff_files.get();
+
+    // Compact inline file selector when viewport is too narrow for the left tree sidebar.
+    if !show_tree_sidebar {
+        let mut narrow_bar = view()
             .w_full()
             .flex_row()
             .items_center()
-            .justify_between()
+            .flex_wrap()
+            .gap(px(6.0))
             .child(
-                text(locale.tr_fmt(
-                    "{v} of {t} files viewed · click any diff line to add a note",
-                    "已审阅 {v} / {t} 个文件 · 点击任意代码行可添加批注",
-                    "已審閱 {v} / {t} 個檔案 · 點擊任意程式碼行可新增批註",
-                    &[
-                        ("v", viewed_count.to_string()),
-                        ("t", total_files.to_string()),
-                    ],
-                ))
-                .text_size(px(12.0))
-                .text_color(theme.fg_muted),
-            ),
-    );
+                view()
+                    .w(px(190.0))
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(7.0))
+                    .bg(theme.input_bg)
+                    .border(px(1.0))
+                    .border_color(theme.border_subtle)
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        svg(icons::search())
+                            .size(px(12.0))
+                            .text_color(theme.fg_muted),
+                    )
+                    .child(
+                        view().flex_1().min_w(px(0.0)).child(
+                            input()
+                                .w_full()
+                                .value(filter_val.clone())
+                                .placeholder(locale.tr("Filter files", "筛选文件", "篩選檔案"))
+                                .placeholder_color(theme.fg_muted)
+                                .caret_color(theme.fg)
+                                .text_size(px(11.5))
+                                .text_color(theme.fg)
+                                .on_change(move |v: &str| {
+                                    signals.file_tree_filter.set(v.to_string());
+                                }),
+                        ),
+                    ),
+            );
+        if focused_file.is_some() {
+            narrow_bar = narrow_bar.child(ghost_btn(
+                locale.tr("All files", "全部文件", "全部檔案"),
+                None,
+                false,
+                false,
+                theme,
+                move || signals.focused_diff_file.set(None),
+            ));
+        }
+        col = col.child(narrow_bar);
+    }
+
+    // Top summary bar / focused file navigation bar
+    if let Some(ref focused_path) = focused_file {
+        let idx_opt = snap
+            .selected_pr_diff
+            .iter()
+            .position(|f| f.path == *focused_path);
+        let prev_path = idx_opt
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|i| snap.selected_pr_diff.get(i))
+            .map(|f| f.path.clone());
+        let next_path = idx_opt
+            .and_then(|i| snap.selected_pr_diff.get(i + 1))
+            .map(|f| f.path.clone());
+        let pos_label = idx_opt
+            .map(|i| format!("{} / {}", i + 1, total_files))
+            .unwrap_or_default();
+
+        let mut nav_actions = view()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .flex_shrink_0();
+
+        if let Some(prev) = prev_path {
+            nav_actions = nav_actions.child(ghost_btn(
+                locale.tr("Prev", "上一个", "上一個"),
+                None,
+                false,
+                false,
+                theme,
+                move || signals.focused_diff_file.set(Some(prev.clone())),
+            ));
+        }
+        if let Some(next) = next_path {
+            nav_actions = nav_actions.child(ghost_btn(
+                locale.tr("Next", "下一个", "下一個"),
+                None,
+                false,
+                false,
+                theme,
+                move || signals.focused_diff_file.set(Some(next.clone())),
+            ));
+        }
+        nav_actions = nav_actions.child(ghost_btn(
+            locale.tr("Show all", "显示全部", "顯示全部"),
+            None,
+            false,
+            false,
+            theme,
+            move || signals.focused_diff_file.set(None),
+        ));
+
+        col = col.child(
+            view()
+                .w_full()
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(9.0))
+                .bg(with_alpha(theme.info, if theme.dark { 0.12 } else { 0.08 }))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(muted_chip(pos_label, theme))
+                        .child(
+                            text(focused_path.clone())
+                                .flex_1()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg)
+                                .truncate(),
+                        ),
+                )
+                .child(nav_actions),
+        );
+    } else {
+        col = col.child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text(locale.tr_fmt(
+                        "{v} of {t} files viewed · click any diff line to add a note",
+                        "已审阅 {v} / {t} 个文件 · 点击任意代码行可添加批注",
+                        "已審閱 {v} / {t} 個檔案 · 點擊任意程式碼行可新增批註",
+                        &[
+                            ("v", viewed_count.to_string()),
+                            ("t", total_files.to_string()),
+                        ],
+                    ))
+                    .text_size(px(12.0))
+                    .text_color(theme.fg_muted),
+                ),
+        );
+    }
+
+    let code_font: SharedString = snap
+        .appearance
+        .code_font_family
+        .as_deref()
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
+        .map(|f| SharedString::from(f.to_string()))
+        .unwrap_or_else(|| SharedString::from("monospace"));
+    let code_px = (snap.appearance.code_font_base_px() - 0.5).clamp(10.5, 16.0);
+    let line_h = (code_px * 1.52).round();
 
     let active_draft_file = signals.draft_target_file.get();
+    let visible_files: Vec<&ForgeDiffFile> = snap
+        .selected_pr_diff
+        .iter()
+        .filter(|file| {
+            if let Some(ref target) = focused_file {
+                file.path == *target
+            } else {
+                filter_lower.is_empty() || file.path.to_ascii_lowercase().contains(&filter_lower)
+            }
+        })
+        .collect();
 
-    for file in &snap.selected_pr_diff {
+    if visible_files.is_empty() {
+        return col.child(
+            view().w_full().py(px(28.0)).items_center().child(
+                text(locale.tr(
+                    "No files match the current filter",
+                    "当前筛选条件下无匹配文件",
+                    "目前篩選條件下無符合檔案",
+                ))
+                .text_size(px(12.5))
+                .text_color(theme.fg_muted),
+            ),
+        );
+    }
+
+    for file in visible_files {
         let path = file.path.clone();
         let viewed = file.viewed;
         let is_drafting = active_draft_file.as_deref() == Some(path.as_str());
+        let is_focused = focused_file.as_deref() == Some(path.as_str());
+        let is_expanded_full = is_focused || expanded_files.contains(&path);
+        let (badge_letter, badge_color) = diff_status_badge_meta(&file.status, theme);
+        let display_path = match file.previous_path.as_deref() {
+            Some(prev) if !prev.is_empty() && prev != path => format!("{prev} -> {path}"),
+            _ => path.clone(),
+        };
         let patch_preview: String = file
             .patch
             .as_deref()
@@ -2232,14 +2860,28 @@ fn render_pr_files(
                             .min_w(px(0.0))
                             .flex_1()
                             .child(
-                                svg(icons::file_code())
-                                    .size(px(13.5))
-                                    .text_color(theme.fg_muted),
+                                view()
+                                    .size(px(18.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(4.5))
+                                    .bg(with_alpha(
+                                        badge_color,
+                                        if theme.dark { 0.18 } else { 0.13 },
+                                    ))
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        text(badge_letter)
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(badge_color),
+                                    ),
                             )
                             .child(
-                                text(path.clone())
+                                text(display_path)
                                     .flex_1()
-                                    .text_size(px(12.5))
+                                    .font_family(code_font.clone())
+                                    .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if viewed { theme.fg_muted } else { theme.fg })
                                     .truncate(),
@@ -2253,11 +2895,13 @@ fn render_pr_files(
                                     .child(
                                         text(format!("+{}", file.additions))
                                             .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.success),
                                     )
                                     .child(
                                         text(format!("-{}", file.deletions))
                                             .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.danger),
                                     ),
                             ),
@@ -2414,28 +3058,78 @@ fn render_pr_files(
             file_card = file_card.child(draft_row);
         }
 
-        if !viewed {
-            let lines = parse_diff_lines(file.patch.as_deref().unwrap_or(""), 160);
-            let mut diff_rows = view().w_full().flex_col().py(px(4.0));
+        if !viewed || is_focused {
+            let max_lines = if is_expanded_full { 2500 } else { 160 };
+            let (lines, remaining_lines) =
+                parse_diff_lines(file.patch.as_deref().unwrap_or(""), max_lines);
+            let mut diff_rows = view().w_full().flex_col().py(px(3.0));
+
             for dl in lines {
                 let row_bg: Hsla = match dl.kind {
                     DiffLineKind::Added => {
-                        with_alpha(theme.success, if theme.dark { 0.13 } else { 0.10 })
+                        with_alpha(theme.success, if theme.dark { 0.14 } else { 0.10 })
                     }
                     DiffLineKind::Removed => {
-                        with_alpha(theme.danger, if theme.dark { 0.13 } else { 0.10 })
+                        with_alpha(theme.danger, if theme.dark { 0.14 } else { 0.10 })
                     }
-                    DiffLineKind::Hunk => theme.surface_subtle,
+                    DiffLineKind::Hunk => {
+                        with_alpha(theme.info, if theme.dark { 0.10 } else { 0.06 })
+                    }
                     DiffLineKind::Context => rgba(0x00000000).into(),
                 };
-                let row_fg = match dl.kind {
-                    DiffLineKind::Hunk => theme.fg_muted,
-                    _ => theme.fg,
-                };
-                let line_num_str = dl.line_number.map(|n| n.to_string()).unwrap_or_default();
+                let old_str = dl.old_line.map(|n| n.to_string()).unwrap_or_default();
+                let new_str = dl.new_line.map(|n| n.to_string()).unwrap_or_default();
                 let fp = path.clone();
-                let ln = dl.line_number;
+                let ln = dl.anchor_line;
                 let side = dl.side;
+
+                let code_cell: AnyElement = if dl.kind == DiffLineKind::Hunk {
+                    text(dl.code)
+                        .flex_shrink_0()
+                        .font_family(code_font.clone())
+                        .text_size(px(code_px - 0.5))
+                        .line_height(px(line_h))
+                        .text_color(theme.info)
+                        .into_element()
+                } else {
+                    let sign_color = match dl.kind {
+                        DiffLineKind::Added => theme.success,
+                        DiffLineKind::Removed => theme.danger,
+                        _ => theme.fg_muted,
+                    };
+                    let tokens = highlight_line(&path, &dl.code);
+                    let mut span_row = view().flex_row().items_center().flex_shrink_0().child(
+                        text(dl.prefix.to_string())
+                            .w(px(14.0))
+                            .flex_shrink_0()
+                            .font_family(code_font.clone())
+                            .text_size(px(code_px))
+                            .line_height(px(line_h))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(sign_color),
+                    );
+                    if tokens.is_empty() {
+                        span_row = span_row.child(
+                            text(" ")
+                                .flex_shrink_0()
+                                .font_family(code_font.clone())
+                                .text_size(px(code_px))
+                                .line_height(px(line_h)),
+                        );
+                    } else {
+                        for tok in tokens {
+                            span_row = span_row.child(
+                                text(tok.text)
+                                    .flex_shrink_0()
+                                    .font_family(code_font.clone())
+                                    .text_size(px(code_px))
+                                    .line_height(px(line_h))
+                                    .text_color(token_color(tok.kind, theme)),
+                            );
+                        }
+                    }
+                    span_row.into_element()
+                };
 
                 diff_rows = diff_rows.child(
                     button()
@@ -2448,11 +3142,11 @@ fn render_pr_files(
                         })
                         .w_full()
                         .px(px(10.0))
-                        .py(px(1.5))
+                        .py(px(1.0))
                         .bg(row_bg)
                         .flex_row()
-                        .items_start()
-                        .gap(px(10.0))
+                        .items_center()
+                        .gap(px(6.0))
                         .hover(move |s| {
                             if ln.is_some() {
                                 s.bg(theme.surface_hover)
@@ -2461,18 +3155,56 @@ fn render_pr_files(
                             }
                         })
                         .child(
-                            text(line_num_str)
-                                .w(px(36.0))
+                            text(old_str)
+                                .w(px(34.0))
                                 .flex_shrink_0()
-                                .text_size(px(11.0))
-                                .text_color(theme.fg_muted),
+                                .font_family(code_font.clone())
+                                .text_size(px(10.5))
+                                .line_height(px(line_h))
+                                .text_color(with_alpha(theme.fg_muted, 0.80)),
                         )
                         .child(
-                            text(dl.text)
-                                .flex_1()
-                                .text_size(px(12.0))
-                                .line_height(px(18.0))
-                                .text_color(row_fg),
+                            text(new_str)
+                                .w(px(34.0))
+                                .flex_shrink_0()
+                                .font_family(code_font.clone())
+                                .text_size(px(10.5))
+                                .line_height(px(line_h))
+                                .text_color(with_alpha(theme.fg_muted, 0.80)),
+                        )
+                        .child(code_cell),
+                );
+            }
+
+            if remaining_lines > 0 {
+                let p_expand = path.clone();
+                diff_rows = diff_rows.child(
+                    button()
+                        .on_press(move || {
+                            let mut next = signals.expanded_diff_files.get_untracked();
+                            next.insert(p_expand.clone());
+                            signals.expanded_diff_files.set(next);
+                        })
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .border_t(px(1.0))
+                        .border_color(theme.border_subtle)
+                        .bg(theme.surface_subtle)
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            text(locale.tr_fmt(
+                                "Show full diff ({n} more lines)",
+                                "展开完整 Diff（剩余 {n} 行）",
+                                "展開完整 Diff（剩餘 {n} 行）",
+                                &[("n", remaining_lines.to_string())],
+                            ))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.info),
                         ),
                 );
             }
@@ -2565,9 +3297,12 @@ enum DiffLineKind {
 
 struct ParsedDiffLine {
     kind: DiffLineKind,
-    line_number: Option<u32>,
+    old_line: Option<u32>,
+    new_line: Option<u32>,
+    anchor_line: Option<u32>,
     side: &'static str,
-    text: String,
+    prefix: char,
+    code: String,
 }
 
 fn parse_hunk_start(token: &str, prefix: char) -> Option<u32> {
@@ -2576,20 +3311,20 @@ fn parse_hunk_start(token: &str, prefix: char) -> Option<u32> {
     num_str.parse::<u32>().ok()
 }
 
-fn parse_diff_lines(patch: &str, max_lines: usize) -> Vec<ParsedDiffLine> {
+fn expand_diff_tabs(text: &str) -> String {
+    text.replace('\t', "    ")
+}
+
+fn parse_diff_lines(patch: &str, max_lines: usize) -> (Vec<ParsedDiffLine>, usize) {
     let mut out = Vec::new();
+    let mut remaining: usize = 0;
     let mut old_line: u32 = 0;
     let mut new_line: u32 = 0;
 
     for raw in patch.lines() {
         if out.len() >= max_lines {
-            out.push(ParsedDiffLine {
-                kind: DiffLineKind::Hunk,
-                line_number: None,
-                side: "RIGHT",
-                text: format!("… diff truncated at {max_lines} lines"),
-            });
-            break;
+            remaining = remaining.saturating_add(1);
+            continue;
         }
         if raw.starts_with("@@") {
             for tok in raw.split_whitespace() {
@@ -2601,45 +3336,69 @@ fn parse_diff_lines(patch: &str, max_lines: usize) -> Vec<ParsedDiffLine> {
             }
             out.push(ParsedDiffLine {
                 kind: DiffLineKind::Hunk,
-                line_number: None,
+                old_line: None,
+                new_line: None,
+                anchor_line: None,
                 side: "RIGHT",
-                text: raw.to_string(),
+                prefix: '\0',
+                code: raw.to_string(),
             });
-        } else if raw.starts_with('+') && !raw.starts_with("+++") {
+        } else if let Some(body) = raw.strip_prefix('+').filter(|_| !raw.starts_with("+++")) {
             let ln = if new_line > 0 { Some(new_line) } else { None };
             if new_line > 0 {
                 new_line = new_line.saturating_add(1);
             }
             out.push(ParsedDiffLine {
                 kind: DiffLineKind::Added,
-                line_number: ln,
+                old_line: None,
+                new_line: ln,
+                anchor_line: ln,
                 side: "RIGHT",
-                text: raw.to_string(),
+                prefix: '+',
+                code: expand_diff_tabs(body),
             });
-        } else if raw.starts_with('-') && !raw.starts_with("---") {
+        } else if let Some(body) = raw.strip_prefix('-').filter(|_| !raw.starts_with("---")) {
             let ln = if old_line > 0 { Some(old_line) } else { None };
             if old_line > 0 {
                 old_line = old_line.saturating_add(1);
             }
             out.push(ParsedDiffLine {
                 kind: DiffLineKind::Removed,
-                line_number: ln,
+                old_line: ln,
+                new_line: None,
+                anchor_line: ln,
                 side: "LEFT",
-                text: raw.to_string(),
+                prefix: '-',
+                code: expand_diff_tabs(body),
+            });
+        } else if raw.starts_with('\\') {
+            out.push(ParsedDiffLine {
+                kind: DiffLineKind::Context,
+                old_line: None,
+                new_line: None,
+                anchor_line: None,
+                side: "RIGHT",
+                prefix: ' ',
+                code: expand_diff_tabs(raw),
             });
         } else {
-            let ln = if new_line > 0 { Some(new_line) } else { None };
+            let cur_old = if old_line > 0 { Some(old_line) } else { None };
+            let cur_new = if new_line > 0 { Some(new_line) } else { None };
             if old_line > 0 {
                 old_line = old_line.saturating_add(1);
             }
             if new_line > 0 {
                 new_line = new_line.saturating_add(1);
             }
+            let body = raw.strip_prefix(' ').unwrap_or(raw);
             out.push(ParsedDiffLine {
                 kind: DiffLineKind::Context,
-                line_number: ln,
+                old_line: cur_old,
+                new_line: cur_new,
+                anchor_line: cur_new,
                 side: "RIGHT",
-                text: raw.to_string(),
+                prefix: ' ',
+                code: expand_diff_tabs(body),
             });
         }
     }
@@ -2647,12 +3406,15 @@ fn parse_diff_lines(patch: &str, max_lines: usize) -> Vec<ParsedDiffLine> {
     if out.is_empty() {
         out.push(ParsedDiffLine {
             kind: DiffLineKind::Context,
-            line_number: None,
+            old_line: None,
+            new_line: None,
+            anchor_line: None,
             side: "RIGHT",
-            text: "(no text diff available)".to_string(),
+            prefix: ' ',
+            code: "(no text diff available)".to_string(),
         });
     }
-    out
+    (out, remaining)
 }
 
 /// Progressive Pull Request detail placeholder shown while full PR metadata,
@@ -2872,4 +3634,42 @@ pub fn render_pr_detail_skeleton(
         .bg(theme.canvas_bg)
         .child(header)
         .child(scroll().flex_1().min_h(px(0.0)).w_full().child(body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_diff_lines_tracks_dual_numbers_tabs_and_remainder() {
+        let patch =
+            "@@ -10,3 +20,4 @@ fn demo()\n context\n-\told_call()\n+\tnew_call()\n+extra_line()\n";
+        let (lines, remaining) = parse_diff_lines(patch, 4);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(remaining, 1);
+
+        assert_eq!(lines[0].kind, DiffLineKind::Hunk);
+        assert_eq!(lines[0].old_line, None);
+        assert_eq!(lines[0].new_line, None);
+
+        assert_eq!(lines[1].kind, DiffLineKind::Context);
+        assert_eq!(lines[1].old_line, Some(10));
+        assert_eq!(lines[1].new_line, Some(20));
+        assert_eq!(lines[1].prefix, ' ');
+        assert_eq!(lines[1].code, "context");
+
+        assert_eq!(lines[2].kind, DiffLineKind::Removed);
+        assert_eq!(lines[2].old_line, Some(11));
+        assert_eq!(lines[2].new_line, None);
+        assert_eq!(lines[2].side, "LEFT");
+        assert_eq!(lines[2].prefix, '-');
+        assert_eq!(lines[2].code, "    old_call()");
+
+        assert_eq!(lines[3].kind, DiffLineKind::Added);
+        assert_eq!(lines[3].old_line, None);
+        assert_eq!(lines[3].new_line, Some(21));
+        assert_eq!(lines[3].side, "RIGHT");
+        assert_eq!(lines[3].prefix, '+');
+        assert_eq!(lines[3].code, "    new_call()");
+    }
 }

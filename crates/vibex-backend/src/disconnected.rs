@@ -2358,6 +2358,15 @@ impl crate::ForgeBackend for DisconnectedBackend {
         disconnected_future!()
     }
 
+    fn list_ci_run_jobs(
+        &self,
+        _workspace_id: Option<vibex_core::WorkspaceId>,
+        _repo: Option<vibex_core::ForgeRepoRef>,
+        _run_id: u64,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeCiJob>> {
+        disconnected_future!()
+    }
+
     fn get_failed_log_tail(
         &self,
         _workspace_id: Option<vibex_core::WorkspaceId>,

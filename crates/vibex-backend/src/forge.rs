@@ -69,6 +69,13 @@ pub trait ForgeBackend: BackendBound {
 
     fn list_ci_runs(&self, query: CiRunListQuery) -> BackendFuture<'_, CiRunPage>;
 
+    fn list_ci_run_jobs(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        run_id: u64,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeCiJob>>;
+
     fn get_failed_log_tail(
         &self,
         workspace_id: Option<WorkspaceId>,

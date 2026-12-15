@@ -7145,6 +7145,21 @@ impl crate::ForgeBackend for NativeBackend {
         Box::pin(async move { forge.list_ci_runs(query).await.map_err(Into::into) })
     }
 
+    fn list_ci_run_jobs(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+        run_id: u64,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeCiJob>> {
+        let forge = self.runtime.forge();
+        Box::pin(async move {
+            forge
+                .list_ci_run_jobs(workspace_id.as_ref(), repo, run_id)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
     fn get_failed_log_tail(
         &self,
         workspace_id: Option<WorkspaceId>,

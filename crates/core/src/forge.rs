@@ -441,6 +441,36 @@ pub struct ForgeWorkflowRun {
     pub updated_at_ms: i64,
 }
 
+/// Individual step within a CI workflow job.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeCiStep {
+    pub number: u32,
+    pub name: String,
+    pub state: CheckRollupState,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+}
+
+/// Job belonging to a CI workflow / pipeline run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeCiJob {
+    pub job_id: u64,
+    pub name: String,
+    pub state: CheckRollupState,
+    #[serde(default)]
+    pub html_url: Option<String>,
+    #[serde(default)]
+    pub started_at_ms: Option<i64>,
+    #[serde(default)]
+    pub completed_at_ms: Option<i64>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub steps: Vec<ForgeCiStep>,
+}
+
 /// Release summary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -1036,6 +1066,11 @@ pub enum RemoteForgeAction {
     ListCiRuns {
         query: CiRunListQuery,
     },
+    ListCiRunJobs {
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        run_id: u64,
+    },
     GetFailedLogTail {
         workspace_id: Option<WorkspaceId>,
         repo: Option<ForgeRepoRef>,
@@ -1141,6 +1176,7 @@ impl RemoteForgeAction {
                 | Self::ListIssues { .. }
                 | Self::GetIssueDetail { .. }
                 | Self::ListCiRuns { .. }
+                | Self::ListCiRunJobs { .. }
                 | Self::GetFailedLogTail { .. }
                 | Self::ListReleases { .. }
                 | Self::ListProjectBoards { .. }

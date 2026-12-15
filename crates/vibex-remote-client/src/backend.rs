@@ -10068,6 +10068,19 @@ impl vibex_backend::ForgeBackend for WebRemoteBackend {
         self.forge_rpc(vibex_core::RemoteForgeAction::ListCiRuns { query })
     }
 
+    fn list_ci_run_jobs(
+        &self,
+        workspace_id: Option<vibex_core::WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+        run_id: u64,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeCiJob>> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ListCiRunJobs {
+            workspace_id,
+            repo,
+            run_id,
+        })
+    }
+
     fn get_failed_log_tail(
         &self,
         workspace_id: Option<vibex_core::WorkspaceId>,

@@ -1,26 +1,66 @@
 //! Detail panes for CI Runs, Releases, and Projects V2 Kanban Boards.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
+use nsh_base::button;
 use nsh_core::prelude::*;
-use vibex_core::{CheckRollupState, ForgeEntityKind};
+use vibex_core::{CheckRollupState, ForgeCiJob, ForgeEntityKind};
 
 use crate::{
     bridge::{ForgeHubBridge, ForgeHubCommand, ForgeHubSnapshot},
     controls::{
-        check_state_color, check_state_label, empty_state, format_relative_time, ghost_btn,
-        icon_btn, muted_chip, primary_btn, secondary_btn, status_pill,
+        check_state_color, check_state_icon, check_state_label, empty_state, format_duration_ms,
+        format_elapsed_ms, format_relative_time, ghost_btn, icon_btn, muted_chip, primary_btn,
+        secondary_btn, status_pill,
     },
     icons,
     pr_detail::render_redacted_log_card,
     theme::{ForgeTheme, with_alpha},
 };
 
-/// Detail stage for CI Runs — always renders full workflow metadata + actions + log tail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CiJobFilter {
+    #[default]
+    All,
+    Failing,
+    Passing,
+    Running,
+}
+
+#[derive(Clone, Copy)]
+pub struct CiDetailSignals {
+    pub toggled_job_ids: Signal<HashSet<u64>>,
+    pub job_filter: Signal<CiJobFilter>,
+}
+
+impl CiDetailSignals {
+    pub fn new() -> Self {
+        Self {
+            toggled_job_ids: signal(HashSet::new()),
+            job_filter: signal(CiJobFilter::All),
+        }
+    }
+
+    pub fn reset_for_run(&self) {
+        self.toggled_job_ids.set(HashSet::new());
+        self.job_filter.set(CiJobFilter::All);
+    }
+}
+
+impl Default for CiDetailSignals {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Detail stage for CI Runs — renders workflow metadata, interactive job/step
+/// breakdown, quick job filtering, actions, and redacted failure logs.
 pub fn render_ci_detail(
     snap: &ForgeHubSnapshot,
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
+    signals: CiDetailSignals,
 ) -> AnyElement {
     let locale = snap.locale;
     let selected_run = snap
@@ -57,9 +97,9 @@ pub fn render_ci_detail(
             icons::play_circle(),
             locale.tr("No CI Run Selected", "尚未选择 CI 运行", "尚未選擇 CI 執行"),
             locale.tr(
-                "Select a workflow run on the left to inspect status, rerun failed jobs, or view redacted logs.",
-                "在左侧选择一条工作流运行记录，即可查看状态、重跑失败任务或查阅脱敏日志。",
-                "在左側選擇一條工作流執行紀錄，即可檢視狀態、重跑失敗任務或查閱脫敏日誌。",
+                "Select a workflow run on the left to inspect jobs, rerun failed tasks, or view redacted logs.",
+                "在左侧选择一条工作流运行记录，即可查看任务步骤、重跑失败任务或查阅脱敏日志。",
+                "在左側選擇一條工作流執行紀錄，即可檢視任務步驟、重跑失敗任務或查閱脫敏日誌。",
             ),
             theme,
         )
@@ -70,6 +110,11 @@ pub fn render_ci_detail(
     let failed = run.status == CheckRollupState::Failing;
     let short_sha: String = run.head_sha.chars().take(8).collect();
     let rel_time = format_relative_time(run.updated_at_ms, snap.now_ms, locale);
+    let run_duration = if run.status != CheckRollupState::Pending {
+        format_duration_ms(run.created_at_ms, run.updated_at_ms)
+    } else {
+        None
+    };
     let title = if run.display_title.trim().is_empty() {
         run.workflow_name.clone()
     } else {
@@ -83,13 +128,28 @@ pub fn render_ci_detail(
         .flex_shrink_0();
 
     if failed {
+        let repo_fix = run.repo.clone();
         let repo_log = run.repo.clone();
         let repo_rerun = run.repo.clone();
+        let b_fix = bridge.clone();
         let b_log = bridge.clone();
         let b_rerun = bridge.clone();
         actions = actions
             .child(primary_btn(
-                locale.tr("Inspect Log", "查看失败日志", "檢視失敗日誌"),
+                locale.tr("Fix with Agent", "让 Agent 修复", "讓 Agent 修復"),
+                Some(icons::sparkles()),
+                snap.busy_action,
+                theme,
+                move || {
+                    b_fix.send(ForgeHubCommand::LoadFailedCiLog {
+                        run_id,
+                        repo: Some(repo_fix.clone()),
+                        send_to_agent: true,
+                    });
+                },
+            ))
+            .child(secondary_btn(
+                locale.tr("Inspect Log", "失败日志", "失敗日誌"),
                 Some(icons::terminal()),
                 snap.busy_action || snap.log_loading,
                 theme,
@@ -102,7 +162,7 @@ pub fn render_ci_detail(
                 },
             ))
             .child(secondary_btn(
-                locale.tr("Rerun Failed", "重跑失败任务", "重跑失敗任務"),
+                locale.tr("Rerun Failed", "重跑失败", "重跑失敗"),
                 Some(icons::refresh()),
                 snap.busy_action,
                 theme,
@@ -118,13 +178,51 @@ pub fn render_ci_detail(
     if !run.html_url.is_empty() {
         let url = run.html_url.clone();
         let b_open = bridge.clone();
-        actions = actions.child(secondary_btn(
-            locale.tr("Browser", "浏览器打开", "瀏覽器開啟"),
-            Some(icons::external_link()),
-            false,
-            theme,
-            move || b_open.send(ForgeHubCommand::OpenExternalUrl(url.clone())),
-        ));
+        if failed {
+            actions = actions.child(icon_btn(
+                icons::external_link(),
+                28.0,
+                14.0,
+                theme.fg_secondary,
+                Some(theme.surface_subtle),
+                false,
+                theme,
+                move || b_open.send(ForgeHubCommand::OpenExternalUrl(url.clone())),
+            ));
+        } else {
+            actions = actions.child(secondary_btn(
+                locale.tr("Browser", "浏览器打开", "瀏覽器開啟"),
+                Some(icons::external_link()),
+                false,
+                theme,
+                move || b_open.send(ForgeHubCommand::OpenExternalUrl(url.clone())),
+            ));
+        }
+    }
+
+    let mut meta_row = view()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(8.0))
+        .child(status_pill(
+            check_state_label(run.status, locale),
+            check_state_color(run.status, theme),
+            theme.dark,
+        ))
+        .child(muted_chip(run.head_branch.clone(), theme))
+        .child(muted_chip(short_sha, theme))
+        .child(muted_chip(run.event.clone(), theme));
+
+    if let Some(dur) = run_duration {
+        meta_row = meta_row.child(muted_chip(dur, theme));
+    }
+    if !rel_time.is_empty() {
+        meta_row = meta_row.child(
+            text(rel_time)
+                .text_size(px(12.0))
+                .text_color(theme.fg_muted),
+        );
     }
 
     let header = view()
@@ -164,35 +262,30 @@ pub fn render_ci_detail(
                 )
                 .child(actions),
         )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .flex_wrap()
-                .gap(px(8.0))
-                .child(status_pill(
-                    check_state_label(run.status, locale),
-                    check_state_color(run.status, theme),
-                    theme.dark,
-                ))
-                .child(muted_chip(run.head_branch.clone(), theme))
-                .child(muted_chip(short_sha, theme))
-                .child(muted_chip(run.event.clone(), theme))
-                .child(
-                    text(rel_time)
-                        .text_size(px(12.0))
-                        .text_color(theme.fg_muted),
-                ),
-        );
+        .child(meta_row);
 
     let mut body = view()
         .w_full()
-        .max_w(px(940.0))
+        .max_w(px(960.0))
         .px(px(24.0))
         .py(px(20.0))
         .flex_col()
         .gap(px(16.0));
 
+    // Jobs & Steps Breakdown section
+    if snap.jobs_loading && snap.selected_ci_jobs.is_empty() {
+        body = body.child(render_ci_jobs_skeleton(locale, theme));
+    } else if !snap.selected_ci_jobs.is_empty() {
+        body = body.child(render_ci_jobs_section(
+            &snap.selected_ci_jobs,
+            locale,
+            theme,
+            bridge.clone(),
+            signals,
+        ));
+    }
+
+    // Redacted failed log tail section
     if let Some(tail) = snap
         .selected_log_tail
         .as_ref()
@@ -253,32 +346,42 @@ pub fn render_ci_detail(
         body = body.child(
             view()
                 .w_full()
-                .p(px(20.0))
+                .px(px(18.0))
+                .py(px(16.0))
                 .rounded(px(12.0))
                 .bg(theme.surface_subtle)
-                .flex_col()
-                .gap(px(6.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
                 .child(
-                    text(locale.tr(
-                        "Failed job log not loaded yet",
-                        "尚未加载失败日志",
-                        "尚未載入失敗日誌",
-                    ))
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.fg),
-                )
-                .child(
-                    text(locale.tr(
-                        "Click \"Inspect Log\" above to fetch a secret-scrubbed failure tail.",
-                        "点击上方「查看失败日志」拉取自动脱敏后的失败片段。",
-                        "點擊上方「檢視失敗日誌」拉取自動脫敏後的失敗片段。",
-                    ))
-                    .text_size(px(12.5))
-                    .text_color(theme.fg_muted),
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            text(locale.tr(
+                                "Redacted failure log available on demand",
+                                "可按需拉取脱敏失败日志",
+                                "可按需拉取脫敏失敗日誌",
+                            ))
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg),
+                        )
+                        .child(
+                            text(locale.tr(
+                                "Click \"Inspect Log\" to view secret-scrubbed failure output, or send it directly to an Agent.",
+                                "点击「失败日志」查看脱敏后的错误输出，或直接交给 Agent 自动定位修复。",
+                                "點擊「失敗日誌」檢視脫敏後的錯誤輸出，或直接交給 Agent 自動定位修復。",
+                            ))
+                            .text_size(px(12.0))
+                            .text_color(theme.fg_muted),
+                        ),
                 ),
         );
-    } else {
+    } else if snap.selected_ci_jobs.is_empty() && !snap.jobs_loading {
         body = body.child(
             view()
                 .w_full()
@@ -307,6 +410,485 @@ pub fn render_ci_detail(
         .child(header)
         .child(scroll().flex_1().min_h(px(0.0)).w_full().child(body))
         .into_element()
+}
+
+fn render_ci_jobs_skeleton(
+    locale: crate::bridge::ForgeHubLocale,
+    theme: ForgeTheme,
+) -> impl IntoElement {
+    let mut card = view()
+        .w_full()
+        .p(px(18.0))
+        .rounded(px(12.0))
+        .bg(theme.surface_subtle)
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(view().size(px(6.5)).rounded_full().bg(theme.info))
+                .child(
+                    text(locale.tr(
+                        "Loading workflow jobs",
+                        "正在加载任务与步骤状态",
+                        "正在載入任務與步驟狀態",
+                    ))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg_secondary),
+                ),
+        );
+
+    for width in [280.0_f32, 220.0, 250.0] {
+        card = card.child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            view()
+                                .size(px(14.0))
+                                .rounded_full()
+                                .bg(with_alpha(theme.border_strong, 0.45)),
+                        )
+                        .child(
+                            view()
+                                .w(px(width))
+                                .h(px(11.0))
+                                .rounded(px(4.0))
+                                .bg(with_alpha(theme.border, 0.55)),
+                        ),
+                )
+                .child(
+                    view()
+                        .w(px(46.0))
+                        .h(px(10.0))
+                        .rounded(px(4.0))
+                        .bg(with_alpha(theme.border, 0.40)),
+                ),
+        );
+    }
+    card
+}
+
+fn render_ci_jobs_section(
+    jobs: &[ForgeCiJob],
+    locale: crate::bridge::ForgeHubLocale,
+    theme: ForgeTheme,
+    bridge: Arc<ForgeHubBridge>,
+    signals: CiDetailSignals,
+) -> impl IntoElement {
+    let passed = jobs
+        .iter()
+        .filter(|j| j.state == CheckRollupState::Passing)
+        .count();
+    let failed = jobs
+        .iter()
+        .filter(|j| j.state == CheckRollupState::Failing)
+        .count();
+    let running = jobs
+        .iter()
+        .filter(|j| j.state == CheckRollupState::Pending)
+        .count();
+
+    let active_filter = signals.job_filter.get();
+    let toggled = signals.toggled_job_ids.get();
+
+    let mut summary_pills = view().flex_row().items_center().flex_wrap().gap(px(4.0));
+
+    let filter_defs = [
+        (
+            CiJobFilter::All,
+            locale.tr_fmt(
+                "All ({n})",
+                "全部 ({n})",
+                "全部 ({n})",
+                &[("n", jobs.len().to_string())],
+            ),
+            theme.fg_secondary,
+        ),
+        (
+            CiJobFilter::Failing,
+            locale.tr_fmt(
+                "Failed ({n})",
+                "失败 ({n})",
+                "失敗 ({n})",
+                &[("n", failed.to_string())],
+            ),
+            theme.danger,
+        ),
+        (
+            CiJobFilter::Passing,
+            locale.tr_fmt(
+                "Passed ({n})",
+                "通过 ({n})",
+                "通過 ({n})",
+                &[("n", passed.to_string())],
+            ),
+            theme.success,
+        ),
+        (
+            CiJobFilter::Running,
+            locale.tr_fmt(
+                "Running ({n})",
+                "运行中 ({n})",
+                "執行中 ({n})",
+                &[("n", running.to_string())],
+            ),
+            theme.warning,
+        ),
+    ];
+
+    // Show filter pills whenever there is more than 1 job and at least 2 states
+    let non_zero_states =
+        usize::from(failed > 0) + usize::from(passed > 0) + usize::from(running > 0);
+    if jobs.len() > 1 && non_zero_states > 1 {
+        for (flt, label, accent) in filter_defs {
+            let count_zero = match flt {
+                CiJobFilter::All => false,
+                CiJobFilter::Failing => failed == 0,
+                CiJobFilter::Passing => passed == 0,
+                CiJobFilter::Running => running == 0,
+            };
+            if count_zero {
+                continue;
+            }
+            let active = active_filter == flt;
+            summary_pills = summary_pills.child(
+                button()
+                    .on_press(move || signals.job_filter.set(flt))
+                    .h(px(22.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .items_center()
+                    .justify_center()
+                    .bg(if active {
+                        with_alpha(accent, if theme.dark { 0.20 } else { 0.13 })
+                    } else {
+                        rgba(0x00000000).into()
+                    })
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .child(
+                        text(label)
+                            .text_size(px(11.0))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if active { accent } else { theme.fg_muted }),
+                    ),
+            );
+        }
+    } else {
+        let mut counts = Vec::new();
+        if passed > 0 {
+            counts.push(locale.tr_fmt(
+                "{n} passed",
+                "{n} 通过",
+                "{n} 通過",
+                &[("n", passed.to_string())],
+            ));
+        }
+        if failed > 0 {
+            counts.push(locale.tr_fmt(
+                "{n} failed",
+                "{n} 失败",
+                "{n} 失敗",
+                &[("n", failed.to_string())],
+            ));
+        }
+        if running > 0 {
+            counts.push(locale.tr_fmt(
+                "{n} running",
+                "{n} 运行中",
+                "{n} 執行中",
+                &[("n", running.to_string())],
+            ));
+        }
+        if !counts.is_empty() {
+            summary_pills = summary_pills.child(
+                text(counts.join(" · "))
+                    .text_size(px(11.5))
+                    .text_color(theme.fg_muted),
+            );
+        }
+    }
+
+    let mut list_card = view()
+        .w_full()
+        .rounded(px(12.0))
+        .bg(theme.surface_subtle)
+        .overflow_hidden()
+        .flex_col();
+
+    let visible_jobs: Vec<&ForgeCiJob> = jobs
+        .iter()
+        .filter(|job| match active_filter {
+            CiJobFilter::All => true,
+            CiJobFilter::Failing => job.state == CheckRollupState::Failing,
+            CiJobFilter::Passing => job.state == CheckRollupState::Passing,
+            CiJobFilter::Running => job.state == CheckRollupState::Pending,
+        })
+        .collect();
+
+    for (idx, job) in visible_jobs.iter().enumerate() {
+        let jid = job.job_id;
+        let has_steps = !job.steps.is_empty();
+        // Failed jobs expand automatically by default so the exact failing step is visible right away.
+        let default_open = job.state == CheckRollupState::Failing;
+        let is_open = has_steps && (default_open ^ toggled.contains(&jid));
+        let st_color = check_state_color(job.state, theme);
+        let done_steps = job
+            .steps
+            .iter()
+            .filter(|s| s.state != CheckRollupState::Pending)
+            .count();
+
+        let mut header_left = view()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex_row()
+            .items_center()
+            .gap(px(8.0));
+
+        if has_steps {
+            header_left = header_left.child(
+                svg(if is_open {
+                    icons::chevron_down()
+                } else {
+                    icons::chevron_right()
+                })
+                .size(px(13.0))
+                .flex_shrink_0()
+                .text_color(theme.fg_muted),
+            );
+        } else {
+            header_left = header_left.child(view().w(px(13.0)).flex_shrink_0());
+        }
+
+        header_left = header_left
+            .child(
+                svg(check_state_icon(job.state))
+                    .size(px(14.5))
+                    .flex_shrink_0()
+                    .text_color(st_color),
+            )
+            .child(
+                text(job.name.clone())
+                    .flex_1()
+                    .text_size(px(13.0))
+                    .font_weight(if job.state == CheckRollupState::Failing {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if job.state == CheckRollupState::Failing {
+                        theme.danger
+                    } else {
+                        theme.fg
+                    })
+                    .truncate(),
+            );
+
+        let mut header_right = view()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .flex_shrink_0();
+
+        if has_steps {
+            header_right = header_right.child(
+                text(locale.tr_fmt(
+                    "{d}/{t} steps",
+                    "{d}/{t} 步骤",
+                    "{d}/{t} 步驟",
+                    &[
+                        ("d", done_steps.to_string()),
+                        ("t", job.steps.len().to_string()),
+                    ],
+                ))
+                .text_size(px(11.0))
+                .text_color(theme.fg_muted),
+            );
+        }
+
+        if let Some(dur) = job.duration_ms {
+            header_right = header_right.child(
+                text(format_elapsed_ms(dur))
+                    .text_size(px(11.5))
+                    .text_color(theme.fg_muted),
+            );
+        }
+
+        let mut row_header = view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .px(px(14.0))
+            .py(px(10.0));
+
+        if idx > 0 {
+            row_header = row_header
+                .border_t(px(1.0))
+                .border_color(theme.border_subtle);
+        }
+
+        let toggle_trigger = button()
+            .on_press(move || {
+                if has_steps {
+                    let mut next = signals.toggled_job_ids.get_untracked();
+                    if !next.remove(&jid) {
+                        next.insert(jid);
+                    }
+                    signals.toggled_job_ids.set(next);
+                }
+            })
+            .flex_1()
+            .min_w(px(0.0))
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(header_left)
+            .child(header_right);
+
+        row_header = row_header.child(toggle_trigger);
+
+        if let Some(url) = job.html_url.clone().filter(|u| !u.is_empty()) {
+            let b_open = bridge.clone();
+            row_header = row_header.child(icon_btn(
+                icons::external_link(),
+                24.0,
+                12.5,
+                theme.fg_muted,
+                None,
+                false,
+                theme,
+                move || b_open.send(ForgeHubCommand::OpenExternalUrl(url.clone())),
+            ));
+        }
+
+        let mut job_block = view().w_full().flex_col().child(row_header);
+
+        if is_open {
+            let mut steps_col = view()
+                .w_full()
+                .pl(px(36.0))
+                .pr(px(16.0))
+                .pb(px(10.0))
+                .flex_col()
+                .gap(px(3.0));
+
+            for step in &job.steps {
+                let s_color = check_state_color(step.state, theme);
+                let is_step_failed = step.state == CheckRollupState::Failing;
+                let mut step_row = view()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(if is_step_failed {
+                        with_alpha(theme.danger, if theme.dark { 0.14 } else { 0.09 })
+                    } else {
+                        rgba(0x00000000).into()
+                    })
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                text(format!("{}.", step.number))
+                                    .w(px(20.0))
+                                    .flex_shrink_0()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.fg_muted),
+                            )
+                            .child(
+                                svg(check_state_icon(step.state))
+                                    .size(px(12.5))
+                                    .flex_shrink_0()
+                                    .text_color(s_color),
+                            )
+                            .child(
+                                text(step.name.clone())
+                                    .flex_1()
+                                    .text_size(px(12.0))
+                                    .font_weight(if is_step_failed {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_step_failed {
+                                        theme.danger
+                                    } else {
+                                        theme.fg_secondary
+                                    })
+                                    .truncate(),
+                            ),
+                    );
+
+                if let Some(dur) = step.duration_ms {
+                    step_row = step_row.child(
+                        text(format_elapsed_ms(dur))
+                            .flex_shrink_0()
+                            .text_size(px(11.0))
+                            .text_color(theme.fg_muted),
+                    );
+                }
+
+                steps_col = steps_col.child(step_row);
+            }
+
+            job_block = job_block.child(steps_col);
+        }
+
+        list_card = list_card.child(job_block);
+    }
+
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(locale.tr_fmt(
+                        "Jobs ({n})",
+                        "任务列表 ({n})",
+                        "任務列表 ({n})",
+                        &[("n", jobs.len().to_string())],
+                    ))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.fg_muted),
+                )
+                .child(summary_pills),
+        )
+        .child(list_card)
 }
 
 /// Detail stage for Releases — replaces the previous empty dead-end screen.

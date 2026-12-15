@@ -24,13 +24,13 @@ use gpui_component::{
 use vibex_backend::{BackendFacade, DisconnectedBackend};
 use vibex_core::{
     BranchForgeStatus, ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestState,
-    ChangeRequestSummary, CiRunListQuery, CloseChangeRequestInput, CreateChangeRequestInput,
-    CreateIssueInput, DispatchIssueToBotInput, ForgeCapabilities, ForgeDiffFile, ForgeEntityKind,
-    ForgeIssueDetail, ForgeIssueSummary, ForgeProjectBoard, ForgeReadiness, ForgeReleaseSummary,
-    ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeWorkflowRun, IssueListQuery,
-    MergeChangeRequestInput, MergeMethod, PostCommentInput, PreviewPrInput, PreviewPrOutcome,
-    RedactedLogTail, RerunCiInput, ReviewEvent, SubmitReviewInput, TeardownPrPreviewInput,
-    WorkspaceId, unix_timestamp_ms,
+    ChangeRequestSummary, CheckRollupState, CiRunListQuery, CloseChangeRequestInput,
+    CreateChangeRequestInput, CreateIssueInput, DispatchIssueToBotInput, ForgeCapabilities,
+    ForgeCiJob, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeIssueSummary,
+    ForgeProjectBoard, ForgeReadiness, ForgeReleaseSummary, ForgeRepoConventions, ForgeRepoRef,
+    ForgeReviewDraft, ForgeWorkflowRun, IssueListQuery, MergeChangeRequestInput, MergeMethod,
+    PostCommentInput, PreviewPrInput, PreviewPrOutcome, RedactedLogTail, RerunCiInput, ReviewEvent,
+    SubmitReviewInput, TeardownPrPreviewInput, WorkspaceId, unix_timestamp_ms,
 };
 use vibex_forge_ui::{
     CreateComposerMode, ForgeHubAppearance, ForgeHubBridge, ForgeHubCommand, ForgeHubLocale,
@@ -111,6 +111,12 @@ struct CachedIssueDetail {
     fetched_at_ms: i64,
 }
 
+#[derive(Clone)]
+struct CachedCiJobs {
+    jobs: Vec<ForgeCiJob>,
+    fetched_at_ms: i64,
+}
+
 /// Events emitted by [`ForgeHubView`] back to `AppView` for cross-surface orchestration.
 #[derive(Debug, Clone)]
 pub(crate) enum ForgeHubEvent {
@@ -163,6 +169,7 @@ pub(crate) struct ForgeHubView {
     detail_loading: bool,
     detail_refreshing: bool,
     diff_loading: bool,
+    jobs_loading: bool,
     log_loading: bool,
     busy_action: bool,
     error_message: Option<String>,
@@ -185,6 +192,7 @@ pub(crate) struct ForgeHubView {
 
     ci_runs: Vec<ForgeWorkflowRun>,
     selected_ci_run_id: Option<u64>,
+    selected_ci_jobs: Vec<ForgeCiJob>,
     selected_log_tail: Option<RedactedLogTail>,
 
     releases: Vec<ForgeReleaseSummary>,
@@ -203,6 +211,7 @@ pub(crate) struct ForgeHubView {
     pr_detail_cache: HashMap<(String, u64), CachedPrDetail>,
     pr_diff_cache: HashMap<(String, u64, String), Vec<ForgeDiffFile>>,
     issue_detail_cache: HashMap<(String, u64), CachedIssueDetail>,
+    ci_jobs_cache: HashMap<(String, u64), CachedCiJobs>,
     ci_log_cache: HashMap<(String, u64), RedactedLogTail>,
     active_list_key: Option<ListCacheKey>,
 
@@ -211,9 +220,11 @@ pub(crate) struct ForgeHubView {
     load_seq: u64,
     detail_seq: u64,
     diff_seq: u64,
+    jobs_seq: u64,
     _load_task: Option<Task<()>>,
     _detail_task: Option<Task<()>>,
     _diff_task: Option<Task<()>>,
+    _jobs_task: Option<Task<()>>,
     _conventions_task: Option<Task<()>>,
     _action_task: Option<Task<()>>,
 }
@@ -247,6 +258,7 @@ impl ForgeHubView {
             detail_loading: false,
             detail_refreshing: false,
             diff_loading: false,
+            jobs_loading: false,
             log_loading: false,
             busy_action: false,
             error_message: None,
@@ -266,6 +278,7 @@ impl ForgeHubView {
             selected_issue_detail: None,
             ci_runs: Vec::new(),
             selected_ci_run_id: None,
+            selected_ci_jobs: Vec::new(),
             selected_log_tail: None,
             releases: Vec::new(),
             selected_release_tag: None,
@@ -279,15 +292,18 @@ impl ForgeHubView {
             pr_detail_cache: HashMap::new(),
             pr_diff_cache: HashMap::new(),
             issue_detail_cache: HashMap::new(),
+            ci_jobs_cache: HashMap::new(),
             ci_log_cache: HashMap::new(),
             active_list_key: None,
             nsh_host: None,
             load_seq: 0,
             detail_seq: 0,
             diff_seq: 0,
+            jobs_seq: 0,
             _load_task: None,
             _detail_task: None,
             _diff_task: None,
+            _jobs_task: None,
             _conventions_task: None,
             _action_task: None,
         }
@@ -315,6 +331,7 @@ impl ForgeHubView {
         self.detail_loading = false;
         self.detail_refreshing = false;
         self.diff_loading = false;
+        self.jobs_loading = false;
         self.log_loading = false;
         self.busy_action = false;
         self.error_message = None;
@@ -323,9 +340,11 @@ impl ForgeHubView {
         self.load_seq = self.load_seq.saturating_add(1);
         self.detail_seq = self.detail_seq.saturating_add(1);
         self.diff_seq = self.diff_seq.saturating_add(1);
+        self.jobs_seq = self.jobs_seq.saturating_add(1);
         self._load_task = None;
         self._detail_task = None;
         self._diff_task = None;
+        self._jobs_task = None;
         self._conventions_task = None;
         self._action_task = None;
         cx.notify();
@@ -337,6 +356,7 @@ impl ForgeHubView {
         self.pr_detail_cache.clear();
         self.pr_diff_cache.clear();
         self.issue_detail_cache.clear();
+        self.ci_jobs_cache.clear();
         self.ci_log_cache.clear();
         self.active_list_key = None;
     }
@@ -358,6 +378,7 @@ impl ForgeHubView {
         self.selected_issue_detail = None;
         self.ci_runs.clear();
         self.selected_ci_run_id = None;
+        self.selected_ci_jobs.clear();
         self.selected_log_tail = None;
         self.releases.clear();
         self.selected_release_tag = None;
@@ -390,7 +411,9 @@ impl ForgeHubView {
             RepoHubTab::CiRuns => {
                 self.ci_runs.clear();
                 self.selected_ci_run_id = None;
+                self.selected_ci_jobs.clear();
                 self.selected_log_tail = None;
+                self.jobs_loading = false;
                 self.log_loading = false;
             }
             RepoHubTab::Releases => {
@@ -522,17 +545,18 @@ impl ForgeHubView {
             }
             CachedListPayload::CiRuns { items } => {
                 self.ci_runs = items;
-                if self
+                let target_run = self
                     .selected_ci_run_id
-                    .is_none_or(|id| !self.ci_runs.iter().any(|r| r.run_id == id))
-                {
-                    self.selected_ci_run_id = self.ci_runs.first().map(|r| r.run_id);
-                }
-                if let Some(run_id) = self.selected_ci_run_id
-                    && let Some(repo_key) = self.repo.as_ref().map(ForgeRepoRef::repo_key)
-                    && let Some(cached_log) = self.ci_log_cache.get(&(repo_key, run_id))
-                {
-                    self.selected_log_tail = Some(cached_log.clone());
+                    .filter(|id| self.ci_runs.iter().any(|r| r.run_id == *id))
+                    .or_else(|| self.ci_runs.first().map(|r| r.run_id));
+                if let Some(run_id) = target_run {
+                    self.select_ci_run_inner(run_id, force_detail_refresh, cx);
+                } else {
+                    self.selected_ci_run_id = None;
+                    self.selected_ci_jobs.clear();
+                    self.selected_log_tail = None;
+                    self.jobs_loading = false;
+                    self.log_loading = false;
                 }
             }
             CachedListPayload::Releases { items } => {
@@ -589,9 +613,11 @@ impl ForgeHubView {
             self.load_seq = self.load_seq.saturating_add(1);
             self.detail_seq = self.detail_seq.saturating_add(1);
             self.diff_seq = self.diff_seq.saturating_add(1);
+            self.jobs_seq = self.jobs_seq.saturating_add(1);
             self._load_task = None;
             self._detail_task = None;
             self._diff_task = None;
+            self._jobs_task = None;
             self._conventions_task = None;
             if let Some(ws_id) = workspace_id.as_ref()
                 && let Some(meta) = self.workspace_meta_cache.get(ws_id).cloned()
@@ -1398,6 +1424,7 @@ impl ForgeHubView {
             detail_loading: self.detail_loading,
             detail_refreshing: self.detail_refreshing,
             diff_loading: self.diff_loading,
+            jobs_loading: self.jobs_loading,
             log_loading: self.log_loading,
             busy_action: self.busy_action,
             error_message: self.error_message.clone(),
@@ -1418,6 +1445,7 @@ impl ForgeHubView {
             selected_issue_detail: self.selected_issue_detail.clone(),
             ci_runs: self.ci_runs.clone(),
             selected_ci_run_id: self.selected_ci_run_id,
+            selected_ci_jobs: self.selected_ci_jobs.clone(),
             selected_log_tail: self.selected_log_tail.clone(),
             releases: self.releases.clone(),
             selected_release_tag: self.selected_release_tag.clone(),
@@ -1530,17 +1558,7 @@ impl ForgeHubView {
             ForgeHubCommand::DispatchSelectedIssueToBot => self.dispatch_selected_issue_to_bot(cx),
 
             ForgeHubCommand::SelectCiRun(run_id) => {
-                self.selected_ci_run_id = Some(run_id);
-                self.log_loading = false;
-                let cached = self
-                    .ci_runs
-                    .iter()
-                    .find(|r| r.run_id == run_id)
-                    .map(|r| r.repo.repo_key())
-                    .or_else(|| self.repo.as_ref().map(ForgeRepoRef::repo_key))
-                    .and_then(|rk| self.ci_log_cache.get(&(rk, run_id)).cloned());
-                self.selected_log_tail = cached;
-                cx.notify();
+                self.select_ci_run_inner(run_id, false, cx);
             }
             ForgeHubCommand::LoadFailedCiLog {
                 run_id,
@@ -2657,6 +2675,101 @@ impl ForgeHubView {
         }));
     }
 
+    fn select_ci_run_inner(&mut self, run_id: u64, force_refresh: bool, cx: &mut Context<Self>) {
+        self.selected_ci_run_id = Some(run_id);
+        self.log_loading = false;
+        let run_entry = self.ci_runs.iter().find(|r| r.run_id == run_id).cloned();
+        let repo = run_entry
+            .as_ref()
+            .map(|r| r.repo.clone())
+            .or_else(|| self.repo.clone());
+        let repo_key = repo.as_ref().map(ForgeRepoRef::repo_key);
+        let is_pending = run_entry
+            .as_ref()
+            .is_some_and(|r| r.status == CheckRollupState::Pending);
+
+        self.selected_log_tail = repo_key
+            .as_ref()
+            .and_then(|rk| self.ci_log_cache.get(&(rk.clone(), run_id)).cloned());
+
+        let now_ms = unix_timestamp_ms();
+        let cached_jobs = repo_key
+            .as_ref()
+            .and_then(|rk| self.ci_jobs_cache.get(&(rk.clone(), run_id)).cloned());
+
+        if let Some(entry) = cached_jobs.as_ref() {
+            self.selected_ci_jobs = entry.jobs.clone();
+            let ttl = if is_pending {
+                10_000
+            } else {
+                DETAIL_FRESH_TTL_MS * 4
+            };
+            if !force_refresh && now_ms.saturating_sub(entry.fetched_at_ms) < ttl {
+                self.jobs_loading = false;
+                self._jobs_task = None;
+                cx.notify();
+                return;
+            }
+            self.jobs_loading = false;
+        } else {
+            self.selected_ci_jobs.clear();
+            self.jobs_loading = true;
+        }
+
+        let Some(ws_id) = self.workspace_id.clone() else {
+            self.jobs_loading = false;
+            cx.notify();
+            return;
+        };
+
+        self.jobs_seq = self.jobs_seq.saturating_add(1);
+        let seq = self.jobs_seq;
+        let backend = self.backend.clone();
+        cx.notify();
+
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .forge()
+                .list_ci_run_jobs(Some(ws_id), repo, run_id)
+                .await
+        });
+
+        self._jobs_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.jobs_seq != seq {
+                    return;
+                }
+                view.jobs_loading = false;
+                if let Ok(Ok(jobs)) = outcome {
+                    if let Some(rk) = repo_key {
+                        if view.ci_jobs_cache.len() >= MAX_CACHED_DETAILS
+                            && !view.ci_jobs_cache.contains_key(&(rk.clone(), run_id))
+                            && let Some(oldest) = view
+                                .ci_jobs_cache
+                                .iter()
+                                .min_by_key(|(_, v)| v.fetched_at_ms)
+                                .map(|(k, _)| k.clone())
+                        {
+                            view.ci_jobs_cache.remove(&oldest);
+                        }
+                        view.ci_jobs_cache.insert(
+                            (rk, run_id),
+                            CachedCiJobs {
+                                jobs: jobs.clone(),
+                                fetched_at_ms: unix_timestamp_ms(),
+                            },
+                        );
+                    }
+                    if view.selected_ci_run_id == Some(run_id) {
+                        view.selected_ci_jobs = jobs;
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     fn load_failed_ci_log(
         &mut self,
         run_id: u64,
@@ -2803,6 +2916,7 @@ impl ForgeHubView {
                 view.busy_action = false;
                 match outcome {
                     Ok(Ok(_)) => {
+                        view.ci_jobs_cache.remove(&(repo_key.clone(), run_id));
                         view.ci_log_cache.remove(&(repo_key, run_id));
                         view.invalidate_list_cache_for_tab(RepoHubTab::CiRuns);
                         view.notice_message = Some(

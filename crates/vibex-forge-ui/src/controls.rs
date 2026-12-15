@@ -567,6 +567,19 @@ pub fn format_duration_ms(start_ms: i64, end_ms: i64) -> Option<String> {
     }
 }
 
+pub fn format_elapsed_ms(duration_ms: u64) -> String {
+    let secs = duration_ms / 1000;
+    if secs == 0 {
+        "<1s".to_string()
+    } else if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
 pub fn pr_state_icon(state: ChangeRequestState) -> ImageSrc {
     match state {
         ChangeRequestState::Open => icons::git_pull_request(),

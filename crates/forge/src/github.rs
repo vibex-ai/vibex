@@ -12,12 +12,12 @@ use serde_json::Value;
 use vibex_core::{
     ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestPage, ChangeRequestState,
     ChangeRequestSummary, CheckRollupState, CiRunListQuery, CiRunPage, CloseChangeRequestInput,
-    CreateChangeRequestInput, CreateIssueInput, ForgeCapabilities, ForgeCheckRun, ForgeComment,
-    ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeIssueSummary, ForgeKind,
-    ForgeProjectBoard, ForgeProjectColumn, ForgeProjectItem, ForgeReadiness, ForgeReleaseSummary,
-    ForgeRepoRef, ForgeReview, ForgeReviewThread, ForgeWorkflowRun, IssueListQuery, IssuePage,
-    MergeChangeRequestInput, MergeMethod, PostCommentInput, RedactedLogTail, RerunCiInput,
-    ReviewEvent, SubmitReviewInput,
+    CreateChangeRequestInput, CreateIssueInput, ForgeCapabilities, ForgeCheckRun, ForgeCiJob,
+    ForgeCiStep, ForgeComment, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeIssueSummary,
+    ForgeKind, ForgeProjectBoard, ForgeProjectColumn, ForgeProjectItem, ForgeReadiness,
+    ForgeReleaseSummary, ForgeRepoRef, ForgeReview, ForgeReviewThread, ForgeWorkflowRun,
+    IssueListQuery, IssuePage, MergeChangeRequestInput, MergeMethod, PostCommentInput,
+    RedactedLogTail, RerunCiInput, ReviewEvent, SubmitReviewInput,
 };
 
 use crate::cli_runner::{CliOutput, CliRequest, CliRunner};
@@ -1403,6 +1403,31 @@ impl CiRunProvider for GhForgeProvider {
         })
     }
 
+    async fn list_ci_run_jobs(
+        &self,
+        repo: &ForgeRepoRef,
+        run_id: u64,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<Vec<ForgeCiJob>> {
+        let args = vec![
+            "run".to_string(),
+            "view".to_string(),
+            run_id.to_string(),
+            "--repo".to_string(),
+            Self::gh_repo_arg(repo),
+            "--json".to_string(),
+            "jobs".to_string(),
+        ];
+        let dedup = format!("gh:ci_jobs:{}:{run_id}", repo.repo_key());
+        let out = self
+            .run_gh(&repo.host, args, None, Some(dedup), ctx, false)
+            .await?;
+
+        let root: Value = serde_json::from_str(&out.stdout)
+            .map_err(|e| ForgeError::ParseError(format!("invalid gh run view jobs JSON: {e}")))?;
+        Ok(parse_ci_run_jobs(&root["jobs"]))
+    }
+
     async fn get_failed_log_tail(
         &self,
         repo: &ForgeRepoRef,
@@ -1864,6 +1889,89 @@ fn extract_string_nodes(val: &Value, field: &str) -> Vec<String> {
         .map(|arr| {
             arr.iter()
                 .filter_map(|item| item[field].as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_ci_run_jobs(val: &Value) -> Vec<ForgeCiJob> {
+    val.as_array()
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .map(|(idx, job)| {
+                    let job_id = job["databaseId"]
+                        .as_u64()
+                        .unwrap_or_else(|| (idx as u64) + 1);
+                    let name = job["name"].as_str().unwrap_or("Job").to_string();
+                    let state = map_check_state(job["status"].as_str(), job["conclusion"].as_str());
+                    let html_url = job["url"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let started_at_ms = job["startedAt"]
+                        .as_str()
+                        .map(|s| parse_iso_ms(Some(s)))
+                        .filter(|&ms| ms > 0);
+                    let completed_at_ms = job["completedAt"]
+                        .as_str()
+                        .map(|s| parse_iso_ms(Some(s)))
+                        .filter(|&ms| ms > 0);
+                    let duration_ms = match (started_at_ms, completed_at_ms) {
+                        (Some(s), Some(e)) if e >= s => Some((e - s) as u64),
+                        _ => None,
+                    };
+                    let steps = job["steps"]
+                        .as_array()
+                        .map(|steps_arr| {
+                            steps_arr
+                                .iter()
+                                .enumerate()
+                                .map(|(sidx, step)| {
+                                    let number = step["number"]
+                                        .as_u64()
+                                        .map(|n| n as u32)
+                                        .unwrap_or_else(|| (sidx as u32) + 1);
+                                    let step_name =
+                                        step["name"].as_str().unwrap_or("Step").to_string();
+                                    let step_state = map_check_state(
+                                        step["status"].as_str(),
+                                        step["conclusion"].as_str(),
+                                    );
+                                    let s_start = step["startedAt"]
+                                        .as_str()
+                                        .map(|s| parse_iso_ms(Some(s)))
+                                        .filter(|&ms| ms > 0);
+                                    let s_end = step["completedAt"]
+                                        .as_str()
+                                        .map(|s| parse_iso_ms(Some(s)))
+                                        .filter(|&ms| ms > 0);
+                                    let step_duration = match (s_start, s_end) {
+                                        (Some(s), Some(e)) if e >= s => Some((e - s) as u64),
+                                        _ => None,
+                                    };
+                                    ForgeCiStep {
+                                        number,
+                                        name: step_name,
+                                        state: step_state,
+                                        duration_ms: step_duration,
+                                    }
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    ForgeCiJob {
+                        job_id,
+                        name,
+                        state,
+                        html_url,
+                        started_at_ms,
+                        completed_at_ms,
+                        duration_ms,
+                        steps,
+                    }
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -2356,5 +2464,64 @@ mod tests {
         assert_eq!(summary.check_rollup, CheckRollupState::Failing);
         assert_eq!(summary.checks_passed, 4);
         assert_eq!(summary.checks_total, 5);
+    }
+
+    #[test]
+    fn parse_ci_run_jobs_extracts_jobs_steps_and_durations() {
+        let jobs_json = serde_json::json!([
+            {
+                "databaseId": 9001,
+                "name": "Rust check",
+                "status": "completed",
+                "conclusion": "failure",
+                "url": "https://github.com/vibex-ai/vibex/actions/runs/42/job/9001",
+                "startedAt": "2026-04-15T10:00:00Z",
+                "completedAt": "2026-04-15T10:02:15Z",
+                "steps": [
+                    {
+                        "number": 1,
+                        "name": "Checkout",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "startedAt": "2026-04-15T10:00:00Z",
+                        "completedAt": "2026-04-15T10:00:05Z"
+                    },
+                    {
+                        "number": 2,
+                        "name": "cargo clippy",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "startedAt": "2026-04-15T10:00:05Z",
+                        "completedAt": "2026-04-15T10:02:15Z"
+                    }
+                ]
+            },
+            {
+                "databaseId": 9002,
+                "name": "License audit",
+                "status": "in_progress",
+                "conclusion": null,
+                "url": "https://github.com/vibex-ai/vibex/actions/runs/42/job/9002",
+                "startedAt": "2026-04-15T10:00:00Z",
+                "completedAt": null,
+                "steps": []
+            }
+        ]);
+
+        let parsed = parse_ci_run_jobs(&jobs_json);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].job_id, 9001);
+        assert_eq!(parsed[0].name, "Rust check");
+        assert_eq!(parsed[0].state, CheckRollupState::Failing);
+        assert_eq!(parsed[0].duration_ms, Some(135_000));
+        assert_eq!(parsed[0].steps.len(), 2);
+        assert_eq!(parsed[0].steps[0].state, CheckRollupState::Passing);
+        assert_eq!(parsed[0].steps[0].duration_ms, Some(5_000));
+        assert_eq!(parsed[0].steps[1].state, CheckRollupState::Failing);
+        assert_eq!(parsed[0].steps[1].duration_ms, Some(130_000));
+
+        assert_eq!(parsed[1].job_id, 9002);
+        assert_eq!(parsed[1].state, CheckRollupState::Pending);
+        assert_eq!(parsed[1].duration_ms, None);
     }
 }

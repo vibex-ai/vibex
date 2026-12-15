@@ -192,3 +192,13 @@ pub fn alert_circle() -> ImageSrc {
         r#"<circle cx="12" cy="12" r="9.5"/><line x1="12" x2="12" y1="8" y2="12.5"/><line x1="12" x2="12.01" y1="16" y2="16"/>"#,
     )
 }
+
+pub fn chevron_right() -> ImageSrc {
+    make(r#"<path d="m9 6 6 6-6 6"/>"#)
+}
+
+pub fn folder() -> ImageSrc {
+    make(
+        r#"<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>"#,
+    )
+}

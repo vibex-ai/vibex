@@ -8,8 +8,8 @@ use std::sync::{
 
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use vibex_core::{
-    ChangeRequestDetail, ChangeRequestSummary, ForgeCapabilities, ForgeDiffFile, ForgeIssueDetail,
-    ForgeIssueSummary, ForgeProjectBoard, ForgeReadiness, ForgeReleaseSummary,
+    ChangeRequestDetail, ChangeRequestSummary, ForgeCapabilities, ForgeCiJob, ForgeDiffFile,
+    ForgeIssueDetail, ForgeIssueSummary, ForgeProjectBoard, ForgeReadiness, ForgeReleaseSummary,
     ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeWorkflowRun, MergeMethod,
     PreviewPrOutcome, RedactedLogTail, ReviewEvent, WorkspaceId,
 };
@@ -246,6 +246,7 @@ pub struct ForgeHubSnapshot {
     pub detail_loading: bool,
     pub detail_refreshing: bool,
     pub diff_loading: bool,
+    pub jobs_loading: bool,
     pub log_loading: bool,
     pub busy_action: bool,
     pub error_message: Option<String>,
@@ -269,6 +270,7 @@ pub struct ForgeHubSnapshot {
 
     pub ci_runs: Vec<ForgeWorkflowRun>,
     pub selected_ci_run_id: Option<u64>,
+    pub selected_ci_jobs: Vec<ForgeCiJob>,
     pub selected_log_tail: Option<RedactedLogTail>,
 
     pub releases: Vec<ForgeReleaseSummary>,
@@ -307,6 +309,7 @@ impl Default for ForgeHubSnapshot {
             detail_loading: false,
             detail_refreshing: false,
             diff_loading: false,
+            jobs_loading: false,
             log_loading: false,
             busy_action: false,
             error_message: None,
@@ -327,6 +330,7 @@ impl Default for ForgeHubSnapshot {
             selected_issue_detail: None,
             ci_runs: Vec::new(),
             selected_ci_run_id: None,
+            selected_ci_jobs: Vec::new(),
             selected_log_tail: None,
             releases: Vec::new(),
             selected_release_tag: None,

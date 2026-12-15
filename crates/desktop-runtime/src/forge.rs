@@ -842,6 +842,43 @@ impl ForgeHandle {
         }
     }
 
+    pub async fn list_ci_run_jobs(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        run_id: u64,
+    ) -> VibexResult<Vec<vibex_core::ForgeCiJob>> {
+        let (repo, ctx) = self.resolve_repo_and_ctx(workspace_id, repo).await?;
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let ci = provider
+            .ci_runs()
+            .ok_or_else(|| VibexError::capability("forge_unsupported", "CI runs not supported"))?;
+        let cache_key = format!("ci_jobs:{run_id}");
+        match ci.list_ci_run_jobs(&repo, run_id, &ctx).await {
+            Ok(jobs) => {
+                self.save_snapshot(
+                    &repo.repo_key(),
+                    "ci_run_jobs",
+                    &cache_key,
+                    &jobs,
+                    DETAIL_CACHE_TTL_MS,
+                );
+                Ok(jobs)
+            }
+            Err(err) => self
+                .load_cached::<Vec<vibex_core::ForgeCiJob>>(
+                    &repo.repo_key(),
+                    "ci_run_jobs",
+                    &cache_key,
+                )
+                .ok_or_else(|| err.into_vibex_error()),
+        }
+    }
+
     pub async fn get_failed_log_tail(
         &self,
         workspace_id: Option<&WorkspaceId>,
@@ -2747,6 +2784,14 @@ impl vibex_remote::RemoteForgeService for ForgeHandle {
             A::ListCiRuns { query } => {
                 encode(serde_json::to_value(self.list_ci_runs(query).await?))
             }
+            A::ListCiRunJobs {
+                workspace_id,
+                repo,
+                run_id,
+            } => encode(serde_json::to_value(
+                self.list_ci_run_jobs(workspace_id.as_ref(), repo, run_id)
+                    .await?,
+            )),
             A::GetFailedLogTail {
                 workspace_id,
                 repo,

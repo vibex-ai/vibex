@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use vibex_core::{
     ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestPage, ChangeRequestSummary,
     CiRunListQuery, CiRunPage, CloseChangeRequestInput, CreateChangeRequestInput, CreateIssueInput,
-    ForgeCapabilities, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeKind,
+    ForgeCapabilities, ForgeCiJob, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeKind,
     ForgeProjectBoard, ForgeReadiness, ForgeReleaseSummary, ForgeRepoRef, IssueListQuery,
     IssuePage, MergeChangeRequestInput, PostCommentInput, RedactedLogTail, RerunCiInput,
     SubmitReviewInput,
@@ -172,6 +172,15 @@ pub trait CiRunProvider: Send + Sync {
         query: &CiRunListQuery,
         ctx: &ForgeCallContext,
     ) -> ForgeResult<CiRunPage>;
+
+    async fn list_ci_run_jobs(
+        &self,
+        _repo: &ForgeRepoRef,
+        _run_id: u64,
+        _ctx: &ForgeCallContext,
+    ) -> ForgeResult<Vec<ForgeCiJob>> {
+        Ok(Vec::new())
+    }
 
     async fn get_failed_log_tail(
         &self,

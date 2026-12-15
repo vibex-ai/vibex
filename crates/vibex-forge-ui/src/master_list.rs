@@ -23,12 +23,51 @@ use crate::{
     theme::{ForgeTheme, with_alpha},
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CiStatusFilter {
+    #[default]
+    All,
+    Failing,
+    Passing,
+    Running,
+}
+
+#[derive(Clone, Copy)]
+pub struct CiListFilterSignals {
+    pub search_draft: Signal<String>,
+    pub status: Signal<CiStatusFilter>,
+    pub workflow: Signal<Option<String>>,
+}
+
+impl CiListFilterSignals {
+    pub fn new() -> Self {
+        Self {
+            search_draft: signal(String::new()),
+            status: signal(CiStatusFilter::All),
+            workflow: signal(None),
+        }
+    }
+
+    pub fn reset(&self) {
+        self.search_draft.set(String::new());
+        self.status.set(CiStatusFilter::All);
+        self.workflow.set(None);
+    }
+}
+
+impl Default for CiListFilterSignals {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub fn render_master_list(
     snap: &ForgeHubSnapshot,
     theme: ForgeTheme,
     bridge: Arc<ForgeHubBridge>,
     search_draft: Signal<String>,
     quick_filter_open: Signal<bool>,
+    ci_filters: CiListFilterSignals,
 ) -> impl IntoElement {
     let locale = snap.locale;
     let show_filters = matches!(
@@ -258,6 +297,199 @@ pub fn render_master_list(
         }
 
         container = container.child(filter_header);
+    } else if snap.active_tab == RepoHubTab::CiRuns {
+        let ci_query = ci_filters.search_draft.get();
+        let has_ci_query = !ci_query.trim().is_empty();
+        let active_status = ci_filters.status.get();
+        let active_workflow = ci_filters.workflow.get();
+
+        let search_bar = view()
+            .w_full()
+            .h(px(32.0))
+            .px(px(9.0))
+            .rounded(px(8.0))
+            .bg(theme.input_bg)
+            .border(px(1.0))
+            .border_color(theme.border_subtle)
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                svg(icons::search())
+                    .size(px(13.5))
+                    .text_color(theme.fg_muted),
+            )
+            .child(
+                view().flex_1().min_w(px(0.0)).child(
+                    input()
+                        .w_full()
+                        .value(ci_query)
+                        .placeholder(locale.tr(
+                            "Filter workflow, branch, commit, or #run",
+                            "筛选工作流、分支、提交或编号",
+                            "篩選工作流、分支、提交或編號",
+                        ))
+                        .placeholder_color(theme.fg_muted)
+                        .caret_color(theme.fg)
+                        .text_size(px(12.5))
+                        .text_color(theme.fg)
+                        .on_change(move |v: &str| {
+                            ci_filters.search_draft.set(v.to_string());
+                        }),
+                ),
+            )
+            .child(if has_ci_query {
+                icon_btn(
+                    icons::x_mark(),
+                    20.0,
+                    11.5,
+                    theme.fg_muted,
+                    None,
+                    false,
+                    theme,
+                    move || {
+                        ci_filters.search_draft.set(String::new());
+                    },
+                )
+                .into_element()
+            } else {
+                view().into_element()
+            });
+
+        let status_items = [
+            (CiStatusFilter::All, "All", "全部", "全部"),
+            (CiStatusFilter::Failing, "Failed", "失败", "失敗"),
+            (CiStatusFilter::Passing, "Passed", "通过", "通過"),
+            (CiStatusFilter::Running, "Running", "运行中", "執行中"),
+        ];
+
+        let mut status_row = view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .p(px(2.0))
+            .rounded(px(7.5))
+            .bg(theme.pill_track);
+
+        for (st, en, zh_cn, zh_tw) in status_items {
+            let active = active_status == st;
+            let bg = if active {
+                theme.surface_card
+            } else {
+                rgba(0x00000000).into()
+            };
+            let fg = if active { theme.fg } else { theme.fg_muted };
+            let mut seg = button()
+                .on_press(move || {
+                    ci_filters.status.set(st);
+                })
+                .flex_1()
+                .h(px(23.0))
+                .px(px(6.0))
+                .rounded(px(5.5))
+                .items_center()
+                .justify_center()
+                .bg(bg)
+                .transition_all()
+                .duration(120.0)
+                .ease_out()
+                .child(
+                    text(locale.tr(en, zh_cn, zh_tw))
+                        .text_size(px(11.5))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(fg)
+                        .truncate(),
+                );
+            if active {
+                seg = seg.shadow_xs();
+            }
+            status_row = status_row.child(seg);
+        }
+
+        let mut ci_header = view()
+            .w_full()
+            .px(px(12.0))
+            .py(px(10.0))
+            .flex_col()
+            .gap(px(8.0))
+            .border_b(px(1.0))
+            .border_color(theme.border_subtle)
+            .child(search_bar)
+            .child(status_row);
+
+        // Workflow quick-filter chips derived from loaded runs when multiple workflows exist.
+        let mut distinct_workflows: Vec<String> = Vec::new();
+        for run in &snap.ci_runs {
+            if !run.workflow_name.trim().is_empty()
+                && !distinct_workflows.iter().any(|w| w == &run.workflow_name)
+            {
+                distinct_workflows.push(run.workflow_name.clone());
+            }
+        }
+        if distinct_workflows.len() > 1 {
+            let mut wf_row = view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(4.0));
+            for wf in distinct_workflows.into_iter().take(6) {
+                let active = active_workflow.as_deref() == Some(wf.as_str());
+                let wf_toggle = wf.clone();
+                wf_row = wf_row.child(
+                    button()
+                        .on_press(move || {
+                            if ci_filters.workflow.get_untracked().as_deref()
+                                == Some(wf_toggle.as_str())
+                            {
+                                ci_filters.workflow.set(None);
+                            } else {
+                                ci_filters.workflow.set(Some(wf_toggle.clone()));
+                            }
+                        })
+                        .h(px(22.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .items_center()
+                        .justify_center()
+                        .bg(if active {
+                            with_alpha(theme.info, if theme.dark { 0.22 } else { 0.14 })
+                        } else {
+                            theme.surface_subtle
+                        })
+                        .hover(move |s| {
+                            s.bg(if active {
+                                with_alpha(theme.info, if theme.dark { 0.28 } else { 0.18 })
+                            } else {
+                                theme.surface_hover
+                            })
+                        })
+                        .child(
+                            text(wf)
+                                .text_size(px(11.0))
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if active {
+                                    theme.info
+                                } else {
+                                    theme.fg_secondary
+                                })
+                                .truncate(),
+                        ),
+                );
+            }
+            ci_header = ci_header.child(wf_row);
+        }
+
+        container = container.child(ci_header);
     }
 
     let mut list_col = view().w_full().flex_col().p(px(8.0)).gap(px(2.0));
@@ -717,7 +949,80 @@ pub fn render_master_list(
                         theme,
                     ));
                 } else {
-                    for run in &snap.ci_runs {
+                    let status_filter = ci_filters.status.get();
+                    let workflow_filter = ci_filters.workflow.get();
+                    let query_lower = ci_filters.search_draft.get().trim().to_ascii_lowercase();
+                    let filtered_runs: Vec<_> = snap
+                        .ci_runs
+                        .iter()
+                        .filter(|run| {
+                            let status_ok = match status_filter {
+                                CiStatusFilter::All => true,
+                                CiStatusFilter::Failing => run.status == CheckRollupState::Failing,
+                                CiStatusFilter::Passing => run.status == CheckRollupState::Passing,
+                                CiStatusFilter::Running => run.status == CheckRollupState::Pending,
+                            };
+                            if !status_ok {
+                                return false;
+                            }
+                            if let Some(wf) = workflow_filter.as_deref()
+                                && run.workflow_name != wf
+                            {
+                                return false;
+                            }
+                            if !query_lower.is_empty() {
+                                let needle = query_lower.trim_start_matches('#');
+                                let id_str = run.run_id.to_string();
+                                let matched = run
+                                    .display_title
+                                    .to_ascii_lowercase()
+                                    .contains(&query_lower)
+                                    || run
+                                        .workflow_name
+                                        .to_ascii_lowercase()
+                                        .contains(&query_lower)
+                                    || run.head_branch.to_ascii_lowercase().contains(&query_lower)
+                                    || run.head_sha.to_ascii_lowercase().contains(&query_lower)
+                                    || run.event.to_ascii_lowercase().contains(&query_lower)
+                                    || id_str.contains(needle);
+                                if !matched {
+                                    return false;
+                                }
+                            }
+                            true
+                        })
+                        .collect();
+
+                    if filtered_runs.is_empty() {
+                        list_col = list_col.child(
+                            view()
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(28.0))
+                                .flex_col()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(
+                                    text(locale.tr(
+                                        "No workflow runs match the current filter",
+                                        "当前筛选条件下暂无 CI 运行记录",
+                                        "目前篩選條件下暫無 CI 執行紀錄",
+                                    ))
+                                    .text_size(px(12.0))
+                                    .text_color(theme.fg_muted),
+                                )
+                                .child(ghost_btn(
+                                    locale.tr("Reset filters", "重置筛选", "重設篩選"),
+                                    None,
+                                    false,
+                                    false,
+                                    theme,
+                                    move || ci_filters.reset(),
+                                )),
+                        );
+                    }
+
+                    for run in filtered_runs {
                         let rid = run.run_id;
                         let selected = snap.selected_ci_run_id == Some(rid);
                         let state_color = check_state_color(run.status, theme);
