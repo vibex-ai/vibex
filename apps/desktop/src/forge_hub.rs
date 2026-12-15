@@ -7,9 +7,10 @@
 //! against [`BackendFacade`]. All legacy GPUI Kit Repo Hub page views have been
 //! removed.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use futures_util::StreamExt as _;
+use futures_util::{StreamExt as _, future};
 use gpui::{
     AnyElement, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
@@ -42,6 +43,73 @@ use vibex_ui::{
 };
 
 use crate::locale;
+
+const WORKSPACE_META_TTL_MS: i64 = 180_000;
+const LIST_FRESH_TTL_MS: i64 = 45_000;
+const LIST_SWR_TTL_MS: i64 = 300_000;
+const DETAIL_FRESH_TTL_MS: i64 = 30_000;
+const MAX_CACHED_LISTS: usize = 64;
+const MAX_CACHED_DETAILS: usize = 48;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ListCacheKey {
+    workspace_id: WorkspaceId,
+    all_projects_scope: bool,
+    tab: RepoHubTab,
+    state_filter: String,
+    quick_filter: Option<PrQuickFilter>,
+    search_query: String,
+}
+
+#[derive(Clone)]
+enum CachedListPayload {
+    ChangeRequests {
+        items: Vec<ChangeRequestSummary>,
+        next_cursor: Option<String>,
+    },
+    Issues {
+        items: Vec<ForgeIssueSummary>,
+        next_cursor: Option<String>,
+    },
+    CiRuns {
+        items: Vec<ForgeWorkflowRun>,
+    },
+    Releases {
+        items: Vec<ForgeReleaseSummary>,
+    },
+    Projects {
+        items: Vec<ForgeProjectBoard>,
+    },
+}
+
+#[derive(Clone)]
+struct CachedListEntry {
+    payload: CachedListPayload,
+    error_message: Option<String>,
+    fetched_at_ms: i64,
+}
+
+#[derive(Clone)]
+struct CachedWorkspaceMeta {
+    readiness: Option<ForgeReadiness>,
+    capabilities: ForgeCapabilities,
+    repo: Option<ForgeRepoRef>,
+    conventions: Option<ForgeRepoConventions>,
+    fetched_at_ms: i64,
+}
+
+#[derive(Clone)]
+struct CachedPrDetail {
+    detail: ChangeRequestDetail,
+    drafts: Vec<ForgeReviewDraft>,
+    fetched_at_ms: i64,
+}
+
+#[derive(Clone)]
+struct CachedIssueDetail {
+    detail: ForgeIssueDetail,
+    fetched_at_ms: i64,
+}
 
 /// Events emitted by [`ForgeHubView`] back to `AppView` for cross-surface orchestration.
 #[derive(Debug, Clone)]
@@ -90,7 +158,12 @@ pub(crate) struct ForgeHubView {
     quick_filter: Option<PrQuickFilter>,
     search_query: String,
     loading: bool,
+    refreshing: bool,
     loading_more: bool,
+    detail_loading: bool,
+    detail_refreshing: bool,
+    diff_loading: bool,
+    log_loading: bool,
     busy_action: bool,
     error_message: Option<String>,
     notice_message: Option<String>,
@@ -124,10 +197,24 @@ pub(crate) struct ForgeHubView {
     pending_merge: Option<PendingMergeConfirmation>,
     pending_fork_preview: Option<PendingForkPreviewConfirmation>,
 
+    // In-memory SWR caches for instant tab/filter/workspace switch-back.
+    workspace_meta_cache: HashMap<WorkspaceId, CachedWorkspaceMeta>,
+    list_cache: HashMap<ListCacheKey, CachedListEntry>,
+    pr_detail_cache: HashMap<(String, u64), CachedPrDetail>,
+    pr_diff_cache: HashMap<(String, u64, String), Vec<ForgeDiffFile>>,
+    issue_detail_cache: HashMap<(String, u64), CachedIssueDetail>,
+    ci_log_cache: HashMap<(String, u64), RedactedLogTail>,
+    active_list_key: Option<ListCacheKey>,
+
     nsh_host: Option<ForgeNshHostState>,
 
+    load_seq: u64,
+    detail_seq: u64,
+    diff_seq: u64,
     _load_task: Option<Task<()>>,
     _detail_task: Option<Task<()>>,
+    _diff_task: Option<Task<()>>,
+    _conventions_task: Option<Task<()>>,
     _action_task: Option<Task<()>>,
 }
 
@@ -155,7 +242,12 @@ impl ForgeHubView {
             quick_filter: None,
             search_query: String::new(),
             loading: false,
+            refreshing: false,
             loading_more: false,
+            detail_loading: false,
+            detail_refreshing: false,
+            diff_loading: false,
+            log_loading: false,
             busy_action: false,
             error_message: None,
             notice_message: None,
@@ -182,15 +274,28 @@ impl ForgeHubView {
             create_mode: CreateComposerMode::None,
             pending_merge: None,
             pending_fork_preview: None,
+            workspace_meta_cache: HashMap::new(),
+            list_cache: HashMap::new(),
+            pr_detail_cache: HashMap::new(),
+            pr_diff_cache: HashMap::new(),
+            issue_detail_cache: HashMap::new(),
+            ci_log_cache: HashMap::new(),
+            active_list_key: None,
             nsh_host: None,
+            load_seq: 0,
+            detail_seq: 0,
+            diff_seq: 0,
             _load_task: None,
             _detail_task: None,
+            _diff_task: None,
+            _conventions_task: None,
             _action_task: None,
         }
     }
 
     pub(crate) fn set_backend(&mut self, backend: Arc<BackendFacade>, cx: &mut Context<Self>) {
         self.backend = backend;
+        self.clear_all_caches();
         if let Some(ws) = self.workspace_id.clone() {
             self.activate(Some(ws), None, false, cx);
         }
@@ -198,15 +303,55 @@ impl ForgeHubView {
 
     pub(crate) fn clear_backend(&mut self, cx: &mut Context<Self>) {
         self.backend = Arc::new(DisconnectedBackend::facade());
+        self.clear_all_caches();
+        self.clear_displayed_workspace_state();
+        self.create_mode = CreateComposerMode::None;
+        self.pending_merge = None;
+        self.pending_fork_preview = None;
+        self.active_preview = None;
+        self.loading = false;
+        self.refreshing = false;
+        self.loading_more = false;
+        self.detail_loading = false;
+        self.detail_refreshing = false;
+        self.diff_loading = false;
+        self.log_loading = false;
+        self.busy_action = false;
+        self.error_message = None;
+        self.notice_message = None;
+        self.snapshot_now_ms = unix_timestamp_ms();
+        self.load_seq = self.load_seq.saturating_add(1);
+        self.detail_seq = self.detail_seq.saturating_add(1);
+        self.diff_seq = self.diff_seq.saturating_add(1);
+        self._load_task = None;
+        self._detail_task = None;
+        self._diff_task = None;
+        self._conventions_task = None;
+        self._action_task = None;
+        cx.notify();
+    }
+
+    fn clear_all_caches(&mut self) {
+        self.workspace_meta_cache.clear();
+        self.list_cache.clear();
+        self.pr_detail_cache.clear();
+        self.pr_diff_cache.clear();
+        self.issue_detail_cache.clear();
+        self.ci_log_cache.clear();
+        self.active_list_key = None;
+    }
+
+    fn clear_displayed_workspace_state(&mut self) {
         self.readiness = None;
+        self.capabilities = ForgeCapabilities::github();
         self.repo = None;
+        self.conventions = ForgeRepoConventions::default();
         self.prs.clear();
         self.pr_next_cursor = None;
         self.selected_pr_number = None;
         self.selected_pr_detail = None;
         self.selected_pr_diff.clear();
         self.selected_pr_drafts.clear();
-        self.active_preview = None;
         self.issues.clear();
         self.issue_next_cursor = None;
         self.selected_issue_number = None;
@@ -218,32 +363,209 @@ impl ForgeHubView {
         self.selected_release_tag = None;
         self.project_boards.clear();
         self.selected_board_id = None;
-        self.create_mode = CreateComposerMode::None;
-        self.pending_merge = None;
-        self.pending_fork_preview = None;
-        self.loading = false;
-        self.loading_more = false;
-        self.busy_action = false;
-        self.error_message = None;
-        self.notice_message = None;
-        self.snapshot_now_ms = unix_timestamp_ms();
-        self._load_task = None;
-        self._detail_task = None;
-        self._action_task = None;
-        cx.notify();
+        self.active_list_key = None;
+    }
+
+    fn clear_displayed_tab_state(&mut self, tab: RepoHubTab, preserve_pr: Option<u64>) {
+        match tab {
+            RepoHubTab::ChangeRequests => {
+                self.prs.clear();
+                self.pr_next_cursor = None;
+                self.selected_pr_number = preserve_pr;
+                self.selected_pr_detail = None;
+                self.selected_pr_diff.clear();
+                self.selected_pr_drafts.clear();
+                self.detail_loading = false;
+                self.detail_refreshing = false;
+                self.diff_loading = false;
+            }
+            RepoHubTab::Issues => {
+                self.issues.clear();
+                self.issue_next_cursor = None;
+                self.selected_issue_number = None;
+                self.selected_issue_detail = None;
+                self.detail_loading = false;
+                self.detail_refreshing = false;
+            }
+            RepoHubTab::CiRuns => {
+                self.ci_runs.clear();
+                self.selected_ci_run_id = None;
+                self.selected_log_tail = None;
+                self.log_loading = false;
+            }
+            RepoHubTab::Releases => {
+                self.releases.clear();
+                self.selected_release_tag = None;
+            }
+            RepoHubTab::Projects => {
+                self.project_boards.clear();
+                self.selected_board_id = None;
+            }
+        }
+    }
+
+    fn current_list_cache_key(&self, ws_id: &WorkspaceId, tab: RepoHubTab) -> ListCacheKey {
+        let (state_filter, quick_filter, search_query, all_projects_scope) = match tab {
+            RepoHubTab::ChangeRequests => (
+                self.state_filter.clone(),
+                self.quick_filter,
+                self.search_query.trim().to_string(),
+                self.all_projects_scope,
+            ),
+            RepoHubTab::Issues => (
+                self.state_filter.clone(),
+                None,
+                self.search_query.trim().to_string(),
+                self.all_projects_scope,
+            ),
+            RepoHubTab::CiRuns | RepoHubTab::Releases | RepoHubTab::Projects => {
+                (String::new(), None, String::new(), false)
+            }
+        };
+        ListCacheKey {
+            workspace_id: ws_id.clone(),
+            all_projects_scope,
+            tab,
+            state_filter,
+            quick_filter,
+            search_query,
+        }
+    }
+
+    fn is_tab_list_empty(&self, tab: RepoHubTab) -> bool {
+        match tab {
+            RepoHubTab::ChangeRequests => self.prs.is_empty(),
+            RepoHubTab::Issues => self.issues.is_empty(),
+            RepoHubTab::CiRuns => self.ci_runs.is_empty(),
+            RepoHubTab::Releases => self.releases.is_empty(),
+            RepoHubTab::Projects => self.project_boards.is_empty(),
+        }
+    }
+
+    fn invalidate_list_cache_for_tab(&mut self, tab: RepoHubTab) {
+        if let Some(ws_id) = self.workspace_id.as_ref() {
+            self.list_cache.retain(|k, _| {
+                !(k.tab == tab && (k.workspace_id == *ws_id || k.all_projects_scope))
+            });
+        } else {
+            self.list_cache.retain(|k, _| k.tab != tab);
+        }
+    }
+
+    fn store_list_cache(&mut self, key: ListCacheKey, payload: CachedListPayload, now_ms: i64) {
+        if self.list_cache.len() >= MAX_CACHED_LISTS
+            && !self.list_cache.contains_key(&key)
+            && let Some(oldest_key) = self
+                .list_cache
+                .iter()
+                .min_by_key(|(_, v)| v.fetched_at_ms)
+                .map(|(k, _)| k.clone())
+        {
+            self.list_cache.remove(&oldest_key);
+        }
+        self.list_cache.insert(
+            key,
+            CachedListEntry {
+                payload,
+                error_message: None,
+                fetched_at_ms: now_ms,
+            },
+        );
+    }
+
+    fn apply_list_payload(
+        &mut self,
+        payload: CachedListPayload,
+        focus_pr_number: Option<u64>,
+        force_detail_refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match payload {
+            CachedListPayload::ChangeRequests { items, next_cursor } => {
+                self.prs = items;
+                self.pr_next_cursor = next_cursor;
+                let target_num = focus_pr_number
+                    .or(self.selected_pr_number)
+                    .filter(|n| self.prs.iter().any(|p| p.number == *n))
+                    .or_else(|| self.prs.first().map(|p| p.number));
+                if let Some(num) = target_num {
+                    self.select_pr_inner(num, force_detail_refresh, cx);
+                } else {
+                    self.selected_pr_number = None;
+                    self.selected_pr_detail = None;
+                    self.selected_pr_diff.clear();
+                    self.selected_pr_drafts.clear();
+                    self.detail_loading = false;
+                    self.detail_refreshing = false;
+                    self.diff_loading = false;
+                }
+            }
+            CachedListPayload::Issues { items, next_cursor } => {
+                self.issues = items;
+                self.issue_next_cursor = next_cursor;
+                let target_num = self
+                    .selected_issue_number
+                    .filter(|n| self.issues.iter().any(|i| i.number == *n))
+                    .or_else(|| self.issues.first().map(|i| i.number));
+                if let Some(num) = target_num {
+                    self.select_issue_inner(num, force_detail_refresh, cx);
+                } else {
+                    self.selected_issue_number = None;
+                    self.selected_issue_detail = None;
+                    self.detail_loading = false;
+                    self.detail_refreshing = false;
+                }
+            }
+            CachedListPayload::CiRuns { items } => {
+                self.ci_runs = items;
+                if self
+                    .selected_ci_run_id
+                    .is_none_or(|id| !self.ci_runs.iter().any(|r| r.run_id == id))
+                {
+                    self.selected_ci_run_id = self.ci_runs.first().map(|r| r.run_id);
+                }
+                if let Some(run_id) = self.selected_ci_run_id
+                    && let Some(repo_key) = self.repo.as_ref().map(ForgeRepoRef::repo_key)
+                    && let Some(cached_log) = self.ci_log_cache.get(&(repo_key, run_id))
+                {
+                    self.selected_log_tail = Some(cached_log.clone());
+                }
+            }
+            CachedListPayload::Releases { items } => {
+                self.releases = items;
+                if self
+                    .selected_release_tag
+                    .as_deref()
+                    .is_none_or(|tag| !self.releases.iter().any(|r| r.tag_name == tag))
+                {
+                    self.selected_release_tag = self.releases.first().map(|r| r.tag_name.clone());
+                }
+            }
+            CachedListPayload::Projects { items } => {
+                self.project_boards = items;
+                if self
+                    .selected_board_id
+                    .as_ref()
+                    .is_none_or(|id| !self.project_boards.iter().any(|b| &b.id == id))
+                {
+                    self.selected_board_id = self.project_boards.first().map(|b| b.id.clone());
+                }
+            }
+        }
     }
 
     pub(crate) fn is_loading(&self) -> bool {
-        self.loading
+        self.loading || self.refreshing
     }
 
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         let focus_pr = self.selected_pr_number;
-        self.refresh_all(focus_pr, cx);
+        self.load_active_tab(focus_pr, true, cx);
     }
 
     /// Activates Repo Hub for a workspace, optionally jumping straight to a PR
-    /// or opening the Create PR modal.
+    /// or opening the Create PR modal. Reuses cached workspace/list/detail data
+    /// immediately so switching away and back never blanks or stalls the UI.
     pub(crate) fn activate(
         &mut self,
         workspace_id: Option<WorkspaceId>,
@@ -252,30 +574,42 @@ impl ForgeHubView {
         cx: &mut Context<Self>,
     ) {
         let workspace_changed = self.workspace_id != workspace_id;
-        self.workspace_id = workspace_id;
+        self.workspace_id = workspace_id.clone();
         self.error_message = None;
         self.notice_message = None;
         self.pending_merge = None;
         self.pending_fork_preview = None;
+
+        if workspace_changed {
+            self.clear_displayed_workspace_state();
+            self.load_seq = self.load_seq.saturating_add(1);
+            self.detail_seq = self.detail_seq.saturating_add(1);
+            self.diff_seq = self.diff_seq.saturating_add(1);
+            self._load_task = None;
+            self._detail_task = None;
+            self._diff_task = None;
+            self._conventions_task = None;
+            if let Some(ws_id) = workspace_id.as_ref()
+                && let Some(meta) = self.workspace_meta_cache.get(ws_id).cloned()
+            {
+                self.readiness = meta.readiness;
+                self.capabilities = meta.capabilities;
+                self.repo = meta.repo;
+                self.conventions = meta.conventions.unwrap_or_default();
+            }
+        }
+
         if open_create_pr {
             self.create_mode = CreateComposerMode::CreatePr;
             self.active_tab = RepoHubTab::ChangeRequests;
+            self.ensure_conventions_loaded(cx);
         } else if focus_pr_number.is_some() {
             self.create_mode = CreateComposerMode::None;
             self.active_tab = RepoHubTab::ChangeRequests;
             self.selected_pr_number = focus_pr_number;
-        } else if workspace_changed {
-            self.selected_pr_number = None;
-            self.selected_pr_detail = None;
-            self.selected_pr_diff.clear();
-            self.selected_pr_drafts.clear();
-            self.selected_issue_number = None;
-            self.selected_issue_detail = None;
-            self.selected_ci_run_id = None;
-            self.selected_log_tail = None;
-            self.selected_release_tag = None;
         }
-        self.refresh_all(focus_pr_number, cx);
+
+        self.load_active_tab(focus_pr_number, false, cx);
     }
 
     pub(crate) fn cached_prs(&self) -> &[ChangeRequestSummary] {
@@ -296,14 +630,26 @@ impl ForgeHubView {
         issue_number: u64,
         cx: &mut Context<Self>,
     ) {
-        self.workspace_id = workspace_id;
+        let workspace_changed = self.workspace_id != workspace_id;
+        self.workspace_id = workspace_id.clone();
+        if workspace_changed {
+            self.clear_displayed_workspace_state();
+            if let Some(ws_id) = workspace_id.as_ref()
+                && let Some(meta) = self.workspace_meta_cache.get(ws_id).cloned()
+            {
+                self.readiness = meta.readiness;
+                self.capabilities = meta.capabilities;
+                self.repo = meta.repo;
+                self.conventions = meta.conventions.unwrap_or_default();
+            }
+        }
         self.error_message = None;
         self.notice_message = None;
         self.create_mode = CreateComposerMode::None;
         self.active_tab = RepoHubTab::Issues;
         self.selected_issue_number = Some(issue_number);
-        self.refresh_all(None, cx);
-        self.select_issue(issue_number, cx);
+        self.load_active_tab(None, false, cx);
+        self.select_issue_inner(issue_number, false, cx);
     }
 
     pub(crate) fn activate_ci_run(
@@ -312,30 +658,196 @@ impl ForgeHubView {
         run_id: u64,
         cx: &mut Context<Self>,
     ) {
-        self.workspace_id = workspace_id;
+        let workspace_changed = self.workspace_id != workspace_id;
+        self.workspace_id = workspace_id.clone();
+        if workspace_changed {
+            self.clear_displayed_workspace_state();
+            if let Some(ws_id) = workspace_id.as_ref()
+                && let Some(meta) = self.workspace_meta_cache.get(ws_id).cloned()
+            {
+                self.readiness = meta.readiness;
+                self.capabilities = meta.capabilities;
+                self.repo = meta.repo;
+                self.conventions = meta.conventions.unwrap_or_default();
+            }
+        }
         self.error_message = None;
         self.notice_message = None;
         self.create_mode = CreateComposerMode::None;
         self.active_tab = RepoHubTab::CiRuns;
         self.selected_ci_run_id = Some(run_id);
-        self.refresh_all(None, cx);
+        self.load_active_tab(None, false, cx);
         self.load_failed_ci_log(run_id, None, false, cx);
     }
 
-    pub(crate) fn refresh_all(&mut self, focus_pr_number: Option<u64>, cx: &mut Context<Self>) {
+    /// Lazily loads repository PR templates & CODEOWNERS only when the user
+    /// actually opens the Create PR modal, keeping normal tab/filter switches
+    /// free of `git status` subprocesses and filesystem scans.
+    fn ensure_conventions_loaded(&mut self, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.workspace_id.clone() else {
+            return;
+        };
+        if let Some(meta) = self.workspace_meta_cache.get(&ws_id)
+            && let Some(conventions) = meta.conventions.as_ref()
+        {
+            self.conventions = conventions.clone();
+            return;
+        }
+        let backend = self.backend.clone();
+        let ws_for_task = ws_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let changed_paths: Vec<String> = backend
+                .git()
+                .git_status(ws_for_task.clone())
+                .await
+                .map(|status| status.changes.into_iter().map(|c| c.path).collect())
+                .unwrap_or_default();
+            backend
+                .forge()
+                .discover_conventions(ws_for_task, changed_paths)
+                .await
+                .unwrap_or_default()
+        });
+        self._conventions_task = Some(cx.spawn(async move |this, cx| {
+            if let Ok(conventions) = runner.await {
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(meta) = view.workspace_meta_cache.get_mut(&ws_id) {
+                        meta.conventions = Some(conventions.clone());
+                    }
+                    if view.workspace_id.as_ref() == Some(&ws_id) {
+                        view.conventions = conventions;
+                        cx.notify();
+                    }
+                });
+            }
+        }));
+    }
+
+    fn load_active_tab(
+        &mut self,
+        focus_pr_number: Option<u64>,
+        force_refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(ws_id) = self.workspace_id.clone() else {
             self.loading = false;
+            self.refreshing = false;
             cx.notify();
             return;
         };
-        self.loading = true;
-        self.loading_more = false;
-        self.error_message = None;
-        self.snapshot_now_ms = unix_timestamp_ms();
-        cx.notify();
 
-        let backend = self.backend.clone();
+        let now_ms = unix_timestamp_ms();
+        self.snapshot_now_ms = now_ms;
+        self.loading_more = false;
         let active_tab = self.active_tab;
+        let cache_key = self.current_list_cache_key(&ws_id, active_tab);
+        let key_changed = self.active_list_key.as_ref() != Some(&cache_key);
+
+        // Hydrate workspace readiness/repo metadata from cache if still fresh.
+        let cached_meta = self
+            .workspace_meta_cache
+            .get(&ws_id)
+            .filter(|m| {
+                m.readiness.as_ref().is_some_and(ForgeReadiness::is_ready)
+                    && now_ms.saturating_sub(m.fetched_at_ms) < WORKSPACE_META_TTL_MS
+            })
+            .cloned();
+
+        if let Some(meta) = cached_meta.as_ref() {
+            self.readiness = meta.readiness.clone();
+            self.capabilities = meta.capabilities.clone();
+            self.repo = meta.repo.clone();
+            if let Some(conv) = meta.conventions.as_ref() {
+                self.conventions = conv.clone();
+            }
+        }
+
+        // Check in-memory SWR list cache before hitting the backend.
+        let cached_list = self.list_cache.get(&cache_key).cloned();
+        if let Some(entry) = cached_list.as_ref() {
+            let age_ms = now_ms.saturating_sub(entry.fetched_at_ms);
+            if !force_refresh && age_ms < LIST_FRESH_TTL_MS {
+                self.active_list_key = Some(cache_key);
+                self.loading = false;
+                self.refreshing = false;
+                self.error_message = entry.error_message.clone();
+                if key_changed || self.is_tab_list_empty(active_tab) || focus_pr_number.is_some() {
+                    self.apply_list_payload(entry.payload.clone(), focus_pr_number, false, cx);
+                } else {
+                    match active_tab {
+                        RepoHubTab::ChangeRequests => {
+                            if let Some(num) = self.selected_pr_number {
+                                self.select_pr_inner(num, false, cx);
+                            }
+                        }
+                        RepoHubTab::Issues => {
+                            if let Some(num) = self.selected_issue_number {
+                                self.select_issue_inner(num, false, cx);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                cx.notify();
+                return;
+            }
+
+            if age_ms < LIST_SWR_TTL_MS || force_refresh {
+                // Stale-while-revalidate: paint cached data immediately and refresh quietly.
+                self.active_list_key = Some(cache_key.clone());
+                self.loading = false;
+                self.refreshing = true;
+                self.error_message = None;
+                if key_changed || self.is_tab_list_empty(active_tab) || focus_pr_number.is_some() {
+                    self.apply_list_payload(entry.payload.clone(), focus_pr_number, false, cx);
+                }
+                cx.notify();
+            } else {
+                // Expired beyond SWR window: clear stale list and show crisp skeletons.
+                self.active_list_key = Some(cache_key.clone());
+                self.clear_displayed_tab_state(active_tab, focus_pr_number);
+                self.loading = true;
+                self.refreshing = false;
+                self.error_message = None;
+                cx.notify();
+            }
+        } else {
+            let has_visible_same_key = !key_changed && !self.is_tab_list_empty(active_tab);
+            self.active_list_key = Some(cache_key.clone());
+            if force_refresh && has_visible_same_key {
+                self.loading = false;
+                self.refreshing = true;
+            } else {
+                // Cache miss on new tab/filter/search/workspace: clear old items immediately
+                // so the user sees clean skeletons instead of stuck stale rows.
+                self.clear_displayed_tab_state(active_tab, focus_pr_number);
+                self.loading = true;
+                self.refreshing = false;
+            }
+            self.error_message = None;
+            cx.notify();
+        }
+
+        // Skip redundant `probe_readiness` when workspace metadata is already ready & warm.
+        let need_probe = cached_meta.is_none()
+            || !self
+                .readiness
+                .as_ref()
+                .is_some_and(ForgeReadiness::is_ready)
+            || (self.repo.is_none() && !self.all_projects_scope);
+        let preloaded_meta = if need_probe {
+            None
+        } else {
+            Some((
+                self.readiness.clone(),
+                self.capabilities.clone(),
+                self.repo.clone(),
+            ))
+        };
+
+        self.load_seq = self.load_seq.saturating_add(1);
+        let seq = self.load_seq;
+        let backend = self.backend.clone();
         let state_filter = self.state_filter.clone();
         let quick_filter = self.quick_filter;
         let search = {
@@ -347,24 +859,18 @@ impl ForgeHubView {
             }
         };
         let all_projects_scope = self.all_projects_scope;
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let probe = backend.forge().probe_readiness(ws_id.clone()).await;
-            let changed_paths: Vec<String> = backend
-                .git()
-                .git_status(ws_id.clone())
-                .await
-                .map(|status| status.changes.into_iter().map(|c| c.path).collect())
-                .unwrap_or_default();
-            let conventions = backend
-                .forge()
-                .discover_conventions(ws_id.clone(), changed_paths)
-                .await
-                .unwrap_or_default();
+        let ws_for_fetch = ws_id.clone();
 
-            let (readiness, capabilities, repo) = match probe {
-                Ok((r, c, repo)) => (Some(r), c, repo),
-                Err(err) => return Err(err.message),
-            };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let (readiness, capabilities, repo, probed_fresh) =
+                if let Some((r, c, repo)) = preloaded_meta {
+                    (r, c, repo, false)
+                } else {
+                    match backend.forge().probe_readiness(ws_for_fetch.clone()).await {
+                        Ok((r, c, repo)) => (Some(r), c, repo, true),
+                        Err(err) => return Err(err.message),
+                    }
+                };
 
             let is_ready = readiness.as_ref().is_some_and(ForgeReadiness::is_ready);
             let active_login = readiness.as_ref().and_then(|r| r.active_login.clone());
@@ -375,14 +881,8 @@ impl ForgeHubView {
             };
             let review_requested = quick_filter == Some(PrQuickFilter::ReviewRequested);
             let draft_only = quick_filter == Some(PrQuickFilter::Draft);
-            let mut prs = Vec::new();
-            let mut pr_next_cursor: Option<String> = None;
-            let mut issues = Vec::new();
-            let mut issue_next_cursor: Option<String> = None;
-            let mut ci_runs = Vec::new();
-            let mut releases = Vec::new();
-            let mut project_boards = Vec::new();
             let mut fetch_error: Option<String> = None;
+            let mut payload: Option<CachedListPayload> = None;
 
             if is_ready && (repo.is_some() || all_projects_scope) {
                 match active_tab {
@@ -393,40 +893,66 @@ impl ForgeHubView {
                                 .list_workspaces()
                                 .await
                                 .unwrap_or_default();
+                            let probed = future::join_all(workspaces.into_iter().map(|ws| {
+                                let backend = backend.clone();
+                                async move {
+                                    let id = ws.workspace.id;
+                                    let res = backend.forge().probe_readiness(id.clone()).await;
+                                    (id, res)
+                                }
+                            }))
+                            .await;
                             let mut seen_repos = std::collections::HashSet::new();
-                            for ws in workspaces {
-                                if let Ok((r, _, Some(ws_repo))) = backend
-                                    .forge()
-                                    .probe_readiness(ws.workspace.id.clone())
-                                    .await
+                            let mut targets = Vec::new();
+                            for (target_ws, res) in probed {
+                                if let Ok((r, _, Some(ws_repo))) = res
                                     && r.is_ready()
                                     && seen_repos.insert(ws_repo.repo_key())
-                                    && let Ok(page) = backend
-                                        .forge()
-                                        .list_change_requests(ChangeRequestListQuery {
-                                            workspace_id: Some(ws.workspace.id.clone()),
-                                            repo: Some(ws_repo),
-                                            state: Some(state_filter.clone()),
-                                            author: author_filter.clone(),
-                                            review_requested,
-                                            search: search.clone(),
-                                            limit: 20,
-                                            cursor: None,
-                                        })
-                                        .await
                                 {
-                                    prs.extend(page.items);
+                                    targets.push((target_ws, ws_repo));
                                 }
+                            }
+                            let pages = future::join_all(targets.into_iter().map(
+                                |(target_ws, ws_repo)| {
+                                    let backend = backend.clone();
+                                    let state_filter = state_filter.clone();
+                                    let author_filter = author_filter.clone();
+                                    let search = search.clone();
+                                    async move {
+                                        backend
+                                            .forge()
+                                            .list_change_requests(ChangeRequestListQuery {
+                                                workspace_id: Some(target_ws),
+                                                repo: Some(ws_repo),
+                                                state: Some(state_filter),
+                                                author: author_filter,
+                                                review_requested,
+                                                search,
+                                                limit: 20,
+                                                cursor: None,
+                                            })
+                                            .await
+                                    }
+                                },
+                            ))
+                            .await;
+                            let mut prs = Vec::new();
+                            for page in pages.into_iter().flatten() {
+                                prs.extend(page.items);
                             }
                             if draft_only {
                                 prs.retain(|p| p.state == ChangeRequestState::Draft);
                             }
                             prs.sort_by_key(|a| std::cmp::Reverse(a.updated_at_ms));
+                            payload = Some(CachedListPayload::ChangeRequests {
+                                items: prs,
+                                next_cursor: None,
+                            });
                         } else if repo.is_some() {
                             match backend
                                 .forge()
                                 .list_change_requests(ChangeRequestListQuery {
-                                    workspace_id: Some(ws_id.clone()),
+                                    workspace_id: Some(ws_for_fetch.clone()),
                                     repo: repo.clone(),
                                     state: Some(state_filter),
                                     author: author_filter,
@@ -438,11 +964,14 @@ impl ForgeHubView {
                                 .await
                             {
                                 Ok(page) => {
-                                    pr_next_cursor = page.next_cursor;
-                                    prs = page.items;
+                                    let mut items = page.items;
                                     if draft_only {
-                                        prs.retain(|p| p.state == ChangeRequestState::Draft);
+                                        items.retain(|p| p.state == ChangeRequestState::Draft);
                                     }
+                                    payload = Some(CachedListPayload::ChangeRequests {
+                                        items,
+                                        next_cursor: page.next_cursor,
+                                    });
                                 }
                                 Err(err) => fetch_error = Some(err.message),
                             }
@@ -455,37 +984,62 @@ impl ForgeHubView {
                                 .list_workspaces()
                                 .await
                                 .unwrap_or_default();
+                            let probed = future::join_all(workspaces.into_iter().map(|ws| {
+                                let backend = backend.clone();
+                                async move {
+                                    let id = ws.workspace.id;
+                                    let res = backend.forge().probe_readiness(id.clone()).await;
+                                    (id, res)
+                                }
+                            }))
+                            .await;
                             let mut seen_repos = std::collections::HashSet::new();
-                            for ws in workspaces {
-                                if let Ok((r, _, Some(ws_repo))) = backend
-                                    .forge()
-                                    .probe_readiness(ws.workspace.id.clone())
-                                    .await
+                            let mut targets = Vec::new();
+                            for (target_ws, res) in probed {
+                                if let Ok((r, _, Some(ws_repo))) = res
                                     && r.is_ready()
                                     && seen_repos.insert(ws_repo.repo_key())
-                                    && let Ok(page) = backend
-                                        .forge()
-                                        .list_issues(IssueListQuery {
-                                            workspace_id: Some(ws.workspace.id.clone()),
-                                            repo: Some(ws_repo),
-                                            state: Some(state_filter.clone()),
-                                            assignee: None,
-                                            label: None,
-                                            search: search.clone(),
-                                            limit: 20,
-                                            cursor: None,
-                                        })
-                                        .await
                                 {
-                                    issues.extend(page.items);
+                                    targets.push((target_ws, ws_repo));
                                 }
                             }
+                            let pages = future::join_all(targets.into_iter().map(
+                                |(target_ws, ws_repo)| {
+                                    let backend = backend.clone();
+                                    let state_filter = state_filter.clone();
+                                    let search = search.clone();
+                                    async move {
+                                        backend
+                                            .forge()
+                                            .list_issues(IssueListQuery {
+                                                workspace_id: Some(target_ws),
+                                                repo: Some(ws_repo),
+                                                state: Some(state_filter),
+                                                assignee: None,
+                                                label: None,
+                                                search,
+                                                limit: 20,
+                                                cursor: None,
+                                            })
+                                            .await
+                                    }
+                                },
+                            ))
+                            .await;
+                            let mut issues = Vec::new();
+                            for page in pages.into_iter().flatten() {
+                                issues.extend(page.items);
+                            }
                             issues.sort_by_key(|a| std::cmp::Reverse(a.updated_at_ms));
+                            payload = Some(CachedListPayload::Issues {
+                                items: issues,
+                                next_cursor: None,
+                            });
                         } else if repo.is_some() {
                             match backend
                                 .forge()
                                 .list_issues(IssueListQuery {
-                                    workspace_id: Some(ws_id.clone()),
+                                    workspace_id: Some(ws_for_fetch.clone()),
                                     repo: repo.clone(),
                                     state: Some(state_filter),
                                     assignee: None,
@@ -497,8 +1051,10 @@ impl ForgeHubView {
                                 .await
                             {
                                 Ok(page) => {
-                                    issue_next_cursor = page.next_cursor;
-                                    issues = page.items;
+                                    payload = Some(CachedListPayload::Issues {
+                                        items: page.items,
+                                        next_cursor: page.next_cursor,
+                                    });
                                 }
                                 Err(err) => fetch_error = Some(err.message),
                             }
@@ -508,7 +1064,7 @@ impl ForgeHubView {
                         match backend
                             .forge()
                             .list_ci_runs(CiRunListQuery {
-                                workspace_id: Some(ws_id.clone()),
+                                workspace_id: Some(ws_for_fetch.clone()),
                                 repo: repo.clone(),
                                 branch: None,
                                 limit: 25,
@@ -516,152 +1072,110 @@ impl ForgeHubView {
                             })
                             .await
                         {
-                            Ok(page) => ci_runs = page.items,
+                            Ok(page) => {
+                                payload = Some(CachedListPayload::CiRuns { items: page.items });
+                            }
                             Err(err) => fetch_error = Some(err.message),
                         }
                     }
                     RepoHubTab::Releases => {
                         match backend
                             .forge()
-                            .list_releases(Some(ws_id.clone()), repo.clone(), 20)
+                            .list_releases(Some(ws_for_fetch.clone()), repo.clone(), 20)
                             .await
                         {
-                            Ok(list) => releases = list,
+                            Ok(items) => {
+                                payload = Some(CachedListPayload::Releases { items });
+                            }
                             Err(err) => fetch_error = Some(err.message),
                         }
                     }
                     RepoHubTab::Projects => {
                         match backend
                             .forge()
-                            .list_project_boards(Some(ws_id.clone()), repo.clone(), 20)
+                            .list_project_boards(Some(ws_for_fetch.clone()), repo.clone(), 20)
                             .await
                         {
-                            Ok(boards) => project_boards = boards,
+                            Ok(items) => {
+                                payload = Some(CachedListPayload::Projects { items });
+                            }
                             Err(err) => fetch_error = Some(err.message),
                         }
                     }
                 }
             }
 
-            Ok((
+            Ok::<_, String>((
                 readiness,
                 capabilities,
                 repo,
-                conventions,
+                probed_fresh,
                 fetch_error,
-                prs,
-                pr_next_cursor,
-                issues,
-                issue_next_cursor,
-                ci_runs,
-                releases,
-                project_boards,
+                payload,
             ))
         });
 
-        self._load_task =
-            Some(cx.spawn(async move |this, cx| {
-                let outcome = runner.await;
-                let _ =
-                    this.update(cx, |view, cx| {
-                        view.loading = false;
-                        view.snapshot_now_ms = unix_timestamp_ms();
-                        let (
+        self._load_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.load_seq != seq {
+                    return;
+                }
+                let finished_at_ms = unix_timestamp_ms();
+                view.loading = false;
+                view.refreshing = false;
+                view.snapshot_now_ms = finished_at_ms;
+                let (readiness, capabilities, repo, probed_fresh, fetch_error, payload) =
+                    match outcome {
+                        Ok(Ok(data)) => data,
+                        Ok(Err(message)) => {
+                            view.error_message = Some(message);
+                            cx.notify();
+                            return;
+                        }
+                        Err(err) => {
+                            view.error_message = Some(err.to_string());
+                            cx.notify();
+                            return;
+                        }
+                    };
+
+                view.readiness = readiness.clone();
+                view.capabilities = capabilities.clone();
+                view.repo = repo.clone();
+                view.error_message = fetch_error.clone();
+
+                if probed_fresh {
+                    let existing_conventions = view
+                        .workspace_meta_cache
+                        .get(&ws_id)
+                        .and_then(|m| m.conventions.clone());
+                    view.workspace_meta_cache.insert(
+                        ws_id.clone(),
+                        CachedWorkspaceMeta {
                             readiness,
                             capabilities,
                             repo,
-                            conventions,
-                            fetch_error,
-                            prs,
-                            pr_next_cursor,
-                            issues,
-                            issue_next_cursor,
-                            ci_runs,
-                            releases,
-                            project_boards,
-                        ) = match outcome {
-                            Ok(Ok(payload)) => payload,
-                            Ok(Err(message)) => {
-                                view.error_message = Some(message);
-                                cx.notify();
-                                return;
-                            }
-                            Err(err) => {
-                                view.error_message = Some(err.to_string());
-                                cx.notify();
-                                return;
-                            }
-                        };
+                            conventions: existing_conventions,
+                            fetched_at_ms: finished_at_ms,
+                        },
+                    );
+                }
 
-                        view.readiness = readiness;
-                        view.capabilities = capabilities;
-                        view.repo = repo;
-                        view.conventions = conventions;
-                        view.error_message = fetch_error;
-
-                        match active_tab {
-                            RepoHubTab::ChangeRequests => {
-                                view.prs = prs;
-                                view.pr_next_cursor = pr_next_cursor;
-                                let target_num = focus_pr_number
-                                    .or(view.selected_pr_number)
-                                    .filter(|n| view.prs.iter().any(|p| p.number == *n))
-                                    .or_else(|| view.prs.first().map(|p| p.number));
-                                if let Some(num) = target_num {
-                                    view.select_pr(num, cx);
-                                } else {
-                                    view.selected_pr_number = None;
-                                    view.selected_pr_detail = None;
-                                    view.selected_pr_diff.clear();
-                                    view.selected_pr_drafts.clear();
-                                }
-                            }
-                            RepoHubTab::Issues => {
-                                view.issues = issues;
-                                view.issue_next_cursor = issue_next_cursor;
-                                let target_num = view
-                                    .selected_issue_number
-                                    .filter(|n| view.issues.iter().any(|i| i.number == *n))
-                                    .or_else(|| view.issues.first().map(|i| i.number));
-                                if let Some(num) = target_num {
-                                    view.select_issue(num, cx);
-                                } else {
-                                    view.selected_issue_number = None;
-                                    view.selected_issue_detail = None;
-                                }
-                            }
-                            RepoHubTab::CiRuns => {
-                                view.ci_runs = ci_runs;
-                                if view
-                                    .selected_ci_run_id
-                                    .is_none_or(|id| !view.ci_runs.iter().any(|r| r.run_id == id))
-                                {
-                                    view.selected_ci_run_id =
-                                        view.ci_runs.first().map(|r| r.run_id);
-                                }
-                            }
-                            RepoHubTab::Releases => {
-                                view.releases = releases;
-                                if view.selected_release_tag.as_deref().is_none_or(|tag| {
-                                    !view.releases.iter().any(|r| r.tag_name == tag)
-                                }) {
-                                    view.selected_release_tag =
-                                        view.releases.first().map(|r| r.tag_name.clone());
-                                }
-                            }
-                            RepoHubTab::Projects => {
-                                view.project_boards = project_boards;
-                                if view.selected_board_id.as_ref().is_none_or(|id| {
-                                    !view.project_boards.iter().any(|b| &b.id == id)
-                                }) {
-                                    view.selected_board_id =
-                                        view.project_boards.first().map(|b| b.id.clone());
-                                }
-                            }
-                        }
-                        cx.notify();
-                    });
-            }));
+                if let Some(payload) = payload {
+                    if fetch_error.is_none() {
+                        view.store_list_cache(cache_key.clone(), payload.clone(), finished_at_ms);
+                    }
+                    view.active_list_key = Some(cache_key);
+                    view.apply_list_payload(payload, focus_pr_number, force_refresh, cx);
+                } else if let Some(err) = fetch_error.as_deref()
+                    && err.to_ascii_lowercase().contains("not authenticated")
+                {
+                    view.workspace_meta_cache.remove(&ws_id);
+                }
+                cx.notify();
+            });
+        }));
     }
 
     // -----------------------------------------------------------------------
@@ -828,7 +1342,12 @@ impl ForgeHubView {
             quick_filter: self.quick_filter,
             search_query: self.search_query.clone(),
             loading: self.loading,
+            refreshing: self.refreshing,
             loading_more: self.loading_more,
+            detail_loading: self.detail_loading,
+            detail_refreshing: self.detail_refreshing,
+            diff_loading: self.diff_loading,
+            log_loading: self.log_loading,
             busy_action: self.busy_action,
             error_message: self.error_message.clone(),
             notice_message: self.notice_message.clone(),
@@ -866,12 +1385,12 @@ impl ForgeHubView {
             ForgeHubCommand::ToggleQuickFilter(filter) => self.toggle_quick_filter(filter, cx),
             ForgeHubCommand::ApplySearch(query) => {
                 self.search_query = query.trim().to_string();
-                self.refresh_all(None, cx);
+                self.load_active_tab(None, false, cx);
             }
             ForgeHubCommand::ClearSearch => {
                 if !self.search_query.is_empty() {
                     self.search_query.clear();
-                    self.refresh_all(None, cx);
+                    self.load_active_tab(None, false, cx);
                 }
             }
             ForgeHubCommand::LoadMore => self.load_more_items(cx),
@@ -944,13 +1463,15 @@ impl ForgeHubView {
 
             ForgeHubCommand::SelectCiRun(run_id) => {
                 self.selected_ci_run_id = Some(run_id);
-                if self
-                    .selected_log_tail
-                    .as_ref()
-                    .is_some_and(|t| t.run_id != run_id)
-                {
-                    self.selected_log_tail = None;
-                }
+                self.log_loading = false;
+                let cached = self
+                    .ci_runs
+                    .iter()
+                    .find(|r| r.run_id == run_id)
+                    .map(|r| r.repo.repo_key())
+                    .or_else(|| self.repo.as_ref().map(ForgeRepoRef::repo_key))
+                    .and_then(|rk| self.ci_log_cache.get(&(rk, run_id)).cloned());
+                self.selected_log_tail = cached;
                 cx.notify();
             }
             ForgeHubCommand::LoadFailedCiLog {
@@ -989,6 +1510,9 @@ impl ForgeHubView {
             ForgeHubCommand::OpenCreateModal(mode) => {
                 self.create_mode = mode;
                 self.error_message = None;
+                if mode == CreateComposerMode::CreatePr {
+                    self.ensure_conventions_loaded(cx);
+                }
                 cx.notify();
             }
             ForgeHubCommand::CloseCreateModal => {
@@ -1035,7 +1559,7 @@ impl ForgeHubView {
         self.issue_next_cursor = None;
         self.selected_pr_number = None;
         self.selected_issue_number = None;
-        self.refresh_all(None, cx);
+        self.load_active_tab(None, false, cx);
     }
 
     fn select_tab(&mut self, tab: RepoHubTab, cx: &mut Context<Self>) {
@@ -1046,7 +1570,7 @@ impl ForgeHubView {
         self.create_mode = CreateComposerMode::None;
         self.pending_merge = None;
         self.pending_fork_preview = None;
-        self.refresh_all(None, cx);
+        self.load_active_tab(None, false, cx);
     }
 
     fn select_filter(&mut self, state: &str, cx: &mut Context<Self>) {
@@ -1054,7 +1578,7 @@ impl ForgeHubView {
             return;
         }
         self.state_filter = state.to_string();
-        self.refresh_all(None, cx);
+        self.load_active_tab(None, false, cx);
     }
 
     fn toggle_quick_filter(&mut self, filter: PrQuickFilter, cx: &mut Context<Self>) {
@@ -1063,7 +1587,7 @@ impl ForgeHubView {
         } else {
             Some(filter)
         };
-        self.refresh_all(None, cx);
+        self.load_active_tab(None, false, cx);
     }
 
     fn load_more_items(&mut self, cx: &mut Context<Self>) {
@@ -1077,6 +1601,7 @@ impl ForgeHubView {
             return;
         };
         let active_tab = self.active_tab;
+        let cache_key = self.current_list_cache_key(&ws_id, active_tab);
         let state_filter = self.state_filter.clone();
         let quick_filter = self.quick_filter;
         let search = {
@@ -1097,6 +1622,8 @@ impl ForgeHubView {
             return;
         };
 
+        self.load_seq = self.load_seq.saturating_add(1);
+        let seq = self.load_seq;
         self.loading_more = true;
         cx.notify();
         let backend = self.backend.clone();
@@ -1154,8 +1681,12 @@ impl ForgeHubView {
         self._load_task = Some(cx.spawn(async move |this, cx| {
             let outcome = runner.await;
             let _ = this.update(cx, |view, cx| {
+                if view.load_seq != seq {
+                    return;
+                }
                 view.loading_more = false;
-                view.snapshot_now_ms = unix_timestamp_ms();
+                let now_ms = unix_timestamp_ms();
+                view.snapshot_now_ms = now_ms;
                 match outcome {
                     Ok(Ok((Some((more_prs, next)), _))) => {
                         for pr in more_prs {
@@ -1167,6 +1698,14 @@ impl ForgeHubView {
                             }
                         }
                         view.pr_next_cursor = next;
+                        view.store_list_cache(
+                            cache_key,
+                            CachedListPayload::ChangeRequests {
+                                items: view.prs.clone(),
+                                next_cursor: view.pr_next_cursor.clone(),
+                            },
+                            now_ms,
+                        );
                     }
                     Ok(Ok((_, Some((more_issues, next))))) => {
                         for issue in more_issues {
@@ -1178,6 +1717,14 @@ impl ForgeHubView {
                             }
                         }
                         view.issue_next_cursor = next;
+                        view.store_list_cache(
+                            cache_key,
+                            CachedListPayload::Issues {
+                                items: view.issues.clone(),
+                                next_cursor: view.issue_next_cursor.clone(),
+                            },
+                            now_ms,
+                        );
                     }
                     Ok(Ok((None, None))) => {}
                     Ok(Err(message)) => view.error_message = Some(message),
@@ -1189,51 +1736,178 @@ impl ForgeHubView {
     }
 
     fn select_pr(&mut self, pr_number: u64, cx: &mut Context<Self>) {
+        self.select_pr_inner(pr_number, false, cx);
+    }
+
+    fn select_pr_inner(&mut self, pr_number: u64, force_refresh: bool, cx: &mut Context<Self>) {
         self.selected_pr_number = Some(pr_number);
         self.pending_merge = None;
         self.pending_fork_preview = None;
         self.selected_log_tail = None;
-        let ws_id = self.workspace_id.clone();
-        let repo = self
-            .prs
-            .iter()
-            .find(|p| p.number == pr_number)
+        self.log_loading = false;
+
+        let summary = self.prs.iter().find(|p| p.number == pr_number).cloned();
+        let repo = summary
+            .as_ref()
             .map(|p| p.repo.clone())
             .or_else(|| self.repo.clone());
-        let backend = self.backend.clone();
+        let repo_key = repo.as_ref().map(ForgeRepoRef::repo_key);
+        let summary_head_sha = summary
+            .as_ref()
+            .map(|p| p.head_sha.clone())
+            .filter(|s| !s.is_empty());
+
+        let now_ms = unix_timestamp_ms();
+        self.snapshot_now_ms = now_ms;
+
+        // 1) Check in-memory PR detail + drafts cache.
+        let cached_detail = repo_key
+            .as_ref()
+            .and_then(|rk| self.pr_detail_cache.get(&(rk.clone(), pr_number)).cloned());
+
+        let mut need_detail_fetch = true;
+        if let Some(cached) = cached_detail.as_ref() {
+            self.selected_pr_detail = Some(cached.detail.clone());
+            self.selected_pr_drafts = cached.drafts.clone();
+            self.detail_loading = false;
+            let age_ms = now_ms.saturating_sub(cached.fetched_at_ms);
+            let sha_unchanged = summary_head_sha
+                .as_deref()
+                .is_none_or(|sha| sha == cached.detail.summary.head_sha);
+            if !force_refresh && sha_unchanged && age_ms < DETAIL_FRESH_TTL_MS {
+                need_detail_fetch = false;
+                self.detail_refreshing = false;
+                self._detail_task = None;
+            } else {
+                self.detail_refreshing = true;
+            }
+        } else {
+            // Never leave the previous PR's detail body stuck on screen.
+            self.selected_pr_detail = None;
+            self.selected_pr_drafts.clear();
+            self.detail_loading = true;
+            self.detail_refreshing = false;
+        }
+
+        // 2) Check commit-addressed PR diff cache.
+        let known_sha = summary_head_sha.or_else(|| {
+            cached_detail
+                .as_ref()
+                .map(|c| c.detail.summary.head_sha.clone())
+                .filter(|s| !s.is_empty())
+        });
+        let cached_diff = match (repo_key.as_ref(), known_sha.as_ref()) {
+            (Some(rk), Some(sha)) => self
+                .pr_diff_cache
+                .get(&(rk.clone(), pr_number, sha.clone()))
+                .cloned(),
+            _ => None,
+        };
+
+        let mut diff_started = false;
+        if let Some(diff) = cached_diff {
+            self.selected_pr_diff = diff;
+            self.diff_loading = false;
+            self._diff_task = None;
+            diff_started = true;
+        } else {
+            self.selected_pr_diff.clear();
+            if repo.is_some() {
+                self.fetch_pr_diff(pr_number, repo.clone(), known_sha.clone(), cx);
+                diff_started = true;
+            } else {
+                self.diff_loading = true;
+            }
+        }
+
         cx.notify();
 
+        if !need_detail_fetch {
+            return;
+        }
+
+        self.detail_seq = self.detail_seq.saturating_add(1);
+        let detail_seq = self.detail_seq;
+        let ws_id = self.workspace_id.clone();
+        let backend = self.backend.clone();
+        let repo_for_detail = repo.clone();
+        let repo_key_for_drafts = repo_key.clone();
+
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let detail = backend
-                .forge()
-                .get_change_request_detail(ws_id.clone(), repo.clone(), pr_number)
-                .await
-                .map_err(|err| err.message)?;
-            let head_sha = Some(detail.summary.head_sha.clone());
-            let repo_key = detail.summary.repo.repo_key();
-            let diff = backend
-                .forge()
-                .get_change_request_diff(ws_id, repo, pr_number, head_sha)
-                .await
-                .unwrap_or_default();
-            let drafts = backend
-                .forge()
-                .list_review_drafts(repo_key, pr_number)
-                .await
-                .unwrap_or_default();
-            Ok::<_, String>((detail, diff, drafts))
+            let detail_fut = backend.forge().get_change_request_detail(
+                ws_id.clone(),
+                repo_for_detail.clone(),
+                pr_number,
+            );
+            if let Some(rk) = repo_key_for_drafts {
+                let drafts_fut = backend.forge().list_review_drafts(rk, pr_number);
+                let (detail_res, drafts_res) = future::join(detail_fut, drafts_fut).await;
+                let detail = detail_res.map_err(|err| err.message)?;
+                let drafts = drafts_res.unwrap_or_default();
+                Ok::<_, String>((detail, drafts))
+            } else {
+                let detail = detail_fut.await.map_err(|err| err.message)?;
+                let drafts = backend
+                    .forge()
+                    .list_review_drafts(detail.summary.repo.repo_key(), pr_number)
+                    .await
+                    .unwrap_or_default();
+                Ok::<_, String>((detail, drafts))
+            }
         });
 
         self._detail_task = Some(cx.spawn(async move |this, cx| {
             let outcome = runner.await;
             let _ = this.update(cx, |view, cx| {
-                view.snapshot_now_ms = unix_timestamp_ms();
+                if view.detail_seq != detail_seq {
+                    return;
+                }
+                view.detail_loading = false;
+                view.detail_refreshing = false;
+                let finished_at_ms = unix_timestamp_ms();
+                view.snapshot_now_ms = finished_at_ms;
                 match outcome {
-                    Ok(Ok((detail, diff, drafts))) => {
+                    Ok(Ok((detail, drafts))) => {
+                        let detail_repo = detail.summary.repo.clone();
+                        let rk = detail_repo.repo_key();
+                        let sha = detail.summary.head_sha.clone();
+                        if view.pr_detail_cache.len() >= MAX_CACHED_DETAILS
+                            && !view.pr_detail_cache.contains_key(&(rk.clone(), pr_number))
+                            && let Some(oldest) = view
+                                .pr_detail_cache
+                                .iter()
+                                .min_by_key(|(_, v)| v.fetched_at_ms)
+                                .map(|(k, _)| k.clone())
+                        {
+                            view.pr_detail_cache.remove(&oldest);
+                        }
+                        view.pr_detail_cache.insert(
+                            (rk.clone(), pr_number),
+                            CachedPrDetail {
+                                detail: detail.clone(),
+                                drafts: drafts.clone(),
+                                fetched_at_ms: finished_at_ms,
+                            },
+                        );
+
                         if view.selected_pr_number == Some(pr_number) {
                             view.selected_pr_detail = Some(detail);
-                            view.selected_pr_diff = diff;
                             view.selected_pr_drafts = drafts;
+                            // If diff wasn't started yet or commit SHA changed while viewing,
+                            // hydrate from diff cache or fetch the new commit's diff now.
+                            let sha_changed = known_sha.as_deref() != Some(sha.as_str());
+                            if !diff_started || (sha_changed && !sha.is_empty()) {
+                                if let Some(cached_diff) = view
+                                    .pr_diff_cache
+                                    .get(&(rk, pr_number, sha.clone()))
+                                    .cloned()
+                                {
+                                    view.selected_pr_diff = cached_diff;
+                                    view.diff_loading = false;
+                                } else {
+                                    view.fetch_pr_diff(pr_number, Some(detail_repo), Some(sha), cx);
+                                }
+                            }
                         }
                     }
                     Ok(Err(message)) => view.error_message = Some(message),
@@ -1244,7 +1918,78 @@ impl ForgeHubView {
         }));
     }
 
+    fn fetch_pr_diff(
+        &mut self,
+        pr_number: u64,
+        repo: Option<ForgeRepoRef>,
+        head_sha: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.diff_seq = self.diff_seq.saturating_add(1);
+        let diff_seq = self.diff_seq;
+        self.diff_loading = true;
+        let ws_id = self.workspace_id.clone();
+        let backend = self.backend.clone();
+        let repo_key = repo.as_ref().map(ForgeRepoRef::repo_key);
+        let sha_for_cache = head_sha.clone();
+
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .forge()
+                .get_change_request_diff(ws_id, repo, pr_number, head_sha)
+                .await
+        });
+
+        self._diff_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.diff_seq != diff_seq {
+                    return;
+                }
+                view.diff_loading = false;
+                if let Ok(Ok(diff)) = outcome {
+                    let effective_rk = repo_key.or_else(|| {
+                        view.selected_pr_detail
+                            .as_ref()
+                            .filter(|d| d.summary.number == pr_number)
+                            .map(|d| d.summary.repo.repo_key())
+                    });
+                    let effective_sha = sha_for_cache.or_else(|| {
+                        view.selected_pr_detail
+                            .as_ref()
+                            .filter(|d| d.summary.number == pr_number)
+                            .map(|d| d.summary.head_sha.clone())
+                            .filter(|s| !s.is_empty())
+                    });
+                    if let (Some(rk), Some(sha)) = (effective_rk, effective_sha) {
+                        if view.pr_diff_cache.len() >= MAX_CACHED_DETAILS {
+                            let key_to_drop = view.pr_diff_cache.keys().next().cloned();
+                            if let Some(k) = key_to_drop {
+                                view.pr_diff_cache.remove(&k);
+                            }
+                        }
+                        view.pr_diff_cache
+                            .insert((rk, pr_number, sha), diff.clone());
+                    }
+                    if view.selected_pr_number == Some(pr_number) {
+                        view.selected_pr_diff = diff;
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     fn select_issue(&mut self, issue_number: u64, cx: &mut Context<Self>) {
+        self.select_issue_inner(issue_number, false, cx);
+    }
+
+    fn select_issue_inner(
+        &mut self,
+        issue_number: u64,
+        force_refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.selected_issue_number = Some(issue_number);
         let ws_id = self.workspace_id.clone();
         let repo = self
@@ -1253,6 +1998,36 @@ impl ForgeHubView {
             .find(|i| i.number == issue_number)
             .map(|i| i.repo.clone())
             .or_else(|| self.repo.clone());
+        let repo_key = repo.as_ref().map(ForgeRepoRef::repo_key);
+        let now_ms = unix_timestamp_ms();
+        self.snapshot_now_ms = now_ms;
+
+        let cached_issue = repo_key.as_ref().and_then(|rk| {
+            self.issue_detail_cache
+                .get(&(rk.clone(), issue_number))
+                .cloned()
+        });
+
+        if let Some(cached) = cached_issue {
+            self.selected_issue_detail = Some(cached.detail);
+            self.detail_loading = false;
+            let age_ms = now_ms.saturating_sub(cached.fetched_at_ms);
+            if !force_refresh && age_ms < DETAIL_FRESH_TTL_MS {
+                self.detail_refreshing = false;
+                self._detail_task = None;
+                cx.notify();
+                return;
+            }
+            self.detail_refreshing = true;
+        } else {
+            // Never leave the previous Issue's body stuck on screen.
+            self.selected_issue_detail = None;
+            self.detail_loading = true;
+            self.detail_refreshing = false;
+        }
+
+        self.detail_seq = self.detail_seq.saturating_add(1);
+        let detail_seq = self.detail_seq;
         let backend = self.backend.clone();
         cx.notify();
 
@@ -1266,9 +2041,35 @@ impl ForgeHubView {
         self._detail_task = Some(cx.spawn(async move |this, cx| {
             let outcome = runner.await;
             let _ = this.update(cx, |view, cx| {
-                view.snapshot_now_ms = unix_timestamp_ms();
+                if view.detail_seq != detail_seq {
+                    return;
+                }
+                view.detail_loading = false;
+                view.detail_refreshing = false;
+                let finished_at_ms = unix_timestamp_ms();
+                view.snapshot_now_ms = finished_at_ms;
                 match outcome {
                     Ok(Ok(detail)) => {
+                        let rk = detail.summary.repo.repo_key();
+                        if view.issue_detail_cache.len() >= MAX_CACHED_DETAILS
+                            && !view
+                                .issue_detail_cache
+                                .contains_key(&(rk.clone(), issue_number))
+                            && let Some(oldest) = view
+                                .issue_detail_cache
+                                .iter()
+                                .min_by_key(|(_, v)| v.fetched_at_ms)
+                                .map(|(k, _)| k.clone())
+                        {
+                            view.issue_detail_cache.remove(&oldest);
+                        }
+                        view.issue_detail_cache.insert(
+                            (rk, issue_number),
+                            CachedIssueDetail {
+                                detail: detail.clone(),
+                                fetched_at_ms: finished_at_ms,
+                            },
+                        );
                         if view.selected_issue_number == Some(issue_number) {
                             view.selected_issue_detail = Some(detail);
                         }
@@ -1297,6 +2098,16 @@ impl ForgeHubView {
         for f in &mut self.selected_pr_diff {
             if f.path == file_path {
                 f.viewed = next_viewed;
+            }
+        }
+        if let Some(cached_files) =
+            self.pr_diff_cache
+                .get_mut(&(repo_key.clone(), pr_number, head_sha.clone()))
+        {
+            for f in cached_files {
+                if f.path == file_path {
+                    f.viewed = next_viewed;
+                }
             }
         }
         cx.notify();
@@ -1330,6 +2141,7 @@ impl ForgeHubView {
         let repo_key = detail.summary.repo.repo_key();
         let pr_number = detail.summary.number;
         let head_sha = detail.summary.head_sha.clone();
+        let repo_key_cache = repo_key.clone();
 
         let backend = self.backend.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
@@ -1349,7 +2161,13 @@ impl ForgeHubView {
         self._action_task = Some(cx.spawn(async move |this, cx| {
             if let Ok(Ok(draft)) = runner.await {
                 let _ = this.update(cx, |view, cx| {
-                    view.selected_pr_drafts.push(draft);
+                    if let Some(cached) = view.pr_detail_cache.get_mut(&(repo_key_cache, pr_number))
+                    {
+                        cached.drafts.push(draft.clone());
+                    }
+                    if view.selected_pr_number == Some(pr_number) {
+                        view.selected_pr_drafts.push(draft);
+                    }
                     cx.notify();
                 });
             }
@@ -1358,6 +2176,13 @@ impl ForgeHubView {
 
     fn delete_local_review_draft(&mut self, draft_id: String, cx: &mut Context<Self>) {
         self.selected_pr_drafts.retain(|d| d.id != draft_id);
+        if let Some(detail) = self.selected_pr_detail.as_ref()
+            && let Some(cached) = self
+                .pr_detail_cache
+                .get_mut(&(detail.summary.repo.repo_key(), detail.summary.number))
+        {
+            cached.drafts.retain(|d| d.id != draft_id);
+        }
         cx.notify();
         let backend = self.backend.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
@@ -1396,9 +2221,9 @@ impl ForgeHubView {
             human_confirmed: true,
             include_local_drafts: !self.selected_pr_drafts.is_empty(),
         };
+        let repo_key = input.repo.repo_key();
         let key = format!(
-            "review:{}:{}:{}",
-            input.repo.repo_key(),
+            "review:{repo_key}:{}:{}",
             input.pr_number,
             unix_timestamp_ms()
         );
@@ -1416,11 +2241,12 @@ impl ForgeHubView {
                 view.busy_action = false;
                 match outcome {
                     Ok(Ok(_)) => {
+                        view.pr_detail_cache.remove(&(repo_key, pr_number));
                         view.notice_message = Some(
                             locale::text("Review submitted", "评审已提交", "評審已提交")
                                 .to_string(),
                         );
-                        view.select_pr(pr_number, cx);
+                        view.select_pr_inner(pr_number, true, cx);
                     }
                     Ok(Err(err)) => view.error_message = Some(err.message),
                     Err(err) => view.error_message = Some(err.to_string()),
@@ -1434,21 +2260,18 @@ impl ForgeHubView {
         let Some(confirm) = self.pending_merge.clone() else {
             return;
         };
+        let repo_key = confirm.repo.repo_key();
+        let pr_number = confirm.pr_number;
         let input = MergeChangeRequestInput {
             repo: confirm.repo,
-            pr_number: confirm.pr_number,
+            pr_number,
             method: confirm.method,
             expected_head_sha: confirm.head_sha,
             delete_branch: confirm.delete_branch,
             commit_title: None,
             commit_message: None,
         };
-        let key = format!(
-            "merge:{}:{}:{}",
-            input.repo.repo_key(),
-            input.pr_number,
-            input.expected_head_sha
-        );
+        let key = format!("merge:{repo_key}:{pr_number}:{}", input.expected_head_sha);
         self.busy_action = true;
         self.pending_merge = None;
         cx.notify();
@@ -1463,11 +2286,13 @@ impl ForgeHubView {
                 view.busy_action = false;
                 match outcome {
                     Ok(Ok(_)) => {
+                        view.pr_detail_cache.remove(&(repo_key, pr_number));
+                        view.invalidate_list_cache_for_tab(RepoHubTab::ChangeRequests);
                         view.notice_message = Some(
                             locale::text("Pull request merged", "PR 已合并", "PR 已合併")
                                 .to_string(),
                         );
-                        view.refresh_all(None, cx);
+                        view.load_active_tab(None, true, cx);
                     }
                     Ok(Err(err)) => view.error_message = Some(err.message),
                     Err(err) => view.error_message = Some(err.to_string()),
@@ -1481,17 +2306,14 @@ impl ForgeHubView {
         let Some(detail) = self.selected_pr_detail.as_ref() else {
             return;
         };
+        let repo_key = detail.summary.repo.repo_key();
+        let pr_number = detail.summary.number;
         let input = CloseChangeRequestInput {
             repo: detail.summary.repo.clone(),
-            pr_number: detail.summary.number,
+            pr_number,
             comment: None,
         };
-        let key = format!(
-            "close:{}:{}:{}",
-            input.repo.repo_key(),
-            input.pr_number,
-            unix_timestamp_ms()
-        );
+        let key = format!("close:{repo_key}:{pr_number}:{}", unix_timestamp_ms());
         self.busy_action = true;
         self.pending_merge = None;
         cx.notify();
@@ -1506,11 +2328,13 @@ impl ForgeHubView {
                 view.busy_action = false;
                 match outcome {
                     Ok(Ok(_)) => {
+                        view.pr_detail_cache.remove(&(repo_key, pr_number));
+                        view.invalidate_list_cache_for_tab(RepoHubTab::ChangeRequests);
                         view.notice_message = Some(
                             locale::text("Pull request closed", "PR 已关闭", "PR 已關閉")
                                 .to_string(),
                         );
-                        view.refresh_all(None, cx);
+                        view.load_active_tab(None, true, cx);
                     }
                     Ok(Err(err)) => view.error_message = Some(err.message),
                     Err(err) => view.error_message = Some(err.to_string()),
@@ -1628,18 +2452,14 @@ impl ForgeHubView {
             return;
         }
         let issue_num = detail.summary.number;
+        let repo_key = detail.summary.repo.repo_key();
         let input = PostCommentInput {
             repo: detail.summary.repo.clone(),
             entity_kind: ForgeEntityKind::Issue,
             entity_number: issue_num,
             body,
         };
-        let key = format!(
-            "comment:{}:{}:{}",
-            input.repo.repo_key(),
-            issue_num,
-            unix_timestamp_ms()
-        );
+        let key = format!("comment:{repo_key}:{issue_num}:{}", unix_timestamp_ms());
         self.busy_action = true;
         cx.notify();
 
@@ -1655,10 +2475,11 @@ impl ForgeHubView {
                 view.busy_action = false;
                 match outcome {
                     Ok(Ok(_)) => {
+                        view.issue_detail_cache.remove(&(repo_key, issue_num));
                         view.notice_message = Some(
                             locale::text("Comment posted", "评论已发布", "評論已發佈").to_string(),
                         );
-                        view.select_issue(issue_num, cx);
+                        view.select_issue_inner(issue_num, true, cx);
                     }
                     Ok(Err(err)) => view.error_message = Some(err.message),
                     Err(err) => view.error_message = Some(err.to_string()),
@@ -1779,10 +2600,45 @@ impl ForgeHubView {
         let ws_id_for_runner = ws_id.clone();
         let pr_summary = self.selected_pr_detail.as_ref().map(|d| d.summary.clone());
         let repo = repo_override
+            .or_else(|| {
+                self.ci_runs
+                    .iter()
+                    .find(|r| r.run_id == run_id)
+                    .map(|r| r.repo.clone())
+            })
             .or_else(|| pr_summary.as_ref().map(|pr| pr.repo.clone()))
             .or_else(|| self.repo.clone());
+        let repo_key = repo.as_ref().map(ForgeRepoRef::repo_key);
+
+        if let Some(rk) = repo_key.as_ref()
+            && let Some(cached) = self.ci_log_cache.get(&(rk.clone(), run_id)).cloned()
+        {
+            self.log_loading = false;
+            self.selected_log_tail = Some(cached.clone());
+            if send_to_agent && let Some(ws) = ws_id {
+                let prompt = if let Some(pr) = pr_summary {
+                    build_fix_ci_prompt(&pr, &cached)
+                } else {
+                    format!(
+                        "Fix failed CI run #{} based on the redacted log tail below:\n\n```\n{}\n```",
+                        cached.run_id, cached.content
+                    )
+                };
+                cx.emit(ForgeHubEvent::StartSessionWithPrompt {
+                    workspace_id: ws,
+                    prompt,
+                });
+            }
+            cx.notify();
+            return;
+        }
+
         let backend = self.backend.clone();
-        self.busy_action = true;
+        self.log_loading = true;
+        self.selected_log_tail = None;
+        if send_to_agent {
+            self.busy_action = true;
+        }
         cx.notify();
 
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
@@ -1795,9 +2651,21 @@ impl ForgeHubView {
         self._action_task = Some(cx.spawn(async move |this, cx| {
             let outcome = runner.await;
             let _ = this.update(cx, |view, cx| {
-                view.busy_action = false;
+                view.log_loading = false;
+                if send_to_agent {
+                    view.busy_action = false;
+                }
                 match outcome {
                     Ok(Ok(tail)) => {
+                        if let Some(rk) = repo_key {
+                            if view.ci_log_cache.len() >= MAX_CACHED_DETAILS
+                                && !view.ci_log_cache.contains_key(&(rk.clone(), run_id))
+                                && let Some(drop_key) = view.ci_log_cache.keys().next().cloned()
+                            {
+                                view.ci_log_cache.remove(&drop_key);
+                            }
+                            view.ci_log_cache.insert((rk, run_id), tail.clone());
+                        }
                         if send_to_agent && let Some(ws) = ws_id {
                             let prompt = if let Some(pr) = pr_summary {
                                 build_fix_ci_prompt(&pr, &tail)
@@ -1812,7 +2680,9 @@ impl ForgeHubView {
                                 prompt,
                             });
                         }
-                        view.selected_log_tail = Some(tail);
+                        if view.selected_ci_run_id == Some(run_id) || view.active_tab != RepoHubTab::CiRuns {
+                            view.selected_log_tail = Some(tail);
+                        }
                     }
                     Ok(Err(err)) => view.error_message = Some(err.message),
                     Err(err) => view.error_message = Some(err.to_string()),
@@ -1830,6 +2700,12 @@ impl ForgeHubView {
     ) {
         let Some(repo) = repo_override
             .or_else(|| {
+                self.ci_runs
+                    .iter()
+                    .find(|r| r.run_id == run_id)
+                    .map(|r| r.repo.clone())
+            })
+            .or_else(|| {
                 self.selected_pr_detail
                     .as_ref()
                     .map(|d| d.summary.repo.clone())
@@ -1838,6 +2714,7 @@ impl ForgeHubView {
         else {
             return;
         };
+        let repo_key = repo.repo_key();
         let input = RerunCiInput {
             repo,
             run_id,
@@ -1858,6 +2735,8 @@ impl ForgeHubView {
                 view.busy_action = false;
                 match outcome {
                     Ok(Ok(_)) => {
+                        view.ci_log_cache.remove(&(repo_key, run_id));
+                        view.invalidate_list_cache_for_tab(RepoHubTab::CiRuns);
                         view.notice_message = Some(
                             locale::text(
                                 "CI rerun requested",
@@ -1866,6 +2745,9 @@ impl ForgeHubView {
                             )
                             .to_string(),
                         );
+                        if view.active_tab == RepoHubTab::CiRuns {
+                            view.load_active_tab(None, true, cx);
+                        }
                     }
                     Ok(Err(err)) => view.error_message = Some(err.message),
                     Err(err) => view.error_message = Some(err.to_string()),
@@ -1928,6 +2810,7 @@ impl ForgeHubView {
                             Ok(Ok(receipt)) => {
                                 view.create_mode = CreateComposerMode::None;
                                 view.active_tab = RepoHubTab::ChangeRequests;
+                                view.invalidate_list_cache_for_tab(RepoHubTab::ChangeRequests);
                                 view.notice_message = Some(
                                     locale::text(
                                         "Pull request created",
@@ -1936,7 +2819,7 @@ impl ForgeHubView {
                                     )
                                     .to_string(),
                                 );
-                                view.refresh_all(receipt.entity_number, cx);
+                                view.load_active_tab(receipt.entity_number, true, cx);
                             }
                             Ok(Err(err)) => view.error_message = Some(err.message),
                             Err(err) => view.error_message = Some(err.to_string()),
@@ -1966,6 +2849,7 @@ impl ForgeHubView {
                             Ok(Ok(receipt)) => {
                                 view.create_mode = CreateComposerMode::None;
                                 view.active_tab = RepoHubTab::Issues;
+                                view.invalidate_list_cache_for_tab(RepoHubTab::Issues);
                                 view.notice_message = Some(
                                     locale::text(
                                         "Issue created",
@@ -1975,7 +2859,7 @@ impl ForgeHubView {
                                     .to_string(),
                                 );
                                 view.selected_issue_number = receipt.entity_number;
-                                view.refresh_all(None, cx);
+                                view.load_active_tab(None, true, cx);
                             }
                             Ok(Err(err)) => view.error_message = Some(err.message),
                             Err(err) => view.error_message = Some(err.to_string()),

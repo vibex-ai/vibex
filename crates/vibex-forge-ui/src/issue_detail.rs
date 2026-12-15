@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use nsh_base::input;
 use nsh_core::prelude::*;
-use vibex_core::ForgeIssueDetail;
+use vibex_core::{ForgeIssueDetail, ForgeIssueSummary};
 use vibex_ui::format_usage_attribution;
 
 use crate::{
@@ -14,7 +14,7 @@ use crate::{
         primary_btn, secondary_btn, status_pill,
     },
     icons,
-    theme::ForgeTheme,
+    theme::{ForgeTheme, with_alpha},
 };
 
 pub fn render_issue_detail(
@@ -332,4 +332,197 @@ pub fn render_issue_detail(
     }
 
     root
+}
+
+/// Progressive Issue detail placeholder shown while full body & comments load.
+/// When the list summary is already available, renders the real sticky header
+/// immediately so clicking an Issue never feels stuck on the previous item.
+pub fn render_issue_detail_skeleton(
+    summary: Option<&ForgeIssueSummary>,
+    snap: &ForgeHubSnapshot,
+    theme: ForgeTheme,
+) -> impl IntoElement {
+    let locale = snap.locale;
+    let header = if let Some(issue) = summary {
+        let is_closed = issue.state.eq_ignore_ascii_case("closed");
+        let state_color = if is_closed {
+            theme.merged
+        } else {
+            theme.success
+        };
+        let rel_time = format_relative_time(issue.updated_at_ms, snap.now_ms, locale);
+        let mut meta_row = view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.0))
+            .child(status_pill(
+                issue_state_label(&issue.state, locale),
+                state_color,
+                theme.dark,
+            ))
+            .child(
+                text(if rel_time.is_empty() {
+                    format!("@{}", issue.author_login)
+                } else {
+                    format!("@{} · {rel_time}", issue.author_login)
+                })
+                .text_size(px(12.0))
+                .text_color(theme.fg_muted),
+            );
+        for lbl in issue.labels.iter().take(5) {
+            meta_row = meta_row.child(muted_chip(lbl.clone(), theme));
+        }
+
+        view()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(24.0))
+            .py(px(18.0))
+            .bg(theme.canvas_bg)
+            .border_b(px(1.0))
+            .border_color(theme.border_subtle)
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_baseline()
+                    .gap(px(8.0))
+                    .child(
+                        text(format!("#{}", issue.number))
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg_muted),
+                    )
+                    .child(
+                        text(issue.title.clone())
+                            .flex_1()
+                            .text_size(px(18.0))
+                            .line_height(px(24.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg),
+                    ),
+            )
+            .child(meta_row)
+    } else {
+        view()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(24.0))
+            .py(px(20.0))
+            .bg(theme.canvas_bg)
+            .border_b(px(1.0))
+            .border_color(theme.border_subtle)
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                view()
+                    .w_full()
+                    .max_w(px(340.0))
+                    .h(px(20.0))
+                    .rounded(px(6.0))
+                    .bg(theme.surface_subtle),
+            )
+            .child(
+                view()
+                    .w(px(200.0))
+                    .h(px(13.0))
+                    .rounded(px(4.0))
+                    .bg(with_alpha(theme.surface_subtle, 0.72)),
+            )
+    };
+
+    let body = view()
+        .w_full()
+        .max_w(px(900.0))
+        .px(px(24.0))
+        .py(px(20.0))
+        .flex_col()
+        .gap(px(16.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(view().size(px(6.5)).rounded_full().bg(theme.info))
+                .child(
+                    text(locale.tr(
+                        "Loading issue details",
+                        "正在加载议题详情",
+                        "正在載入議題詳情",
+                    ))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg_muted),
+                ),
+        )
+        .child(
+            view()
+                .w_full()
+                .p(px(20.0))
+                .rounded(px(12.0))
+                .bg(theme.surface_subtle)
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(12.0))
+                        .rounded(px(4.0))
+                        .bg(with_alpha(theme.border_strong, 0.45)),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(520.0))
+                        .h(px(12.0))
+                        .rounded(px(4.0))
+                        .bg(with_alpha(theme.border, 0.65)),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(390.0))
+                        .h(px(12.0))
+                        .rounded(px(4.0))
+                        .bg(with_alpha(theme.border, 0.50)),
+                ),
+        )
+        .child(
+            view()
+                .w_full()
+                .p(px(18.0))
+                .rounded(px(12.0))
+                .bg(theme.surface_subtle)
+                .flex_col()
+                .gap(px(9.0))
+                .child(
+                    view()
+                        .w(px(160.0))
+                        .h(px(11.0))
+                        .rounded(px(4.0))
+                        .bg(with_alpha(theme.border_strong, 0.40)),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(460.0))
+                        .h(px(11.0))
+                        .rounded(px(4.0))
+                        .bg(with_alpha(theme.border, 0.50)),
+                ),
+        );
+
+    view()
+        .flex_1()
+        .size_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .flex_col()
+        .bg(theme.canvas_bg)
+        .child(header)
+        .child(scroll().flex_1().min_h(px(0.0)).w_full().child(body))
 }

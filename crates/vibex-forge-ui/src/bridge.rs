@@ -187,7 +187,7 @@ pub enum PrSubTab {
     Files,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PrQuickFilter {
     Mine,
     ReviewRequested,
@@ -241,7 +241,12 @@ pub struct ForgeHubSnapshot {
     pub quick_filter: Option<PrQuickFilter>,
     pub search_query: String,
     pub loading: bool,
+    pub refreshing: bool,
     pub loading_more: bool,
+    pub detail_loading: bool,
+    pub detail_refreshing: bool,
+    pub diff_loading: bool,
+    pub log_loading: bool,
     pub busy_action: bool,
     pub error_message: Option<String>,
     pub notice_message: Option<String>,
@@ -295,7 +300,12 @@ impl Default for ForgeHubSnapshot {
             quick_filter: None,
             search_query: String::new(),
             loading: false,
+            refreshing: false,
             loading_more: false,
+            detail_loading: false,
+            detail_refreshing: false,
+            diff_loading: false,
+            log_loading: false,
             busy_action: false,
             error_message: None,
             notice_message: None,

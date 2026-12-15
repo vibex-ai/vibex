@@ -174,49 +174,79 @@ pub fn ForgeHubRoot() -> impl IntoElement {
             overlays::render_readiness_setup(readiness, &snap, theme, b_main.clone()).into_element()
         } else {
             let detail_el: AnyElement = match snap.active_tab {
-                RepoHubTab::ChangeRequests => match snap.selected_pr_detail.as_ref() {
-                    Some(detail) => pr_detail::render_pr_detail(
-                        detail,
-                        &snap,
-                        theme,
-                        b_main.clone(),
-                        pr_signals,
-                    )
-                    .into_element(),
-                    None => empty_state(
-                        icons::git_pull_request(),
-                        locale.tr("Select a Pull Request", "选择一个 Pull Request", "選擇一個 Pull Request"),
-                        locale.tr(
-                            "Inspect checks, changed files, review threads, and agent-assisted fixes.",
-                            "查看检查状态、变更文件、评审讨论，或一键交给 Agent 修复。",
-                            "檢視檢查狀態、變更檔案、評審討論，或一鍵交給 Agent 修復。",
-                        ),
-                        theme,
-                    )
-                    .into_element(),
-                },
-                RepoHubTab::Issues => match snap.selected_issue_detail.as_ref() {
-                    Some(detail) => issue_detail::render_issue_detail(
-                        detail,
-                        &snap,
-                        theme,
-                        b_main.clone(),
-                        issue_comment_draft,
-                        issue_overflow_open,
-                    )
-                    .into_element(),
-                    None => empty_state(
-                        icons::circle_dot(),
-                        locale.tr("Select an Issue", "选择一个 Issue", "選擇一個 Issue"),
-                        locale.tr(
-                            "Read full context, discuss updates, or hand off directly to an Agent or Bot.",
-                            "查看完整上下文与讨论记录，或直接交给 Agent / Bot 跟进处理。",
-                            "檢視完整上下文與討論紀錄，或直接交給 Agent / Bot 跟進處理。",
-                        ),
-                        theme,
-                    )
-                    .into_element(),
-                },
+                RepoHubTab::ChangeRequests => {
+                    let matched_detail = snap.selected_pr_detail.as_ref().filter(|d| {
+                        snap.selected_pr_number
+                            .is_none_or(|num| d.summary.number == num)
+                    });
+                    match matched_detail {
+                        Some(detail) => pr_detail::render_pr_detail(
+                            detail,
+                            &snap,
+                            theme,
+                            b_main.clone(),
+                            pr_signals,
+                        )
+                        .into_element(),
+                        None if snap.detail_loading || (snap.loading && snap.prs.is_empty()) => {
+                            let summary = snap
+                                .selected_pr_number
+                                .and_then(|num| snap.prs.iter().find(|p| p.number == num));
+                            pr_detail::render_pr_detail_skeleton(summary, &snap, theme)
+                                .into_element()
+                        }
+                        None => empty_state(
+                            icons::git_pull_request(),
+                            locale.tr(
+                                "Select a Pull Request",
+                                "选择一个 Pull Request",
+                                "選擇一個 Pull Request",
+                            ),
+                            locale.tr(
+                                "Inspect checks, changed files, review threads, and agent-assisted fixes.",
+                                "查看检查状态、变更文件、评审讨论，或一键交给 Agent 修复。",
+                                "檢視檢查狀態、變更檔案、評審討論，或一鍵交給 Agent 修復。",
+                            ),
+                            theme,
+                        )
+                        .into_element(),
+                    }
+                }
+                RepoHubTab::Issues => {
+                    let matched_detail = snap.selected_issue_detail.as_ref().filter(|d| {
+                        snap.selected_issue_number
+                            .is_none_or(|num| d.summary.number == num)
+                    });
+                    match matched_detail {
+                        Some(detail) => issue_detail::render_issue_detail(
+                            detail,
+                            &snap,
+                            theme,
+                            b_main.clone(),
+                            issue_comment_draft,
+                            issue_overflow_open,
+                        )
+                        .into_element(),
+                        None if snap.detail_loading || (snap.loading && snap.issues.is_empty()) => {
+                            let summary = snap
+                                .selected_issue_number
+                                .and_then(|num| snap.issues.iter().find(|i| i.number == num));
+                            issue_detail::render_issue_detail_skeleton(summary, &snap, theme)
+                                .into_element()
+                        }
+                        None => empty_state(
+                            icons::circle_dot(),
+                            locale.tr("Select an Issue", "选择一个 Issue", "選擇一個 Issue"),
+                            locale.tr(
+                                "Read full context, discuss updates, or hand off directly to an Agent or Bot.",
+                                "查看完整上下文与讨论记录，或直接交给 Agent / Bot 跟进处理。",
+                                "檢視完整上下文與討論紀錄，或直接交給 Agent / Bot 跟進處理。",
+                            ),
+                            theme,
+                        )
+                        .into_element(),
+                    }
+                }
                 RepoHubTab::CiRuns => ci_release::render_ci_detail(&snap, theme, b_main.clone()),
                 RepoHubTab::Releases => {
                     ci_release::render_release_detail(&snap, theme, b_main.clone())

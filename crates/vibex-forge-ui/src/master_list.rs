@@ -260,31 +260,82 @@ pub fn render_master_list(
     let mut list_col = view().w_full().flex_col().p(px(8.0)).gap(px(2.0));
 
     if snap.loading && is_active_list_empty(snap) {
-        for _ in 0..5 {
+        let skeleton_widths: &[(f32, f32)] = &[
+            (210.0, 132.0),
+            (180.0, 148.0),
+            (225.0, 118.0),
+            (196.0, 140.0),
+            (168.0, 124.0),
+            (204.0, 136.0),
+        ];
+        for (title_w, meta_w) in skeleton_widths {
             list_col = list_col.child(
                 view()
                     .w_full()
-                    .p(px(11.0))
+                    .px(px(10.0))
+                    .py(px(10.0))
                     .rounded(px(9.0))
                     .flex_col()
                     .gap(px(7.0))
                     .child(
                         view()
                             .w_full()
-                            .h(px(13.0))
-                            .rounded(px(4.0))
-                            .bg(theme.surface_subtle),
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                view()
+                                    .size(px(7.5))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(theme.surface_subtle),
+                            )
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .max_w(px(*title_w))
+                                    .h(px(12.5))
+                                    .rounded(px(4.0))
+                                    .bg(theme.surface_subtle),
+                            ),
                     )
                     .child(
-                        view()
-                            .w(px(140.0))
-                            .h(px(10.0))
-                            .rounded(px(4.0))
-                            .bg(theme.surface_subtle),
+                        view().pl(px(15.5)).child(
+                            view()
+                                .w(px(*meta_w))
+                                .h(px(9.5))
+                                .rounded(px(4.0))
+                                .bg(with_alpha(theme.surface_subtle, 0.72)),
+                        ),
                     ),
             );
         }
     } else {
+        if snap.refreshing && !is_active_list_empty(snap) {
+            list_col = list_col.child(
+                view()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .mb(px(2.0))
+                    .rounded(px(7.0))
+                    .bg(with_alpha(theme.info, if theme.dark { 0.11 } else { 0.08 }))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(view().size(px(5.5)).rounded_full().bg(theme.info))
+                    .child(
+                        text(locale.tr(
+                            "Updating in background",
+                            "正在后台更新最新数据",
+                            "正在背景更新最新資料",
+                        ))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.info),
+                    ),
+            );
+        }
         match snap.active_tab {
             RepoHubTab::ChangeRequests => {
                 if snap.prs.is_empty() {

@@ -43,6 +43,16 @@ pub fn render_ci_detail(
                 )
                 .into_element();
         }
+        if snap.loading {
+            return render_generic_detail_skeleton(
+                locale.tr(
+                    "Loading workflow runs",
+                    "正在加载 CI 运行记录",
+                    "正在載入 CI 執行紀錄",
+                ),
+                theme,
+            );
+        }
         return empty_state(
             icons::play_circle(),
             locale.tr("No CI Run Selected", "尚未选择 CI 运行", "尚未選擇 CI 執行"),
@@ -81,7 +91,7 @@ pub fn render_ci_detail(
             .child(primary_btn(
                 locale.tr("Inspect Log", "查看失败日志", "檢視失敗日誌"),
                 Some(icons::terminal()),
-                snap.busy_action,
+                snap.busy_action || snap.log_loading,
                 theme,
                 move || {
                     b_log.send(ForgeHubCommand::LoadFailedCiLog {
@@ -189,6 +199,56 @@ pub fn render_ci_detail(
         .filter(|t| t.run_id == run_id)
     {
         body = body.child(render_redacted_log_card(tail, locale, theme));
+    } else if snap.log_loading {
+        body = body.child(
+            view()
+                .w_full()
+                .p(px(20.0))
+                .rounded(px(12.0))
+                .bg(theme.surface_subtle)
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(view().size(px(6.5)).rounded_full().bg(theme.info))
+                        .child(
+                            text(locale.tr(
+                                "Loading redacted failure log",
+                                "正在拉取脱敏失败日志",
+                                "正在拉取脫敏失敗日誌",
+                            ))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg_secondary),
+                        ),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(10.0))
+                        .rounded(px(4.0))
+                        .bg(with_alpha(theme.border, 0.55)),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(460.0))
+                        .h(px(10.0))
+                        .rounded(px(4.0))
+                        .bg(with_alpha(theme.border, 0.45)),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(340.0))
+                        .h(px(10.0))
+                        .rounded(px(4.0))
+                        .bg(with_alpha(theme.border, 0.40)),
+                ),
+        );
     } else if failed {
         body = body.child(
             view()
@@ -263,6 +323,12 @@ pub fn render_release_detail(
         .or_else(|| snap.releases.first());
 
     let Some(rel) = selected else {
+        if snap.loading {
+            return render_generic_detail_skeleton(
+                locale.tr("Loading releases", "正在加载发布版本", "正在載入發佈版本"),
+                theme,
+            );
+        }
         return empty_state(
             icons::tag(),
             locale.tr("No Releases Yet", "暂无发布版本", "暫無發佈版本"),
@@ -637,6 +703,16 @@ pub fn render_projects_detail(
         .or_else(|| snap.project_boards.first());
 
     let Some(board) = board else {
+        if snap.loading {
+            return render_generic_detail_skeleton(
+                locale.tr(
+                    "Loading project boards",
+                    "正在加载项目看板",
+                    "正在載入專案看板",
+                ),
+                theme,
+            );
+        }
         if snap
             .error_message
             .as_deref()
@@ -849,5 +925,97 @@ pub fn render_projects_detail(
                 .w_full()
                 .child(scroll().horizontal().w_full().child(cols_row)),
         )
+        .into_element()
+}
+
+fn render_generic_detail_skeleton(status_label: &'static str, theme: ForgeTheme) -> AnyElement {
+    let header = view()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(24.0))
+        .py(px(20.0))
+        .bg(theme.canvas_bg)
+        .border_b(px(1.0))
+        .border_color(theme.border_subtle)
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            view()
+                .w_full()
+                .max_w(px(280.0))
+                .h(px(20.0))
+                .rounded(px(6.0))
+                .bg(theme.surface_subtle),
+        )
+        .child(
+            view()
+                .w(px(190.0))
+                .h(px(13.0))
+                .rounded(px(4.0))
+                .bg(with_alpha(theme.surface_subtle, 0.72)),
+        );
+
+    let body = view()
+        .w_full()
+        .max_w(px(940.0))
+        .px(px(24.0))
+        .py(px(20.0))
+        .flex_col()
+        .gap(px(16.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(view().size(px(6.5)).rounded_full().bg(theme.info))
+                .child(
+                    text(status_label)
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg_muted),
+                ),
+        )
+        .child(
+            view()
+                .w_full()
+                .p(px(20.0))
+                .rounded(px(12.0))
+                .bg(theme.surface_subtle)
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(12.0))
+                        .rounded(px(4.0))
+                        .bg(with_alpha(theme.border_strong, 0.45)),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(520.0))
+                        .h(px(12.0))
+                        .rounded(px(4.0))
+                        .bg(with_alpha(theme.border, 0.60)),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(360.0))
+                        .h(px(12.0))
+                        .rounded(px(4.0))
+                        .bg(with_alpha(theme.border, 0.45)),
+                ),
+        );
+
+    view()
+        .flex_1()
+        .size_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .flex_col()
+        .bg(theme.canvas_bg)
+        .child(header)
+        .child(scroll().flex_1().min_h(px(0.0)).w_full().child(body))
         .into_element()
 }

@@ -112,8 +112,15 @@ pub fn render_header(
     let can_create = !snap.all_projects_scope && snap.repo.is_some();
     let scope_open = header_popover.get() == HeaderPopover::Scope;
     let b_refresh = bridge.clone();
+    let list_busy = snap.loading || snap.refreshing;
+    let any_syncing = list_busy
+        || snap.detail_loading
+        || snap.detail_refreshing
+        || snap.diff_loading
+        || snap.log_loading;
 
-    view()
+    let mut header = view()
+        .relative()
         .w_full()
         .h(px(52.0))
         .flex_shrink_0()
@@ -183,13 +190,37 @@ pub fn render_header(
         )
         // Center: Segmented Tab Bar
         .child(tab_strip)
-        // Right: Single "+ New" menu + Refresh icon button
+        // Right: Quiet syncing indicator + "+ New" menu + Refresh icon button
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
                 .flex_shrink_0()
+                .child(if any_syncing {
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .h(px(26.0))
+                        .px(px(9.0))
+                        .rounded_full()
+                        .bg(with_alpha(theme.info, if theme.dark { 0.14 } else { 0.10 }))
+                        .child(view().size(px(6.0)).rounded_full().bg(theme.info))
+                        .child(
+                            text(if snap.loading {
+                                locale.tr("Loading", "加载中", "載入中")
+                            } else {
+                                locale.tr("Syncing", "正在同步", "正在同步")
+                            })
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.info),
+                        )
+                        .into_element()
+                } else {
+                    view().into_element()
+                })
                 .child(if can_create {
                     secondary_btn(
                         locale.tr("New", "新建", "新建"),
@@ -213,20 +244,34 @@ pub fn render_header(
                     icons::refresh(),
                     30.0,
                     14.0,
-                    if snap.loading {
+                    if list_busy {
                         theme.fg_muted
                     } else {
                         theme.fg_secondary
                     },
                     None,
-                    snap.loading,
+                    list_busy,
                     theme,
                     move || {
                         header_popover.set(HeaderPopover::None);
                         b_refresh.send(ForgeHubCommand::Refresh);
                     },
                 )),
-        )
+        );
+
+    if any_syncing {
+        header = header.child(
+            view()
+                .absolute()
+                .left(px(0.0))
+                .right(px(0.0))
+                .bottom(px(0.0))
+                .h(px(2.0))
+                .bg(with_alpha(theme.info, if theme.dark { 0.55 } else { 0.45 })),
+        );
+    }
+
+    header
 }
 
 /// Floating popovers anchored below the top header (Scope switcher & New menu).
