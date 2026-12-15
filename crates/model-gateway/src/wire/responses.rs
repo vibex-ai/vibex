@@ -713,14 +713,32 @@ impl StreamDecoder for ResponsesDecoder {
     }
 }
 
+/// Which output item the encoder currently has open.
+///
+/// A Responses client reads `response.output_item.added` as the start of an
+/// item and refuses to see the next one until the previous item reported
+/// `response.output_item.done`. The encoder therefore keeps at most one item
+/// open and closes it before opening another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenItem {
+    Message,
+    Reasoning,
+    ToolCall,
+}
+
 pub struct ResponsesEncoder {
     model: String,
     sequence: u64,
     id: String,
     output_index: u64,
     tool: ToolCallAccumulator,
-    tool_open: bool,
+    open: Option<OpenItem>,
+    item_id: String,
+    text: String,
+    reasoning: String,
+    output: Vec<Value>,
     usage: CanonicalUsage,
+    started: bool,
     finished: bool,
 }
 
@@ -732,8 +750,13 @@ impl ResponsesEncoder {
             id: String::new(),
             output_index: 0,
             tool: ToolCallAccumulator::default(),
-            tool_open: false,
+            open: None,
+            item_id: String::new(),
+            text: String::new(),
+            reasoning: String::new(),
+            output: Vec::new(),
             usage: CanonicalUsage::default(),
+            started: false,
             finished: false,
         }
     }
@@ -746,12 +769,208 @@ impl ResponsesEncoder {
         self.sequence += 1;
         sse_frame(Some(event), &payload)
     }
+
+    /// Opens the item of `kind`, closing a different open item first.
+    ///
+    /// The pair `output_item.added` / `output_item.done` is what a Responses
+    /// client tracks; repeating `added` for one item or opening a second item
+    /// before the first closed makes the client reject the whole stream
+    /// (`response.output_item.added started reasoning before the previous item
+    /// ended`).
+    fn begin(&mut self, kind: OpenItem) -> String {
+        if self.open == Some(kind) {
+            return String::new();
+        }
+        let mut output = self.close();
+        let item_id = match kind {
+            OpenItem::Message => {
+                self.text.clear();
+                format!("msg_{}", self.output_index)
+            }
+            OpenItem::Reasoning => {
+                self.reasoning.clear();
+                format!("rs_{}", self.output_index)
+            }
+            OpenItem::ToolCall => {
+                if self.tool.id().is_empty() {
+                    format!("call_{}", self.output_index)
+                } else {
+                    self.tool.id().to_string()
+                }
+            }
+        };
+        let item = match kind {
+            OpenItem::Message => json!({
+                "id": item_id,
+                "type": "message",
+                "role": "assistant",
+                "status": "in_progress",
+                "content": [],
+            }),
+            OpenItem::Reasoning => json!({
+                "id": item_id,
+                "type": "reasoning",
+                "summary": [],
+            }),
+            OpenItem::ToolCall => json!({
+                "id": item_id,
+                "type": "function_call",
+                "call_id": item_id,
+                "name": self.tool.name(),
+                "arguments": "",
+                "status": "in_progress",
+            }),
+        };
+        self.item_id = item_id;
+        self.open = Some(kind);
+        output.push_str(&self.frame(
+            "response.output_item.added",
+            json!({"output_index": self.output_index, "item": item}),
+        ));
+        if kind == OpenItem::Message {
+            output.push_str(&self.frame(
+                "response.content_part.added",
+                json!({
+                    "item_id": self.item_id,
+                    "output_index": self.output_index,
+                    "content_index": 0,
+                    "part": {"type": "output_text", "text": "", "annotations": []},
+                }),
+            ));
+        }
+        output
+    }
+
+    /// Closes the open item, if any, and returns its `done` frames.
+    ///
+    /// `arguments` overrides the accumulated tool arguments when the canonical
+    /// event carried the authoritative object; nothing else uses it. The output
+    /// index advances only here, so a completed item is never reused.
+    fn close_with(&mut self, arguments: Option<Value>) -> String {
+        let Some(kind) = self.open.take() else {
+            return String::new();
+        };
+        let index = self.output_index;
+        let id = std::mem::take(&mut self.item_id);
+        let mut output = String::new();
+        let item = match kind {
+            OpenItem::Message => {
+                let text = std::mem::take(&mut self.text);
+                output.push_str(&self.frame(
+                    "response.output_text.done",
+                    json!({
+                        "item_id": id,
+                        "output_index": index,
+                        "content_index": 0,
+                        "text": text,
+                    }),
+                ));
+                output.push_str(&self.frame(
+                    "response.content_part.done",
+                    json!({
+                        "item_id": id,
+                        "output_index": index,
+                        "content_index": 0,
+                        "part": {"type": "output_text", "text": text, "annotations": []},
+                    }),
+                ));
+                json!({
+                    "id": id,
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": text, "annotations": []}],
+                })
+            }
+            OpenItem::Reasoning => {
+                let text = std::mem::take(&mut self.reasoning);
+                output.push_str(&self.frame(
+                    "response.reasoning_summary_text.done",
+                    json!({
+                        "item_id": id,
+                        "output_index": index,
+                        "summary_index": 0,
+                        "text": text,
+                    }),
+                ));
+                json!({
+                    "id": id,
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": text}],
+                })
+            }
+            OpenItem::ToolCall => {
+                let tool = std::mem::take(&mut self.tool);
+                let arguments = arguments.unwrap_or_else(|| tool.arguments());
+                let raw = serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_string());
+                output.push_str(&self.frame(
+                    "response.function_call_arguments.done",
+                    json!({
+                        "item_id": id,
+                        "output_index": index,
+                        "arguments": raw,
+                    }),
+                ));
+                json!({
+                    "id": id,
+                    "type": "function_call",
+                    "call_id": id,
+                    "name": tool.name(),
+                    "arguments": raw,
+                    "status": "completed",
+                })
+            }
+        };
+        output.push_str(&self.frame(
+            "response.output_item.done",
+            json!({"output_index": index, "item": item.clone()}),
+        ));
+        self.output.push(item);
+        self.output_index += 1;
+        output
+    }
+
+    fn close(&mut self) -> String {
+        self.close_with(None)
+    }
+
+    /// The terminal `response.*` frame that ends a stream.
+    fn terminal(&mut self, reason: &StopReason) -> String {
+        let incomplete = *reason == StopReason::MaxTokens;
+        let output = std::mem::take(&mut self.output);
+        self.frame(
+            if incomplete {
+                "response.incomplete"
+            } else {
+                "response.completed"
+            },
+            json!({"response": {
+                "id": self.id,
+                "object": "response",
+                "model": self.model,
+                "status": if incomplete { "incomplete" } else { "completed" },
+                "output": output,
+                "usage": {
+                    "input_tokens": self.usage.input_tokens,
+                    "output_tokens": self.usage.output_tokens,
+                    "total_tokens": self.usage.total(),
+                    "input_tokens_details": {"cached_tokens": self.usage.cached_read_tokens},
+                    "output_tokens_details": {"reasoning_tokens": self.usage.reasoning_tokens},
+                },
+            }}),
+        )
+    }
 }
 
 impl StreamEncoder for ResponsesEncoder {
     fn encode(&mut self, event: &CanonicalEvent) -> GatewayResult<String> {
         Ok(match event {
-            CanonicalEvent::Start { id, model, .. } => {
+            CanonicalEvent::Start { id, model, usage } => {
+                if self.started {
+                    return Ok(String::new());
+                }
+                self.started = true;
+                self.usage.merge(usage);
                 self.id = if id.is_empty() {
                     format!("resp_{}", crate::wire::request_fingerprint(id))
                 } else {
@@ -772,17 +991,12 @@ impl StreamEncoder for ResponsesEncoder {
                 )
             }
             CanonicalEvent::TextDelta(text) => {
-                let mut output = self.frame(
-                    "response.output_item.added",
-                    json!({
-                        "output_index": self.output_index,
-                        "item": {"id": "msg_0", "type": "message", "role": "assistant", "status": "in_progress", "content": []},
-                    }),
-                );
+                let mut output = self.begin(OpenItem::Message);
+                self.text.push_str(text);
                 output.push_str(&self.frame(
                     "response.output_text.delta",
                     json!({
-                        "item_id": "msg_0",
+                        "item_id": self.item_id,
                         "output_index": self.output_index,
                         "content_index": 0,
                         "delta": text,
@@ -790,113 +1004,88 @@ impl StreamEncoder for ResponsesEncoder {
                 ));
                 output
             }
-            CanonicalEvent::ReasoningStart => self.frame(
-                "response.output_item.added",
-                json!({
-                    "output_index": self.output_index,
-                    "item": {"id": "rs_0", "type": "reasoning", "summary": []},
-                }),
-            ),
+            CanonicalEvent::ReasoningStart => self.begin(OpenItem::Reasoning),
             CanonicalEvent::ReasoningDelta(text) => {
-                self.frame(
+                let mut output = self.begin(OpenItem::Reasoning);
+                self.reasoning.push_str(text);
+                output.push_str(&self.frame(
                     "response.reasoning_summary_text.delta",
-                    json!({"item_id": "rs_0", "output_index": self.output_index, "summary_index": 0, "delta": text}),
-                )
+                    json!({
+                        "item_id": self.item_id,
+                        "output_index": self.output_index,
+                        "summary_index": 0,
+                        "delta": text,
+                    }),
+                ));
+                output
             }
             CanonicalEvent::ReasoningSignature(_) => String::new(),
             CanonicalEvent::ToolCallStart { id, name } => {
+                let mut output = self.close();
+                self.tool = ToolCallAccumulator::default();
                 self.tool.start(id, name);
-                self.tool_open = true;
-                self.frame(
-                    "response.output_item.added",
-                    json!({
-                        "output_index": self.output_index,
-                        "item": {
-                            "id": id,
-                            "type": "function_call",
-                            "call_id": id,
-                            "name": name,
-                            "arguments": "",
-                            "status": "in_progress",
-                        },
-                    }),
-                )
+                output.push_str(&self.begin(OpenItem::ToolCall));
+                output
             }
-            CanonicalEvent::ToolCallArgumentsDelta { fragment, .. } => self.frame(
-                "response.function_call_arguments.delta",
-                json!({
-                    "item_id": self.tool.id(),
-                    "output_index": self.output_index,
-                    "delta": fragment,
-                }),
-            ),
-            CanonicalEvent::ToolCallEnd { id, arguments } => {
-                self.tool_open = false;
-                let mut output = self.frame(
-                    "response.function_call_arguments.done",
-                    json!({
-                        "item_id": id,
-                        "output_index": self.output_index,
-                        "arguments": serde_json::to_string(arguments)
-                            .unwrap_or_else(|_| "{}".to_string()),
-                    }),
-                );
+            CanonicalEvent::ToolCallArgumentsDelta { id, fragment } => {
+                let mut output = if self.open == Some(OpenItem::ToolCall) {
+                    String::new()
+                } else {
+                    let mut closed = self.close();
+                    self.tool.start(id, "");
+                    closed.push_str(&self.begin(OpenItem::ToolCall));
+                    closed
+                };
+                self.tool.push_arguments(fragment);
                 output.push_str(&self.frame(
-                    "response.output_item.done",
+                    "response.function_call_arguments.delta",
                     json!({
+                        "item_id": self.item_id,
                         "output_index": self.output_index,
-                        "item": {
-                            "id": id,
-                            "type": "function_call",
-                            "call_id": id,
-                            "name": self.tool.name(),
-                            "arguments": serde_json::to_string(arguments)
-                                .unwrap_or_else(|_| "{}".to_string()),
-                            "status": "completed",
-                        },
+                        "delta": fragment,
                     }),
                 ));
-                self.output_index += 1;
                 output
+            }
+            CanonicalEvent::ToolCallEnd { arguments, .. } => {
+                // The done event carries the authoritative object; the deltas
+                // the client saw may have been fragments of it.
+                if self.open != Some(OpenItem::ToolCall) {
+                    String::new()
+                } else {
+                    self.close_with(Some(arguments.clone()))
+                }
             }
             CanonicalEvent::Usage(usage) => {
                 self.usage = usage.clone();
                 String::new()
             }
             CanonicalEvent::Stop(reason) => {
+                if self.finished {
+                    return Ok(String::new());
+                }
                 self.finished = true;
-                let event = if *reason == StopReason::MaxTokens {
-                    "response.incomplete"
-                } else {
-                    "response.completed"
-                };
-                self.frame(
-                    event,
-                    json!({"response": {
-                        "id": self.id,
-                        "object": "response",
-                        "model": self.model,
-                        "status": if *reason == StopReason::MaxTokens { "incomplete" } else { "completed" },
-                        "output": [],
-                        "usage": {
-                            "input_tokens": self.usage.input_tokens,
-                            "output_tokens": self.usage.output_tokens,
-                            "total_tokens": self.usage.total(),
-                            "input_tokens_details": {"cached_tokens": self.usage.cached_read_tokens},
-                            "output_tokens_details": {"reasoning_tokens": self.usage.reasoning_tokens},
-                        },
-                    }}),
-                )
+                let mut output = self.close();
+                output.push_str(&self.terminal(reason));
+                output
             }
-            CanonicalEvent::Error { message, .. } => self.frame(
-                "response.failed",
-                json!({"response": {"id": self.id, "status": "failed", "error": {"code": "upstream_error", "message": message}}}),
-            ),
+            CanonicalEvent::Error { message, .. } => {
+                if self.finished {
+                    return Ok(String::new());
+                }
+                self.finished = true;
+                let mut output = self.close();
+                output.push_str(&self.frame(
+                    "response.failed",
+                    json!({"response": {"id": self.id, "status": "failed", "error": {"code": "upstream_error", "message": message}}}),
+                ));
+                output
+            }
         })
     }
 
     fn finish(&mut self) -> GatewayResult<String> {
-        Ok(String::new())
+        Ok(self.close())
     }
 
     fn keepalive(&self) -> Option<&'static str> {
@@ -1104,5 +1293,263 @@ mod tests {
         assert!(output.contains("event: response.output_text.delta"));
         assert!(output.contains("event: response.completed"));
         assert!(output.contains("\"sequence_number\":0"));
+    }
+
+    /// The event objects the encoder emitted, in order.
+    fn encoded_events(output: &str) -> Vec<Value> {
+        output
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).expect("an encoder frame is JSON"))
+            .collect()
+    }
+
+    /// Every output item is opened once and closed before the next one starts.
+    ///
+    /// A Responses client rejects the whole stream when a second item starts
+    /// while one is still open — `response.output_item.added started reasoning
+    /// before the previous item ended`. Repeating `added` for the same item,
+    /// which is what the encoder used to do for every text delta, fails the
+    /// same way.
+    #[test]
+    fn encoder_opens_and_closes_every_output_item_in_order() {
+        let mut encoder = ResponsesEncoder::new("gpt-5".into());
+        let mut output = String::new();
+        for event in [
+            CanonicalEvent::Start {
+                id: "resp_1".into(),
+                model: "gpt-5".into(),
+                usage: CanonicalUsage::default(),
+            },
+            CanonicalEvent::ReasoningStart,
+            CanonicalEvent::ReasoningDelta("think".into()),
+            CanonicalEvent::ReasoningDelta("ing".into()),
+            CanonicalEvent::TextDelta("hi".into()),
+            CanonicalEvent::TextDelta(" there".into()),
+            CanonicalEvent::ToolCallStart {
+                id: "call-1".into(),
+                name: "read".into(),
+            },
+            CanonicalEvent::ToolCallArgumentsDelta {
+                id: "call-1".into(),
+                fragment: "{\"path\":\"a\"}".into(),
+            },
+            CanonicalEvent::ToolCallEnd {
+                id: "call-1".into(),
+                arguments: json!({"path": "a"}),
+            },
+            CanonicalEvent::Stop(StopReason::EndTurn),
+        ] {
+            output.push_str(&encoder.encode(&event).unwrap());
+        }
+
+        let events = encoded_events(&output);
+        let mut open: Option<u64> = None;
+        let mut opened = Vec::new();
+        for event in &events {
+            match event["type"].as_str().unwrap_or_default() {
+                "response.output_item.added" => {
+                    assert!(
+                        open.is_none(),
+                        "item {} started while item {open:?} was still open: {event}",
+                        event["output_index"]
+                    );
+                    let index = event["output_index"]
+                        .as_u64()
+                        .expect("an added item names its output index");
+                    open = Some(index);
+                    opened.push(index);
+                }
+                "response.output_item.done" => {
+                    assert_eq!(
+                        open.take(),
+                        event["output_index"].as_u64(),
+                        "an item closed out of order: {event}"
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert!(open.is_none(), "the stream ended with an open item");
+        assert_eq!(
+            opened,
+            vec![0, 1, 2],
+            "one output index per item, in order: {output}"
+        );
+
+        // The text item is opened once and every delta lands inside it.
+        let text: Vec<_> = events
+            .iter()
+            .filter(|event| event["type"] == "response.output_text.delta")
+            .map(|event| event["delta"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(text, vec!["hi", " there"]);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["type"] == "response.output_item.added"
+                    && event["item"]["type"] == "message")
+                .count(),
+            1
+        );
+
+        // The terminal response repeats the items it closed, with their text.
+        let completed = events
+            .last()
+            .filter(|event| event["type"] == "response.completed")
+            .expect("the stream ends with response.completed");
+        assert_eq!(completed["response"]["output"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            completed["response"]["output"][1]["content"][0]["text"],
+            "hi there"
+        );
+    }
+
+    /// A stop closes whatever item is still open before the terminal frame.
+    #[test]
+    fn encoder_closes_an_open_item_on_stop() {
+        let mut encoder = ResponsesEncoder::new("gpt-5".into());
+        let mut output = String::new();
+        for event in [
+            CanonicalEvent::Start {
+                id: "resp_1".into(),
+                model: "gpt-5".into(),
+                usage: CanonicalUsage::default(),
+            },
+            CanonicalEvent::ReasoningStart,
+            CanonicalEvent::Stop(StopReason::EndTurn),
+        ] {
+            output.push_str(&encoder.encode(&event).unwrap());
+        }
+        let types: Vec<_> = encoded_events(&output)
+            .iter()
+            .map(|event| event["type"].as_str().unwrap_or_default().to_string())
+            .collect();
+        let added = types
+            .iter()
+            .position(|kind| kind == "response.output_item.added")
+            .expect("the reasoning item opened");
+        let done = types
+            .iter()
+            .position(|kind| kind == "response.output_item.done")
+            .expect("the reasoning item closed");
+        let completed = types
+            .iter()
+            .position(|kind| kind == "response.completed")
+            .expect("the stream completed");
+        assert!(added < done && done < completed, "{types:?}");
+    }
+
+    /// Repeated `Start` and post-terminal `Stop` / `Error` frames are ignored
+    /// so a stream never emits two `response.created` events or a
+    /// `response.completed` after `response.failed`.
+    #[test]
+    fn encoder_emits_at_most_one_created_and_one_terminal_event() {
+        let mut encoder = ResponsesEncoder::new("gpt-5".into());
+        let mut output = String::new();
+        for event in [
+            CanonicalEvent::Start {
+                id: "resp_1".into(),
+                model: "gpt-5".into(),
+                usage: CanonicalUsage::default(),
+            },
+            CanonicalEvent::Start {
+                id: "resp_2".into(),
+                model: "gpt-5".into(),
+                usage: CanonicalUsage::default(),
+            },
+            CanonicalEvent::TextDelta("partial".into()),
+            CanonicalEvent::Error {
+                status: 502,
+                message: "upstream broke".into(),
+            },
+            CanonicalEvent::Stop(StopReason::EndTurn),
+            CanonicalEvent::Stop(StopReason::EndTurn),
+        ] {
+            output.push_str(&encoder.encode(&event).unwrap());
+        }
+        output.push_str(&encoder.finish().unwrap());
+
+        let events = encoded_events(&output);
+        let types: Vec<_> = events
+            .iter()
+            .map(|event| event["type"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            types.iter().filter(|&&t| t == "response.created").count(),
+            1,
+            "{types:?}"
+        );
+        assert_eq!(
+            types.iter().filter(|&&t| t == "response.failed").count(),
+            1,
+            "{types:?}"
+        );
+        assert_eq!(
+            types.iter().filter(|&&t| t == "response.completed").count(),
+            0,
+            "must not emit completed after failed: {types:?}"
+        );
+        assert_eq!(
+            types
+                .iter()
+                .filter(|&&t| t == "response.output_item.done")
+                .count(),
+            1,
+            "the open message must close once before response.failed: {types:?}"
+        );
+        let failed = events.last().expect("stream ends with response.failed");
+        assert_eq!(failed["type"], "response.failed");
+        assert_eq!(failed["response"]["id"], "resp_1");
+    }
+
+    /// Implicitly closing a tool call clears the accumulator so a subsequent
+    /// tool call delta does not inherit stale tool state or lose its own id.
+    #[test]
+    fn encoder_resets_tool_accumulator_on_implicit_close_and_keeps_delta_id() {
+        let mut encoder = ResponsesEncoder::new("gpt-5".into());
+        let mut output = String::new();
+        for event in [
+            CanonicalEvent::Start {
+                id: "resp_1".into(),
+                model: "gpt-5".into(),
+                usage: CanonicalUsage::default(),
+            },
+            CanonicalEvent::ToolCallStart {
+                id: "call-1".into(),
+                name: "read".into(),
+            },
+            CanonicalEvent::ToolCallArgumentsDelta {
+                id: "call-1".into(),
+                fragment: r#"{"path":"a"}"#.into(),
+            },
+            // Implicitly close call-1 without a ToolCallEnd.
+            CanonicalEvent::TextDelta("middle".into()),
+            // A second tool call arriving via arguments delta directly.
+            CanonicalEvent::ToolCallArgumentsDelta {
+                id: "call-2".into(),
+                fragment: r#"{"path":"b"}"#.into(),
+            },
+            CanonicalEvent::Stop(StopReason::ToolUse),
+        ] {
+            output.push_str(&encoder.encode(&event).unwrap());
+        }
+
+        let events = encoded_events(&output);
+        let completed = events
+            .last()
+            .filter(|event| event["type"] == "response.completed")
+            .expect("stream ends with response.completed");
+        let items = completed["response"]["output"].as_array().unwrap();
+        assert_eq!(items.len(), 3, "{items:?}");
+        assert_eq!(items[0]["type"], "function_call");
+        assert_eq!(items[0]["call_id"], "call-1");
+        assert_eq!(items[0]["name"], "read");
+        assert_eq!(items[0]["arguments"], r#"{"path":"a"}"#);
+        assert_eq!(items[1]["type"], "message");
+        assert_eq!(items[2]["type"], "function_call");
+        assert_eq!(items[2]["call_id"], "call-2");
+        assert_eq!(items[2]["name"], "");
+        assert_eq!(items[2]["arguments"], r#"{"path":"b"}"#);
     }
 }
