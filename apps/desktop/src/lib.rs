@@ -56,7 +56,6 @@ pub mod testing;
 pub mod theme;
 pub mod typography;
 pub mod usage;
-mod usage_charts;
 mod usage_hover;
 pub mod views;
 

@@ -11181,6 +11181,7 @@ dependencies = [
  "vibex-terminal",
  "vibex-tui",
  "vibex-ui",
+ "vibex-usage-ui",
  "windows-sys 0.59.0",
 ]
 
@@ -11713,6 +11714,21 @@ dependencies = [
  "vibex-git",
  "vibex-locale",
  "vibex-terminal-ui",
+]
+
+[[package]]
+name = "vibex-usage-ui"
+version = "0.1.15"
+dependencies = [
+ "chrono",
+ "futures-channel",
+ "futures-util",
+ "nsh-base",
+ "nsh-core",
+ "serde",
+ "serde_json",
+ "vibex-core",
+ "vibex-ui",
 ]
 
 [[package]]
